@@ -122,7 +122,7 @@ func computeImpact(workUnit string, changedPaths []string, manifest WorkManifest
 		case "product-documentation":
 			acc.add("product-spec", "architecture-boundary:"+boundary.ID, path)
 			acc.add("coverage-traceability", "architecture-boundary:"+boundary.ID, path)
-		case "product-runtime":
+		case "product-runtime", "product-module":
 			acc.add("architecture", "architecture-boundary:"+boundary.ID, path)
 			acc.add("runtime-dependencies", "architecture-boundary:"+boundary.ID, path)
 			acc.add("security", "architecture-boundary:"+boundary.ID, path)

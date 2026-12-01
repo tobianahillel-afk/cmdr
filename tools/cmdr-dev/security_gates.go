@@ -97,6 +97,9 @@ var knownSecurityImplementationKeys = map[string]bool{
 	"builtin-cyclonedx17-sbom-v1":          true,
 	"go-context-envelope-auth-negative-v1": true,
 	"go-context-envelope-tenant-iso-v1":    true,
+	"go-deep-fuzz-runner-v1":               true,
+	"go-deep-dast-runner-v1":               true,
+	"go-deep-race-runner-v1":               true,
 }
 
 func loadSecurityGateRegistry(root string) (SecurityGateRegistry, error) {

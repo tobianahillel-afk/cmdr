@@ -17,6 +17,10 @@ type ArchitectureBoundary struct {
 	MayDependOn             []string `json:"may_depend_on"`
 }
 
+func isProductRuntimeBoundary(kind string) bool {
+	return kind == "product-runtime" || kind == "product-module"
+}
+
 type ArchitectureRegistry struct {
 	SchemaVersion int                    `json:"schema_version"`
 	DefaultPolicy string                 `json:"default_policy"`

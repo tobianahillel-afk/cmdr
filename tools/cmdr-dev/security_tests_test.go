@@ -476,3 +476,46 @@ func TestGoTimelineSecurityNegativeTestsRequireModuleIdentity(t *testing.T) {
 		t.Fatal("wrong runtime module was allowed to supply security-test evidence")
 	}
 }
+
+func TestSecurityTestAuditEnforcesProductModuleBoundary(t *testing.T) {
+	moduleBoundary := ArchitectureBoundary{ID: "mod-x-runtime", Kind: "product-module", Roots: []string{"product-runtime/mod-x/**"}}
+	commit := "0123456789abcdef0123456789abcdef01234567"
+	evidence := RuntimeSecurityEvidence{
+		SchemaVersion:         1,
+		Status:                "measured",
+		SourceCommit:          commit,
+		GlobalCoveragePercent: ptrFloat(92),
+	}
+	if _, err := evaluateSecurityTestPolicy(
+		securityTestArchitecture(moduleBoundary), securityTestGates(true, true),
+		baseRuntimePolicy(), evidence, nil, commit,
+	); err == nil {
+		t.Fatal("expected unregistered product-module boundary to fail security policy evaluation")
+	}
+	scope := RuntimeSecurityScope{
+		BoundaryID:               "mod-x-runtime",
+		Owner:                    "security-platform",
+		SecurityCriticalPaths:    []string{"product-runtime/mod-x/**"},
+		AuthorizationRequired:    true,
+		AuthorizationRationale:   "module enforces auth",
+		TenantIsolationRequired:  true,
+		TenantIsolationRationale: "module enforces tenant isolation",
+	}
+	evidence.Scopes = []RuntimeSecurityEvidenceScope{{
+		BoundaryID:                    "mod-x-runtime",
+		ImplementationState:           "implemented",
+		ChangedSecurityCritical:       false,
+		AuthorizationNegativePassed:   ptrBool(true),
+		TenantIsolationNegativePassed: ptrBool(true),
+	}}
+	summary, err := evaluateSecurityTestPolicy(
+		securityTestArchitecture(moduleBoundary), securityTestGates(true, true),
+		baseRuntimePolicy(scope), evidence, []string{"engineering/testing/runtime-security-evidence.json"}, commit,
+	)
+	if err != nil {
+		t.Fatalf("expected registered product-module boundary to pass: %v", err)
+	}
+	if summary.RuntimeBoundaries != 1 || summary.RegisteredScopes != 1 {
+		t.Fatalf("unexpected product-module summary: %+v", summary)
+	}
+}

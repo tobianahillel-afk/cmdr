@@ -9,3 +9,6 @@
 /tools/cmdr-dev/cmdr-dev.exe
 /cmdr-dev
 /cmdr-dev.exe
+
+# Generated deep security run evidence (uploaded as CI artifacts, commit-bound per HEAD)
+/engineering/testing/deep-security-evidence/

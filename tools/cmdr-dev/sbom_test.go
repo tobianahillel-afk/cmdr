@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -91,5 +94,37 @@ func TestSBOMComponentReferenceChangesWithIdentity(t *testing.T) {
 	other.Version = "v1.0.1"
 	if sbomComponentRef(base) == sbomComponentRef(other) {
 		t.Fatal("component reference must change when resolved identity changes")
+	}
+}
+
+func TestCollectSBOMInputsIncludesProductModuleBoundary(t *testing.T) {
+	root := seedSyntheticSecurityRepo(t)
+	devToolsBytes, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(developmentToolRegistryPath)))
+	if err != nil {
+		t.Fatalf("read development-tools.json: %v", err)
+	}
+	writeTextFixture(t, filepath.Join(root, filepath.FromSlash(developmentToolRegistryPath)), string(devToolsBytes))
+	writeTextFixture(t, filepath.Join(root, "product-runtime", "mod-b", "go.mod"), "module example.com/mod-b\n\ngo 1.26.11\n\nrequire example.com/mod-b-dep v1.2.3\n")
+	for _, args := range [][]string{{"init"}, {"add", "."}} {
+		if out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil { // #nosec G204 -- fixed git command on test TempDir
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	inputs, unsupported, err := collectSBOMInputs(root)
+	if err != nil {
+		t.Fatalf("collectSBOMInputs failed: %v", err)
+	}
+	if len(unsupported) != 0 {
+		t.Fatalf("unexpected unsupported manifests: %#v", unsupported)
+	}
+	found := false
+	for _, item := range inputs {
+		if item.Name == "example.com/mod-b-dep" && item.Scope == "runtime" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected collectSBOMInputs to scan product-module boundary mod-b, got %#v", inputs)
 	}
 }

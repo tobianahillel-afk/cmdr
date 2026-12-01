@@ -126,6 +126,28 @@
       "authorization_rationale": "Authorized HTTP Event Inspection must deny before source lookup if Search Job selection unauthorized; a client EventRef, sourceHint or supplied scope never grants Telemetry Event access and raw denied must never leak.",
       "tenant_isolation_required": true,
       "tenant_isolation_rationale": "Trusted host session determines principal/Tenant/environment independently; mismatched client Tenant/environment or foreign Event owner identity must produce a generic denial without an Event projection."
+    },
+    {
+      "boundary_id": "studio-catalog-runtime",
+      "owner": "E10-STD-001C-RUNTIME",
+      "security_critical_paths": [
+        "product-runtime/studio-catalog/**"
+      ],
+      "authorization_required": true,
+      "authorization_rationale": "CAP-STD-001/002/003/004 Studio Library, Tool and Input contracts enforce server-side permission checks and execution blocking; executable module must prove authorization-negative and masked secret-ref behavior before acceptance.",
+      "tenant_isolation_required": true,
+      "tenant_isolation_rationale": "Studio Catalog operations are single-tenant scoped with uniform 404 anti-oracle protection; executable module must prove cross-tenant isolation before acceptance."
+    },
+    {
+      "boundary_id": "case-search-workbench-runtime",
+      "owner": "E10-INV-130A-SEARCH-JOB",
+      "security_critical_paths": [
+        "product-runtime/case-search-workbench/**"
+      ],
+      "authorization_required": true,
+      "authorization_rationale": "Case Search Workbench composes Case Timeline and Event Search with independent per-source authorization and mid-traversal revocation checks; executable module must prove denied/revoked sources fail closed.",
+      "tenant_isolation_required": true,
+      "tenant_isolation_rationale": "Case Search Workbench is single-tenant and single-environment scoped; executable module must prove foreign tenant and environment mismatches fail closed with zero partial results."
     }
   ]
 }
