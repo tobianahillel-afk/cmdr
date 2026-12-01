@@ -1,9 +1,11 @@
 package investigationtimeline
 
 import (
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -15,6 +17,8 @@ func FuzzTimelineHTTPQueryAndAcceptParsing(f *testing.F) {
 		method   string
 	}{
 		{"text/html;q=0", "case_id=case-one&limit=50&offset=0", http.MethodGet},
+		{"text/html;q=0.5", "case_id=case-one&limit=50&offset=0", http.MethodGet},
+		{"teXt/html;0q=0", "case_id=case-one&limit=50&offset=0", http.MethodGet},
 		{"text/html;q=1.5", "case_id=case-one&tenant=evil", http.MethodGet},
 		{"application/json", "case_id=case-one&from=bad", http.MethodGet},
 		{"text/html,application/xhtml+xml", "case_id=*&permission=allow", http.MethodGet},
@@ -68,16 +72,24 @@ func FuzzTimelineHTTPQueryAndAcceptParsing(f *testing.F) {
 		if len(accept) > 2048 || len(rawQuery) > 2048 || len(method) > 32 {
 			return
 		}
-		if strings.Contains(accept, "q=0") && strings.Contains(strings.ToLower(accept), "text/html") {
-			// Verify exact q=0 behavior when the first media range is text/html;q=0.
-			first := strings.TrimSpace(strings.SplitN(accept, ",", 2)[0])
-			if strings.HasPrefix(strings.ToLower(first), "text/html") && strings.Contains(strings.ToLower(first), "q=0") {
-				if wantsTimelineHTML(accept) {
-					t.Fatalf("wantsTimelineHTML selected HTML for q=0: %q", accept)
+		first := strings.TrimSpace(strings.SplitN(accept, ",", 2)[0])
+		if media, params, parseErr := mime.ParseMediaType(first); parseErr == nil && media == "text/html" {
+			if qVal, hasQ := params["q"]; hasQ {
+				weight, qErr := strconv.ParseFloat(qVal, 64)
+				if qErr != nil || weight <= 0 || weight > 1 {
+					if wantsTimelineHTML(accept) {
+						t.Fatalf("wantsTimelineHTML selected HTML for q=%q in %q", qVal, accept)
+					}
+					if acceptsSourcePreviewHTML(accept) {
+						t.Fatalf("acceptsSourcePreviewHTML selected HTML for q=%q in %q", qVal, accept)
+					}
+				} else {
+					_ = wantsTimelineHTML(accept)
+					_ = acceptsSourcePreviewHTML(accept)
 				}
-				if acceptsSourcePreviewHTML(accept) {
-					t.Fatalf("acceptsSourcePreviewHTML selected HTML for q=0: %q", accept)
-				}
+			} else {
+				_ = wantsTimelineHTML(accept)
+				_ = acceptsSourcePreviewHTML(accept)
 			}
 		} else {
 			_ = wantsTimelineHTML(accept)
@@ -112,4 +124,29 @@ func FuzzTimelineHTTPQueryAndAcceptParsing(f *testing.F) {
 			t.Fatal("timeline endpoint leaked confidential source preview")
 		}
 	})
+}
+
+func TestTimelineAcceptParsingQParameterRegression(t *testing.T) {
+	cases := []struct {
+		accept string
+		want   bool
+	}{
+		{"text/html;q=0.5", true},
+		{"teXt/html;0q=0", true},
+		{"text/html;q=1", true},
+		{"text/html;q=0", false},
+		{"text/html;q=0.0", false},
+		{"text/html;q=-0.1", false},
+		{"text/html;q=1.5", false},
+		{"text/html;q=invalid", false},
+		{"application/json", false},
+	}
+	for _, tc := range cases {
+		if got := wantsTimelineHTML(tc.accept); got != tc.want {
+			t.Fatalf("wantsTimelineHTML(%q) = %v, want %v", tc.accept, got, tc.want)
+		}
+		if got := acceptsSourcePreviewHTML(tc.accept); got != tc.want {
+			t.Fatalf("acceptsSourcePreviewHTML(%q) = %v, want %v", tc.accept, got, tc.want)
+		}
+	}
 }

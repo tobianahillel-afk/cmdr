@@ -57,6 +57,9 @@ func TestDAST_CaseSearchWorkbenchHTTPBoundary(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if accept := r.Header.Get("Accept"); accept != "" {
+			req.Header.Set("Accept", accept)
+		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -72,8 +75,67 @@ func TestDAST_CaseSearchWorkbenchHTTPBoundary(t *testing.T) {
 		_, _ = io.Copy(w, resp.Body)
 	})
 
-	// 1. Clean loopback execution succeeds and never leaks raw preview or foreign tenant.
+	// 1. Clean loopback execution succeeds, enforces security headers, and never leaks raw preview or foreign tenant.
 	mode = "clean"
+	proxySrv := httptest.NewServer(proxy)
+	defer proxySrv.Close()
+
+	assertLoopbackHeaders := func(resp *http.Response, requireHTML bool) {
+		t.Helper()
+		if resp.Header.Get("Cache-Control") != "no-store" ||
+			resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("missing required loopback security headers: %+v", resp.Header)
+		}
+		if requireHTML && (resp.Header.Get("Content-Security-Policy") == "" ||
+			resp.Header.Get("Referrer-Policy") != "no-referrer") {
+			t.Fatalf("missing required HTML loopback security headers: %+v", resp.Header)
+		}
+	}
+	getLoopback := func(path, accept string) (*http.Response, string) {
+		t.Helper()
+		req, reqErr := http.NewRequest(http.MethodGet, proxySrv.URL+path, nil)
+		if reqErr != nil {
+			t.Fatalf("NewRequest %s: %v", path, reqErr)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		resp, doErr := proxySrv.Client().Do(req)
+		if doErr != nil {
+			t.Fatalf("Do %s: %v", path, doErr)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, string(raw)
+	}
+
+	jsonResp, _ := getLoopback("/case-timeline?case_id=case-a", "application/json")
+	if jsonResp.StatusCode != http.StatusOK {
+		t.Fatalf("clean JSON loopback expected 200, got %d", jsonResp.StatusCode)
+	}
+	assertLoopbackHeaders(jsonResp, false)
+
+	htmlResp, _ := getLoopback("/case-timeline?case_id=case-a", "text/html")
+	if htmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("clean HTML loopback expected 200, got %d", htmlResp.StatusCode)
+	}
+	assertLoopbackHeaders(htmlResp, true)
+
+	// Real-404 & anti-oracle cross-tenant isolation over httptest.NewServer loopback.
+	foreignResp, foreignBody := getLoopback("/case-timeline?case_id=case-b", "application/json")
+	absentResp, absentBody := getLoopback("/case-timeline?case_id=no-such-case", "application/json")
+	if foreignResp.StatusCode != http.StatusNotFound || absentResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected real 404 for foreign (%d) and absent (%d) case", foreignResp.StatusCode, absentResp.StatusCode)
+	}
+	assertLoopbackHeaders(foreignResp, false)
+	assertLoopbackHeaders(absentResp, false)
+	if strings.TrimSpace(foreignBody) != `{"error":"request-unavailable"}` || foreignBody != absentBody {
+		t.Fatalf("anti-oracle 404 mismatch: foreign=%q absent=%q", foreignBody, absentBody)
+	}
+	if _, err := readOwnerPages(context.Background(), proxy, "case-b"); err == nil {
+		t.Fatal("expected foreign tenant case-b readOwnerPages over loopback to fail closed")
+	}
+
 	rows, err := readOwnerPages(context.Background(), proxy, "case-a")
 	if err != nil || len(rows) != 3 {
 		t.Fatalf("clean loopback readOwnerPages failed: rows=%d err=%v", len(rows), err)

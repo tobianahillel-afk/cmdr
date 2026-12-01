@@ -703,6 +703,7 @@ var runtimeSecurityWatchedPaths = []string{
 	"engineering/security/security-gates.json",
 	"engineering/architecture/boundaries.json",
 	"tools/cmdr-dev/security_tests.go",
+	"tools/cmdr-dev/security_gates.go",
 	"tools/cmdr-dev/runtime_security_node.go",
 	"tools/cmdr-dev/architecture.go",
 }
