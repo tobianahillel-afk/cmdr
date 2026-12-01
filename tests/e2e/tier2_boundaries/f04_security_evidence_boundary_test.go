@@ -310,11 +310,11 @@ func TestT2_F4_6_SecurityEvidenceStaleWatchedPathFailsClosed(t *testing.T) {
 	}
 
 	// Case B: Commit touching watched runtime path without refreshing evidence -> security fails closed as stale.
-	watchedStub := filepath.Join(mockRoot, "product-runtime", "studio-catalog", "stub_stale.go")
-	if err := os.WriteFile(watchedStub, []byte("package studiocatalog\n"), 0644); err != nil {
+	watchedStub := filepath.Join(mockRoot, "product-runtime", "case-search-workbench", "stub_stale.go")
+	if err := os.WriteFile(watchedStub, []byte("package main\n"), 0644); err != nil {
 		t.Fatalf("write watched stub: %v", err)
 	}
-	if res := harness.RunCmd(ctx, mockRoot, nil, "git", "add", "product-runtime/studio-catalog/stub_stale.go"); res.ExitCode != 0 {
+	if res := harness.RunCmd(ctx, mockRoot, nil, "git", "add", "product-runtime/case-search-workbench/stub_stale.go"); res.ExitCode != 0 {
 		t.Fatalf("git add watched stub failed: %s", res.Stderr)
 	}
 	if res := harness.RunCmd(ctx, mockRoot, nil, "git", "commit", "-m", "mutate watched runtime path"); res.ExitCode != 0 {

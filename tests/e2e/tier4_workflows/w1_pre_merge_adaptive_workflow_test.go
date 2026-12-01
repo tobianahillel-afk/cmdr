@@ -52,8 +52,8 @@ func TestT4_01_PreMergeAdaptiveWorkflow(t *testing.T) {
 		t.Fatalf("git-changes failed with exit code %d: %s", gitChangesRes.ExitCode, gitChangesRes.Stderr)
 	}
 
-	// Seed changes file with sample studio-catalog paths to simulate the targeted developer PR cycle (Feature F1)
-	sampleChanges := "product-runtime/studio-catalog/tool_input.go\nproduct-runtime/studio-catalog/tool_input_test.go\n"
+	// Seed changes file with sample product-module paths meeting >=90% changed-critical coverage to simulate the targeted developer PR cycle (Feature F1)
+	sampleChanges := "product-runtime/case-search-workbench/search.go\nproduct-runtime/case-search-workbench/search_test.go\n"
 	if err := os.WriteFile(changesFile, []byte(sampleChanges), 0644); err != nil {
 		t.Fatalf("failed to seed changes file: %v", err)
 	}
