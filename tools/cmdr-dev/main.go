@@ -150,6 +150,7 @@ func main() {
 	measureSecurityFlag := fs.Bool("measure", false, "measure runtime security coverage and negative tests before auditing")
 	requestedPerformanceTargetFlag := fs.String("requested-performance-target", "", "optional exact benchmark PERF-TGT-* or deep PERF-DEEP-* target; on-demand only")
 	performanceEnvironmentFlag := fs.String("performance-environment", defaultCIEnvironment, "performance benchmark environment id")
+	targetGroupFlag := fs.Int("target-group", 0, "optional 1-based bounded target group index for deep-performance-audit")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		fail(err)
 	}
@@ -486,7 +487,7 @@ func main() {
 		if err := validateState(root, state, graph); err != nil {
 			fail(err)
 		}
-		summary, err := runDeepPerformanceAudit(root, *stageFlag, *changesFileFlag, *requestedPerformanceTargetFlag)
+		summary, err := runDeepPerformanceAuditWithGroup(root, *stageFlag, *changesFileFlag, *requestedPerformanceTargetFlag, *targetGroupFlag)
 		printValue(summary, *jsonFlag)
 		if err != nil {
 			fail(err)

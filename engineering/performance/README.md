@@ -4,15 +4,15 @@ This directory is the machine-readable performance control plane for CMDR engine
 
 ## Current runtime status
 
-The architecture registry now contains the bounded E9 pilot `product-runtime` boundary `pilot-context-envelope-runtime`.
+All 13 `product-runtime` and `product-module` boundaries defined in `engineering/architecture/boundaries.json` are covered by registered performance targets (`19` targets total in `performance-registry.json`, `19` compiled workloads in `benchmark-policy.json`, and `19` deep resource targets in `deep-performance-policy.json`).
 
-Its performance budget is registered **before implementation**, but its benchmark/deep handlers are intentionally non-executable until E9-PILOT-001C supplies the runtime. The target is therefore `on-demand` only during E9-B: registry/deep-policy coverage is real, while no pre-implementation runtime performance pass is fabricated.
+All 19 deep targets map to real executable handlers (no preimplementation stubs remain). Twelve `product-runtime` and `product-module` targets run standalone Go probes or compiled module binaries under Go `1.26.11`; `PERF-TGT-EVENT-SEARCH-FRONTEND-STATE` / `PERF-DEEP-EVENT-SEARCH-FRONTEND-STATE` executes the first-party ES-module probe (`engineering/performance/event-search/frontend-runtime-probe.mjs`) under Node `24.21.0`.
 
-`performance-registry-audit` continues to fail for any product-runtime boundary that lacks a registered target.
+`performance-registry-audit` continues to fail closed for any `product-runtime` or `product-module` boundary that lacks a registered target.
 
 ## Measurement contract
 
-Every future target binds:
+Every target binds:
 
 - an architecture boundary and owner path;
 - a closed workload key;
@@ -30,20 +30,12 @@ Shared CI environments are useful for coarse bounded smoke budgets, but they are
 
 The Product Spec remains read-only. Performance evidence is an engineering implementation concern unless a product-owned requirement explicitly states otherwise.
 
-
 ## Deep performance validation
 
 `deep-performance-audit` adds bounded profiling, load, soak and resource validation without making performance tooling a product-runtime dependency. Every deep target must reference an already registered performance target and a compiled handler key.
 
-The E9 pilot has one pre-registered deep resource target tied to its performance target. During E9-B it is `on-demand` only and its handler deliberately returns “not executable until E9-C” if manually invoked. PR validation checks policy/coverage without fabricating runtime evidence.
+Global caps are machine-readable in `deep-performance-policy.json`: `600` seconds per target (`max_target_duration_seconds: 600`), `2048` MiB of runtime memory (`max_target_memory_mib: 2048`), concurrency `64` (`max_concurrency: 64`), and at most `3` deep targets per run (`max_targets_per_run: 3`).
 
-Global caps are machine-readable in `deep-performance-policy.json`: 600 seconds per target, 2048 MiB of Go runtime memory, concurrency 64 and at most two deep targets per run. The separate `performance-deep` workflow is bounded to 25 minutes and runs on nightly, release or explicit on-demand stages.
+For `nightly`, `release`, and un-targeted `on-demand` runs across all `19` targets, `.github/workflows/performance-deep.yml` sets up both Go (`tools/cmdr-dev/go.mod`) and Node (`24.21.0`) and loops `--target-group 1..ceil(19/3)` so each invocation executes at most `3` targets (`max_targets_per_run: 3`). Direct ungrouped invocations that select more than `3` targets continue to fail closed.
 
-PR validation remains lightweight: it validates policy and change sensitivity but does not execute deep workloads. Heavy execution happens only in the separate workflow. Profile output is engineering evidence under `engineering/testing/deep-performance-evidence` in the workflow workspace and is never linked into the CMDR product runtime.
-
-
-## E9 pilot runtime activation
-
-The pilot context-envelope runtime is now implemented. `pilot-context-projection-v1` is executable through a standard-library-only probe compiled inside the product-runtime module. The benchmark engine builds the probe once per target and reuses it for warmup and samples; reported latency is measured inside the probe around `Project(Input)`, excluding build and process-startup time.
-
-The shared GitHub CI target now allows `pr` and `on-demand` stages and evaluates only the absolute `p95 <= 1 ms` budget. Relative regression remains disabled on the shared runner. The deep resource handler uses the same real runtime probe with synthetic fixtures and the registered memory/iteration bounds.
+PR validation remains lightweight: it validates policy and change sensitivity (`deep-performance-audit --stage pr`) without executing deep workloads. Heavy execution happens only in the separate `performance-deep` workflow (bounded to `25` minutes) or explicit `--stage on-demand --requested-performance-target ...` / `--target-group ...` runs. Evidence output is written under `engineering/testing/deep-performance-evidence` (gitignored locally, uploaded as CI artifacts) and is never linked into the CMDR product runtime.

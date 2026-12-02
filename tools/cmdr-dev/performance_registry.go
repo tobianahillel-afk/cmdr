@@ -141,6 +141,8 @@ var knownPerformanceWorkloadKeys = map[string]bool{
 	"case-queue-handoff-v1":                       true,
 	"investigation-timeline-projection-v1":        true,
 	"investigation-timeline-navigation-v1":        true,
+	"studio-catalog-browse-v1":                    true,
+	"case-search-workbench-search-v1":             true,
 }
 
 func runPerformanceRegistryAudit(root string) (PerformanceRegistryAuditSummary, error) {
@@ -225,7 +227,7 @@ func validatePerformanceRegistry(policy PerformancePolicy, registry PerformanceR
 	runtimeBoundaries := map[string]bool{}
 	for _, boundary := range architecture.Boundaries {
 		boundaries[boundary.ID] = boundary
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtimeBoundaries[boundary.ID] = true
 		}
 	}
@@ -269,7 +271,7 @@ func validatePerformanceRegistry(policy PerformancePolicy, registry PerformanceR
 		}
 		switch target.ScopeKind {
 		case "product-runtime":
-			if boundary.Kind != "product-runtime" {
+			if !isProductRuntimeBoundary(boundary.Kind) {
 				return summary, fmt.Errorf("performance target %s requires a product-runtime boundary", target.ID)
 			}
 			runtimeTargeted[boundary.ID] = true

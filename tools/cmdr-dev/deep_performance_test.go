@@ -262,3 +262,133 @@ func TestCommandWorkQueueDeepResourceHandlerExecutesActualRuntime(t *testing.T) 
 		t.Fatalf("valid Command observation failed common deep gate: %v", err)
 	}
 }
+
+func TestDeepPerformanceIncludesAndEnforcesProductModuleBoundaries(t *testing.T) {
+	arch := performanceArchitecture(true)
+	arch.Boundaries = append(arch.Boundaries, ArchitectureBoundary{
+		ID: "module-a", Kind: "product-module", Roots: []string{"module/a/**"},
+		MutableByImplementation: true, MayDependOn: []string{"engineering"},
+	})
+	moduleTarget := validRuntimePerformanceTarget()
+	moduleTarget.ID = "PERF-TGT-MODULE-A"
+	moduleTarget.BoundaryID = "module-a"
+	moduleTarget.OwnerPath = "module/a/**"
+	moduleTarget.TriggerPaths = []string{"module/a/**"}
+	registry := PerformanceRegistry{
+		SchemaVersion: 1, RegistryKind: "performance-targets",
+		Environments: []PerformanceEnvironment{validPerformanceEnvironment()},
+		Targets:      []PerformanceTarget{validRuntimePerformanceTarget(), moduleTarget},
+	}
+
+	if err := validateDeepPerformancePolicy(
+		validDeepPerformancePolicy(validDeepPerformanceTarget()),
+		registry,
+		arch,
+	); err == nil || !strings.Contains(err.Error(), "has no deep performance target") {
+		t.Fatalf("expected missing deep coverage rejection for product-module, got %v", err)
+	}
+
+	moduleDeep := validDeepPerformanceTarget()
+	moduleDeep.ID = "PERF-DEEP-MODULE-A"
+	moduleDeep.PerformanceTargetID = "PERF-TGT-MODULE-A"
+	moduleDeep.TriggerPaths = []string{"module/a/**"}
+	if err := validateDeepPerformancePolicy(
+		validDeepPerformancePolicy(validDeepPerformanceTarget(), moduleDeep),
+		registry,
+		arch,
+	); err != nil {
+		t.Fatalf("expected product-module deep coverage to pass: %v", err)
+	}
+}
+
+func TestSelectDeepPerformanceTargetGroupBoundsAndRejectsInvalid(t *testing.T) {
+	var targets []DeepPerformanceTarget
+	for i := 0; i < 7; i++ {
+		tTarget := validDeepPerformanceTarget()
+		tTarget.ID = "PERF-DEEP-T-" + string(rune('A'+i))
+		targets = append(targets, tTarget)
+	}
+	g1, err := selectDeepPerformanceTargetGroup(targets, 3, 1)
+	if err != nil || len(g1) != 3 || g1[0].ID != "PERF-DEEP-T-A" || g1[2].ID != "PERF-DEEP-T-C" {
+		t.Fatalf("unexpected group 1: %#v %v", g1, err)
+	}
+	g2, err := selectDeepPerformanceTargetGroup(targets, 3, 2)
+	if err != nil || len(g2) != 3 || g2[0].ID != "PERF-DEEP-T-D" || g2[2].ID != "PERF-DEEP-T-F" {
+		t.Fatalf("unexpected group 2: %#v %v", g2, err)
+	}
+	g3, err := selectDeepPerformanceTargetGroup(targets, 3, 3)
+	if err != nil || len(g3) != 1 || g3[0].ID != "PERF-DEEP-T-G" {
+		t.Fatalf("unexpected group 3: %#v %v", g3, err)
+	}
+	for _, bad := range []int{0, -1, 4} {
+		if _, err := selectDeepPerformanceTargetGroup(targets, 3, bad); err == nil {
+			t.Fatalf("expected group %d to fail", bad)
+		}
+	}
+
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runDeepPerformanceAuditWithGroup(root, "nightly", "", "", 0); err == nil || !strings.Contains(err.Error(), "exceeding cap 3") {
+		t.Fatalf("expected ungrouped nightly audit (>3 targets) to fail closed, got %v", err)
+	}
+	if _, err := runDeepPerformanceAuditWithGroup(root, "pr", "", "", 1); err == nil {
+		t.Fatal("expected target-group on pr stage to fail")
+	}
+	if _, err := runDeepPerformanceAuditWithGroup(root, "on-demand", "", "PERF-DEEP-PILOT-CONTEXT-PROJECTION", 1); err == nil {
+		t.Fatal("expected target-group combined with requested-performance-target to fail")
+	}
+}
+
+func TestUnstubbedAndProductModuleDeepHandlersExecuteRealRuntimes(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		id         string
+		handlerKey string
+		iterations int
+		expectHeap bool
+	}{
+		{"PERF-DEEP-EVENT-INSPECTION-PROJECTION", "builtin-event-inspection-projection-v1", 200, true},
+		{"PERF-DEEP-EVENT-INSPECTION-PIVOT", "builtin-event-inspection-pivot-v1", 200, true},
+		{"PERF-DEEP-HUNT-MANAGEMENT-PROJECTION", "builtin-hunt-management-projection-v1", 200, true},
+		{"PERF-DEEP-SAVED-QUERY-ASSETS-PROJECTION", "builtin-saved-query-assets-projection-v1", 200, true},
+		{"PERF-DEEP-SAVED-QUERY-ASSETS-HANDOFF", "builtin-saved-query-assets-handoff-v1", 200, true},
+		{"PERF-DEEP-INV-TIMELINE-NAVIGATION", "builtin-investigation-timeline-navigation-v1", 200, true},
+		{"PERF-DEEP-STUDIO-CATALOG-BROWSE", "builtin-studio-catalog-browse-v1", 200, true},
+		{"PERF-DEEP-CASE-SEARCH-WORKBENCH", "builtin-case-search-workbench-search-v1", 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			target := DeepPerformanceTarget{
+				ID:                  tc.id,
+				PerformanceTargetID: strings.Replace(tc.id, "PERF-DEEP-", "PERF-TGT-", 1),
+				Kind:                "resource",
+				HandlerKey:          tc.handlerKey,
+				Stages:              []string{"nightly", "release", "on-demand"},
+				TriggerPaths:        []string{"product-runtime/**"},
+				TimeoutSeconds:      60,
+				MemoryLimitMiB:      128,
+				Concurrency:         1,
+				Iterations:          tc.iterations,
+				Rationale:           "real deep handler test",
+			}
+			obs, err := runDeepPerformanceHandler(context.Background(), root, target)
+			if err != nil {
+				t.Fatalf("%s failed: %v", tc.id, err)
+			}
+			if obs.Operations != int64(tc.iterations) || obs.ThroughputOpsPerSec <= 0 {
+				t.Fatalf("%s invalid observation: %#v", tc.id, obs)
+			}
+			if tc.expectHeap && (obs.PeakHeapBytes == 0 || obs.PeakHeapBytes > 128*1024*1024 || obs.TotalAllocationBytes == 0) {
+				t.Fatalf("%s missing heap/alloc metrics: %#v", tc.id, obs)
+			}
+			if err := validateDeepPerformanceObservation(target, obs); err != nil {
+				t.Fatalf("%s validation failed: %v", tc.id, err)
+			}
+		})
+	}
+}

@@ -141,8 +141,12 @@ func (probe timelineProbe) runContext(ctx context.Context, iterations int, mode 
 // identities or impossible arithmetic. No untrusted child JSON or JSON
 // decoder errors are reflected in CI logs.
 func decodeTimelineProbeObservation(data []byte, iterations int, mode string) (pilotProjectionProbeObservation, error) {
+	return decodeTimelineProbeObservationForOperation(data, "projection", iterations, mode)
+}
+
+func decodeTimelineProbeObservationForOperation(data []byte, expectedOp string, iterations int, mode string) (pilotProjectionProbeObservation, error) {
 	invalid := pilotProjectionProbeObservation{}
-	if iterations < 1 || (mode != "latency" && mode != "resource") {
+	if (expectedOp != "projection" && expectedOp != "navigation") || iterations < 1 || (mode != "latency" && mode != "resource") {
 		return invalid, fmt.Errorf("invalid Timeline probe request identity")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -155,7 +159,7 @@ func decodeTimelineProbeObservation(data []byte, iterations int, mode string) (p
 	if decoder.Decode(&trailing) != io.EOF {
 		return invalid, fmt.Errorf("Timeline probe output must contain exactly one JSON object")
 	}
-	if observation.Operation != "projection" || observation.Mode != mode ||
+	if observation.Operation != expectedOp || observation.Mode != mode ||
 		observation.Operations != iterations || observation.ElapsedNS <= 0 ||
 		observation.NSPerOperation <= 0 || math.IsNaN(observation.NSPerOperation) ||
 		math.IsInf(observation.NSPerOperation, 0) ||

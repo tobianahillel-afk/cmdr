@@ -1,12 +1,15 @@
 # Representative benchmark and regression engine
 
-`performance-benchmark-audit` executes only registered targets selected for the current stage, environment and changed paths.
+`performance-benchmark-audit` executes registered targets selected for the current stage, environment and changed paths.
 
-## No executable configuration
+## Closed executable registry
 
-A performance target contains a `workload_key`, not a command. `benchmark-policy.json` maps each workload key to a compiled `handler_key`. Unknown handlers fail closed.
+A performance target contains a `workload_key`, not an arbitrary shell command. `benchmark-policy.json` maps each of the `19` registered workload keys to a compiled `handler_key` in `tools/cmdr-dev`. Unknown workload keys or unknown handler keys fail closed.
 
-The current compiled workload is an engineering-control-plane metadata audit. There are currently no registered performance targets, so the real repository result is deterministic `not-applicable`.
+The registered targets cover:
+
+- `18` Go `1.26.11` targets across `engineering-control-plane` (`1` target) and `12` Go `product-runtime` / `product-module` boundaries (`17` targets);
+- `1` Node `24.21.0` ES-module target (`event-search-frontend-state-update-v1` / `PERF-TGT-EVENT-SEARCH-FRONTEND-STATE`) executed via `engineering/performance/event-search/frontend-runtime-probe.mjs`.
 
 ## Measurement identity
 
@@ -16,7 +19,7 @@ Every executed result binds:
 - target ID and canonical target digest;
 - environment ID and canonical environment digest;
 - workload policy digest;
-- Go toolchain version;
+- toolchain version (`go1.26.11` for Go targets, `node24.21.0` for the Event Search frontend target);
 - explicit warmup count and sample count through the workload policy.
 
 A relative baseline is reusable only when target, environment, workload and toolchain identity still match exactly.
@@ -27,4 +30,4 @@ Absolute budgets always apply. Upper-bound metrics fail above budget. Throughput
 
 Relative regression is evaluated only when the target requests it and its environment permits it. Missing or stale baselines fail closed. Improvements clamp relative regression to zero rather than appearing as negative regressions.
 
-Shared GitHub CI is intentionally configured as non-authoritative for relative regression; it can support coarse absolute smoke budgets only.
+Shared GitHub CI is intentionally configured as non-authoritative for relative regression; it supports coarse absolute smoke budgets only.

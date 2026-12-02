@@ -10,5 +10,6 @@
 /cmdr-dev
 /cmdr-dev.exe
 
-# Generated deep security run evidence (uploaded as CI artifacts, commit-bound per HEAD)
+# Generated deep security and deep performance run evidence (uploaded as CI artifacts)
 /engineering/testing/deep-security-evidence/
+/engineering/testing/deep-performance-evidence/

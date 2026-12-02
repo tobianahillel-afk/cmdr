@@ -81,6 +81,8 @@
     "investigation-timeline-projection-v1",
     "investigation-timeline-navigation-v1",
     "command-work-queue-in-process-projection-v1",
-    "command-investigate-same-origin-routing-v1"
+    "command-investigate-same-origin-routing-v1",
+    "studio-catalog-browse-v1",
+    "case-search-workbench-search-v1"
   ]
 }
