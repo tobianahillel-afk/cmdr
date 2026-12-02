@@ -144,8 +144,13 @@ func main() {
 	fullScanFlag := fs.Bool("full-scan", false, "scan all Git-tracked repository files")
 	stageFlag := fs.String("stage", "pr", "execution stage: pr, nightly, release, or on-demand")
 	requestedGateFlag := fs.String("requested-gate", "", "optional exact deep security gate id for on-demand execution")
+	requestedSecurityTargetFlag := fs.String("requested-target", "", "optional exact deep security target id")
+	deepExecuteFlag := fs.Bool("execute", false, "execute selected deep security targets and generate commit-bound evidence")
+	deepEvidenceOnlyFlag := fs.Bool("evidence-only", false, "validate pre-generated deep security evidence without executing targets")
+	measureSecurityFlag := fs.Bool("measure", false, "measure runtime security coverage and negative tests before auditing")
 	requestedPerformanceTargetFlag := fs.String("requested-performance-target", "", "optional exact benchmark PERF-TGT-* or deep PERF-DEEP-* target; on-demand only")
 	performanceEnvironmentFlag := fs.String("performance-environment", defaultCIEnvironment, "performance benchmark environment id")
+	targetGroupFlag := fs.Int("target-group", 0, "optional 1-based bounded target group index for deep-performance-audit")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		fail(err)
 	}
@@ -377,7 +382,24 @@ func main() {
 		if err := validateState(root, state, graph); err != nil {
 			fail(err)
 		}
-		summary, err := runSecurityTestAudit(root, *changesFileFlag)
+		changesPath := *changesFileFlag
+		if *measureSecurityFlag {
+			tempDir, err := os.MkdirTemp(root, ".cmdr-sec-measure-")
+			if err != nil {
+				fail(err)
+			}
+			defer os.RemoveAll(tempDir)
+			if strings.TrimSpace(changesPath) == "" {
+				changesPath, err = writeRepoFile(root, filepath.Join(tempDir, "changes.txt"), []byte(runtimeSecurityEvidencePath+"\n"))
+				if err != nil {
+					fail(err)
+				}
+			}
+			if _, _, err := generateMeasuredRuntimeSecurityEvidence(root, tempDir, changesPath); err != nil {
+				fail(err)
+			}
+		}
+		summary, err := runSecurityTestAudit(root, changesPath)
 		if err != nil {
 			fail(err)
 		}
@@ -386,7 +408,14 @@ func main() {
 		if err := validateState(root, state, graph); err != nil {
 			fail(err)
 		}
-		summary, err := runDeepSecurityAudit(root, *stageFlag, *changesFileFlag, *requestedGateFlag)
+		summary, err := runDeepSecurityAuditWithOptions(root, DeepSecurityRunOptions{
+			Stage:           *stageFlag,
+			ChangesFile:     *changesFileFlag,
+			RequestedGate:   *requestedGateFlag,
+			RequestedTarget: *requestedSecurityTargetFlag,
+			Execute:         *deepExecuteFlag,
+			EvidenceOnly:    *deepEvidenceOnlyFlag,
+		})
 		if err != nil {
 			fail(err)
 		}
@@ -458,7 +487,7 @@ func main() {
 		if err := validateState(root, state, graph); err != nil {
 			fail(err)
 		}
-		summary, err := runDeepPerformanceAudit(root, *stageFlag, *changesFileFlag, *requestedPerformanceTargetFlag)
+		summary, err := runDeepPerformanceAuditWithGroup(root, *stageFlag, *changesFileFlag, *requestedPerformanceTargetFlag, *targetGroupFlag)
 		printValue(summary, *jsonFlag)
 		if err != nil {
 			fail(err)

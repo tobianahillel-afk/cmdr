@@ -154,3 +154,38 @@ func TestSharedCIRejectsRelativeRegressionBudget(t *testing.T) {
 		t.Fatal("expected relative-regression rejection on shared CI")
 	}
 }
+
+func TestPerformanceRegistryIncludesAndEnforcesProductModuleBoundaries(t *testing.T) {
+	arch := performanceArchitecture(true)
+	arch.Boundaries = append(arch.Boundaries, ArchitectureBoundary{
+		ID: "module-a", Kind: "product-module", Roots: []string{"module/a/**"},
+		MutableByImplementation: true, MayDependOn: []string{"engineering"},
+	})
+
+	missingModuleRegistry := PerformanceRegistry{
+		SchemaVersion: 1, RegistryKind: "performance-targets",
+		Environments: []PerformanceEnvironment{validPerformanceEnvironment()},
+		Targets:      []PerformanceTarget{validRuntimePerformanceTarget()},
+	}
+	if _, err := validatePerformanceRegistry(validPerformancePolicy(), missingModuleRegistry, arch); err == nil {
+		t.Fatal("expected missing product-module performance target rejection")
+	}
+
+	moduleTarget := validRuntimePerformanceTarget()
+	moduleTarget.ID = "PERF-TGT-MODULE-A"
+	moduleTarget.BoundaryID = "module-a"
+	moduleTarget.OwnerPath = "module/a/**"
+	moduleTarget.TriggerPaths = []string{"module/a/**"}
+	completeRegistry := PerformanceRegistry{
+		SchemaVersion: 1, RegistryKind: "performance-targets",
+		Environments: []PerformanceEnvironment{validPerformanceEnvironment()},
+		Targets:      []PerformanceTarget{validRuntimePerformanceTarget(), moduleTarget},
+	}
+	summary, err := validatePerformanceRegistry(validPerformancePolicy(), completeRegistry, arch)
+	if err != nil {
+		t.Fatalf("expected product-module boundary coverage to pass: %v", err)
+	}
+	if summary.RuntimeBoundaries != 2 || summary.RuntimeTargetedBoundaries != 2 || summary.RuntimeCoverageStatus != "complete" {
+		t.Fatalf("unexpected product-module coverage summary: %#v", summary)
+	}
+}

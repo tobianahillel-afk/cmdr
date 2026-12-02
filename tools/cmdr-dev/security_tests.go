@@ -677,11 +677,59 @@ func runCommittedRuntimeSecurityEvidenceAudit(root string) (SecurityTestAuditSum
 		return summary, err
 	}
 	if summary.CoverageStatus == "measured" || summary.CoverageStatus == "mixed" {
-		if _, gitErr := lstatRepoEntry(root, ".git"); gitErr == nil && !gitCommitExists(root, evidence.SourceCommit) {
-			return summary, fmt.Errorf("runtime security evidence source_commit %s does not exist in repository history", evidence.SourceCommit)
+		if _, gitErr := lstatRepoEntry(root, ".git"); gitErr == nil {
+			head, err := currentRepositoryCommit(root)
+			if err != nil {
+				return summary, fmt.Errorf("resolve repository HEAD for runtime security evidence: %w", err)
+			}
+			if err := ensureGitAncestor(root, evidence.SourceCommit, head); err != nil {
+				return summary, fmt.Errorf("runtime security evidence source_commit %s is not a valid ancestor of HEAD %s: %w", evidence.SourceCommit, head, err)
+			}
+			stale, err := runtimeSecurityWatchedPathsChanged(root, evidence.SourceCommit, head)
+			if err != nil {
+				return summary, err
+			}
+			if stale {
+				return summary, fmt.Errorf("runtime security evidence source_commit %s is stale relative to HEAD %s: watched runtime or security-policy paths changed", evidence.SourceCommit, head)
+			}
 		}
 	}
 	return summary, nil
+}
+
+var runtimeSecurityWatchedPaths = []string{
+	"product-runtime",
+	"engineering/security/runtime-security-policy.json",
+	"engineering/security/security-gates.json",
+	"engineering/architecture/boundaries.json",
+	"tools/cmdr-dev/security_tests.go",
+	"tools/cmdr-dev/security_gates.go",
+	"tools/cmdr-dev/runtime_security_node.go",
+	"tools/cmdr-dev/architecture.go",
+}
+
+func runtimeSecurityWatchedPathsChanged(root, fromCommit, toCommit string) (bool, error) {
+	from, err := validateFullCommitID(fromCommit)
+	if err != nil {
+		return false, fmt.Errorf("invalid evidence source_commit: %w", err)
+	}
+	to, err := validateFullCommitID(toCommit)
+	if err != nil {
+		return false, fmt.Errorf("invalid repository HEAD commit: %w", err)
+	}
+	if from == to {
+		return false, nil
+	}
+	args := append([]string{"-C", root, "diff", "--no-ext-diff", "--no-renames", "--quiet", from, to, "--"}, runtimeSecurityWatchedPaths...)
+	cmd := exec.Command("git", args...) // #nosec G204,G702 -- fixed git diff with full-hex validated commits and static watched paths
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if ok := errorAs(err, &exitErr); ok && exitErr.ExitCode() == 1 {
+			return true, nil
+		}
+		return false, fmt.Errorf("verify runtime security evidence equivalence between %s and %s: %w", from, to, err)
+	}
+	return false, nil
 }
 
 func validateCommittedRuntimeSecurityEvidence(
@@ -703,7 +751,7 @@ func validateCommittedRuntimeSecurityEvidence(
 
 	var runtime []ArchitectureBoundary
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtime = append(runtime, boundary)
 		}
 	}
@@ -894,7 +942,7 @@ func evaluateSecurityTestPolicy(
 ) (SecurityTestAuditSummary, error) {
 	states := map[string]string{}
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			states[boundary.ID] = "implemented"
 		}
 	}
@@ -921,7 +969,7 @@ func evaluateSecurityTestPolicyWithImplementationStates(
 
 	var runtime []ArchitectureBoundary
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtime = append(runtime, boundary)
 		}
 	}
@@ -1112,7 +1160,7 @@ func evaluateSecurityTestPolicyWithImplementationStates(
 func detectRuntimeImplementationStates(root string, architecture ArchitectureRegistry) (map[string]string, error) {
 	states := map[string]string{}
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind != "product-runtime" {
+		if !isProductRuntimeBoundary(boundary.Kind) {
 			continue
 		}
 		state, err := detectRuntimeBoundaryImplementationState(root, boundary)

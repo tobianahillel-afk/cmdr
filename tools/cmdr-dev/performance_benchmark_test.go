@@ -235,3 +235,41 @@ func TestSelectPerformanceTargetsByID(t *testing.T) {
 		t.Fatal("expected stage mismatch rejection")
 	}
 }
+
+func TestStudioCatalogProbeExecutesRealRuntime(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, cleanup, err := prepareStudioCatalogProbe(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	observation, err := probe.run(200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation.Operation != "browse" || observation.Operations != 200 || observation.NSPerOperation <= 0 {
+		t.Fatalf("unexpected Studio Catalog observation: %#v", observation)
+	}
+}
+
+func TestCaseSearchWorkbenchProbeExecutesRealRuntime(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, cleanup, err := prepareCaseSearchWorkbenchProbe(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	observation, err := probe.run(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation.Operation != "search" || observation.Operations != 1 || observation.NSPerOperation <= 0 {
+		t.Fatalf("unexpected Case Search Workbench observation: %#v", observation)
+	}
+}

@@ -22,6 +22,8 @@
       "kind": "resource",
       "handler_key": "builtin-pilot-context-projection-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -33,7 +35,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Bounded on-demand resource validation of the implemented pilot projection. The compiled handler builds a standard-library-only runtime probe once, executes the declared iteration count under the target memory limit, and records measured runtime evidence."
+      "rationale": "Bounded resource validation of the implemented pilot projection. The compiled handler builds a standard-library-only runtime probe once, executes the declared iteration count under the target memory limit, and records measured runtime evidence."
     },
     {
       "id": "PERF-DEEP-EVENT-SEARCH-VALIDATION",
@@ -41,6 +43,8 @@
       "kind": "resource",
       "handler_key": "builtin-event-search-validation-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -51,7 +55,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Bounded on-demand resource validation of the implemented Event Search validation core using the same standard-library-only runtime probe as PR benchmarking."
+      "rationale": "Bounded resource validation of the implemented Event Search validation core using the same standard-library-only runtime probe as PR benchmarking."
     },
     {
       "id": "PERF-DEEP-EVENT-SEARCH-ORCHESTRATION",
@@ -59,6 +63,8 @@
       "kind": "resource",
       "handler_key": "builtin-event-search-orchestration-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -69,7 +75,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Bounded on-demand resource validation of backend-neutral Search Job orchestration. The probe uses a no-op local backend and measures orchestration/resource behavior without selecting or invoking a search provider."
+      "rationale": "Bounded resource validation of backend-neutral Search Job orchestration. The probe uses a no-op local backend and measures orchestration/resource behavior without selecting or invoking a search provider."
     },
     {
       "id": "PERF-DEEP-EVENT-SEARCH-FRONTEND-STATE",
@@ -77,6 +83,8 @@
       "kind": "resource",
       "handler_key": "builtin-event-search-frontend-state-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -87,14 +95,16 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Pre-registered on-demand frontend state resource validation. The handler deliberately fails closed until executable first-party frontend code and its browser-backed probe are implemented."
+      "rationale": "Bounded Node 24.21.0 resource validation of the first-party Event Search frontend ES modules via frontend-runtime-probe.mjs (--mode resource --max-old-space-size=128). Excludes live browser paint/layout and fails closed if Node 24.21.0 is unavailable."
     },
     {
       "id": "PERF-DEEP-EVENT-INSPECTION-PROJECTION",
       "performance_target_id": "PERF-TGT-EVENT-INSPECTION-PROJECTION",
       "kind": "resource",
-      "handler_key": "builtin-event-inspection-preimplementation-v1",
+      "handler_key": "builtin-event-inspection-projection-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -106,14 +116,16 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Pre-registered on-demand resource validation for the future immutable Event inspection projection. The compiled handler fails closed while the boundary is preimplementation and cannot emit synthetic runtime evidence."
+      "rationale": "Bounded resource validation of the implemented Event Inspection projection using a standalone standard-library runtime probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes retrieval, parsing, and production SLOs."
     },
     {
       "id": "PERF-DEEP-EVENT-INSPECTION-PIVOT",
       "performance_target_id": "PERF-TGT-EVENT-INSPECTION-PIVOT",
       "kind": "resource",
-      "handler_key": "builtin-event-inspection-preimplementation-v1",
+      "handler_key": "builtin-event-inspection-pivot-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -125,14 +137,16 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Pre-registered on-demand resource validation for the future dialect-neutral PivotDraft transformation. The compiled handler fails closed while the boundary is preimplementation and cannot emit synthetic runtime evidence."
+      "rationale": "Bounded resource validation of the implemented dialect-neutral PivotDraft transformation using a standalone standard-library runtime probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes search execution and production SLOs."
     },
     {
       "id": "PERF-DEEP-HUNT-MANAGEMENT-PROJECTION",
       "performance_target_id": "PERF-TGT-HUNT-MANAGEMENT-PROJECTION",
       "kind": "resource",
-      "handler_key": "builtin-hunt-management-preimplementation-v1",
+      "handler_key": "builtin-hunt-management-projection-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -144,14 +158,16 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Pre-registered on-demand resource validation for the future immutable Hunt workspace projection. The compiled handler fails closed while hunt-management-runtime is preimplementation and cannot emit synthetic runtime evidence."
+      "rationale": "Bounded resource validation of the implemented Hunt Management workspace projection using a standalone standard-library runtime probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes retrieval, persistence, and production SLOs."
     },
     {
       "id": "PERF-DEEP-SAVED-QUERY-ASSETS-PROJECTION",
       "performance_target_id": "PERF-TGT-SAVED-QUERY-ASSETS-PROJECTION",
       "kind": "resource",
-      "handler_key": "builtin-saved-query-assets-projection-preimplementation-v1",
+      "handler_key": "builtin-saved-query-assets-projection-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -163,14 +179,16 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Pre-registered on-demand resource validation for the future immutable Saved Query Asset compatibility projection. The compiled handler fails closed while saved-query-assets-runtime projection is preimplementation and cannot emit synthetic runtime evidence."
+      "rationale": "Bounded resource validation of the implemented Saved Query Asset compatibility projection using a standalone standard-library runtime probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes retrieval, persistence, and production SLOs."
     },
     {
       "id": "PERF-DEEP-SAVED-QUERY-ASSETS-HANDOFF",
       "performance_target_id": "PERF-TGT-SAVED-QUERY-ASSETS-HANDOFF",
       "kind": "resource",
-      "handler_key": "builtin-saved-query-assets-handoff-preimplementation-v1",
+      "handler_key": "builtin-saved-query-assets-handoff-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -182,7 +200,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Pre-registered on-demand resource validation for the future immutable Event Search handoff draft. The compiled handler fails closed while saved-query-assets-runtime handoff is preimplementation and cannot emit synthetic runtime evidence."
+      "rationale": "Bounded resource validation of the implemented Saved Query Asset Event Search handoff draft using a standalone standard-library runtime probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes search execution and production SLOs."
     },
     {
       "id": "PERF-DEEP-CASE-QUEUE-PROJECTION",
@@ -190,6 +208,8 @@
       "kind": "resource",
       "handler_key": "builtin-case-queue-projection-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -201,7 +221,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Executable on-demand resource measurement of bounded Case Queue behavior using the Go runtime probe and synthetic authorized input. No provider, final UI, or production SLO claim."
+      "rationale": "Executable resource measurement of bounded Case Queue behavior using the Go runtime probe and synthetic authorized input. No provider, final UI, or production SLO claim."
     },
     {
       "id": "PERF-DEEP-CASE-QUEUE-SAVED-VIEW",
@@ -209,6 +229,8 @@
       "kind": "resource",
       "handler_key": "builtin-case-queue-saved-view-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -220,7 +242,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Executable on-demand resource measurement of bounded Case Queue behavior using the Go runtime probe and synthetic authorized input. No provider, final UI, or production SLO claim."
+      "rationale": "Executable resource measurement of bounded Case Queue behavior using the Go runtime probe and synthetic authorized input. No provider, final UI, or production SLO claim."
     },
     {
       "id": "PERF-DEEP-CASE-QUEUE-HANDOFF",
@@ -228,6 +250,8 @@
       "kind": "resource",
       "handler_key": "builtin-case-queue-handoff-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -239,7 +263,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Executable on-demand resource measurement of bounded Case Queue behavior using the Go runtime probe and synthetic authorized input. No provider, final UI, or production SLO claim."
+      "rationale": "Executable resource measurement of bounded Case Queue behavior using the Go runtime probe and synthetic authorized input. No provider, final UI, or production SLO claim."
     },
     {
       "id": "PERF-DEEP-INV-TIMELINE-PROJECTION",
@@ -247,6 +271,8 @@
       "kind": "resource",
       "handler_key": "builtin-investigation-timeline-projection-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -258,14 +284,16 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 1000,
-      "rationale": "Executable on-demand sampled Go heap and allocations for 5000 synthetic authorized entries, 1000 iterations under 128MiB Go heap limit; not peak RSS, network/provider cost or production SLO."
+      "rationale": "Executable sampled Go heap and allocations for 5000 synthetic authorized entries, 1000 iterations under 128MiB Go heap limit; not peak RSS, network/provider cost or production SLO."
     },
     {
       "id": "PERF-DEEP-INV-TIMELINE-NAVIGATION",
       "performance_target_id": "PERF-TGT-INV-TIMELINE-NAVIGATION",
       "kind": "resource",
-      "handler_key": "builtin-investigation-timeline-navigation-preimplementation-v1",
+      "handler_key": "builtin-investigation-timeline-navigation-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -277,7 +305,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 10000,
-      "rationale": "Preimplementation on-demand resource gate; cannot pass or emit a measurement before a real tested synthetic Timeline workload exists."
+      "rationale": "Executable sampled Go heap and allocations for the CaseSourceNavigationHTTPHandler using NewMemoryCaseTimelineHTTPHandlers, 10000 iterations under 128MiB Go heap limit; excludes network transport, persistence, and production SLO."
     },
     {
       "id": "PERF-DEEP-COMMAND-WORK-QUEUE-PROJECTION",
@@ -285,6 +313,8 @@
       "kind": "resource",
       "handler_key": "builtin-command-work-queue-projection-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -296,7 +326,7 @@
       "memory_limit_mib": 128,
       "concurrency": 1,
       "iterations": 1000,
-      "rationale": "Executable on-demand heap/allocation sample of the actual bounded first-party Command Incident/Task projection using its own Go probe. No live host ACL provider, Shared Saved View engine or production latency/memory SLO is claimed."
+      "rationale": "Executable heap/allocation sample of the actual bounded first-party Command Incident/Task projection using its own Go probe. No live host ACL provider, Shared Saved View engine or production latency/memory SLO is claimed."
     },
     {
       "id": "PERF-DEEP-COMMAND-INVESTIGATE-HOST",
@@ -304,6 +334,8 @@
       "kind": "resource",
       "handler_key": "builtin-command-investigate-routing-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -315,7 +347,7 @@
       "memory_limit_mib": 512,
       "concurrency": 1,
       "iterations": 250,
-      "rationale": "Bounded Go 1.26.10 standard-library benchmark of the actual already-authorized host's in-process two-route dispatch. Fresh subprocess enforces a Go heap GOMEMLIMIT hint, reports its observed peak Go heap, total allocation bytes and real route operations. Excludes code compilation from benchmark samples, owner/IAM/provider latency, TLS, network and production SLO; memory hint is a soft Go runtime limit and the observed peak is separately validated."
+      "rationale": "Bounded Go 1.26.11 standard-library benchmark of the actual already-authorized host's in-process two-route dispatch. Fresh subprocess enforces a Go heap GOMEMLIMIT hint, reports its observed peak Go heap, total allocation bytes and real route operations. Excludes code compilation from benchmark samples, owner/IAM/provider latency, TLS, network and production SLO; memory hint is a soft Go runtime limit and the observed peak is separately validated."
     },
     {
       "id": "PERF-DEEP-EVENT-INSPECTION-HOST",
@@ -323,6 +355,8 @@
       "kind": "resource",
       "handler_key": "builtin-event-inspection-host-http-v1",
       "stages": [
+        "nightly",
+        "release",
         "on-demand"
       ],
       "trigger_paths": [
@@ -333,7 +367,49 @@
       "memory_limit_mib": 256,
       "concurrency": 1,
       "iterations": 100,
-      "rationale": "On-demand actual first-party local httptest HTTP benchmark; measured allocations B/op, calls per second and ns/op under synthetic authorized Search/Telemetry stubs. No peak-heap evidence is provided by go test -benchmem and no peak-heap or network/production SLO claim is made."
+      "rationale": "Actual first-party local httptest HTTP benchmark; measured allocations B/op, calls per second and ns/op under synthetic authorized Search/Telemetry stubs. No peak-heap evidence is provided by go test -benchmem and no peak-heap or network/production SLO claim is made."
+    },
+    {
+      "id": "PERF-DEEP-STUDIO-CATALOG-BROWSE",
+      "performance_target_id": "PERF-TGT-STUDIO-CATALOG-BROWSE",
+      "kind": "resource",
+      "handler_key": "builtin-studio-catalog-browse-v1",
+      "stages": [
+        "nightly",
+        "release",
+        "on-demand"
+      ],
+      "trigger_paths": [
+        "product-runtime/studio-catalog/**",
+        "tools/cmdr-dev/studio_catalog_performance.go"
+      ],
+      "duration_seconds": 0,
+      "timeout_seconds": 30,
+      "memory_limit_mib": 128,
+      "concurrency": 1,
+      "iterations": 10000,
+      "rationale": "Bounded resource validation of the implemented Studio Catalog Browse projection over 25 synthetic tenant-scoped assets using a standalone standard-library probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes durable storage and production SLOs."
+    },
+    {
+      "id": "PERF-DEEP-CASE-SEARCH-WORKBENCH",
+      "performance_target_id": "PERF-TGT-CASE-SEARCH-WORKBENCH",
+      "kind": "resource",
+      "handler_key": "builtin-case-search-workbench-search-v1",
+      "stages": [
+        "nightly",
+        "release",
+        "on-demand"
+      ],
+      "trigger_paths": [
+        "product-runtime/case-search-workbench/**",
+        "tools/cmdr-dev/case_search_workbench_performance.go"
+      ],
+      "duration_seconds": 0,
+      "timeout_seconds": 120,
+      "memory_limit_mib": 128,
+      "concurrency": 1,
+      "iterations": 10,
+      "rationale": "Bounded resource validation of the implemented offline Case Search Workbench CLI binary over a synthetic MemoryTimelineData snapshot JSON fixture with GOMEMLIMIT enforced on the child Go runtime. Subprocess stdout emits only the authorized search receipt without peak-heap telemetry, so no synthetic heap number is fabricated."
     }
   ]
 }

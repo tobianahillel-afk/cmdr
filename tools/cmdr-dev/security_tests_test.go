@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -474,5 +475,109 @@ func TestGoTimelineSecurityNegativeTestsRequireModuleIdentity(t *testing.T) {
 	adapter.ModuleIdentity = "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline/impostor"
 	if err := runRuntimeNegativeTest(root, adapter, adapter.AuthorizationTestRegex, "authorization"); err == nil {
 		t.Fatal("wrong runtime module was allowed to supply security-test evidence")
+	}
+}
+
+func TestSecurityTestAuditEnforcesProductModuleBoundary(t *testing.T) {
+	moduleBoundary := ArchitectureBoundary{ID: "mod-x-runtime", Kind: "product-module", Roots: []string{"product-runtime/mod-x/**"}}
+	commit := "0123456789abcdef0123456789abcdef01234567"
+	evidence := RuntimeSecurityEvidence{
+		SchemaVersion:         1,
+		Status:                "measured",
+		SourceCommit:          commit,
+		GlobalCoveragePercent: ptrFloat(92),
+	}
+	if _, err := evaluateSecurityTestPolicy(
+		securityTestArchitecture(moduleBoundary), securityTestGates(true, true),
+		baseRuntimePolicy(), evidence, nil, commit,
+	); err == nil {
+		t.Fatal("expected unregistered product-module boundary to fail security policy evaluation")
+	}
+	scope := RuntimeSecurityScope{
+		BoundaryID:               "mod-x-runtime",
+		Owner:                    "security-platform",
+		SecurityCriticalPaths:    []string{"product-runtime/mod-x/**"},
+		AuthorizationRequired:    true,
+		AuthorizationRationale:   "module enforces auth",
+		TenantIsolationRequired:  true,
+		TenantIsolationRationale: "module enforces tenant isolation",
+	}
+	evidence.Scopes = []RuntimeSecurityEvidenceScope{{
+		BoundaryID:                    "mod-x-runtime",
+		ImplementationState:           "implemented",
+		ChangedSecurityCritical:       false,
+		AuthorizationNegativePassed:   ptrBool(true),
+		TenantIsolationNegativePassed: ptrBool(true),
+	}}
+	summary, err := evaluateSecurityTestPolicy(
+		securityTestArchitecture(moduleBoundary), securityTestGates(true, true),
+		baseRuntimePolicy(scope), evidence, []string{"engineering/testing/runtime-security-evidence.json"}, commit,
+	)
+	if err != nil {
+		t.Fatalf("expected registered product-module boundary to pass: %v", err)
+	}
+	if summary.RuntimeBoundaries != 1 || summary.RegisteredScopes != 1 {
+		t.Fatalf("unexpected product-module summary: %+v", summary)
+	}
+}
+
+func TestRunCommittedRuntimeSecurityEvidenceAudit_DetectsStaleSecurityGatesGo(t *testing.T) {
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...) // #nosec G204 -- fixed git command on test TempDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	root := seedSyntheticSecurityRepo(t)
+	gatesGoPath := filepath.Join(root, "tools", "cmdr-dev", "security_gates.go")
+	writeTextFixture(t, gatesGoPath, "package main\n")
+
+	runGit("-C", root, "init")
+	runGit("-C", root, "config", "user.name", "Test")
+	runGit("-C", root, "config", "user.email", "test@example.com")
+	runGit("-C", root, "add", ".")
+	runGit("-C", root, "commit", "-m", "baseline")
+	baseCommit := runGit("-C", root, "rev-parse", "HEAD")
+
+	writeJSONFixture(t, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), RuntimeSecurityEvidence{
+		SchemaVersion:         1,
+		Status:                "measured",
+		Reason:                "measured runtime security evidence",
+		SourceCommit:          baseCommit,
+		GlobalCoveragePercent: ptrFloat(92.0),
+		Scopes: []RuntimeSecurityEvidenceScope{
+			{
+				BoundaryID:                    "mod-a-runtime",
+				ImplementationState:           "implemented",
+				ChangedSecurityCritical:       false,
+				AuthorizationNegativePassed:   ptrBool(true),
+				TenantIsolationNegativePassed: ptrBool(true),
+			},
+			{
+				BoundaryID:                    "mod-b-runtime",
+				ImplementationState:           "implemented",
+				ChangedSecurityCritical:       false,
+				AuthorizationNegativePassed:   ptrBool(true),
+				TenantIsolationNegativePassed: ptrBool(true),
+			},
+		},
+	})
+	runGit("-C", root, "add", runtimeSecurityEvidencePath)
+	runGit("-C", root, "commit", "-m", "record baseline evidence")
+
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err != nil {
+		t.Fatalf("expected baseline evidence audit to pass before security_gates.go edit: %v", err)
+	}
+
+	writeTextFixture(t, gatesGoPath, "package main\n\n// modified after source_commit\n")
+	runGit("-C", root, "add", "tools/cmdr-dev/security_gates.go")
+	runGit("-C", root, "commit", "-m", "modify security_gates.go")
+
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected modifying tools/cmdr-dev/security_gates.go after source_commit to fail closed as stale, got: %v", err)
 	}
 }

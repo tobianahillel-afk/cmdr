@@ -1,0 +1,142 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-005A-OUTPUT",
+  "title": "Define CMDR Studio tool output, result and error contract (CAP-STD-005)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Implement and verify canonical Studio tool technical output projections, 8 deterministic execution states, exact Tool version and call provenance correlation, secret masking, and strict separation from Govern Result, Investigate Evidence/Finding, and auto-Incident promotion under CAP-STD-005.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-005"
+    ],
+    "requirements": [
+      "REQ-PROD-002",
+      "REQ-PROD-005",
+      "REQ-PROD-016",
+      "REQ-OBJ-009"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.studio.library.read",
+      "perm.studio.skill.read",
+      "perm.studio.workflow.read",
+      "perm.studio.automation-agent.read",
+      "perm.studio.agent-team.read",
+      "perm.cmdr-studio.version.read",
+      "perm.govern.result.read",
+      "perm.investigate.artifact.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/correlation-identifiers.md",
+      "cmdr-product-spec/17-implementation-contracts/object-reference-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/capability.md",
+      "cmdr-product-spec/05-domain-model/objects/version.md",
+      "cmdr-product-spec/05-domain-model/objects/skill.md",
+      "cmdr-product-spec/05-domain-model/objects/artifact.md",
+      "cmdr-product-spec/05-domain-model/objects/result.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-004A-INPUT"
+  ],
+  "allowed_paths": [
+    "engineering/implementation/**",
+    "engineering/state/**",
+    "product-runtime/studio-catalog/**",
+    "work/graph.json",
+    "work/lots/E10-STD-005*/**",
+    "tools/cmdr-dev/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "VERIFIED E10-STD-004A-INPUT tool input validation and secret masking contract in product-runtime/studio-catalog/",
+    "CAP-STD-005 canonical specification (cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md)",
+    "permission-catalog.md verified permissions and error/correlation/object-reference contracts"
+  ],
+  "outputs": [
+    "Tool output contract, 8-state technical execution outcome, warning/error, and provenance correlation models and validators in product-runtime/studio-catalog/tool_output.go",
+    "Automated unit and adversarial test suites in product-runtime/studio-catalog/tool_output_test.go and product-runtime/studio-catalog/tool_output_adversarial_challenge_test.go",
+    "HANDOFF.json schema v2 and verification evidence"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only (0 bytes diff vs 82e630fce3a7f6236e03709116eca6dd0a1acd40)",
+    "zero third-party runtime dependencies (Go standard library only)",
+    "strict tenant isolation with uniform 404 anti-oracle protection",
+    "technical tool output never auto-promotes to Govern Result, Investigate Evidence/Finding, or Command Incident",
+    "exact pinned Tool version and non-empty call provenance correlation_id are mandatory; missing correlation fails explicitly",
+    "deterministic 8 functional execution states (complete, partial, warning, failed, timeout, unsupported, permission-blocked, runtime-unavailable) preserve valid partial output and correlation on partial/warning",
+    "opaque secret reference masking prevents credential leakage in outputs, warnings, and error messages",
+    "deterministic output validation and error explanation execute without AI dependency",
+    "all 5 execution verbs remain permanently blocked with 400 execution-blocked (REQ-PROD-006)"
+  ],
+  "security_properties": [
+    "fail-closed tenant scoping and server-side pre-authorization for tool output/provenance inspection",
+    "zero raw credential or secret leakage in technical outputs, warnings, errors, or provenance metadata",
+    "strict non-promotion boundary preventing technical output from forging Govern Result or Investigate Evidence/Finding"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev doctor passes with healthy=true",
+    "cmdr-dev validate-manifests passes 100%",
+    "cmdr-dev complexity-audit passes with readiness_violations=0",
+    "cmdr-dev architecture-audit passes",
+    "go test -count=1 ./... in product-runtime/studio-catalog passes 100% with statement coverage >= 80%"
+  ],
+  "performance_budget": {
+    "applicable": true,
+    "rationale": "Tool output contract validation and technical outcome projection must execute in under 5ms in-memory",
+    "metrics": [
+      "p95_validate_output_contract_latency < 5ms",
+      "p95_evaluate_technical_outcome_latency < 5ms",
+      "memory_allocation < 512KB per evaluation"
+    ]
+  },
+  "migration": {
+    "required": false,
+    "rationale": "In-memory domain model projection; no database migration required",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert git commit",
+    "verification": [
+      "git diff clean",
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-ARCHITECTURE",
+    "CHK-COMPLEXITY"
+  ],
+  "definition_of_ready": [
+    "E10-STD-004A-INPUT is ACCEPTED",
+    "cmdr-dev doctor passes",
+    "cmdr-product-spec/** 0 diff verified",
+    "Baseline certification mainline health gate passed"
+  ],
+  "definition_of_done": [
+    "Tool output contract, 8 execution states, provenance correlation, and non-promotion guards implemented in product-runtime/studio-catalog/tool_output.go",
+    "100% test pass rate (unit + adversarial) with coverage >= 80% on tool output components",
+    "HANDOFF.json authored with factual test/SHA proofs",
+    "work/graph.json updated and cmdr-dev doctor green"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 4,
+    "estimated_net_loc": 380,
+    "production_files": 2,
+    "net_production_loc": 280,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

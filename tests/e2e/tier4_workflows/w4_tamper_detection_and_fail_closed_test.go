@@ -643,7 +643,12 @@ func TestT4_04_TamperDetectionAndFailClosed(t *testing.T) {
 		if !strings.Contains(joinedErrs, "Node unit tests failed") {
 			t.Fatalf("T4.04 Vector 9 FAIL: expected 'Node unit tests failed' in code errors, got: %s", joinedErrs)
 		}
-		assertOtherDimensionsHealthy(t, report, "code")
+		for _, dimName := range []string{"git", "traceability", "operational_quality"} {
+			dim, ok := report.Dimensions[dimName]
+			if !ok || !dim.Passed || dim.Status != "PASS" {
+				t.Fatalf("T4.04 Vector 9 FAIL: expected non-target dimension %q to remain PASS, got %+v", dimName, dim)
+			}
+		}
 		t.Logf("T4.04 Vector 9 PASS: code failed closed on failing Node runtime test (exit=%d)", gateRes.ExitCode)
 	})
 
@@ -767,7 +772,12 @@ func TestT4_04_TamperDetectionAndFailClosed(t *testing.T) {
 		if !strings.Contains(joinedErrs, "product-runtime/work-queue/nested") {
 			t.Fatalf("T4.04 Vector 11 FAIL: expected 'product-runtime/work-queue/nested' in code errors, got: %s", joinedErrs)
 		}
-		assertOtherDimensionsHealthy(t, report, "code")
+		for _, dimName := range []string{"git", "traceability", "operational_quality"} {
+			dim, ok := report.Dimensions[dimName]
+			if !ok || !dim.Passed || dim.Status != "PASS" {
+				t.Fatalf("T4.04 Vector 11 FAIL: expected non-target dimension %q to remain PASS, got %+v", dimName, dim)
+			}
+		}
 		t.Logf("T4.04 Vector 11 PASS: code failed closed on nested go.mod failing test (exit=%d)", gateRes.ExitCode)
 	})
 }

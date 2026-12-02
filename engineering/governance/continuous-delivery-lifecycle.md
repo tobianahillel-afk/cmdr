@@ -36,7 +36,7 @@
 ```
 
 ### Phase 1 — SELECT (Sélection et Cadrage)
-- Consulter le graphe de travail (`work/graph.json`), l'état consolidé (`engineering/state/current.json`) et l'algorithme d'ordonnancement canonique `reuse-first-v1` (`tools/cmdr-dev implementation-wave`).
+- Consulter le graphe de travail (`work/graph.json`), l'état consolidé (`engineering/state/current.json`) et l'algorithme d'ordonnancement canonique `multi-dimensional-v1` (`tools/cmdr-dev implementation-wave`).
 - Identifier la prochaine capacité admissible selon la priorité produit, la valeur métier, le déblocage des dépendances et l'absence de blocage décisionnel.
 - Formuler les exigences canoniques (`REQ-*`), contrats applicables et critères d'acceptation.
 
@@ -72,7 +72,7 @@
 ### Phase 7 — MERGE (Fusion Contrôlée sur Main)
 - Vérifier que tous les statuts requis sont au vert (`pass`).
 - Résoudre toute discussion ou remarque de revue active via l'API GitHub (`resolveReviewThread`).
-- Exécuter la fusion squash sur `main` via `gh pr merge <number> --squash --delete-branch --admin` (ou équivalent GitHub API).
+- Exécuter la fusion squash sur `main` via `gh pr merge <number> --squash --delete-branch` (ou équivalent GitHub API, sans contournement administrateur).
 
 ### Phase 8 — POST-MERGE VERIFY (Vérification Post-Fusion & Health Gate)
 - Basculer sur `main` local et synchroniser : `git checkout main && git pull`.
@@ -87,7 +87,7 @@
 
 ### Phase 10 — NEXT (Traçabilité et Transition)
 - Mettre à jour les registres d'ingénierie :
-  - `work/reconciliation/prs.json` et `work/reconciliation/PR_CLOSURE_REGISTER.md`.
+  - `work/reconciliation/prs.json` et `work/reconciliation/PR_CLOSURE_REGISTER.md` (causalité squash mono-PR : la PR `#N` ne pouvant embarquer son propre SHA squash post-merge sans enfreindre `GitCommitExistsInDir`, elle réconcilie `#(N-1)` dans le dépôt et le SHA post-merge de `#N` est consigné dans le verdict de certification / la réconciliation suivante).
   - `engineering/implementation/ledger.json` (enregistrement de la preuve formelle).
-  - `work/graph.json` (mise à jour du statut du nœud vers `VERIFIED` ou `ACCEPTED`).
+  - `work/graph.json` (mise à jour du statut du nœud vers `ACCEPTED`).
 - Sélectionner la capacité suivante et boucler le cycle.

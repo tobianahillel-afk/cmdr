@@ -31,7 +31,7 @@ concurrency:
 jobs:
   policy:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,8 +58,19 @@ jobs:
           kernel="$GITHUB_WORKSPACE/.cmdr-dev-deep-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'rm -f "$kernel"' EXIT
           go build -o "$kernel" .
-          args=(deep-security-audit --root ../.. --stage "$stage" --json)
+          args=(deep-security-audit --root ../.. --stage "$stage" --execute --json)
           if [[ -n "$CMDR_REQUESTED_GATE" ]]; then
             args+=(--requested-gate "$CMDR_REQUESTED_GATE")
           fi
-          "$kernel" "${args[@]}"
+          "$kernel" "${args[@]}" | tee "$GITHUB_WORKSPACE/deep-security-summary.json"
+          jq -e '.selected_targets > 0 and .validated_evidence == .selected_targets and .deferred_gates == 0' "$GITHUB_WORKSPACE/deep-security-summary.json"
+
+      - name: Upload deep security evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deep-security-evidence-${{ github.run_id }}
+          path: |
+            engineering/testing/deep-security-evidence/*.json
+            deep-security-summary.json
+          if-no-files-found: warn

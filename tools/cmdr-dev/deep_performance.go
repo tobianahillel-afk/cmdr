@@ -83,6 +83,8 @@ type DeepPerformanceAuditSummary struct {
 	SourceSHA           string                  `json:"source_sha"`
 	RuntimeBoundaries   int                     `json:"runtime_boundaries"`
 	RegisteredTargets   int                     `json:"registered_targets"`
+	TargetGroup         int                     `json:"target_group,omitempty"`
+	TotalTargetGroups   int                     `json:"total_target_groups,omitempty"`
 	SelectedTargets     int                     `json:"selected_targets"`
 	ExecutedTargets     int                     `json:"executed_targets"`
 	RiskSensitiveChange bool                    `json:"risk_sensitive_change"`
@@ -104,26 +106,33 @@ var knownDeepPerformanceStages = map[string]bool{
 }
 
 var knownDeepPerformanceHandlerKeys = map[string]bool{
-	"builtin-cmdr-dev-deep-metadata-v1":                              true,
-	"builtin-pilot-context-projection-v1":                            true,
-	"builtin-event-search-validation-v1":                             true,
-	"builtin-event-search-orchestration-v1":                          true,
-	"builtin-event-search-frontend-state-v1":                         true,
-	"builtin-event-inspection-preimplementation-v1":                  true,
-	"builtin-event-inspection-host-http-v1":                          true,
-	"builtin-hunt-management-preimplementation-v1":                   true,
-	"builtin-saved-query-assets-projection-preimplementation-v1":     true,
-	"builtin-saved-query-assets-handoff-preimplementation-v1":        true,
-	"builtin-case-queue-projection-v1":                               true,
-	"builtin-command-work-queue-projection-v1":                       true,
-	"builtin-command-investigate-routing-v1":                         true,
-	"builtin-case-queue-saved-view-v1":                               true,
-	"builtin-case-queue-handoff-v1":                                  true,
-	"builtin-investigation-timeline-projection-v1":                   true,
-	"builtin-investigation-timeline-navigation-preimplementation-v1": true,
+	"builtin-cmdr-dev-deep-metadata-v1":            true,
+	"builtin-pilot-context-projection-v1":          true,
+	"builtin-event-search-validation-v1":           true,
+	"builtin-event-search-orchestration-v1":        true,
+	"builtin-event-search-frontend-state-v1":       true,
+	"builtin-event-inspection-projection-v1":       true,
+	"builtin-event-inspection-pivot-v1":            true,
+	"builtin-event-inspection-host-http-v1":        true,
+	"builtin-hunt-management-projection-v1":        true,
+	"builtin-saved-query-assets-projection-v1":     true,
+	"builtin-saved-query-assets-handoff-v1":        true,
+	"builtin-case-queue-projection-v1":             true,
+	"builtin-command-work-queue-projection-v1":     true,
+	"builtin-command-investigate-routing-v1":       true,
+	"builtin-case-queue-saved-view-v1":             true,
+	"builtin-case-queue-handoff-v1":                true,
+	"builtin-investigation-timeline-projection-v1": true,
+	"builtin-investigation-timeline-navigation-v1": true,
+	"builtin-studio-catalog-browse-v1":             true,
+	"builtin-case-search-workbench-search-v1":      true,
 }
 
 func runDeepPerformanceAudit(root, stage, changesFile, requestedTarget string) (DeepPerformanceAuditSummary, error) {
+	return runDeepPerformanceAuditWithGroup(root, stage, changesFile, requestedTarget, 0)
+}
+
+func runDeepPerformanceAuditWithGroup(root, stage, changesFile, requestedTarget string, targetGroup int) (DeepPerformanceAuditSummary, error) {
 	_, registry, architecture, err := loadValidatedPerformanceConfiguration(root)
 	if err != nil {
 		return DeepPerformanceAuditSummary{}, err
@@ -138,6 +147,15 @@ func runDeepPerformanceAudit(root, stage, changesFile, requestedTarget string) (
 	if stage != "pr" && !knownDeepPerformanceStages[stage] {
 		return DeepPerformanceAuditSummary{}, fmt.Errorf("unknown deep performance stage %q", stage)
 	}
+	if targetGroup < 0 {
+		return DeepPerformanceAuditSummary{}, fmt.Errorf("deep performance target-group %d must be >= 1", targetGroup)
+	}
+	if targetGroup > 0 && stage == "pr" {
+		return DeepPerformanceAuditSummary{}, fmt.Errorf("deep performance target-group is not allowed for pr stage")
+	}
+	if targetGroup > 0 && strings.TrimSpace(requestedTarget) != "" {
+		return DeepPerformanceAuditSummary{}, fmt.Errorf("deep performance target-group cannot be combined with requested-performance-target")
+	}
 
 	sourceSHA, err := currentSourceCommit(root)
 	if err != nil {
@@ -149,7 +167,7 @@ func runDeepPerformanceAudit(root, stage, changesFile, requestedTarget string) (
 		RegisteredTargets: len(policy.Targets),
 	}
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			summary.RuntimeBoundaries++
 		}
 	}
@@ -178,15 +196,27 @@ func runDeepPerformanceAudit(root, stage, changesFile, requestedTarget string) (
 	if err != nil {
 		return summary, err
 	}
-	summary.SelectedTargets = len(selected)
 	if len(policy.Targets) == 0 && summary.RuntimeBoundaries == 0 {
 		summary.Status = "not-applicable"
 		return summary, nil
 	}
 	if len(selected) == 0 {
+		if targetGroup > 0 {
+			return summary, fmt.Errorf("deep performance target-group %d has no targets for stage %s", targetGroup, stage)
+		}
 		summary.Status = "not-selected"
 		return summary, nil
 	}
+	if targetGroup > 0 {
+		totalGroups := (len(selected) + policy.Caps.MaxTargetsPerRun - 1) / policy.Caps.MaxTargetsPerRun
+		selected, err = selectDeepPerformanceTargetGroup(selected, policy.Caps.MaxTargetsPerRun, targetGroup)
+		if err != nil {
+			return summary, err
+		}
+		summary.TargetGroup = targetGroup
+		summary.TotalTargetGroups = totalGroups
+	}
+	summary.SelectedTargets = len(selected)
 	if len(selected) > policy.Caps.MaxTargetsPerRun {
 		return summary, fmt.Errorf("deep performance selected %d targets, exceeding cap %d", len(selected), policy.Caps.MaxTargetsPerRun)
 	}
@@ -241,7 +271,7 @@ func validateDeepPerformancePolicy(policy DeepPerformancePolicy, registry Perfor
 	}
 	runtimeBoundaries := map[string]bool{}
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtimeBoundaries[boundary.ID] = true
 		}
 	}
@@ -345,6 +375,28 @@ func selectDeepPerformanceTargets(policy DeepPerformancePolicy, stage, requested
 	}
 	sort.Slice(selected, func(i, j int) bool { return selected[i].ID < selected[j].ID })
 	return selected, nil
+}
+
+func selectDeepPerformanceTargetGroup(selected []DeepPerformanceTarget, maxTargetsPerRun, targetGroup int) ([]DeepPerformanceTarget, error) {
+	if maxTargetsPerRun < 1 {
+		return nil, fmt.Errorf("invalid max targets per run %d", maxTargetsPerRun)
+	}
+	if targetGroup < 1 {
+		return nil, fmt.Errorf("deep performance target-group %d must be >= 1", targetGroup)
+	}
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("deep performance target-group %d has no targets", targetGroup)
+	}
+	totalGroups := (len(selected) + maxTargetsPerRun - 1) / maxTargetsPerRun
+	start := (targetGroup - 1) * maxTargetsPerRun
+	if start >= len(selected) {
+		return nil, fmt.Errorf("deep performance target-group %d out of range (1..%d for %d targets)", targetGroup, totalGroups, len(selected))
+	}
+	end := start + maxTargetsPerRun
+	if end > len(selected) {
+		end = len(selected)
+	}
+	return append([]DeepPerformanceTarget(nil), selected[start:end]...), nil
 }
 
 func deepPerformanceSensitiveChange(changed []string, policy DeepPerformancePolicy) bool {
@@ -499,23 +551,150 @@ func runDeepPerformanceHandler(ctx context.Context, root string, target DeepPerf
 		result.ThroughputOpsPerSec = float64(observation.Operations) / (float64(observation.ElapsedNS) / float64(time.Second))
 		return result, nil
 	}
-	if target.HandlerKey == "builtin-investigation-timeline-navigation-preimplementation-v1" {
-		return DeepPerformanceObservation{}, fmt.Errorf("Investigation Timeline navigation deep benchmark remains preimplementation")
+	if target.HandlerKey == "builtin-investigation-timeline-navigation-v1" {
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		probe, cleanup, err := prepareTimelineNavigationProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runResource(ctx, target.Iterations, target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		return observation, nil
 	}
-	if target.HandlerKey == "builtin-saved-query-assets-projection-preimplementation-v1" {
-		return DeepPerformanceObservation{}, fmt.Errorf("saved-query-assets projection deep performance target is preimplementation; implement E10-INV-006B-RUNTIME before executable measurement")
+	if target.HandlerKey == "builtin-saved-query-assets-projection-v1" ||
+		target.HandlerKey == "builtin-saved-query-assets-handoff-v1" {
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		operation := "projection"
+		if target.HandlerKey == "builtin-saved-query-assets-handoff-v1" {
+			operation = "handoff"
+		}
+		probe, cleanup, err := prepareSavedQueryAssetsProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runResource(ctx, target.Iterations, operation, target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		return observation, nil
 	}
-	if target.HandlerKey == "builtin-saved-query-assets-handoff-preimplementation-v1" {
-		return DeepPerformanceObservation{}, fmt.Errorf("saved-query-assets handoff deep performance target is preimplementation; implement E10-INV-006C-HANDOFF before executable measurement")
+	if target.HandlerKey == "builtin-hunt-management-projection-v1" {
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		probe, cleanup, err := prepareHuntManagementProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runResource(ctx, target.Iterations, target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		return observation, nil
 	}
-	if target.HandlerKey == "builtin-hunt-management-preimplementation-v1" {
-		return DeepPerformanceObservation{}, fmt.Errorf("hunt-management deep performance target is preimplementation; implement E10-INV-005B-RUNTIME before executable measurement")
-	}
-	if target.HandlerKey == "builtin-event-inspection-preimplementation-v1" {
-		return DeepPerformanceObservation{}, fmt.Errorf("event-inspection deep performance target is preimplementation; implement E10-INV-004B-RUNTIME before executable measurement")
+	if target.HandlerKey == "builtin-event-inspection-projection-v1" ||
+		target.HandlerKey == "builtin-event-inspection-pivot-v1" {
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		operation := "projection"
+		if target.HandlerKey == "builtin-event-inspection-pivot-v1" {
+			operation = "pivot"
+		}
+		probe, cleanup, err := prepareEventInspectionProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runResource(ctx, target.Iterations, operation, target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		return observation, nil
 	}
 	if target.HandlerKey == "builtin-event-search-frontend-state-v1" {
-		return DeepPerformanceObservation{}, fmt.Errorf("Event Search frontend deep performance target is preimplementation; executable browser-backed handler is required before measurement")
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		probe, cleanup, err := prepareEventSearchFrontendProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runContext(ctx, target.Iterations, "resource", target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		result := DeepPerformanceObservation{
+			DurationMS:           observation.ElapsedNS / int64(time.Millisecond),
+			PeakHeapBytes:        observation.PeakHeapBytes,
+			TotalAllocationBytes: observation.TotalAllocationBytes,
+			Operations:           int64(observation.Operations),
+		}
+		if observation.ElapsedNS > 0 {
+			result.ThroughputOpsPerSec = float64(observation.Operations) / (float64(observation.ElapsedNS) / float64(time.Second))
+		}
+		return result, nil
+	}
+	if target.HandlerKey == "builtin-studio-catalog-browse-v1" {
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		probe, cleanup, err := prepareStudioCatalogProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runResource(ctx, target.Iterations, target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		return observation, nil
+	}
+	if target.HandlerKey == "builtin-case-search-workbench-search-v1" {
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		probe, cleanup, err := prepareCaseSearchWorkbenchProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runResource(ctx, target.Iterations, target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		return observation, nil
 	}
 	if target.HandlerKey == "builtin-pilot-context-projection-v1" {
 		if err := ctx.Err(); err != nil {

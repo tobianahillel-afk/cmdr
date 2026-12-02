@@ -85,3 +85,26 @@ func TestNormalizeChangedPathsRejectsEscape(t *testing.T) {
 		t.Fatal("expected repository escape rejection")
 	}
 }
+
+func TestComputeImpactProductModuleIsHighRisk(t *testing.T) {
+	reg := impactTestRegistry()
+	reg.Boundaries = append(reg.Boundaries, ArchitectureBoundary{
+		ID:                      "studio-catalog-runtime",
+		Kind:                    "product-module",
+		Roots:                   []string{"product-runtime/studio-catalog/**"},
+		MutableByImplementation: true,
+		MayDependOn:             []string{"product-spec"},
+	})
+	report, err := computeImpact("E10-STD-001C-RUNTIME", []string{"product-runtime/studio-catalog/model.go"}, validManifestV2(), impactTestCatalog(), reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, domain := range []string{"architecture", "runtime-dependencies", "security"} {
+		if !containsString(report.RiskDomains, domain) {
+			t.Fatalf("expected domain %q for product-module change, got %#v", domain, report.RiskDomains)
+		}
+	}
+	if !report.HighRisk {
+		t.Fatalf("expected product-module change to be high risk: %#v", report)
+	}
+}

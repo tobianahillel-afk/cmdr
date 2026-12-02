@@ -4708,5 +4708,41 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Fail-closed Go replace target containment, product-module boundary edge enforcement, Node runtime test execution in health gate, and PR #237 register closure."
+  },
+  {
+    "pr_number": 239,
+    "title": "fix(health-gate): block go.work smuggling, enforce GOWORK=off, scan nested go.mod tests, and record PR #238",
+    "head_branch": "fix/m4-gowork-and-nested-gomod-gate",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Blocks go.work workspace smuggling, enforces GOWORK=off across Go and Node runtime runners, scans nested go.mod test suites in mainline-health-gate, adds tamper regression vectors, and records PR #238 reconciliation state; squash-merged at commit c779da455471ce30b156d69572d3738345d473b3.",
+    "commit": "c779da455471ce30b156d69572d3738345d473b3",
+    "files_introduced": [
+      "engineering/state/current.json",
+      "tests/e2e/tier4_workflows/w4_tamper_detection_and_fail_closed_test.go",
+      "tools/cmdr-dev/boundary_edges.go",
+      "tools/cmdr-dev/boundary_edges_test.go",
+      "tools/cmdr-dev/dependencies.go",
+      "tools/cmdr-dev/dependencies_test.go",
+      "tools/cmdr-dev/event_inspection_e2e.go",
+      "tools/cmdr-dev/event_inspection_host_performance.go",
+      "tools/cmdr-dev/event_search_e2e.go",
+      "tools/cmdr-dev/health_gate.go",
+      "tools/cmdr-dev/health_gate_test.go",
+      "tools/cmdr-dev/performance_benchmark.go",
+      "tools/cmdr-dev/performance_command_investigate_deep.go",
+      "tools/cmdr-dev/performance_timeline.go",
+      "tools/cmdr-dev/pilot_e2e.go",
+      "tools/cmdr-dev/runtime_security_node.go",
+      "tools/cmdr-dev/saved_query_assets_e2e.go",
+      "tools/cmdr-dev/security_static.go",
+      "tools/cmdr-dev/security_tests.go",
+      "tools/cmdr-dev/validation_run.go",
+      "tools/cmdr-dev/verified_toolchain_transition.go",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Fail-closed go.work blocking, GOWORK=off enforcement across Go/Node runners, nested go.mod coverage in health gate, and PR #238 register closure."
   }
 ]

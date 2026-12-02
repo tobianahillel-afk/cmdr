@@ -873,15 +873,26 @@ func seedSyntheticSecurityRepo(t *testing.T) string {
 		ChangedSecurityCriticalCoverageFloor: 90,
 		AuthorizationGateID:                  "SEC-AUTH-NEG-001",
 		TenantIsolationGateID:                "SEC-TENANT-ISO-001",
-		Scopes: []RuntimeSecurityScope{{
-			BoundaryID:               "mod-a-runtime",
-			Owner:                    "security-platform",
-			SecurityCriticalPaths:    []string{"product-runtime/mod-a/**"},
-			AuthorizationRequired:    true,
-			AuthorizationRationale:   "mod-a enforces auth",
-			TenantIsolationRequired:  true,
-			TenantIsolationRationale: "mod-a enforces tenant",
-		}},
+		Scopes: []RuntimeSecurityScope{
+			{
+				BoundaryID:               "mod-a-runtime",
+				Owner:                    "security-platform",
+				SecurityCriticalPaths:    []string{"product-runtime/mod-a/**"},
+				AuthorizationRequired:    true,
+				AuthorizationRationale:   "mod-a enforces auth",
+				TenantIsolationRequired:  true,
+				TenantIsolationRationale: "mod-a enforces tenant",
+			},
+			{
+				BoundaryID:               "mod-b-runtime",
+				Owner:                    "security-platform",
+				SecurityCriticalPaths:    []string{"product-runtime/mod-b/**"},
+				AuthorizationRequired:    true,
+				AuthorizationRationale:   "mod-b enforces auth",
+				TenantIsolationRequired:  true,
+				TenantIsolationRationale: "mod-b enforces tenant",
+			},
+		},
 	})
 
 	writeJSONFixture(t, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), RuntimeSecurityEvidence{
@@ -890,13 +901,22 @@ func seedSyntheticSecurityRepo(t *testing.T) string {
 		Reason:                "measured runtime security evidence",
 		SourceCommit:          "e4ea9a315cfa655520d1bc3e308ed9c45c326041",
 		GlobalCoveragePercent: ptrFloat(92.0),
-		Scopes: []RuntimeSecurityEvidenceScope{{
-			BoundaryID:                    "mod-a-runtime",
-			ImplementationState:           "implemented",
-			ChangedSecurityCritical:       false,
-			AuthorizationNegativePassed:   ptrBool(true),
-			TenantIsolationNegativePassed: ptrBool(true),
-		}},
+		Scopes: []RuntimeSecurityEvidenceScope{
+			{
+				BoundaryID:                    "mod-a-runtime",
+				ImplementationState:           "implemented",
+				ChangedSecurityCritical:       false,
+				AuthorizationNegativePassed:   ptrBool(true),
+				TenantIsolationNegativePassed: ptrBool(true),
+			},
+			{
+				BoundaryID:                    "mod-b-runtime",
+				ImplementationState:           "implemented",
+				ChangedSecurityCritical:       false,
+				AuthorizationNegativePassed:   ptrBool(true),
+				TenantIsolationNegativePassed: ptrBool(true),
+			},
+		},
 	})
 
 	return root
@@ -906,7 +926,7 @@ func TestRunCommittedRuntimeSecurityEvidenceAudit_MissingOrCorrupt(t *testing.T)
 	root := seedSyntheticSecurityRepo(t)
 	if summary, err := runCommittedRuntimeSecurityEvidenceAudit(root); err != nil {
 		t.Fatalf("expected clean synthetic repo to pass committed evidence audit, got: %v", err)
-	} else if summary.CoverageStatus != "measured" || summary.RegisteredScopes != 1 {
+	} else if summary.CoverageStatus != "measured" || summary.RegisteredScopes != 2 {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 
@@ -954,13 +974,22 @@ func TestEvaluateSecurityDimension_RejectsExternalDepAndBadSecurityEvidence(t *t
 		Reason:                "measured runtime security evidence",
 		SourceCommit:          headCommit,
 		GlobalCoveragePercent: ptrFloat(92.0),
-		Scopes: []RuntimeSecurityEvidenceScope{{
-			BoundaryID:                    "mod-a-runtime",
-			ImplementationState:           "implemented",
-			ChangedSecurityCritical:       false,
-			AuthorizationNegativePassed:   ptrBool(true),
-			TenantIsolationNegativePassed: ptrBool(true),
-		}},
+		Scopes: []RuntimeSecurityEvidenceScope{
+			{
+				BoundaryID:                    "mod-a-runtime",
+				ImplementationState:           "implemented",
+				ChangedSecurityCritical:       false,
+				AuthorizationNegativePassed:   ptrBool(true),
+				TenantIsolationNegativePassed: ptrBool(true),
+			},
+			{
+				BoundaryID:                    "mod-b-runtime",
+				ImplementationState:           "implemented",
+				ChangedSecurityCritical:       false,
+				AuthorizationNegativePassed:   ptrBool(true),
+				TenantIsolationNegativePassed: ptrBool(true),
+			},
+		},
 	}
 	writeJSONFixture(t, evPath, validEv)
 
@@ -1125,13 +1154,22 @@ func TestEvaluateSecurityDimension_RejectsReplacePathSmugglingAndProductModuleEd
 			Reason:                "measured runtime security evidence",
 			SourceCommit:          strings.TrimSpace(string(headBytes)),
 			GlobalCoveragePercent: ptrFloat(92.0),
-			Scopes: []RuntimeSecurityEvidenceScope{{
-				BoundaryID:                    "mod-a-runtime",
-				ImplementationState:           "implemented",
-				ChangedSecurityCritical:       false,
-				AuthorizationNegativePassed:   ptrBool(true),
-				TenantIsolationNegativePassed: ptrBool(true),
-			}},
+			Scopes: []RuntimeSecurityEvidenceScope{
+				{
+					BoundaryID:                    "mod-a-runtime",
+					ImplementationState:           "implemented",
+					ChangedSecurityCritical:       false,
+					AuthorizationNegativePassed:   ptrBool(true),
+					TenantIsolationNegativePassed: ptrBool(true),
+				},
+				{
+					BoundaryID:                    "mod-b-runtime",
+					ImplementationState:           "implemented",
+					ChangedSecurityCritical:       false,
+					AuthorizationNegativePassed:   ptrBool(true),
+					TenantIsolationNegativePassed: ptrBool(true),
+				},
+			},
 		})
 		return root
 	}
@@ -1266,4 +1304,113 @@ func TestDiscoverCodeNodeTestSuites_AndRunRepositoryNodeUnitTests(t *testing.T) 
 			t.Fatalf("expected dash-prefixed Node test filename rejection, got: %v", err)
 		}
 	})
+}
+
+func TestRunCommittedRuntimeSecurityEvidenceAudit_GitEquivalenceAndFailClosed(t *testing.T) {
+	runGit := func(t *testing.T, root string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...) // #nosec G204 -- fixed git command on test TempDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	writeEv := func(t *testing.T, root, commit string) {
+		t.Helper()
+		writeJSONFixture(t, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), RuntimeSecurityEvidence{
+			SchemaVersion:         1,
+			Status:                "measured",
+			Reason:                "measured runtime security evidence",
+			SourceCommit:          commit,
+			GlobalCoveragePercent: ptrFloat(92.0),
+			Scopes: []RuntimeSecurityEvidenceScope{
+				{
+					BoundaryID:                    "mod-a-runtime",
+					ImplementationState:           "implemented",
+					ChangedSecurityCritical:       false,
+					AuthorizationNegativePassed:   ptrBool(true),
+					TenantIsolationNegativePassed: ptrBool(true),
+				},
+				{
+					BoundaryID:                    "mod-b-runtime",
+					ImplementationState:           "implemented",
+					ChangedSecurityCritical:       false,
+					AuthorizationNegativePassed:   ptrBool(true),
+					TenantIsolationNegativePassed: ptrBool(true),
+				},
+			},
+		})
+	}
+
+	root := seedSyntheticSecurityRepo(t)
+	runGit(t, root, "init")
+	runGit(t, root, "config", "user.name", "Test")
+	runGit(t, root, "config", "user.email", "test@example.com")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "baseline")
+	baseCommit := runGit(t, root, "rev-parse", "HEAD")
+
+	// 1. Baseline commit + source_commit == HEAD -> PASS.
+	writeEv(t, root, baseCommit)
+	runGit(t, root, "add", runtimeSecurityEvidencePath)
+	runGit(t, root, "commit", "-m", "record baseline evidence")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err != nil {
+		t.Fatalf("expected source_commit ancestor with zero watched-path diff to pass: %v", err)
+	}
+
+	// 2. Commit touching non-watched file (claims.json) -> PASS.
+	writeTextFixture(t, filepath.Join(root, "engineering", "recovery", "claims.json"), "{}\n")
+	runGit(t, root, "add", "engineering/recovery/claims.json")
+	runGit(t, root, "commit", "-m", "non-watched claims update")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err != nil {
+		t.Fatalf("expected non-watched commit to preserve equivalence: %v", err)
+	}
+
+	// 3. Fake SHA -> FAIL.
+	writeEv(t, root, "ffffffffffffffffffffffffffffffffffffffff")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err == nil {
+		t.Fatal("expected fake source_commit SHA to fail closed")
+	}
+
+	// 4. Commit on sibling branch not ancestor of main HEAD -> FAIL.
+	runGit(t, root, "checkout", "--", runtimeSecurityEvidencePath)
+	runGit(t, root, "checkout", "-b", "sibling", baseCommit)
+	writeTextFixture(t, filepath.Join(root, "engineering", "recovery", "sibling.txt"), "sibling\n")
+	runGit(t, root, "add", "engineering/recovery/sibling.txt")
+	runGit(t, root, "commit", "-m", "sibling commit")
+	siblingCommit := runGit(t, root, "rev-parse", "HEAD")
+	runGit(t, root, "checkout", "-")
+	writeEv(t, root, siblingCommit)
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err == nil {
+		t.Fatal("expected non-ancestor sibling source_commit to fail closed")
+	}
+
+	// 5. Commit touching product-runtime/mod-a/mod.go after source_commit -> FAIL (stale).
+	writeEv(t, root, baseCommit)
+	writeTextFixture(t, filepath.Join(root, "product-runtime", "mod-a", "mod.go"), "package moda\n\nfunc Value() int { return 42 }\n")
+	runGit(t, root, "add", "product-runtime/mod-a/mod.go")
+	runGit(t, root, "commit", "-m", "modify runtime code")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected runtime code change to fail as stale, got: %v", err)
+	}
+
+	// 6. Commit touching engineering/security/runtime-security-policy.json after source_commit -> FAIL (stale).
+	afterCodeCommit := runGit(t, root, "rev-parse", "HEAD")
+	writeEv(t, root, afterCodeCommit)
+	runGit(t, root, "add", runtimeSecurityEvidencePath)
+	runGit(t, root, "commit", "-m", "refresh evidence after code change")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err != nil {
+		t.Fatalf("expected refreshed evidence to pass before policy edit: %v", err)
+	}
+	writeTextFixture(t, filepath.Join(root, filepath.FromSlash(runtimeSecurityPolicyPath)), strings.ReplaceAll(func() string {
+		b, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(runtimeSecurityPolicyPath)))
+		return string(b)
+	}(), "mod-b enforces tenant", "mod-b enforces strict tenant"))
+	runGit(t, root, "add", runtimeSecurityPolicyPath)
+	runGit(t, root, "commit", "-m", "modify runtime security policy")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(root); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected security policy change to fail as stale, got: %v", err)
+	}
 }

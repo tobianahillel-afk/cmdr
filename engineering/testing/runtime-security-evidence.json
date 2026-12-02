@@ -2,8 +2,8 @@
   "schema_version": 1,
   "status": "measured",
   "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
-  "source_commit": "e4ea9a315cfa655520d1bc3e308ed9c45c326041",
-  "global_coverage_percent": 88.5,
+  "source_commit": "632ac344a713c24c3c735e6a8763cdd1fa3b3789",
+  "global_coverage_percent": 89.64174454828661,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
@@ -87,6 +87,22 @@
     },
     {
       "boundary_id": "event-inspection-http-host-runtime",
+      "implementation_state": "implemented",
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
+      "authorization_negative_passed": true,
+      "tenant_isolation_negative_passed": true
+    },
+    {
+      "boundary_id": "studio-catalog-runtime",
+      "implementation_state": "implemented",
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
+      "authorization_negative_passed": true,
+      "tenant_isolation_negative_passed": true
+    },
+    {
+      "boundary_id": "case-search-workbench-runtime",
       "implementation_state": "implemented",
       "changed_security_critical": false,
       "changed_security_critical_coverage_percent": null,
