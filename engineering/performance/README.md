@@ -6,7 +6,7 @@ This directory is the machine-readable performance control plane for CMDR engine
 
 All 13 `product-runtime` and `product-module` boundaries defined in `engineering/architecture/boundaries.json` are covered by registered performance targets (`19` targets total in `performance-registry.json`, `19` compiled workloads in `benchmark-policy.json`, and `19` deep resource targets in `deep-performance-policy.json`).
 
-All 19 deep targets map to real executable handlers (no preimplementation stubs remain). Twelve `product-runtime` and `product-module` targets run standalone Go probes or compiled module binaries under Go `1.26.11`; `PERF-TGT-EVENT-SEARCH-FRONTEND-STATE` / `PERF-DEEP-EVENT-SEARCH-FRONTEND-STATE` executes the first-party ES-module probe (`engineering/performance/event-search/frontend-runtime-probe.mjs`) under Node `24.21.0`.
+All 19 deep targets map to real executable handlers (no preimplementation stubs remain). Eighteen Go targets across `12` Go `product-runtime` and `product-module` boundaries (`10` `product-runtime` + `2` `product-module`, `0` `engineering-control-plane` targets) run standalone Go probes or compiled module binaries under Go `1.26.11`; `PERF-TGT-EVENT-SEARCH-FRONTEND-STATE` / `PERF-DEEP-EVENT-SEARCH-FRONTEND-STATE` executes the first-party ES-module probe (`engineering/performance/event-search/frontend-runtime-probe.mjs`) under Node `24.21.0` (`19` targets across `13` boundaries total).
 
 `performance-registry-audit` continues to fail closed for any `product-runtime` or `product-module` boundary that lacks a registered target.
 

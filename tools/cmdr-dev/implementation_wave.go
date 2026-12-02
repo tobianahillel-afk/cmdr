@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -114,12 +116,57 @@ func evaluateWaveCandidateScore(record ImplementationReadinessRecord, implemente
 	return score
 }
 
+func loadExecutableGraphReadyCapabilities(root string, graph WorkGraph) (map[string]bool, error) {
+	index := make(map[string]WorkNode, len(graph.Nodes))
+	for _, node := range graph.Nodes {
+		index[node.ID] = node
+	}
+	caps := map[string]bool{}
+	for _, node := range graph.Nodes {
+		if node.Status != "READY" {
+			continue
+		}
+		ok, err := dependenciesSatisfied(node, index)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		manifestPath := filepath.Join("work", "lots", node.ID, "manifest.json")
+		header, err := decodeManifestHeader(root, manifestPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		if header.SchemaVersion != 2 {
+			continue
+		}
+		manifest, err := decodeWorkManifestV2(root, manifestPath)
+		if err != nil {
+			return nil, err
+		}
+		for _, capID := range manifest.ProductRefs.Capabilities {
+			if trimmed := strings.TrimSpace(capID); trimmed != "" {
+				caps[trimmed] = true
+			}
+		}
+	}
+	return caps, nil
+}
+
 func runImplementationWave(root string, state CurrentState, graph WorkGraph) (ImplementationWaveSelection, error) {
 	program, err := runImplementationReadiness(root, state, graph)
 	if err != nil {
 		return ImplementationWaveSelection{}, err
 	}
-	selection, err := selectImplementationWave(program)
+	graphReadyCaps, err := loadExecutableGraphReadyCapabilities(root, graph)
+	if err != nil {
+		return ImplementationWaveSelection{}, err
+	}
+	selection, err := selectImplementationWaveWithGraph(program, graphReadyCaps)
 	if err != nil {
 		return selection, err
 	}
@@ -154,6 +201,10 @@ func runImplementationWave(root string, state CurrentState, graph WorkGraph) (Im
 }
 
 func selectImplementationWave(program ImplementationReadinessProgram) (ImplementationWaveSelection, error) {
+	return selectImplementationWaveWithGraph(program, nil)
+}
+
+func selectImplementationWaveWithGraph(program ImplementationReadinessProgram, graphReadyCaps map[string]bool) (ImplementationWaveSelection, error) {
 	selection := ImplementationWaveSelection{
 		SchemaVersion:       1,
 		ProgramKind:         "bounded-implementation-wave",
@@ -197,6 +248,14 @@ func selectImplementationWave(program ImplementationReadinessProgram) (Implement
 	}
 
 	sort.Slice(scored, func(i, j int) bool {
+		// 0. Graph alignment: prioritize spec-READY capabilities backed by an executable READY lot
+		if len(graphReadyCaps) > 0 {
+			leftGraphReady := graphReadyCaps[scored[i].record.Capability]
+			rightGraphReady := graphReadyCaps[scored[j].record.Capability]
+			if leftGraphReady != rightGraphReady {
+				return leftGraphReady
+			}
+		}
 		// 1. Primary order: multi-dimensional total score (descending)
 		if scored[i].score.TotalScore != scored[j].score.TotalScore {
 			return scored[i].score.TotalScore > scored[j].score.TotalScore

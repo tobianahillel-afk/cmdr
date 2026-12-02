@@ -8,7 +8,7 @@ A performance target contains a `workload_key`, not an arbitrary shell command. 
 
 The registered targets cover:
 
-- `18` Go `1.26.11` targets across `engineering-control-plane` (`1` target) and `12` Go `product-runtime` / `product-module` boundaries (`17` targets);
+- `18` Go `1.26.11` targets across `12` Go `product-runtime` and `product-module` boundaries (`10` `product-runtime` + `2` `product-module`, `0` `engineering-control-plane` targets);
 - `1` Node `24.21.0` ES-module target (`event-search-frontend-state-update-v1` / `PERF-TGT-EVENT-SEARCH-FRONTEND-STATE`) executed via `engineering/performance/event-search/frontend-runtime-probe.mjs`.
 
 ## Measurement identity

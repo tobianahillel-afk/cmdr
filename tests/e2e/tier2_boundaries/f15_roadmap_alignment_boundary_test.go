@@ -2,6 +2,7 @@ package tier2_boundaries
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,23 +189,54 @@ func TestT2_F15_4_RoadmapAlignmentValidatorRejectsMissingSection(t *testing.T) {
 	t.Log("T2.F15.4 PASS: roadmap alignment validator strictly rejects documents missing required criteria sections")
 }
 
-// T2.F15.5: Roadmap alignment validator verifies CAP-STD-005 status is PLANNED (not IN_PROGRESS).
+// T2.F15.5: Roadmap alignment validator verifies CAP-STD-005 is READY (not IN_PROGRESS) with zero premature runtime code.
 func TestT2_F15_5_RoadmapAlignmentValidatorAssertsCAPSTD005Planned(t *testing.T) {
 	root, err := harness.RepoRoot()
 	if err != nil {
 		t.Fatalf("failed to locate repo root: %v", err)
 	}
 
-	// 1. Assert zero premature implementation files for CAP-STD-005 in product-runtime/studio-catalog/
-	prematureFile := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output.go")
-	if _, err := os.Stat(prematureFile); err == nil {
-		t.Fatalf("T2.F15.5 FAIL: found premature implementation file %s before stabilization certification", prematureFile)
+	// 1. Assert zero premature implementation/test/handoff files for CAP-STD-005
+	for _, rel := range []string{
+		filepath.Join("product-runtime", "studio-catalog", "tool_output.go"),
+		filepath.Join("product-runtime", "studio-catalog", "tool_output_test.go"),
+		filepath.Join("product-runtime", "studio-catalog", "tool_output_adversarial_challenge_test.go"),
+		filepath.Join("work", "lots", "E10-STD-005A-OUTPUT", "HANDOFF.json"),
+	} {
+		p := filepath.Join(root, rel)
+		if _, err := os.Stat(p); err == nil {
+			t.Fatalf("T2.F15.5 FAIL: found premature CAP-STD-005 file %s before implementation increment", p)
+		}
 	}
 
-	// 2. Assert zero premature test files for CAP-STD-005
-	prematureTestFile := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output_test.go")
-	if _, err := os.Stat(prematureTestFile); err == nil {
-		t.Fatalf("T2.F15.5 FAIL: found premature test file %s before stabilization certification", prematureTestFile)
+	// 2. Assert E10-STD-005A-OUTPUT is READY in work/graph.json and zero PLANNED units remain
+	graphRaw, err := os.ReadFile(filepath.Join(root, "work", "graph.json"))
+	if err != nil {
+		t.Fatalf("failed to read work/graph.json: %v", err)
+	}
+	var graph struct {
+		Nodes []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(graphRaw, &graph); err != nil {
+		t.Fatalf("failed to parse work/graph.json: %v", err)
+	}
+	foundReady := false
+	for _, n := range graph.Nodes {
+		if n.Status == "PLANNED" {
+			t.Fatalf("T2.F15.5 FAIL: unreconciled PLANNED node %s in work/graph.json", n.ID)
+		}
+		if n.ID == "E10-STD-005A-OUTPUT" {
+			if n.Status != "READY" {
+				t.Fatalf("T2.F15.5 FAIL: E10-STD-005A-OUTPUT status must be READY, got %s", n.Status)
+			}
+			foundReady = true
+		}
+	}
+	if !foundReady {
+		t.Fatal("T2.F15.5 FAIL: E10-STD-005A-OUTPUT READY node missing from work/graph.json")
 	}
 
 	// 3. Verify roadmap states explicit preparation without premature branching
@@ -218,5 +250,5 @@ func TestT2_F15_5_RoadmapAlignmentValidatorAssertsCAPSTD005Planned(t *testing.T)
 		t.Fatalf("T2.F15.5 FAIL: roadmap must explicitly defer next branch creation until authorization")
 	}
 
-	t.Log("T2.F15.5 PASS: CAP-STD-005 is strictly PLANNED; zero premature implementation code detected")
+	t.Log("T2.F15.5 PASS: CAP-STD-005 (E10-STD-005A-OUTPUT) is strictly READY with 0 PLANNED nodes and zero premature runtime code")
 }

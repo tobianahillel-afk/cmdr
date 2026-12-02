@@ -271,8 +271,8 @@ func TestT3_07_CodexRuntimeCoupling_F1_F10(t *testing.T) {
 }
 
 // TestT3_08_WaveRoadmapCoupling_F12_F15:
-// Asserts wave selector (F12) respects CAP-STD-005 roadmap constraints (F15) by
-// deferring uncertified execution.
+// Asserts wave selector (F12), current.json, work/graph.json, and CAP-STD-005 roadmap (F15)
+// align on E10-STD-005A-OUTPUT (CAP-STD-005) as READY with zero premature runtime implementation.
 func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -298,25 +298,88 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 		t.Fatalf("roadmap missing next action definition")
 	}
 
-	// 2. Invariant: zero premature runtime files for CAP-STD-005 in studio-catalog
-	prematurePath := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output.go")
-	if _, err := os.Stat(prematurePath); err == nil {
-		t.Fatalf("invariant violation: premature implementation file tool_output.go exists before wave certification")
+	// 2. Invariant: zero premature runtime files or HANDOFF.json for CAP-STD-005
+	for _, rel := range []string{
+		filepath.Join("product-runtime", "studio-catalog", "tool_output.go"),
+		filepath.Join("product-runtime", "studio-catalog", "tool_output_test.go"),
+		filepath.Join("work", "lots", "E10-STD-005A-OUTPUT", "HANDOFF.json"),
+	} {
+		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
+			t.Fatalf("invariant violation: premature CAP-STD-005 artifact %s exists before implementation increment", rel)
+		}
 	}
 
-	// 3. Execute cmdr-dev implementation-wave to verify no uncertified work is launched
+	// 3. Verify E10-STD-005A-OUTPUT manifest + READY graph status + current.json pointer
+	manifestPath := filepath.Join(root, "work", "lots", "E10-STD-005A-OUTPUT", "manifest.json")
+	if _, err := os.Stat(manifestPath); err != nil {
+		t.Fatalf("missing READY manifest %s: %v", manifestPath, err)
+	}
+
+	graphRaw, err := os.ReadFile(filepath.Join(root, "work", "graph.json"))
+	if err != nil {
+		t.Fatalf("failed to read work/graph.json: %v", err)
+	}
+	var graph struct {
+		Nodes []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(graphRaw, &graph); err != nil {
+		t.Fatalf("failed to parse work/graph.json: %v", err)
+	}
+	foundReady := false
+	for _, n := range graph.Nodes {
+		if n.ID == "E10-STD-005A-OUTPUT" {
+			if n.Status != "READY" {
+				t.Fatalf("expected E10-STD-005A-OUTPUT status READY, got %s", n.Status)
+			}
+			foundReady = true
+		}
+	}
+	if !foundReady {
+		t.Fatal("work/graph.json missing E10-STD-005A-OUTPUT")
+	}
+
+	stateRaw, err := os.ReadFile(filepath.Join(root, "engineering", "state", "current.json"))
+	if err != nil {
+		t.Fatalf("failed to read current.json: %v", err)
+	}
+	var state CurrentStateReport
+	if err := json.Unmarshal(stateRaw, &state); err != nil {
+		t.Fatalf("failed to parse current.json: %v", err)
+	}
+	if state.Execution.ActiveWorkUnit != "" {
+		t.Fatalf("expected empty active_work_unit on certified baseline, got %q", state.Execution.ActiveWorkUnit)
+	}
+	if state.Execution.PreferredNextUnit != "E10-STD-005A-OUTPUT" {
+		t.Fatalf("expected preferred_next_unit E10-STD-005A-OUTPUT, got %q", state.Execution.PreferredNextUnit)
+	}
+
+	// 4. Execute cmdr-dev implementation-wave and verify multi-dimensional-v1 aligns on CAP-STD-005
 	waveRes := harness.RunCmdrDev(ctx, "implementation-wave", "--json")
-	if waveRes.ExitCode == 0 {
-		var selection WaveSelectionReport
-		if err := harness.ParseJSON(waveRes.Stdout, &selection); err != nil {
-			t.Fatalf("failed to parse implementation-wave JSON output: %v\nStdout: %s", err, waveRes.Stdout)
-		}
-		if selection.Capability == "CAP-STD-005" {
-			t.Fatalf("wave selector unexpectedly selected CAP-STD-005 before mainline certification")
-		}
-	} else if waveRes.ExitCode != 1 && waveRes.ExitCode != 2 {
-		t.Fatalf("unexpected implementation-wave exit code %d: %s", waveRes.ExitCode, waveRes.Stderr)
+	if waveRes.ExitCode != 0 {
+		t.Fatalf("expected implementation-wave exit 0, got %d: %s", waveRes.ExitCode, waveRes.Stderr)
+	}
+	var selection struct {
+		WaveSelectionReport
+		PreferredFamily string `json:"preferred_family"`
+	}
+	if err := harness.ParseJSON(waveRes.Stdout, &selection); err != nil {
+		t.Fatalf("failed to parse implementation-wave JSON output: %v\nStdout: %s", err, waveRes.Stdout)
+	}
+	if selection.Status != "PASS" {
+		t.Fatalf("expected implementation-wave status PASS, got %q", selection.Status)
+	}
+	if selection.SelectionPolicy != "multi-dimensional-v1" {
+		t.Fatalf("expected selection_policy multi-dimensional-v1, got %q", selection.SelectionPolicy)
+	}
+	if selection.PreferredFamily != "CAP-STD" {
+		t.Fatalf("expected preferred_family CAP-STD, got %q", selection.PreferredFamily)
+	}
+	if selection.Capability != "CAP-STD-005" {
+		t.Fatalf("expected wave selector to align on READY CAP-STD-005, got %q", selection.Capability)
 	}
 
-	t.Log("T3.08 PASS: Wave selector respects CAP-STD-005 roadmap constraints; uncertified work deferred")
+	t.Log("T3.08 PASS: Wave selector (multi-dimensional-v1), work/graph.json, current.json, and roadmap align on READY CAP-STD-005 with zero premature runtime code")
 }

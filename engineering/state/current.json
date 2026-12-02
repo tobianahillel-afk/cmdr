@@ -18,8 +18,8 @@
   },
   "execution": {
     "active_work_unit": "",
-    "preferred_next_unit": "",
-    "selection_rule": "Milestone 6: Phase C PR cleanup and Phase D engineering governance restructuring complete. Baseline integrated on main at 25554bce12ad9e010f7131f491b0291c89739437 (PR #238); work graph aligned to Phase D taxonomy (185 ACCEPTED, 20 PLANNED, 0 READY). main is the single integration reference; subsequent tasks to be selected from roadmap, branched from main, and integrated sequentially."
+    "preferred_next_unit": "E10-STD-005A-OUTPUT",
+    "selection_rule": "Final Baseline Certification: PR #239 reconciled at c779da455471ce30b156d69572d3738345d473b3; work graph reconciled to 206 units (198 ACCEPTED, 6 DECOMPOSED, 1 IN_PROGRESS E10-SCALE-007, 1 READY E10-STD-005A-OUTPUT for CAP-STD-005, 0 PLANNED). Next unit E10-STD-005A-OUTPUT is READY under multi-dimensional-v1 with zero premature runtime implementation."
   },
   "reconciliation": {
     "required_on_resume": true,

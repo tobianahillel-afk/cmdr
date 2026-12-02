@@ -206,6 +206,9 @@ func TestT2_F12_4_WaveSelectorRejectsUnitWithUnacceptedPrerequisites(t *testing.
 				if id == "E10-PREREQ-PARENT" || id == "E10-PREREQ-CHILD" {
 					continue
 				}
+				if status, _ := m["status"].(string); status == "READY" {
+					m["status"] = "DEFERRED"
+				}
 			}
 			filtered = append(filtered, n)
 		}
@@ -288,6 +291,13 @@ func TestT2_F12_5_WaveSelectorEvaluatesTieBreakingDeterministically(t *testing.T
 	nodes, ok := doc["nodes"].([]interface{})
 	if !ok {
 		t.Fatalf("nodes missing from graph.json")
+	}
+	for _, n := range nodes {
+		if m, ok := n.(map[string]interface{}); ok {
+			if status, _ := m["status"].(string); status == "READY" {
+				m["status"] = "DEFERRED"
+			}
+		}
 	}
 	nodes = append(nodes,
 		map[string]interface{}{
