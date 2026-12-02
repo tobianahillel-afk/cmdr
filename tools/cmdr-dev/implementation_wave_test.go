@@ -324,3 +324,84 @@ func TestLoadExecutableGraphReadyCapabilitiesFiltersDependenciesAndNonReady(t *t
 		t.Fatalf("unexpected executable graph-ready capabilities: %#v", got)
 	}
 }
+
+func TestSelectImplementationWaveWithGraphTieBreaksEqualScoresAlphabetically(t *testing.T) {
+	cap007 := waveRecord("CAP-STD-007", "READY", "09-cmdr-studio/capabilities/cap-std-007.md")
+	cap007.Name = "Studio Tool Schema Projection"
+	cap006 := waveRecord("CAP-STD-006", "READY", "09-cmdr-studio/capabilities/cap-std-006.md")
+	cap006.Name = "Studio Tool Diagnostics Surface"
+	cap015 := waveRecord("CAP-STD-015", "READY", "09-cmdr-studio/capabilities/cap-std-015.md")
+	cap015.Name = "Provider, Runtime, Integration and Secret Reference Boundaries"
+
+	program := ImplementationReadinessProgram{
+		ProductSpecBaseline: "baseline",
+		SpecTreeDigest:      "digest",
+		Status:              "PASS",
+		Records: []ImplementationReadinessRecord{
+			waveRecord("CAP-STD-004", "IMPLEMENTED", "09-cmdr-studio/capabilities/cap-std-004.md"),
+			cap007,
+			cap006,
+		},
+	}
+
+	gotNoGraph, err := selectImplementationWaveWithGraph(program, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotNoGraph.Capability != "CAP-STD-006" || gotNoGraph.PreferredFamily != "CAP-STD" {
+		t.Fatalf("expected alphabetical tie-break to pick CAP-STD-006 without graph, got %#v", gotNoGraph)
+	}
+	if gotNoGraph.CandidateScore == nil || gotNoGraph.CandidateScore.TotalScore != 110.0 {
+		t.Fatalf("expected equal TotalScore 110.0, got %#v", gotNoGraph.CandidateScore)
+	}
+
+	programWithHigherUnaligned := program
+	programWithHigherUnaligned.Records = append(append([]ImplementationReadinessRecord(nil), program.Records...), cap015)
+
+	gotWithGraph, err := selectImplementationWaveWithGraph(programWithHigherUnaligned, map[string]bool{
+		"CAP-STD-007": true,
+		"CAP-STD-006": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotWithGraph.Capability != "CAP-STD-006" || gotWithGraph.PreferredFamily != "CAP-STD" {
+		t.Fatalf("expected alphabetical tie-break among graph-ready candidates to pick CAP-STD-006, got %#v", gotWithGraph)
+	}
+	if gotWithGraph.CandidateScore == nil || gotWithGraph.CandidateScore.TotalScore != 110.0 {
+		t.Fatalf("expected equal TotalScore 110.0 with graph alignment, got %#v", gotWithGraph.CandidateScore)
+	}
+}
+
+func TestSelectImplementationWaveWithGraphIgnoresNonReadyGraphCapabilities(t *testing.T) {
+	cap006 := waveRecord("CAP-STD-006", "READY", "09-cmdr-studio/capabilities/cap-std-006.md")
+	cap006.Name = "Studio Tool Diagnostics Surface"
+	cap015 := waveRecord("CAP-STD-015", "READY", "09-cmdr-studio/capabilities/cap-std-015.md")
+	cap015.Name = "Provider, Runtime, Integration and Secret Reference Boundaries"
+
+	program := ImplementationReadinessProgram{
+		ProductSpecBaseline: "baseline",
+		SpecTreeDigest:      "digest",
+		Status:              "PASS",
+		Records: []ImplementationReadinessRecord{
+			waveRecord("CAP-STD-004", "IMPLEMENTED", "09-cmdr-studio/capabilities/cap-std-004.md"),
+			waveRecord("CAP-STD-005", "BLOCKED", "09-cmdr-studio/capabilities/cap-std-005.md"),
+			cap006,
+			cap015,
+		},
+	}
+
+	got, err := selectImplementationWaveWithGraph(program, map[string]bool{
+		"CAP-STD-004": true,
+		"CAP-STD-005": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ReadyCandidates != 2 {
+		t.Fatalf("expected only 2 spec-READY candidates, got %d", got.ReadyCandidates)
+	}
+	if got.Capability != "CAP-STD-015" || got.CandidateScore == nil || got.CandidateScore.TotalScore != 115.0 {
+		t.Fatalf("expected fallback to highest-scoring spec-READY CAP-STD-015 (115.0), got %#v", got)
+	}
+}
