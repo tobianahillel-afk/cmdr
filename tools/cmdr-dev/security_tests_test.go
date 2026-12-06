@@ -581,3 +581,106 @@ func TestRunCommittedRuntimeSecurityEvidenceAudit_DetectsStaleSecurityGatesGo(t 
 		t.Fatalf("expected modifying tools/cmdr-dev/security_gates.go after source_commit to fail closed as stale, got: %v", err)
 	}
 }
+
+func TestComputeWatchedTreeDigestAndPolicyValidation(t *testing.T) {
+	runGit := func(root string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...) // #nosec G204 -- fixed git command on test TempDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Invalid commit fails closed.
+	if _, err := computeWatchedTreeDigest(t.TempDir(), "not-a-commit"); err == nil {
+		t.Fatal("expected invalid commit to fail computeWatchedTreeDigest")
+	}
+
+	// Repo with zero watched entries fails closed.
+	emptyRepo := t.TempDir()
+	writeTextFixture(t, filepath.Join(emptyRepo, "README.md"), "empty\n")
+	runGit(emptyRepo, "init")
+	runGit(emptyRepo, "config", "user.name", "Test")
+	runGit(emptyRepo, "config", "user.email", "test@example.com")
+	runGit(emptyRepo, "add", "README.md")
+	runGit(emptyRepo, "commit", "-m", "only readme")
+	emptyHead := runGit(emptyRepo, "rev-parse", "HEAD")
+	if _, err := computeWatchedTreeDigest(emptyRepo, emptyHead); err == nil {
+		t.Fatal("expected repo with zero watched tree entries to fail closed")
+	}
+
+	// Deterministic across repeated calls and unchanged across unwatched commits, changes on watched commits.
+	repo := seedSyntheticSecurityRepo(t)
+	runGit(repo, "init")
+	runGit(repo, "config", "user.name", "Test")
+	runGit(repo, "config", "user.email", "test@example.com")
+	runGit(repo, "add", ".")
+	runGit(repo, "commit", "-m", "baseline")
+	c1 := runGit(repo, "rev-parse", "HEAD")
+	d1, err := computeWatchedTreeDigest(repo, c1)
+	if err != nil {
+		t.Fatalf("computeWatchedTreeDigest c1 failed: %v", err)
+	}
+	if !watchedTreeDigestPattern.MatchString(d1) {
+		t.Fatalf("invalid digest format: %q", d1)
+	}
+	d1Again, err := computeWatchedTreeDigest(repo, c1)
+	if err != nil || d1Again != d1 {
+		t.Fatalf("expected deterministic digest, got %q vs %q (err=%v)", d1Again, d1, err)
+	}
+
+	writeTextFixture(t, filepath.Join(repo, "README.md"), "unwatched\n")
+	runGit(repo, "add", "README.md")
+	runGit(repo, "commit", "-m", "unwatched")
+	c2 := runGit(repo, "rev-parse", "HEAD")
+	d2, err := computeWatchedTreeDigest(repo, c2)
+	if err != nil || d2 != d1 {
+		t.Fatalf("expected unwatched commit digest to stay %q, got %q (err=%v)", d1, d2, err)
+	}
+
+	writeTextFixture(t, filepath.Join(repo, "product-runtime", "mod-a", "mod.go"), "package moda\n\nfunc Changed() bool { return true }\n")
+	runGit(repo, "add", "product-runtime/mod-a/mod.go")
+	runGit(repo, "commit", "-m", "watched")
+	c3 := runGit(repo, "rev-parse", "HEAD")
+	d3, err := computeWatchedTreeDigest(repo, c3)
+	if err != nil || d3 == d1 {
+		t.Fatalf("expected watched commit digest to differ from %q, got %q (err=%v)", d1, d3, err)
+	}
+
+	// evaluateSecurityTestPolicy rejects malformed watched_tree_digest and accepts valid sha256:<64-hex>.
+	runtime := ArchitectureBoundary{ID: "api", Kind: "product-runtime", Roots: []string{"services/api/**"}}
+	scope := RuntimeSecurityScope{
+		BoundaryID: "api", Owner: "security-platform",
+		SecurityCriticalPaths:  []string{"services/api/**"},
+		AuthorizationRationale: "not required", TenantIsolationRationale: "not required",
+	}
+	commit := "0123456789abcdef0123456789abcdef01234567"
+	validEv := RuntimeSecurityEvidence{
+		SchemaVersion:         1,
+		Status:                "measured",
+		Reason:                "measured",
+		SourceCommit:          commit,
+		WatchedTreeDigest:     d3,
+		GlobalCoveragePercent: ptrFloat(92),
+		Scopes: []RuntimeSecurityEvidenceScope{{
+			BoundaryID: "api", ImplementationState: "implemented", ChangedSecurityCritical: false,
+		}},
+	}
+	if _, err := evaluateSecurityTestPolicy(
+		securityTestArchitecture(runtime), securityTestGates(false, false),
+		baseRuntimePolicy(scope), validEv, []string{"README.md"}, commit,
+	); err != nil {
+		t.Fatalf("expected valid watched_tree_digest in evaluateSecurityTestPolicy to pass: %v", err)
+	}
+
+	badEv := validEv
+	badEv.WatchedTreeDigest = "sha256:bad"
+	if _, err := evaluateSecurityTestPolicy(
+		securityTestArchitecture(runtime), securityTestGates(false, false),
+		baseRuntimePolicy(scope), badEv, []string{"README.md"}, commit,
+	); err == nil {
+		t.Fatal("expected malformed watched_tree_digest in evaluateSecurityTestPolicy to fail")
+	}
+}

@@ -1414,3 +1414,167 @@ func TestRunCommittedRuntimeSecurityEvidenceAudit_GitEquivalenceAndFailClosed(t 
 		t.Fatalf("expected security policy change to fail as stale, got: %v", err)
 	}
 }
+
+func TestRunCommittedRuntimeSecurityEvidenceAudit_SquashEquivalenceAndFailClosed(t *testing.T) {
+	runGit := func(t *testing.T, root string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...) // #nosec G204 -- fixed git command on test TempDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	writeEv := func(t *testing.T, root, commit, digest string) {
+		t.Helper()
+		writeJSONFixture(t, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), RuntimeSecurityEvidence{
+			SchemaVersion:         1,
+			Status:                "measured",
+			Reason:                "measured runtime security evidence anchored to reachable main with watched_tree_digest",
+			SourceCommit:          commit,
+			WatchedTreeDigest:     digest,
+			GlobalCoveragePercent: ptrFloat(92.0),
+			Scopes: []RuntimeSecurityEvidenceScope{
+				{
+					BoundaryID:                    "mod-a-runtime",
+					ImplementationState:           "implemented",
+					ChangedSecurityCritical:       false,
+					AuthorizationNegativePassed:   ptrBool(true),
+					TenantIsolationNegativePassed: ptrBool(true),
+				},
+				{
+					BoundaryID:                    "mod-b-runtime",
+					ImplementationState:           "implemented",
+					ChangedSecurityCritical:       false,
+					AuthorizationNegativePassed:   ptrBool(true),
+					TenantIsolationNegativePassed: ptrBool(true),
+				},
+			},
+		})
+	}
+
+	originRepo := seedSyntheticSecurityRepo(t)
+	runGit(t, originRepo, "init", "-b", "main")
+	runGit(t, originRepo, "config", "user.name", "Test")
+	runGit(t, originRepo, "config", "user.email", "test@example.com")
+	runGit(t, originRepo, "add", ".")
+	runGit(t, originRepo, "commit", "-m", "baseline main")
+	mainBase := runGit(t, originRepo, "rev-parse", "HEAD")
+
+	// Feature branch modifies watched runtime + security policy paths.
+	runGit(t, originRepo, "checkout", "-b", "feature/cert-sim")
+	writeTextFixture(t, filepath.Join(originRepo, "product-runtime", "mod-a", "mod.go"), "package moda\n\nfunc Value() int { return 7 }\n")
+	runGit(t, originRepo, "add", "product-runtime/mod-a/mod.go")
+	runGit(t, originRepo, "commit", "-m", "update mod-a")
+
+	policyPath := filepath.Join(originRepo, filepath.FromSlash(runtimeSecurityPolicyPath))
+	policyRaw, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	writeTextFixture(t, policyPath, strings.ReplaceAll(string(policyRaw), "mod-b enforces tenant", "mod-b enforces strict tenant"))
+	runGit(t, originRepo, "add", runtimeSecurityPolicyPath)
+	runGit(t, originRepo, "commit", "-m", "update runtime security policy")
+
+	featureWatchedHead := runGit(t, originRepo, "rev-parse", "HEAD")
+	digest, err := computeWatchedTreeDigest(originRepo, featureWatchedHead)
+	if err != nil {
+		t.Fatalf("computeWatchedTreeDigest failed: %v", err)
+	}
+	if !watchedTreeDigestPattern.MatchString(digest) {
+		t.Fatalf("unexpected watched_tree_digest format: %q", digest)
+	}
+
+	// Anchor source_commit to reachable mainBase + watched_tree_digest.
+	writeEv(t, originRepo, mainBase, digest)
+	runGit(t, originRepo, "add", runtimeSecurityEvidencePath)
+	runGit(t, originRepo, "commit", "-m", "record mainline-anchored security evidence")
+
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(originRepo); err != nil {
+		t.Fatalf("expected mainline-anchored evidence on feature branch to pass: %v", err)
+	}
+
+	// Squash-merge onto main and delete feature branch.
+	runGit(t, originRepo, "checkout", "main")
+	runGit(t, originRepo, "merge", "--squash", "feature/cert-sim")
+	runGit(t, originRepo, "commit", "-m", "squash merge feature/cert-sim")
+	runGit(t, originRepo, "branch", "-D", "feature/cert-sim")
+
+	// Fresh single-branch clone of main (feature branch commits are absent).
+	freshClone := filepath.Join(t.TempDir(), "fresh-main-clone")
+	cmdClone := exec.Command("git", "clone", "--single-branch", "--branch", "main", originRepo, freshClone) // #nosec G204 -- fixed git clone on test TempDir
+	if out, err := cmdClone.CombinedOutput(); err != nil {
+		t.Fatalf("git clone --single-branch failed: %v (%s)", err, string(out))
+	}
+	runGit(t, freshClone, "config", "user.name", "Test")
+	runGit(t, freshClone, "config", "user.email", "test@example.com")
+
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err != nil {
+		t.Fatalf("expected post-squash fresh single-branch clone to pass: %v", err)
+	}
+
+	// Subsequent unwatched commit on main still passes.
+	writeTextFixture(t, filepath.Join(freshClone, "engineering", "recovery", "claims.json"), "{}\n")
+	runGit(t, freshClone, "add", "engineering/recovery/claims.json")
+	runGit(t, freshClone, "commit", "-m", "unwatched post-squash commit")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err != nil {
+		t.Fatalf("expected unwatched post-squash commit to pass: %v", err)
+	}
+
+	// Committed watched-path drift fails closed with stale.
+	writeTextFixture(t, filepath.Join(freshClone, "product-runtime", "mod-a", "mod.go"), "package moda\n\nfunc Value() int { return 99 }\n")
+	runGit(t, freshClone, "add", "product-runtime/mod-a/mod.go")
+	runGit(t, freshClone, "commit", "-m", "watched path drift")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected watched-path drift after watched_tree_digest to fail with stale, got: %v", err)
+	}
+
+	// Reset back to unwatched clean commit.
+	runGit(t, freshClone, "reset", "--hard", "HEAD~1")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err != nil {
+		t.Fatalf("expected reset clean clone to pass: %v", err)
+	}
+
+	// Untracked file under product-runtime/ fails closed with stale.
+	untrackedRuntime := filepath.Join(freshClone, "product-runtime", "mod-a", "untracked.go")
+	writeTextFixture(t, untrackedRuntime, "package moda\n")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected untracked watched file to fail with stale, got: %v", err)
+	}
+	if err := os.Remove(untrackedRuntime); err != nil {
+		t.Fatalf("remove untracked runtime file: %v", err)
+	}
+
+	// Modified tracked watched file in working tree fails closed with stale.
+	writeTextFixture(t, filepath.Join(freshClone, "product-runtime", "mod-a", "mod.go"), "package moda\n\nfunc Value() int { return 88 }\n")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected dirty watched file to fail with stale, got: %v", err)
+	}
+	runGit(t, freshClone, "checkout", "--", "product-runtime/mod-a/mod.go")
+
+	// Nonexistent source_commit WITH valid watched_tree_digest still fails closed.
+	writeEv(t, freshClone, "ffffffffffffffffffffffffffffffffffffffff", digest)
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err == nil {
+		t.Fatal("expected nonexistent source_commit with valid watched_tree_digest to fail closed")
+	}
+
+	// Non-ancestor sibling source_commit WITH valid watched_tree_digest still fails closed.
+	runGit(t, freshClone, "checkout", "--", runtimeSecurityEvidencePath)
+	runGit(t, freshClone, "checkout", "-b", "sibling", mainBase)
+	writeTextFixture(t, filepath.Join(freshClone, "engineering", "recovery", "sibling.txt"), "sibling\n")
+	runGit(t, freshClone, "add", "engineering/recovery/sibling.txt")
+	runGit(t, freshClone, "commit", "-m", "sibling commit")
+	siblingCommit := runGit(t, freshClone, "rev-parse", "HEAD")
+	runGit(t, freshClone, "checkout", "main")
+	writeEv(t, freshClone, siblingCommit, digest)
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err == nil {
+		t.Fatal("expected non-ancestor sibling source_commit with valid watched_tree_digest to fail closed")
+	}
+
+	// Malformed watched_tree_digest fails closed.
+	writeEv(t, freshClone, mainBase, "sha256:bad")
+	if _, err := runCommittedRuntimeSecurityEvidenceAudit(freshClone); err == nil {
+		t.Fatal("expected malformed watched_tree_digest to fail closed")
+	}
+}
