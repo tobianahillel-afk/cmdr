@@ -102,7 +102,7 @@
     },
     {
       "key": "investigation-timeline-navigation-v1",
-      "handler_key": "builtin-investigation-timeline-navigation-preimplementation-v1",
+      "handler_key": "builtin-investigation-timeline-navigation-v1",
       "warmup_iterations": 1,
       "sample_count": 5,
       "max_sample_duration_ms": 1000
@@ -120,6 +120,20 @@
       "warmup_iterations": 1,
       "sample_count": 5,
       "max_sample_duration_ms": 60000
+    },
+    {
+      "key": "studio-catalog-browse-v1",
+      "handler_key": "builtin-studio-catalog-browse-v1",
+      "warmup_iterations": 1,
+      "sample_count": 5,
+      "max_sample_duration_ms": 1000
+    },
+    {
+      "key": "case-search-workbench-search-v1",
+      "handler_key": "builtin-case-search-workbench-search-v1",
+      "warmup_iterations": 1,
+      "sample_count": 3,
+      "max_sample_duration_ms": 10000
     }
   ]
 }

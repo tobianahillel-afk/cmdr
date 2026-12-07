@@ -42,6 +42,11 @@ jobs:
           go-version-file: tools/cmdr-dev/go.mod
           cache: false
 
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.21.0"
+
       - name: Run bounded deep performance validation
         working-directory: tools/cmdr-dev
         shell: bash
@@ -58,8 +63,32 @@ jobs:
           kernel="$GITHUB_WORKSPACE/.cmdr-dev-perf-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'rm -f "$kernel"' EXIT
           go build -o "$kernel" .
-          args=(deep-performance-audit --root ../.. --stage "$stage" --json)
           if [[ -n "$CMDR_REQUESTED_TARGET" ]]; then
-            args+=(--requested-performance-target "$CMDR_REQUESTED_TARGET")
+            "$kernel" deep-performance-audit --root ../.. --stage "$stage" --requested-performance-target "$CMDR_REQUESTED_TARGET" --json \
+              | tee "$GITHUB_WORKSPACE/deep-performance-summary.json"
+            exit 0
           fi
-          "$kernel" "${args[@]}"
+          policy="../../engineering/performance/deep-performance-policy.json"
+          target_count=$(jq --arg s "$stage" '[.targets[] | select(.stages | index($s))] | length' "$policy")
+          max_per_run=$(jq '.caps.max_targets_per_run' "$policy")
+          if [[ "$target_count" -eq 0 ]]; then
+            "$kernel" deep-performance-audit --root ../.. --stage "$stage" --json \
+              | tee "$GITHUB_WORKSPACE/deep-performance-summary.json"
+            exit 0
+          fi
+          groups=$(( (target_count + max_per_run - 1) / max_per_run ))
+          for group in $(seq 1 "$groups"); do
+            "$kernel" deep-performance-audit --root ../.. --stage "$stage" --target-group "$group" --json \
+              | tee "$GITHUB_WORKSPACE/deep-performance-group-${group}.json"
+          done
+
+      - name: Upload deep performance evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deep-performance-evidence-${{ github.run_id }}
+          path: |
+            engineering/testing/deep-performance-evidence/*.json
+            engineering/testing/deep-performance-evidence/*.pprof
+            deep-performance-*.json
+          if-no-files-found: warn

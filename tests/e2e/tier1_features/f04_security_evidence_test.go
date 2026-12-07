@@ -51,11 +51,35 @@ func TestT1_F4_1_SecurityTestAuditExecutionSuccess(t *testing.T) {
 	t.Log("T1.F4.1 PASS: security-test-audit completed successfully with exit code 0")
 }
 
-// T1.F4.2: Verify evidence file contains exactly 11 registered scopes.
+// T1.F4.2: Verify evidence file contains all registered runtime and product-module scopes (13).
 func TestT1_F4_2_SecurityEvidenceElevenScopes(t *testing.T) {
 	root, err := harness.RepoRoot()
 	if err != nil {
 		t.Fatalf("failed to locate repo root: %v", err)
+	}
+
+	archPath := filepath.Join(root, "engineering", "architecture", "boundaries.json")
+	archData, err := os.ReadFile(archPath)
+	if err != nil {
+		t.Fatalf("failed to read boundaries.json: %v", err)
+	}
+	var arch struct {
+		Boundaries []struct {
+			ID   string `json:"id"`
+			Kind string `json:"kind"`
+		} `json:"boundaries"`
+	}
+	if err := json.Unmarshal(archData, &arch); err != nil {
+		t.Fatalf("failed to parse boundaries.json: %v", err)
+	}
+	expectedCount := 0
+	for _, b := range arch.Boundaries {
+		if b.Kind == "product-runtime" || b.Kind == "product-module" {
+			expectedCount++
+		}
+	}
+	if expectedCount != 13 {
+		t.Fatalf("expected 13 runtime+module boundaries in boundaries.json, got %d", expectedCount)
 	}
 
 	evidencePath := filepath.Join(root, "engineering", "testing", "runtime-security-evidence.json")
@@ -69,10 +93,19 @@ func TestT1_F4_2_SecurityEvidenceElevenScopes(t *testing.T) {
 		t.Fatalf("failed to parse evidence JSON: %v", err)
 	}
 
-	if len(evidence.Scopes) != 11 {
-		t.Fatalf("expected exactly 11 registered scopes in evidence, got %d", len(evidence.Scopes))
+	if len(evidence.Scopes) != expectedCount {
+		t.Fatalf("expected exactly %d registered scopes in evidence, got %d", expectedCount, len(evidence.Scopes))
 	}
-	t.Logf("T1.F4.2 PASS: runtime-security-evidence.json has exactly %d scopes", len(evidence.Scopes))
+	seen := make(map[string]bool, len(evidence.Scopes))
+	for _, s := range evidence.Scopes {
+		seen[s.BoundaryID] = true
+	}
+	for _, requiredModule := range []string{"studio-catalog-runtime", "case-search-workbench-runtime"} {
+		if !seen[requiredModule] {
+			t.Fatalf("expected product-module scope %q in runtime-security-evidence.json", requiredModule)
+		}
+	}
+	t.Logf("T1.F4.2 PASS: runtime-security-evidence.json has exactly %d scopes (including product-module boundaries)", len(evidence.Scopes))
 }
 
 // T1.F4.3: Verify all 11 scopes match runtime-security-policy.json.
@@ -114,7 +147,7 @@ func TestT1_F4_3_SecurityEvidenceMatchesPolicyScopes(t *testing.T) {
 			t.Fatalf("scope boundary '%s' defined in policy is missing from evidence", p.BoundaryID)
 		}
 	}
-	t.Log("T1.F4.3 PASS: all 11 policy scopes are registered in runtime security evidence")
+	t.Logf("T1.F4.3 PASS: all %d policy scopes are registered in runtime security evidence", len(policy.Scopes))
 }
 
 // T1.F4.4: Verify each scope has valid non-empty test attestation.

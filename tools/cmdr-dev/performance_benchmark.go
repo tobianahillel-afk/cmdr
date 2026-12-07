@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -121,23 +122,25 @@ type PerformanceBenchmarkAuditSummary struct {
 }
 
 var knownBenchmarkHandlerKeys = map[string]bool{
-	"builtin-cmdr-dev-metadata-audit-v1":                             true,
-	"builtin-pilot-context-projection-v1":                            true,
-	"builtin-event-search-validation-v1":                             true,
-	"builtin-event-search-orchestration-v1":                          true,
-	"builtin-event-search-frontend-state-v1":                         true,
-	"builtin-event-inspection-projection-v1":                         true,
-	"builtin-event-inspection-pivot-v1":                              true,
-	"builtin-hunt-management-projection-v1":                          true,
-	"builtin-saved-query-assets-projection-v1":                       true,
-	"builtin-saved-query-assets-handoff-v1":                          true,
-	"builtin-case-queue-projection-v1":                               true,
-	"builtin-command-work-queue-projection-v1":                       true,
-	"builtin-command-investigate-routing-v1":                         true,
-	"builtin-case-queue-saved-view-v1":                               true,
-	"builtin-case-queue-handoff-v1":                                  true,
-	"builtin-investigation-timeline-projection-v1":                   true,
-	"builtin-investigation-timeline-navigation-preimplementation-v1": true,
+	"builtin-cmdr-dev-metadata-audit-v1":           true,
+	"builtin-pilot-context-projection-v1":          true,
+	"builtin-event-search-validation-v1":           true,
+	"builtin-event-search-orchestration-v1":        true,
+	"builtin-event-search-frontend-state-v1":       true,
+	"builtin-event-inspection-projection-v1":       true,
+	"builtin-event-inspection-pivot-v1":            true,
+	"builtin-hunt-management-projection-v1":        true,
+	"builtin-saved-query-assets-projection-v1":     true,
+	"builtin-saved-query-assets-handoff-v1":        true,
+	"builtin-case-queue-projection-v1":             true,
+	"builtin-command-work-queue-projection-v1":     true,
+	"builtin-command-investigate-routing-v1":       true,
+	"builtin-case-queue-saved-view-v1":             true,
+	"builtin-case-queue-handoff-v1":                true,
+	"builtin-investigation-timeline-projection-v1": true,
+	"builtin-investigation-timeline-navigation-v1": true,
+	"builtin-studio-catalog-browse-v1":             true,
+	"builtin-case-search-workbench-search-v1":      true,
 }
 
 func runPerformanceBenchmarkAudit(root, stage, environmentID, changesFile string) (PerformanceBenchmarkAuditSummary, error) {
@@ -527,8 +530,20 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
 			}}}, nil
 		}, cleanup, nil
-	case "builtin-investigation-timeline-navigation-preimplementation-v1":
-		return nil, func() {}, fmt.Errorf("Investigation Timeline navigation benchmark remains preimplementation; navigation runtime is required")
+	case "builtin-investigation-timeline-navigation-v1":
+		probe, cleanup, err := prepareTimelineNavigationProbe(root)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		return func() (BenchmarkSample, error) {
+			observation, err := probe.run(200, "latency", 0)
+			if err != nil {
+				return BenchmarkSample{}, err
+			}
+			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+			}}}, nil
+		}, cleanup, nil
 	case "builtin-cmdr-dev-metadata-audit-v1":
 		return func() (BenchmarkSample, error) {
 			started := time.Now()
@@ -539,8 +554,6 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				Kind: "latency", Unit: "ns", Value: float64(time.Since(started).Nanoseconds()),
 			}}}, nil
 		}, func() {}, nil
-	case "builtin-hunt-management-preimplementation-v1":
-		return nil, func() {}, fmt.Errorf("hunt-management benchmark is blocked while hunt-management-runtime is preimplementation; implement E10-INV-005B-RUNTIME before executable measurement")
 	case "builtin-pilot-context-projection-v1":
 		probe, cleanup, err := preparePilotProjectionProbe(root)
 		if err != nil {
@@ -667,6 +680,34 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
 			}}}, nil
 		}, cleanup, nil
+	case "builtin-studio-catalog-browse-v1":
+		probe, cleanup, err := prepareStudioCatalogProbe(root)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		return func() (BenchmarkSample, error) {
+			observation, err := probe.run(2_000)
+			if err != nil {
+				return BenchmarkSample{}, err
+			}
+			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+			}}}, nil
+		}, cleanup, nil
+	case "builtin-case-search-workbench-search-v1":
+		probe, cleanup, err := prepareCaseSearchWorkbenchProbe(root)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		return func() (BenchmarkSample, error) {
+			observation, err := probe.run(1)
+			if err != nil {
+				return BenchmarkSample{}, err
+			}
+			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+			}}}, nil
+		}, cleanup, nil
 	default:
 		return nil, func() {}, fmt.Errorf("unsupported benchmark handler %s", workload.HandlerKey)
 	}
@@ -685,6 +726,10 @@ type eventSearchFrontendProbe struct {
 }
 
 func prepareEventSearchFrontendProbe(root string) (eventSearchFrontendProbe, func(), error) {
+	return prepareEventSearchFrontendProbeContext(context.Background(), root)
+}
+
+func prepareEventSearchFrontendProbeContext(ctx context.Context, root string) (eventSearchFrontendProbe, func(), error) {
 	moduleRoot, err := resolveRepoPath(root, "product-runtime/event-search-frontend", false)
 	if err != nil {
 		return eventSearchFrontendProbe{}, func() {}, fmt.Errorf("event-search frontend runtime is not implemented: %w", err)
@@ -693,7 +738,7 @@ func prepareEventSearchFrontendProbe(root string) (eventSearchFrontendProbe, fun
 	if err != nil {
 		return eventSearchFrontendProbe{}, func() {}, fmt.Errorf("event-search frontend performance probe is unavailable: %w", err)
 	}
-	version, err := runPerformanceProcess(moduleRoot, "node", "--version")
+	version, err := runPerformanceProcessContext(ctx, moduleRoot, "node", "--version")
 	if err != nil {
 		return eventSearchFrontendProbe{}, func() {}, err
 	}
@@ -704,6 +749,10 @@ func prepareEventSearchFrontendProbe(root string) (eventSearchFrontendProbe, fun
 }
 
 func (probe eventSearchFrontendProbe) run(iterations int, mode string, memoryLimitMiB int) (pilotProjectionProbeObservation, error) {
+	return probe.runContext(context.Background(), iterations, mode, memoryLimitMiB)
+}
+
+func (probe eventSearchFrontendProbe) runContext(ctx context.Context, iterations int, mode string, memoryLimitMiB int) (pilotProjectionProbeObservation, error) {
 	if iterations < 1 || iterations > 1_000_000 {
 		return pilotProjectionProbeObservation{}, fmt.Errorf("Event Search frontend iterations must be within 1..1000000")
 	}
@@ -714,7 +763,7 @@ func (probe eventSearchFrontendProbe) run(iterations int, mode string, memoryLim
 	if mode == "resource" && memoryLimitMiB > 0 {
 		args = append([]string{"--max-old-space-size=" + strconv.Itoa(memoryLimitMiB)}, args...)
 	}
-	output, err := runPerformanceProcess(probe.moduleRoot, "node", args...)
+	output, err := runPerformanceProcessContext(ctx, probe.moduleRoot, "node", args...)
 	if err != nil {
 		return pilotProjectionProbeObservation{}, err
 	}
@@ -820,15 +869,35 @@ func preparePilotProjectionProbe(root string) (pilotProjectionProbe, func(), err
 }
 
 func runPerformanceProcess(dir, name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...) // #nosec G204,G702 -- callers use either the constant Go executable or a probe binary compiled under the validated repository root; no shell is used.
+	return runPerformanceProcessContext(context.Background(), dir, name, args...)
+}
+
+func runPerformanceProcessContext(ctx context.Context, dir, name string, args ...string) (string, error) {
+	return runPerformanceProcessContextWithEnv(ctx, dir, nil, name, args...)
+}
+
+func runPerformanceProcessContextWithEnv(ctx context.Context, dir string, extraEnv []string, name string, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("performance process cancelled: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, name, args...) // #nosec G204,G702 -- callers use either the constant Go/Node executable or a probe binary compiled under the validated repository root; no shell is used.
 	cmd.Dir = dir
+	env := os.Environ()
+	if len(extraEnv) > 0 {
+		env = append(env, extraEnv...)
+	}
 	if name == "go" {
-		cmd.Env = withGoWorkOff(os.Environ())
+		cmd.Env = withGoWorkOff(env)
+	} else if len(extraEnv) > 0 {
+		cmd.Env = env
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("performance process timed out or cancelled: %w", ctxErr)
+		}
 		diagnostic := strings.TrimSpace(stderr.String())
 		if diagnostic == "" {
 			diagnostic = strings.TrimSpace(stdout.String())

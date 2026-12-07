@@ -1,14 +1,32 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const deepSecurityPolicyPath = "engineering/security/deep-security-policy.json"
+
+type DeepSecurityRunOptions struct {
+	Stage           string
+	ChangesFile     string
+	RequestedGate   string
+	RequestedTarget string
+	Execute         bool
+	EvidenceOnly    bool
+}
 
 type DeepSecurityGatePolicy struct {
 	GateID      string   `json:"gate_id"`
@@ -68,13 +86,19 @@ type DeepSecurityAuditSummary struct {
 	SecuritySensitiveChange bool                   `json:"security_sensitive_change"`
 	RegisteredTargets       int                    `json:"registered_targets"`
 	SelectedTargets         int                    `json:"selected_targets"`
+	ExecutedTargets         int                    `json:"executed_targets,omitempty"`
 	DeferredGates           int                    `json:"deferred_gates"`
 	ValidatedEvidence       int                    `json:"validated_evidence"`
+	EvidencePaths           []string               `json:"evidence_paths,omitempty"`
 	Decisions               []DeepSecurityDecision `json:"decisions"`
 }
 
 var deepTargetIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 var deepSHA256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var deepFuzzTargetPattern = regexp.MustCompile(`^([A-Za-z0-9_./-]+:)?Fuzz[A-Za-z0-9_]+$`)
+var deepDASTTargetPattern = regexp.MustCompile(`^([A-Za-z0-9_./-]+:)?\^?Test[A-Za-z0-9_|]+\$?$`)
+var deepRaceTargetPattern = regexp.MustCompile(`^(\./\.\.\.|\./[A-Za-z0-9_./-]+)$`)
+var deepSanitizerTargetPattern = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
 
 var deepTargetEvidenceKinds = map[string]string{
 	"fuzz":      "fuzz-report",
@@ -84,6 +108,17 @@ var deepTargetEvidenceKinds = map[string]string{
 }
 
 func runDeepSecurityAudit(root, stage, changesFile, requestedGate string) (DeepSecurityAuditSummary, error) {
+	return runDeepSecurityAuditWithOptions(root, DeepSecurityRunOptions{
+		Stage:         stage,
+		ChangesFile:   changesFile,
+		RequestedGate: requestedGate,
+	})
+}
+
+func runDeepSecurityAuditWithOptions(root string, opts DeepSecurityRunOptions) (DeepSecurityAuditSummary, error) {
+	if opts.Execute && opts.EvidenceOnly {
+		return DeepSecurityAuditSummary{}, fmt.Errorf("deep security audit cannot combine --execute and --evidence-only")
+	}
 	gates, err := loadSecurityGateRegistry(root)
 	if err != nil {
 		return DeepSecurityAuditSummary{}, err
@@ -109,16 +144,34 @@ func runDeepSecurityAudit(root, stage, changesFile, requestedGate string) (DeepS
 	if err := validateDeepSecurityPolicy(policy, gates, architecture); err != nil {
 		return DeepSecurityAuditSummary{}, err
 	}
-	if !knownSecurityStages[stage] {
-		return DeepSecurityAuditSummary{}, fmt.Errorf("unknown deep security stage %q", stage)
+	if !knownSecurityStages[opts.Stage] {
+		return DeepSecurityAuditSummary{}, fmt.Errorf("unknown deep security stage %q", opts.Stage)
+	}
+	if opts.RequestedTarget != "" {
+		if opts.Stage == "pr" && !opts.Execute && !opts.EvidenceOnly {
+			return DeepSecurityAuditSummary{}, fmt.Errorf("requested deep security target %s requires --execute or non-pr stage", opts.RequestedTarget)
+		}
+		var found *DeepSecurityTarget
+		for i := range policy.Targets {
+			if policy.Targets[i].ID == opts.RequestedTarget {
+				found = &policy.Targets[i]
+				break
+			}
+		}
+		if found == nil {
+			return DeepSecurityAuditSummary{}, fmt.Errorf("requested deep security target %s is unknown", opts.RequestedTarget)
+		}
+		if opts.RequestedGate != "" && found.GateID != opts.RequestedGate {
+			return DeepSecurityAuditSummary{}, fmt.Errorf("requested target %s belongs to gate %s, not %s", opts.RequestedTarget, found.GateID, opts.RequestedGate)
+		}
 	}
 
 	var changed []string
-	if stage == "pr" {
-		if strings.TrimSpace(changesFile) == "" {
+	if opts.Stage == "pr" {
+		if strings.TrimSpace(opts.ChangesFile) == "" {
 			return DeepSecurityAuditSummary{}, fmt.Errorf("PR deep security scheduling requires changed-path evidence")
 		}
-		changed, err = readChangedPaths(root, changesFile)
+		changed, err = readChangedPaths(root, opts.ChangesFile)
 		if err != nil {
 			return DeepSecurityAuditSummary{}, err
 		}
@@ -127,7 +180,7 @@ func runDeepSecurityAudit(root, stage, changesFile, requestedGate string) (DeepS
 	if err != nil {
 		return DeepSecurityAuditSummary{}, err
 	}
-	return evaluateDeepSecurityPolicy(root, stage, requestedGate, changed, head, architecture, gates, runtimePolicy, policy)
+	return evaluateDeepSecurityPolicyWithOptions(root, opts, changed, head, architecture, gates, runtimePolicy, policy)
 }
 
 func evaluateDeepSecurityPolicy(
@@ -139,13 +192,37 @@ func evaluateDeepSecurityPolicy(
 	runtimePolicy RuntimeSecurityPolicy,
 	policy DeepSecurityPolicy,
 ) (DeepSecurityAuditSummary, error) {
+	return evaluateDeepSecurityPolicyWithOptions(
+		root,
+		DeepSecurityRunOptions{Stage: stage, RequestedGate: requestedGate},
+		changedPaths,
+		currentCommit,
+		architecture,
+		gates,
+		runtimePolicy,
+		policy,
+	)
+}
+
+func evaluateDeepSecurityPolicyWithOptions(
+	root string,
+	opts DeepSecurityRunOptions,
+	changedPaths []string,
+	currentCommit string,
+	architecture ArchitectureRegistry,
+	gates SecurityGateRegistry,
+	runtimePolicy RuntimeSecurityPolicy,
+	policy DeepSecurityPolicy,
+) (DeepSecurityAuditSummary, error) {
+	stage := opts.Stage
+	requestedGate := opts.RequestedGate
 	gateByID := map[string]SecurityGate{}
 	for _, gate := range gates.Gates {
 		gateByID[gate.ID] = gate
 	}
 	var runtimeCount int
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtimeCount++
 		}
 	}
@@ -160,7 +237,7 @@ func evaluateDeepSecurityPolicy(
 		RegisteredTargets:       len(policy.Targets),
 	}
 
-	if stage == "on-demand" && requestedGate != "" {
+	if requestedGate != "" && (stage == "on-demand" || opts.Execute || opts.EvidenceOnly) {
 		if _, ok := gateByID[requestedGate]; !ok {
 			return summary, fmt.Errorf("requested deep security gate %s is unknown", requestedGate)
 		}
@@ -186,16 +263,18 @@ func evaluateDeepSecurityPolicy(
 		})
 	}
 
+	shouldExecute := opts.Execute || (!opts.EvidenceOnly && stage != "pr")
+
 	for _, gatePolicy := range policy.Gates {
 		gate := gateByID[gatePolicy.GateID]
 		decision := DeepSecurityDecision{GateID: gate.ID, Readiness: gate.Readiness}
-		if stage == "pr" && !sensitive {
+		if stage == "pr" && !sensitive && !opts.Execute && !opts.EvidenceOnly {
 			decision.Decision = "not-triggered"
 			decision.Reason = "PR does not touch registered security-sensitive paths"
 			summary.Decisions = append(summary.Decisions, decision)
 			continue
 		}
-		if stage == "on-demand" && requestedGate != "" && requestedGate != gate.ID {
+		if requestedGate != "" && requestedGate != gate.ID && (stage == "on-demand" || opts.Execute || opts.EvidenceOnly) {
 			decision.Decision = "not-requested"
 			decision.Reason = "another deep security gate was requested"
 			summary.Decisions = append(summary.Decisions, decision)
@@ -219,8 +298,53 @@ func evaluateDeepSecurityPolicy(
 		if gate.Readiness != "active" {
 			return summary, fmt.Errorf("deep security gate %s has registered targets but readiness is %s", gate.ID, gate.Readiness)
 		}
+
+		if opts.RequestedTarget != "" {
+			var filtered []DeepSecurityTarget
+			for _, target := range targets {
+				if target.ID == opts.RequestedTarget {
+					filtered = append(filtered, target)
+				}
+			}
+			if len(filtered) == 0 {
+				decision.Decision = "not-requested"
+				decision.Reason = "another deep security target was requested"
+				summary.Decisions = append(summary.Decisions, decision)
+				continue
+			}
+			targets = filtered
+		}
+
+		if stage == "pr" && !opts.Execute && !opts.EvidenceOnly {
+			for _, target := range targets {
+				decision.Targets = append(decision.Targets, target.ID)
+				summary.SelectedTargets++
+			}
+			decision.Decision = "pr-risk-triggered"
+			decision.Reason = "active gate triggered on security-sensitive PR; dynamic execution runs in security-deep workflow or with --execute"
+			summary.Decisions = append(summary.Decisions, decision)
+			continue
+		}
+
 		for _, target := range targets {
 			decision.Targets = append(decision.Targets, target.ID)
+			if shouldExecute {
+				evidence, err := executeDeepSecurityTarget(root, target, stage, currentCommit)
+				if err != nil {
+					return summary, fmt.Errorf("target %s: %w", target.ID, err)
+				}
+				relPath := filepath.ToSlash(filepath.Join(policy.EvidenceDirectory, target.ID+".json"))
+				encoded, err := json.MarshalIndent(evidence, "", "  ")
+				if err != nil {
+					return summary, fmt.Errorf("target %s: marshal evidence: %w", target.ID, err)
+				}
+				encoded = append(encoded, '\n')
+				if _, err := writeRepoFile(root, relPath, encoded); err != nil {
+					return summary, fmt.Errorf("target %s: write evidence: %w", target.ID, err)
+				}
+				summary.ExecutedTargets++
+				summary.EvidencePaths = append(summary.EvidencePaths, relPath)
+			}
 			evidence, err := loadDeepSecurityEvidence(root, policy.EvidenceDirectory, target.ID)
 			if err != nil {
 				return summary, fmt.Errorf("target %s: %w", target.ID, err)
@@ -235,6 +359,7 @@ func evaluateDeepSecurityPolicy(
 		decision.Reason = "active gate has registered target(s) and commit-bound passing evidence"
 		summary.Decisions = append(summary.Decisions, decision)
 	}
+	sort.Strings(summary.EvidencePaths)
 	sort.Slice(summary.Decisions, func(i, j int) bool {
 		return summary.Decisions[i].GateID < summary.Decisions[j].GateID
 	})
@@ -299,7 +424,7 @@ func validateDeepSecurityPolicy(policy DeepSecurityPolicy, gates SecurityGateReg
 
 	runtimeByID := map[string]ArchitectureBoundary{}
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtimeByID[boundary.ID] = boundary
 		}
 	}
@@ -329,12 +454,46 @@ func validateDeepSecurityPolicy(policy DeepSecurityPolicy, gates SecurityGateReg
 			strings.TrimSpace(target.Seed) == "" || strings.TrimSpace(target.Configuration) == "" {
 			return fmt.Errorf("target %s requires owner, target, seed and configuration", target.ID)
 		}
+		if err := validateDeepSecurityTargetSpec(target); err != nil {
+			return err
+		}
 		if target.MinimumDurationSec <= 0 {
 			return fmt.Errorf("target %s requires a positive minimum duration", target.ID)
 		}
 		if !target.SyntheticOnly {
 			return fmt.Errorf("target %s must be synthetic-data-only", target.ID)
 		}
+	}
+	return nil
+}
+
+func validateDeepSecurityTargetSpec(target DeepSecurityTarget) error {
+	spec := strings.TrimSpace(target.Target)
+	if spec == "" {
+		return fmt.Errorf("target %s has empty target specification", target.ID)
+	}
+	switch target.Kind {
+	case "fuzz":
+		if !deepFuzzTargetPattern.MatchString(spec) {
+			return fmt.Errorf("fuzz target %s has invalid Go fuzz specification %q", target.ID, target.Target)
+		}
+	case "dast":
+		if !deepDASTTargetPattern.MatchString(spec) {
+			return fmt.Errorf("dast target %s has invalid Go DAST specification %q", target.ID, target.Target)
+		}
+	case "race":
+		if !deepRaceTargetPattern.MatchString(spec) {
+			return fmt.Errorf("race target %s has invalid Go package specification %q", target.ID, target.Target)
+		}
+	case "sanitizer":
+		if !deepSanitizerTargetPattern.MatchString(spec) {
+			return fmt.Errorf("sanitizer target %s has invalid specification %q", target.ID, target.Target)
+		}
+	default:
+		return fmt.Errorf("target %s uses unsupported kind %s", target.ID, target.Kind)
+	}
+	if strings.Contains(spec, "..") && spec != "./..." {
+		return fmt.Errorf("target %s specification %q contains disallowed parent traversal", target.ID, target.Target)
 	}
 	return nil
 }
@@ -422,4 +581,225 @@ func sameStringSet(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func splitDeepTargetPackageAndSpec(spec string) (string, string, error) {
+	pkg := "."
+	pattern := strings.TrimSpace(spec)
+	if idx := strings.IndexByte(pattern, ':'); idx >= 0 {
+		pkg = strings.TrimSpace(pattern[:idx])
+		pattern = strings.TrimSpace(pattern[idx+1:])
+	}
+	if pkg == "" || pattern == "" {
+		return "", "", fmt.Errorf("invalid target package/selector %q", spec)
+	}
+	if pkg != "." && pkg != "./..." {
+		if !strings.HasPrefix(pkg, "./") || strings.Contains(pkg, "..") {
+			return "", "", fmt.Errorf("invalid repository-local Go package %q", pkg)
+		}
+	}
+	return pkg, pattern, nil
+}
+
+func executeDeepSecurityTarget(root string, target DeepSecurityTarget, stage, currentCommit string) (DeepSecurityEvidence, error) {
+	if err := validateDeepSecurityTargetSpec(target); err != nil {
+		return DeepSecurityEvidence{}, err
+	}
+	if strings.TrimSpace(root) == "" {
+		return DeepSecurityEvidence{}, fmt.Errorf("repository root is required to execute deep security target %s", target.ID)
+	}
+	adapter, ok := runtimeSecurityAdapters()[target.BoundaryID]
+	if !ok {
+		return DeepSecurityEvidence{}, fmt.Errorf("boundary %s has no runtime adapter", target.BoundaryID)
+	}
+	if adapter.RuntimeKind != "go" {
+		return DeepSecurityEvidence{}, fmt.Errorf("deep security executor only supports Go boundaries, got %q for %s", adapter.RuntimeKind, target.BoundaryID)
+	}
+	moduleRoot, err := resolveRepoPath(root, adapter.RuntimeRoot, false)
+	if err != nil {
+		return DeepSecurityEvidence{}, err
+	}
+	if _, err := statRepoPath(root, filepath.ToSlash(filepath.Join(adapter.RuntimeRoot, "go.mod"))); err != nil {
+		return DeepSecurityEvidence{}, fmt.Errorf("runtime boundary %s missing go.mod: %w", target.BoundaryID, err)
+	}
+
+	started := time.Now()
+	timeout := time.Duration(target.MinimumDurationSec)*time.Second + 180*time.Second
+	if timeout < 240*time.Second {
+		timeout = 240 * time.Second
+	}
+	if timeout > 10*time.Minute {
+		timeout = 10 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	env := withGoWorkOff(append(os.Environ(), "GOTOOLCHAIN=local"))
+	var transcript bytes.Buffer
+
+	switch target.Kind {
+	case "fuzz":
+		pkg, fuzzFunc, err := splitDeepTargetPackageAndSpec(target.Target)
+		if err != nil {
+			return DeepSecurityEvidence{}, err
+		}
+		for pass := 0; ; pass++ {
+			remaining := target.MinimumDurationSec
+			if pass > 0 {
+				elapsed := int(time.Since(started) / time.Second)
+				remaining = target.MinimumDurationSec - elapsed
+				if remaining < 1 {
+					remaining = 1
+				}
+			}
+			fuzzArg := "-fuzz=^" + fuzzFunc + "$"
+			fuzzTimeArg := "-fuzztime=" + strconv.Itoa(remaining) + "s"
+			// #nosec G204,G702 -- executable is fixed 'go'; fuzzFunc and pkg are strictly validated and moduleRoot is repository-confined.
+			cmd := exec.CommandContext(ctx, "go", "test", "-run=^$", fuzzArg, fuzzTimeArg, "-count=1", pkg)
+			cmd.Dir = moduleRoot
+			cmd.Env = env
+			out, runErr := cmd.CombinedOutput()
+			transcript.Write(out)
+			if runErr != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("fuzz execution failed: %w (%s)", runErr, tailOutput(out))
+			}
+			if !bytes.Contains(out, []byte("PASS")) || bytes.Contains(out, []byte("FAIL")) {
+				return DeepSecurityEvidence{}, fmt.Errorf("fuzz execution did not report clean PASS (%s)", tailOutput(out))
+			}
+			if int(time.Since(started)/time.Second) >= target.MinimumDurationSec {
+				break
+			}
+			if ctx.Err() != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("fuzz execution timed out before minimum duration")
+			}
+		}
+	case "dast":
+		pkg, testRegex, err := splitDeepTargetPackageAndSpec(target.Target)
+		if err != nil {
+			return DeepSecurityEvidence{}, err
+		}
+		for {
+			// #nosec G204,G702 -- executable is fixed 'go'; testRegex and pkg are strictly validated and moduleRoot is repository-confined.
+			cmd := exec.CommandContext(ctx, "go", "test", "-json", "-count=1", "-run", testRegex, pkg)
+			cmd.Dir = moduleRoot
+			cmd.Env = env
+			out, runErr := cmd.CombinedOutput()
+			transcript.Write(out)
+			if runErr != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("dast execution failed: %w (%s)", runErr, tailOutput(out))
+			}
+			if err := verifyGoDeepTestJSON(out, false); err != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("dast verification failed: %w", err)
+			}
+			if int(time.Since(started)/time.Second) >= target.MinimumDurationSec {
+				break
+			}
+			if ctx.Err() != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("dast execution timed out before minimum duration")
+			}
+		}
+	case "race":
+		pkg := strings.TrimSpace(target.Target)
+		for {
+			// #nosec G204,G702 -- executable is fixed 'go'; pkg is strictly validated as a repo-local Go package pattern and moduleRoot is repository-confined.
+			cmd := exec.CommandContext(ctx, "go", "test", "-json", "-race", "-count=1", pkg)
+			cmd.Dir = moduleRoot
+			cmd.Env = env
+			out, runErr := cmd.CombinedOutput()
+			transcript.Write(out)
+			if runErr != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("race execution failed: %w (%s)", runErr, tailOutput(out))
+			}
+			if err := verifyGoDeepTestJSON(out, true); err != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("race verification failed: %w", err)
+			}
+			if int(time.Since(started)/time.Second) >= target.MinimumDurationSec {
+				break
+			}
+			if ctx.Err() != nil {
+				return DeepSecurityEvidence{}, fmt.Errorf("race execution timed out before minimum duration")
+			}
+		}
+	default:
+		return DeepSecurityEvidence{}, fmt.Errorf("unsupported executable deep security target kind %q", target.Kind)
+	}
+
+	durationSec := int(time.Since(started) / time.Second)
+	sum := sha256.Sum256(transcript.Bytes())
+	return DeepSecurityEvidence{
+		SchemaVersion:  1,
+		GateID:         target.GateID,
+		TargetID:       target.ID,
+		Stage:          stage,
+		SourceCommit:   currentCommit,
+		Target:         target.Target,
+		Seed:           target.Seed,
+		Configuration:  target.Configuration,
+		DurationSec:    durationSec,
+		EvidenceKind:   deepTargetEvidenceKinds[target.Kind],
+		SyntheticData:  true,
+		Result:         "pass",
+		ArtifactSHA256: fmt.Sprintf("%x", sum[:]),
+	}, nil
+}
+
+func verifyGoDeepTestJSON(raw []byte, checkRace bool) error {
+	if checkRace && bytes.Contains(raw, []byte("WARNING: DATA RACE")) {
+		return fmt.Errorf("data race warning detected")
+	}
+	const (
+		stateRun  = uint8(1)
+		statePass = uint8(2)
+	)
+	tests := map[string]uint8{}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	for {
+		var ev struct {
+			Action  string `json:"Action"`
+			Package string `json:"Package"`
+			Test    string `json:"Test"`
+			Output  string `json:"Output"`
+		}
+		if err := dec.Decode(&ev); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("decode go test JSON output: %w", err)
+		}
+		if checkRace && strings.Contains(ev.Output, "WARNING: DATA RACE") {
+			return fmt.Errorf("data race warning detected in package %s", ev.Package)
+		}
+		if ev.Action == "fail" {
+			return fmt.Errorf("test failure reported in package %s (%s)", ev.Package, ev.Test)
+		}
+		if ev.Test == "" {
+			continue
+		}
+		key := ev.Package + "\x00" + ev.Test
+		switch ev.Action {
+		case "run":
+			tests[key] |= stateRun
+		case "pass":
+			tests[key] |= statePass
+		}
+	}
+	passed := 0
+	for name, state := range tests {
+		if state != stateRun|statePass {
+			return fmt.Errorf("test %q did not both run and pass (state=%d)", strings.ReplaceAll(name, "\x00", ":"), state)
+		}
+		passed++
+	}
+	if passed == 0 {
+		return fmt.Errorf("zero Go tests executed")
+	}
+	return nil
+}
+
+func tailOutput(raw []byte) string {
+	text := strings.TrimSpace(string(raw))
+	if len(text) <= 400 {
+		return text
+	}
+	return text[len(text)-400:]
 }

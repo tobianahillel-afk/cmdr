@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,6 +55,7 @@ type RuntimeSecurityEvidence struct {
 	Status                string                         `json:"status"`
 	Reason                string                         `json:"reason"`
 	SourceCommit          string                         `json:"source_commit"`
+	WatchedTreeDigest     string                         `json:"watched_tree_digest,omitempty"`
 	GlobalCoveragePercent *float64                       `json:"global_coverage_percent"`
 	Scopes                []RuntimeSecurityEvidenceScope `json:"scopes"`
 }
@@ -320,6 +323,10 @@ func generateMeasuredRuntimeSecurityEvidence(root, tempDir, changesFile string) 
 	if err != nil {
 		return RuntimeSecurityEvidence{}, false, err
 	}
+	watchedDigest, err := computeWatchedTreeDigest(root, head)
+	if err != nil {
+		return RuntimeSecurityEvidence{}, false, err
+	}
 	globalCoverage := 100 * float64(coveredStatements) / float64(totalStatements)
 	status := "measured"
 	if preimplementation > 0 {
@@ -330,6 +337,7 @@ func generateMeasuredRuntimeSecurityEvidence(root, tempDir, changesFile string) 
 		Status:                status,
 		Reason:                "CI-generated measured runtime security evidence for the exact checked-out commit",
 		SourceCommit:          head,
+		WatchedTreeDigest:     watchedDigest,
 		GlobalCoveragePercent: &globalCoverage,
 	}
 	for _, scope := range policy.Scopes {
@@ -677,11 +685,133 @@ func runCommittedRuntimeSecurityEvidenceAudit(root string) (SecurityTestAuditSum
 		return summary, err
 	}
 	if summary.CoverageStatus == "measured" || summary.CoverageStatus == "mixed" {
-		if _, gitErr := lstatRepoEntry(root, ".git"); gitErr == nil && !gitCommitExists(root, evidence.SourceCommit) {
-			return summary, fmt.Errorf("runtime security evidence source_commit %s does not exist in repository history", evidence.SourceCommit)
+		if _, gitErr := lstatRepoEntry(root, ".git"); gitErr == nil {
+			head, err := currentRepositoryCommit(root)
+			if err != nil {
+				return summary, fmt.Errorf("resolve repository HEAD for runtime security evidence: %w", err)
+			}
+			dirty, err := runtimeSecurityWatchedPathsDirty(root)
+			if err != nil {
+				return summary, err
+			}
+			if dirty {
+				return summary, fmt.Errorf("runtime security evidence source_commit %s is stale relative to HEAD %s: watched runtime or security-policy paths have uncommitted changes", evidence.SourceCommit, head)
+			}
+			if err := ensureGitAncestor(root, evidence.SourceCommit, head); err != nil {
+				return summary, fmt.Errorf("runtime security evidence source_commit %s is not a valid ancestor of HEAD %s: %w", evidence.SourceCommit, head, err)
+			}
+			stale, err := runtimeSecurityWatchedPathsChanged(root, evidence.SourceCommit, head)
+			if err != nil {
+				return summary, err
+			}
+			if evidence.WatchedTreeDigest != "" {
+				if !watchedTreeDigestPattern.MatchString(evidence.WatchedTreeDigest) {
+					return summary, fmt.Errorf("runtime security evidence watched_tree_digest must match sha256:<64-hex>")
+				}
+				headDigest, err := computeWatchedTreeDigest(root, head)
+				if err != nil {
+					return summary, err
+				}
+				if headDigest != evidence.WatchedTreeDigest {
+					return summary, fmt.Errorf("runtime security evidence watched_tree_digest %s is stale relative to HEAD %s (%s): watched runtime or security-policy paths changed", evidence.WatchedTreeDigest, head, headDigest)
+				}
+			} else if stale {
+				return summary, fmt.Errorf("runtime security evidence source_commit %s is stale relative to HEAD %s: watched runtime or security-policy paths changed", evidence.SourceCommit, head)
+			}
 		}
 	}
 	return summary, nil
+}
+
+var watchedTreeDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+var runtimeSecurityWatchedPaths = []string{
+	"product-runtime",
+	"engineering/security/runtime-security-policy.json",
+	"engineering/security/security-gates.json",
+	"engineering/architecture/boundaries.json",
+	"tools/cmdr-dev/security_tests.go",
+	"tools/cmdr-dev/security_gates.go",
+	"tools/cmdr-dev/runtime_security_node.go",
+	"tools/cmdr-dev/architecture.go",
+}
+
+func computeWatchedTreeDigest(root, commit string) (string, error) {
+	normalized, err := validateFullCommitID(commit)
+	if err != nil {
+		return "", fmt.Errorf("invalid commit for watched tree digest: %w", err)
+	}
+	args := append([]string{"-C", root, "ls-tree", "-r", "-z", "--full-tree", normalized, "--"}, runtimeSecurityWatchedPaths...)
+	cmd := exec.Command("git", args...) // #nosec G204,G702 -- fixed git ls-tree with full-hex validated commit and static watched paths
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("compute watched tree digest for %s: %w (%s)", normalized, err, strings.TrimSpace(stderr.String()))
+	}
+	rawRecords := bytes.Split(stdout.Bytes(), []byte{0})
+	var records []string
+	for _, rec := range rawRecords {
+		if len(rec) == 0 {
+			continue
+		}
+		records = append(records, string(rec))
+	}
+	if len(records) == 0 {
+		return "", fmt.Errorf("compute watched tree digest for %s: no watched tree entries found", normalized)
+	}
+	sort.Strings(records)
+	watched := append([]string(nil), runtimeSecurityWatchedPaths...)
+	sort.Strings(watched)
+	h := sha256.New()
+	for _, p := range watched {
+		h.Write([]byte("watched:"))
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	h.Write([]byte("entries"))
+	h.Write([]byte{0})
+	for _, rec := range records {
+		h.Write([]byte(rec))
+		h.Write([]byte{0})
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func runtimeSecurityWatchedPathsDirty(root string) (bool, error) {
+	args := append([]string{"-C", root, "status", "--porcelain", "-z", "--untracked-files=all", "--"}, runtimeSecurityWatchedPaths...)
+	cmd := exec.Command("git", args...) // #nosec G204,G702 -- fixed git status with static watched paths
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return false, fmt.Errorf("check watched runtime security paths working tree status: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return len(stdout.Bytes()) > 0, nil
+}
+
+func runtimeSecurityWatchedPathsChanged(root, fromCommit, toCommit string) (bool, error) {
+	from, err := validateFullCommitID(fromCommit)
+	if err != nil {
+		return false, fmt.Errorf("invalid evidence source_commit: %w", err)
+	}
+	to, err := validateFullCommitID(toCommit)
+	if err != nil {
+		return false, fmt.Errorf("invalid repository HEAD commit: %w", err)
+	}
+	if from == to {
+		return false, nil
+	}
+	args := append([]string{"-C", root, "diff", "--no-ext-diff", "--no-renames", "--quiet", from, to, "--"}, runtimeSecurityWatchedPaths...)
+	cmd := exec.Command("git", args...) // #nosec G204,G702 -- fixed git diff with full-hex validated commits and static watched paths
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if ok := errorAs(err, &exitErr); ok && exitErr.ExitCode() == 1 {
+			return true, nil
+		}
+		return false, fmt.Errorf("verify runtime security evidence equivalence between %s and %s: %w", from, to, err)
+	}
+	return false, nil
 }
 
 func validateCommittedRuntimeSecurityEvidence(
@@ -703,7 +833,7 @@ func validateCommittedRuntimeSecurityEvidence(
 
 	var runtime []ArchitectureBoundary
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtime = append(runtime, boundary)
 		}
 	}
@@ -753,7 +883,7 @@ func validateCommittedRuntimeSecurityEvidence(
 		if evidence.Status != "not-applicable" {
 			return summary, fmt.Errorf("runtime security evidence must be not-applicable while no product runtime exists")
 		}
-		if evidence.SourceCommit != "" || evidence.GlobalCoveragePercent != nil || len(evidence.Scopes) != 0 {
+		if evidence.SourceCommit != "" || evidence.WatchedTreeDigest != "" || evidence.GlobalCoveragePercent != nil || len(evidence.Scopes) != 0 {
 			return summary, fmt.Errorf("not-applicable runtime security evidence must contain only a reason")
 		}
 		summary.CoverageStatus = "not-applicable"
@@ -817,7 +947,7 @@ func validateCommittedRuntimeSecurityEvidence(
 		return summary, fmt.Errorf("runtime security evidence status %q does not match detected state %q", evidence.Status, expectedStatus)
 	}
 	if expectedStatus == "preimplementation" {
-		if evidence.SourceCommit != "" || evidence.GlobalCoveragePercent != nil {
+		if evidence.SourceCommit != "" || evidence.WatchedTreeDigest != "" || evidence.GlobalCoveragePercent != nil {
 			return summary, fmt.Errorf("preimplementation runtime evidence must not claim commit-bound coverage")
 		}
 		summary.CoverageStatus = "preimplementation"
@@ -827,6 +957,9 @@ func validateCommittedRuntimeSecurityEvidence(
 
 	if !fullCommitIDPattern.MatchString(evidence.SourceCommit) {
 		return summary, fmt.Errorf("runtime security evidence source_commit must be a full 40-character hexadecimal commit id")
+	}
+	if evidence.WatchedTreeDigest != "" && !watchedTreeDigestPattern.MatchString(evidence.WatchedTreeDigest) {
+		return summary, fmt.Errorf("runtime security evidence watched_tree_digest must match sha256:<64-hex>")
 	}
 	if evidence.GlobalCoveragePercent == nil || !validCoveragePercent(*evidence.GlobalCoveragePercent) {
 		return summary, fmt.Errorf("runtime security evidence requires a valid global coverage percent")
@@ -894,7 +1027,7 @@ func evaluateSecurityTestPolicy(
 ) (SecurityTestAuditSummary, error) {
 	states := map[string]string{}
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			states[boundary.ID] = "implemented"
 		}
 	}
@@ -921,7 +1054,7 @@ func evaluateSecurityTestPolicyWithImplementationStates(
 
 	var runtime []ArchitectureBoundary
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind == "product-runtime" {
+		if isProductRuntimeBoundary(boundary.Kind) {
 			runtime = append(runtime, boundary)
 		}
 	}
@@ -971,7 +1104,7 @@ func evaluateSecurityTestPolicyWithImplementationStates(
 		if evidence.Status != "not-applicable" {
 			return summary, fmt.Errorf("runtime security evidence must be not-applicable while no product runtime exists")
 		}
-		if strings.TrimSpace(evidence.Reason) == "" || evidence.SourceCommit != "" || evidence.GlobalCoveragePercent != nil || len(evidence.Scopes) != 0 {
+		if strings.TrimSpace(evidence.Reason) == "" || evidence.SourceCommit != "" || evidence.WatchedTreeDigest != "" || evidence.GlobalCoveragePercent != nil || len(evidence.Scopes) != 0 {
 			return summary, fmt.Errorf("not-applicable runtime security evidence must contain only a reason")
 		}
 		summary.CoverageStatus = "not-applicable"
@@ -1035,7 +1168,7 @@ func evaluateSecurityTestPolicyWithImplementationStates(
 		return summary, fmt.Errorf("runtime security evidence status %q does not match detected state %q", evidence.Status, expectedStatus)
 	}
 	if expectedStatus == "preimplementation" {
-		if strings.TrimSpace(evidence.Reason) == "" || evidence.SourceCommit != "" || evidence.GlobalCoveragePercent != nil {
+		if strings.TrimSpace(evidence.Reason) == "" || evidence.SourceCommit != "" || evidence.WatchedTreeDigest != "" || evidence.GlobalCoveragePercent != nil {
 			return summary, fmt.Errorf("preimplementation runtime evidence requires a reason and must not claim commit-bound coverage")
 		}
 		summary.CoverageStatus = "preimplementation"
@@ -1048,6 +1181,9 @@ func evaluateSecurityTestPolicyWithImplementationStates(
 	}
 	if !fullCommitIDPattern.MatchString(evidence.SourceCommit) || evidence.SourceCommit != currentCommit {
 		return summary, fmt.Errorf("runtime security evidence source_commit does not match checked-out commit")
+	}
+	if evidence.WatchedTreeDigest != "" && !watchedTreeDigestPattern.MatchString(evidence.WatchedTreeDigest) {
+		return summary, fmt.Errorf("runtime security evidence watched_tree_digest must match sha256:<64-hex>")
 	}
 	if evidence.GlobalCoveragePercent == nil || !validCoveragePercent(*evidence.GlobalCoveragePercent) {
 		return summary, fmt.Errorf("runtime security evidence requires a valid global coverage percent")
@@ -1112,7 +1248,7 @@ func evaluateSecurityTestPolicyWithImplementationStates(
 func detectRuntimeImplementationStates(root string, architecture ArchitectureRegistry) (map[string]string, error) {
 	states := map[string]string{}
 	for _, boundary := range architecture.Boundaries {
-		if boundary.Kind != "product-runtime" {
+		if !isProductRuntimeBoundary(boundary.Kind) {
 			continue
 		}
 		state, err := detectRuntimeBoundaryImplementationState(root, boundary)

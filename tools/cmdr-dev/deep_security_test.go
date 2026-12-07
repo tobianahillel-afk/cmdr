@@ -154,3 +154,83 @@ func TestDeepSecurityRejectsTargetOutsideRuntimeBoundary(t *testing.T) {
 		t.Fatal("expected unknown runtime boundary rejection")
 	}
 }
+
+func TestDeepSecurityAcceptsProductModuleBoundary(t *testing.T) {
+	arch := deepRuntimeArchitecture()
+	arch.Boundaries = append(arch.Boundaries, ArchitectureBoundary{
+		ID: "studio-catalog-runtime", Kind: "product-module", Roots: []string{"product-runtime/studio-catalog/**"},
+	})
+	target := DeepSecurityTarget{
+		ID: "FUZZ-STUDIO-CATALOG", GateID: "SEC-FUZZ-001", Kind: "fuzz", BoundaryID: "studio-catalog-runtime",
+		Owner: "E10-STD-001C-RUNTIME", Target: "FuzzDecodeCursor", Seed: "studio-cursor-seed-v1",
+		Configuration: "go-fuzz-5s-v1", MinimumDurationSec: 5, SyntheticOnly: true,
+	}
+	policy := baseDeepPolicy(target)
+	if err := validateDeepSecurityPolicy(policy, deepTestRegistry("active"), arch); err != nil {
+		t.Fatalf("expected product-module boundary to be accepted: %v", err)
+	}
+	summary, err := evaluateDeepSecurityPolicy(
+		"", "pr", "", []string{"product-runtime/studio-catalog/model.go"},
+		"0123456789abcdef0123456789abcdef01234567",
+		arch, deepTestRegistry("active"),
+		baseRuntimePolicy(RuntimeSecurityScope{
+			BoundaryID: "studio-catalog-runtime", Owner: "E10-STD-001C-RUNTIME",
+			SecurityCriticalPaths:  []string{"product-runtime/studio-catalog/**"},
+			AuthorizationRationale: "synthetic test", TenantIsolationRationale: "synthetic test",
+		}), policy,
+	)
+	if err != nil {
+		t.Fatalf("expected sensitive PR with active product-module target to succeed: %v", err)
+	}
+	if summary.RuntimeBoundaries != 2 || !summary.SecuritySensitiveChange || summary.SelectedTargets != 1 || summary.DeferredGates != 2 {
+		t.Fatalf("unexpected product-module deep security summary: %+v", summary)
+	}
+	for _, decision := range summary.Decisions {
+		if decision.GateID == "SEC-FUZZ-001" && decision.Decision != "pr-risk-triggered" {
+			t.Fatalf("expected pr-risk-triggered for SEC-FUZZ-001, got %+v", decision)
+		}
+	}
+}
+
+func TestDeepSecurityEvidenceOnlyFailsClosedOnMissingFile(t *testing.T) {
+	root := t.TempDir()
+	target := DeepSecurityTarget{
+		ID: "api-dast", GateID: "SEC-DAST-001", Kind: "dast", BoundaryID: "api",
+		Owner: "runtime-security", Target: "^TestDAST_API$", Seed: "dast-seed-v1",
+		Configuration: "httptest-loopback-dast-v1", MinimumDurationSec: 1, SyntheticOnly: true,
+	}
+	if _, err := evaluateDeepSecurityPolicyWithOptions(
+		root,
+		DeepSecurityRunOptions{Stage: "on-demand", EvidenceOnly: true},
+		nil,
+		"0123456789abcdef0123456789abcdef01234567",
+		deepRuntimeArchitecture(), deepTestRegistry("active"), deepRuntimePolicy(), baseDeepPolicy(target),
+	); err == nil {
+		t.Fatal("expected --evidence-only to fail closed when evidence file is missing")
+	}
+}
+
+func TestDeepSecurityRejectsInvalidTargetSpec(t *testing.T) {
+	badTargets := []DeepSecurityTarget{
+		{
+			ID: "bad-fuzz", GateID: "SEC-FUZZ-001", Kind: "fuzz", BoundaryID: "api",
+			Owner: "runtime-security", Target: "FuzzBad;rm -rf /", Seed: "seed",
+			Configuration: "cfg", MinimumDurationSec: 5, SyntheticOnly: true,
+		},
+		{
+			ID: "bad-dast", GateID: "SEC-DAST-001", Kind: "dast", BoundaryID: "api",
+			Owner: "runtime-security", Target: "../../evil:TestDAST", Seed: "seed",
+			Configuration: "cfg", MinimumDurationSec: 1, SyntheticOnly: true,
+		},
+		{
+			ID: "bad-race", GateID: "SEC-RACE-001", Kind: "race", BoundaryID: "api",
+			Owner: "runtime-security", Target: "../other/...", Seed: "seed",
+			Configuration: "cfg", MinimumDurationSec: 1, SyntheticOnly: true,
+		},
+	}
+	for _, target := range badTargets {
+		if err := validateDeepSecurityPolicy(baseDeepPolicy(target), deepTestRegistry("active"), deepRuntimeArchitecture()); err == nil {
+			t.Fatalf("expected invalid target spec %q to fail validation", target.Target)
+		}
+	}
+}

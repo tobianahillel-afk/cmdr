@@ -4,7 +4,7 @@
 **Titre :** Tool Output, Result and Error Contract  
 **Module Produit :** `cmdr-studio` / `studio-foundations`  
 **Spécification Canonique :** `cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md`  
-**Priorité d'Ordonnancement :** Immédiate (`reuse-first-v1` — suite logique de `CAP-STD-004`)  
+**Priorité d'Ordonnancement :** Immédiate (`multi-dimensional-v1` aligné sur le lot `READY` `E10-STD-005A-OUTPUT` — suite logique de `CAP-STD-004`)  
 **Frontière Architecturale :** `studio-catalog-runtime` (`product-runtime/studio-catalog/**`)
 
 ---
@@ -59,15 +59,16 @@ Conformément à `cap-std-005-tool-output-result-and-error-contract.md` (baselin
 - Tests de non-mutation et d'isolation des locataires.
 
 ### Étape 4 : Manifeste et Intégration
-- Création du lot `E10-STD-005A-OUTPUT` sous `work/lots/`.
-- Mise à jour du graphe de travail `work/graph.json`.
-- Enregistrement dans le registre d'implémentation `engineering/implementation/ledger.json`.
+- Lot `E10-STD-005A-OUTPUT` préparé à l'état `READY` sous `work/lots/E10-STD-005A-OUTPUT/manifest.json` (schema v2, sans implémentation runtime prématurée).
+- Graphe de travail `work/graph.json` mis à jour (`E10-STD-004A-INPUT` débloque `E10-STD-005A-OUTPUT` en `READY`, `E10-SCALE-007` en `IN_PROGRESS`).
+- Après implémentation et tests dans le prochain incrément, enregistrement dans le registre d'implémentation `engineering/implementation/ledger.json`.
 
 ---
 
 ## 4. Statut de Préparation
 
 - **Spécification :** PRÊTE (conforme et figée dans `cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md`).
-- **Dépendances amont :** SATISFAITES (`CAP-STD-004` intégré au commit `63598553`).
-- **Outillage de gouvernance :** OPÉRATIONNEL (`MAINLINE_HEALTH_GATE` actif, 100% tests verts).
-- **Prochaine action :** Créer la branche `feat/cap-std-005-tool-output-contract` depuis le HEAD validé de `main` dès lancement du prochain incrément.
+- **Dépendances amont :** SATISFAITES (`CAP-STD-004` / `E10-STD-004A-INPUT` intégré au commit `63598553` et `ACCEPTED` dans `work/graph.json`).
+- **Lot de travail :** `E10-STD-005A-OUTPUT` prêt (`READY`) avec manifeste schema v2 et zéro fichier d'implémentation runtime prématuré.
+- **Outillage de gouvernance :** OPÉRATIONNEL (`MAINLINE_HEALTH_GATE` actif, `cmdr-dev next` et `implementation-wave` alignés sur `E10-STD-005A-OUTPUT` / `CAP-STD-005`).
+- **Prochaine action :** Créer la branche `feat/cap-std-005-tool-output-contract` depuis le HEAD certifié de `main` dès lancement du prochain incrément.

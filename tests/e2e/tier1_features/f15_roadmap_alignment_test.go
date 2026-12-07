@@ -2,6 +2,7 @@ package tier1_features
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,7 +79,7 @@ func TestT1_F15_3_RoadmapDependenciesAndRisksDocumented(t *testing.T) {
 	t.Log("T1.F15.3 PASS: CAP-STD-005 upstream dependencies (CAP-STD-004) and risks documented")
 }
 
-// T1.F15.4: Verify zero premature implementation files for CAP-STD-005 exist in runtime.
+// T1.F15.4: Verify zero premature implementation files for CAP-STD-005 exist in runtime while E10-STD-005A-OUTPUT is READY.
 func TestT1_F15_4_ZeroPrematureImplementationFiles(t *testing.T) {
 	root, err := harness.RepoRoot()
 	if err != nil {
@@ -87,15 +88,78 @@ func TestT1_F15_4_ZeroPrematureImplementationFiles(t *testing.T) {
 
 	toolOutputPath := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output.go")
 	if _, err := os.Stat(toolOutputPath); err == nil {
-		t.Fatal("premature implementation file product-runtime/studio-catalog/tool_output.go must not exist before stabilization certification")
+		t.Fatal("premature implementation file product-runtime/studio-catalog/tool_output.go must not exist before CAP-STD-005 increment")
 	}
 
-	lotPath := filepath.Join(root, "work", "lots", "E10-STD-005A-OUTPUT")
-	if _, err := os.Stat(lotPath); err == nil {
-		t.Fatal("premature lot work/lots/E10-STD-005A-OUTPUT must not exist before stabilization certification")
+	toolOutputTestPath := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output_test.go")
+	if _, err := os.Stat(toolOutputTestPath); err == nil {
+		t.Fatal("premature test file product-runtime/studio-catalog/tool_output_test.go must not exist before CAP-STD-005 increment")
 	}
 
-	t.Log("T1.F15.4 PASS: zero premature implementation files or lots for CAP-STD-005 exist in repository")
+	handoffPath := filepath.Join(root, "work", "lots", "E10-STD-005A-OUTPUT", "HANDOFF.json")
+	if _, err := os.Stat(handoffPath); err == nil {
+		t.Fatal("premature HANDOFF.json for E10-STD-005A-OUTPUT must not exist before CAP-STD-005 implementation")
+	}
+
+	manifestPath := filepath.Join(root, "work", "lots", "E10-STD-005A-OUTPUT", "manifest.json")
+	manifestRaw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("expected READY schema v2 manifest at work/lots/E10-STD-005A-OUTPUT/manifest.json: %v", err)
+	}
+	var manifest struct {
+		SchemaVersion int    `json:"schema_version"`
+		ID            string `json:"id"`
+		ProductRefs   struct {
+			Capabilities []string `json:"capabilities"`
+		} `json:"product_refs"`
+	}
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatalf("failed to parse E10-STD-005A-OUTPUT/manifest.json: %v", err)
+	}
+	if manifest.SchemaVersion != 2 || manifest.ID != "E10-STD-005A-OUTPUT" {
+		t.Fatalf("unexpected E10-STD-005A-OUTPUT manifest header: %+v", manifest)
+	}
+	hasCapStd005 := false
+	for _, capID := range manifest.ProductRefs.Capabilities {
+		if capID == "CAP-STD-005" {
+			hasCapStd005 = true
+			break
+		}
+	}
+	if !hasCapStd005 {
+		t.Fatalf("E10-STD-005A-OUTPUT manifest must reference CAP-STD-005, got %v", manifest.ProductRefs.Capabilities)
+	}
+
+	graphRaw, err := os.ReadFile(filepath.Join(root, "work", "graph.json"))
+	if err != nil {
+		t.Fatalf("failed to read work/graph.json: %v", err)
+	}
+	var graph struct {
+		Nodes []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(graphRaw, &graph); err != nil {
+		t.Fatalf("failed to parse work/graph.json: %v", err)
+	}
+	foundReadyNode := false
+	for _, n := range graph.Nodes {
+		if n.Status == "PLANNED" {
+			t.Fatalf("unreconciled PLANNED node %s remains in work/graph.json", n.ID)
+		}
+		if n.ID == "E10-STD-005A-OUTPUT" {
+			if n.Status != "READY" {
+				t.Fatalf("E10-STD-005A-OUTPUT must be READY (not %s)", n.Status)
+			}
+			foundReadyNode = true
+		}
+	}
+	if !foundReadyNode {
+		t.Fatal("work/graph.json missing E10-STD-005A-OUTPUT READY node")
+	}
+
+	t.Log("T1.F15.4 PASS: E10-STD-005A-OUTPUT is READY (schema v2, 0 PLANNED) with zero premature runtime implementation files")
 }
 
 // T1.F15.5: Verify roadmap explicitly requires certified healthy mainline before launch.

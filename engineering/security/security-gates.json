@@ -234,7 +234,7 @@
       "id": "SEC-FUZZ-001",
       "title": "Parser and protocol fuzzing",
       "control_family": "fuzz",
-      "readiness": "deferred-runtime",
+      "readiness": "active",
       "stages": [
         "pr",
         "nightly",
@@ -252,14 +252,14 @@
       "evidence_kinds": [
         "fuzz-report"
       ],
-      "implementation_key": "",
-      "activation_condition": "requires concrete parser/protocol fuzz targets"
+      "implementation_key": "go-deep-fuzz-runner-v1",
+      "activation_condition": "active for CMDR Go runtime boundaries: bounded Go stdlib fuzz targets registered in deep-security-policy.json"
     },
     {
       "id": "SEC-DAST-001",
       "title": "Dynamic application security testing",
       "control_family": "dast",
-      "readiness": "deferred-runtime",
+      "readiness": "active",
       "stages": [
         "pr",
         "nightly",
@@ -277,14 +277,14 @@
       "evidence_kinds": [
         "dast-report"
       ],
-      "implementation_key": "",
-      "activation_condition": "requires an isolated runnable web/API target with synthetic data"
+      "implementation_key": "go-deep-dast-runner-v1",
+      "activation_condition": "active for CMDR isolated loopback HTTP host and client-server boundaries registered in deep-security-policy.json"
     },
     {
       "id": "SEC-RACE-001",
       "title": "Race, concurrency and sanitizer security testing",
       "control_family": "race-concurrency",
-      "readiness": "deferred-runtime",
+      "readiness": "active",
       "stages": [
         "pr",
         "nightly",
@@ -303,8 +303,8 @@
       "evidence_kinds": [
         "test-result"
       ],
-      "implementation_key": "",
-      "activation_condition": "requires concrete concurrent/native runtime targets and language-specific race or sanitizer tooling"
+      "implementation_key": "go-deep-race-runner-v1",
+      "activation_condition": "active for all 12 Go product-runtime and product-module boundaries using bounded go test -race execution"
     },
     {
       "id": "SEC-SUPPLY-001",

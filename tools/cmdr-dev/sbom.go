@@ -157,7 +157,7 @@ func collectSBOMInputs(root string) ([]sbomInputComponent, []UnsupportedDependen
 	var inputs []sbomInputComponent
 	var unsupported []UnsupportedDependencyManifest
 	for _, boundary := range registry.Boundaries {
-		if boundary.Kind != "product-runtime" {
+		if !isProductRuntimeBoundary(boundary.Kind) {
 			continue
 		}
 		for _, rootPattern := range boundary.Roots {
