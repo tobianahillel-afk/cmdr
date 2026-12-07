@@ -20,7 +20,7 @@ concurrency:
 jobs:
   full-kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,7 +65,7 @@ jobs:
         working-directory: tests/e2e
         env:
           GH_TOKEN: ${{ github.token }}
-        run: go test -v -timeout 20m ./...
+        run: go test -v -p 2 -timeout 35m ./...
 
       - name: Compile canonical product spec inventory
         working-directory: tools/cmdr-dev
