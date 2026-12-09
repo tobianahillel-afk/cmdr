@@ -549,7 +549,7 @@ func TestToolInput_CrossTenantIsolation_Enforced(t *testing.T) {
 			{
 				ParameterName: "api_key",
 				SourceType:    BindingSourceSecretRef,
-				SecretRef:     &SecretReference{RefID: "sec-mssp", TenantID: "tenant-bravo"}, // Allowed in ATS
+				SecretRef:     &SecretReference{RefID: "sec-mssp", TenantID: "tenant-bravo", SecretType: "api-key"}, // Allowed in ATS
 			},
 			{
 				ParameterName: "incident_case",
@@ -573,8 +573,9 @@ func TestToolInput_ConstraintsValidation(t *testing.T) {
 	minL := 5
 	maxL := 10
 	contract := &ToolInputContract{
-		ToolID:   "tool-constraints",
-		TenantID: "tenant-alpha",
+		ToolID:      "tool-constraints",
+		ToolVersion: "1.0.0",
+		TenantID:    "tenant-alpha",
 		Parameters: []InputParameterDefinition{
 			{
 				Name:           "username",
@@ -726,7 +727,7 @@ func TestToolInput_Class2_PrepareCorrectedBindings(t *testing.T) {
 		{
 			ParameterName: "api_key",
 			SourceType:    BindingSourceSecretRef,
-			SecretRef:     &SecretReference{RefID: "sec-1", TenantID: "tenant-alpha"},
+			SecretRef:     &SecretReference{RefID: "sec-1", TenantID: "tenant-alpha", SecretType: "api-key"},
 		},
 	}
 

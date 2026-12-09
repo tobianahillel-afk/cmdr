@@ -33,8 +33,9 @@ func TestChallenge_ToolInput_NullAndMalformedEdgeCases(t *testing.T) {
 
 	t.Run("Nil Bindings Slice with Required Parameters", func(t *testing.T) {
 		contract := &ToolInputContract{
-			ToolID:   "tool-edge",
-			TenantID: "tenant-alpha",
+			ToolID:      "tool-edge",
+			ToolVersion: "1.0.0",
+			TenantID:    "tenant-alpha",
 			Parameters: []InputParameterDefinition{
 				{Name: "req_param", FunctionalType: FunctionalTypeString, Required: true},
 			},
@@ -50,8 +51,9 @@ func TestChallenge_ToolInput_NullAndMalformedEdgeCases(t *testing.T) {
 
 	t.Run("Empty Struct Binding with Zero Values", func(t *testing.T) {
 		contract := &ToolInputContract{
-			ToolID:   "tool-edge",
-			TenantID: "tenant-alpha",
+			ToolID:      "tool-edge",
+			ToolVersion: "1.0.0",
+			TenantID:    "tenant-alpha",
 			Parameters: []InputParameterDefinition{
 				{Name: "int_param", FunctionalType: FunctionalTypeInteger, Required: true},
 			},
@@ -68,8 +70,9 @@ func TestChallenge_ToolInput_NullAndMalformedEdgeCases(t *testing.T) {
 
 	t.Run("Extreme Integer Values and Floating-point Boundaries", func(t *testing.T) {
 		contract := &ToolInputContract{
-			ToolID:   "tool-edge",
-			TenantID: "tenant-alpha",
+			ToolID:      "tool-edge",
+			ToolVersion: "1.0.0",
+			TenantID:    "tenant-alpha",
 			Parameters: []InputParameterDefinition{
 				{Name: "max_int", FunctionalType: FunctionalTypeInteger, Required: true},
 				{Name: "min_int", FunctionalType: FunctionalTypeInteger, Required: true},
@@ -96,8 +99,9 @@ func TestChallenge_ToolInput_NullAndMalformedEdgeCases(t *testing.T) {
 
 func TestChallenge_ToolInput_InjectionPayloads(t *testing.T) {
 	contract := &ToolInputContract{
-		ToolID:   "tool-security",
-		TenantID: "tenant-alpha",
+		ToolID:      "tool-security",
+		ToolVersion: "1.0.0",
+		TenantID:    "tenant-alpha",
 		Parameters: []InputParameterDefinition{
 			{
 				Name:           "filter_expression",
@@ -167,8 +171,9 @@ func TestChallenge_ToolInput_InjectionPayloads(t *testing.T) {
 
 func TestChallenge_ToolInput_SecretExtractionAttempts(t *testing.T) {
 	contract := &ToolInputContract{
-		ToolID:   "tool-vault",
-		TenantID: "tenant-alpha",
+		ToolID:      "tool-vault",
+		ToolVersion: "1.0.0",
+		TenantID:    "tenant-alpha",
 		Parameters: []InputParameterDefinition{
 			{
 				Name:           "vault_token",
@@ -928,8 +933,9 @@ func TestChallenge_OptionalDefaults_StrictValidation(t *testing.T) {
 
 	t.Run("Valid Optional Default Passes Validation", func(t *testing.T) {
 		contract := &ToolInputContract{
-			ToolID:   "tool-valid-def",
-			TenantID: "tenant-defaults-test",
+			ToolID:      "tool-valid-def",
+			ToolVersion: "1.0.0",
+			TenantID:    "tenant-defaults-test",
 			Parameters: []InputParameterDefinition{
 				{
 					Name:           "port",

@@ -23,12 +23,29 @@ const (
 	PermStudioControlRoomRead     = "perm.studio.control-room.read"
 )
 
-// AuthContext holds caller identity, tenant authorization context, and permissions.
+// AuthContext holds caller identity, tenant/environment authorization context, and permissions.
 type AuthContext struct {
-	PrincipalID          string          `json:"principal_id"`
-	TenantID             string          `json:"tenant_id"`
-	AuthorizedTenantSet  []string        `json:"authorized_tenant_set"` // ATS for MSSP aggregation
-	Permissions          map[string]bool `json:"permissions"`
+	PrincipalID            string          `json:"principal_id"`
+	TenantID               string          `json:"tenant_id"`
+	EnvironmentID          string          `json:"environment_id,omitempty"`
+	AuthorizedTenantSet    []string        `json:"authorized_tenant_set"`             // ATS for MSSP aggregation
+	AuthorizedEnvironments []string        `json:"authorized_environments,omitempty"` // Explicit allowed environments for caller
+	Permissions            map[string]bool `json:"permissions"`
+}
+
+// isWildcardScopeSelector rejects wildcard selectors ("*", "%", "all") case-insensitively.
+func isWildcardScopeSelector(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	return trimmed == "*" || trimmed == "%" || strings.EqualFold(trimmed, "all")
+}
+
+// WithEnvironment returns a copy of AuthContext bound to the specified environment and optional allowed set.
+func (ac AuthContext) WithEnvironment(envID string, authorizedEnvs ...string) AuthContext {
+	ac.EnvironmentID = strings.TrimSpace(envID)
+	if len(authorizedEnvs) > 0 {
+		ac.AuthorizedEnvironments = cloneStrings(authorizedEnvs)
+	}
+	return ac
 }
 
 // NewAuthContext constructs an AuthContext with normalized permissions.
