@@ -66,7 +66,7 @@ func setupOutputTestService(t *testing.T) (*DefaultToolOutputService, *InMemoryT
 	}
 	svc := NewDefaultToolOutputService(cStore, tStore)
 	mgr := NewAuthContext("mgr-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermStudioArtifactManage, PermCmdrStudioVersionRead).WithEnvironment("env-dev", "env-dev")
-	reader := NewAuthContext("analyst-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermInvestigateArtifactRead, PermGovernResultRead).WithEnvironment("env-dev", "env-dev")
+	reader := NewAuthContext("analyst-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermInvestigateArtifactRead, PermGovernResultRead, PermCommandRead).WithEnvironment("env-dev", "env-dev")
 	return svc, cStore, tStore, mgr, reader
 }
 

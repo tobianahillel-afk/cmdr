@@ -24,7 +24,8 @@
       "perm.studio.agent-team.read",
       "perm.cmdr-studio.version.read",
       "perm.govern.result.read",
-      "perm.investigate.artifact.read"
+      "perm.investigate.artifact.read",
+      "perm.command.read"
     ],
     "open_decisions": [],
     "implementation_contracts": [

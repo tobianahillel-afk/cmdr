@@ -4,7 +4,7 @@
 **Titre :** Tool Output, Result and Error Contract  
 **Module Produit :** `cmdr-studio` / `studio-foundations`  
 **Spécification Canonique :** `cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md`  
-**Priorité d'Ordonnancement :** Immédiate (`multi-dimensional-v1` aligné sur le lot `READY` `E10-STD-005A-OUTPUT` — suite logique de `CAP-STD-004`)  
+**Priorité d'Ordonnancement :** Livrée en périmètre borné (`E10-STD-005A-OUTPUT` `ACCEPTED` ; prochain candidat `multi-dimensional-v1` : `CAP-STD-015`)  
 **Frontière Architecturale :** `studio-catalog-runtime` (`product-runtime/studio-catalog/**`)
 
 ---

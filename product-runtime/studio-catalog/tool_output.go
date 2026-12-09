@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -26,6 +27,7 @@ import (
 const (
 	PermGovernResultRead        = "perm.govern.result.read"
 	PermInvestigateArtifactRead = "perm.investigate.artifact.read"
+	PermCommandRead             = "perm.command.read"
 
 	// TechnicalQualificationUnqualified is the immutable semantic label on every
 	// Studio technical output projection and link reference under CAP-STD-005.
@@ -83,10 +85,12 @@ func (s ToolExecutionState) IsValid() bool {
 }
 
 var (
-	inlineSecretKVPattern = regexp.MustCompile(`(?i)\b(password|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)`)
-	inlineBearerPattern   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}`)
-	inlineTokenPattern    = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})\b`)
-	outputDigestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	inlineAuthHeaderPattern = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)(bearer|basic|token|apikey|digest)\s+("[^"]*"|'[^']*'|[^\s,;]+)`)
+	inlineBearerPattern     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}`)
+	inlineCredURLPattern    = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^/\s:@]+):([^/\s@]+)@`)
+	inlineTokenPattern      = regexp.MustCompile(`(^|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})`)
+	inlineSecretKVPattern   = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization))(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)`)
+	outputDigestPattern     = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
 
 // OutputFieldDefinition describes a declared technical output field in a ToolOutputContract.
@@ -241,6 +245,8 @@ type ToolExecutionOutcome struct {
 	ToolVersion                   string                  `json:"tool_version"`
 	TenantID                      string                  `json:"tenant_id"`
 	EnvironmentID                 string                  `json:"environment_id,omitempty"`
+	ContractAuthority             ContractAuthority       `json:"contract_authority"`
+	ValidationMode                ValidationMode          `json:"validation_mode"`
 	State                         ToolExecutionState      `json:"state"`
 	QualificationStatus           string                  `json:"qualification_status"`
 	AutoPromoted                  bool                    `json:"auto_promoted"`
@@ -260,10 +266,34 @@ type ToolExecutionOutcome struct {
 	ValidationIssues              []OutputValidationIssue `json:"validation_issues,omitempty"`
 	Provenance                    ToolCallProvenance      `json:"provenance"`
 	declaredSensitive             map[string]bool
+	declaredRestricted            map[string]bool
+	restrictedAllowed             bool
+	contractAuthority             ContractAuthority
+	validationMode                ValidationMode
+	canonicalState                ToolExecutionState
+}
+
+func (o ToolExecutionOutcome) effectiveAuthority() (ContractAuthority, ValidationMode) {
+	if o.contractAuthority == ContractAuthorityCanonicalStore {
+		return ContractAuthorityCanonicalStore, ValidationModeAuthoritative
+	}
+	return ContractAuthorityCallerDraft, ValidationModeDraftPreview
+}
+
+func (o ToolExecutionOutcome) clampedState() ToolExecutionState {
+	if o.canonicalState.IsValid() {
+		return o.canonicalState
+	}
+	if o.State.IsValid() {
+		return o.State
+	}
+	return ToolExecStateFailed
 }
 
 func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 	cp := o
+	cp.ContractAuthority, cp.ValidationMode = o.effectiveAuthority()
+	cp.State = o.clampedState()
 	cp.QualificationStatus = TechnicalQualificationUnqualified
 	cp.AutoPromoted = false
 	cp.BusinessOutcomeClaimed = false
@@ -271,10 +301,7 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 	cp.DeterministicOnly = true
 	cp.AIIndependent = true
 	cp.HumanSummary = redactOutputText(o.HumanSummary, nil)
-	cp.Provenance = o.Provenance.Clone()
-	for i, ref := range cp.Provenance.InputRefs {
-		cp.Provenance.InputRefs[i] = redactOutputText(ref, nil)
-	}
+	cp.Provenance = redactProvenance(o.Provenance, nil)
 	if o.StructuredOutput != nil {
 		sensitive := make(map[string]bool, len(o.MaskedFields)+len(o.declaredSensitive))
 		for _, f := range o.MaskedFields {
@@ -283,12 +310,26 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 		for f := range o.declaredSensitive {
 			sensitive[f] = true
 		}
-		sanitized, _, _ := sanitizeOutputMap(o.StructuredOutput, sensitive, nil, false, nil, 0)
-		cp.StructuredOutput = sanitized
+		var restricted map[string]bool
+		if !o.restrictedAllowed {
+			restricted = make(map[string]bool, len(o.RestrictedFields)+len(o.declaredRestricted))
+			for _, f := range o.RestrictedFields {
+				restricted[strings.ToLower(strings.TrimSpace(f))] = true
+			}
+			for f := range o.declaredRestricted {
+				restricted[f] = true
+			}
+		}
+		w := newOutputSanitizer(sensitive, restricted, o.restrictedAllowed, nil)
+		cp.StructuredOutput = w.sanitizeMap(o.StructuredOutput, 0)
 	}
 	if o.ArtifactRefs != nil {
 		cp.ArtifactRefs = make([]OutputArtifactRef, len(o.ArtifactRefs))
 		for i, a := range o.ArtifactRefs {
+			a.RefID = redactOutputText(a.RefID, nil)
+			a.Kind = redactOutputText(a.Kind, nil)
+			a.Owner = redactOutputText(a.Owner, nil)
+			a.SHA256 = redactOutputText(a.SHA256, nil)
 			a.ReadOnly = true
 			cp.ArtifactRefs[i] = a
 		}
@@ -296,18 +337,24 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 	if o.Warnings != nil {
 		cp.Warnings = make([]TechnicalWarning, len(o.Warnings))
 		for i, w := range o.Warnings {
+			w.Code = redactOutputText(w.Code, nil)
+			w.Field = redactOutputText(w.Field, nil)
 			w.Message = redactOutputText(w.Message, nil)
 			cp.Warnings[i] = w
 		}
 	}
 	if o.Error != nil {
 		e := *o.Error
+		e.Code = redactOutputText(e.Code, nil)
+		e.Category = redactOutputText(e.Category, nil)
 		e.Message = redactOutputText(e.Message, nil)
 		cp.Error = &e
 	}
 	if o.ValidationIssues != nil {
 		cp.ValidationIssues = make([]OutputValidationIssue, len(o.ValidationIssues))
 		for i, iss := range o.ValidationIssues {
+			iss.Field = redactOutputText(iss.Field, nil)
+			iss.Code = redactOutputText(iss.Code, nil)
 			iss.Message = redactOutputText(iss.Message, nil)
 			cp.ValidationIssues[i] = iss
 		}
@@ -317,17 +364,17 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 	return cp
 }
 
-// MarshalJSON uses a value receiver to guarantee non-promotion flags and redaction in every serialized form.
+// MarshalJSON uses a value receiver to guarantee authority, state, non-promotion flags, and redaction in serialized output.
 func (o ToolExecutionOutcome) MarshalJSON() ([]byte, error) {
 	type alias ToolExecutionOutcome
 	return json.Marshal(alias(o.sanitizedForEmit()))
 }
 
-// String renders a compact safe summary without leaking field payloads or secret content.
+// String renders a header-only safe summary without leaking field payloads or secret content.
 func (o ToolExecutionOutcome) String() string {
-	s := o.sanitizedForEmit()
-	return fmt.Sprintf("ToolExecutionOutcome{tool=%s@%s tenant=%s state=%s valid=%t qualification=%s auto_promoted=false corr=%s}",
-		s.ToolID, s.ToolVersion, s.TenantID, s.State, s.Valid, s.QualificationStatus, s.Provenance.CorrelationID)
+	auth, _ := o.effectiveAuthority()
+	return fmt.Sprintf("ToolExecutionOutcome{tool=%s@%s tenant=%s authority=%s state=%s valid=%t qualification=%s auto_promoted=false corr=%s}",
+		o.ToolID, o.ToolVersion, o.TenantID, auth, o.clampedState(), o.Valid, TechnicalQualificationUnqualified, o.Provenance.CorrelationID)
 }
 
 // GoString matches String to avoid leaking raw payloads via %#v formatting.
@@ -357,6 +404,8 @@ type ErrorExplanation struct {
 func (e ErrorExplanation) MarshalJSON() ([]byte, error) {
 	type alias ErrorExplanation
 	cp := e
+	cp.ErrorCode = redactOutputText(e.ErrorCode, nil)
+	cp.Category = redactOutputText(e.Category, nil)
 	cp.Summary = redactOutputText(e.Summary, nil)
 	cp.SuggestedNextStep = redactOutputText(e.SuggestedNextStep, nil)
 	cp.DeterministicOnly = true
@@ -366,10 +415,15 @@ func (e ErrorExplanation) MarshalJSON() ([]byte, error) {
 	return json.Marshal(alias(cp))
 }
 
-// String returns a redacted deterministic summary of ErrorExplanation.
+// String returns a redacted deterministic header summary of ErrorExplanation.
 func (e ErrorExplanation) String() string {
 	return fmt.Sprintf("ErrorExplanation{tool=%s@%s state=%s code=%s retryable=%t corr=%s}",
-		e.ToolID, e.ToolVersion, e.State, e.ErrorCode, e.Retryable, e.CorrelationID)
+		e.ToolID, e.ToolVersion, e.State, redactOutputText(e.ErrorCode, nil), e.Retryable, e.CorrelationID)
+}
+
+// GoString matches String to avoid exposing raw text via %#v formatting.
+func (e ErrorExplanation) GoString() string {
+	return e.String()
 }
 
 // ConsumerOutputLinkRequest prepares a Class 2 read-only reference link without semantic requalification.
@@ -406,6 +460,29 @@ type ConsumerOutputLinkRef struct {
 	CreatedAt                  time.Time          `json:"created_at"`
 }
 
+// MarshalJSON clamps immutable read-only non-promotion semantics on ConsumerOutputLinkRef.
+func (r ConsumerOutputLinkRef) MarshalJSON() ([]byte, error) {
+	type alias ConsumerOutputLinkRef
+	cp := r
+	cp.ActionClass = ActionClass2Preparation
+	cp.ReadOnly = true
+	cp.Requalified = false
+	cp.AutoPromoted = false
+	cp.QualificationStatus = TechnicalQualificationUnqualified
+	return json.Marshal(alias(cp))
+}
+
+// String renders a safe compact description of ConsumerOutputLinkRef.
+func (r ConsumerOutputLinkRef) String() string {
+	return fmt.Sprintf("ConsumerOutputLinkRef{id=%s tool=%s@%s target=%s:%s read_only=true auto_promoted=false corr=%s}",
+		r.LinkID, r.ToolID, r.ToolVersion, r.TargetProduct, r.TargetObjectRef, r.CorrelationID)
+}
+
+// GoString matches String for %#v formatting safety.
+func (r ConsumerOutputLinkRef) GoString() string {
+	return r.String()
+}
+
 // ToolOutputContractStore persists Studio ToolOutputContract records in-memory with tenant-scoped keys.
 type ToolOutputContractStore interface {
 	Put(ctx context.Context, contract ToolOutputContract) error
@@ -417,45 +494,69 @@ type toolOutputStoreKey struct {
 	toolID   string
 }
 
-// InMemoryToolOutputContractStore is a thread-safe tenant-isolated contract store.
+type toolOutputVersionKey struct {
+	tenantID    string
+	toolID      string
+	toolVersion string
+}
+
+// InMemoryToolOutputContractStore is a thread-safe tenant-isolated store guaranteeing
+// permanent immutability per (tenantID, toolID, toolVersion) tuple (preventing A -> B -> A' overwrites).
 type InMemoryToolOutputContractStore struct {
-	mu        sync.RWMutex
-	contracts map[toolOutputStoreKey]ToolOutputContract
+	mu       sync.RWMutex
+	latest   map[toolOutputStoreKey]string
+	versions map[toolOutputVersionKey]ToolOutputContract
 }
 
 // NewInMemoryToolOutputContractStore initializes an empty InMemoryToolOutputContractStore.
 func NewInMemoryToolOutputContractStore() *InMemoryToolOutputContractStore {
 	return &InMemoryToolOutputContractStore{
-		contracts: make(map[toolOutputStoreKey]ToolOutputContract),
+		latest:   make(map[toolOutputStoreKey]string),
+		versions: make(map[toolOutputVersionKey]ToolOutputContract),
 	}
 }
 
-// Put atomically inserts a deep-cloned ToolOutputContract, rejecting blank/wildcard keys or overwriting an existing pinned version.
+func normalizeOutputContract(contract ToolOutputContract) ToolOutputContract {
+	cp := contract.Clone()
+	cp.TenantID = strings.TrimSpace(cp.TenantID)
+	cp.ToolID = strings.TrimSpace(cp.ToolID)
+	cp.ToolVersion = strings.TrimSpace(cp.ToolVersion)
+	cp.EnvironmentID = strings.TrimSpace(cp.EnvironmentID)
+	return cp
+}
+
+// Put atomically inserts a deep-cloned ToolOutputContract, permanently rejecting blank/wildcard/unpinned
+// keys or re-registering any previously recorded (tenantID, toolID, toolVersion).
 func (s *InMemoryToolOutputContractStore) Put(_ context.Context, contract ToolOutputContract) error {
-	tenantID := strings.TrimSpace(contract.TenantID)
-	toolID := strings.TrimSpace(contract.ToolID)
-	version := strings.TrimSpace(contract.ToolVersion)
-	if tenantID == "" || toolID == "" || version == "" || isWildcardScopeSelector(tenantID) || isWildcardScopeSelector(toolID) {
+	if s == nil {
 		return ErrInvalidOutputContract
 	}
-	cp := contract.Clone()
-	cp.TenantID = tenantID
-	cp.ToolID = toolID
-	cp.ToolVersion = version
-	cp.EnvironmentID = strings.TrimSpace(cp.EnvironmentID)
-
-	key := toolOutputStoreKey{tenantID: tenantID, toolID: toolID}
+	cp := normalizeOutputContract(contract)
+	if cp.TenantID == "" || cp.ToolID == "" || !isPinnedToolVersion(cp.ToolVersion) ||
+		isWildcardScopeSelector(cp.TenantID) || isWildcardScopeSelector(cp.ToolID) {
+		return ErrInvalidOutputContract
+	}
+	vKey := toolOutputVersionKey{tenantID: cp.TenantID, toolID: cp.ToolID, toolVersion: cp.ToolVersion}
+	lKey := toolOutputStoreKey{tenantID: cp.TenantID, toolID: cp.ToolID}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, exists := s.contracts[key]; exists && existing.ToolVersion == version {
+	if s.versions == nil {
+		s.versions = make(map[toolOutputVersionKey]ToolOutputContract)
+		s.latest = make(map[toolOutputStoreKey]string)
+	}
+	if _, exists := s.versions[vKey]; exists {
 		return ErrImmutableAssetMutation
 	}
-	s.contracts[key] = cp
+	s.versions[vKey] = cp
+	s.latest[lKey] = cp.ToolVersion
 	return nil
 }
 
-// Get returns a deep copy strictly matched to (tenantID, toolID).
+// Get returns a deep copy of the latest registered contract strictly matched to (tenantID, toolID).
 func (s *InMemoryToolOutputContractStore) Get(_ context.Context, tenantID, toolID string) (*ToolOutputContract, error) {
+	if s == nil {
+		return nil, ErrOutputContractNotFound
+	}
 	t := strings.TrimSpace(tenantID)
 	id := strings.TrimSpace(toolID)
 	if t == "" || id == "" {
@@ -463,7 +564,11 @@ func (s *InMemoryToolOutputContractStore) Get(_ context.Context, tenantID, toolI
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	c, ok := s.contracts[toolOutputStoreKey{tenantID: t, toolID: id}]
+	ver, ok := s.latest[toolOutputStoreKey{tenantID: t, toolID: id}]
+	if !ok {
+		return nil, ErrOutputContractNotFound
+	}
+	c, ok := s.versions[toolOutputVersionKey{tenantID: t, toolID: id, toolVersion: ver}]
 	if !ok || c.TenantID != t || c.ToolID != id {
 		return nil, ErrOutputContractNotFound
 	}
@@ -491,10 +596,7 @@ func NewDefaultToolOutputService(contracts ToolOutputContractStore, tools ToolSt
 
 // DeterministicValidateToolOutputContract validates contract integrity purely deterministically without AI.
 func DeterministicValidateToolOutputContract(contract *ToolOutputContract, correlationID string) OutputContractValidationResult {
-	corr := strings.TrimSpace(correlationID)
-	if corr == "" {
-		corr = GenerateCorrelationID()
-	}
+	corr := ensureOutputCorrID(correlationID)
 	res := OutputContractValidationResult{
 		DeterministicOnly: true,
 		AIIndependent:     true,
@@ -519,8 +621,8 @@ func DeterministicValidateToolOutputContract(contract *ToolOutputContract, corre
 	if toolID == "" || hasControlRune(toolID) || isWildcardScopeSelector(toolID) {
 		addErr("tool_id", ErrorCodeInvalidOutputContract, "Contract requires a valid non-wildcard tool_id")
 	}
-	if toolVersion == "" || hasControlRune(toolVersion) {
-		addErr("tool_version", ErrorCodeInvalidOutputContract, "Contract requires an exact pinned tool_version")
+	if !isPinnedToolVersion(toolVersion) {
+		addErr("tool_version", ErrorCodeInvalidOutputContract, "Contract requires an exact pinned tool_version (no wildcards, moving aliases, or version ranges)")
 	}
 	if tenantID == "" || hasControlRune(tenantID) || isWildcardScopeSelector(tenantID) {
 		addErr("tenant_id", ErrorCodeCrossScopeBlocked, "Contract requires a valid non-wildcard tenant_id")
@@ -584,39 +686,36 @@ func (s *DefaultToolOutputService) RegisterOutputContract(ctx context.Context, a
 	if s.contracts == nil {
 		return nil, NewError(ErrorCodeInvalidOutputContract, "Output contract store is not configured", corr, 500, false)
 	}
-	if !contractMatchesCallerEnv(ac, strings.TrimSpace(contract.EnvironmentID)) {
+	normalized := normalizeOutputContract(contract)
+	if !contractMatchesCallerEnv(ac, normalized.EnvironmentID) {
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "Contract environment violates caller authorized scope (cross-scope-blocked)", corr, 403, false)
 	}
-	val := DeterministicValidateToolOutputContract(&contract, corr)
+	val := DeterministicValidateToolOutputContract(&normalized, corr)
 	if !val.Valid {
 		return nil, NewError(ErrorCode(val.Issues[0].Code), val.Issues[0].Message, corr, 400, false)
 	}
 	if s.tools != nil {
-		tool, err := s.tools.Get(ctx, tenantID, strings.TrimSpace(contract.ToolID))
+		tool, err := s.tools.Get(ctx, tenantID, normalized.ToolID)
 		if err != nil || tool == nil || strings.TrimSpace(tool.TenantID) != tenantID ||
 			!contractMatchesCallerEnv(ac, strings.TrimSpace(tool.EnvironmentID)) {
-			return nil, NewAssetNotFoundError(strings.TrimSpace(contract.ToolID), tenantID, corr)
+			return nil, NewAssetNotFoundError(normalized.ToolID, tenantID, corr)
 		}
-		toolEnv := strings.TrimSpace(tool.EnvironmentID)
-		cEnv := strings.TrimSpace(contract.EnvironmentID)
-		if toolEnv != "" && cEnv != toolEnv {
+		if toolEnv := strings.TrimSpace(tool.EnvironmentID); toolEnv != "" && normalized.EnvironmentID != toolEnv {
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "Contract environment does not match canonical Tool environment", corr, 400, false)
 		}
-		if strings.TrimSpace(tool.Version.SemVer) != strings.TrimSpace(contract.ToolVersion) {
+		if strings.TrimSpace(tool.Version.SemVer) != normalized.ToolVersion {
 			return nil, NewError(ErrorCodeToolVersionMismatch, "Contract tool_version must match the canonical pinned Tool version", corr, 400, false)
 		}
 	}
-	if err := s.contracts.Put(ctx, contract); err != nil {
+	if err := s.contracts.Put(ctx, normalized); err != nil {
 		if errors.Is(err, ErrImmutableAssetMutation) {
 			return nil, NewError(ErrorCodeImmutableAssetMutation, "Output contract version is already registered and immutable", corr, 409, false)
 		}
 		return nil, NewError(ErrorCodeInvalidOutputContract, "Failed to register tool output contract", corr, 400, false)
 	}
-	stored, err := s.contracts.Get(ctx, tenantID, strings.TrimSpace(contract.ToolID))
-	if err != nil {
-		return nil, NewAssetNotFoundError(strings.TrimSpace(contract.ToolID), tenantID, corr)
-	}
-	return stored, nil
+	// Return the exact normalized deep clone committed to Put (no post-Put read TOCTOU).
+	ret := normalized.Clone()
+	return &ret, nil
 }
 
 // InspectToolOutputContract returns a deep copy of the canonical ToolOutputContract with uniform 404 anti-oracle protection (Class 0).
@@ -675,6 +774,8 @@ func (s *DefaultToolOutputService) ValidateToolOutputContract(_ context.Context,
 }
 
 // EvaluateTechnicalOutcome derives a sanitized, attributed, non-promoted ToolExecutionOutcome (Class 1, deterministic, AI-free).
+// Store-backed calls (inlineContract == nil) run as canonical-store/authoritative. Caller-supplied inline contracts
+// run strictly as caller-draft/draft-preview and cannot be passed to PrepareConsumerOutputLink.
 func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	ctx context.Context,
 	auth *AuthContext,
@@ -683,15 +784,16 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	raw RawTechnicalOutputInput,
 	inlineContract *ToolOutputContract,
 ) (*ToolExecutionOutcome, *ErrorEnvelope) {
-	corr := strings.TrimSpace(raw.Provenance.CorrelationID)
-	if corr == "" || hasControlRune(corr) {
-		return nil, NewError(ErrorCodeMissingCorrelation, "Tool call provenance correlation_id is mandatory; unattributed technical output cannot be projected (CAP-STD-005 §8)", GenerateCorrelationID(), 400, false)
-	}
-	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), corr, false)
+	rawCorr := strings.TrimSpace(raw.Provenance.CorrelationID)
+	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), ensureOutputCorrID(rawCorr), false)
 	if envErr != nil {
 		return nil, envErr
 	}
-	if raw.RequestAutoPromotion || isForbiddenPromotionClaim(raw.ClaimedOutcomeType) {
+	if rawCorr == "" || hasControlRune(rawCorr) {
+		return nil, NewError(ErrorCodeMissingCorrelation, "Tool call provenance correlation_id is mandatory; unattributed technical output cannot be projected (CAP-STD-005 §8)", GenerateCorrelationID(), 400, false)
+	}
+	corr := rawCorr
+	if raw.RequestAutoPromotion || !isAllowedTechnicalOutcomeClaim(raw.ClaimedOutcomeType) {
 		return nil, NewError(ErrorCodeAutoPromotionForbidden, "Technical tool output cannot be automatically promoted to Govern Result, Investigate Evidence/Finding, or Command Incident (CAP-STD-005 §4, §25)", corr, 400, false)
 	}
 	if !raw.State.IsValid() {
@@ -699,14 +801,19 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	}
 
 	var contract *ToolOutputContract
+	authority := ContractAuthorityCanonicalStore
+	mode := ValidationModeAuthoritative
+	trimmedToolID := strings.TrimSpace(toolID)
 	if inlineContract != nil {
-		cp := inlineContract.Clone()
-		if id := strings.TrimSpace(toolID); id != "" && id != strings.TrimSpace(cp.ToolID) {
-			return nil, NewError(ErrorCodeInvalidOutputContract, "Inline contract tool_id does not match requested tool_id", corr, 400, false)
+		if trimmedToolID == "" || trimmedToolID != strings.TrimSpace(inlineContract.ToolID) {
+			return nil, NewError(ErrorCodeInvalidOutputContract, "Inline contract requires a non-empty tool_id matching contract.tool_id", corr, 400, false)
 		}
+		cp := normalizeOutputContract(*inlineContract)
 		contract = &cp
+		authority = ContractAuthorityCallerDraft
+		mode = ValidationModeDraftPreview
 	} else {
-		inspected, iErr := s.InspectToolOutputContract(ctx, auth, tenantRef, toolID, corr)
+		inspected, iErr := s.InspectToolOutputContract(ctx, auth, tenantRef, trimmedToolID, corr)
 		if iErr != nil {
 			return nil, iErr
 		}
@@ -720,12 +827,13 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "Output contract violates active caller tenant or environment scope (cross-scope-blocked)", corr, 403, false)
 	}
 
-	effectiveEnv, prov, pErr := validateAndNormalizeProvenance(ac, tenantID, contract, raw.Provenance, raw.RawSecrets, corr)
+	sortedSecrets := sortSecretsDesc(raw.RawSecrets)
+	effectiveEnv, prov, pErr := validateAndNormalizeProvenance(ac, tenantID, contract, raw.Provenance, sortedSecrets, corr)
 	if pErr != nil {
 		return nil, pErr
 	}
-	if hasForbiddenPromotionKey(raw.StructuredData, 0) {
-		return nil, NewError(ErrorCodeAutoPromotionForbidden, "Technical output payload contains a forbidden automatic promotion directive (CAP-STD-005 §4, §25)", corr, 400, false)
+	if hasForbiddenPromotionReflect(reflect.ValueOf(raw.StructuredData), make(map[deepCopyVisitKey]bool), 0) {
+		return nil, NewError(ErrorCodeAutoPromotionForbidden, "Technical output payload contains a forbidden automatic promotion directive or exceeds safe nesting depth (CAP-STD-005 §4, §25)", corr, 400, false)
 	}
 
 	computedDigest, dErr := computeCanonicalOutputDigest(raw.State, raw.StructuredData, raw.HumanSummary, raw.ArtifactRefs, raw.Warnings, raw.Error)
@@ -750,9 +858,11 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		}
 	}
 	canReadRestricted := raw.IncludeRestricted && ac.HasPermission(PermCmdrStudioVersionRead)
-	sanitizedMap, maskedSet, restrictedSet := sanitizeOutputMap(raw.StructuredData, sensitiveFields, restrictedFields, canReadRestricted, raw.RawSecrets, 0)
+	canReadInvestigateArtifact := canReadRestricted && ac.HasPermission(PermInvestigateArtifactRead)
+	sanitizer := newOutputSanitizer(sensitiveFields, restrictedFields, canReadRestricted, sortedSecrets)
+	sanitizedMap := sanitizer.sanitizeMap(raw.StructuredData, 0)
 
-	artifacts, resolvedArtEnv, aErr := sanitizeArtifactRefs(raw.ArtifactRefs, tenantID, effectiveEnv, ac.AuthorizedEnvironments, contract.SupportsArtifacts, canReadRestricted, corr)
+	artifacts, resolvedArtEnv, aErr := sanitizeArtifactRefs(raw.ArtifactRefs, tenantID, effectiveEnv, ac.AuthorizedEnvironments, contract.SupportsArtifacts, canReadRestricted, canReadInvestigateArtifact, sortedSecrets, corr)
 	if aErr != nil {
 		return nil, aErr
 	}
@@ -763,24 +873,32 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 
 	warnings := make([]TechnicalWarning, 0, len(raw.Warnings))
 	stale := raw.Stale || prov.FreshnessStatus == "stale"
+	hasStaleWarningCode := false
 	for _, w := range raw.Warnings {
+		code := redactOutputText(strings.TrimSpace(w.Code), sortedSecrets)
+		if code == "technical-output-stale" {
+			hasStaleWarningCode = true
+			stale = true
+		}
 		if w.Stale {
 			stale = true
 		}
 		warnings = append(warnings, TechnicalWarning{
-			Code:    strings.TrimSpace(w.Code),
-			Message: redactOutputText(w.Message, raw.RawSecrets),
-			Field:   strings.TrimSpace(w.Field),
+			Code:    code,
+			Message: redactOutputText(w.Message, sortedSecrets),
+			Field:   redactOutputText(strings.TrimSpace(w.Field), sortedSecrets),
 			Stale:   w.Stale,
 		})
 	}
 	if stale {
 		prov.FreshnessStatus = "stale"
-		warnings = append(warnings, TechnicalWarning{
-			Code:    "technical-output-stale",
-			Message: "Technical output is marked stale and must not be treated as fresh operational truth",
-			Stale:   true,
-		})
+		if !hasStaleWarningCode {
+			warnings = append(warnings, TechnicalWarning{
+				Code:    "technical-output-stale",
+				Message: "Technical output is marked stale and must not be treated as fresh operational truth",
+				Stale:   true,
+			})
+		}
 	}
 
 	catalogByCode := make(map[string]ErrorContractDefinition, len(contract.ErrorCatalog))
@@ -789,25 +907,27 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	}
 	var projErr *ExecutionError
 	if raw.Error != nil {
-		code := strings.TrimSpace(raw.Error.Code)
+		rawCode := strings.TrimSpace(raw.Error.Code)
 		eCopy := ExecutionError{
-			Code:      code,
-			Message:   redactOutputText(raw.Error.Message, raw.RawSecrets),
-			Category:  strings.TrimSpace(raw.Error.Category),
+			Code:      redactOutputText(rawCode, sortedSecrets),
+			Message:   redactOutputText(raw.Error.Message, sortedSecrets),
+			Category:  redactOutputText(strings.TrimSpace(raw.Error.Category), sortedSecrets),
 			State:     raw.Error.State,
 			Retryable: raw.Error.Retryable,
 		}
 		if !eCopy.State.IsValid() {
 			eCopy.State = raw.State
 		}
-		if cat, ok := catalogByCode[code]; ok {
-			eCopy.CatalogMatched = true
-			if eCopy.Category == "" {
-				eCopy.Category = strings.TrimSpace(cat.Category)
-			}
-			eCopy.Retryable = cat.Retryable
-			if raw.Error.State == "" && cat.DefaultState.IsValid() {
-				eCopy.State = cat.DefaultState
+		if rawCode != "" {
+			if cat, ok := catalogByCode[rawCode]; ok {
+				eCopy.CatalogMatched = true
+				if eCopy.Category == "" {
+					eCopy.Category = redactOutputText(strings.TrimSpace(cat.Category), sortedSecrets)
+				}
+				eCopy.Retryable = cat.Retryable
+				if raw.Error.State == "" && cat.DefaultState.IsValid() {
+					eCopy.State = cat.DefaultState
+				}
 			}
 		}
 		projErr = &eCopy
@@ -826,7 +946,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		}
 		name := strings.TrimSpace(f.Name)
 		val, ok := raw.StructuredData[name]
-		if !ok || val == nil {
+		if !ok || isNilLiteral(val) {
 			missingRequired = true
 			sev := "warning"
 			if raw.State == ToolExecStateComplete {
@@ -845,6 +965,13 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		switch {
 		case raw.ParseFailed || projErr != nil:
 			finalState = ToolExecStateFailed
+			if !raw.ParseFailed {
+				issues = append(issues, OutputValidationIssue{
+					Code:     "downgraded-to-failed",
+					Message:  "Technical output downgraded from complete to failed due to attached execution error",
+					Severity: "error",
+				})
+			}
 		case raw.PartialTruncated || missingRequired:
 			finalState = ToolExecStatePartial
 			warnings = append(warnings, TechnicalWarning{
@@ -876,6 +1003,8 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		ToolVersion:                   strings.TrimSpace(contract.ToolVersion),
 		TenantID:                      tenantID,
 		EnvironmentID:                 effectiveEnv,
+		ContractAuthority:             authority,
+		ValidationMode:                mode,
 		State:                         finalState,
 		QualificationStatus:           TechnicalQualificationUnqualified,
 		AutoPromoted:                  false,
@@ -886,42 +1015,49 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		Stale:                         stale,
 		PartialPreserved:              partialPreserved,
 		StructuredOutput:              sanitizedMap,
-		HumanSummary:                  redactOutputText(raw.HumanSummary, raw.RawSecrets),
+		HumanSummary:                  redactOutputText(raw.HumanSummary, sortedSecrets),
 		ArtifactRefs:                  artifacts,
 		Warnings:                      warnings,
 		Error:                         projErr,
-		MaskedFields:                  sortedKeys(maskedSet),
-		RestrictedFields:              sortedKeys(restrictedSet),
+		MaskedFields:                  sortedKeys(sanitizer.masked),
+		RestrictedFields:              sortedKeys(sanitizer.restricted),
 		ValidationIssues:              issues,
 		Provenance:                    prov,
 		declaredSensitive:             sensitiveFields,
+		declaredRestricted:            restrictedFields,
+		restrictedAllowed:             canReadRestricted,
+		contractAuthority:             authority,
+		validationMode:                mode,
+		canonicalState:                finalState,
 	}, nil
 }
 
 // ExplainToolError yields a deterministic, AI-free explanation of a technical outcome state/error without secret echoes (Class 1).
 func (s *DefaultToolOutputService) ExplainToolError(_ context.Context, auth *AuthContext, tenantRef TenantRef, outcome *ToolExecutionOutcome, contract *ToolOutputContract) (*ErrorExplanation, *ErrorEnvelope) {
-	corr := GenerateCorrelationID()
-	if outcome != nil && strings.TrimSpace(outcome.Provenance.CorrelationID) != "" {
-		corr = strings.TrimSpace(outcome.Provenance.CorrelationID)
+	rawCorr := ""
+	if outcome != nil {
+		rawCorr = strings.TrimSpace(outcome.Provenance.CorrelationID)
 	}
-	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), corr, false)
+	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), ensureOutputCorrID(rawCorr), false)
 	if envErr != nil {
 		return nil, envErr
 	}
-	if outcome == nil || strings.TrimSpace(outcome.Provenance.CorrelationID) == "" {
-		return nil, NewError(ErrorCodeMissingCorrelation, "Attributed ToolExecutionOutcome with correlation_id is required", corr, 400, false)
+	if outcome == nil || rawCorr == "" || hasControlRune(rawCorr) {
+		return nil, NewError(ErrorCodeMissingCorrelation, "Attributed ToolExecutionOutcome with valid correlation_id is required", GenerateCorrelationID(), 400, false)
 	}
-	if strings.TrimSpace(outcome.TenantID) != tenantID || !contractMatchesCallerEnv(ac, strings.TrimSpace(outcome.EnvironmentID)) {
-		return nil, NewError(ErrorCodeCrossScopeBlocked, "Outcome violates caller tenant or environment scope (cross-scope-blocked)", corr, 403, false)
+	outEnv := strings.TrimSpace(outcome.EnvironmentID)
+	if strings.TrimSpace(outcome.TenantID) != tenantID || strings.TrimSpace(outcome.Provenance.TenantID) != tenantID ||
+		strings.TrimSpace(outcome.Provenance.EnvironmentID) != outEnv || !contractMatchesCallerEnv(ac, outEnv) {
+		return nil, NewError(ErrorCodeCrossScopeBlocked, "Outcome violates caller tenant or environment scope (cross-scope-blocked)", rawCorr, 403, false)
 	}
 	if !outcome.State.IsValid() {
-		return nil, NewError(ErrorCodeInvalidExecutionState, "Outcome carries an invalid execution state", corr, 400, false)
+		return nil, NewError(ErrorCodeInvalidExecutionState, "Outcome carries an invalid execution state", rawCorr, 400, false)
 	}
 
 	exp := &ErrorExplanation{
-		ToolID:              outcome.ToolID,
-		ToolVersion:         outcome.ToolVersion,
-		CorrelationID:       corr,
+		ToolID:              strings.TrimSpace(outcome.ToolID),
+		ToolVersion:         strings.TrimSpace(outcome.ToolVersion),
+		CorrelationID:       rawCorr,
 		State:               outcome.State,
 		ErrorCode:           string(outcome.State),
 		Category:            defaultCategoryForState(outcome.State),
@@ -935,21 +1071,26 @@ func (s *DefaultToolOutputService) ExplainToolError(_ context.Context, auth *Aut
 	if outcome.Error != nil {
 		code := strings.TrimSpace(outcome.Error.Code)
 		if code != "" {
-			exp.ErrorCode = code
+			exp.ErrorCode = redactOutputText(code, nil)
 		}
 		if cat := strings.TrimSpace(outcome.Error.Category); cat != "" {
-			exp.Category = cat
+			exp.Category = redactOutputText(cat, nil)
 		}
 		exp.Retryable = outcome.Error.Retryable
 		exp.CatalogMatched = outcome.Error.CatalogMatched
 		exp.Summary = redactOutputText(outcome.Error.Message, nil)
-		if contract != nil && strings.TrimSpace(contract.TenantID) == tenantID && contractMatchesCallerEnv(ac, strings.TrimSpace(contract.EnvironmentID)) {
+		if code != "" && contract != nil &&
+			strings.TrimSpace(contract.TenantID) == tenantID &&
+			strings.TrimSpace(contract.EnvironmentID) == outEnv &&
+			strings.TrimSpace(contract.ToolID) == exp.ToolID &&
+			strings.TrimSpace(contract.ToolVersion) == exp.ToolVersion &&
+			contractMatchesCallerEnv(ac, strings.TrimSpace(contract.EnvironmentID)) {
 			for _, ec := range contract.ErrorCatalog {
-				if strings.TrimSpace(ec.Code) == code {
+				if ecCode := strings.TrimSpace(ec.Code); ecCode != "" && ecCode == code {
 					exp.CatalogMatched = true
 					exp.Retryable = ec.Retryable
 					if strings.TrimSpace(ec.Category) != "" {
-						exp.Category = strings.TrimSpace(ec.Category)
+						exp.Category = redactOutputText(strings.TrimSpace(ec.Category), nil)
 					}
 					if exp.Summary == "" {
 						exp.Summary = redactOutputText(ec.Description, nil)
@@ -960,34 +1101,48 @@ func (s *DefaultToolOutputService) ExplainToolError(_ context.Context, auth *Aut
 		}
 	}
 	if exp.Summary == "" {
-		exp.Summary = fmt.Sprintf("Tool %s@%s ended in deterministic technical state %q (technical-only, not a qualified business outcome)", outcome.ToolID, outcome.ToolVersion, outcome.State)
+		exp.Summary = fmt.Sprintf("Tool %s@%s ended in deterministic technical state %q (technical-only, not a qualified business outcome)", exp.ToolID, exp.ToolVersion, outcome.State)
 	}
 	return exp, nil
 }
 
 // PrepareConsumerOutputLink emits a Class 2 reversible read-only link reference to a consuming product without requalification (CAP-STD-005 §12, §17).
+// Only authoritative canonical-store outcomes may be linked to consuming products.
 func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, auth *AuthContext, req ConsumerOutputLinkRequest) (*ConsumerOutputLinkRef, *ErrorEnvelope) {
-	corr := strings.TrimSpace(req.CorrelationID)
-	if corr == "" && req.Outcome != nil {
-		corr = strings.TrimSpace(req.Outcome.Provenance.CorrelationID)
-	}
-	if corr == "" || hasControlRune(corr) {
-		return nil, NewError(ErrorCodeMissingCorrelation, "correlation_id is required to prepare a consumer output link", GenerateCorrelationID(), 400, false)
-	}
-	ac, tenantID, envErr := authorizeOutputCaller(auth, string(req.TenantRef), corr, false)
+	reqCorr := strings.TrimSpace(req.CorrelationID)
+	ac, tenantID, envErr := authorizeOutputCaller(auth, string(req.TenantRef), ensureOutputCorrID(reqCorr), false)
 	if envErr != nil {
 		return nil, envErr
 	}
+	if req.Outcome == nil {
+		return nil, NewError(ErrorCodeInvalidInput, "Attributed ToolExecutionOutcome is required", ensureOutputCorrID(reqCorr), 400, false)
+	}
+	provCorr := strings.TrimSpace(req.Outcome.Provenance.CorrelationID)
+	if provCorr == "" || hasControlRune(provCorr) {
+		return nil, NewError(ErrorCodeMissingCorrelation, "Outcome provenance correlation_id is required to prepare a consumer output link", GenerateCorrelationID(), 400, false)
+	}
+	if reqCorr != "" && (hasControlRune(reqCorr) || reqCorr != provCorr) {
+		return nil, NewError(ErrorCodeInvalidInput, "Request correlation_id must match outcome provenance correlation_id", provCorr, 400, false)
+	}
+	corr := provCorr
 	if req.AutoCreateObject || strings.TrimSpace(req.RequalifyAs) != "" {
 		return nil, NewError(ErrorCodeAutoPromotionForbidden, "Consumer output links are strictly read-only references and cannot requalify or auto-create business objects (CAP-STD-005 §12)", corr, 400, false)
 	}
-	if req.Outcome == nil || !req.Outcome.State.IsValid() ||
-		strings.TrimSpace(req.Outcome.ToolID) == "" || strings.TrimSpace(req.Outcome.ToolVersion) == "" ||
-		strings.TrimSpace(req.Outcome.Provenance.ToolID) != strings.TrimSpace(req.Outcome.ToolID) ||
-		strings.TrimSpace(req.Outcome.Provenance.ToolVersion) != strings.TrimSpace(req.Outcome.ToolVersion) ||
-		strings.TrimSpace(req.Outcome.Provenance.CallID) == "" ||
-		!outputDigestPattern.MatchString(strings.TrimSpace(req.Outcome.Provenance.OutputDigest)) {
-		return nil, NewError(ErrorCodeInvalidInput, "Attributed ToolExecutionOutcome with pinned tool/version, call_id, valid state, and sha256 output_digest is required", corr, 400, false)
+	if authority, _ := req.Outcome.effectiveAuthority(); authority != ContractAuthorityCanonicalStore {
+		return nil, NewError(ErrorCodeInvalidOutputContract, "Only canonical-store authoritative technical outcomes can be linked to consuming products (caller-draft previews cannot be linked)", corr, 400, false)
+	}
+	toolID := strings.TrimSpace(req.Outcome.ToolID)
+	toolVer := strings.TrimSpace(req.Outcome.ToolVersion)
+	callID := strings.TrimSpace(req.Outcome.Provenance.CallID)
+	digest := strings.TrimSpace(req.Outcome.Provenance.OutputDigest)
+	if !req.Outcome.State.IsValid() ||
+		toolID == "" || hasControlRune(toolID) || isWildcardScopeSelector(toolID) ||
+		!isPinnedToolVersion(toolVer) ||
+		callID == "" || hasControlRune(callID) || isWildcardScopeSelector(callID) ||
+		strings.TrimSpace(req.Outcome.Provenance.ToolID) != toolID ||
+		strings.TrimSpace(req.Outcome.Provenance.ToolVersion) != toolVer ||
+		!outputDigestPattern.MatchString(digest) {
+		return nil, NewError(ErrorCodeInvalidInput, "Attributed ToolExecutionOutcome with valid pinned tool/version, call_id, canonical state, and sha256 output_digest is required", corr, 400, false)
 	}
 	if strings.TrimSpace(req.Outcome.TenantID) != tenantID || strings.TrimSpace(req.Outcome.Provenance.TenantID) != tenantID {
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "Cannot link technical output across tenants (cross-scope-blocked)", corr, 403, false)
@@ -995,7 +1150,8 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 	targetEnv := strings.TrimSpace(req.EnvironmentRef)
 	outEnv := strings.TrimSpace(req.Outcome.EnvironmentID)
 	provEnv := strings.TrimSpace(req.Outcome.Provenance.EnvironmentID)
-	if isWildcardScopeSelector(targetEnv) || provEnv != outEnv || !contractMatchesCallerEnv(ac, targetEnv) || !contractMatchesCallerEnv(ac, outEnv) ||
+	if isWildcardScopeSelector(targetEnv) || hasControlRune(targetEnv) || provEnv != outEnv ||
+		!contractMatchesCallerEnv(ac, targetEnv) || !contractMatchesCallerEnv(ac, outEnv) ||
 		(outEnv != "" && targetEnv != "" && outEnv != targetEnv) ||
 		(outEnv != "" && targetEnv == "" && strings.TrimSpace(ac.EnvironmentID) != outEnv) ||
 		(targetEnv != "" && outEnv == "") {
@@ -1018,7 +1174,11 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 	if targetObj == "" || hasControlRune(targetObj) || isWildcardScopeSelector(targetObj) {
 		return nil, NewError(ErrorCodeInvalidInput, "target_object_ref must be a non-empty non-wildcard identifier", corr, 400, false)
 	}
-	sum := sha256.Sum256([]byte(strings.Join([]string{tenantID, effectiveEnv, req.Outcome.ToolID, req.Outcome.ToolVersion, req.Outcome.Provenance.CallID, product, targetObj, req.Outcome.Provenance.OutputDigest}, "\x00")))
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sum := sha256.Sum256([]byte(strings.Join([]string{tenantID, effectiveEnv, toolID, toolVer, callID, product, targetObj, digest}, "\x00")))
 	return &ConsumerOutputLinkRef{
 		LinkID:                     "outlink-" + hex.EncodeToString(sum[:12]),
 		ActionClass:                ActionClass2Preparation,
@@ -1027,17 +1187,17 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 		AutoPromoted:               false,
 		QualificationStatus:        TechnicalQualificationUnqualified,
 		ConsumerQualificationOwner: owner,
-		ToolID:                     req.Outcome.ToolID,
-		ToolVersion:                req.Outcome.ToolVersion,
-		CallID:                     req.Outcome.Provenance.CallID,
+		ToolID:                     toolID,
+		ToolVersion:                toolVer,
+		CallID:                     callID,
 		CorrelationID:              corr,
 		TenantID:                   tenantID,
 		EnvironmentID:              effectiveEnv,
-		State:                      req.Outcome.State,
-		OutputDigest:               req.Outcome.Provenance.OutputDigest,
+		State:                      req.Outcome.clampedState(),
+		OutputDigest:               digest,
 		TargetProduct:              product,
 		TargetObjectRef:            targetObj,
-		CreatedAt:                  s.now().UTC(),
+		CreatedAt:                  nowFn().UTC(),
 	}, nil
 }
 
@@ -1100,15 +1260,30 @@ func contractMatchesCallerEnv(ac AuthContext, targetEnv string) bool {
 	if callerEnv != "" && targetEnv != callerEnv {
 		return false
 	}
-	if len(ac.AuthorizedEnvironments) > 0 {
-		if targetEnv == "" || !containsTenant(ac.AuthorizedEnvironments, targetEnv) {
+	if len(ac.AuthorizedEnvironments) > 0 && (targetEnv == "" || !containsTenant(ac.AuthorizedEnvironments, targetEnv)) {
+		return false
+	}
+	return true
+}
+
+func isPinnedToolVersion(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if v == "" || hasControlRune(v) || isWildcardScopeSelector(v) {
+		return false
+	}
+	switch strings.ToLower(v) {
+	case "latest", "any", "next", "head", "current", "default":
+		return false
+	}
+	for _, r := range v {
+		if unicode.IsSpace(r) || strings.ContainsRune("*%^~><=,|", r) {
 			return false
 		}
 	}
 	return true
 }
 
-func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *ToolOutputContract, raw ToolCallProvenance, rawSecrets []string, corr string) (string, ToolCallProvenance, *ErrorEnvelope) {
+func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *ToolOutputContract, raw ToolCallProvenance, sortedSecrets []string, corr string) (string, ToolCallProvenance, *ErrorEnvelope) {
 	prov := raw.Clone()
 	prov.ToolID = strings.TrimSpace(prov.ToolID)
 	prov.ToolVersion = strings.TrimSpace(prov.ToolVersion)
@@ -1143,9 +1318,8 @@ func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *T
 	}
 
 	effectiveEnv := strings.TrimSpace(ac.EnvironmentID)
-	cEnv := strings.TrimSpace(contract.EnvironmentID)
 	if effectiveEnv == "" {
-		effectiveEnv = cEnv
+		effectiveEnv = strings.TrimSpace(contract.EnvironmentID)
 	}
 	if isWildcardScopeSelector(prov.EnvironmentID) || hasControlRune(prov.EnvironmentID) {
 		return "", ToolCallProvenance{}, NewError(ErrorCodeCrossScopeBlocked, "Provenance environment_id is invalid (cross-scope-blocked)", corr, 403, false)
@@ -1159,13 +1333,22 @@ func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *T
 	if !contractMatchesCallerEnv(ac, effectiveEnv) {
 		return "", ToolCallProvenance{}, NewError(ErrorCodeCrossScopeBlocked, "Effective environment violates caller authorized scope (cross-scope-blocked)", corr, 403, false)
 	}
-	for i, ref := range prov.InputRefs {
-		prov.InputRefs[i] = redactOutputText(ref, rawSecrets)
-	}
+	prov = redactProvenance(prov, sortedSecrets)
 	return effectiveEnv, prov, nil
 }
 
-func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv string, authorizedEnvs []string, supportsArtifacts, canReadRestricted bool, corr string) ([]OutputArtifactRef, string, *ErrorEnvelope) {
+func redactProvenance(p ToolCallProvenance, sortedSecrets []string) ToolCallProvenance {
+	cp := p.Clone()
+	cp.CallID = redactOutputText(cp.CallID, sortedSecrets)
+	cp.CallerPrincipalID = redactOutputText(cp.CallerPrincipalID, sortedSecrets)
+	cp.RuntimeSource = redactOutputText(cp.RuntimeSource, sortedSecrets)
+	for i, ref := range cp.InputRefs {
+		cp.InputRefs[i] = redactOutputText(ref, sortedSecrets)
+	}
+	return cp
+}
+
+func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv string, authorizedEnvs []string, supportsArtifacts, canReadRestricted, canReadInvestigateArtifact bool, sortedSecrets []string, corr string) ([]OutputArtifactRef, string, *ErrorEnvelope) {
 	if len(refs) == 0 {
 		return nil, effectiveEnv, nil
 	}
@@ -1180,10 +1363,12 @@ func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv strin
 		kind := strings.TrimSpace(a.Kind)
 		aTenant := strings.TrimSpace(a.TenantID)
 		aEnv := strings.TrimSpace(a.EnvironmentID)
-		if refID == "" || kind == "" || hasControlRune(refID) || hasControlRune(kind) || isWildcardScopeSelector(refID) {
-			return nil, "", NewError(ErrorCodeInvalidInput, "Artifact reference requires valid non-wildcard ref_id and kind", corr, 400, false)
+		owner := strings.TrimSpace(a.Owner)
+		sha := strings.TrimSpace(a.SHA256)
+		if refID == "" || kind == "" || hasControlRune(refID) || hasControlRune(kind) || hasControlRune(aEnv) || hasControlRune(owner) || hasControlRune(sha) || isWildcardScopeSelector(refID) {
+			return nil, "", NewError(ErrorCodeInvalidInput, "Artifact reference contains invalid, empty, wildcard, or control-character fields", corr, 400, false)
 		}
-		if isForbiddenPromotionClaim(kind) {
+		if isForbiddenArtifactKind(kind) {
 			return nil, "", NewError(ErrorCodeAutoPromotionForbidden, "Artifact reference kind cannot claim automatic promotion to a business object (CAP-STD-005)", corr, 400, false)
 		}
 		if aTenant != tenantID || isWildcardScopeSelector(aEnv) {
@@ -1200,21 +1385,26 @@ func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv strin
 		if len(authorizedEnvs) > 0 && (aEnv == "" || !containsTenant(authorizedEnvs, aEnv)) {
 			return nil, "", NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment is not authorized (cross-scope-blocked)", corr, 403, false)
 		}
-		owner := strings.TrimSpace(a.Owner)
 		if owner == "" {
 			owner = "unknown"
 		}
-		sha := strings.TrimSpace(a.SHA256)
-		if a.Restricted && !canReadRestricted {
+		unmaskAllowed := canReadRestricted
+		if strings.EqualFold(owner, "investigate") {
+			unmaskAllowed = canReadInvestigateArtifact
+		}
+		if a.Restricted && !unmaskAllowed {
 			refID = outputRestrictedMarker
 			sha = ""
+		} else {
+			refID = redactOutputText(refID, sortedSecrets)
+			sha = redactOutputText(sha, sortedSecrets)
 		}
 		out = append(out, OutputArtifactRef{
 			RefID:         refID,
-			Kind:          kind,
+			Kind:          redactOutputText(kind, sortedSecrets),
 			TenantID:      aTenant,
 			EnvironmentID: aEnv,
-			Owner:         owner,
+			Owner:         redactOutputText(owner, sortedSecrets),
 			SHA256:        sha,
 			Restricted:    a.Restricted,
 			ReadOnly:      true,
@@ -1223,43 +1413,72 @@ func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv strin
 	return out, observedEnv, nil
 }
 
-func sanitizeOutputMap(in map[string]any, sensitiveFields, restrictedFields map[string]bool, canReadRestricted bool, rawSecrets []string, depth int) (map[string]any, map[string]bool, map[string]bool) {
-	if in == nil {
-		return nil, nil, nil
+type outputSanitizer struct {
+	sensitive         map[string]bool
+	restricted        map[string]bool
+	canReadRestricted bool
+	sortedSecrets     []string
+	masked            map[string]bool
+	restrictedSeen    map[string]bool
+	visiting          map[deepCopyVisitKey]bool
+}
+
+func newOutputSanitizer(sensitive, restricted map[string]bool, canReadRestricted bool, sortedSecrets []string) *outputSanitizer {
+	return &outputSanitizer{
+		sensitive:         sensitive,
+		restricted:        restricted,
+		canReadRestricted: canReadRestricted,
+		sortedSecrets:     sortedSecrets,
+		masked:            make(map[string]bool),
+		restrictedSeen:    make(map[string]bool),
+		visiting:          make(map[deepCopyVisitKey]bool),
 	}
-	masked := make(map[string]bool)
-	restricted := make(map[string]bool)
+}
+
+func (w *outputSanitizer) classifyKey(rawKey string) (redact, restrict bool, trimmed string) {
+	trimmed = strings.TrimSpace(rawKey)
+	lower := strings.ToLower(trimmed)
+	if w.sensitive[lower] || looksLikeSensitiveParamName(trimmed) {
+		w.masked[trimmed] = true
+		return true, false, trimmed
+	}
+	if w.restricted[lower] && !w.canReadRestricted {
+		w.restrictedSeen[trimmed] = true
+		return false, true, trimmed
+	}
+	return false, false, trimmed
+}
+
+func (w *outputSanitizer) sanitizeMap(in map[string]any, depth int) map[string]any {
+	if in == nil {
+		return nil
+	}
 	if depth >= maxOutputRecursionDepth {
-		return map[string]any{"_truncated": "max-depth-exceeded"}, masked, restricted
+		return map[string]any{"_truncated": "max-depth-exceeded"}
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		trimmed := strings.TrimSpace(k)
-		lower := strings.ToLower(trimmed)
-		if sensitiveFields[lower] || looksLikeSensitiveParamName(trimmed) {
+		if redact, restrict, _ := w.classifyKey(k); redact {
 			out[k] = outputRedactedMarker
-			masked[trimmed] = true
-			continue
-		}
-		if restrictedFields[lower] && !canReadRestricted {
+		} else if restrict {
 			out[k] = outputRestrictedMarker
-			restricted[trimmed] = true
-			continue
+		} else {
+			out[k] = w.sanitizeAny(v, depth+1)
 		}
-		out[k] = sanitizeOutputValue(v, rawSecrets, masked, depth+1)
 	}
-	return out, masked, restricted
+	return out
 }
 
-func sanitizeOutputValue(v any, rawSecrets []string, masked map[string]bool, depth int) any {
+func (w *outputSanitizer) sanitizeAny(v any, depth int) any {
+	if v == nil {
+		return nil
+	}
 	if depth >= maxOutputRecursionDepth {
 		return "[MAX_DEPTH]"
 	}
 	switch tv := v.(type) {
-	case nil:
-		return nil
 	case string:
-		return redactOutputText(tv, rawSecrets)
+		return redactOutputText(tv, w.sortedSecrets)
 	case SecretReference:
 		tv.Mask()
 		return tv
@@ -1270,50 +1489,146 @@ func sanitizeOutputValue(v any, rawSecrets []string, masked map[string]bool, dep
 		cp := *tv
 		cp.Mask()
 		return &cp
-	case map[string]any:
-		sub, subMasked, _ := sanitizeOutputMap(tv, nil, nil, true, rawSecrets, depth)
-		for k := range subMasked {
-			masked[k] = true
+	case time.Time:
+		return tv
+	}
+	return w.sanitizeReflect(reflect.ValueOf(v), depth)
+}
+
+func (w *outputSanitizer) sanitizeReflect(rv reflect.Value, depth int) any {
+	if !rv.IsValid() {
+		return nil
+	}
+	if depth >= maxOutputRecursionDepth {
+		return "[MAX_DEPTH]"
+	}
+	switch rv.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if rv.IsNil() {
+			return nil
 		}
-		return sub
-	case map[string]string:
-		cp := make(map[string]string, len(tv))
-		for k, val := range tv {
-			if looksLikeSensitiveParamName(k) {
-				cp[k] = outputRedactedMarker
-				masked[strings.TrimSpace(k)] = true
+		if rv.Kind() == reflect.Pointer {
+			key := deepCopyVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+			if w.visiting[key] {
+				return "[CYCLE]"
+			}
+			w.visiting[key] = true
+			defer delete(w.visiting, key)
+		}
+		return w.sanitizeAny(rv.Elem().Interface(), depth+1)
+	case reflect.String:
+		return redactOutputText(rv.String(), w.sortedSecrets)
+	case reflect.Map:
+		if rv.IsNil() {
+			return nil
+		}
+		key := deepCopyVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if w.visiting[key] {
+			return "[CYCLE]"
+		}
+		w.visiting[key] = true
+		defer delete(w.visiting, key)
+		out := make(map[string]any, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			mk := fmt.Sprint(iter.Key().Interface())
+			if redact, restrict, _ := w.classifyKey(mk); redact {
+				out[mk] = outputRedactedMarker
+			} else if restrict {
+				out[mk] = outputRestrictedMarker
 			} else {
-				cp[k] = redactOutputText(val, rawSecrets)
+				out[mk] = w.sanitizeAny(iter.Value().Interface(), depth+1)
 			}
 		}
-		return cp
-	case []string:
-		cp := make([]string, len(tv))
-		for i, item := range tv {
-			cp[i] = redactOutputText(item, rawSecrets)
+		return out
+	case reflect.Slice, reflect.Array:
+		if rv.Kind() == reflect.Slice {
+			if rv.IsNil() {
+				return nil
+			}
+			key := deepCopyVisitKey{ptr: rv.Pointer(), typ: rv.Type(), length: rv.Len()}
+			if w.visiting[key] {
+				return "[CYCLE]"
+			}
+			w.visiting[key] = true
+			defer delete(w.visiting, key)
 		}
-		return cp
-	case []any:
-		cp := make([]any, len(tv))
-		for i, item := range tv {
-			cp[i] = sanitizeOutputValue(item, rawSecrets, masked, depth+1)
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = w.sanitizeAny(rv.Index(i).Interface(), depth+1)
 		}
-		return cp
+		return out
+	case reflect.Struct:
+		rt := rv.Type()
+		out := make(map[string]any, rt.NumField())
+		for i := 0; i < rt.NumField(); i++ {
+			sf := rt.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			fieldName := structFieldJSONName(sf)
+			if fieldName == "-" {
+				continue
+			}
+			if r1, x1, _ := w.classifyKey(sf.Name); r1 {
+				out[fieldName] = outputRedactedMarker
+				continue
+			} else if x1 {
+				out[fieldName] = outputRestrictedMarker
+				continue
+			}
+			if r2, x2, _ := w.classifyKey(fieldName); r2 {
+				out[fieldName] = outputRedactedMarker
+				continue
+			} else if x2 {
+				out[fieldName] = outputRestrictedMarker
+				continue
+			}
+			out[fieldName] = w.sanitizeAny(rv.Field(i).Interface(), depth+1)
+		}
+		return out
 	default:
-		return deepCopyValue(v)
+		return deepCopyValue(rv.Interface())
 	}
 }
 
-func redactOutputText(text string, rawSecrets []string) string {
+func structFieldJSONName(sf reflect.StructField) string {
+	tag := sf.Tag.Get("json")
+	if tag == "-" {
+		return "-"
+	}
+	if name, _, _ := strings.Cut(tag, ","); strings.TrimSpace(name) != "" {
+		return strings.TrimSpace(name)
+	}
+	return sf.Name
+}
+
+func sortSecretsDesc(rawSecrets []string) []string {
+	if len(rawSecrets) == 0 {
+		return nil
+	}
+	cp := make([]string, 0, len(rawSecrets))
+	for _, s := range rawSecrets {
+		if s != "" {
+			cp = append(cp, s)
+		}
+	}
+	sort.Slice(cp, func(i, j int) bool { return len(cp[i]) > len(cp[j]) })
+	return cp
+}
+
+func redactOutputText(text string, sortedSecrets []string) string {
 	out := text
-	for _, sec := range rawSecrets {
+	for _, sec := range sortedSecrets {
 		if sec != "" {
 			out = strings.ReplaceAll(out, sec, outputRedactedMarker)
 		}
 	}
+	out = inlineAuthHeaderPattern.ReplaceAllString(out, "${1}${2} "+outputRedactedMarker)
 	out = inlineBearerPattern.ReplaceAllString(out, "Bearer "+outputRedactedMarker)
-	out = inlineTokenPattern.ReplaceAllString(out, outputRedactedMarker)
-	out = inlineSecretKVPattern.ReplaceAllString(out, "$1="+outputRedactedMarker)
+	out = inlineCredURLPattern.ReplaceAllString(out, "${1}${2}:"+outputRedactedMarker+"@")
+	out = inlineTokenPattern.ReplaceAllString(out, "${1}"+outputRedactedMarker)
+	out = inlineSecretKVPattern.ReplaceAllString(out, "${1}${2}"+outputRedactedMarker)
 	return out
 }
 
@@ -1342,22 +1657,34 @@ func computeCanonicalOutputDigest(state ToolExecutionState, structured map[strin
 }
 
 func isForbiddenPromotionKey(key string) bool {
-	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "-", "_")
+	for _, split := range []bool{false, true} {
+		norm := normalizeAgentScanField(key, split)
+		switch norm {
+		case "auto_promote", "auto_promote_to", "auto_promoted",
+			"allow_auto_promotion", "auto_promotion_target",
+			"create_result", "create_govern_result", "promote_to_result", "auto_create_result",
+			"create_evidence", "promote_to_evidence", "auto_create_evidence",
+			"create_finding", "promote_to_finding", "auto_create_finding",
+			"create_incident", "promote_to_incident", "auto_create_incident",
+			"requalify_as", "business_outcome_claimed":
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedTechnicalOutcomeClaim(claim string) bool {
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(claim)), "-", "_")
 	switch norm {
-	case "auto_promote", "auto_promote_to", "create_govern_result", "promote_to_result",
-		"create_evidence", "promote_to_evidence", "create_finding", "promote_to_finding",
-		"create_incident", "auto_create_incident":
+	case "", "technical_only", "technical_output", "technical_only_unqualified":
 		return true
 	default:
 		return false
 	}
 }
 
-func isForbiddenPromotionClaim(claim string) bool {
-	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(claim)), "-", "_")
-	if norm == "" || norm == "technical_only" || norm == "technical_output" || norm == "technical_only_unqualified" {
-		return false
-	}
+func isForbiddenArtifactKind(kind string) bool {
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(kind)), "-", "_")
 	for _, kw := range []string{"result", "evidence", "finding", "incident", "govern", "verdict"} {
 		if strings.Contains(norm, kw) {
 			return true
@@ -1366,29 +1693,79 @@ func isForbiddenPromotionClaim(claim string) bool {
 	return false
 }
 
-func hasForbiddenPromotionKey(v any, depth int) bool {
-	if depth >= maxOutputRecursionDepth || v == nil {
+// hasForbiddenPromotionReflect fails CLOSED (returns true) on promotion keys, cycles, or depth overflow.
+func hasForbiddenPromotionReflect(rv reflect.Value, visiting map[deepCopyVisitKey]bool, depth int) bool {
+	if !rv.IsValid() {
 		return false
 	}
-	switch tv := v.(type) {
-	case map[string]any:
-		for k, val := range tv {
-			if isForbiddenPromotionKey(k) && isTruthyClaim(val) {
+	if depth >= maxOutputRecursionDepth {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if rv.IsNil() {
+			return false
+		}
+		if rv.Kind() == reflect.Pointer {
+			key := deepCopyVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+			if visiting[key] {
 				return true
 			}
-			if hasForbiddenPromotionKey(val, depth+1) {
+			visiting[key] = true
+			defer delete(visiting, key)
+		}
+		return hasForbiddenPromotionReflect(rv.Elem(), visiting, depth+1)
+	case reflect.Map:
+		if rv.IsNil() {
+			return false
+		}
+		key := deepCopyVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if visiting[key] {
+			return true
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
+		iter := rv.MapRange()
+		for iter.Next() {
+			mk := fmt.Sprint(iter.Key().Interface())
+			val := iter.Value()
+			if isForbiddenPromotionKey(mk) && isTruthyClaimReflect(val) {
+				return true
+			}
+			if hasForbiddenPromotionReflect(val, visiting, depth+1) {
 				return true
 			}
 		}
-	case map[string]string:
-		for k, val := range tv {
-			if isForbiddenPromotionKey(k) && isTruthyClaim(val) {
+	case reflect.Slice, reflect.Array:
+		if rv.Kind() == reflect.Slice {
+			if rv.IsNil() {
+				return false
+			}
+			key := deepCopyVisitKey{ptr: rv.Pointer(), typ: rv.Type(), length: rv.Len()}
+			if visiting[key] {
+				return true
+			}
+			visiting[key] = true
+			defer delete(visiting, key)
+		}
+		for i := 0; i < rv.Len(); i++ {
+			if hasForbiddenPromotionReflect(rv.Index(i), visiting, depth+1) {
 				return true
 			}
 		}
-	case []any:
-		for _, item := range tv {
-			if hasForbiddenPromotionKey(item, depth+1) {
+	case reflect.Struct:
+		rt := rv.Type()
+		for i := 0; i < rt.NumField(); i++ {
+			sf := rt.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			fv := rv.Field(i)
+			jName := structFieldJSONName(sf)
+			if (isForbiddenPromotionKey(sf.Name) || (jName != "-" && isForbiddenPromotionKey(jName))) && isTruthyClaimReflect(fv) {
+				return true
+			}
+			if hasForbiddenPromotionReflect(fv, visiting, depth+1) {
 				return true
 			}
 		}
@@ -1396,17 +1773,24 @@ func hasForbiddenPromotionKey(v any, depth int) bool {
 	return false
 }
 
-func isTruthyClaim(v any) bool {
-	switch tv := v.(type) {
-	case nil:
+func isTruthyClaimReflect(rv reflect.Value) bool {
+	if !rv.IsValid() {
 		return false
-	case bool:
-		return tv
-	case string:
-		s := strings.TrimSpace(tv)
+	}
+	for rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.Bool:
+		return rv.Bool()
+	case reflect.String:
+		s := strings.TrimSpace(rv.String())
 		return s != "" && !strings.EqualFold(s, "false") && !strings.EqualFold(s, "none")
 	default:
-		return true
+		return !rv.IsZero()
 	}
 }
 
@@ -1417,7 +1801,7 @@ func consumerProductContract(product string) (owner, requiredPerm string, ok boo
 	case "govern":
 		return "Govern", PermGovernResultRead, true
 	case "command":
-		return "Command", "", true
+		return "Command", PermCommandRead, true
 	case "studio":
 		return "CMDR Studio", "", true
 	default:

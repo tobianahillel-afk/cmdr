@@ -173,8 +173,6 @@ func TestCAPSTD005_Adversarial_IsolationProvenanceAndAntiOracle(t *testing.T) {
 
 	// Cross-environment Inspect returns uniform 404 (same code as missing tool).
 	prodReader := NewAuthContext("a-prod", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead).WithEnvironment("env-prod")
-	eCrossEnv, _ := svc.InspectToolOutputContract(ctx, &prodReader, "tenant-alpha", "tool-dns-lookup", "c1")
-	_ = eCrossEnv
 	_, errCross := svc.InspectToolOutputContract(ctx, &prodReader, "tenant-alpha", "tool-dns-lookup", "c1")
 	_, errMiss := svc.InspectToolOutputContract(ctx, &prodReader, "tenant-alpha", "non-existent", "c2")
 	if errCross == nil || errMiss == nil || errCross.HTTPStatus != 404 || errCross.Code != errMiss.Code {
@@ -257,8 +255,8 @@ func TestCAPSTD005_Adversarial_IsolationProvenanceAndAntiOracle(t *testing.T) {
 	cyclic["self"] = cyclic
 	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
 		State: ToolExecStateComplete, StructuredData: cyclic, Provenance: sampleProvenance("tenant-alpha", "env-dev", "c-cyc"),
-	}, nil); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
-		t.Fatalf("expected invalid-input for cyclic StructuredData, got %v", errEnv)
+	}, nil); errEnv == nil || errEnv.Code != ErrorCodeAutoPromotionForbidden {
+		t.Fatalf("expected fail-closed auto-promotion-forbidden for cyclic StructuredData, got %v", errEnv)
 	}
 	// Inline contract toolID mismatch and SupportsArtifacts=false.
 	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &unscopedReader, "tenant-alpha", "other-tool", RawTechnicalOutputInput{
@@ -286,24 +284,44 @@ func TestCAPSTD005_Adversarial_IsolationProvenanceAndAntiOracle(t *testing.T) {
 		t.Fatalf("expected undeclared partial preserved with warning issues, got err=%v out=%+v", errEnv, undecOut)
 	}
 
-	// Cross-tenant/env consumer link, missing consumer permission, unsupported product, typed-nil stores.
+	// Caller-draft inline outcomes MUST be rejected by PrepareConsumerOutputLink (P1-4).
+	if undecOut.ContractAuthority != ContractAuthorityCallerDraft || undecOut.ValidationMode != ValidationModeDraftPreview {
+		t.Fatalf("expected caller-draft/draft-preview on inline contract outcome, got %+v", undecOut)
+	}
 	if _, lErr := svc.PrepareConsumerOutputLink(ctx, &unscopedReader, ConsumerOutputLinkRequest{
-		TenantRef: "tenant-alpha", TargetProduct: "govern", TargetObjectRef: "r-1", Outcome: undecOut,
-	}); lErr == nil || lErr.HTTPStatus != 403 {
-		t.Fatalf("expected 403 when lacking perm.govern.result.read, got %v", lErr)
+		TenantRef: "tenant-alpha", TargetProduct: "studio", TargetObjectRef: "s-1", Outcome: undecOut,
+	}); lErr == nil || lErr.Code != ErrorCodeInvalidOutputContract {
+		t.Fatalf("expected caller-draft outcome rejected by PrepareConsumerOutputLink, got %v", lErr)
+	}
+
+	// Canonical outcome for link authorization & input validation checks.
+	canonOut, cErr := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "c-canon-link"),
+	}, nil)
+	if cErr != nil || canonOut.ContractAuthority != ContractAuthorityCanonicalStore {
+		t.Fatalf("expected canonical-store outcome, got err=%v out=%+v", cErr, canonOut)
+	}
+	baseDevReader := NewAuthContext("bd", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead).WithEnvironment("env-dev", "env-dev")
+	for _, prod := range []string{"govern", "investigate", "command"} {
+		if _, lErr := svc.PrepareConsumerOutputLink(ctx, &baseDevReader, ConsumerOutputLinkRequest{
+			TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: prod, TargetObjectRef: "r-1", Outcome: canonOut,
+		}); lErr == nil || lErr.HTTPStatus != 403 {
+			t.Fatalf("expected 403 for %s link lacking target permission, got %v", prod, lErr)
+		}
 	}
 	if _, lErr := svc.PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
-		TenantRef: "tenant-alpha", EnvironmentRef: "env-prod", TargetProduct: "studio", TargetObjectRef: "s-1", Outcome: undecOut,
+		TenantRef: "tenant-alpha", EnvironmentRef: "env-prod", TargetProduct: "studio", TargetObjectRef: "s-1", Outcome: canonOut,
 	}); lErr == nil || lErr.Code != ErrorCodeCrossScopeBlocked {
 		t.Fatalf("expected cross-scope-blocked on cross-env link, got %v", lErr)
 	}
-	if _, lErr := svc.PrepareConsumerOutputLink(ctx, &unscopedReader, ConsumerOutputLinkRequest{
-		TenantRef: "tenant-alpha", TargetProduct: "unknown-prod", TargetObjectRef: "s-1", Outcome: undecOut,
+	if _, lErr := svc.PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+		TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: "unknown-prod", TargetObjectRef: "s-1", Outcome: canonOut,
 	}); lErr == nil || lErr.Code != ErrorCodeInvalidInput {
 		t.Fatalf("expected invalid-input on unsupported consumer product, got %v", lErr)
 	}
-	if _, lErr := svc.PrepareConsumerOutputLink(ctx, &unscopedReader, ConsumerOutputLinkRequest{
-		TenantRef: "tenant-alpha", TargetProduct: "studio", TargetObjectRef: "*", Outcome: undecOut,
+	if _, lErr := svc.PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+		TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: "studio", TargetObjectRef: "*", Outcome: canonOut,
 	}); lErr == nil || lErr.Code != ErrorCodeInvalidInput {
 		t.Fatalf("expected invalid-input on wildcard target_object_ref, got %v", lErr)
 	}
@@ -333,5 +351,262 @@ func TestCAPSTD005_Adversarial_IsolationProvenanceAndAntiOracle(t *testing.T) {
 	}
 	if avg := time.Since(start) / iterations; avg >= 5*time.Millisecond {
 		t.Fatalf("average EvaluateTechnicalOutcome latency %v exceeded 5ms manifest budget", avg)
+	}
+}
+
+type customSecretString string
+
+type nestedOutputStruct struct {
+	Password   string `json:"password"`
+	AuthHint   string `json:"auth_hint"`
+	TraceField string `json:"internal_trace"`
+	Note       string `json:"note"`
+	Ignored    string `json:"-"`
+}
+
+type promoStruct struct {
+	CreateGovernResult bool `json:"createGovernResult"`
+}
+
+func TestCAPSTD005_Adversarial_L2Round1Regressions(t *testing.T) {
+	ctx := context.Background()
+	svc, _, tStore, mgr, reader := setupOutputTestService(t)
+	if _, errEnv := svc.RegisterOutputContract(ctx, &mgr, sampleOutputContract("tenant-alpha", "env-dev"), "corr-r1"); errEnv != nil {
+		t.Fatalf("register: %v", errEnv)
+	}
+
+	// P1-1 + P1-2 + P1-3: Reflection sanitization on nested typed slices/maps/pointers/defined strings/structs,
+	// recursive propagation of sensitiveFields & restrictedFields, extended regex patterns, descending rawSecrets sort,
+	// auxiliary field scrubbing, and ErrorExplanation.GoString().
+	ptrVal := "client_secret=SYNTH_CLIENT_SEC_1 access_token=SYNTH_ACC_TOK_1"
+	prov := sampleProvenance("tenant-alpha", "env-dev", "corr-reflect")
+	prov.CallID = "call-sk-proj-SYNTHPROJSECRET9981"
+	prov.RuntimeSource = "https://svc:SYNTH_URL_PASS@dns.internal"
+	out, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State:      ToolExecStateWarning,
+		RawSecrets: []string{"SYNTHPRE", "SYNTHPRE_LONGER_SUFFIX"},
+		StructuredData: map[string]any{
+			"records":   []string{"ok"},
+			"AUTH_HINT": "SYNTH_UPPER_HINT",
+			"typed_slice_map": []map[string]any{
+				{"auth_hint": "SYNTH_NESTED_DECL_SENS", "internal_trace": "SYNTH_NESTED_RESTRICTED"},
+			},
+			"typed_str": customSecretString(`{"password":"SYNTH_JSON_PW_1","token":"SYNTH_JSON_TOK_1"}`),
+			"str_ptr":   &ptrVal,
+			"arr_sec":   [1]string{"SYNTHPRE_LONGER_SUFFIX"},
+			"sec_slice": []SecretReference{*NewSecretReference("s-1", "tenant-alpha", "env-dev", "api-key")},
+			"struct_val": nestedOutputStruct{
+				Password:   "SYNTH_STRUCT_PW",
+				AuthHint:   "SYNTH_STRUCT_HINT",
+				TraceField: "SYNTH_STRUCT_TRACE",
+				Note:       "Authorization: Basic SYNTH_BASIC_B64; Authorization: Token SYNTH_TOK_HDR; db_password=SYNTH_DB_PW",
+				Ignored:    "SYNTH_IGNORED_JSON",
+			},
+		},
+		ArtifactRefs: []OutputArtifactRef{
+			{RefID: "art-inv-1", Kind: "log", TenantID: "tenant-alpha", EnvironmentID: "env-dev", Owner: "Investigate", Restricted: true},
+			{RefID: "art-token=SYNTH_ART_TOK", Kind: "log", TenantID: "tenant-alpha", EnvironmentID: "env-dev", Owner: "Studio"},
+		},
+		Warnings: []TechnicalWarning{
+			{Code: "technical-output-stale", Message: "already marked stale", Stale: true},
+			{Code: "W_sk-proj-SYNTHWARNCODE9", Field: "token=SYNTH_WARN_FIELD", Message: "note"},
+		},
+		Error:      &ExecutionError{Code: "E_SYNTHPRE_LONGER_SUFFIX", Category: "password=SYNTH_ERR_CAT", Message: "err"},
+		Provenance: prov,
+	}, nil)
+	if errEnv != nil {
+		t.Fatalf("evaluate failed: %v", errEnv)
+	}
+	// P3-4: no duplicate technical-output-stale warning appended.
+	staleCount := 0
+	for _, w := range out.Warnings {
+		if w.Code == "technical-output-stale" {
+			staleCount++
+		}
+	}
+	if staleCount != 1 {
+		t.Fatalf("P3-4 regression: expected 1 technical-output-stale warning, got %d", staleCount)
+	}
+	// P1-2 + P3-1: post-emit tampering of MaskedFields, RestrictedFields, AUTH_HINT, internal_trace, ContractAuthority, State clamped in MarshalJSON.
+	out.MaskedFields = nil
+	out.RestrictedFields = nil
+	out.StructuredOutput["AUTH_HINT"] = "SYNTH_TAMPER_SENS"
+	out.StructuredOutput["internal_trace"] = "SYNTH_TAMPER_RESTR"
+	out.ContractAuthority = ContractAuthorityCallerDraft
+	out.State = "forged-state"
+	rawJSON, err := json.Marshal(*out)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	jsonStr := string(rawJSON)
+	if !strings.Contains(jsonStr, `"contract_authority":"canonical-store"`) || !strings.Contains(jsonStr, `"state":"warning"`) {
+		t.Fatalf("MarshalJSON failed to clamp authority/state: %s", jsonStr)
+	}
+	exp, errEnv := svc.ExplainToolError(ctx, &reader, "tenant-alpha", &ToolExecutionOutcome{
+		ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		State:      ToolExecStateFailed,
+		Error:      &ExecutionError{Code: "DNS_TIMEOUT", Message: "client_secret=SYNTH_EXP_SEC"},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-exp"),
+	}, &ToolOutputContract{
+		ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-bravo", EnvironmentID: "env-dev",
+		ErrorCatalog: []ErrorContractDefinition{{Code: "DNS_TIMEOUT", Category: "foreign-leak", Retryable: true}},
+	})
+	if errEnv != nil || exp.CatalogMatched || exp.Category == "foreign-leak" {
+		t.Fatalf("P2-1/P2-5 regression: foreign-tenant error catalog matched in ExplainToolError: err=%v exp=%+v", errEnv, exp)
+	}
+	combined := jsonStr + "\n" + exp.GoString()
+	for _, needle := range []string{
+		"SYNTH_CLIENT_SEC_1", "SYNTH_ACC_TOK_1", "SYNTHPROJSECRET9981", "SYNTH_URL_PASS",
+		"SYNTH_UPPER_HINT", "SYNTH_NESTED_DECL_SENS", "SYNTH_NESTED_RESTRICTED",
+		"SYNTH_JSON_PW_1", "SYNTH_JSON_TOK_1", "LONGER_SUFFIX", "SYNTH_STRUCT_PW",
+		"SYNTH_STRUCT_HINT", "SYNTH_STRUCT_TRACE", "SYNTH_BASIC_B64", "SYNTH_TOK_HDR",
+		"SYNTH_DB_PW", "SYNTH_IGNORED_JSON", "art-inv-1", "SYNTH_ART_TOK",
+		"SYNTHWARNCODE9", "SYNTH_WARN_FIELD", "SYNTH_ERR_CAT", "SYNTH_TAMPER_SENS",
+		"SYNTH_TAMPER_RESTR", "SYNTH_EXP_SEC",
+	} {
+		if strings.Contains(combined, needle) {
+			t.Fatalf("P1-1/2/3 regression: leaked %q in:\n%s", needle, combined)
+		}
+	}
+
+	// P1-1 + P2-3: reflection auto-promotion rejection ([]map, struct, camelCase, non-allowlisted ClaimedOutcomeType, depth overflow).
+	for _, badData := range []map[string]any{
+		{"records": []string{"ok"}, "items": []map[string]any{{"create_govern_result": true}}},
+		{"records": []string{"ok"}, "items": []map[string]string{{"autoPromote": "yes"}}},
+		{"records": []string{"ok"}, "p": promoStruct{CreateGovernResult: true}},
+	} {
+		if _, e := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State: ToolExecStateComplete, StructuredData: badData, Provenance: sampleProvenance("tenant-alpha", "env-dev", "c-pr"),
+		}, nil); e == nil || e.Code != ErrorCodeAutoPromotionForbidden {
+			t.Fatalf("P1-1/P2-3 regression: promotion bypass accepted for %#v: %v", badData, e)
+		}
+	}
+	if _, e := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, ClaimedOutcomeType: "compliance_pass",
+		StructuredData: map[string]any{"records": []string{"ok"}}, Provenance: sampleProvenance("tenant-alpha", "env-dev", "c-cl"),
+	}, nil); e == nil || e.Code != ErrorCodeAutoPromotionForbidden {
+		t.Fatalf("P2-3 regression: non-allowlisted ClaimedOutcomeType accepted: %v", e)
+	}
+	deep := map[string]any{"leaf": "x"}
+	for i := 0; i < maxOutputRecursionDepth+2; i++ {
+		deep = map[string]any{"nest": deep}
+	}
+	if _, e := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: deep, Provenance: sampleProvenance("tenant-alpha", "env-dev", "c-dp"),
+	}, nil); e == nil || e.Code != ErrorCodeAutoPromotionForbidden {
+		t.Fatalf("P1-1 regression: excessive nesting depth did not fail closed: %v", e)
+	}
+
+	// P1-4: empty toolID rejected when inlineContract is provided.
+	inl := sampleOutputContract("tenant-alpha", "env-dev")
+	if _, e := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, Provenance: sampleProvenance("tenant-alpha", "env-dev", "c-empty-id"),
+	}, &inl); e == nil || e.Code != ErrorCodeInvalidOutputContract {
+		t.Fatalf("P1-4 regression: blank toolID accepted with inline contract: %v", e)
+	}
+
+	// P1-5 + P2-3 + P3-3: permanent A -> B -> A' version immutability on zero-value store + reject unpinned tool_version.
+	var zeroStore InMemoryToolOutputContractStore
+	noToolSvc := NewDefaultToolOutputService(&zeroStore, nil)
+	c1 := sampleOutputContract("tenant-alpha", "env-dev")
+	c2 := sampleOutputContract("tenant-alpha", "env-dev")
+	c2.ToolVersion = "1.3.0"
+	if _, e := noToolSvc.RegisterOutputContract(ctx, &mgr, c1, "c-v1"); e != nil {
+		t.Fatalf("v1 register: %v", e)
+	}
+	if _, e := noToolSvc.RegisterOutputContract(ctx, &mgr, c2, "c-v2"); e != nil {
+		t.Fatalf("v2 register: %v", e)
+	}
+	if _, e := noToolSvc.RegisterOutputContract(ctx, &mgr, c1, "c-v1-again"); e == nil || e.HTTPStatus != 409 {
+		t.Fatalf("P1-5 regression: A->B->A' version overwrite allowed: %v", e)
+	}
+	for _, unpinned := range []string{"latest", "^1.2.0", "~1.2.0", ">=1.0.0", "1.*", "all"} {
+		cu := sampleOutputContract("tenant-alpha", "env-dev")
+		cu.ToolVersion = unpinned
+		if res := DeterministicValidateToolOutputContract(&cu, "c-up"); res.Valid {
+			t.Fatalf("P2-3 regression: unpinned tool_version %q accepted", unpinned)
+		}
+	}
+
+	// P2-1: ExplainToolError rejects CRLF correlation_id and provenance tenant/env drift.
+	badCorrProv := sampleProvenance("tenant-alpha", "env-dev", "corr\r\ninject")
+	if _, e := svc.ExplainToolError(ctx, &reader, "tenant-alpha", &ToolExecutionOutcome{
+		ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		State: ToolExecStateFailed, Provenance: badCorrProv,
+	}, nil); e == nil || e.Code != ErrorCodeMissingCorrelation {
+		t.Fatalf("P2-1 regression: CRLF correlation_id accepted in ExplainToolError: %v", e)
+	}
+	driftProv := sampleProvenance("tenant-bravo", "env-dev", "corr-ok")
+	if _, e := svc.ExplainToolError(ctx, &reader, "tenant-alpha", &ToolExecutionOutcome{
+		ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		State: ToolExecStateFailed, Provenance: driftProv,
+	}, nil); e == nil || e.Code != ErrorCodeCrossScopeBlocked {
+		t.Fatalf("P2-1 regression: provenance tenant drift accepted in ExplainToolError: %v", e)
+	}
+
+	// P2-2: PrepareConsumerOutputLink rejects correlation mismatch, works on zero-value service (s.now==nil),
+	// and ConsumerOutputLinkRef.MarshalJSON clamps read_only/requalified/auto_promoted.
+	canonOut, cErr := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-orig"),
+	}, nil)
+	if cErr != nil {
+		t.Fatalf("canon eval: %v", cErr)
+	}
+	if _, e := (&DefaultToolOutputService{}).PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+		TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: "studio", TargetObjectRef: "s-1",
+		Outcome: canonOut, CorrelationID: "corr-different",
+	}); e == nil || e.Code != ErrorCodeInvalidInput {
+		t.Fatalf("P2-2 regression: mismatched request correlation_id accepted: %v", e)
+	}
+	link, lErr := (&DefaultToolOutputService{}).PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+		TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: "studio", TargetObjectRef: "s-1",
+		Outcome: canonOut,
+	})
+	if lErr != nil {
+		t.Fatalf("P2-2 regression: zero-value service link failed: %v", lErr)
+	}
+	link.ReadOnly = false
+	link.Requalified = true
+	link.AutoPromoted = true
+	link.QualificationStatus = "forged"
+	linkJSON, _ := json.Marshal(*link)
+	if !strings.Contains(string(linkJSON), `"read_only":true`) || !strings.Contains(string(linkJSON), `"auto_promoted":false`) || link.GoString() != link.String() {
+		t.Fatalf("P2-2 regression: ConsumerOutputLinkRef MarshalJSON failed to clamp: %s", string(linkJSON))
+	}
+
+	// P2-4 + P3-5: typed-nil required field triggers downgrade to partial; complete+error downgrades to failed with Valid=false; control rune in artifact rejected.
+	var typedNilRecords []string
+	tnOut, tnErr := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": typedNilRecords},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-tn"),
+	}, nil)
+	if tnErr != nil || tnOut.State != ToolExecStatePartial || tnOut.Valid {
+		t.Fatalf("P2-4 regression: typed-nil required field accepted as complete: err=%v out=%+v", tnErr, tnOut)
+	}
+	errOnlyOut, eoErr := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+		Error:      &ExecutionError{Code: "DNS_TIMEOUT", Message: "timeout"},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-eo"),
+	}, nil)
+	if eoErr != nil || errOnlyOut.State != ToolExecStateFailed || errOnlyOut.Valid {
+		t.Fatalf("P3-5 regression: complete+error downgrade left Valid=true: err=%v out=%+v", eoErr, errOnlyOut)
+	}
+	if _, e := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State:        ToolExecStateComplete,
+		ArtifactRefs: []OutputArtifactRef{{RefID: "a1", Kind: "log", TenantID: "tenant-alpha", EnvironmentID: "env-dev", Owner: "Studio\nBad"}},
+		Provenance:   sampleProvenance("tenant-alpha", "env-dev", "corr-actrl"),
+	}, nil); e == nil || e.Code != ErrorCodeInvalidInput {
+		t.Fatalf("P2-4 regression: control rune in artifact owner accepted: %v", e)
+	}
+
+	// P2-5: InspectToolOutputContract returns uniform 404 when ToolStore version drifts from registered contract version.
+	tStore.mu.Lock()
+	drifted := tStore.tools[toolStoreKey{tenantID: "tenant-alpha", toolID: "tool-dns-lookup"}].Clone()
+	drifted.Version.SemVer = "2.0.0"
+	tStore.tools[toolStoreKey{tenantID: "tenant-alpha", toolID: "tool-dns-lookup"}] = drifted
+	tStore.mu.Unlock()
+	if _, e := svc.InspectToolOutputContract(ctx, &reader, "tenant-alpha", "tool-dns-lookup", "corr-drift"); e == nil || e.HTTPStatus != 404 {
+		t.Fatalf("P2-5 regression: InspectToolOutputContract did not return 404 on ToolStore version drift: %v", e)
 	}
 }
