@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence anchored to reachable main commit c779da45 and bound to watched_tree_digest",
-  "source_commit": "c779da455471ce30b156d69572d3738345d473b3",
-  "watched_tree_digest": "sha256:61a57b1e269446edc007ffa922d99000df14a32111ec95126e17cdb6f8db759d",
+  "reason": "Measured runtime security evidence anchored to reachable main commit d2e70414 and bound to watched_tree_digest for CAP-STD-003 conformance remediation",
+  "source_commit": "d2e70414b40e3857ddc04d75fa2a80dc0d2bc695",
+  "watched_tree_digest": "sha256:d5a15aa20ad6ce79307d674e9c5c226a66cb772ef6d21c374791a10b5e012c0a",
   "global_coverage_percent": 89.64174454828661,
   "scopes": [
     {

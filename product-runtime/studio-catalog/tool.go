@@ -6,6 +6,7 @@ package studiocatalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -85,11 +86,164 @@ type SideEffectContext struct {
 
 // RuntimeAvailabilityStatus represents the decoupled availability projection under CAP-STD-003 §8, §22, §25.
 // Invariant: Tool definition validity is decoupled from runtime daemon/provider availability.
+// Availability starts as unverified until reported by an authoritative owner-runtime update.
 type RuntimeAvailabilityStatus struct {
-	IsAvailable  bool      `json:"is_available"`
-	HealthStatus string    `json:"health_status"` // "available", "unavailable", "partial", "stale"
-	CheckedAt    time.Time `json:"checked_at"`
-	Message      string    `json:"message,omitempty"`
+	IsAvailable         bool      `json:"is_available"`
+	HealthStatus        string    `json:"health_status"` // "unverified", "unknown", "available", "unavailable", "partial", "stale", "degraded"
+	CheckedAt           time.Time `json:"checked_at"`
+	Message             string    `json:"message,omitempty"`
+	AuthoritativeSource string    `json:"authoritative_source,omitempty"`
+	EvidenceRef         string    `json:"evidence_ref,omitempty"`
+}
+
+// ToolContractBoundary captures structural anti-agent boundary declarations (REQ-AI-002, CAP-STD-003 §1, §25).
+// A Tool contract must stay a discrete, bounded functional capability and may never assume Agent semantics.
+type ToolContractBoundary struct {
+	ObjectKind             string `json:"object_kind,omitempty"` // Must be empty or "tool"
+	AutonomousPlanningLoop bool   `json:"autonomous_planning_loop,omitempty"`
+	SelfDirectedGoalPrompt bool   `json:"self_directed_goal_prompt,omitempty"`
+	SpawnsSubagents        bool   `json:"spawns_subagents,omitempty"`
+	MultiAgentTeamRole     bool   `json:"multi_agent_team_role,omitempty"`
+	UnboundedRetryLoop     bool   `json:"unbounded_retry_loop,omitempty"`
+}
+
+func validateToolContractBoundary(boundary ToolContractBoundary) []ValidationIssue {
+	var issues []ValidationIssue
+	kind := strings.ToLower(strings.TrimSpace(boundary.ObjectKind))
+	if kind != "" && kind != string(AssetKindTool) {
+		issues = append(issues, ValidationIssue{
+			Field:    "boundary.object_kind",
+			Code:     "anti-agent-boundary-violation",
+			Severity: "error",
+			Message:  fmt.Sprintf("Tool contract boundary object_kind %q is invalid; must be 'tool' (REQ-AI-002).", boundary.ObjectKind),
+		})
+	}
+	flagChecks := []struct {
+		set   bool
+		field string
+		label string
+	}{
+		{boundary.AutonomousPlanningLoop, "boundary.autonomous_planning_loop", "autonomous planning loop"},
+		{boundary.SelfDirectedGoalPrompt, "boundary.self_directed_goal_prompt", "self-directed goal prompt"},
+		{boundary.SpawnsSubagents, "boundary.spawns_subagents", "subagent spawning"},
+		{boundary.MultiAgentTeamRole, "boundary.multi_agent_team_role", "multi-agent team role"},
+		{boundary.UnboundedRetryLoop, "boundary.unbounded_retry_loop", "unbounded retry loop"},
+	}
+	for _, fc := range flagChecks {
+		if fc.set {
+			issues = append(issues, ValidationIssue{
+				Field:    fc.field,
+				Code:     "anti-agent-boundary-violation",
+				Severity: "error",
+				Message:  fmt.Sprintf("Tool contract forbids structural agent capability %q (REQ-AI-002).", fc.label),
+			})
+		}
+	}
+	return issues
+}
+
+func validateRuntimeAvailabilityStatus(status RuntimeAvailabilityStatus) (RuntimeAvailabilityStatus, error) {
+	normalized := status
+	normalized.HealthStatus = strings.ToLower(strings.TrimSpace(status.HealthStatus))
+	normalized.AuthoritativeSource = strings.TrimSpace(status.AuthoritativeSource)
+	normalized.EvidenceRef = strings.TrimSpace(status.EvidenceRef)
+	switch normalized.HealthStatus {
+	case "available", "unavailable", "partial", "stale", "degraded", "unverified", "unknown":
+	default:
+		return RuntimeAvailabilityStatus{}, fmt.Errorf("invalid runtime availability health_status %q", status.HealthStatus)
+	}
+	if normalized.IsAvailable {
+		if normalized.HealthStatus != "available" {
+			return RuntimeAvailabilityStatus{}, fmt.Errorf("runtime availability cannot set is_available=true when health_status is %q", normalized.HealthStatus)
+		}
+		if normalized.CheckedAt.IsZero() {
+			return RuntimeAvailabilityStatus{}, fmt.Errorf("runtime availability with is_available=true requires a non-zero checked_at timestamp")
+		}
+	}
+	return normalized, nil
+}
+
+func unverifiedRuntimeAvailability() RuntimeAvailabilityStatus {
+	return RuntimeAvailabilityStatus{
+		IsAvailable:  false,
+		HealthStatus: "unverified",
+		Message:      "Runtime availability unverified; awaiting authoritative owner-runtime report",
+	}
+}
+
+func cloneParameters(params []Parameter) []Parameter {
+	if params == nil {
+		return nil
+	}
+	cp := make([]Parameter, len(params))
+	for i, p := range params {
+		p.DefaultValue = deepCopyValue(p.DefaultValue)
+		cp[i] = p
+	}
+	return cp
+}
+
+func cloneStrings(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	cp := make([]string, len(src))
+	copy(cp, src)
+	return cp
+}
+
+func cloneToolOperations(ops []ToolOperation) []ToolOperation {
+	if ops == nil {
+		return nil
+	}
+	cp := make([]ToolOperation, len(ops))
+	for i, op := range ops {
+		opCp := op
+		opCp.Parameters = cloneParameters(op.Parameters)
+		opCp.OutputParameters = cloneParameters(op.OutputParameters)
+		cp[i] = opCp
+	}
+	return cp
+}
+
+func cloneDependencies(deps []Dependency) []Dependency {
+	if deps == nil {
+		return nil
+	}
+	cp := make([]Dependency, len(deps))
+	copy(cp, deps)
+	return cp
+}
+
+func cloneProviderRefs(refs []ProviderReference) []ProviderReference {
+	if refs == nil {
+		return nil
+	}
+	cp := make([]ProviderReference, len(refs))
+	copy(cp, refs)
+	return cp
+}
+
+func cloneConsumers(consumers []Consumer) []Consumer {
+	if consumers == nil {
+		return nil
+	}
+	cp := make([]Consumer, len(consumers))
+	copy(cp, consumers)
+	return cp
+}
+
+func isAllowedDraftTransition(target ToolFunctionalState) bool {
+	switch target {
+	case ToolStateDraft, ToolStateReviewReady, ToolStateAvailableReference, ToolStateDisabled:
+		return true
+	default:
+		return false
+	}
+}
+
+func stateRequiresValidatedContract(target ToolFunctionalState) bool {
+	return target == ToolStateReviewReady || target == ToolStateAvailableReference
 }
 
 // ProviderReference defines an external integration, model provider, or runtime host dependency under CAP-STD-003 §8, §18.
@@ -133,6 +287,7 @@ type ToolDefinition struct {
 	Version             VersionInfo               `json:"version"`
 	FunctionalState     ToolFunctionalState       `json:"functional_state"`
 	ExecutionNature     ExecutionNature           `json:"execution_nature"`
+	Boundary            ToolContractBoundary      `json:"boundary,omitempty"`
 	SupportedOperations []string                  `json:"supported_operations"`
 	Operations          []ToolOperation           `json:"operations"`
 	InputContract       *ToolInputContract        `json:"input_contract,omitempty"`
@@ -160,53 +315,15 @@ func (t *ToolDefinition) Clone() *ToolDefinition {
 	cp := *t
 	cp.Owner.Normalize()
 
-	if t.SupportedOperations != nil {
-		cp.SupportedOperations = make([]string, len(t.SupportedOperations))
-		copy(cp.SupportedOperations, t.SupportedOperations)
-	}
-	if t.Operations != nil {
-		cp.Operations = make([]ToolOperation, len(t.Operations))
-		for i, op := range t.Operations {
-			opCp := op
-			if op.Parameters != nil {
-				opCp.Parameters = make([]Parameter, len(op.Parameters))
-				copy(opCp.Parameters, op.Parameters)
-			}
-			if op.OutputParameters != nil {
-				opCp.OutputParameters = make([]Parameter, len(op.OutputParameters))
-				copy(opCp.OutputParameters, op.OutputParameters)
-			}
-			cp.Operations[i] = opCp
-		}
-	}
-	if t.Parameters != nil {
-		cp.Parameters = make([]Parameter, len(t.Parameters))
-		copy(cp.Parameters, t.Parameters)
-	}
-	if t.OutputParameters != nil {
-		cp.OutputParameters = make([]Parameter, len(t.OutputParameters))
-		copy(cp.OutputParameters, t.OutputParameters)
-	}
-	if t.Dependencies != nil {
-		cp.Dependencies = make([]Dependency, len(t.Dependencies))
-		copy(cp.Dependencies, t.Dependencies)
-	}
-	if t.ProviderRefs != nil {
-		cp.ProviderRefs = make([]ProviderReference, len(t.ProviderRefs))
-		copy(cp.ProviderRefs, t.ProviderRefs)
-	}
-	if t.Consumers != nil {
-		cp.Consumers = make([]Consumer, len(t.Consumers))
-		copy(cp.Consumers, t.Consumers)
-	}
-	if t.Limitations != nil {
-		cp.Limitations = make([]string, len(t.Limitations))
-		copy(cp.Limitations, t.Limitations)
-	}
-	if t.Provenance.ProvenanceChain != nil {
-		cp.Provenance.ProvenanceChain = make([]string, len(t.Provenance.ProvenanceChain))
-		copy(cp.Provenance.ProvenanceChain, t.Provenance.ProvenanceChain)
-	}
+	cp.SupportedOperations = cloneStrings(t.SupportedOperations)
+	cp.Operations = cloneToolOperations(t.Operations)
+	cp.Parameters = cloneParameters(t.Parameters)
+	cp.OutputParameters = cloneParameters(t.OutputParameters)
+	cp.Dependencies = cloneDependencies(t.Dependencies)
+	cp.ProviderRefs = cloneProviderRefs(t.ProviderRefs)
+	cp.Consumers = cloneConsumers(t.Consumers)
+	cp.Limitations = cloneStrings(t.Limitations)
+	cp.Provenance.ProvenanceChain = cloneStrings(t.Provenance.ProvenanceChain)
 	if t.AuditTrail != nil {
 		cp.AuditTrail = make([]AuditRecord, len(t.AuditTrail))
 		copy(cp.AuditTrail, t.AuditTrail)
@@ -217,44 +334,43 @@ func (t *ToolDefinition) Clone() *ToolDefinition {
 	return &cp
 }
 
-// ToAsset projects a ToolDefinition into a canonical unified catalog Asset.
+// ToAsset projects a ToolDefinition into a canonical unified catalog Asset using deep copies.
 func (t *ToolDefinition) ToAsset() *Asset {
 	if t == nil {
 		return nil
 	}
-	owner := t.Owner
-	owner.Normalize()
+	cp := t.Clone()
 
-	tags := []string{"tool", string(t.ExecutionNature), string(t.FunctionalState)}
-	for _, op := range t.SupportedOperations {
+	tags := []string{"tool", string(cp.ExecutionNature), string(cp.FunctionalState)}
+	for _, op := range cp.SupportedOperations {
 		tags = append(tags, "op:"+op)
 	}
 
 	return &Asset{
-		ID:                 t.ID,
-		TenantID:           t.TenantID,
-		EnvironmentID:      t.EnvironmentID,
+		ID:                 cp.ID,
+		TenantID:           cp.TenantID,
+		EnvironmentID:      cp.EnvironmentID,
 		Type:               AssetKindTool,
-		Name:               t.Name,
-		DisplayName:        t.DisplayName,
-		Description:        t.Description,
+		Name:               cp.Name,
+		DisplayName:        cp.DisplayName,
+		Description:        cp.Description,
 		Tags:               tags,
-		Owner:              owner,
-		Version:            t.Version,
-		LifecycleState:     LifecycleState(t.FunctionalState),
-		FunctionalState:    FunctionalState(t.FunctionalState),
+		Owner:              cp.Owner,
+		Version:            cp.Version,
+		LifecycleState:     LifecycleState(cp.FunctionalState),
+		FunctionalState:    FunctionalState(cp.FunctionalState),
 		DeliveryMode:       DeliveryModePlanned,
-		ExecutionClass:     fmt.Sprintf("class-%d", t.ActionClass),
-		RiskClassification: t.RiskClassification,
-		IsAIPowered:        t.ExecutionNature == ExecutionNatureAICapable,
-		HasNonAIFallback:   t.ExecutionNature == ExecutionNatureDeterministic,
-		Parameters:         t.Parameters,
-		Dependencies:       t.Dependencies,
-		Consumers:          t.Consumers,
-		Provenance:         t.Provenance,
-		AuditTrail:         t.AuditTrail,
-		CreatedAt:          t.CreatedAt,
-		UpdatedAt:          t.UpdatedAt,
+		ExecutionClass:     fmt.Sprintf("class-%d", cp.ActionClass),
+		RiskClassification: cp.RiskClassification,
+		IsAIPowered:        cp.ExecutionNature == ExecutionNatureAICapable,
+		HasNonAIFallback:   cp.ExecutionNature == ExecutionNatureDeterministic,
+		Parameters:         cp.Parameters,
+		Dependencies:       cp.Dependencies,
+		Consumers:          cp.Consumers,
+		Provenance:         cp.Provenance,
+		AuditTrail:         cp.AuditTrail,
+		CreatedAt:          cp.CreatedAt,
+		UpdatedAt:          cp.UpdatedAt,
 	}
 }
 
@@ -321,9 +437,10 @@ type CreateDraftToolRequest struct {
 	DisplayName         string              `json:"display_name,omitempty"`
 	Description         string              `json:"description,omitempty"`
 	Purpose             string              `json:"purpose"`
-	Owner               Owner               `json:"owner"`
-	ExecutionNature     ExecutionNature     `json:"execution_nature"`
-	SupportedOperations []string            `json:"supported_operations"`
+	Owner               Owner                `json:"owner"`
+	ExecutionNature     ExecutionNature      `json:"execution_nature"`
+	Boundary            ToolContractBoundary `json:"boundary,omitempty"`
+	SupportedOperations []string             `json:"supported_operations"`
 	Operations          []ToolOperation     `json:"operations,omitempty"`
 	Parameters          []Parameter         `json:"parameters,omitempty"`
 	OutputParameters    []Parameter         `json:"output_parameters,omitempty"`
@@ -346,8 +463,9 @@ type UpdateDraftToolRequest struct {
 	Description         string              `json:"description,omitempty"`
 	Purpose             string              `json:"purpose,omitempty"`
 	Owner               *Owner              `json:"owner,omitempty"`
-	ExecutionNature     ExecutionNature     `json:"execution_nature,omitempty"`
-	FunctionalState     ToolFunctionalState `json:"functional_state,omitempty"`
+	ExecutionNature     ExecutionNature       `json:"execution_nature,omitempty"`
+	Boundary            *ToolContractBoundary `json:"boundary,omitempty"`
+	FunctionalState     ToolFunctionalState   `json:"functional_state,omitempty"`
 	SupportedOperations []string            `json:"supported_operations,omitempty"`
 	Operations          []ToolOperation     `json:"operations,omitempty"`
 	Parameters          []Parameter         `json:"parameters,omitempty"`
@@ -366,29 +484,37 @@ type UpdateDraftToolRequest struct {
 // Tool Store Interface & In-Memory Implementation
 // -------------------------------------------------------------------------
 
-// ToolStore defines thread-safe storage operations for ToolDefinitions.
+// ToolStore defines thread-safe storage operations for ToolDefinitions with atomic create and draft-only updates.
 type ToolStore interface {
 	Get(ctx context.Context, tenantID, toolID string) (*ToolDefinition, error)
+	Create(ctx context.Context, tool *ToolDefinition) error
+	UpdateDraft(ctx context.Context, tenantID, toolID string, mutate func(*ToolDefinition) error) (*ToolDefinition, error)
+	UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error
 	Put(ctx context.Context, tool *ToolDefinition) error
 	Delete(ctx context.Context, tenantID, toolID string) error
 	List(ctx context.Context, tenantID string) ([]*ToolDefinition, error)
 }
 
+type toolStoreKey struct {
+	tenantID string
+	toolID   string
+}
+
 // InMemoryToolStore implements thread-safe in-memory storage for ToolDefinitions.
 type InMemoryToolStore struct {
 	mu    sync.RWMutex
-	tools map[string]*ToolDefinition // key: tenantID + ":" + toolID
+	tools map[toolStoreKey]*ToolDefinition
 }
 
 // NewInMemoryToolStore initializes an empty InMemoryToolStore.
 func NewInMemoryToolStore() *InMemoryToolStore {
 	return &InMemoryToolStore{
-		tools: make(map[string]*ToolDefinition),
+		tools: make(map[toolStoreKey]*ToolDefinition),
 	}
 }
 
-func toolKey(tenantID, toolID string) string {
-	return tenantID + ":" + toolID
+func toolKey(tenantID, toolID string) toolStoreKey {
+	return toolStoreKey{tenantID: tenantID, toolID: toolID}
 }
 
 // Get retrieves a tool by tenant and tool ID.
@@ -402,14 +528,75 @@ func (s *InMemoryToolStore) Get(ctx context.Context, tenantID, toolID string) (*
 	return t.Clone(), nil
 }
 
-// Put saves or updates a tool definition.
+// Create atomically inserts a new tool definition, rejecting overwrites of any existing tool in the tenant.
+func (s *InMemoryToolStore) Create(ctx context.Context, tool *ToolDefinition) error {
+	if tool == nil {
+		return fmt.Errorf("tool cannot be nil")
+	}
+	key := toolKey(tool.TenantID, tool.ID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.tools[key]; exists {
+		return ErrToolAlreadyExists
+	}
+	s.tools[key] = tool.Clone()
+	return nil
+}
+
+// UpdateDraft atomically loads a mutable draft tool, applies mutate on a deep clone, and commits on success.
+// Non-draft or immutable tools fail closed with ErrImmutableAssetMutation.
+func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
+	if mutate == nil {
+		return nil, fmt.Errorf("mutate callback cannot be nil")
+	}
+	key := toolKey(tenantID, toolID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, ok := s.tools[key]
+	if !ok {
+		return nil, ErrAssetNotFound
+	}
+	if existing.FunctionalState != ToolStateDraft || existing.Version.IsImmutable {
+		return nil, ErrImmutableAssetMutation
+	}
+	candidate := existing.Clone()
+	if err := mutate(candidate); err != nil {
+		return nil, err
+	}
+	s.tools[key] = candidate.Clone()
+	return candidate.Clone(), nil
+}
+
+// UpdateRuntimeAvailability atomically updates only the decoupled runtime availability projection without mutating contract fields.
+func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error {
+	normalized, err := validateRuntimeAvailabilityStatus(status)
+	if err != nil {
+		return err
+	}
+	key := toolKey(tenantID, toolID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, ok := s.tools[key]
+	if !ok {
+		return ErrAssetNotFound
+	}
+	existing.RuntimeAvailability = normalized
+	return nil
+}
+
+// Put inserts a new tool definition or replaces an existing mutable draft.
+// Attempting to overwrite an existing non-draft or immutable tool definition returns ErrImmutableAssetMutation.
 func (s *InMemoryToolStore) Put(ctx context.Context, tool *ToolDefinition) error {
 	if tool == nil {
 		return fmt.Errorf("tool cannot be nil")
 	}
+	key := toolKey(tool.TenantID, tool.ID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tools[toolKey(tool.TenantID, tool.ID)] = tool.Clone()
+	if existing, exists := s.tools[key]; exists && (existing.FunctionalState != ToolStateDraft || existing.Version.IsImmutable) {
+		return ErrImmutableAssetMutation
+	}
+	s.tools[key] = tool.Clone()
 	return nil
 }
 
@@ -713,14 +900,29 @@ func DeterministicValidateToolContract(tool *ToolDefinition, correlationID strin
 	}
 
 	// 5. CHK-ANTI-AGENT-BOUNDARY (REQ-AI-002, CAP-STD-003 §1, §25)
-	// AI-capable tools must NEVER morph into an Agent (no planning loops, prompt goals, agent team roles)
+	// AI-capable tools must NEVER morph into an Agent (no planning loops, prompt goals, agent team roles).
+	// Enforces both structural ToolContractBoundary invariants and defense-in-depth keyword scanning across metadata and operations.
 	nonAgentConfirmed := true
+	if boundaryIssues := validateToolContractBoundary(tool.Boundary); len(boundaryIssues) > 0 {
+		issues = append(issues, boundaryIssues...)
+		nonAgentConfirmed = false
+	}
 	forbiddenAgentKeywords := []string{
 		"planning_loop", "autonomous_loop", "agent_team", "goal_prompt",
 		"agent_role", "loop_autonomy", "subagent_spawn", "self_direct",
 	}
 
-	combinedText := strings.ToLower(fmt.Sprintf("%s %s %s %v", tool.Name, tool.Description, tool.Purpose, tool.Limitations))
+	var textParts []string
+	textParts = append(textParts, tool.Name, tool.DisplayName, tool.Description, tool.Purpose)
+	textParts = append(textParts, tool.Limitations...)
+	textParts = append(textParts, tool.SupportedOperations...)
+	for _, op := range tool.Operations {
+		textParts = append(textParts, op.OperationID, op.Name, op.Description)
+		for _, param := range op.Parameters {
+			textParts = append(textParts, param.Name, param.Description)
+		}
+	}
+	combinedText := strings.ToLower(strings.Join(textParts, " "))
 	for _, kw := range forbiddenAgentKeywords {
 		if strings.Contains(combinedText, kw) {
 			issues = append(issues, ValidationIssue{
@@ -806,17 +1008,47 @@ func DeterministicValidateToolContract(tool *ToolDefinition, correlationID strin
 	}
 
 	// 10. CHK-DECOUPLED-RUNTIME (CAP-STD-003 §8, §25 Given 1)
-	// Tool definition validity is strictly decoupled from runtime availability!
-	// An offline runtime daemon reports availability separately but does NOT cause contract validation to fail.
-	decoupledStatus := "available"
-	if !tool.RuntimeAvailability.IsAvailable || tool.RuntimeAvailability.HealthStatus == "unavailable" {
-		decoupledStatus = "unavailable"
-		issues = append(issues, ValidationIssue{
-			Field:    "runtime_availability",
-			Code:     "runtime-provider-offline",
-			Severity: "info",
-			Message:  "Runtime daemon is offline; tool contract specification remains valid under decoupled availability model (CAP-STD-003 §25)",
-		})
+	// Tool definition validity is strictly decoupled from runtime availability.
+	// Only an explicitly timestamped available report from an owner runtime maps to "available".
+	normHealth := strings.ToLower(strings.TrimSpace(tool.RuntimeAvailability.HealthStatus))
+	var decoupledStatus string
+	if tool.RuntimeAvailability.IsAvailable && normHealth == "available" && !tool.RuntimeAvailability.CheckedAt.IsZero() {
+		decoupledStatus = "available"
+	} else {
+		switch normHealth {
+		case "unavailable":
+			decoupledStatus = "unavailable"
+			issues = append(issues, ValidationIssue{
+				Field:    "runtime_availability",
+				Code:     "runtime-provider-offline",
+				Severity: "info",
+				Message:  "Runtime daemon is offline; tool contract specification remains valid under decoupled availability model (CAP-STD-003 §25)",
+			})
+		case "partial", "stale", "degraded":
+			decoupledStatus = normHealth
+			issues = append(issues, ValidationIssue{
+				Field:    "runtime_availability",
+				Code:     "runtime-availability-" + normHealth,
+				Severity: "info",
+				Message:  fmt.Sprintf("Runtime availability is %q; contract validation remains decoupled from owner-runtime health (CAP-STD-003 §25)", normHealth),
+			})
+		case "", "unverified", "available":
+			decoupledStatus = "unverified"
+			issues = append(issues, ValidationIssue{
+				Field:    "runtime_availability",
+				Code:     "runtime-availability-unverified",
+				Severity: "info",
+				Message:  "Runtime availability is unverified; awaiting a timestamped authoritative owner-runtime report (CAP-STD-003 §8, §25)",
+			})
+		default:
+			decoupledStatus = "unknown"
+			issues = append(issues, ValidationIssue{
+				Field:    "runtime_availability",
+				Code:     "runtime-availability-unknown",
+				Severity: "info",
+				Message:  "Runtime availability health status is unrecognized and treated as unknown (CAP-STD-003 §8, §25)",
+			})
+		}
 	}
 	passedChecks++
 
@@ -903,6 +1135,16 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 		return nil, NewInvalidMetadataError(fmt.Sprintf("Invalid execution nature %q", execNature), corrID)
 	}
 
+	if boundaryIssues := validateToolContractBoundary(req.Boundary); len(boundaryIssues) > 0 {
+		return nil, NewError(ErrorCodeInvalidContract, boundaryIssues[0].Message, corrID, 400, false)
+	}
+	boundary := req.Boundary
+	if strings.TrimSpace(boundary.ObjectKind) == "" {
+		boundary.ObjectKind = string(AssetKindTool)
+	} else {
+		boundary.ObjectKind = strings.ToLower(strings.TrimSpace(boundary.ObjectKind))
+	}
+
 	// 4. Normalize Owner (REQ-OBJ-009)
 	owner := req.Owner
 	owner.Normalize()
@@ -935,7 +1177,7 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 		},
 	}
 
-	supportedOps := req.SupportedOperations
+	supportedOps := cloneStrings(req.SupportedOperations)
 	if len(supportedOps) == 0 && len(req.Operations) > 0 {
 		for _, op := range req.Operations {
 			supportedOps = append(supportedOps, op.Name)
@@ -945,7 +1187,7 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 	tool := &ToolDefinition{
 		ID:                  toolID,
 		TenantID:            req.TenantRef,
-		EnvironmentID:       req.EnvironmentID,
+		EnvironmentID:       strings.TrimSpace(req.EnvironmentID),
 		Name:                name,
 		DisplayName:         displayName,
 		Description:         req.Description,
@@ -954,23 +1196,19 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 		Version:             VersionInfo{VersionID: "v0.1.0", SemVer: "0.1.0", CreatedAt: now, IsImmutable: false},
 		FunctionalState:     ToolStateDraft, // Strictly 'draft'
 		ExecutionNature:     execNature,
+		Boundary:            boundary,
 		SupportedOperations: supportedOps,
-		Operations:          req.Operations,
-		Parameters:          req.Parameters,
-		OutputParameters:    req.OutputParameters,
-		Dependencies:        req.Dependencies,
-		ProviderRefs:        req.ProviderRefs,
-		Consumers:           req.Consumers,
+		Operations:          cloneToolOperations(req.Operations),
+		Parameters:          cloneParameters(req.Parameters),
+		OutputParameters:    cloneParameters(req.OutputParameters),
+		Dependencies:        cloneDependencies(req.Dependencies),
+		ProviderRefs:        cloneProviderRefs(req.ProviderRefs),
+		Consumers:           cloneConsumers(req.Consumers),
 		ActionClass:         req.ActionClass,
 		RiskClassification:  req.RiskClassification,
 		SideEffects:         req.SideEffects,
-		Limitations:         req.Limitations,
-		RuntimeAvailability: RuntimeAvailabilityStatus{
-			IsAvailable:  true,
-			HealthStatus: "available",
-			CheckedAt:    now,
-			Message:      "Draft tool registered",
-		},
+		Limitations:         cloneStrings(req.Limitations),
+		RuntimeAvailability: unverifiedRuntimeAvailability(),
 		Provenance: Provenance{
 			CreatedBy:       actor,
 			CreatedAt:       now,
@@ -983,12 +1221,27 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 		UpdatedAt:  now,
 	}
 
-	// 5. Persist
-	if err := s.store.Put(ctx, tool); err != nil {
+	// 5. Persist atomically without overwriting existing draft or immutable definitions.
+	if err := s.store.Create(ctx, tool); err != nil {
+		if errors.Is(err, ErrToolAlreadyExists) {
+			return nil, NewError(ErrorCodeToolAlreadyExists,
+				fmt.Sprintf("Tool %q already exists in tenant %q; create cannot overwrite existing definitions", toolID, req.TenantRef),
+				corrID, 409, false)
+		}
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to store tool: %v", err), corrID, 500, true)
 	}
 
 	return tool.Clone(), nil
+}
+
+func summarizeValidationErrors(issues []ValidationIssue) string {
+	var parts []string
+	for _, iss := range issues {
+		if iss.Severity == "error" {
+			parts = append(parts, fmt.Sprintf("%s: %s", iss.Code, iss.Message))
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // -------------------------------------------------------------------------
@@ -1025,151 +1278,217 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 		return nil, NewPermissionDeniedError(PermStudioArtifactManage, corrID)
 	}
 
-	// 3. Lookup existing tool
+	// 3. Apply validation, transition rules, and mutation atomically under the store lock.
 	toolID := strings.TrimSpace(req.ToolID)
 	if toolID == "" {
 		return nil, NewError(ErrorCodeMissingAssetID, "Tool ID is required for update", corrID, 400, false)
 	}
 
-	existing, err := s.store.Get(ctx, req.TenantRef, toolID)
-	if err != nil {
-		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to lookup tool: %v", err), corrID, 500, true)
-	}
-	if existing == nil {
-		return nil, NewAssetNotFoundError(toolID, req.TenantRef, corrID)
-	}
-
-	// 4. Immutability enforcement: only 'draft' tools may be edited
-	if existing.FunctionalState != ToolStateDraft {
-		return nil, NewImmutableAssetMutationError(toolID, string(existing.FunctionalState), corrID)
-	}
-
-	// 5. State transition check: 'published' and 'deployed' are forbidden under STD-1
-	if req.FunctionalState != "" {
-		stateStr := string(req.FunctionalState)
-		if stateStr == "published" || stateStr == "deployed" {
-			return nil, NewInvalidMetadataError(
-				fmt.Sprintf("Functional state %q is forbidden in STD-1 (CAP-STD-003 §14). Use 'available-reference'.", stateStr),
-				corrID,
-			)
+	updated, err := s.store.UpdateDraft(ctx, req.TenantRef, toolID, func(existing *ToolDefinition) error {
+		// State transition check: 'published' and 'deployed' are forbidden under STD-1, and only canonical exits from draft are allowed.
+		if req.FunctionalState != "" {
+			normState := strings.ToLower(strings.TrimSpace(string(req.FunctionalState)))
+			if normState == "published" || normState == "deployed" {
+				return NewInvalidMetadataError(
+					fmt.Sprintf("Functional state %q is forbidden in STD-1 (CAP-STD-003 §14). Use 'available-reference'.", string(req.FunctionalState)),
+					corrID,
+				)
+			}
+			if !req.FunctionalState.IsValid() {
+				return NewInvalidMetadataError(fmt.Sprintf("Invalid functional state %q", req.FunctionalState), corrID)
+			}
+			if !isAllowedDraftTransition(req.FunctionalState) {
+				return NewInvalidMetadataError(
+					fmt.Sprintf("Direct functional state transition from %q to %q is not allowed under CAP-STD-003 §14", existing.FunctionalState, req.FunctionalState),
+					corrID,
+				)
+			}
 		}
-		if !req.FunctionalState.IsValid() {
-			return nil, NewInvalidMetadataError(fmt.Sprintf("Invalid functional state %q", req.FunctionalState), corrID)
+
+		if req.ExecutionNature != "" && !req.ExecutionNature.IsValid() {
+			return NewInvalidMetadataError(fmt.Sprintf("Invalid execution nature %q", req.ExecutionNature), corrID)
 		}
-	}
-
-	// 6. Apply updates
-	now := time.Now().UTC()
-	actor := ac.PrincipalID
-	if actor == "" {
-		actor = "automation-designer"
-	}
-
-	oldDesc := existing.Description
-
-	if strings.TrimSpace(req.Name) != "" {
-		existing.Name = strings.TrimSpace(req.Name)
-	}
-	if strings.TrimSpace(req.DisplayName) != "" {
-		existing.DisplayName = strings.TrimSpace(req.DisplayName)
-	}
-	if req.Description != "" {
-		existing.Description = req.Description
-	}
-	if strings.TrimSpace(req.Purpose) != "" {
-		existing.Purpose = strings.TrimSpace(req.Purpose)
-	}
-	if req.Owner != nil {
-		owner := *req.Owner
-		owner.Normalize()
-		existing.Owner = owner
-	}
-	if req.ExecutionNature != "" {
-		if !req.ExecutionNature.IsValid() {
-			return nil, NewInvalidMetadataError(fmt.Sprintf("Invalid execution nature %q", req.ExecutionNature), corrID)
+		if req.Boundary != nil {
+			if boundaryIssues := validateToolContractBoundary(*req.Boundary); len(boundaryIssues) > 0 {
+				return NewError(ErrorCodeInvalidContract, boundaryIssues[0].Message, corrID, 400, false)
+			}
 		}
-		existing.ExecutionNature = req.ExecutionNature
-	}
-	if req.FunctionalState != "" {
-		existing.FunctionalState = req.FunctionalState
-	}
-	if req.SupportedOperations != nil {
-		existing.SupportedOperations = req.SupportedOperations
-	}
-	if req.Operations != nil {
-		existing.Operations = req.Operations
-	}
-	if req.Parameters != nil {
-		existing.Parameters = req.Parameters
-	}
-	if req.OutputParameters != nil {
-		existing.OutputParameters = req.OutputParameters
-	}
-	if req.Dependencies != nil {
-		existing.Dependencies = req.Dependencies
-	}
-	if req.ProviderRefs != nil {
-		existing.ProviderRefs = req.ProviderRefs
-	}
-	if req.Consumers != nil {
-		existing.Consumers = req.Consumers
-	}
-	if req.ActionClass != nil {
-		existing.ActionClass = *req.ActionClass
-	}
-	if req.RiskClassification != "" {
-		existing.RiskClassification = req.RiskClassification
-	}
-	if req.SideEffects != nil {
-		existing.SideEffects = *req.SideEffects
-	}
-	if req.Limitations != nil {
-		existing.Limitations = req.Limitations
-	}
 
-	existing.UpdatedAt = now
-	existing.Provenance.UpdatedBy = actor
-	existing.Provenance.UpdatedAt = now
+		now := time.Now().UTC()
+		actor := ac.PrincipalID
+		if actor == "" {
+			actor = "automation-designer"
+		}
 
-	reason := req.Reason
-	if reason == "" {
-		reason = "Draft tool update"
-	}
+		prevState := existing.FunctionalState
+		oldDesc := existing.Description
+		var changedFields []string
 
-	existing.AuditTrail = append(existing.AuditTrail, AuditRecord{
-		Timestamp:   now,
-		Actor:       actor,
-		Reason:      reason,
-		OldMetadata: oldDesc,
-		NewMetadata: existing.Description,
-		Version:     existing.Version.SemVer,
-		TenantID:    req.TenantRef,
-		Action:      "update_draft",
+		if strings.TrimSpace(req.Name) != "" {
+			existing.Name = strings.TrimSpace(req.Name)
+			changedFields = append(changedFields, "name")
+		}
+		if strings.TrimSpace(req.DisplayName) != "" {
+			existing.DisplayName = strings.TrimSpace(req.DisplayName)
+			changedFields = append(changedFields, "display_name")
+		}
+		if req.Description != "" {
+			existing.Description = req.Description
+			changedFields = append(changedFields, "description")
+		}
+		if strings.TrimSpace(req.Purpose) != "" {
+			existing.Purpose = strings.TrimSpace(req.Purpose)
+			changedFields = append(changedFields, "purpose")
+		}
+		if req.Owner != nil {
+			owner := *req.Owner
+			owner.Normalize()
+			existing.Owner = owner
+			changedFields = append(changedFields, "owner")
+		}
+		if req.ExecutionNature != "" {
+			existing.ExecutionNature = req.ExecutionNature
+			changedFields = append(changedFields, "execution_nature")
+		}
+		if req.Boundary != nil {
+			b := *req.Boundary
+			if strings.TrimSpace(b.ObjectKind) == "" {
+				b.ObjectKind = string(AssetKindTool)
+			} else {
+				b.ObjectKind = strings.ToLower(strings.TrimSpace(b.ObjectKind))
+			}
+			existing.Boundary = b
+			changedFields = append(changedFields, "boundary")
+		} else if strings.TrimSpace(existing.Boundary.ObjectKind) == "" {
+			existing.Boundary.ObjectKind = string(AssetKindTool)
+		}
+		if req.FunctionalState != "" {
+			existing.FunctionalState = req.FunctionalState
+			if req.FunctionalState != prevState {
+				changedFields = append(changedFields, fmt.Sprintf("functional_state:%s->%s", prevState, req.FunctionalState))
+			}
+		}
+		if req.SupportedOperations != nil {
+			existing.SupportedOperations = cloneStrings(req.SupportedOperations)
+			changedFields = append(changedFields, "supported_operations")
+		}
+		if req.Operations != nil {
+			existing.Operations = cloneToolOperations(req.Operations)
+			changedFields = append(changedFields, "operations")
+		}
+		if req.Parameters != nil {
+			existing.Parameters = cloneParameters(req.Parameters)
+			changedFields = append(changedFields, "parameters")
+		}
+		if req.OutputParameters != nil {
+			existing.OutputParameters = cloneParameters(req.OutputParameters)
+			changedFields = append(changedFields, "output_parameters")
+		}
+		if req.Dependencies != nil {
+			existing.Dependencies = cloneDependencies(req.Dependencies)
+			changedFields = append(changedFields, "dependencies")
+		}
+		if req.ProviderRefs != nil {
+			existing.ProviderRefs = cloneProviderRefs(req.ProviderRefs)
+			changedFields = append(changedFields, "provider_refs")
+		}
+		if req.Consumers != nil {
+			existing.Consumers = cloneConsumers(req.Consumers)
+			changedFields = append(changedFields, "consumers")
+		}
+		if req.ActionClass != nil {
+			existing.ActionClass = *req.ActionClass
+			changedFields = append(changedFields, "action_class")
+		}
+		if req.RiskClassification != "" {
+			existing.RiskClassification = req.RiskClassification
+			changedFields = append(changedFields, "risk_classification")
+		}
+		if req.SideEffects != nil {
+			existing.SideEffects = *req.SideEffects
+			changedFields = append(changedFields, "side_effects")
+		}
+		if req.Limitations != nil {
+			existing.Limitations = cloneStrings(req.Limitations)
+			changedFields = append(changedFields, "limitations")
+		}
+
+		// Require full deterministic contract validation before promoting a draft to review-ready or available-reference.
+		if stateRequiresValidatedContract(existing.FunctionalState) {
+			valRes := DeterministicValidateToolContract(existing, corrID)
+			if !valRes.Valid {
+				return NewError(ErrorCodeInvalidContract,
+					fmt.Sprintf("Cannot transition tool %q from %q to %q: contract validation failed (%s)",
+						toolID, prevState, existing.FunctionalState, summarizeValidationErrors(valRes.Issues)),
+					corrID, 400, false)
+			}
+		}
+
+		action := "update_draft"
+		if existing.FunctionalState != ToolStateDraft {
+			existing.Version.IsImmutable = true
+			action = "transition_state"
+			existing.Provenance.ProvenanceChain = append(existing.Provenance.ProvenanceChain,
+				fmt.Sprintf("state:%s->%s:%s:%s", prevState, existing.FunctionalState, existing.Version.SemVer, corrID))
+		}
+
+		existing.UpdatedAt = now
+		existing.Provenance.UpdatedBy = actor
+		existing.Provenance.UpdatedAt = now
+
+		reason := req.Reason
+		if reason == "" {
+			reason = "Draft tool update"
+		}
+
+		existing.AuditTrail = append(existing.AuditTrail, AuditRecord{
+			Timestamp:   now,
+			Actor:       actor,
+			Reason:      reason,
+			OldMetadata: fmt.Sprintf("state=%s; description=%s", prevState, oldDesc),
+			NewMetadata: fmt.Sprintf("state=%s; fields=%s; description=%s", existing.FunctionalState, strings.Join(changedFields, ","), existing.Description),
+			Version:     existing.Version.SemVer,
+			TenantID:    req.TenantRef,
+			Action:      action,
+		})
+		return nil
 	})
-
-	// 7. Persist
-	if err := s.store.Put(ctx, existing); err != nil {
+	if err != nil {
+		var env *ErrorEnvelope
+		if errors.As(err, &env) {
+			return nil, env
+		}
+		if errors.Is(err, ErrAssetNotFound) {
+			return nil, NewAssetNotFoundError(toolID, req.TenantRef, corrID)
+		}
+		if errors.Is(err, ErrImmutableAssetMutation) {
+			return nil, NewImmutableAssetMutationError(toolID, "non-draft", corrID)
+		}
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update tool: %v", err), corrID, 500, true)
 	}
 
-	return existing.Clone(), nil
+	return updated, nil
 }
 
 // -------------------------------------------------------------------------
 // Operational Decoupled Runtime Health Updates
 // -------------------------------------------------------------------------
 
-// SetRuntimeAvailability updates runtime availability status without modifying immutable contract definition.
+// SetRuntimeAvailability atomically updates runtime availability status without modifying immutable contract definitions.
+// Contradictory availability projections (e.g., is_available=true with non-available status or zero checked_at) are rejected.
 func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error {
-	tool, err := s.store.Get(ctx, tenantRef, toolID)
+	corrID := GenerateCorrelationID()
+	normalized, err := validateRuntimeAvailabilityStatus(status)
 	if err != nil {
+		return NewInvalidMetadataError(err.Error(), corrID)
+	}
+	if err := s.store.UpdateRuntimeAvailability(ctx, tenantRef, toolID, normalized); err != nil {
+		if errors.Is(err, ErrAssetNotFound) {
+			return NewAssetNotFoundError(toolID, tenantRef, corrID)
+		}
 		return err
 	}
-	if tool == nil {
-		return NewAssetNotFoundError(toolID, tenantRef, GenerateCorrelationID())
-	}
-	tool.RuntimeAvailability = status
-	return s.store.Put(ctx, tool)
+	return nil
 }
 
 // -------------------------------------------------------------------------

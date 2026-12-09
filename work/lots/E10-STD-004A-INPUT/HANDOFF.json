@@ -3,7 +3,8 @@
   "work_unit": "E10-STD-004A-INPUT",
   "result": "VERIFIED",
   "implementation_commit": "e4666f586854e02766568ffd2cfe29ef32696b49",
-  "final_validated_head": "7a8cad1769ef86e01f0385901bfdbeae62b163ae",
+  "final_validated_head": "d2e70414b40e3857ddc04d75fa2a80dc0d2bc695",
+  "runtime_tree_digest": "sha256:550367ad463c9a35e6999391ab912cdd420ebc53d483cfa78034a3a2232941ef",
   "pull_request": 228,
   "evidence": {
     "push_run": 36132724120,

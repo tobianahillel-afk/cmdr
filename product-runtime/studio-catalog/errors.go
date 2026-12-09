@@ -18,6 +18,9 @@ var (
 	ErrStaleReference            = errors.New("stale-reference")
 	ErrUnsupportedFunctionalType = errors.New("unsupported-functional-type")
 	ErrExecutionBlocked          = errors.New("execution-blocked")
+	ErrToolAlreadyExists         = errors.New("tool-already-exists")
+	ErrImmutableAssetMutation    = errors.New("immutable-asset-mutation")
+	ErrAssetNotFound             = errors.New("asset-not-found")
 )
 
 // ErrorCode represents deterministic machine-readable error codes.
@@ -56,8 +59,9 @@ const (
 	ErrorCodeStaleReference            ErrorCode = "stale-reference"
 	ErrorCodeUnsupportedFunctionalType ErrorCode = "unsupported-functional-type"
 
-	// Metadata & Supersession errors (CAP-STD-002)
+	// Metadata & Supersession errors (CAP-STD-002, CAP-STD-003)
 	ErrorCodeImmutableAssetMutation ErrorCode = "immutable-asset-mutation"
+	ErrorCodeToolAlreadyExists      ErrorCode = "tool-already-exists"
 	ErrorCodeInvalidMetadata        ErrorCode = "invalid-metadata"
 	ErrorCodeCircularSupersession   ErrorCode = "circular-supersession"
 
