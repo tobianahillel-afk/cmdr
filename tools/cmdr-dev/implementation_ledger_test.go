@@ -308,3 +308,90 @@ func TestEffectiveLedgerCoverageFollowsValidatedSuccessor(t *testing.T) {
 		t.Fatalf("successor coverage not used: %v", got)
 	}
 }
+
+func TestVerifyRuntimeClaimGitEvidenceWithDigest(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	root := t.TempDir()
+	runTestGit(t, root, "init")
+	runTestGit(t, root, "config", "user.name", "CMDR Test")
+	runTestGit(t, root, "config", "user.email", "cmdr-test@example.invalid")
+	writeTestFile(t, root, "product-runtime/studio-catalog/tool.go", "package studiocatalog\n// v1\n")
+	runTestGit(t, root, "add", ".")
+	runTestGit(t, root, "commit", "-m", "v1")
+	baseCommit := testGitOutput(t, root, "rev-parse", "HEAD")
+
+	writeTestFile(t, root, "product-runtime/studio-catalog/tool.go", "package studiocatalog\n// v2\n")
+	runTestGit(t, root, "add", ".")
+	runTestGit(t, root, "commit", "-m", "v2")
+	v2Commit := testGitOutput(t, root, "rev-parse", "HEAD")
+
+	digestV2, err := computeRuntimeRootTreeDigest(root, v2Commit, "product-runtime/studio-catalog")
+	if err != nil {
+		t.Fatalf("computeRuntimeRootTreeDigest failed: %v", err)
+	}
+	if !watchedTreeDigestPattern.MatchString(digestV2) {
+		t.Fatalf("unexpected digest format: %q", digestV2)
+	}
+	const runtimeRoot = "product-runtime/studio-catalog/**"
+	// Settled post-merge head with matching digest passes.
+	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, v2Commit, runtimeRoot, digestV2); err != nil {
+		t.Fatalf("expected settled head with matching runtime_tree_digest to pass: %v", err)
+	}
+	// Squash-pending ancestor head with matching orthogonal digest passes (security dimension independently binds watched_tree_digest including implementation_ledger.go).
+	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, baseCommit, runtimeRoot, digestV2); err != nil {
+		t.Fatalf("expected matching runtime_tree_digest with reachable ancestor to pass: %v", err)
+	}
+	// Malformed digest fails closed.
+	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, baseCommit, runtimeRoot, "sha256:bad"); err == nil {
+		t.Fatal("expected malformed runtime_tree_digest to fail")
+	}
+	// Uncommitted change under runtime root fails closed with expected substring.
+	writeTestFile(t, root, "product-runtime/studio-catalog/dirty.go", "package studiocatalog\n")
+	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, baseCommit, runtimeRoot, digestV2); err == nil || !strings.Contains(err.Error(), "changed after validated head") {
+		t.Fatalf("expected dirty runtime root to fail closed, got: %v", err)
+	}
+	// Committed drift invalidates previous digest.
+	runTestGit(t, root, "add", ".")
+	runTestGit(t, root, "commit", "-m", "v3 drift")
+	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, baseCommit, runtimeRoot, digestV2); err == nil || !strings.Contains(err.Error(), "changed after validated head") {
+		t.Fatalf("expected drifted runtime root to fail closed, got: %v", err)
+	}
+	// Non-ancestor validated head still fails closed even with matching digest.
+	v3Commit := testGitOutput(t, root, "rev-parse", "HEAD")
+	digestV3, err := computeRuntimeRootTreeDigest(root, v3Commit, "product-runtime/studio-catalog")
+	if err != nil {
+		t.Fatalf("computeRuntimeRootTreeDigest v3 failed: %v", err)
+	}
+	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, strings.Repeat("a", 40), runtimeRoot, digestV3); err == nil {
+		t.Fatal("expected nonexistent ancestor to fail closed even with matching digest")
+	}
+	// Combining runtime_tree_digest with a distinct successor validated head fails closed.
+	if err := verifyLedgerRuntimeEvidenceWithDigest(root, baseCommit, baseCommit, v3Commit, runtimeRoot, digestV3); err == nil {
+		t.Fatal("expected runtime_tree_digest combined with successor validated head to fail closed")
+	}
+	// Symlinks (120000) and gitlinks (160000) inside baseRoot fail closed.
+	for _, mode := range []string{"120000", "160000"} {
+		t.Run("reject_mode_"+mode, func(t *testing.T) {
+			sRoot := t.TempDir()
+			runTestGit(t, sRoot, "init")
+			runTestGit(t, sRoot, "config", "user.name", "CMDR Test")
+			runTestGit(t, sRoot, "config", "user.email", "cmdr-test@example.invalid")
+			writeTestFile(t, sRoot, "product-runtime/studio-catalog/tool.go", "package studiocatalog\n")
+			runTestGit(t, sRoot, "add", ".")
+			runTestGit(t, sRoot, "commit", "-m", "base")
+			obj := testGitOutput(t, sRoot, "rev-parse", "HEAD")
+			if mode == "120000" {
+				writeTestFile(t, sRoot, "outside.txt", "escape\n")
+				obj = testGitOutput(t, sRoot, "hash-object", "-w", "outside.txt")
+			}
+			runTestGit(t, sRoot, "update-index", "--add", "--cacheinfo", mode+","+obj+",product-runtime/studio-catalog/escape")
+			runTestGit(t, sRoot, "commit", "-m", "non-regular entry")
+			head := testGitOutput(t, sRoot, "rev-parse", "HEAD")
+			if _, err := computeRuntimeRootTreeDigest(sRoot, head, "product-runtime/studio-catalog"); err == nil || !strings.Contains(err.Error(), "non-regular Git entry") {
+				t.Fatalf("expected mode %s to be rejected, got: %v", mode, err)
+			}
+		})
+	}
+}

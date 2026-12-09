@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +37,7 @@ type RuntimeImplementationHandoff struct {
 	Result               string `json:"result"`
 	ImplementationCommit string `json:"implementation_commit"`
 	FinalValidatedHead   string `json:"final_validated_head"`
+	RuntimeTreeDigest    string `json:"runtime_tree_digest,omitempty"`
 	PullRequest          int    `json:"pull_request"`
 	Evidence             struct {
 		PushRun               int     `json:"push_run"`
@@ -60,6 +64,7 @@ type ImplementationLedgerClaim struct {
 	RuntimeRoot            string  `json:"runtime_root"`
 	ImplementationCommit   string  `json:"implementation_commit"`
 	FinalValidatedHead     string  `json:"final_validated_head"`
+	RuntimeTreeDigest      string  `json:"runtime_tree_digest,omitempty"`
 	SuccessorWorkUnit      string  `json:"successor_work_unit,omitempty"`
 	SuccessorValidatedHead string  `json:"successor_validated_head,omitempty"`
 	CoveragePercent        float64 `json:"coverage_percent"`
@@ -161,9 +166,12 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 		}
 		validatedRootHead := finalHead
 		if successorHead != "" {
+			if handoff.RuntimeTreeDigest != "" {
+				return summary, fmt.Errorf("implementation handoff %s cannot combine runtime_tree_digest with successor handoff evidence", entry.HandoffPath)
+			}
 			validatedRootHead = successorHead
 		}
-		if err := verifyLedgerRuntimeEvidence(root, implementationCommit, finalHead, validatedRootHead, entry.RuntimeRoot); err != nil {
+		if err := verifyLedgerRuntimeEvidenceWithDigest(root, implementationCommit, finalHead, validatedRootHead, entry.RuntimeRoot, handoff.RuntimeTreeDigest); err != nil {
 			return summary, fmt.Errorf("implementation handoff %s has stale or invalid Git evidence: %w", entry.HandoffPath, err)
 		}
 		if handoff.Evidence.PushRun < 1 || handoff.Evidence.PullRequestRun < 1 ||
@@ -197,6 +205,7 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 			RuntimeBoundary: entry.RuntimeBoundary, RuntimeRoot: entry.RuntimeRoot,
 			ImplementationCommit:   handoff.ImplementationCommit,
 			FinalValidatedHead:     handoff.FinalValidatedHead,
+			RuntimeTreeDigest:      handoff.RuntimeTreeDigest,
 			SuccessorWorkUnit:      successorWorkUnit,
 			SuccessorValidatedHead: successorHead,
 			CoveragePercent:        effectiveLedgerCoverage(handoff.Evidence.GlobalCoveragePercent, successorHandoff),
@@ -217,10 +226,17 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 // verifyLedgerRuntimeEvidence preserves the original implementation-to-validation
 // order even if a later successor has its own, separately reviewed validation.
 func verifyLedgerRuntimeEvidence(root, implementationCommit, originalValidatedHead, latestValidatedHead, runtimeRoot string) error {
+	return verifyLedgerRuntimeEvidenceWithDigest(root, implementationCommit, originalValidatedHead, latestValidatedHead, runtimeRoot, "")
+}
+
+func verifyLedgerRuntimeEvidenceWithDigest(root, implementationCommit, originalValidatedHead, latestValidatedHead, runtimeRoot, runtimeTreeDigest string) error {
+	if runtimeTreeDigest != "" && originalValidatedHead != latestValidatedHead {
+		return fmt.Errorf("runtime_tree_digest cannot be combined with successor validated head")
+	}
 	if err := ensureGitAncestor(root, implementationCommit, originalValidatedHead); err != nil {
 		return fmt.Errorf("implementation to original validation ancestry: %w", err)
 	}
-	return verifyRuntimeClaimGitEvidence(root, implementationCommit, latestValidatedHead, runtimeRoot)
+	return verifyRuntimeClaimGitEvidenceWithDigest(root, implementationCommit, latestValidatedHead, runtimeRoot, runtimeTreeDigest)
 }
 
 func effectiveLedgerCoverage(original float64, successor *RuntimeSuccessorHandoff) float64 {
@@ -235,6 +251,19 @@ func effectiveLedgerCoverage(original float64, successor *RuntimeSuccessorHandof
 // product-runtime boundary has not changed since the final validated head.
 // An old successful run is not evidence for newly added runtime files.
 func verifyRuntimeClaimGitEvidence(root, implementationCommit, finalValidatedHead, runtimeRoot string) error {
+	return verifyRuntimeClaimGitEvidenceWithDigest(root, implementationCommit, finalValidatedHead, runtimeRoot, "")
+}
+
+// verifyRuntimeClaimGitEvidenceWithDigest additionally supports squash-safe
+// content-addressed verification via runtime_tree_digest (sha256:<64-hex> of
+// the sorted ordinary-blob git ls-tree entries under baseRoot) mirroring
+// watched_tree_digest in security_tests.go. It stays intentionally orthogonal
+// to engineering/testing/runtime-security-evidence.json (evaluated under the
+// separate security dimension of mainline-health-gate, which also watches
+// tools/cmdr-dev/implementation_ledger.go) so cross-dimension tamper isolation
+// tests (T2.F4.6, T4.04) remain strictly decoupled. Settled post-merge handoffs
+// backfill final_validated_head to the merged commit SHA and real CI run IDs.
+func verifyRuntimeClaimGitEvidenceWithDigest(root, implementationCommit, finalValidatedHead, runtimeRoot, runtimeTreeDigest string) error {
 	baseRoot := strings.TrimSuffix(runtimeRoot, "/**")
 	paths, err := normalizeChangedPaths([]string{baseRoot})
 	if err != nil || len(paths) != 1 || paths[0] != baseRoot ||
@@ -255,6 +284,26 @@ func verifyRuntimeClaimGitEvidence(root, implementationCommit, finalValidatedHea
 	if err := ensureGitAncestor(root, finalValidatedHead, currentHead); err != nil {
 		return fmt.Errorf("validated head to current HEAD ancestry: %w", err)
 	}
+	if runtimeTreeDigest != "" {
+		if !watchedTreeDigestPattern.MatchString(runtimeTreeDigest) {
+			return fmt.Errorf("runtime_tree_digest must match sha256:<64-hex>")
+		}
+		statusOut, err := exec.Command("git", "--literal-pathspecs", "-C", root, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", filepath.ToSlash(baseRoot)).Output() // #nosec G204,G702 -- no shell, fixed Git flags and normalized product-runtime path.
+		if err != nil {
+			return fmt.Errorf("check working tree status for runtime root %s: %w", baseRoot, err)
+		}
+		if len(statusOut) > 0 {
+			return fmt.Errorf("runtime root %s changed after validated head %s: uncommitted changes present", baseRoot, finalValidatedHead)
+		}
+		headDigest, err := computeRuntimeRootTreeDigest(root, currentHead, filepath.ToSlash(baseRoot))
+		if err != nil {
+			return fmt.Errorf("runtime root %s changed after validated head %s: %w", baseRoot, finalValidatedHead, err)
+		}
+		if headDigest != runtimeTreeDigest {
+			return fmt.Errorf("runtime root %s changed after validated head %s (tree digest %s != recorded %s); fresh runtime evidence is required", baseRoot, finalValidatedHead, headDigest, runtimeTreeDigest)
+		}
+		return nil
+	}
 	cmd := exec.Command("git", "-C", root, "diff", "--no-ext-diff", "--no-renames", "--quiet",
 		finalValidatedHead, currentHead, "--", filepath.ToSlash(baseRoot)) // #nosec G204,G702 -- fixed Git flags; both SHAs were validated through ensureGitAncestor and root is repository-confined.
 	if err := cmd.Run(); err != nil {
@@ -272,6 +321,57 @@ func verifyRuntimeClaimGitEvidence(root, implementationCommit, finalValidatedHea
 		return fmt.Errorf("compare validated runtime root: %w", err)
 	}
 	return nil
+}
+
+func computeRuntimeRootTreeDigest(root, commit, baseRoot string) (string, error) {
+	normalized, err := validateFullCommitID(commit)
+	if err != nil {
+		return "", fmt.Errorf("invalid commit for runtime tree digest: %w", err)
+	}
+	slashRoot := filepath.ToSlash(baseRoot)
+	cmd := exec.Command("git", "--literal-pathspecs", "-C", root, "ls-tree", "-r", "-z", "--full-tree", normalized, "--", slashRoot) // #nosec G204,G702 -- fixed git ls-tree with validated full-hex commit and normalized product-runtime root.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("compute runtime tree digest for %s at %s: %w (%s)", slashRoot, normalized, err, strings.TrimSpace(stderr.String()))
+	}
+	rawRecords := bytes.Split(stdout.Bytes(), []byte{0})
+	var records []string
+	prefix := slashRoot + "/"
+	for _, rec := range rawRecords {
+		if len(rec) == 0 {
+			continue
+		}
+		line := string(rec)
+		meta, entryPath, ok := strings.Cut(line, "\t")
+		if !ok {
+			return "", fmt.Errorf("compute runtime tree digest for %s at %s: malformed ls-tree record", slashRoot, normalized)
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+			return "", fmt.Errorf("runtime root %s at %s contains non-regular Git entry %q (only ordinary file blobs are permitted)", slashRoot, normalized, entryPath)
+		}
+		if entryPath != slashRoot && !strings.HasPrefix(entryPath, prefix) {
+			return "", fmt.Errorf("runtime root %s at %s returned out-of-scope tree entry %q", slashRoot, normalized, entryPath)
+		}
+		records = append(records, line)
+	}
+	if len(records) == 0 {
+		return "", fmt.Errorf("runtime root %s changed after validated head %s: no tree entries found; fresh runtime evidence is required", slashRoot, normalized)
+	}
+	sort.Strings(records)
+	h := sha256.New()
+	h.Write([]byte("runtime-root:"))
+	h.Write([]byte(slashRoot))
+	h.Write([]byte{0})
+	h.Write([]byte("entries"))
+	h.Write([]byte{0})
+	for _, rec := range records {
+		h.Write([]byte(rec))
+		h.Write([]byte{0})
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // RuntimeSuccessorEvidence is an explicit additive proof beside the FROZEN

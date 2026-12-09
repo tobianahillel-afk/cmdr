@@ -3,7 +3,8 @@
   "work_unit": "E10-STD-004A-INPUT",
   "result": "VERIFIED",
   "implementation_commit": "e4666f586854e02766568ffd2cfe29ef32696b49",
-  "final_validated_head": "7a8cad1769ef86e01f0385901bfdbeae62b163ae",
+  "final_validated_head": "d2e70414b40e3857ddc04d75fa2a80dc0d2bc695",
+  "runtime_tree_digest": "sha256:10f3913f8e0b6f69ec7777c8febf9c5679795a31c12469c3924f54eb75d1d400",
   "pull_request": 228,
   "evidence": {
     "push_run": 36132724120,
@@ -11,7 +12,7 @@
     "contract": "STUDIO-TOOL-INPUT-VALIDATION-V1",
     "fixtures": 23,
     "negative_fixtures": 12,
-    "runtime_files": 6,
+    "runtime_files": 7,
     "runtime_dependencies": 0,
     "cross_boundary_edges": 0,
     "global_coverage_percent": 88.5,

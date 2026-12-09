@@ -895,7 +895,8 @@ func TestTool_ToAsset_Conversion(t *testing.T) {
 	}
 
 	// Verify SetRuntimeAvailability
-	err = svc.SetRuntimeAvailability(ctx, "tenant-alpha", "tool-text-formatter", RuntimeAvailabilityStatus{
+	availAuth := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	err = svc.SetRuntimeAvailability(ctx, &availAuth, "tenant-alpha", "tool-text-formatter", RuntimeAvailabilityStatus{
 		IsAvailable:  false,
 		HealthStatus: "degraded",
 		CheckedAt:    time.Now().UTC(),
@@ -919,10 +920,11 @@ func TestTool_StoreOperations(t *testing.T) {
 	ctx := context.Background()
 
 	tool := &ToolDefinition{
-		ID:       "tool-store-test",
-		TenantID: "tenant-store",
-		Name:     "Store Test Tool",
-		Purpose:  "Testing store CRUD",
+		ID:              "tool-store-test",
+		TenantID:        "tenant-store",
+		Name:            "Store Test Tool",
+		Purpose:         "Testing store CRUD",
+		FunctionalState: ToolStateDraft,
 	}
 
 	// Put
