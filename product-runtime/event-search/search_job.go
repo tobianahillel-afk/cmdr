@@ -181,6 +181,9 @@ func (o *Orchestrator) Create(in Input, audit AuditContext) (SearchJob, error) {
 	if !validAuditContext(audit) {
 		return SearchJob{}, ErrInvalidAuditContext
 	}
+	if err := o.checkReady(); err != nil {
+		return SearchJob{}, err
+	}
 	validated := Validate(in)
 	if !validated.Allowed {
 		return SearchJob{}, fmt.Errorf("event search validation rejected: %s", validated.ErrorCode)
@@ -244,6 +247,9 @@ func (o *Orchestrator) start(ctx context.Context, job SearchJob, audit AuditCont
 	if err := o.authorize(ctx, OpJobStart, job, audit, requireAuth); err != nil {
 		return job, err
 	}
+	if err := o.checkReady(); err != nil {
+		return job, err
+	}
 	if job.State != JobQueued {
 		return job, ErrIllegalTransition
 	}
@@ -286,6 +292,9 @@ func (o *Orchestrator) cancel(ctx context.Context, job SearchJob, audit AuditCon
 	if err := o.authorize(ctx, OpJobCancel, job, audit, requireAuth); err != nil {
 		return job, err
 	}
+	if err := o.checkReady(); err != nil {
+		return job, err
+	}
 	if job.State != JobQueued && job.State != JobRunning {
 		return job, ErrIllegalTransition
 	}
@@ -314,9 +323,6 @@ func (o *Orchestrator) Execute(ctx context.Context, job SearchJob, audit AuditCo
 // ExecuteAuthorized fails closed unless ctx and OperationAuthorizer are present and
 // authorize OpJobExecute (evaluated once) prior to transitioning or invoking backend.
 func (o *Orchestrator) ExecuteAuthorized(ctx context.Context, job SearchJob, audit AuditContext) (SearchJob, error) {
-	if ctx == nil {
-		return cloneJob(job), fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobExecute)
-	}
 	return o.execute(ctx, job, audit, true)
 }
 
@@ -329,6 +335,9 @@ func (o *Orchestrator) execute(ctx context.Context, job SearchJob, audit AuditCo
 		return job, err
 	}
 	if err := o.authorize(ctx, OpJobExecute, job, audit, requireAuth); err != nil {
+		return job, err
+	}
+	if err := o.checkReady(); err != nil {
 		return job, err
 	}
 	if job.State == JobQueued {
@@ -398,6 +407,9 @@ func (o *Orchestrator) retry(ctx context.Context, job SearchJob, audit AuditCont
 	if err := o.authorize(ctx, OpJobRetry, job, audit, requireAuth); err != nil {
 		return SearchJob{}, err
 	}
+	if err := o.checkReady(); err != nil {
+		return SearchJob{}, err
+	}
 	if !terminalState(job.State) {
 		return SearchJob{}, ErrIllegalTransition
 	}
@@ -440,8 +452,15 @@ func (o *Orchestrator) retry(ctx context.Context, job SearchJob, audit AuditCont
 	return retry, nil
 }
 
+func (o *Orchestrator) checkReady() error {
+	if o == nil || isNilInterface(o.backend) || o.now == nil || o.newID == nil {
+		return fmt.Errorf("orchestrator dependencies are required")
+	}
+	return nil
+}
+
 func (o *Orchestrator) authorize(ctx context.Context, op Operation, job SearchJob, audit AuditContext, requireConfigured bool) error {
-	if isNilInterface(o.authorizer) {
+	if o == nil || isNilInterface(o.authorizer) {
 		if requireConfigured {
 			return fmt.Errorf("%w: %s", ErrOperationUnauthorized, op)
 		}
@@ -635,7 +654,7 @@ func validateJobIdentity(job SearchJob) error {
 			return ErrInvalidIdentity
 		}
 	}
-	if job.Provenance.QueryText != "" && !ValidateQueryStructure(job.Provenance.QueryText) {
+	if job.Provenance.QueryText != "" && (strings.TrimSpace(job.Provenance.QueryText) != job.Provenance.QueryText || !ValidateQueryStructure(job.Provenance.QueryText)) {
 		return ErrInvalidIdentity
 	}
 	if job.Provenance.ParentRunID != "" && !validOpaqueReference(job.Provenance.ParentRunID) {

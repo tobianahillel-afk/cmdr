@@ -206,15 +206,15 @@ func ValidateQueryStructure(queryText string) bool {
 	if !utf8.ValidString(queryText) || len(queryText) > maxQueryTextBytes {
 		return false
 	}
-	trimmed := strings.TrimSpace(queryText)
-	if trimmed == "" {
+	if strings.TrimSpace(queryText) == "" {
 		return false
 	}
 	var quote rune
 	escaped := false
 	hasSubstantive := false
 	stack := make([]rune, 0, 8)
-	for _, r := range trimmed {
+	// Scan the untrimmed input so leading/trailing whitespace-control runes (\v, \f, U+0085) are rejected.
+	for _, r := range queryText {
 		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
 			return false
 		}

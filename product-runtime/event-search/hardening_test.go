@@ -73,6 +73,10 @@ func TestValidateHardeningEnvironmentAndQueryStructure(t *testing.T) {
 		{"oversized query text", func(i *Input) { i.QueryText = strings.Repeat("a", maxQueryTextBytes+1) }, ErrorInvalidQuery},
 		{"invalid utf8 query text", func(i *Input) { i.QueryText = "host=\xff" }, ErrorInvalidQuery},
 		{"control rune nul in query", func(i *Input) { i.QueryText = "host=web\x001" }, ErrorInvalidQuery},
+		{"leading vertical tab in query", func(i *Input) { i.QueryText = "\vhost=web-01" }, ErrorInvalidQuery},
+		{"trailing form feed in query", func(i *Input) { i.QueryText = "host=web-01\f" }, ErrorInvalidQuery},
+		{"leading c1 next line in query", func(i *Input) { i.QueryText = "\u0085host=web-01" }, ErrorInvalidQuery},
+		{"trailing c1 next line in query", func(i *Input) { i.QueryText = "host=web-01\u0085" }, ErrorInvalidQuery},
 		{"unclosed double quote", func(i *Input) { i.QueryText = `host="web-01` }, ErrorInvalidQuery},
 		{"unclosed single quote", func(i *Input) { i.QueryText = `host='web-01` }, ErrorInvalidQuery},
 		{"trailing backslash inside quote", func(i *Input) { i.QueryText = `host="web-01\` }, ErrorInvalidQuery},
@@ -243,11 +247,49 @@ func TestOrchestratorOperationAuthorizerAndProvenance(t *testing.T) {
 		func(j *SearchJob) { j.Provenance.EnvironmentRef = "%" },
 		func(j *SearchJob) { j.Provenance.Sources = []string{"*"} },
 		func(j *SearchJob) { j.Provenance.QueryText = "(unclosed" },
+		func(j *SearchJob) { j.Provenance.QueryText = " host=web-01" },
+		func(j *SearchJob) { j.Provenance.QueryText = "\vhost=web-01" },
+		func(j *SearchJob) { j.Provenance.QueryText = "host=web-01\f" },
 	} {
 		bad := cloneJob(job)
 		mutate(&bad)
 		if err := validateJobIdentity(bad); !errors.Is(err, ErrInvalidIdentity) {
 			t.Fatalf("expected ErrInvalidIdentity for %#v, got %v", bad.Provenance, err)
 		}
+	}
+
+	// P2-2: nil and zero-value Orchestrator receivers fail closed without panicking.
+	for name, orch := range map[string]*Orchestrator{"nil": nil, "zero": {}} {
+		if _, err := orch.Create(in, testAudit()); err == nil {
+			t.Fatalf("%s orchestrator Create unexpectedly succeeded", name)
+		}
+		if _, err := orch.Start(job, testAudit()); err == nil {
+			t.Fatalf("%s orchestrator Start unexpectedly succeeded", name)
+		}
+		if _, err := orch.Cancel(job, testAudit()); err == nil {
+			t.Fatalf("%s orchestrator Cancel unexpectedly succeeded", name)
+		}
+		if _, err := orch.Execute(ctx, job, testAudit()); err == nil {
+			t.Fatalf("%s orchestrator Execute unexpectedly succeeded", name)
+		}
+		if _, err := orch.Retry(termJob, testAudit()); err == nil {
+			t.Fatalf("%s orchestrator Retry unexpectedly succeeded", name)
+		}
+		if _, err := orch.StartAuthorized(ctx, job, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("%s orchestrator StartAuthorized: got %v", name, err)
+		}
+		if _, err := orch.CancelAuthorized(ctx, job, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("%s orchestrator CancelAuthorized: got %v", name, err)
+		}
+		if _, err := orch.ExecuteAuthorized(ctx, job, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("%s orchestrator ExecuteAuthorized: got %v", name, err)
+		}
+		if _, err := orch.RetryAuthorized(ctx, termJob, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("%s orchestrator RetryAuthorized: got %v", name, err)
+		}
+	}
+	// P3-1: ExecuteAuthorized evaluates validAuditContext before nil ctx, matching sibling *Authorized methods.
+	if _, err := authOrch.ExecuteAuthorized(nil, job, AuditContext{}); !errors.Is(err, ErrInvalidAuditContext) {
+		t.Fatalf("expected ErrInvalidAuditContext precedence in ExecuteAuthorized, got %v", err)
 	}
 }
