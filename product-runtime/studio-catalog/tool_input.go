@@ -2689,7 +2689,15 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 				"error", ValidationStateRestrictedInput)
 			continue
 		}
-		// 1. Validate authoritative tenant and environment FIRST with a uniform diagnostic (never echo res.EnvironmentID).
+		// 1. Normalize unsuccessful existence and authorization denials FIRST into a single uniform diagnostic
+		// so empty nonexistent results and metadata-bearing unauthorized results are completely indistinguishable.
+		if !res.Exists || !res.Authorized {
+			recordIssue(pName, string(ErrorCodeRestrictedInput),
+				fmt.Sprintf("Secret reference for parameter %q is unavailable or unauthorized in Platform Settings", pName),
+				"error", ValidationStateRestrictedInput)
+			continue
+		}
+		// 2. Validate authoritative tenant and environment for successful lookups with a uniform diagnostic (never echo res.EnvironmentID).
 		resTenant := strings.TrimSpace(res.TenantID)
 		resEnv := strings.TrimSpace(res.EnvironmentID)
 		scopeMismatch := resTenant == "" || isWildcardScopeSelector(resTenant) || resTenant != scope.TenantID || (secTenant != "" && resTenant != secTenant) || isWildcardScopeSelector(resEnv)
@@ -2709,13 +2717,6 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 			recordIssue(pName, string(ErrorCodeCrossScopeBlocked),
 				fmt.Sprintf("Secret reference for parameter %q violates authorized tenant or environment scope (cross-scope-blocked)", pName),
 				"error", ValidationStateCrossScopeBlocked)
-			continue
-		}
-		// 2. Collapse existence and caller authorization denials to avoid leaking secret existence.
-		if !res.Exists || !res.Authorized {
-			recordIssue(pName, string(ErrorCodeRestrictedInput),
-				fmt.Sprintf("Secret reference for parameter %q is unavailable or unauthorized in Platform Settings", pName),
-				"error", ValidationStateRestrictedInput)
 			continue
 		}
 		// Latch verified authoritative environment only after scope, existence, and authorization succeed.

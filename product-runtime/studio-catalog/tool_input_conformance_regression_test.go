@@ -1256,4 +1256,30 @@ func TestCAPSTD004_L2Round2Regressions(t *testing.T) {
 	if emptyEnvOut.Valid || emptyEnvOut.State != ValidationStateCrossScopeBlocked || len(emptyEnvOut.ValidatedBindings) != 1 || emptyEnvOut.ValidatedBindings[0].ValidationState != ValidationStateCrossScopeBlocked {
 		t.Fatalf("R2 P3 #3 regression: empty optional binding unauthorized env or default state not propagated: %+v", emptyEnvOut)
 	}
+
+	// PR #242 Codex P2 regression: empty nonexistent result, same-scope unauthorized result, and
+	// cross-scope unauthorized result must emit the exact same State, Code, and Message (no existence oracle).
+	devCaller := NewAuthContext("u-dev", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead).WithEnvironment("env-dev")
+	runDenied := func(res SecretReferenceCheckResult) *InputValidationOutcome {
+		svc := NewDefaultToolInputServiceWithAuthorizer(store, &stubSecretAuthorizer{
+			fn: func(context.Context, SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) { return res, nil },
+		})
+		out, callErr := svc.ValidateInputBindings(ctx, &devCaller, &ValidateInputBindingsRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-mssp-sec", ToolVersion: "1.0.0",
+			Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("probe-key", "tenant-alpha", "env-dev", "api-key")}},
+		})
+		if callErr != nil || out.Valid || len(out.Issues) != 1 {
+			t.Fatalf("expected single denied issue, got err=%v out=%+v", callErr, out)
+		}
+		return out
+	}
+	emptyMissing := runDenied(SecretReferenceCheckResult{})
+	sameScopeDenied := runDenied(SecretReferenceCheckResult{Exists: true, Authorized: false, TenantID: "tenant-alpha", EnvironmentID: "env-dev"})
+	crossScopeDenied := runDenied(SecretReferenceCheckResult{Exists: true, Authorized: false, TenantID: "tenant-bravo", EnvironmentID: "env-prod"})
+	if emptyMissing.State != ValidationStateRestrictedInput ||
+		emptyMissing.State != sameScopeDenied.State || emptyMissing.State != crossScopeDenied.State ||
+		emptyMissing.Issues[0].Code != sameScopeDenied.Issues[0].Code || emptyMissing.Issues[0].Code != crossScopeDenied.Issues[0].Code ||
+		emptyMissing.Issues[0].Message != sameScopeDenied.Issues[0].Message || emptyMissing.Issues[0].Message != crossScopeDenied.Issues[0].Message {
+		t.Fatalf("Codex P2 regression: denied lookup oracle exposed: empty=%+v same=%+v cross=%+v", emptyMissing.Issues[0], sameScopeDenied.Issues[0], crossScopeDenied.Issues[0])
+	}
 }

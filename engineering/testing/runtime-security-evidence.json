@@ -3,7 +3,7 @@
   "status": "measured",
   "reason": "Measured runtime security evidence anchored to reachable main commit 5f345069 and bound to watched_tree_digest for CAP-STD-004 conformance remediation",
   "source_commit": "5f345069b1e266b966367234183ba070c6472737",
-  "watched_tree_digest": "sha256:487cbb9dead40ca1bead907f45a4b6876fae915cd067e4438d69edc8ea24bd90",
+  "watched_tree_digest": "sha256:780827f4503cd94722ab2aaea16da77e38f022bea956f81fafaf02836243550e",
   "global_coverage_percent": 91.93731312506443,
   "scopes": [
     {
