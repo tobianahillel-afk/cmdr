@@ -771,6 +771,17 @@ func TestCAPSTD003_L2Hardening_DeleteRebindBlankOpsAgentNormalizationAndCoverage
 	if !benign.Valid || !benign.NonAgentConfirmed {
 		t.Fatalf("benign wazuh-agent tool should not trigger false positive: %+v", benign.Issues)
 	}
+	// Adjacent metadata fields must be scanned independently (Codex P2: ID "agent" + Name "Team Metrics" must NOT synthesize "agent_team").
+	crossFieldBenign := DeterministicValidateToolContract(&ToolDefinition{
+		ID:                  "agent",
+		Name:                "Team Metrics",
+		Purpose:             "Count records deterministically",
+		ExecutionNature:     ExecutionNatureDeterministic,
+		SupportedOperations: []string{"count"},
+	}, "corr-cross-field")
+	if !crossFieldBenign.Valid || !crossFieldBenign.NonAgentConfirmed {
+		t.Fatalf("adjacent fields ('agent' + 'Team Metrics') must not trigger false-positive cross-field phrase: %+v", crossFieldBenign.Issues)
+	}
 
 	// Nil tool and invalid functional state handled fail-closed.
 	if res := DeterministicValidateToolContract(nil, ""); res.Valid {

@@ -734,6 +734,7 @@ var runtimeSecurityWatchedPaths = []string{
 	"tools/cmdr-dev/security_gates.go",
 	"tools/cmdr-dev/runtime_security_node.go",
 	"tools/cmdr-dev/architecture.go",
+	"tools/cmdr-dev/implementation_ledger.go",
 }
 
 func computeWatchedTreeDigest(root, commit string) (string, error) {

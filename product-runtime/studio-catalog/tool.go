@@ -183,7 +183,7 @@ func normalizeProviderRefs(refs []ProviderReference) ([]ProviderReference, error
 	return cloned, nil
 }
 
-func normalizeAgentScanText(parts []string, splitCamel bool) string {
+func normalizeAgentScanField(part string, splitCamel bool) string {
 	var b strings.Builder
 	var prev rune
 	lastUnderscore := true
@@ -193,24 +193,20 @@ func normalizeAgentScanText(parts []string, splitCamel bool) string {
 			lastUnderscore = true
 		}
 	}
-	for _, part := range parts {
-		writeSep()
-		prev = 0
-		for _, r := range part {
-			if unicode.Is(unicode.Cf, r) {
-				continue
-			}
-			if splitCamel && unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
-				writeSep()
-			}
-			if unicode.IsLetter(r) || unicode.IsDigit(r) {
-				b.WriteRune(unicode.ToLower(r))
-				lastUnderscore = false
-			} else {
-				writeSep()
-			}
-			prev = r
+	for _, r := range part {
+		if unicode.Is(unicode.Cf, r) {
+			continue
 		}
+		if splitCamel && unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+			writeSep()
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+			lastUnderscore = false
+		} else {
+			writeSep()
+		}
+		prev = r
 	}
 	return b.String()
 }
@@ -1071,19 +1067,32 @@ func DeterministicValidateToolContract(tool *ToolDefinition, correlationID strin
 			textParts = append(textParts, param.Name, param.Description)
 		}
 	}
-	combinedFolded := normalizeAgentScanText(textParts, false)
-	combinedCamel := normalizeAgentScanText(textParts, true)
-	for _, kw := range forbiddenAgentKeywords {
-		if strings.Contains(combinedFolded, kw) || strings.Contains(combinedCamel, kw) {
-			issues = append(issues, ValidationIssue{
-				Field:    "anti_agent_boundary",
-				Code:     "anti-agent-boundary-violation",
-				Severity: "error",
-				Message:  fmt.Sprintf("Tool definition contains agent-exclusive keyword %q. AI-capable tools must remain bounded capability contracts and cannot assume Agent roles (REQ-AI-002).", kw),
-			})
-			nonAgentConfirmed = false
+	// Scan each metadata field independently so adjacent fields (e.g. ID "agent" + Name "Team Metrics") cannot synthesize false-positive phrases across boundaries.
+	matchedKeyword := ""
+	for _, part := range textParts {
+		if strings.TrimSpace(part) == "" {
+			continue
+		}
+		fieldFolded := normalizeAgentScanField(part, false)
+		fieldCamel := normalizeAgentScanField(part, true)
+		for _, kw := range forbiddenAgentKeywords {
+			if strings.Contains(fieldFolded, kw) || strings.Contains(fieldCamel, kw) {
+				matchedKeyword = kw
+				break
+			}
+		}
+		if matchedKeyword != "" {
 			break
 		}
+	}
+	if matchedKeyword != "" {
+		issues = append(issues, ValidationIssue{
+			Field:    "anti_agent_boundary",
+			Code:     "anti-agent-boundary-violation",
+			Severity: "error",
+			Message:  fmt.Sprintf("Tool definition contains agent-exclusive keyword %q. AI-capable tools must remain bounded capability contracts and cannot assume Agent roles (REQ-AI-002).", matchedKeyword),
+		})
+		nonAgentConfirmed = false
 	}
 	if nonAgentConfirmed {
 		passedChecks++

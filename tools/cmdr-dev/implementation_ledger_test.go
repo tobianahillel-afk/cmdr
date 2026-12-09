@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -335,9 +336,64 @@ func TestVerifyRuntimeClaimGitEvidenceWithDigest(t *testing.T) {
 		t.Fatalf("unexpected digest format: %q", digestV2)
 	}
 	const runtimeRoot = "product-runtime/studio-catalog/**"
-	// Matching digest with reachable ancestor passes.
-	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, baseCommit, runtimeRoot, digestV2); err != nil {
-		t.Fatalf("expected matching runtime_tree_digest to pass: %v", err)
+	const boundaryID = "studio-catalog-runtime"
+	// Settled post-merge head with matching digest passes directly.
+	if err := verifyRuntimeClaimGitEvidenceWithBoundaryDigest(root, baseCommit, v2Commit, runtimeRoot, boundaryID, digestV2); err != nil {
+		t.Fatalf("expected settled head with matching runtime_tree_digest to pass: %v", err)
+	}
+	// Divergent head with standalone runtime_tree_digest and NO bound measured runtime-security-evidence.json MUST fail closed (Codex P1).
+	if err := verifyRuntimeClaimGitEvidenceWithBoundaryDigest(root, baseCommit, baseCommit, runtimeRoot, boundaryID, digestV2); err == nil || !strings.Contains(err.Error(), "lacks bound measured security evidence") {
+		t.Fatalf("expected divergent head without bound security evidence to fail closed, got: %v", err)
+	}
+	// Binding HEAD to measured runtime-security-evidence.json covering the watched tree and boundary allows squash-pending verification.
+	watchedV2, err := computeWatchedTreeDigest(root, v2Commit)
+	if err != nil {
+		t.Fatalf("computeWatchedTreeDigest failed: %v", err)
+	}
+	writeTestFile(t, root, runtimeSecurityEvidencePath, fmt.Sprintf(`{
+  "schema_version": 1,
+  "status": "measured",
+  "reason": "test measured evidence",
+  "source_commit": %q,
+  "watched_tree_digest": %q,
+  "global_coverage_percent": 90.5,
+  "scopes": [
+    {
+      "boundary_id": %q,
+      "implementation_state": "implemented",
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 95.0,
+      "authorization_negative_passed": true,
+      "tenant_isolation_negative_passed": true
+    }
+  ]
+}
+`, baseCommit, watchedV2, boundaryID))
+	if err := verifyRuntimeClaimGitEvidenceWithBoundaryDigest(root, baseCommit, baseCommit, runtimeRoot, boundaryID, digestV2); err != nil {
+		t.Fatalf("expected matching runtime_tree_digest bound to measured security evidence to pass: %v", err)
+	}
+	// Stale or failing authorization negative test in bound security evidence fails closed.
+	writeTestFile(t, root, runtimeSecurityEvidencePath, fmt.Sprintf(`{
+  "schema_version": 1,
+  "status": "measured",
+  "reason": "test failing auth",
+  "source_commit": %q,
+  "watched_tree_digest": %q,
+  "global_coverage_percent": 90.5,
+  "scopes": [
+    {
+      "boundary_id": %q,
+      "implementation_state": "implemented",
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
+      "authorization_negative_passed": false,
+      "tenant_isolation_negative_passed": true
+    }
+  ]
+}
+`, baseCommit, watchedV2, boundaryID))
+	if err := verifyRuntimeClaimGitEvidenceWithBoundaryDigest(root, baseCommit, baseCommit, runtimeRoot, boundaryID, digestV2); err == nil || !strings.Contains(err.Error(), "authorization negative test") {
+		t.Fatalf("expected failing authorization negative test in bound evidence to fail closed, got: %v", err)
 	}
 	// Malformed digest fails closed.
 	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, baseCommit, runtimeRoot, "sha256:bad"); err == nil {
