@@ -2623,7 +2623,7 @@
       "id": "E10-STD-005A-OUTPUT",
       "title": "Define CMDR Studio tool output, result and error contract (CAP-STD-005)",
       "type": "task",
-      "status": "READY",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004A-INPUT"
       ],

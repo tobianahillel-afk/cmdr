@@ -18,8 +18,8 @@
   },
   "execution": {
     "active_work_unit": "",
-    "preferred_next_unit": "E10-STD-005A-OUTPUT",
-    "selection_rule": "Final Baseline Certification: PR #239 reconciled at c779da455471ce30b156d69572d3738345d473b3; work graph reconciled to 206 units (198 ACCEPTED, 6 DECOMPOSED, 1 IN_PROGRESS E10-SCALE-007, 1 READY E10-STD-005A-OUTPUT for CAP-STD-005, 0 PLANNED). Next unit E10-STD-005A-OUTPUT is READY under multi-dimensional-v1 with zero premature runtime implementation."
+    "preferred_next_unit": "",
+    "selection_rule": "CAP-STD-005 (E10-STD-005A-OUTPUT) implemented in product-runtime/studio-catalog/tool_output.go and reconciled to ACCEPTED (PR #243 reconciled at ac791d3053ad5dce03c302a6aa756faf7873f043). Work graph holds 206 units (199 ACCEPTED, 6 DECOMPOSED, 1 IN_PROGRESS E10-SCALE-007, 0 READY, 0 PLANNED) and 9 ledgered VERIFIED_BOUNDED capabilities across 7 distinct runtime boundaries. Under multi-dimensional-v1, top-scored next planned specification candidate is CAP-STD-015."
   },
   "reconciliation": {
     "required_on_resume": true,

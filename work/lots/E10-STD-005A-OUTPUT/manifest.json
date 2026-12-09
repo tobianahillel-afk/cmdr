@@ -24,7 +24,8 @@
       "perm.studio.agent-team.read",
       "perm.cmdr-studio.version.read",
       "perm.govern.result.read",
-      "perm.investigate.artifact.read"
+      "perm.investigate.artifact.read",
+      "perm.command.read"
     ],
     "open_decisions": [],
     "implementation_contracts": [
@@ -48,9 +49,18 @@
   "allowed_paths": [
     "engineering/implementation/**",
     "engineering/state/**",
+    "engineering/testing/runtime-security-evidence.json",
     "product-runtime/studio-catalog/**",
+    "tests/e2e/tier1_features/f15_roadmap_alignment_test.go",
+    "tests/e2e/tier2_boundaries/f15_roadmap_alignment_boundary_test.go",
+    "tests/e2e/tier3_pairwise/pr_traceability_test.go",
+    "tests/e2e/tier4_workflows/w5_clean_slate_governance_lifecycle_test.go",
     "work/graph.json",
+    "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+    "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
     "work/lots/E10-STD-005*/**",
+    "work/reconciliation/PR_CLOSURE_REGISTER.md",
+    "work/reconciliation/prs.json",
     "tools/cmdr-dev/**"
   ],
   "forbidden_paths": [

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence anchored to main commit e995d3d0 (PR #242) with watched_tree_digest updated for ledger cross-head run-ID uniqueness enforcement (PR #243)",
-  "source_commit": "e995d3d0d9ea3ec929bdb8726e5cab05e9536f77",
-  "watched_tree_digest": "sha256:829783a81419cdae684e2731f474d7aa36cef66cb85f1a52b7510a44aa753fde",
-  "global_coverage_percent": 91.94762346633674,
+  "reason": "Measured runtime security evidence anchored to main commit ac791d30 (PR #243) and bound to watched_tree_digest for CAP-STD-005 (E10-STD-005A-OUTPUT) tool_output.go addition (PR #244)",
+  "source_commit": "ac791d3053ad5dce03c302a6aa756faf7873f043",
+  "watched_tree_digest": "sha256:e7d46f7f8fbd45339b3e79170f99fdfad1b4c2bd51db958587326ae966fd40ba",
+  "global_coverage_percent": 92.025233028905,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
