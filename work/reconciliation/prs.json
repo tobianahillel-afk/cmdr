@@ -4873,5 +4873,26 @@
       "work/lots/E10-STD-004A-INPUT/HANDOFF.json"
     ],
     "key_contributions": "CAP-STD-004 conformance remediation (STD-004-A/B/C/D), fail-closed SecretReferenceAuthorizer port, anti-oracle normalization (Codex P2), value-receiver masking, and comprehensive regression suite."
+  },
+  {
+    "pr_number": 243,
+    "title": "chore(traceability): enforce ledger run-ID uniqueness, backfill STD-003/004 proofs, add conformance matrix (#243)",
+    "head_branch": "chore/conformance-proofs-and-matrices",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Enforces validateLedgerRunIDUniqueness keyed by (final_validated_head, runtime_tree_digest) with cross-role and successor checks in tools/cmdr-dev/implementation_ledger.go, backfills E10-STD-003A-TOOL (contract corrected to STUDIO-TOOL-DEFINITION-CONTRACT-V1) and E10-STD-004A-INPUT HANDOFF.json to settled e995d3d0 with verified CI runs 48338561636/48379933965, publishes engineering/implementation/CONFORMANCE-MATRIX.md, refreshes runtime-security-evidence watched_tree_digest, and reconciles PRs #240-#242; squash-merged without --admin at commit ac791d3053ad5dce03c302a6aa756faf7873f043.",
+    "commit": "ac791d3053ad5dce03c302a6aa756faf7873f043",
+    "files_introduced": [
+      "engineering/implementation/CONFORMANCE-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "tools/cmdr-dev/implementation_ledger.go",
+      "tools/cmdr-dev/implementation_ledger_test.go",
+      "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+      "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Ledger cross-state CI run-ID uniqueness validator, exact post-squash STD-003/004 HANDOFF backfill, honest conformance matrix, and PR #240-#242 reconciliation."
   }
 ]

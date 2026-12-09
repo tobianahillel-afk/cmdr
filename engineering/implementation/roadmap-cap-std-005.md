@@ -67,8 +67,8 @@ Conformément à `cap-std-005-tool-output-result-and-error-contract.md` (baselin
 
 ## 4. Statut de Préparation
 
-- **Spécification :** PRÊTE (conforme et figée dans `cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md`).
-- **Dépendances amont :** SATISFAITES (`CAP-STD-004` / `E10-STD-004A-INPUT` intégré au commit `63598553` et `ACCEPTED` dans `work/graph.json`).
-- **Lot de travail :** `E10-STD-005A-OUTPUT` prêt (`READY`) avec manifeste schema v2 et zéro fichier d'implémentation runtime prématuré.
-- **Outillage de gouvernance :** OPÉRATIONNEL (`MAINLINE_HEALTH_GATE` actif, `cmdr-dev next` et `implementation-wave` alignés sur `E10-STD-005A-OUTPUT` / `CAP-STD-005`).
-- **Prochaine action :** Créer la branche `feat/cap-std-005-tool-output-contract` depuis le HEAD certifié de `main` dès lancement du prochain incrément.
+- **Spécification :** FIGÉE (`cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md`, baseline `82e630fc`, 0 octet de divergence).
+- **Dépendances amont :** SATISFAITES (`CAP-STD-003` remédié dans PR #241 `5f345069`, `CAP-STD-004` remédié dans PR #242 `e995d3d0`, preuves CI réconciliées dans PR #243 `ac791d30`).
+- **Lot de travail :** `E10-STD-005A-OUTPUT` implémenté en périmètre borné (`product-runtime/studio-catalog/tool_output.go`, `tool_output_test.go`, `tool_output_adversarial_challenge_test.go`, `work/lots/E10-STD-005A-OUTPUT/HANDOFF.json`) et promu `ACCEPTED` dans `work/graph.json` et `engineering/implementation/ledger.json`.
+- **Outillage de gouvernance :** OPÉRATIONNEL (`MAINLINE_HEALTH_GATE` actif, `multi-dimensional-v1` aligné sur le prochain candidat spécifié `CAP-STD-015`).
+- **Prochaine action :** Durcir les bornes `CAP-INV-002` / `CAP-INV-004`, backfiller les SHA squash et run IDs CI exacts dans les `HANDOFF.json`, puis préparer le lot `CAP-STD-015` dès lancement du prochain incrément.

@@ -298,21 +298,21 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 		t.Fatalf("roadmap missing next action definition")
 	}
 
-	// 2. Invariant: zero premature runtime files or HANDOFF.json for CAP-STD-005
+	// 2. Invariant: bounded runtime files and HANDOFF.json for ACCEPTED CAP-STD-005 exist
 	for _, rel := range []string{
 		filepath.Join("product-runtime", "studio-catalog", "tool_output.go"),
 		filepath.Join("product-runtime", "studio-catalog", "tool_output_test.go"),
 		filepath.Join("work", "lots", "E10-STD-005A-OUTPUT", "HANDOFF.json"),
 	} {
-		if _, err := os.Stat(filepath.Join(root, rel)); err == nil {
-			t.Fatalf("invariant violation: premature CAP-STD-005 artifact %s exists before implementation increment", rel)
+		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+			t.Fatalf("invariant violation: missing CAP-STD-005 artifact %s for ACCEPTED increment: %v", rel, err)
 		}
 	}
 
-	// 3. Verify E10-STD-005A-OUTPUT manifest + READY graph status + current.json pointer
+	// 3. Verify E10-STD-005A-OUTPUT manifest + ACCEPTED graph status + quiescent current.json pointers
 	manifestPath := filepath.Join(root, "work", "lots", "E10-STD-005A-OUTPUT", "manifest.json")
 	if _, err := os.Stat(manifestPath); err != nil {
-		t.Fatalf("missing READY manifest %s: %v", manifestPath, err)
+		t.Fatalf("missing manifest %s: %v", manifestPath, err)
 	}
 
 	graphRaw, err := os.ReadFile(filepath.Join(root, "work", "graph.json"))
@@ -328,16 +328,16 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 	if err := json.Unmarshal(graphRaw, &graph); err != nil {
 		t.Fatalf("failed to parse work/graph.json: %v", err)
 	}
-	foundReady := false
+	foundAccepted := false
 	for _, n := range graph.Nodes {
 		if n.ID == "E10-STD-005A-OUTPUT" {
-			if n.Status != "READY" {
-				t.Fatalf("expected E10-STD-005A-OUTPUT status READY, got %s", n.Status)
+			if n.Status != "ACCEPTED" {
+				t.Fatalf("expected E10-STD-005A-OUTPUT status ACCEPTED, got %s", n.Status)
 			}
-			foundReady = true
+			foundAccepted = true
 		}
 	}
-	if !foundReady {
+	if !foundAccepted {
 		t.Fatal("work/graph.json missing E10-STD-005A-OUTPUT")
 	}
 
@@ -350,13 +350,13 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 		t.Fatalf("failed to parse current.json: %v", err)
 	}
 	if state.Execution.ActiveWorkUnit != "" {
-		t.Fatalf("expected empty active_work_unit on certified baseline, got %q", state.Execution.ActiveWorkUnit)
+		t.Fatalf("expected empty active_work_unit after CAP-STD-005 acceptance, got %q", state.Execution.ActiveWorkUnit)
 	}
-	if state.Execution.PreferredNextUnit != "E10-STD-005A-OUTPUT" {
-		t.Fatalf("expected preferred_next_unit E10-STD-005A-OUTPUT, got %q", state.Execution.PreferredNextUnit)
+	if state.Execution.PreferredNextUnit != "" {
+		t.Fatalf("expected empty preferred_next_unit in quiescent post-CAP-STD-005 state, got %q", state.Execution.PreferredNextUnit)
 	}
 
-	// 4. Execute cmdr-dev implementation-wave and verify multi-dimensional-v1 aligns on CAP-STD-005
+	// 4. Execute cmdr-dev implementation-wave and verify multi-dimensional-v1 advances to CAP-STD-015
 	waveRes := harness.RunCmdrDev(ctx, "implementation-wave", "--json")
 	if waveRes.ExitCode != 0 {
 		t.Fatalf("expected implementation-wave exit 0, got %d: %s", waveRes.ExitCode, waveRes.Stderr)
@@ -377,9 +377,9 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 	if selection.PreferredFamily != "CAP-STD" {
 		t.Fatalf("expected preferred_family CAP-STD, got %q", selection.PreferredFamily)
 	}
-	if selection.Capability != "CAP-STD-005" {
-		t.Fatalf("expected wave selector to align on READY CAP-STD-005, got %q", selection.Capability)
+	if selection.Capability != "CAP-STD-015" {
+		t.Fatalf("expected wave selector to advance to CAP-STD-015 after CAP-STD-005 acceptance, got %q", selection.Capability)
 	}
 
-	t.Log("T3.08 PASS: Wave selector (multi-dimensional-v1), work/graph.json, current.json, and roadmap align on READY CAP-STD-005 with zero premature runtime code")
+	t.Log("T3.08 PASS: E10-STD-005A-OUTPUT (CAP-STD-005) is ACCEPTED and wave selector (multi-dimensional-v1) advances cleanly to CAP-STD-015")
 }

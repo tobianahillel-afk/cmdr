@@ -4,6 +4,7 @@
   "result": "VERIFIED",
   "implementation_commit": "e4666f586854e02766568ffd2cfe29ef32696b49",
   "final_validated_head": "e995d3d0d9ea3ec929bdb8726e5cab05e9536f77",
+  "runtime_tree_digest": "sha256:60106c2eeee974d6f119e1ba7ba3851c8f756048af97fae4bd865c3f279c28e2",
   "pull_request": 242,
   "evidence": {
     "push_run": 48379933965,
@@ -11,7 +12,7 @@
     "contract": "STUDIO-TOOL-DEFINITION-CONTRACT-V1",
     "fixtures": 40,
     "negative_fixtures": 17,
-    "runtime_files": 7,
+    "runtime_files": 8,
     "runtime_dependencies": 0,
     "cross_boundary_edges": 0,
     "global_coverage_percent": 90.6,

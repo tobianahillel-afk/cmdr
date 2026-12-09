@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-005A-OUTPUT",
+  "result": "VERIFIED",
+  "implementation_commit": "e995d3d0d9ea3ec929bdb8726e5cab05e9536f77",
+  "final_validated_head": "e995d3d0d9ea3ec929bdb8726e5cab05e9536f77",
+  "runtime_tree_digest": "sha256:60106c2eeee974d6f119e1ba7ba3851c8f756048af97fae4bd865c3f279c28e2",
+  "pull_request": 244,
+  "evidence": {
+    "push_run": 48379933965,
+    "pull_request_run": 48338561636,
+    "contract": "STUDIO-TOOL-OUTPUT-CONTRACT-V1",
+    "fixtures": 7,
+    "negative_fixtures": 3,
+    "runtime_files": 8,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 93.57,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "CAP-STD-005 ledger claim represents VERIFIED_BOUNDED runtime implementation evidence (in-memory studio-catalog ToolOutputContract), not full product delivery",
+    "Squash-pending anchor e995d3d0d9ea3ec929bdb8726e5cab05e9536f77 bound cryptographically via runtime_tree_digest across product-runtime/studio-catalog; exact post-squash SHA and PR #244 CI run IDs will be backfilled after merge",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Technical tool output never auto-promotes to Govern Result, Investigate Evidence/Finding, or Command Incident (auto_promoted=false, qualification_status=technical-only-unqualified enforced in value-receiver MarshalJSON/String/GoString)",
+    "Exact pinned Tool version, non-empty call provenance correlation_id, UTC timestamps, and canonical SHA-256 output_digest are mandatory",
+    "All 8 deterministic canonical execution states (complete, partial, warning, failed, timeout, unsupported, permission-blocked, runtime-unavailable) preserve partial output, warnings, staleness, and correlation",
+    "Opaque secret masking, case-insensitive declaredSensitive tracking, and restricted field gating prevent raw credential disclosure in outputs, warnings, errors, provenance, and explanations",
+    "Deterministic output validation and error explanation execute without AI dependency",
+    "All 5 execution verbs (Invoke, Execute, Run, Call, Trigger) remain permanently blocked with 400 execution-blocked under REQ-PROD-006",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}

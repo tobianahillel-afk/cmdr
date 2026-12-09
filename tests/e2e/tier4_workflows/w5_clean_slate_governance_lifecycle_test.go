@@ -157,18 +157,18 @@ func TestT4_05_CleanSlateGovernanceLifecycle(t *testing.T) {
 		}
 	}
 
-	// Clean slate invariant: zero premature runtime files for CAP-STD-005 in studio-catalog
-	prematureOutputGo := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output.go")
-	if _, err := os.Stat(prematureOutputGo); err == nil {
-		t.Fatalf("clean slate violation: premature tool_output.go exists in studio-catalog")
+	// Delivered increment invariant: bounded CAP-STD-005 runtime and test files exist in studio-catalog
+	outputGo := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output.go")
+	if _, err := os.Stat(outputGo); err != nil {
+		t.Fatalf("governance alignment violation: missing tool_output.go for ACCEPTED CAP-STD-005: %v", err)
 	}
 
-	prematureOutputTestGo := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output_test.go")
-	if _, err := os.Stat(prematureOutputTestGo); err == nil {
-		t.Fatalf("clean slate violation: premature tool_output_test.go exists in studio-catalog")
+	outputTestGo := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output_test.go")
+	if _, err := os.Stat(outputTestGo); err != nil {
+		t.Fatalf("governance alignment violation: missing tool_output_test.go for ACCEPTED CAP-STD-005: %v", err)
 	}
 
-	t.Log("Governance Phase 5 verified: CAP-STD-005 roadmap aligned; zero premature runtime implementation")
+	t.Log("Governance Phase 5 verified: CAP-STD-005 roadmap and bounded runtime implementation aligned")
 
 	// =========================================================================
 	// Clean Slate Repository Verdict

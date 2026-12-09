@@ -79,7 +79,7 @@ func TestT1_F15_3_RoadmapDependenciesAndRisksDocumented(t *testing.T) {
 	t.Log("T1.F15.3 PASS: CAP-STD-005 upstream dependencies (CAP-STD-004) and risks documented")
 }
 
-// T1.F15.4: Verify zero premature implementation files for CAP-STD-005 exist in runtime while E10-STD-005A-OUTPUT is READY.
+// T1.F15.4: Verify CAP-STD-005 bounded implementation files and HANDOFF.json align with ACCEPTED status in work/graph.json.
 func TestT1_F15_4_ZeroPrematureImplementationFiles(t *testing.T) {
 	root, err := harness.RepoRoot()
 	if err != nil {
@@ -87,18 +87,18 @@ func TestT1_F15_4_ZeroPrematureImplementationFiles(t *testing.T) {
 	}
 
 	toolOutputPath := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output.go")
-	if _, err := os.Stat(toolOutputPath); err == nil {
-		t.Fatal("premature implementation file product-runtime/studio-catalog/tool_output.go must not exist before CAP-STD-005 increment")
+	if _, err := os.Stat(toolOutputPath); err != nil {
+		t.Fatalf("expected implementation file product-runtime/studio-catalog/tool_output.go for ACCEPTED CAP-STD-005: %v", err)
 	}
 
 	toolOutputTestPath := filepath.Join(root, "product-runtime", "studio-catalog", "tool_output_test.go")
-	if _, err := os.Stat(toolOutputTestPath); err == nil {
-		t.Fatal("premature test file product-runtime/studio-catalog/tool_output_test.go must not exist before CAP-STD-005 increment")
+	if _, err := os.Stat(toolOutputTestPath); err != nil {
+		t.Fatalf("expected test file product-runtime/studio-catalog/tool_output_test.go for ACCEPTED CAP-STD-005: %v", err)
 	}
 
 	handoffPath := filepath.Join(root, "work", "lots", "E10-STD-005A-OUTPUT", "HANDOFF.json")
-	if _, err := os.Stat(handoffPath); err == nil {
-		t.Fatal("premature HANDOFF.json for E10-STD-005A-OUTPUT must not exist before CAP-STD-005 implementation")
+	if _, err := os.Stat(handoffPath); err != nil {
+		t.Fatalf("expected HANDOFF.json for ACCEPTED E10-STD-005A-OUTPUT: %v", err)
 	}
 
 	manifestPath := filepath.Join(root, "work", "lots", "E10-STD-005A-OUTPUT", "manifest.json")
@@ -149,17 +149,17 @@ func TestT1_F15_4_ZeroPrematureImplementationFiles(t *testing.T) {
 			t.Fatalf("unreconciled PLANNED node %s remains in work/graph.json", n.ID)
 		}
 		if n.ID == "E10-STD-005A-OUTPUT" {
-			if n.Status != "READY" {
-				t.Fatalf("E10-STD-005A-OUTPUT must be READY (not %s)", n.Status)
+			if n.Status != "ACCEPTED" {
+				t.Fatalf("E10-STD-005A-OUTPUT must be ACCEPTED (not %s)", n.Status)
 			}
 			foundReadyNode = true
 		}
 	}
 	if !foundReadyNode {
-		t.Fatal("work/graph.json missing E10-STD-005A-OUTPUT READY node")
+		t.Fatal("work/graph.json missing E10-STD-005A-OUTPUT ACCEPTED node")
 	}
 
-	t.Log("T1.F15.4 PASS: E10-STD-005A-OUTPUT is READY (schema v2, 0 PLANNED) with zero premature runtime implementation files")
+	t.Log("T1.F15.4 PASS: E10-STD-005A-OUTPUT is ACCEPTED (schema v2, 0 PLANNED) with bounded runtime files and HANDOFF.json present")
 }
 
 // T1.F15.5: Verify roadmap explicitly requires certified healthy mainline before launch.
