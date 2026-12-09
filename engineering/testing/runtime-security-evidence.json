@@ -3,7 +3,7 @@
   "status": "measured",
   "reason": "Measured runtime security evidence anchored to main commit e995d3d0 (PR #242) with watched_tree_digest updated for ledger cross-head run-ID uniqueness enforcement (PR #243)",
   "source_commit": "e995d3d0d9ea3ec929bdb8726e5cab05e9536f77",
-  "watched_tree_digest": "sha256:da1806e924e4eb34773f63c736bce3c7c94e7f3b5f631aa030205710897c1685",
+  "watched_tree_digest": "sha256:829783a81419cdae684e2731f474d7aa36cef66cb85f1a52b7510a44aa753fde",
   "global_coverage_percent": 91.94762346633674,
   "scopes": [
     {

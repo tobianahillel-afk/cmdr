@@ -22,7 +22,7 @@
     "CAP-STD-003 ledger claim represents VERIFIED_BOUNDED runtime implementation evidence (in-memory studio-catalog contract), not full product delivery",
     "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
     "CAP-STD-003 remediation (STD-003-A unverified initial availability, STD-003-B atomic composite-key immutability, STD-003-C validated transitions and per-field anti-agent scan) merged in PR #241 at 5f345069b1e266b966367234183ba070c6472737 (pull_request kernel=48322353341, full-kernel=48322353380; push kernel=48327017130, full-kernel=48327017496)",
-    "Shared product-runtime/studio-catalog tree re-validated in PR #242 at e995d3d0d9ea3ec929bdb8726e5cab05e9536f77 (pull_request kernel=48338561636, full-kernel=48338561708; push kernel=48379933965); package coverage 90.6%, global measured runtime coverage 91.94%",
+    "Shared product-runtime/studio-catalog tree re-validated in PR #242 at e995d3d0d9ea3ec929bdb8726e5cab05e9536f77 (pull_request kernel=48338561636, full-kernel=48338561708; push kernel=48379933965); package coverage 90.6%, global measured runtime coverage 91.94% at e995d3d0",
     "Class 0 operations strictly read-only; execution verbs permanently blocked with 400 execution-blocked under REQ-PROD-006",
     "Strict tenant scoping enforced with existence oracle elimination (uniform 404 for cross-tenant)",
     "Runtime availability initialized as unverified and decoupled from definition validity (CAP-STD-003 §25 Given 1)",
