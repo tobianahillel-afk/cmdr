@@ -652,4 +652,181 @@ func TestCAPSTD005_Adversarial_L2Round1Regressions(t *testing.T) {
 			t.Fatalf("R2-P3-4 regression: mismatched contract catalog matched: err=%v exp=%+v", mErr, mExp)
 		}
 	}
+
+	t.Run("CodexPR244Regressions", func(t *testing.T) {
+		svc, _, _, mgr, reader := setupOutputTestService(t)
+		if _, rErr := svc.RegisterOutputContract(ctx, &mgr, sampleOutputContract("tenant-alpha", "env-dev"), "corr-codex-reg"); rErr != nil {
+			t.Fatalf("register codex fixture contract: %v", rErr)
+		}
+		// Codex P1 (PRRT_kwDOR7G4ec7B-Brq): scrub secrets from structured-output keys (map[string]any, reflect map, collisions) and metadata.
+		secA, secB := "OPAQUE_CREDENTIAL_123", "OPAQUE_CREDENTIAL_456"
+		keyOut, kErr := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State: ToolExecStateComplete,
+			StructuredData: map[string]any{
+				"records":              []string{"ok"},
+				secA:                   "v1",
+				secB:                   "v2",
+				"token_" + secA:        "secret-val",
+				"nested_typed_map":     map[string]string{secA: "nv1", secB: "nv2"},
+				"sk-proj-SYNTHKEY9999": "inline-key-val",
+			},
+			RawSecrets: []string{secA, secB},
+			Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-codex-keys"),
+		}, nil)
+		if kErr != nil {
+			t.Fatalf("codex key scrub eval failed: %v", kErr)
+		}
+		keyOut.MaskedFields = append(keyOut.MaskedFields, "Bearer SYNTH_MASKED_META_TOK")
+		keyJSON, _ := json.Marshal(*keyOut)
+		keyStr := string(keyJSON)
+		for _, forbidden := range []string{secA, secB, "SYNTHKEY9999", "SYNTH_MASKED_META_TOK", "secret-val"} {
+			if strings.Contains(keyStr, forbidden) {
+				t.Fatalf("codex P1 regression: secret %q leaked in serialized output: %s", forbidden, keyStr)
+			}
+		}
+		for _, mf := range keyOut.MaskedFields {
+			if strings.Contains(mf, secA) || strings.Contains(mf, secB) {
+				t.Fatalf("codex P1 regression: secret leaked in MaskedFields: %v", keyOut.MaskedFields)
+			}
+		}
+		if _, ok := keyOut.StructuredOutput[outputRedactedMarker+"#2"]; !ok {
+			t.Fatalf("expected deterministic collision key in StructuredOutput: %v", keyOut.StructuredOutput)
+		}
+		if redactStringSlice(nil, nil) != nil {
+			t.Fatal("expected nil slice preserved by redactStringSlice")
+		}
+
+		// Codex P2 (PRRT_kwDOR7G4ec7B-Br-): PrepareConsumerOutputLink, MarshalJSON, and String enforce immutable evaluatedStamp.
+		govReader := reader
+		govReader.Permissions = make(map[string]bool, len(reader.Permissions)+1)
+		for p, v := range reader.Permissions {
+			govReader.Permissions[p] = v
+		}
+		govReader.Permissions[PermGovernResultRead] = true
+		origOut, oErr := svc.EvaluateTechnicalOutcome(ctx, &govReader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State:          ToolExecStateComplete,
+			StructuredData: map[string]any{"records": []string{"ok"}},
+			Provenance:     sampleProvenance("tenant-alpha", "env-dev", "corr-codex-stamp"),
+		}, nil)
+		if oErr != nil {
+			t.Fatalf("codex stamp eval failed: %v", oErr)
+		}
+		zeroDigest := "sha256:" + strings.Repeat("0", 64)
+		for _, tc := range []struct {
+			name     string
+			mutate   func(*ToolExecutionOutcome)
+			reqAuth  AuthContext
+			reqTen   TenantRef
+			reqEnv   string
+			reqCorr  string
+			wantCode ErrorCode
+		}{
+			{
+				name: "forged-tool-version-digest",
+				mutate: func(o *ToolExecutionOutcome) {
+					o.ToolID, o.Provenance.ToolID = "nonexistent-tool", "nonexistent-tool"
+					o.ToolVersion, o.Provenance.ToolVersion = "99.0.0", "99.0.0"
+					o.Provenance.OutputDigest = zeroDigest
+				},
+				reqAuth: govReader, reqTen: "tenant-alpha", reqEnv: "env-dev", wantCode: ErrorCodeInvalidOutputContract,
+			},
+			{
+				name:    "forged-call-id",
+				mutate:  func(o *ToolExecutionOutcome) { o.Provenance.CallID = "call-forged" },
+				reqAuth: govReader, reqTen: "tenant-alpha", reqEnv: "env-dev", wantCode: ErrorCodeInvalidOutputContract,
+			},
+			{
+				name:    "forged-correlation-id",
+				mutate:  func(o *ToolExecutionOutcome) { o.Provenance.CorrelationID = "corr-forged" },
+				reqAuth: govReader, reqTen: "tenant-alpha", reqEnv: "env-dev", reqCorr: "corr-forged", wantCode: ErrorCodeInvalidOutputContract,
+			},
+			{
+				name:    "forged-state",
+				mutate:  func(o *ToolExecutionOutcome) { o.State = ToolExecStatePartial },
+				reqAuth: govReader, reqTen: "tenant-alpha", reqEnv: "env-dev", wantCode: ErrorCodeInvalidOutputContract,
+			},
+			{
+				name:    "unsealed-outcome",
+				mutate:  func(o *ToolExecutionOutcome) { o.evaluatedStamp.sealed = false },
+				reqAuth: govReader, reqTen: "tenant-alpha", reqEnv: "env-dev", wantCode: ErrorCodeInvalidOutputContract,
+			},
+			{
+				name: "forged-tenant",
+				mutate: func(o *ToolExecutionOutcome) {
+					o.TenantID, o.Provenance.TenantID = "tenant-beta", "tenant-beta"
+				},
+				reqAuth: AuthContext{
+					PrincipalID: "u-beta", TenantID: "tenant-beta", EnvironmentID: "env-dev",
+					AuthorizedEnvironments: []string{"env-dev"},
+					Permissions:            map[string]bool{PermStudioLibraryRead: true, PermGovernResultRead: true},
+				},
+				reqTen: "tenant-beta", reqEnv: "env-dev", wantCode: ErrorCodeCrossScopeBlocked,
+			},
+			{
+				name: "forged-environment",
+				mutate: func(o *ToolExecutionOutcome) {
+					o.EnvironmentID, o.Provenance.EnvironmentID = "env-prod", "env-prod"
+				},
+				reqAuth: AuthContext{
+					PrincipalID: "u-prod", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+					AuthorizedEnvironments: []string{"env-prod"},
+					Permissions:            map[string]bool{PermStudioLibraryRead: true, PermGovernResultRead: true},
+				},
+				reqTen: "tenant-alpha", reqEnv: "env-prod", wantCode: ErrorCodeCrossScopeBlocked,
+			},
+		} {
+			cp := *origOut
+			tc.mutate(&cp)
+			if _, lErr := svc.PrepareConsumerOutputLink(ctx, &tc.reqAuth, ConsumerOutputLinkRequest{
+				TenantRef: tc.reqTen, EnvironmentRef: tc.reqEnv, CorrelationID: tc.reqCorr,
+				TargetProduct: "govern", TargetObjectRef: "res-1", Outcome: &cp,
+			}); lErr == nil || lErr.Code != tc.wantCode {
+				t.Fatalf("codex P2 stamp case %s: got %v want %s", tc.name, lErr, tc.wantCode)
+			}
+		}
+		tamperedEmit := *origOut
+		tamperedEmit.ToolID, tamperedEmit.Provenance.ToolID = "nonexistent-tool", "nonexistent-tool"
+		tamperedEmit.Provenance.OutputDigest = zeroDigest
+		if rawEmit, _ := json.Marshal(tamperedEmit); strings.Contains(string(rawEmit), "nonexistent-tool") || strings.Contains(string(rawEmit), zeroDigest) {
+			t.Fatalf("MarshalJSON failed to restore immutable evaluatedStamp: %s", string(rawEmit))
+		}
+		if strings.Contains(tamperedEmit.String(), "nonexistent-tool") {
+			t.Fatalf("String() failed to restore immutable evaluatedStamp: %s", tamperedEmit.String())
+		}
+
+		// Codex P2 (PRRT_kwDOR7G4ec7B-BsK): allow distinct existing read-only Govern Result refs when caller holds PermGovernResultRead.
+		noGovReader := reader
+		noGovReader.Permissions = map[string]bool{PermStudioLibraryRead: true}
+		resRef := OutputArtifactRef{RefID: "gov-res-42", Kind: "result", Owner: "Govern", TenantID: "tenant-alpha", EnvironmentID: "env-dev", ReadOnly: true}
+		if _, pErr := svc.EvaluateTechnicalOutcome(ctx, &noGovReader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"ok"}},
+			ArtifactRefs: []OutputArtifactRef{resRef}, Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-gov-deny"),
+		}, nil); pErr == nil || pErr.Code != ErrorCodePermissionDenied {
+			t.Fatalf("expected permission-denied without PermGovernResultRead, got %v", pErr)
+		}
+		govOut, gErr := svc.EvaluateTechnicalOutcome(ctx, &govReader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"ok"}},
+			ArtifactRefs: []OutputArtifactRef{
+				resRef,
+				{RefID: "gov-res-secret", Kind: "govern-result", Owner: "Govern", TenantID: "tenant-alpha", EnvironmentID: "env-dev", ReadOnly: true, Restricted: true},
+			},
+			Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-gov-ok"),
+		}, nil)
+		if gErr != nil || len(govOut.ArtifactRefs) != 2 || govOut.ArtifactRefs[0].RefID != "gov-res-42" || !govOut.ArtifactRefs[0].ReadOnly || govOut.ArtifactRefs[1].RefID != outputRestrictedMarker {
+			t.Fatalf("expected read-only Govern Result refs allowed with restricted masking, err=%v out=%+v", gErr, govOut)
+		}
+		for _, badRef := range []OutputArtifactRef{
+			{RefID: "gov-res-rw", Kind: "result", Owner: "Govern", TenantID: "tenant-alpha", EnvironmentID: "env-dev", ReadOnly: false},
+			{RefID: "studio-res", Kind: "result", Owner: "Studio", TenantID: "tenant-alpha", EnvironmentID: "env-dev", ReadOnly: true},
+			{RefID: "gov-promote", Kind: "create-result", Owner: "Govern", TenantID: "tenant-alpha", EnvironmentID: "env-dev", ReadOnly: true},
+			{RefID: "gov-finding", Kind: "finding", Owner: "Govern", TenantID: "tenant-alpha", EnvironmentID: "env-dev", ReadOnly: true},
+		} {
+			if _, bErr := svc.EvaluateTechnicalOutcome(ctx, &govReader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+				State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"ok"}},
+				ArtifactRefs: []OutputArtifactRef{badRef}, Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-gov-bad"),
+			}, nil); bErr == nil || bErr.Code != ErrorCodeAutoPromotionForbidden {
+				t.Fatalf("expected auto-promotion-forbidden for %+v, got %v", badRef, bErr)
+			}
+		}
+	})
 }

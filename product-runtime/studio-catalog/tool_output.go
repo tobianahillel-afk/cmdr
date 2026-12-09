@@ -271,6 +271,19 @@ type ToolExecutionOutcome struct {
 	contractAuthority             ContractAuthority
 	validationMode                ValidationMode
 	canonicalState                ToolExecutionState
+	evaluatedStamp                evaluatedOutcomeStamp
+}
+
+type evaluatedOutcomeStamp struct {
+	sealed        bool
+	toolID        string
+	toolVersion   string
+	tenantID      string
+	environmentID string
+	callID        string
+	correlationID string
+	outputDigest  string
+	state         ToolExecutionState
 }
 
 func (o ToolExecutionOutcome) effectiveAuthority() (ContractAuthority, ValidationMode) {
@@ -302,6 +315,20 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 	cp.AIIndependent = true
 	cp.HumanSummary = redactOutputText(o.HumanSummary, nil)
 	cp.Provenance = redactProvenance(o.Provenance, nil)
+	if o.evaluatedStamp.sealed {
+		cp.ToolID = o.evaluatedStamp.toolID
+		cp.ToolVersion = o.evaluatedStamp.toolVersion
+		cp.TenantID = o.evaluatedStamp.tenantID
+		cp.EnvironmentID = o.evaluatedStamp.environmentID
+		cp.State = o.evaluatedStamp.state
+		cp.Provenance.ToolID = o.evaluatedStamp.toolID
+		cp.Provenance.ToolVersion = o.evaluatedStamp.toolVersion
+		cp.Provenance.TenantID = o.evaluatedStamp.tenantID
+		cp.Provenance.EnvironmentID = o.evaluatedStamp.environmentID
+		cp.Provenance.CallID = o.evaluatedStamp.callID
+		cp.Provenance.CorrelationID = o.evaluatedStamp.correlationID
+		cp.Provenance.OutputDigest = o.evaluatedStamp.outputDigest
+	}
 	if o.StructuredOutput != nil {
 		sensitive := make(map[string]bool, len(o.MaskedFields)+len(o.declaredSensitive))
 		for _, f := range o.MaskedFields {
@@ -359,8 +386,8 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 			cp.ValidationIssues[i] = iss
 		}
 	}
-	cp.MaskedFields = cloneStrings(o.MaskedFields)
-	cp.RestrictedFields = cloneStrings(o.RestrictedFields)
+	cp.MaskedFields = redactStringSlice(o.MaskedFields, nil)
+	cp.RestrictedFields = redactStringSlice(o.RestrictedFields, nil)
 	return cp
 }
 
@@ -373,8 +400,12 @@ func (o ToolExecutionOutcome) MarshalJSON() ([]byte, error) {
 // String renders a header-only safe summary without leaking field payloads or secret content.
 func (o ToolExecutionOutcome) String() string {
 	auth, _ := o.effectiveAuthority()
+	toolID, toolVer, tenantID, corr := o.ToolID, o.ToolVersion, o.TenantID, o.Provenance.CorrelationID
+	if o.evaluatedStamp.sealed {
+		toolID, toolVer, tenantID, corr = o.evaluatedStamp.toolID, o.evaluatedStamp.toolVersion, o.evaluatedStamp.tenantID, o.evaluatedStamp.correlationID
+	}
 	return fmt.Sprintf("ToolExecutionOutcome{tool=%s@%s tenant=%s authority=%s state=%s valid=%t qualification=%s auto_promoted=false corr=%s}",
-		o.ToolID, o.ToolVersion, o.TenantID, auth, o.clampedState(), o.Valid, TechnicalQualificationUnqualified, o.Provenance.CorrelationID)
+		toolID, toolVer, tenantID, auth, o.clampedState(), o.Valid, TechnicalQualificationUnqualified, corr)
 }
 
 // GoString matches String to avoid leaking raw payloads via %#v formatting.
@@ -859,10 +890,11 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	}
 	canReadRestricted := raw.IncludeRestricted && ac.HasPermission(PermCmdrStudioVersionRead)
 	canReadInvestigateArtifact := canReadRestricted && ac.HasPermission(PermInvestigateArtifactRead)
+	hasGovernResultRead := ac.HasPermission(PermGovernResultRead)
 	sanitizer := newOutputSanitizer(sensitiveFields, restrictedFields, canReadRestricted, sortedSecrets)
 	sanitizedMap := sanitizer.sanitizeMap(raw.StructuredData, 0)
 
-	artifacts, resolvedArtEnv, aErr := sanitizeArtifactRefs(raw.ArtifactRefs, tenantID, effectiveEnv, ac.AuthorizedEnvironments, contract.SupportsArtifacts, canReadRestricted, canReadInvestigateArtifact, sortedSecrets, corr)
+	artifacts, resolvedArtEnv, aErr := sanitizeArtifactRefs(raw.ArtifactRefs, tenantID, effectiveEnv, ac.AuthorizedEnvironments, contract.SupportsArtifacts, canReadRestricted, canReadInvestigateArtifact, hasGovernResultRead, sortedSecrets, corr)
 	if aErr != nil {
 		return nil, aErr
 	}
@@ -1020,7 +1052,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		Warnings:                      warnings,
 		Error:                         projErr,
 		MaskedFields:                  sortedKeys(sanitizer.masked),
-		RestrictedFields:              sortedKeys(sanitizer.restricted),
+		RestrictedFields:              redactStringSlice(sortedKeys(sanitizer.restricted), sortedSecrets),
 		ValidationIssues:              issues,
 		Provenance:                    prov,
 		declaredSensitive:             sensitiveFields,
@@ -1029,6 +1061,17 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		contractAuthority:             authority,
 		validationMode:                mode,
 		canonicalState:                finalState,
+		evaluatedStamp: evaluatedOutcomeStamp{
+			sealed:        true,
+			toolID:        strings.TrimSpace(contract.ToolID),
+			toolVersion:   strings.TrimSpace(contract.ToolVersion),
+			tenantID:      tenantID,
+			environmentID: effectiveEnv,
+			callID:        prov.CallID,
+			correlationID: prov.CorrelationID,
+			outputDigest:  prov.OutputDigest,
+			state:         finalState,
+		},
 	}, nil
 }
 
@@ -1131,10 +1174,27 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 	if authority, _ := req.Outcome.effectiveAuthority(); authority != ContractAuthorityCanonicalStore {
 		return nil, NewError(ErrorCodeInvalidOutputContract, "Only canonical-store authoritative technical outcomes can be linked to consuming products (caller-draft previews cannot be linked)", corr, 400, false)
 	}
+	stamp := req.Outcome.evaluatedStamp
+	if !stamp.sealed {
+		return nil, NewError(ErrorCodeInvalidOutputContract, "Only intact outcomes produced by EvaluateTechnicalOutcome under canonical-store authority can be linked", corr, 400, false)
+	}
 	toolID := strings.TrimSpace(req.Outcome.ToolID)
 	toolVer := strings.TrimSpace(req.Outcome.ToolVersion)
 	callID := strings.TrimSpace(req.Outcome.Provenance.CallID)
 	digest := strings.TrimSpace(req.Outcome.Provenance.OutputDigest)
+	targetEnv := strings.TrimSpace(req.EnvironmentRef)
+	outEnv := strings.TrimSpace(req.Outcome.EnvironmentID)
+	provEnv := strings.TrimSpace(req.Outcome.Provenance.EnvironmentID)
+	if stamp.tenantID != tenantID || strings.TrimSpace(req.Outcome.TenantID) != tenantID || strings.TrimSpace(req.Outcome.Provenance.TenantID) != tenantID {
+		return nil, NewError(ErrorCodeCrossScopeBlocked, "Cannot link technical output across tenants (cross-scope-blocked)", corr, 403, false)
+	}
+	if isWildcardScopeSelector(targetEnv) || hasControlRune(targetEnv) || stamp.environmentID != outEnv || provEnv != outEnv ||
+		!contractMatchesCallerEnv(ac, targetEnv) || !contractMatchesCallerEnv(ac, outEnv) ||
+		(outEnv != "" && targetEnv != "" && outEnv != targetEnv) ||
+		(outEnv != "" && targetEnv == "" && strings.TrimSpace(ac.EnvironmentID) != outEnv) ||
+		(targetEnv != "" && outEnv == "") {
+		return nil, NewError(ErrorCodeCrossScopeBlocked, "Cannot link technical output across environments (cross-scope-blocked)", corr, 403, false)
+	}
 	if !req.Outcome.State.IsValid() ||
 		toolID == "" || hasControlRune(toolID) || isWildcardScopeSelector(toolID) ||
 		!isPinnedToolVersion(toolVer) ||
@@ -1144,18 +1204,10 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 		!outputDigestPattern.MatchString(digest) {
 		return nil, NewError(ErrorCodeInvalidInput, "Attributed ToolExecutionOutcome with valid pinned tool/version, call_id, canonical state, and sha256 output_digest is required", corr, 400, false)
 	}
-	if strings.TrimSpace(req.Outcome.TenantID) != tenantID || strings.TrimSpace(req.Outcome.Provenance.TenantID) != tenantID {
-		return nil, NewError(ErrorCodeCrossScopeBlocked, "Cannot link technical output across tenants (cross-scope-blocked)", corr, 403, false)
-	}
-	targetEnv := strings.TrimSpace(req.EnvironmentRef)
-	outEnv := strings.TrimSpace(req.Outcome.EnvironmentID)
-	provEnv := strings.TrimSpace(req.Outcome.Provenance.EnvironmentID)
-	if isWildcardScopeSelector(targetEnv) || hasControlRune(targetEnv) || provEnv != outEnv ||
-		!contractMatchesCallerEnv(ac, targetEnv) || !contractMatchesCallerEnv(ac, outEnv) ||
-		(outEnv != "" && targetEnv != "" && outEnv != targetEnv) ||
-		(outEnv != "" && targetEnv == "" && strings.TrimSpace(ac.EnvironmentID) != outEnv) ||
-		(targetEnv != "" && outEnv == "") {
-		return nil, NewError(ErrorCodeCrossScopeBlocked, "Cannot link technical output across environments (cross-scope-blocked)", corr, 403, false)
+	if stamp.toolID != toolID || stamp.toolVersion != toolVer ||
+		stamp.callID != callID || stamp.correlationID != corr ||
+		stamp.outputDigest != digest || stamp.state != req.Outcome.State {
+		return nil, NewError(ErrorCodeInvalidOutputContract, "Outcome identity, provenance, or canonical state does not match its immutable evaluated snapshot (CAP-STD-005 §20)", corr, 400, false)
 	}
 	effectiveEnv := outEnv
 	if effectiveEnv == "" {
@@ -1348,7 +1400,7 @@ func redactProvenance(p ToolCallProvenance, sortedSecrets []string) ToolCallProv
 	return cp
 }
 
-func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv string, authorizedEnvs []string, supportsArtifacts, canReadRestricted, canReadInvestigateArtifact bool, sortedSecrets []string, corr string) ([]OutputArtifactRef, string, *ErrorEnvelope) {
+func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv string, authorizedEnvs []string, supportsArtifacts, canReadRestricted, canReadInvestigateArtifact, hasGovernResultRead bool, sortedSecrets []string, corr string) ([]OutputArtifactRef, string, *ErrorEnvelope) {
 	if len(refs) == 0 {
 		return nil, effectiveEnv, nil
 	}
@@ -1368,7 +1420,8 @@ func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv strin
 		if refID == "" || kind == "" || hasControlRune(refID) || hasControlRune(kind) || hasControlRune(aEnv) || hasControlRune(owner) || hasControlRune(sha) || isWildcardScopeSelector(refID) {
 			return nil, "", NewError(ErrorCodeInvalidInput, "Artifact reference contains invalid, empty, wildcard, or control-character fields", corr, 400, false)
 		}
-		if isForbiddenArtifactKind(kind) {
+		isGovernResultRef := isReadOnlyGovernResultRef(kind, owner, a.ReadOnly)
+		if isForbiddenArtifactKind(kind) && !isGovernResultRef {
 			return nil, "", NewError(ErrorCodeAutoPromotionForbidden, "Artifact reference kind cannot claim automatic promotion to a business object (CAP-STD-005)", corr, 400, false)
 		}
 		if aTenant != tenantID || isWildcardScopeSelector(aEnv) {
@@ -1385,12 +1438,17 @@ func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv strin
 		if len(authorizedEnvs) > 0 && (aEnv == "" || !containsTenant(authorizedEnvs, aEnv)) {
 			return nil, "", NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment is not authorized (cross-scope-blocked)", corr, 403, false)
 		}
+		if isGovernResultRef && !hasGovernResultRead {
+			return nil, "", NewPermissionDeniedError(PermGovernResultRead, corr)
+		}
 		if owner == "" {
 			owner = "unknown"
 		}
 		unmaskAllowed := canReadRestricted
 		if strings.EqualFold(owner, "investigate") {
 			unmaskAllowed = canReadInvestigateArtifact
+		} else if strings.EqualFold(owner, "govern") {
+			unmaskAllowed = canReadRestricted && hasGovernResultRead
 		}
 		if a.Restricted && !unmaskAllowed {
 			refID = outputRestrictedMarker
@@ -1435,18 +1493,57 @@ func newOutputSanitizer(sensitive, restricted map[string]bool, canReadRestricted
 	}
 }
 
-func (w *outputSanitizer) classifyKey(rawKey string) (redact, restrict bool, trimmed string) {
-	trimmed = strings.TrimSpace(rawKey)
+func (w *outputSanitizer) sanitizeKey(rawKey string) (string, bool) {
+	safe := redactOutputText(rawKey, w.sortedSecrets)
+	return safe, safe != rawKey
+}
+
+func assignSanitizedKey(out map[string]any, baseKey string, val any) {
+	if _, exists := out[baseKey]; !exists {
+		out[baseKey] = val
+		return
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s#%d", baseKey, n)
+		if _, exists := out[cand]; !exists {
+			out[cand] = val
+			return
+		}
+	}
+}
+
+func redactStringSlice(values, sortedSecrets []string) []string {
+	if values == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		safe := redactOutputText(v, sortedSecrets)
+		if !seen[safe] {
+			seen[safe] = true
+			out = append(out, safe)
+		}
+	}
+	return out
+}
+
+func (w *outputSanitizer) classifyKey(rawKey, safeKey string, keyRedacted bool) (redact, restrict bool) {
+	trimmed := strings.TrimSpace(rawKey)
+	safeTrimmed := strings.TrimSpace(safeKey)
 	lower := strings.ToLower(trimmed)
 	if w.sensitive[lower] || looksLikeSensitiveParamName(trimmed) {
-		w.masked[trimmed] = true
-		return true, false, trimmed
+		w.masked[safeTrimmed] = true
+		return true, false
+	}
+	if keyRedacted {
+		w.masked[safeTrimmed] = true
 	}
 	if w.restricted[lower] && !w.canReadRestricted {
-		w.restrictedSeen[trimmed] = true
-		return false, true, trimmed
+		w.restrictedSeen[safeTrimmed] = true
+		return false, true
 	}
-	return false, false, trimmed
+	return false, false
 }
 
 func (w *outputSanitizer) sanitizeMap(in map[string]any, depth int) map[string]any {
@@ -1456,14 +1553,20 @@ func (w *outputSanitizer) sanitizeMap(in map[string]any, depth int) map[string]a
 	if depth >= maxOutputRecursionDepth {
 		return map[string]any{"_truncated": "max-depth-exceeded"}
 	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	out := make(map[string]any, len(in))
-	for k, v := range in {
-		if redact, restrict, _ := w.classifyKey(k); redact {
-			out[k] = outputRedactedMarker
+	for _, k := range keys {
+		safeKey, keyRedacted := w.sanitizeKey(k)
+		if redact, restrict := w.classifyKey(k, safeKey, keyRedacted); redact {
+			assignSanitizedKey(out, safeKey, outputRedactedMarker)
 		} else if restrict {
-			out[k] = outputRestrictedMarker
+			assignSanitizedKey(out, safeKey, outputRestrictedMarker)
 		} else {
-			out[k] = w.sanitizeAny(v, depth+1)
+			assignSanitizedKey(out, safeKey, w.sanitizeAny(in[k], depth+1))
 		}
 	}
 	return out
@@ -1533,16 +1636,25 @@ func (w *outputSanitizer) sanitizeReflect(rv reflect.Value, depth int) any {
 		}
 		w.visiting[key] = true
 		defer delete(w.visiting, key)
-		out := make(map[string]any, rv.Len())
+		type reflectMapEntry struct {
+			key string
+			val reflect.Value
+		}
+		entries := make([]reflectMapEntry, 0, rv.Len())
 		iter := rv.MapRange()
 		for iter.Next() {
-			mk := fmt.Sprint(iter.Key().Interface())
-			if redact, restrict, _ := w.classifyKey(mk); redact {
-				out[mk] = outputRedactedMarker
+			entries = append(entries, reflectMapEntry{key: fmt.Sprint(iter.Key().Interface()), val: iter.Value()})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+		out := make(map[string]any, len(entries))
+		for _, entry := range entries {
+			safeKey, keyRedacted := w.sanitizeKey(entry.key)
+			if redact, restrict := w.classifyKey(entry.key, safeKey, keyRedacted); redact {
+				assignSanitizedKey(out, safeKey, outputRedactedMarker)
 			} else if restrict {
-				out[mk] = outputRestrictedMarker
+				assignSanitizedKey(out, safeKey, outputRestrictedMarker)
 			} else {
-				out[mk] = w.sanitizeAny(iter.Value().Interface(), depth+1)
+				assignSanitizedKey(out, safeKey, w.sanitizeAny(entry.val.Interface(), depth+1))
 			}
 		}
 		return out
@@ -1575,21 +1687,22 @@ func (w *outputSanitizer) sanitizeReflect(rv reflect.Value, depth int) any {
 			if fieldName == "-" {
 				continue
 			}
-			if r1, x1, _ := w.classifyKey(sf.Name); r1 {
-				out[fieldName] = outputRedactedMarker
+			safeField, fieldRedacted := w.sanitizeKey(fieldName)
+			if r1, x1 := w.classifyKey(sf.Name, safeField, fieldRedacted); r1 {
+				assignSanitizedKey(out, safeField, outputRedactedMarker)
 				continue
 			} else if x1 {
-				out[fieldName] = outputRestrictedMarker
+				assignSanitizedKey(out, safeField, outputRestrictedMarker)
 				continue
 			}
-			if r2, x2, _ := w.classifyKey(fieldName); r2 {
-				out[fieldName] = outputRedactedMarker
+			if r2, x2 := w.classifyKey(fieldName, safeField, fieldRedacted); r2 {
+				assignSanitizedKey(out, safeField, outputRedactedMarker)
 				continue
 			} else if x2 {
-				out[fieldName] = outputRestrictedMarker
+				assignSanitizedKey(out, safeField, outputRestrictedMarker)
 				continue
 			}
-			out[fieldName] = w.sanitizeAny(rv.Field(i).Interface(), depth+1)
+			assignSanitizedKey(out, safeField, w.sanitizeAny(rv.Field(i).Interface(), depth+1))
 		}
 		return out
 	default:
@@ -1686,6 +1799,13 @@ func isAllowedTechnicalOutcomeClaim(claim string) bool {
 	default:
 		return false
 	}
+}
+
+// isReadOnlyGovernResultRef permits reading a distinct related Govern Result reference per CAP-STD-005 §9.
+// Mutable, non-Govern, or promotion-directive kinds remain strictly rejected.
+func isReadOnlyGovernResultRef(kind, owner string, readOnly bool) bool {
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(kind)), "-", "_")
+	return readOnly && strings.EqualFold(strings.TrimSpace(owner), "govern") && (norm == "result" || norm == "govern_result")
 }
 
 func isForbiddenArtifactKind(kind string) bool {
