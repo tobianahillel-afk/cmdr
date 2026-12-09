@@ -3,8 +3,8 @@
   "status": "measured",
   "reason": "Measured runtime security evidence anchored to main commit ac791d30 (PR #243) and bound to watched_tree_digest for CAP-STD-005 (E10-STD-005A-OUTPUT) tool_output.go addition (PR #244)",
   "source_commit": "ac791d3053ad5dce03c302a6aa756faf7873f043",
-  "watched_tree_digest": "sha256:1320da1912c3a3615cd562945f26d47ee9b6d2be67fe7ab101456ecb2242de71",
-  "global_coverage_percent": 91.97800113787218,
+  "watched_tree_digest": "sha256:bf6a7a771f08286bbd3ef078a9570311431f5150977ac8cec71cfba946c4aeea",
+  "global_coverage_percent": 91.9674149853178,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

@@ -4,7 +4,7 @@
   "result": "VERIFIED",
   "implementation_commit": "e995d3d0d9ea3ec929bdb8726e5cab05e9536f77",
   "final_validated_head": "e995d3d0d9ea3ec929bdb8726e5cab05e9536f77",
-  "runtime_tree_digest": "sha256:7163dfcb9e95d68181ec7dd0b76d5665d7054a30911011fbbf07e9208a367d98",
+  "runtime_tree_digest": "sha256:846bc55a802dff84a2f3eede1c0d162eee4aeba1ba45e80c60d4f42b3d4a523f",
   "pull_request": 244,
   "evidence": {
     "push_run": 48379933965,
@@ -15,14 +15,14 @@
     "runtime_files": 8,
     "runtime_dependencies": 0,
     "cross_boundary_edges": 0,
-    "global_coverage_percent": 91.04,
+    "global_coverage_percent": 91.01,
     "sast_findings": 0,
     "sca_actionable_findings": 0
   },
   "invariants": [
     "CAP-STD-005 ledger claim represents VERIFIED_BOUNDED runtime implementation evidence (in-memory studio-catalog ToolOutputContract), not full product delivery",
     "Squash-pending anchor e995d3d0d9ea3ec929bdb8726e5cab05e9536f77 bound cryptographically via runtime_tree_digest across product-runtime/studio-catalog; exact post-squash SHA and PR #244 CI run IDs will be backfilled after merge",
-    "Measured coverage: product-runtime/studio-catalog package 91.04% (3403/3738), tool_output.go 92.44% (783/847), global measured runtime 91.98%",
+    "Measured coverage: product-runtime/studio-catalog package 91.01% (3412/3749), tool_output.go 92.31% (792/858), global measured runtime 91.97%",
     "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
     "Technical tool output never auto-promotes to Govern Result, Investigate Evidence/Finding, or Command Incident (auto_promoted=false, qualification_status=technical-only-unqualified enforced in value-receiver MarshalJSON/String/GoString)",
     "Exact pinned Tool version, non-empty call provenance correlation_id, UTC timestamps, and canonical SHA-256 output_digest are mandatory",

@@ -1479,6 +1479,11 @@ func (w *outputSanitizer) sanitizeAny(v any, depth int) any {
 	switch tv := v.(type) {
 	case string:
 		return redactOutputText(tv, w.sortedSecrets)
+	case []byte:
+		if tv == nil {
+			return nil
+		}
+		return redactOutputText(string(tv), w.sortedSecrets)
 	case SecretReference:
 		tv.Mask()
 		return tv
@@ -1658,7 +1663,7 @@ func computeCanonicalOutputDigest(state ToolExecutionState, structured map[strin
 
 func isForbiddenPromotionKey(key string) bool {
 	for _, split := range []bool{false, true} {
-		norm := normalizeAgentScanField(key, split)
+		norm := strings.Trim(normalizeAgentScanField(key, split), "_")
 		switch norm {
 		case "auto_promote", "auto_promote_to", "auto_promoted",
 			"allow_auto_promotion", "auto_promotion_target",
@@ -1777,9 +1782,20 @@ func isTruthyClaimReflect(rv reflect.Value) bool {
 	if !rv.IsValid() {
 		return false
 	}
-	for rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer {
+	seen := make(map[deepCopyVisitKey]bool)
+	for steps := 0; rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer; steps++ {
+		if steps >= maxOutputRecursionDepth {
+			return true
+		}
 		if rv.IsNil() {
 			return false
+		}
+		if rv.Kind() == reflect.Pointer {
+			key := deepCopyVisitKey{ptr: rv.Pointer(), typ: rv.Type()}
+			if seen[key] {
+				return true
+			}
+			seen[key] = true
 		}
 		rv = rv.Elem()
 	}

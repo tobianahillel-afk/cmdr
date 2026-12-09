@@ -609,4 +609,47 @@ func TestCAPSTD005_Adversarial_L2Round1Regressions(t *testing.T) {
 	if _, e := svc.InspectToolOutputContract(ctx, &reader, "tenant-alpha", "tool-dns-lookup", "corr-drift"); e == nil || e.HTTPStatus != 404 {
 		t.Fatalf("P2-5 regression: InspectToolOutputContract did not return 404 on ToolStore version drift: %v", e)
 	}
+
+	// R2-P1: self-referential pointer cycle under forbidden promotion key fails closed without looping infinitely.
+	type loopPtr *loopPtr
+	var cyc loopPtr
+	cyc = &cyc
+	inlC := sampleOutputContract("tenant-alpha", "env-dev")
+	if _, e := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"ok"}, "auto_promote": cyc},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-loop"),
+	}, &inlC); e == nil || e.Code != ErrorCodeAutoPromotionForbidden {
+		t.Fatalf("R2-P1 regression: cyclic pointer under auto_promote did not fail closed: %v", e)
+	}
+	// R2-P2: trailing whitespace/punctuation on forbidden promotion key must still be blocked.
+	for _, k := range []string{"auto_promote ", "create_govern_result.", "createGovernResult-"} {
+		if _, e := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"ok"}, k: true},
+			Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-trail"),
+		}, &inlC); e == nil || e.Code != ErrorCodeAutoPromotionForbidden {
+			t.Fatalf("R2-P2 regression: trailing-separator promotion key %q bypassed guard: %v", k, e)
+		}
+	}
+	// R2-P3-1 & R2-P3-4: []byte secret payload scrubbed; ExplainToolError rejects env and version mismatch on contract catalog.
+	bOut, bErr := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"ok"}, "blob": []byte("password=SYNTH_BYTES_PW")},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-bytes"),
+	}, &inlC)
+	if bErr != nil {
+		t.Fatalf("[]byte eval failed: %v", bErr)
+	}
+	if rawB, _ := json.Marshal(*bOut); strings.Contains(string(rawB), "SYNTH_BYTES_PW") {
+		t.Fatalf("R2-P3-1 regression: []byte secret leaked: %s", string(rawB))
+	}
+	for _, mismatch := range []ToolOutputContract{
+		{ToolID: "tool-dns-lookup", ToolVersion: "9.9.9", TenantID: "tenant-alpha", EnvironmentID: "env-dev", ErrorCatalog: []ErrorContractDefinition{{Code: "DNS_TIMEOUT", Category: "wrong-ver"}}},
+		{ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-alpha", EnvironmentID: "env-prod", ErrorCatalog: []ErrorContractDefinition{{Code: "DNS_TIMEOUT", Category: "wrong-env"}}},
+	} {
+		if mExp, mErr := svc.ExplainToolError(ctx, &reader, "tenant-alpha", &ToolExecutionOutcome{
+			ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+			State: ToolExecStateFailed, Error: &ExecutionError{Code: "DNS_TIMEOUT"}, Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-mm"),
+		}, &mismatch); mErr != nil || mExp.CatalogMatched {
+			t.Fatalf("R2-P3-4 regression: mismatched contract catalog matched: err=%v exp=%+v", mErr, mExp)
+		}
+	}
 }
