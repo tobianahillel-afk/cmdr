@@ -4926,5 +4926,34 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Bounded CAP-STD-005 (E10-STD-005A-OUTPUT) tool output contract, 8 execution states, evaluatedOutcomeStamp provenance binding, secret value/key redaction, CAP-STD-005 §9 read-only Govern Result refs, 4 Codex threads fixed, and PR #243 reconciliation."
+  },
+  {
+    "pr_number": 245,
+    "title": "fix(investigate): harden CAP-INV-002 and CAP-INV-004 bounded runtime validation (#245)",
+    "head_branch": "fix/inv-002-004-bounded-hardening",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Hardens CAP-INV-002 (product-runtime/event-search: ValidateStrict, wildcard rejection across tenant/environment/source inputs and allowlists, dialect-neutral ValidateQueryStructure scanning untrimmed runes to reject leading/trailing \\v/\\f/U+0085, fail-closed OperationAuthorizer interface port with NewAuthorizedOrchestrator and *Authorized lifecycle entrypoints, nil/zero-value Orchestrator receiver guards, QueryText propagation, and BackendResult.EnvironmentRef mismatch rejection; 94.26% module / 96.6% root) and CAP-INV-004 (product-runtime/event-inspection: ProjectStrict, AuthorizedEnvironments, Event.EnvironmentRef, wildcard rejection across projection and PreparePivot, UTC RFC3339Nano normalization for OccurredAt/IngestedAt preserving clock skew; 100.00%), adds hardening_test.go suites, pins exact L2-approved 5-file event-search and 6-file event-inspection Git blob SHA-1 follow-up sets plus fail-closed negative test in tools/cmdr-dev, adds squash-pending runtime_tree_digest handling in tests/e2e/tier1_features/f06_handoff_evidence_test.go, refreshes runtime-security-evidence.json (92.16%), and reconciles PR #244; 4/4 CI workflows passed including macOS, 0 review threads, independent read-only L2 Round 3 L2_APPROVE at e2ce7b98ce86bf5e9e18362f70aff8efa501667d, squash-merged without --admin at commit 733cf28051ff6ca431de778bf30b4755d6aab4bd.",
+    "commit": "733cf28051ff6ca431de778bf30b4755d6aab4bd",
+    "files_introduced": [
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/event-inspection/hardening_test.go",
+      "product-runtime/event-inspection/pivot.go",
+      "product-runtime/event-inspection/projection.go",
+      "product-runtime/event-inspection/types.go",
+      "product-runtime/event-search/hardening_test.go",
+      "product-runtime/event-search/search_job.go",
+      "product-runtime/event-search/validator.go",
+      "tests/e2e/tier1_features/f06_handoff_evidence_test.go",
+      "tools/cmdr-dev/event_inspection_e2e.go",
+      "tools/cmdr-dev/event_inspection_followup_test.go",
+      "tools/cmdr-dev/event_search_e2e.go",
+      "work/lots/E10-INV-002G/HANDOFF.json",
+      "work/lots/E10-INV-004E/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Bounded CAP-INV-002 structural query pre-validator and fail-closed OperationAuthorizer port, CAP-INV-004 environment and UTC timestamp hardening, pinned cmdr-dev E2E follow-up blob verification, and PR #244 reconciliation."
   }
 ]

@@ -19,7 +19,7 @@
   "execution": {
     "active_work_unit": "",
     "preferred_next_unit": "",
-    "selection_rule": "CAP-STD-005 (E10-STD-005A-OUTPUT) implemented in product-runtime/studio-catalog/tool_output.go and reconciled to ACCEPTED (PR #243 reconciled at ac791d3053ad5dce03c302a6aa756faf7873f043). Work graph holds 206 units (199 ACCEPTED, 6 DECOMPOSED, 1 IN_PROGRESS E10-SCALE-007, 0 READY, 0 PLANNED) and 9 ledgered VERIFIED_BOUNDED capabilities across 7 distinct runtime boundaries. Under multi-dimensional-v1, top-scored next planned specification candidate is CAP-STD-015."
+    "selection_rule": "Post-audit conformance remediation complete across PR #241 (CAP-STD-003, 5f345069), PR #242 (CAP-STD-004, e995d3d0), PR #243 (ledger run-ID uniqueness and conformance matrix, ac791d30), PR #244 (CAP-STD-005 / E10-STD-005A-OUTPUT, 71185235f85d8550b0bd8f035ecff99f1fb544ef), and PR #245 (CAP-INV-002 / CAP-INV-004 bounded hardening, 733cf28051ff6ca431de778bf30b4755d6aab4bd); all 9 ledgered HANDOFF.json entries are settled to exact main SHAs with zero temporary runtime_tree_digest fields. Work graph holds 206 units (199 ACCEPTED, 6 DECOMPOSED, 1 IN_PROGRESS E10-SCALE-007, 0 READY, 0 PLANNED) and 9 ledgered VERIFIED_BOUNDED capabilities across 7 distinct runtime boundaries (498 specified). Under multi-dimensional-v1, top-scored next planned specification candidate is CAP-STD-015."
   },
   "reconciliation": {
     "required_on_resume": true,

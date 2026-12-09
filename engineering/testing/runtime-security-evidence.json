@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Refreshed against main commit 71185235 (PR #244) for CAP-INV-002 (event-search) and CAP-INV-004 (event-inspection) bounded runtime hardening (PR #245).",
-  "source_commit": "71185235f85d8550b0bd8f035ecff99f1fb544ef",
+  "reason": "Settled source_commit to main commit 733cf280 (PR #245, CAP-INV-002/CAP-INV-004 bounded runtime hardening); watched runtime tree unchanged in final backfill PR #246.",
+  "source_commit": "733cf28051ff6ca431de778bf30b4755d6aab4bd",
   "watched_tree_digest": "sha256:d685cf3fea762178e110126a04997801817fde705d6b9762b8cbee598c062514",
   "global_coverage_percent": 92.1557719054242,
   "scopes": [

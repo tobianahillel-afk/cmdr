@@ -3,12 +3,11 @@
   "work_unit": "E10-INV-002G",
   "result": "VERIFIED",
   "implementation_commit": "85fd15e49967d65994075089b81b6f6a662dba6e",
-  "final_validated_head": "635985530600be49108eaf513635a2c8662c3f7e",
-  "runtime_tree_digest": "sha256:340430730e837eb9338c144dcf2c27d6d471cd0041f846dff943c48757fd76c4",
-  "pull_request": 36,
+  "final_validated_head": "733cf28051ff6ca431de778bf30b4755d6aab4bd",
+  "pull_request": 245,
   "evidence": {
-    "push_run": 36132724120,
-    "pull_request_run": 36132727798,
+    "push_run": 48407960925,
+    "pull_request_run": 48403291845,
     "contract": "EVENT-SEARCH-EXECUTABLE-CONTRACT-V1",
     "fixtures": 14,
     "negative_fixtures": 11,
@@ -20,10 +19,13 @@
     "sca_actionable_findings": 0
   },
   "invariants": [
-    "CAP-INV-002 ledger claim represents verified bounded runtime implementation evidence, not full product-capability completion",
-    "Product Spec remains read-only",
+    "CAP-INV-002 ledger claim represents VERIFIED_BOUNDED runtime implementation evidence, not full product-capability completion",
+    "Settled to exact post-squash main commit 733cf28051ff6ca431de778bf30b4755d6aab4bd (PR #245 bounded conformance hardening, independent read-only L2 Round 3 L2_APPROVE at e2ce7b98ce86bf5e9e18362f70aff8efa501667d; pull_request kernel=48403291845, full-kernel=48403291999, inspection-host=48403291818, coexist=48403291787; push kernel=48407960925), retiring legacy PR #36 run IDs 36132724120/36132727798",
+    "PR #245 adds ValidateStrict, wildcard scope rejection across tenant/environment/source inputs and allowlists, dialect-neutral structural syntax pre-validation ValidateQueryStructure (untrimmed edge control-rune rejection), fail-closed OperationAuthorizer interface port (NewAuthorizedOrchestrator and *Authorized lifecycle methods with suppressed raw error text), nil/zero-value Orchestrator receiver guards, QueryText provenance propagation, and BackendResult.EnvironmentRef mismatch rejection (2 additional top-level Go test suites in hardening_test.go; module coverage 94.26%, 460/488, root package 96.6%)",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 remains read-only (0 bytes diff)",
     "OPEN-013 remains unresolved and Case-link mutation remains excluded",
-    "final query dialect, search/index/storage/provider and production Search SLO remain unselected",
+    "final query dialect, telemetry search/index/storage/provider, external IAM/PDP backend, and production Search SLO remain unselected and NON LIVRÉ",
+    "historical E10-INV-002C-PERF evidence (e020da86445af74edbe5253ed16f14a4309a9c1d) remains immutable; tools/cmdr-dev/event_search_e2e.go pins the reviewed 5-file PR #245 delta with RuntimeUnchangedSincePerf=false",
     "event-search-runtime has zero external runtime dependencies and zero unauthorized cross-boundary edges",
     "frontend E2E evidence is verified separately and does not widen the backend ledger root"
   ],
