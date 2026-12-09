@@ -395,3 +395,89 @@ func TestVerifyRuntimeClaimGitEvidenceWithDigest(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateLedgerRunIDUniqueness(t *testing.T) {
+	headA := strings.Repeat("a", 40)
+	headB := strings.Repeat("b", 40)
+	// Same final_validated_head sharing CI run IDs (e.g. co-located Studio capabilities) is permitted.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-004A-INPUT", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-INV-002G", finalHead: headB, pushRun: 200, pullRequestRun: 201},
+	}); err != nil {
+		t.Fatalf("expected co-located same-head and distinct-head claims to pass, got: %v", err)
+	}
+	// Identical push_run and pull_request_run fails closed.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headA, pushRun: 100, pullRequestRun: 100},
+	}); err == nil {
+		t.Fatal("expected identical push_run and pull_request_run to fail")
+	}
+	// Reused push_run across distinct validated heads fails closed.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-INV-002G", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headB, pushRun: 100, pullRequestRun: 201},
+	}); err == nil {
+		t.Fatal("expected reused push_run across distinct heads to fail")
+	}
+	// Reused pull_request_run across distinct validated heads fails closed.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-INV-002G", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headB, pushRun: 200, pullRequestRun: 101},
+	}); err == nil {
+		t.Fatal("expected reused pull_request_run across distinct heads to fail")
+	}
+	// Cross-role collision between push_run and pull_request_run fails closed in both directions and on same head.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-INV-002G", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headB, pushRun: 101, pullRequestRun: 202},
+	}); err == nil {
+		t.Fatal("expected push_run colliding with pull_request_run to fail")
+	}
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-INV-002G", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headB, pushRun: 200, pullRequestRun: 100},
+	}); err == nil {
+		t.Fatal("expected pull_request_run colliding with push_run to fail")
+	}
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-004A-INPUT", finalHead: headA, pushRun: 101, pullRequestRun: 100},
+	}); err == nil {
+		t.Fatal("expected same-head swapped push_run/pull_request_run to fail")
+	}
+	// Shared anchor head with identical runtime_tree_digest passes, while differing runtime_tree_digest fails closed (P2 #1).
+	digA := "sha256:" + strings.Repeat("1", 64)
+	digB := "sha256:" + strings.Repeat("2", 64)
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headA, runtimeTreeDigest: digA, pushRun: 300, pullRequestRun: 301},
+		{workUnit: "E10-STD-004A-INPUT", finalHead: headA, runtimeTreeDigest: digA, pushRun: 300, pullRequestRun: 301},
+	}); err != nil {
+		t.Fatalf("expected co-located same-head identical runtime_tree_digest to pass, got: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		b    ledgerRunClaim
+	}{
+		{"settled_vs_digest_push", ledgerRunClaim{workUnit: "E10-INV-002G", finalHead: headA, runtimeTreeDigest: digA, pushRun: 100, pullRequestRun: 201}},
+		{"settled_vs_digest_pr", ledgerRunClaim{workUnit: "E10-INV-002G", finalHead: headA, runtimeTreeDigest: digA, pushRun: 200, pullRequestRun: 101}},
+		{"distinct_digests_same_head", ledgerRunClaim{workUnit: "E10-INV-002G", finalHead: headA, runtimeTreeDigest: digB, pushRun: 300, pullRequestRun: 301}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := ledgerRunClaim{workUnit: "E10-STD-003A-TOOL", finalHead: headA, pushRun: 100, pullRequestRun: 101}
+			if tc.name == "distinct_digests_same_head" {
+				base = ledgerRunClaim{workUnit: "E10-STD-003A-TOOL", finalHead: headA, runtimeTreeDigest: digA, pushRun: 300, pullRequestRun: 301}
+			}
+			if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{base, tc.b}); err == nil {
+				t.Fatalf("expected %s to fail closed", tc.name)
+			}
+		})
+	}
+	// Standalone guard against non-positive run IDs or empty finalHead.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{{workUnit: "X", finalHead: headA, pushRun: -1, pullRequestRun: 2}}); err == nil {
+		t.Fatal("expected negative push_run to fail")
+	}
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{{workUnit: "X", finalHead: "", pushRun: 1, pullRequestRun: 2}}); err == nil {
+		t.Fatal("expected empty finalHead to fail")
+	}
+}
