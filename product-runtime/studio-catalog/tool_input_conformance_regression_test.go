@@ -778,3 +778,298 @@ func TestCAPSTD004_EdgeCases_AliasCloneCoercionAndOptionalSecretDefaults(t *test
 		t.Fatalf("expected cross-scope-blocked when authoritative secret env differs from bound ref env, got err=%v out=%+v", err, mOut)
 	}
 }
+
+func TestCAPSTD004_L2Hardening_AllSecurityFindings(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemoryToolStore()
+	_ = store.Put(ctx, &ToolDefinition{
+		ID: "tool-dev-sec", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		Name: "Dev Secret Tool", Purpose: "p", FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{SemVer: "1.0.0"},
+		InputContract: &ToolInputContract{
+			ToolID: "tool-dev-sec", ToolVersion: "1.0.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+			Parameters: []InputParameterDefinition{
+				{Name: "api_key", FunctionalType: FunctionalTypeSecretRef, Required: true, SecretRefPolicy: &SecretRefPolicy{AllowedSecretTypes: []string{"api-key"}}},
+			},
+		},
+	})
+
+	// P1 #1: contract.EnvironmentID propagated to verifySecretAuthority; blank res.EnvironmentID rejected; AuthorizedEnvironments checked on res.EnvironmentID.
+	var seenCallerEnv string
+	blankEnvSvc := NewDefaultToolInputServiceWithAuthorizer(store, stubSecretAuthorizer{
+		fn: func(_ context.Context, req SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) {
+			seenCallerEnv = req.CallerEnvironmentID
+			return SecretReferenceCheckResult{Exists: true, Authorized: true, TenantID: "tenant-alpha", EnvironmentID: "", SecretType: "api-key"}, nil
+		},
+	})
+	unscopedAuth := NewAuthContext("u1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
+	outBlank, err := blankEnvSvc.ValidateInputBindings(ctx, &unscopedAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "env-dev", "api-key")}},
+	})
+	if err != nil || seenCallerEnv != "env-dev" || outBlank.Valid || outBlank.State != ValidationStateCrossScopeBlocked || outBlank.InvocationReady {
+		t.Fatalf("P1 #1 regression: callerEnv=%q err=%v out=%+v", seenCallerEnv, err, outBlank)
+	}
+	// Blank res.EnvironmentID on unscoped contract when sec.EnvironmentID is set fails closed.
+	_ = store.Put(ctx, &ToolDefinition{
+		ID: "tool-unscoped-sec", TenantID: "tenant-alpha",
+		Name: "Unscoped Sec", Purpose: "p", FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{SemVer: "1.0.0"},
+		InputContract: &ToolInputContract{
+			ToolID: "tool-unscoped-sec", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+			Parameters: []InputParameterDefinition{{Name: "k", FunctionalType: FunctionalTypeSecretRef, Required: true}},
+		},
+	})
+	if out2, _ := blankEnvSvc.ValidateInputBindings(ctx, &unscopedAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-unscoped-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{{ParameterName: "k", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "env-dev", "api-key")}},
+	}); out2.Valid || out2.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("expected blank res.EnvironmentID rejected when sec.EnvironmentID set, got %+v", out2)
+	}
+
+	// P1 #2: AuthorizedEnvironments enforced when adopting contract env AND when caller+contract unscoped; mixed envs rejected.
+	devOnlyAuth := NewAuthContext("u1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
+	devOnlyAuth.AuthorizedEnvironments = []string{"env-dev"}
+	prodContract := &ToolInputContract{
+		ToolID: "tool-prod", ToolVersion: "1.0.0", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+		Parameters: []InputParameterDefinition{{Name: "x", FunctionalType: FunctionalTypeString, Required: true}},
+	}
+	if out := DeterministicValidateInputBindings(prodContract, []InputBinding{{ParameterName: "x", SourceType: BindingSourceLiteral, Value: "ok"}}, ScopeFromAuth(&devOnlyAuth), "c-p2a"); out.Valid || out.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("P1 #2 regression: adopted prod contract bypassed AuthorizedEnvironments: %+v", out)
+	}
+	mixContract := &ToolInputContract{
+		ToolID: "tool-mix", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+		Parameters: []InputParameterDefinition{
+			{Name: "s", FunctionalType: FunctionalTypeSecretRef, Required: true},
+			{Name: "e", FunctionalType: FunctionalTypeEntityRef, Required: true},
+			{Name: "q", FunctionalType: FunctionalTypeQueryAssetRef, Required: false, EntityScope: &EntityScope{ExpectedTenant: "tenant-alpha", ExpectedEnvironment: "env-dev", TargetKind: "query"}},
+		},
+	}
+	mixOut := DeterministicValidateInputBindings(mixContract, []InputBinding{
+		{ParameterName: "s", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("s1", "tenant-alpha", "env-dev", "bearer")},
+		{ParameterName: "e", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "e1", Kind: "host", TenantID: "tenant-alpha", EnvironmentID: "env-prod"}},
+	}, CallerScopeContext{TenantID: "tenant-alpha"}, "c-p2b")
+	if mixOut.Valid || mixOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("P1 #2 regression: mixed dev/prod refs allowed: %+v", mixOut)
+	}
+	// Missing ref env when AuthorizedEnvironments configured fails closed; unauthorized ref env fails closed.
+	unenvOut := DeterministicValidateInputBindings(mixContract, []InputBinding{
+		{ParameterName: "s", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("s1", "tenant-alpha", "", "bearer")},
+		{ParameterName: "e", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "e1", Kind: "host", TenantID: "tenant-alpha", EnvironmentID: "env-prod"}},
+	}, ScopeFromAuth(&devOnlyAuth), "c-p2c")
+	if unenvOut.Valid || unenvOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("P1 #2 regression: missing/unauthorized ref env allowed with AuthorizedEnvironments: %+v", unenvOut)
+	}
+	// Optional default env tags checked in unscoped inference.
+	defMix := &ToolInputContract{
+		ToolID: "tool-def-mix", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+		Parameters: []InputParameterDefinition{
+			{Name: "ds", FunctionalType: FunctionalTypeSecretRef, DefaultValue: NewSecretReference("s", "tenant-alpha", "env-dev", "bearer")},
+			{Name: "de", FunctionalType: FunctionalTypeEntityRef, DefaultValue: EntityReference{RefID: "e", Kind: "host", TenantID: "tenant-alpha", EnvironmentID: "env-prod"}},
+			{Name: "dq", FunctionalType: FunctionalTypeQueryAssetRef, DefaultValue: &QueryAssetReference{AssetID: "q", TenantID: "tenant-alpha", EnvironmentID: "env-staging"}},
+		},
+	}
+	if dmOut := DeterministicValidateInputBindings(defMix, nil, CallerScopeContext{TenantID: "tenant-alpha"}, "c-p2d"); dmOut.Valid || dmOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("expected conflicting default ref environments blocked, got %+v", dmOut)
+	}
+	// Valid unscoped env-pinned reference preserves EnvironmentID on ValidatedBinding.
+	singleEnvOut := DeterministicValidateInputBindings(&ToolInputContract{
+		ToolID: "tool-single-env", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+		Parameters: []InputParameterDefinition{{Name: "q", FunctionalType: FunctionalTypeQueryAssetRef, Required: true}},
+	}, []InputBinding{{ParameterName: "q", SourceType: BindingSourceAssetRef, QueryAssetRef: &QueryAssetReference{AssetID: "q-1", TenantID: "tenant-alpha", EnvironmentID: "env-dev"}}}, CallerScopeContext{TenantID: "tenant-alpha"}, "c-p2e")
+	if !singleEnvOut.Valid || singleEnvOut.ValidatedBindings[0].EnvironmentID != "env-dev" {
+		t.Fatalf("expected preserved EnvironmentID='env-dev', got %+v", singleEnvOut)
+	}
+
+	// P1 #3: Confused-deputy single-payload exclusivity across all 4 binding families.
+	cdContract := &ToolInputContract{
+		ToolID: "tool-cd", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+		Parameters: []InputParameterDefinition{
+			{Name: "q", FunctionalType: FunctionalTypeQueryAssetRef},
+			{Name: "lit", FunctionalType: FunctionalTypeString},
+			{Name: "ent", FunctionalType: FunctionalTypeEntityRef},
+			{Name: "sec", FunctionalType: FunctionalTypeSecretRef},
+		},
+	}
+	cdOut := DeterministicValidateInputBindings(cdContract, []InputBinding{
+		{ParameterName: "q", SourceType: BindingSourceAssetRef, QueryAssetRef: &QueryAssetReference{AssetID: "ok-q", TenantID: "tenant-alpha"}, EntityRef: &EntityReference{RefID: "evil-q", TenantID: "tenant-victim"}},
+		{ParameterName: "lit", SourceType: BindingSourceLiteral, Value: "safe", EntityRef: &EntityReference{RefID: "evil-lit", TenantID: "tenant-victim"}},
+		{ParameterName: "ent", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "ok-e", Kind: "host", TenantID: "tenant-alpha"}, QueryAssetRef: &QueryAssetReference{AssetID: "evil-e", TenantID: "tenant-victim"}},
+		{ParameterName: "sec", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("s1", "tenant-alpha", "", "bearer"), EntityRef: &EntityReference{RefID: "evil-s", TenantID: "tenant-victim"}},
+	}, CallerScopeContext{TenantID: "tenant-alpha"}, "c-cd")
+	if cdOut.Valid || len(cdOut.Issues) < 4 {
+		t.Fatalf("P1 #3 regression: confused-deputy smuggling not rejected on all 4 params: %+v", cdOut)
+	}
+
+	// P1 #4: No outbound probe on draft-preview or failed deterministic binding; no res.EnvironmentID echo; collapsed !Exists / !Authorized message.
+	probeCalls := 0
+	oracleSvc := NewDefaultToolInputServiceWithAuthorizer(store, stubSecretAuthorizer{
+		fn: func(_ context.Context, req SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) {
+			probeCalls++
+			if req.RefID == "sec-wrong-env" {
+				return SecretReferenceCheckResult{Exists: false, Authorized: false, TenantID: "tenant-alpha", EnvironmentID: "SECRET_ENV_NAME_PROD_99", SecretType: "ssh"}, nil
+			}
+			if req.RefID == "sec-missing" {
+				return SecretReferenceCheckResult{Exists: false, Authorized: true, TenantID: "tenant-alpha", EnvironmentID: "env-dev"}, nil
+			}
+			return SecretReferenceCheckResult{Exists: true, Authorized: false, TenantID: "tenant-alpha", EnvironmentID: "env-dev"}, nil
+		},
+	})
+	devAuth := unscopedAuth.WithEnvironment("env-dev")
+	inlineSec, _ := store.Get(ctx, "tenant-alpha", "tool-dev-sec")
+	_, _ = oracleSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0", Contract: inlineSec.InputContract,
+		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-x", "tenant-alpha", "env-dev", "api-key")}},
+	})
+	_, _ = oracleSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-x", "tenant-victim", "env-prod", "api-key")}},
+	})
+	if probeCalls != 0 {
+		t.Fatalf("P1 #4 regression: expected 0 outbound secret probes for draft-preview and deterministically cross-scope inputs, got %d", probeCalls)
+	}
+	envLeakOut, _ := oracleSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-wrong-env", "tenant-alpha", "env-dev", "api-key")}},
+	})
+	if raw, _ := json.Marshal(envLeakOut); strings.Contains(string(raw), "SECRET_ENV_NAME_PROD_99") || len(envLeakOut.Issues) != 1 {
+		t.Fatalf("P1 #4 regression: leaked authoritative environment or multiple oracle issues: %s", string(raw))
+	}
+	missOut, _ := oracleSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-missing", "tenant-alpha", "env-dev", "api-key")}},
+	})
+	denyOut, _ := oracleSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-denied", "tenant-alpha", "env-dev", "api-key")}},
+	})
+	if missOut.Issues[0].Message != denyOut.Issues[0].Message {
+		t.Fatalf("P1 #4 regression: distinct messages for missing (%q) vs unauthorized (%q)", missOut.Issues[0].Message, denyOut.Issues[0].Message)
+	}
+
+	// P1 #5: InputBinding.IsSensitive masks both error messages and ValidatedBinding.MaskedValue.
+	callerSecret := "SYNTHETIC_CALLER_SENSITIVE_999"
+	sensOut := DeterministicValidateInputBindings(&ToolInputContract{
+		ToolID: "tool-sens", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+		Parameters: []InputParameterDefinition{
+			{Name: "opaque_code", FunctionalType: FunctionalTypeString, AllowedValues: []any{"allowed"}},
+			{Name: "opaque_ok", FunctionalType: FunctionalTypeString},
+		},
+	}, []InputBinding{
+		{ParameterName: "opaque_code", SourceType: BindingSourceLiteral, Value: callerSecret, IsSensitive: true},
+		{ParameterName: "opaque_ok", SourceType: BindingSourceLiteral, Value: callerSecret, IsSensitive: true},
+	}, CallerScopeContext{TenantID: "tenant-alpha"}, "c-sens")
+	if raw, _ := json.Marshal(sensOut); strings.Contains(string(raw), callerSecret) {
+		t.Fatalf("P1 #5 regression: InputBinding.IsSensitive leaked raw value: %s", string(raw))
+	}
+
+	// P1 #6: InspectToolInputContract wildcard/auth-env/alias-secret masking; ValidateInputBindings cross-env 404 before version check; SemVer drift rejected.
+	_ = store.Put(ctx, &ToolDefinition{
+		ID: "tool-prod-alias", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+		Name: "Prod Alias", Purpose: "p", FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{SemVer: "9.9.9"},
+		InputContract: &ToolInputContract{
+			ToolID: "tool-prod-alias", ToolVersion: "9.9.9", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+			Parameters: []InputParameterDefinition{{Name: "cred", FunctionalType: FunctionalType("secret_ref"), DefaultValue: "RAW_DEFAULT_LEAK"}},
+		},
+	})
+	_ = store.Put(ctx, &ToolDefinition{
+		ID: "tool-env-drift", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+		Name: "Env Drift", Purpose: "p", FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{SemVer: "1.0.0"},
+		InputContract: &ToolInputContract{ToolID: "tool-env-drift", ToolVersion: "2.0.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev"},
+	})
+	wildEnvAuth := unscopedAuth.WithEnvironment("*")
+	if _, err := blankEnvSvc.InspectToolInputContract(ctx, &wildEnvAuth, "tenant-alpha", "tool-prod-alias"); err == nil {
+		t.Fatal("expected wildcard env rejected in InspectToolInputContract")
+	}
+	unauthProd := unscopedAuth.WithEnvironment("env-prod", "env-dev")
+	if _, err := blankEnvSvc.InspectToolInputContract(ctx, &unauthProd, "tenant-alpha", "tool-prod-alias"); err == nil {
+		t.Fatal("expected unauthorized active env rejected in InspectToolInputContract")
+	}
+	if _, err := blankEnvSvc.InspectToolInputContract(ctx, &devOnlyAuth, "tenant-alpha", "tool-prod-alias"); err == nil {
+		t.Fatal("expected prod tool hidden from dev-only AuthorizedEnvironments caller")
+	}
+	prodAuth := unscopedAuth.WithEnvironment("env-prod")
+	inspected, err := blankEnvSvc.InspectToolInputContract(ctx, &prodAuth, "tenant-alpha", "tool-prod-alias")
+	if err != nil || inspected.Parameters[0].DefaultValue != "***" {
+		t.Fatalf("P2 #8 regression: alias 'secret_ref' default not masked: err=%v val=%v", err, inspected.Parameters[0].DefaultValue)
+	}
+	_, crossVerErr := blankEnvSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-prod-alias", ToolVersion: "0.0.1",
+	})
+	if envErr, ok := crossVerErr.(*ErrorEnvelope); !ok || envErr.HTTPStatus != 404 || strings.Contains(envErr.Message, "9.9.9") {
+		t.Fatalf("P1 #6 regression: cross-env version probe did not return uniform 404: %v", crossVerErr)
+	}
+	if _, err := blankEnvSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-env-drift", ToolVersion: "2.0.0",
+	}); err == nil {
+		t.Fatal("P1 #6 regression: parent/embedded environment & version drift must fail")
+	}
+	// SuggestInputMapping hides cross-env tool.
+	if sug, err := blankEnvSvc.SuggestInputMapping(ctx, &devAuth, &SuggestInputMappingRequest{TenantRef: "tenant-alpha", ToolID: "tool-prod-alias", AvailableFields: []string{"cred"}}); err != nil || len(sug.Suggestions) != 0 {
+		t.Fatalf("P1 #6 regression: SuggestInputMapping exposed cross-env tool: sug=%+v err=%v", sug, err)
+	}
+
+	// P2 #7: deepCopyReflect preserves distinct sub-slice lengths sharing backing element 0.
+	base := []string{"public", "internal", "secret"}
+	subCopied := deepCopyValue([][]string{base[:1], base[:3]}).([][]string)
+	if len(subCopied[0]) != 1 || len(subCopied[1]) != 3 {
+		t.Fatalf("P2 #7 regression: sub-slice lengths corrupted: %d, %d", len(subCopied[0]), len(subCopied[1]))
+	}
+	revCopied := deepCopyValue([][]string{base[:3], base[:1]}).([][]string)
+	if len(revCopied[0]) != 3 || len(revCopied[1]) != 1 {
+		t.Fatalf("P2 #7 regression: reversed sub-slice lengths over-exposed: %d, %d", len(revCopied[0]), len(revCopied[1]))
+	}
+
+	// P2 #8: Value-receiver MarshalJSON/String on PrepareCorrectedBindingsResponse and SecretReference.
+	secJSON, _ := json.Marshal(SecretReference{RefID: "s", Owner: "evil", MaskedValue: "RAW_SECRET_JSON", IsMasked: false})
+	if strings.Contains(string(secJSON), "RAW_SECRET_JSON") || !strings.Contains(string(secJSON), `"Settings"`) {
+		t.Fatalf("P2 #8 regression: SecretReference.MarshalJSON failed: %s", string(secJSON))
+	}
+	valResp := PrepareCorrectedBindingsResponse{
+		DraftBindings: []InputBinding{{ParameterName: "my-api-key", SourceType: BindingSourceLiteral, Value: "RAW_VAL_RESP"}},
+	}
+	if b, _ := json.Marshal(valResp); strings.Contains(string(b), "RAW_VAL_RESP") || strings.Contains(fmt.Sprintf("%v", valResp), "RAW_VAL_RESP") || strings.Contains(valResp.GoString(), "RAW_VAL_RESP") {
+		t.Fatal("P2 #8 regression: value-receiver sanitization bypassed on PrepareCorrectedBindingsResponse")
+	}
+
+	// P2 #9: EntityScope enforced on query-asset-ref; empty binding cross-scope/stale fields rejected.
+	qScopeContract := &ToolInputContract{
+		ToolID: "tool-qscope", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+		Parameters: []InputParameterDefinition{
+			{Name: "q", FunctionalType: FunctionalTypeQueryAssetRef, EntityScope: &EntityScope{ExpectedTenant: "tenant-alpha", ExpectedEnvironment: "env-dev", TargetKind: "saved-query"}},
+			{Name: "opt", FunctionalType: FunctionalTypeSecretRef, Required: false},
+		},
+	}
+	qScopeOut := DeterministicValidateInputBindings(qScopeContract, []InputBinding{
+		{ParameterName: "q", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "q1", Kind: "wrong-kind", TenantID: "tenant-bravo", EnvironmentID: "env-prod"}},
+		{ParameterName: "opt", SourceType: BindingSourceSecretRef, TenantID: "*", EnvironmentID: "env-prod", SecretRef: &SecretReference{RefID: "  ", TenantID: "tenant-victim", EnvironmentID: "env-prod", IsStale: true}},
+	}, CallerScopeContext{TenantID: "tenant-alpha", AuthorizedTenants: []string{"tenant-alpha", "tenant-bravo"}}, "c-qscope")
+	if qScopeOut.Valid || qScopeOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("P2 #9 regression: query-asset-ref EntityScope or empty binding scope bypassed: %+v", qScopeOut)
+	}
+
+	// P3 #10 & #11: wildcard auth.TenantID, typed-nil SecretReferenceAuthorizer, info severity ignored, float64(1<<63) rejected.
+	wildActive := NewAuthContext("u", "*", []string{"*", "tenant-alpha"}, PermStudioLibraryRead)
+	if envErr := ValidateTenantScope(wildActive, "tenant-alpha", "c-wa"); envErr == nil || envErr.Code != ErrorCodeWildcardTenant {
+		t.Fatalf("P3 #11 regression: wildcard active tenant accepted: %v", envErr)
+	}
+	var typedNilAuth *stubSecretAuthorizer
+	typedNilSvc := NewDefaultToolInputServiceWithAuthorizer(store, typedNilAuth)
+	if tnOut, tnErr := typedNilSvc.ValidateInputBindings(ctx, &devAuth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "env-dev", "api-key")}},
+	}); tnErr != nil || tnOut.Valid || tnOut.State != ValidationStateRestrictedInput {
+		t.Fatalf("P3 #11 regression: typed-nil SecretReferenceAuthorizer did not fail closed: err=%v out=%+v", tnErr, tnOut)
+	}
+	if _, ok := toInt64(float64(1 << 63)); ok {
+		t.Fatal("P3 #11 regression: float64(1<<63) overflow accepted by toInt64")
+	}
+	if _, ok := toInt64(float32(1 << 63)); ok {
+		t.Fatal("P3 #11 regression: float32(1<<63) overflow accepted by toInt64")
+	}
+	if got := determineWorstState([]InputValidationIssue{{Severity: "info", State: ValidationStateCrossScopeBlocked}, {Severity: "error", State: ValidationStateMissingInput}}); got != ValidationStateMissingInput {
+		t.Fatalf("P3 #10 regression: info issue affected determineWorstState: got %q", got)
+	}
+}

@@ -196,6 +196,15 @@ func ValidateTenantScope(auth AuthContext, tenantRef string, correlationID strin
 			false,
 		)
 	}
+	if isWildcardScopeSelector(activeTenant) {
+		return NewError(
+			ErrorCodeWildcardTenant,
+			"Wildcard active tenant selector is strictly forbidden",
+			correlationID,
+			400,
+			false,
+		)
+	}
 
 	// If ATS is present, active tenant must be in the ATS
 	if len(auth.AuthorizedTenantSet) > 0 {
