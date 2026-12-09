@@ -4894,5 +4894,37 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Ledger cross-state CI run-ID uniqueness validator, exact post-squash STD-003/004 HANDOFF backfill, honest conformance matrix, and PR #240-#242 reconciliation."
+  },
+  {
+    "pr_number": 244,
+    "title": "feat(studio-catalog): implement CAP-STD-005 (E10-STD-005A-OUTPUT) tool output contract (#244)",
+    "head_branch": "feat/cap-std-005-tool-output-contract",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Implements bounded CAP-STD-005 (E10-STD-005A-OUTPUT) tool output, result, and error contract in product-runtime/studio-catalog/tool_output.go (8 canonical states, immutable per-(tenant,tool,version) store, SHA-256 output digest and pinned provenance, deterministic AI-free error explanation, strict non-promotion and Class 2 read-only consumer links, reflection-based secret value/map-key/metadata redaction, immutable evaluatedOutcomeStamp, and CAP-STD-005 §9 read-only Govern Result reference authorization), adds unit and adversarial tests (studio-catalog 91.19%, tool_output.go 92.95%), addresses all 4 Codex review threads, advances ledger to 9 verified bounded capabilities, updates E10-STD-005A-OUTPUT manifest allowed_paths, aligns E2E roadmap tests, and reconciles PR #243; independent read-only L2 Round 4 L2_APPROVE at a3af324dc77c87a070f7780cbf5876e4cf3d83c7, squash-merged without --admin at commit 71185235f85d8550b0bd8f035ecff99f1fb544ef.",
+    "commit": "71185235f85d8550b0bd8f035ecff99f1fb544ef",
+    "files_introduced": [
+      "engineering/implementation/CONFORMANCE-MATRIX.md",
+      "engineering/implementation/ledger.json",
+      "engineering/implementation/roadmap-cap-std-005.md",
+      "engineering/state/current.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/studio-catalog/tool_output.go",
+      "product-runtime/studio-catalog/tool_output_adversarial_challenge_test.go",
+      "product-runtime/studio-catalog/tool_output_test.go",
+      "tests/e2e/tier1_features/f15_roadmap_alignment_test.go",
+      "tests/e2e/tier2_boundaries/f15_roadmap_alignment_boundary_test.go",
+      "tests/e2e/tier3_pairwise/pr_traceability_test.go",
+      "tests/e2e/tier4_workflows/w5_clean_slate_governance_lifecycle_test.go",
+      "work/graph.json",
+      "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+      "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
+      "work/lots/E10-STD-005A-OUTPUT/HANDOFF.json",
+      "work/lots/E10-STD-005A-OUTPUT/manifest.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Bounded CAP-STD-005 (E10-STD-005A-OUTPUT) tool output contract, 8 execution states, evaluatedOutcomeStamp provenance binding, secret value/key redaction, CAP-STD-005 §9 read-only Govern Result refs, 4 Codex threads fixed, and PR #243 reconciliation."
   }
 ]

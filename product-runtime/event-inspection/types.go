@@ -11,8 +11,12 @@ const (
 	ErrorWildcardTenant              ErrorCode = "wildcard-tenant"
 	ErrorCrossTenant                 ErrorCode = "cross-tenant"
 	ErrorMissingEnvironment          ErrorCode = "missing-environment"
+	ErrorWildcardEnvironment         ErrorCode = "wildcard-environment"
+	ErrorUnauthorizedEnvironment     ErrorCode = "unauthorized-environment"
 	ErrorMissingEventRef             ErrorCode = "missing-event-ref"
 	ErrorEventTenantMismatch         ErrorCode = "event-tenant-mismatch"
+	ErrorEventEnvironmentMismatch    ErrorCode = "event-environment-mismatch"
+	ErrorInvalidTimestamp            ErrorCode = "invalid-timestamp"
 	ErrorPermissionDenied            ErrorCode = "permission-denied"
 	ErrorInvalidAccessDecision       ErrorCode = "invalid-access-decision"
 	ErrorProjectionDenied            ErrorCode = "projection-denied"
@@ -74,6 +78,9 @@ type ProjectionEnrichment struct {
 type Event struct {
 	Ref                 string
 	TenantRef           string
+	EnvironmentRef      string
+	OccurredAt          string
+	IngestedAt          string
 	State               EventState
 	Source              SourceMetadata
 	Parser              ParserMetadata
@@ -87,21 +94,25 @@ type Event struct {
 }
 
 type Input struct {
-	TenantRef              string
-	AuthorizedTenants      []string
-	EnvironmentRef         string
-	Permissions            []string
-	RawAccessDecision      AccessDecision
-	RenderedAccessDecision AccessDecision
-	CorrelationID          string
-	MutationRequested      string
-	Event                  Event
+	TenantRef               string
+	AuthorizedTenants       []string
+	EnvironmentRef          string
+	AuthorizedEnvironments  []string
+	RequireEventEnvironment bool
+	Permissions             []string
+	RawAccessDecision       AccessDecision
+	RenderedAccessDecision  AccessDecision
+	CorrelationID           string
+	MutationRequested       string
+	Event                   Event
 }
 
 type Projection struct {
 	TenantRef           string
 	EnvironmentRef      string
 	EventRef            string
+	OccurredAt          string
+	IngestedAt          string
 	CorrelationID       string
 	State               EventState
 	Source              SourceMetadata
@@ -122,7 +133,6 @@ type Result struct {
 	Projection    *Projection
 }
 
-
 const PivotTargetCapability = "CAP-INV-002"
 
 type PivotSelection struct {
@@ -141,11 +151,11 @@ type PivotTimeRange struct {
 }
 
 type PivotReturnContext struct {
-	TenantRef     string
+	TenantRef      string
 	EnvironmentRef string
-	EventRef      string
-	CorrelationID string
-	Origin        string
+	EventRef       string
+	CorrelationID  string
+	Origin         string
 }
 
 type PivotDraft struct {

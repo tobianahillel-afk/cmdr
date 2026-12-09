@@ -39,7 +39,7 @@ func PreparePivot(projection *Projection, selection PivotSelection) PivotResult 
 	endText := end.UTC().Format(time.RFC3339Nano)
 	draft := &PivotDraft{
 		TargetCapability: PivotTargetCapability,
-		TenantRef: projection.TenantRef, EnvironmentRef: projection.EnvironmentRef,
+		TenantRef:        projection.TenantRef, EnvironmentRef: projection.EnvironmentRef,
 		EventRef: projection.EventRef, CorrelationID: projection.CorrelationID,
 		Field: selection.Field, Value: selection.Value, FieldOrigin: fieldOrigin,
 		SourceRef: projection.Source.SourceRef, DataSourceRef: projection.Source.DataSourceRef,
@@ -56,13 +56,19 @@ func PreparePivot(projection *Projection, selection PivotSelection) PivotResult 
 }
 
 func validPivotProjectionIdentity(projection *Projection) bool {
-	return projection != nil &&
-		validOpaqueReference(projection.TenantRef) &&
-		projection.TenantRef != "*" &&
-		validOpaqueReference(projection.EnvironmentRef) &&
-		validOpaqueReference(projection.EventRef) &&
-		validOpaqueReference(projection.CorrelationID) &&
-		validOpaqueReference(projection.Source.SourceRef)
+	if projection == nil ||
+		!validOpaqueReference(projection.TenantRef) ||
+		isWildcardScope(projection.TenantRef) ||
+		!validOpaqueReference(projection.EnvironmentRef) ||
+		isWildcardScope(projection.EnvironmentRef) ||
+		!validOpaqueReference(projection.EventRef) ||
+		!validOpaqueReference(projection.CorrelationID) ||
+		!validOpaqueReference(projection.Source.SourceRef) {
+		return false
+	}
+	_, okOccurred := parseOptionalTimestamp(projection.OccurredAt)
+	_, okIngested := parseOptionalTimestamp(projection.IngestedAt)
+	return okOccurred && okIngested
 }
 
 func validPivotValue(value string) bool {
