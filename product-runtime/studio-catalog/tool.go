@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // TenantRef represents a tenant identifier string under tenant-scope-contract.md.
@@ -147,20 +148,71 @@ func validateRuntimeAvailabilityStatus(status RuntimeAvailabilityStatus) (Runtim
 	normalized.HealthStatus = strings.ToLower(strings.TrimSpace(status.HealthStatus))
 	normalized.AuthoritativeSource = strings.TrimSpace(status.AuthoritativeSource)
 	normalized.EvidenceRef = strings.TrimSpace(status.EvidenceRef)
+	if !normalized.CheckedAt.IsZero() {
+		normalized.CheckedAt = normalized.CheckedAt.UTC()
+	}
 	switch normalized.HealthStatus {
 	case "available", "unavailable", "partial", "stale", "degraded", "unverified", "unknown":
 	default:
 		return RuntimeAvailabilityStatus{}, fmt.Errorf("invalid runtime availability health_status %q", status.HealthStatus)
 	}
-	if normalized.IsAvailable {
-		if normalized.HealthStatus != "available" {
-			return RuntimeAvailabilityStatus{}, fmt.Errorf("runtime availability cannot set is_available=true when health_status is %q", normalized.HealthStatus)
-		}
-		if normalized.CheckedAt.IsZero() {
-			return RuntimeAvailabilityStatus{}, fmt.Errorf("runtime availability with is_available=true requires a non-zero checked_at timestamp")
-		}
+	if normalized.IsAvailable && normalized.HealthStatus != "available" {
+		return RuntimeAvailabilityStatus{}, fmt.Errorf("runtime availability cannot set is_available=true when health_status is %q", normalized.HealthStatus)
+	}
+	if normalized.HealthStatus == "available" && (!normalized.IsAvailable || normalized.CheckedAt.IsZero()) {
+		return RuntimeAvailabilityStatus{}, fmt.Errorf("runtime availability with health_status='available' requires is_available=true and a non-zero checked_at timestamp")
 	}
 	return normalized, nil
+}
+
+func normalizeProviderRefs(refs []ProviderReference) ([]ProviderReference, error) {
+	cloned := cloneProviderRefs(refs)
+	for i := range cloned {
+		av := cloned[i].Availability
+		if !av.IsAvailable && strings.TrimSpace(av.HealthStatus) == "" && av.CheckedAt.IsZero() &&
+			strings.TrimSpace(av.Message) == "" && strings.TrimSpace(av.AuthoritativeSource) == "" && strings.TrimSpace(av.EvidenceRef) == "" {
+			cloned[i].Availability = unverifiedRuntimeAvailability()
+			continue
+		}
+		norm, err := validateRuntimeAvailabilityStatus(av)
+		if err != nil {
+			return nil, fmt.Errorf("provider_refs[%d].availability: %w", i, err)
+		}
+		cloned[i].Availability = norm
+	}
+	return cloned, nil
+}
+
+func normalizeAgentScanText(parts []string, splitCamel bool) string {
+	var b strings.Builder
+	var prev rune
+	lastUnderscore := true
+	writeSep := func() {
+		if !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	for _, part := range parts {
+		writeSep()
+		prev = 0
+		for _, r := range part {
+			if unicode.Is(unicode.Cf, r) {
+				continue
+			}
+			if splitCamel && unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+				writeSep()
+			}
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				b.WriteRune(unicode.ToLower(r))
+				lastUnderscore = false
+			} else {
+				writeSep()
+			}
+			prev = r
+		}
+	}
+	return b.String()
 }
 
 func unverifiedRuntimeAvailability() RuntimeAvailabilityStatus {
@@ -528,10 +580,13 @@ func (s *InMemoryToolStore) Get(ctx context.Context, tenantID, toolID string) (*
 	return t.Clone(), nil
 }
 
-// Create atomically inserts a new tool definition, rejecting overwrites of any existing tool in the tenant.
+// Create atomically inserts a new tool definition, rejecting blank keys or overwrites of any existing tool in the tenant.
 func (s *InMemoryToolStore) Create(ctx context.Context, tool *ToolDefinition) error {
 	if tool == nil {
 		return fmt.Errorf("tool cannot be nil")
+	}
+	if strings.TrimSpace(tool.TenantID) == "" || strings.TrimSpace(tool.ID) == "" {
+		return fmt.Errorf("tool tenant_id and id cannot be blank")
 	}
 	key := toolKey(tool.TenantID, tool.ID)
 	s.mu.Lock()
@@ -544,8 +599,11 @@ func (s *InMemoryToolStore) Create(ctx context.Context, tool *ToolDefinition) er
 }
 
 // UpdateDraft atomically loads a mutable draft tool, applies mutate on a deep clone, and commits on success.
-// Non-draft or immutable tools fail closed with ErrImmutableAssetMutation.
+// Non-draft or immutable tools fail closed with ErrImmutableAssetMutation, and callbacks cannot rebind TenantID or ID.
 func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(toolID) == "" {
+		return nil, fmt.Errorf("tenant_id and tool_id cannot be blank")
+	}
 	if mutate == nil {
 		return nil, fmt.Errorf("mutate callback cannot be nil")
 	}
@@ -563,12 +621,21 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 	if err := mutate(candidate); err != nil {
 		return nil, err
 	}
+	if candidate.TenantID != existing.TenantID || candidate.ID != existing.ID {
+		return nil, fmt.Errorf("cannot rebind tool identity from (%q,%q) to (%q,%q)", existing.TenantID, existing.ID, candidate.TenantID, candidate.ID)
+	}
+	if candidate.FunctionalState != ToolStateDraft {
+		candidate.Version.IsImmutable = true
+	}
 	s.tools[key] = candidate.Clone()
 	return candidate.Clone(), nil
 }
 
 // UpdateRuntimeAvailability atomically updates only the decoupled runtime availability projection without mutating contract fields.
 func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(toolID) == "" {
+		return fmt.Errorf("tenant_id and tool_id cannot be blank")
+	}
 	normalized, err := validateRuntimeAvailabilityStatus(status)
 	if err != nil {
 		return err
@@ -585,10 +652,13 @@ func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenan
 }
 
 // Put inserts a new tool definition or replaces an existing mutable draft.
-// Attempting to overwrite an existing non-draft or immutable tool definition returns ErrImmutableAssetMutation.
+// Attempting to store blank keys or overwrite an existing non-draft or immutable tool definition fails closed.
 func (s *InMemoryToolStore) Put(ctx context.Context, tool *ToolDefinition) error {
 	if tool == nil {
 		return fmt.Errorf("tool cannot be nil")
+	}
+	if strings.TrimSpace(tool.TenantID) == "" || strings.TrimSpace(tool.ID) == "" {
+		return fmt.Errorf("tool tenant_id and id cannot be blank")
 	}
 	key := toolKey(tool.TenantID, tool.ID)
 	s.mu.Lock()
@@ -600,21 +670,26 @@ func (s *InMemoryToolStore) Put(ctx context.Context, tool *ToolDefinition) error
 	return nil
 }
 
-// Delete removes a tool by tenant and tool ID.
+// Delete removes a mutable draft tool by tenant and tool ID.
+// Non-draft or immutable tools fail closed with ErrImmutableAssetMutation so immutability cannot be bypassed via delete-and-recreate.
 func (s *InMemoryToolStore) Delete(ctx context.Context, tenantID, toolID string) error {
+	key := toolKey(tenantID, toolID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.tools, toolKey(tenantID, toolID))
+	if existing, exists := s.tools[key]; exists && (existing.FunctionalState != ToolStateDraft || existing.Version.IsImmutable) {
+		return ErrImmutableAssetMutation
+	}
+	delete(s.tools, key)
 	return nil
 }
 
-// List returns all tools for a tenant.
+// List returns all tools for a tenant, requiring both map key and stored entity tenant to match.
 func (s *InMemoryToolStore) List(ctx context.Context, tenantID string) ([]*ToolDefinition, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var list []*ToolDefinition
-	for _, t := range s.tools {
-		if t.TenantID == tenantID {
+	for k, t := range s.tools {
+		if k.tenantID == tenantID && t.TenantID == tenantID {
 			list = append(list, t.Clone())
 		}
 	}
@@ -638,7 +713,7 @@ type ToolService interface {
 	UpdateDraftTool(ctx context.Context, auth *AuthContext, req *UpdateDraftToolRequest) (*ToolDefinition, error)
 
 	// Operational Decoupled Runtime Health Updates
-	SetRuntimeAvailability(ctx context.Context, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error
+	SetRuntimeAvailability(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error
 
 	// REQ-PROD-006: Permanent Execution Blocking (all return 400 execution-blocked)
 	Invoke(ctx context.Context, auth *AuthContext, toolID string, payload any) error
@@ -755,19 +830,22 @@ func (s *DefaultToolService) ValidateToolContract(ctx context.Context, auth *Aut
 	}
 
 	// 3. Resolve target tool definition
+	tenantRef := strings.TrimSpace(req.TenantRef)
 	var target *ToolDefinition
 	if req.Tool != nil {
 		target = req.Tool.Clone()
-		if target.TenantID == "" {
-			target.TenantID = req.TenantRef
+		if strings.TrimSpace(target.TenantID) == "" {
+			target.TenantID = tenantRef
+		} else if strings.TrimSpace(target.TenantID) != tenantRef {
+			return nil, NewAssetNotFoundError(target.ID, tenantRef, corrID)
 		}
 	} else if strings.TrimSpace(req.ToolID) != "" {
-		existing, err := s.store.Get(ctx, req.TenantRef, strings.TrimSpace(req.ToolID))
+		existing, err := s.store.Get(ctx, tenantRef, strings.TrimSpace(req.ToolID))
 		if err != nil {
 			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to lookup tool: %v", err), corrID, 500, true)
 		}
 		if existing == nil {
-			return nil, NewAssetNotFoundError(req.ToolID, req.TenantRef, corrID)
+			return nil, NewAssetNotFoundError(req.ToolID, tenantRef, corrID)
 		}
 		target = existing
 	} else {
@@ -797,6 +875,34 @@ func DeterministicValidateToolContract(tool *ToolDefinition, correlationID strin
 		"CHK-SIDE-EFFECTS-PROFILE",
 		"CHK-DEPENDENCY-INTEGRITY",
 		"CHK-DECOUPLED-RUNTIME",
+	}
+
+	if tool == nil {
+		return &ValidationResult{
+			Valid: false,
+			Issues: []ValidationIssue{{
+				Field:    "tool",
+				Code:     "nil-tool",
+				Severity: "error",
+				Message:  "Tool definition cannot be nil",
+			}},
+			CompletenessScore:      0,
+			CheckedRules:           checkedRules,
+			NonAgentConfirmed:      false,
+			DeterministicValidated: true,
+			DecoupledRuntimeStatus: "unverified",
+			CorrelationID:          correlationID,
+			ValidatedAt:            time.Now().UTC(),
+		}
+	}
+
+	if tool.FunctionalState != "" && !tool.FunctionalState.IsValid() {
+		issues = append(issues, ValidationIssue{
+			Field:    "functional_state",
+			Code:     "invalid-functional-state",
+			Severity: "error",
+			Message:  fmt.Sprintf("Invalid functional state %q under CAP-STD-003 §14", tool.FunctionalState),
+		})
 	}
 
 	totalChecks := 10
@@ -848,16 +954,45 @@ func DeterministicValidateToolContract(tool *ToolDefinition, correlationID strin
 	}
 
 	// 3. CHK-OPERATIONS-SCOPE
-	hasOperations := len(tool.SupportedOperations) > 0 || len(tool.Operations) > 0
-	if hasOperations {
-		passedChecks++
-	} else {
+	opsValid := true
+	validOpCount := 0
+	for i, opName := range tool.SupportedOperations {
+		if strings.TrimSpace(opName) == "" {
+			issues = append(issues, ValidationIssue{
+				Field:    fmt.Sprintf("supported_operations[%d]", i),
+				Code:     "unsupported-operation",
+				Severity: "error",
+				Message:  "Supported operation name cannot be blank or whitespace",
+			})
+			opsValid = false
+			continue
+		}
+		validOpCount++
+	}
+	for i, op := range tool.Operations {
+		if strings.TrimSpace(op.OperationID) == "" || strings.TrimSpace(op.Name) == "" {
+			issues = append(issues, ValidationIssue{
+				Field:    fmt.Sprintf("operations[%d]", i),
+				Code:     "unsupported-operation",
+				Severity: "error",
+				Message:  "Operation must declare non-blank operation_id and name",
+			})
+			opsValid = false
+			continue
+		}
+		validOpCount++
+	}
+	if validOpCount == 0 {
 		issues = append(issues, ValidationIssue{
 			Field:    "supported_operations",
 			Code:     "unsupported-operation",
 			Severity: "error",
-			Message:  "Tool must declare at least one supported operation",
+			Message:  "Tool must declare at least one non-blank supported operation",
 		})
+		opsValid = false
+	}
+	if opsValid {
+		passedChecks++
 	}
 
 	// 4. CHK-PARAMETERS-TYPING
@@ -909,22 +1044,37 @@ func DeterministicValidateToolContract(tool *ToolDefinition, correlationID strin
 	}
 	forbiddenAgentKeywords := []string{
 		"planning_loop", "autonomous_loop", "agent_team", "goal_prompt",
-		"agent_role", "loop_autonomy", "subagent_spawn", "self_direct",
+		"agent_role", "loop_autonomy", "subagent_spawn", "sub_agent_spawn", "self_direct",
 	}
 
 	var textParts []string
-	textParts = append(textParts, tool.Name, tool.DisplayName, tool.Description, tool.Purpose)
+	textParts = append(textParts, tool.ID, tool.Name, tool.DisplayName, tool.Description, tool.Purpose, tool.SideEffects.Description)
 	textParts = append(textParts, tool.Limitations...)
 	textParts = append(textParts, tool.SupportedOperations...)
+	appendParams := func(params []Parameter) {
+		for _, param := range params {
+			textParts = append(textParts, param.Name, param.Description)
+			if param.DefaultValue != nil {
+				textParts = append(textParts, fmt.Sprint(param.DefaultValue))
+			}
+		}
+	}
+	appendParams(tool.Parameters)
+	appendParams(tool.OutputParameters)
 	for _, op := range tool.Operations {
-		textParts = append(textParts, op.OperationID, op.Name, op.Description)
-		for _, param := range op.Parameters {
+		textParts = append(textParts, op.OperationID, op.Name, op.Description, op.SideEffectContext.Description)
+		appendParams(op.Parameters)
+		appendParams(op.OutputParameters)
+	}
+	if tool.InputContract != nil {
+		for _, param := range tool.InputContract.Parameters {
 			textParts = append(textParts, param.Name, param.Description)
 		}
 	}
-	combinedText := strings.ToLower(strings.Join(textParts, " "))
+	combinedFolded := normalizeAgentScanText(textParts, false)
+	combinedCamel := normalizeAgentScanText(textParts, true)
 	for _, kw := range forbiddenAgentKeywords {
-		if strings.Contains(combinedText, kw) {
+		if strings.Contains(combinedFolded, kw) || strings.Contains(combinedCamel, kw) {
 			issues = append(issues, ValidationIssue{
 				Field:    "anti_agent_boundary",
 				Code:     "anti-agent-boundary-violation",
@@ -1082,7 +1232,7 @@ func DeterministicValidateToolContract(tool *ToolDefinition, correlationID strin
 // -------------------------------------------------------------------------
 
 // CreateDraftTool creates a new mutable Tool functional definition in state 'draft'.
-// - Governed by perm.studio.library.read or perm.studio.builder.read.
+// - Governed by perm.studio.artifact.manage (via CanManageAssetKind).
 // - Rejects cross-tenant mutation with 403 cross-tenant-mutation-forbidden.
 // - Normalizes missing/blank owner to 'owner unknown' (REQ-OBJ-009).
 // - Enforces initial functional state strictly as 'draft'.
@@ -1095,14 +1245,16 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 	}
 
 	// 1. Validate tenant scoping
-	if errEnv := ValidateTenantScope(ac, req.TenantRef, corrID); errEnv != nil {
+	tenantRef := strings.TrimSpace(req.TenantRef)
+	if errEnv := ValidateTenantScope(ac, tenantRef, corrID); errEnv != nil {
 		return nil, errEnv
 	}
 
 	// Cross-tenant mutation is strictly forbidden even in MSSP mode
-	if ac.TenantID != "" && req.TenantRef != ac.TenantID {
+	callerTenant := strings.TrimSpace(ac.TenantID)
+	if callerTenant != "" && tenantRef != callerTenant {
 		return nil, NewError(ErrorCodeCrossTenantMutationForbidden,
-			fmt.Sprintf("Cross-tenant draft creation from %q to %q is strictly forbidden", ac.TenantID, req.TenantRef),
+			fmt.Sprintf("Cross-tenant draft creation from %q to %q is strictly forbidden", callerTenant, tenantRef),
 			corrID, 403, false)
 	}
 
@@ -1180,13 +1332,20 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 	supportedOps := cloneStrings(req.SupportedOperations)
 	if len(supportedOps) == 0 && len(req.Operations) > 0 {
 		for _, op := range req.Operations {
-			supportedOps = append(supportedOps, op.Name)
+			if strings.TrimSpace(op.Name) != "" {
+				supportedOps = append(supportedOps, op.Name)
+			}
 		}
+	}
+
+	providerRefs, err := normalizeProviderRefs(req.ProviderRefs)
+	if err != nil {
+		return nil, NewInvalidMetadataError(err.Error(), corrID)
 	}
 
 	tool := &ToolDefinition{
 		ID:                  toolID,
-		TenantID:            req.TenantRef,
+		TenantID:            tenantRef,
 		EnvironmentID:       strings.TrimSpace(req.EnvironmentID),
 		Name:                name,
 		DisplayName:         displayName,
@@ -1202,7 +1361,7 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 		Parameters:          cloneParameters(req.Parameters),
 		OutputParameters:    cloneParameters(req.OutputParameters),
 		Dependencies:        cloneDependencies(req.Dependencies),
-		ProviderRefs:        cloneProviderRefs(req.ProviderRefs),
+		ProviderRefs:        providerRefs,
 		Consumers:           cloneConsumers(req.Consumers),
 		ActionClass:         req.ActionClass,
 		RiskClassification:  req.RiskClassification,
@@ -1214,7 +1373,7 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 			CreatedAt:       now,
 			UpdatedBy:       actor,
 			UpdatedAt:       now,
-			ProvenanceChain: []string{fmt.Sprintf("draft:%s:%s", req.TenantRef, toolID)},
+			ProvenanceChain: []string{fmt.Sprintf("draft:%s:%s", tenantRef, toolID)},
 		},
 		AuditTrail: audit,
 		CreatedAt:  now,
@@ -1262,14 +1421,16 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 	}
 
 	// 1. Validate tenant scoping
-	if errEnv := ValidateTenantScope(ac, req.TenantRef, corrID); errEnv != nil {
+	tenantRef := strings.TrimSpace(req.TenantRef)
+	if errEnv := ValidateTenantScope(ac, tenantRef, corrID); errEnv != nil {
 		return nil, errEnv
 	}
 
 	// Cross-tenant mutation check
-	if ac.TenantID != "" && req.TenantRef != ac.TenantID {
+	callerTenant := strings.TrimSpace(ac.TenantID)
+	if callerTenant != "" && tenantRef != callerTenant {
 		return nil, NewError(ErrorCodeCrossTenantMutationForbidden,
-			fmt.Sprintf("Cross-tenant draft update from %q to %q is strictly forbidden", ac.TenantID, req.TenantRef),
+			fmt.Sprintf("Cross-tenant draft update from %q to %q is strictly forbidden", callerTenant, tenantRef),
 			corrID, 403, false)
 	}
 
@@ -1284,7 +1445,7 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 		return nil, NewError(ErrorCodeMissingAssetID, "Tool ID is required for update", corrID, 400, false)
 	}
 
-	updated, err := s.store.UpdateDraft(ctx, req.TenantRef, toolID, func(existing *ToolDefinition) error {
+	updated, err := s.store.UpdateDraft(ctx, tenantRef, toolID, func(existing *ToolDefinition) error {
 		// State transition check: 'published' and 'deployed' are forbidden under STD-1, and only canonical exits from draft are allowed.
 		if req.FunctionalState != "" {
 			normState := strings.ToLower(strings.TrimSpace(string(req.FunctionalState)))
@@ -1389,7 +1550,11 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 			changedFields = append(changedFields, "dependencies")
 		}
 		if req.ProviderRefs != nil {
-			existing.ProviderRefs = cloneProviderRefs(req.ProviderRefs)
+			providerRefs, pErr := normalizeProviderRefs(req.ProviderRefs)
+			if pErr != nil {
+				return NewInvalidMetadataError(pErr.Error(), corrID)
+			}
+			existing.ProviderRefs = providerRefs
 			changedFields = append(changedFields, "provider_refs")
 		}
 		if req.Consumers != nil {
@@ -1475,18 +1640,38 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 // -------------------------------------------------------------------------
 
 // SetRuntimeAvailability atomically updates runtime availability status without modifying immutable contract definitions.
-// Contradictory availability projections (e.g., is_available=true with non-available status or zero checked_at) are rejected.
-func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error {
+// Enforces caller authentication, tenant scope isolation (forbidding cross-tenant writes), asset manage authorization,
+// non-blank identifiers, and consistent runtime availability projections.
+func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error {
 	corrID := GenerateCorrelationID()
+	ac := ensureAuth(auth)
+
+	trimmedTenant := strings.TrimSpace(tenantRef)
+	if errEnv := ValidateTenantScope(ac, trimmedTenant, corrID); errEnv != nil {
+		return errEnv
+	}
+	callerTenant := strings.TrimSpace(ac.TenantID)
+	if callerTenant != "" && trimmedTenant != callerTenant {
+		return NewError(ErrorCodeCrossTenantMutationForbidden,
+			fmt.Sprintf("Cross-tenant runtime availability update from %q to %q is strictly forbidden", callerTenant, trimmedTenant),
+			corrID, 403, false)
+	}
+	if !ac.CanManageAssetKind(AssetKindTool) {
+		return NewPermissionDeniedError(PermStudioArtifactManage, corrID)
+	}
+	trimmedToolID := strings.TrimSpace(toolID)
+	if trimmedToolID == "" {
+		return NewError(ErrorCodeMissingAssetID, "Tool ID is required for runtime availability update", corrID, 400, false)
+	}
 	normalized, err := validateRuntimeAvailabilityStatus(status)
 	if err != nil {
 		return NewInvalidMetadataError(err.Error(), corrID)
 	}
-	if err := s.store.UpdateRuntimeAvailability(ctx, tenantRef, toolID, normalized); err != nil {
+	if err := s.store.UpdateRuntimeAvailability(ctx, trimmedTenant, trimmedToolID, normalized); err != nil {
 		if errors.Is(err, ErrAssetNotFound) {
-			return NewAssetNotFoundError(toolID, tenantRef, corrID)
+			return NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
 		}
-		return err
+		return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update runtime availability: %v", err), corrID, 500, true)
 	}
 	return nil
 }

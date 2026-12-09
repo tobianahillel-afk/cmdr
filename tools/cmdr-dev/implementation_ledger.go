@@ -64,6 +64,7 @@ type ImplementationLedgerClaim struct {
 	RuntimeRoot            string  `json:"runtime_root"`
 	ImplementationCommit   string  `json:"implementation_commit"`
 	FinalValidatedHead     string  `json:"final_validated_head"`
+	RuntimeTreeDigest      string  `json:"runtime_tree_digest,omitempty"`
 	SuccessorWorkUnit      string  `json:"successor_work_unit,omitempty"`
 	SuccessorValidatedHead string  `json:"successor_validated_head,omitempty"`
 	CoveragePercent        float64 `json:"coverage_percent"`
@@ -204,6 +205,7 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 			RuntimeBoundary: entry.RuntimeBoundary, RuntimeRoot: entry.RuntimeRoot,
 			ImplementationCommit:   handoff.ImplementationCommit,
 			FinalValidatedHead:     handoff.FinalValidatedHead,
+			RuntimeTreeDigest:      handoff.RuntimeTreeDigest,
 			SuccessorWorkUnit:      successorWorkUnit,
 			SuccessorValidatedHead: successorHead,
 			CoveragePercent:        effectiveLedgerCoverage(handoff.Evidence.GlobalCoveragePercent, successorHandoff),
@@ -228,6 +230,9 @@ func verifyLedgerRuntimeEvidence(root, implementationCommit, originalValidatedHe
 }
 
 func verifyLedgerRuntimeEvidenceWithDigest(root, implementationCommit, originalValidatedHead, latestValidatedHead, runtimeRoot, runtimeTreeDigest string) error {
+	if runtimeTreeDigest != "" && originalValidatedHead != latestValidatedHead {
+		return fmt.Errorf("runtime_tree_digest cannot be combined with successor validated head")
+	}
 	if err := ensureGitAncestor(root, implementationCommit, originalValidatedHead); err != nil {
 		return fmt.Errorf("implementation to original validation ancestry: %w", err)
 	}
@@ -278,11 +283,11 @@ func verifyRuntimeClaimGitEvidenceWithDigest(root, implementationCommit, finalVa
 		if !watchedTreeDigestPattern.MatchString(runtimeTreeDigest) {
 			return fmt.Errorf("runtime_tree_digest must match sha256:<64-hex>")
 		}
-		statusOut, err := exec.Command("git", "-C", root, "status", "--porcelain", "--untracked-files=all", "--", filepath.ToSlash(baseRoot)).Output() // #nosec G204,G702 -- no shell, fixed Git flags and normalized product-runtime path.
+		statusOut, err := exec.Command("git", "--literal-pathspecs", "-C", root, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", filepath.ToSlash(baseRoot)).Output() // #nosec G204,G702 -- no shell, fixed Git flags and normalized product-runtime path.
 		if err != nil {
 			return fmt.Errorf("check working tree status for runtime root %s: %w", baseRoot, err)
 		}
-		if len(bytes.TrimSpace(statusOut)) > 0 {
+		if len(statusOut) > 0 {
 			return fmt.Errorf("runtime root %s changed after validated head %s: uncommitted changes present", baseRoot, finalValidatedHead)
 		}
 		headDigest, err := computeRuntimeRootTreeDigest(root, currentHead, filepath.ToSlash(baseRoot))
@@ -318,28 +323,42 @@ func computeRuntimeRootTreeDigest(root, commit, baseRoot string) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("invalid commit for runtime tree digest: %w", err)
 	}
-	cmd := exec.Command("git", "-C", root, "ls-tree", "-r", "-z", "--full-tree", normalized, "--", filepath.ToSlash(baseRoot)) // #nosec G204,G702 -- fixed git ls-tree with validated full-hex commit and normalized product-runtime root.
+	slashRoot := filepath.ToSlash(baseRoot)
+	cmd := exec.Command("git", "--literal-pathspecs", "-C", root, "ls-tree", "-r", "-z", "--full-tree", normalized, "--", slashRoot) // #nosec G204,G702 -- fixed git ls-tree with validated full-hex commit and normalized product-runtime root.
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("compute runtime tree digest for %s at %s: %w (%s)", baseRoot, normalized, err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("compute runtime tree digest for %s at %s: %w (%s)", slashRoot, normalized, err, strings.TrimSpace(stderr.String()))
 	}
 	rawRecords := bytes.Split(stdout.Bytes(), []byte{0})
 	var records []string
+	prefix := slashRoot + "/"
 	for _, rec := range rawRecords {
 		if len(rec) == 0 {
 			continue
 		}
-		records = append(records, string(rec))
+		line := string(rec)
+		meta, entryPath, ok := strings.Cut(line, "\t")
+		if !ok {
+			return "", fmt.Errorf("compute runtime tree digest for %s at %s: malformed ls-tree record", slashRoot, normalized)
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+			return "", fmt.Errorf("runtime root %s at %s contains non-regular Git entry %q (only ordinary file blobs are permitted)", slashRoot, normalized, entryPath)
+		}
+		if entryPath != slashRoot && !strings.HasPrefix(entryPath, prefix) {
+			return "", fmt.Errorf("runtime root %s at %s returned out-of-scope tree entry %q", slashRoot, normalized, entryPath)
+		}
+		records = append(records, line)
 	}
 	if len(records) == 0 {
-		return "", fmt.Errorf("compute runtime tree digest for %s at %s: no tree entries found", baseRoot, normalized)
+		return "", fmt.Errorf("runtime root %s changed after validated head %s: no tree entries found; fresh runtime evidence is required", slashRoot, normalized)
 	}
 	sort.Strings(records)
 	h := sha256.New()
 	h.Write([]byte("runtime-root:"))
-	h.Write([]byte(filepath.ToSlash(baseRoot)))
+	h.Write([]byte(slashRoot))
 	h.Write([]byte{0})
 	h.Write([]byte("entries"))
 	h.Write([]byte{0})

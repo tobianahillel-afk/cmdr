@@ -363,4 +363,31 @@ func TestVerifyRuntimeClaimGitEvidenceWithDigest(t *testing.T) {
 	if err := verifyRuntimeClaimGitEvidenceWithDigest(root, baseCommit, strings.Repeat("a", 40), runtimeRoot, digestV3); err == nil {
 		t.Fatal("expected nonexistent ancestor to fail closed even with matching digest")
 	}
+	// Combining runtime_tree_digest with a distinct successor validated head fails closed.
+	if err := verifyLedgerRuntimeEvidenceWithDigest(root, baseCommit, baseCommit, v3Commit, runtimeRoot, digestV3); err == nil {
+		t.Fatal("expected runtime_tree_digest combined with successor validated head to fail closed")
+	}
+	// Symlinks (120000) and gitlinks (160000) inside baseRoot fail closed.
+	for _, mode := range []string{"120000", "160000"} {
+		t.Run("reject_mode_"+mode, func(t *testing.T) {
+			sRoot := t.TempDir()
+			runTestGit(t, sRoot, "init")
+			runTestGit(t, sRoot, "config", "user.name", "CMDR Test")
+			runTestGit(t, sRoot, "config", "user.email", "cmdr-test@example.invalid")
+			writeTestFile(t, sRoot, "product-runtime/studio-catalog/tool.go", "package studiocatalog\n")
+			runTestGit(t, sRoot, "add", ".")
+			runTestGit(t, sRoot, "commit", "-m", "base")
+			obj := testGitOutput(t, sRoot, "rev-parse", "HEAD")
+			if mode == "120000" {
+				writeTestFile(t, sRoot, "outside.txt", "escape\n")
+				obj = testGitOutput(t, sRoot, "hash-object", "-w", "outside.txt")
+			}
+			runTestGit(t, sRoot, "update-index", "--add", "--cacheinfo", mode+","+obj+",product-runtime/studio-catalog/escape")
+			runTestGit(t, sRoot, "commit", "-m", "non-regular entry")
+			head := testGitOutput(t, sRoot, "rev-parse", "HEAD")
+			if _, err := computeRuntimeRootTreeDigest(sRoot, head, "product-runtime/studio-catalog"); err == nil || !strings.Contains(err.Error(), "non-regular Git entry") {
+				t.Fatalf("expected mode %s to be rejected, got: %v", mode, err)
+			}
+		})
+	}
 }

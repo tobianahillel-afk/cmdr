@@ -113,15 +113,36 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 		{HealthStatus: ""},
 		{HealthStatus: "bogus"},
 		{IsAvailable: true, HealthStatus: "unavailable", CheckedAt: now},
-		{IsAvailable: true, HealthStatus: "available"}, // missing CheckedAt
+		{IsAvailable: true, HealthStatus: "available"},  // missing CheckedAt
+		{IsAvailable: false, HealthStatus: "available"}, // reverse contradictory without timestamp
+		{IsAvailable: false, HealthStatus: "available", CheckedAt: now},
 	}
 	for _, st := range invalidStatuses {
-		if err := svc.SetRuntimeAvailability(ctx, "tenant-alpha", "tool-rt-update", st); err == nil {
+		if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "tool-rt-update", st); err == nil {
 			t.Fatalf("expected SetRuntimeAvailability to reject %+v", st)
 		}
 	}
 
-	if err := svc.SetRuntimeAvailability(ctx, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{
+	// Auth, tenant scope, cross-tenant write, permission, and blank ID checks on SetRuntimeAvailability.
+	unauth := NewAuthContext("reader-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
+	if err := svc.SetRuntimeAvailability(ctx, &unauth, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+		t.Fatal("expected SetRuntimeAvailability without manage perm to fail")
+	}
+	mssp := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha", "tenant-bravo"}, PermStudioArtifactManage)
+	if err := svc.SetRuntimeAvailability(ctx, &mssp, "tenant-bravo", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+		t.Fatal("expected cross-tenant SetRuntimeAvailability to fail")
+	}
+	if err := svc.SetRuntimeAvailability(ctx, &auth, "*", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+		t.Fatal("expected wildcard tenant SetRuntimeAvailability to fail")
+	}
+	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "   ", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+		t.Fatal("expected blank toolID SetRuntimeAvailability to fail")
+	}
+	if err := svc.SetRuntimeAvailability(ctx, nil, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+		t.Fatal("expected nil auth SetRuntimeAvailability to fail")
+	}
+
+	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{
 		IsAvailable:         true,
 		HealthStatus:        "available",
 		CheckedAt:           now,
@@ -130,7 +151,7 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 	}); err != nil {
 		t.Fatalf("expected valid authoritative availability report to succeed: %v", err)
 	}
-	if err := svc.SetRuntimeAvailability(ctx, "tenant-alpha", "missing-tool", RuntimeAvailabilityStatus{
+	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "missing-tool", RuntimeAvailabilityStatus{
 		IsAvailable:  false,
 		HealthStatus: "unavailable",
 	}); err == nil {
@@ -331,7 +352,7 @@ func TestCAPSTD003_C_StateTransition_ValidationAndImmutabilityAndConcurrency(t *
 
 	// SetRuntimeAvailability continues to work on immutable tools without altering contract fields.
 	now := time.Now().UTC()
-	if err := svc.SetRuntimeAvailability(ctx, "tenant-alpha", "tool-incomplete", RuntimeAvailabilityStatus{
+	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "tool-incomplete", RuntimeAvailabilityStatus{
 		IsAvailable:  true,
 		HealthStatus: "available",
 		CheckedAt:    now,
@@ -638,6 +659,205 @@ func TestCAPSTD003_C_UpdateDraftTool_AllFieldsAndStoreGuards(t *testing.T) {
 	})
 	if err != nil || !disUpd.Version.IsImmutable || disUpd.FunctionalState != ToolStateDisabled {
 		t.Fatalf("expected transition draft->disabled to succeed and freeze immutability, got err=%v tool=%+v", err, disUpd)
+	}
+}
+
+func TestCAPSTD003_L2Hardening_DeleteRebindBlankOpsAgentNormalizationAndCoverage(t *testing.T) {
+	defaultSvc := NewDefaultToolService(nil)
+	ctx := context.Background()
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermStudioBuilderRead, PermStudioArtifactManage)
+
+	// Store Delete blocks immutable/non-draft delete-and-recreate bypass.
+	store := NewInMemoryToolStore()
+	svc := NewDefaultToolService(store)
+	frozen := &ToolDefinition{
+		ID:                  "tool-frozen",
+		TenantID:            "tenant-alpha",
+		Name:                "Frozen",
+		Purpose:             "Immutable",
+		FunctionalState:     ToolStateAvailableReference,
+		ExecutionNature:     ExecutionNatureDeterministic,
+		SupportedOperations: []string{"read"},
+	}
+	if err := store.Put(ctx, frozen); err != nil {
+		t.Fatalf("seed frozen tool failed: %v", err)
+	}
+	if err := store.Delete(ctx, "tenant-alpha", "tool-frozen"); !errors.Is(err, ErrImmutableAssetMutation) {
+		t.Fatalf("expected ErrImmutableAssetMutation deleting non-draft tool, got %v", err)
+	}
+
+	// Blank tenantID/toolID rejected across store mutators.
+	if err := store.Create(ctx, &ToolDefinition{TenantID: " ", ID: "x"}); err == nil {
+		t.Fatal("expected store.Create with blank tenant to fail")
+	}
+	if err := store.Put(ctx, &ToolDefinition{TenantID: "t", ID: " "}); err == nil {
+		t.Fatal("expected store.Put with blank id to fail")
+	}
+	if _, err := store.UpdateDraft(ctx, " ", "x", func(d *ToolDefinition) error { return nil }); err == nil {
+		t.Fatal("expected store.UpdateDraft with blank tenant to fail")
+	}
+	if err := store.UpdateRuntimeAvailability(ctx, "t", " ", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+		t.Fatal("expected store.UpdateRuntimeAvailability with blank id to fail")
+	}
+
+	// UpdateDraft forbids rebinding TenantID/ID and enforces IsImmutable on leaving draft.
+	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
+		TenantRef:  "tenant-alpha",
+		ID:         "tool-rebind",
+		Name:       "Rebind Test",
+		Purpose:    "Test key stability",
+		Operations: []ToolOperation{{OperationID: "op-1", Name: "run_read"}},
+	}); err != nil {
+		t.Fatalf("CreateDraftTool failed: %v", err)
+	}
+	if _, err := store.UpdateDraft(ctx, "tenant-alpha", "tool-rebind", func(d *ToolDefinition) error {
+		d.TenantID = "tenant-bravo"
+		return nil
+	}); err == nil {
+		t.Fatal("expected store.UpdateDraft to reject tenant rebinding")
+	}
+	if listBravo, _ := store.List(ctx, "tenant-bravo"); len(listBravo) != 0 {
+		t.Fatalf("cross-tenant injection detected: %+v", listBravo)
+	}
+	autoImm, err := store.UpdateDraft(ctx, "tenant-alpha", "tool-rebind", func(d *ToolDefinition) error {
+		d.FunctionalState = ToolStateReviewReady
+		d.Version.IsImmutable = false
+		return nil
+	})
+	if err != nil || !autoImm.Version.IsImmutable {
+		t.Fatalf("expected store.UpdateDraft to mark IsImmutable=true when exiting draft, got err=%v tool=%+v", err, autoImm)
+	}
+
+	// Blank/whitespace operations fail CHK-OPERATIONS-SCOPE.
+	blankOpRes := DeterministicValidateToolContract(&ToolDefinition{
+		ID:                  "tool-blank-ops",
+		TenantID:            "tenant-alpha",
+		Name:                "Blank Ops",
+		Purpose:             "Should fail",
+		ExecutionNature:     ExecutionNatureDeterministic,
+		SupportedOperations: []string{"   "},
+		Operations:          []ToolOperation{{OperationID: "", Name: " "}},
+	}, "")
+	if blankOpRes.Valid {
+		t.Fatal("expected blank/whitespace operations to fail validation")
+	}
+
+	// Anti-agent separator/camelCase/invisible-char normalization and extended field scan (while allowing "wazuh-agent").
+	evasionCases := []struct {
+		name string
+		tool *ToolDefinition
+	}{
+		{"hyphen planning-loop", &ToolDefinition{ID: "t1", Name: "n", Purpose: "uses planning-loop", ExecutionNature: ExecutionNatureAICapable, SupportedOperations: []string{"op"}}},
+		{"camelCase goalPrompt in param", &ToolDefinition{ID: "t2", Name: "n", Purpose: "p", ExecutionNature: ExecutionNatureAICapable, SupportedOperations: []string{"op"}, Parameters: []Parameter{{Name: "goalPrompt", Type: "string"}}}},
+		{"space sub-agent spawn in default", &ToolDefinition{ID: "t3", Name: "n", Purpose: "p", ExecutionNature: ExecutionNatureAICapable, SupportedOperations: []string{"op"}, Parameters: []Parameter{{Name: "cfg", Type: "string", DefaultValue: "sub-agent spawn"}}}},
+		{"zero-width joiner in output param", &ToolDefinition{ID: "t4", Name: "n", Purpose: "p", ExecutionNature: ExecutionNatureAICapable, SupportedOperations: []string{"op"}, OutputParameters: []Parameter{{Name: "out", Type: "string", Description: "sub\u200bagent_spawn"}}}},
+		{"input contract parameter description", &ToolDefinition{ID: "t5", Name: "n", Purpose: "p", ExecutionNature: ExecutionNatureAICapable, SupportedOperations: []string{"op"}, InputContract: &ToolInputContract{Parameters: []InputParameterDefinition{{Name: "mode", Description: "self-directed"}}}}},
+	}
+	for _, tc := range evasionCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := DeterministicValidateToolContract(tc.tool, "corr-ev")
+			if res.Valid || res.NonAgentConfirmed {
+				t.Fatalf("expected anti-agent boundary to reject %s", tc.name)
+			}
+		})
+	}
+	benign := DeterministicValidateToolContract(&ToolDefinition{
+		ID:                  "tool-wazuh-agent-info",
+		Name:                "Wazuh Agent Lookup",
+		Purpose:             "Query telemetry metadata for a wazuh-agent host",
+		ExecutionNature:     ExecutionNatureDeterministic,
+		SupportedOperations: []string{"lookup"},
+	}, "corr-benign")
+	if !benign.Valid || !benign.NonAgentConfirmed {
+		t.Fatalf("benign wazuh-agent tool should not trigger false positive: %+v", benign.Issues)
+	}
+
+	// Nil tool and invalid functional state handled fail-closed.
+	if res := DeterministicValidateToolContract(nil, ""); res.Valid {
+		t.Fatal("expected nil tool validation to return invalid")
+	}
+	if res := DeterministicValidateToolContract(&ToolDefinition{
+		ID: "t-pub", Name: "Pub", Purpose: "Invalid state", FunctionalState: "published",
+		ExecutionNature: ExecutionNatureDeterministic, SupportedOperations: []string{"op"},
+	}, "corr-pub"); res.Valid {
+		t.Fatal("expected FunctionalState='published' to fail DeterministicValidateToolContract")
+	}
+
+	// Invalid parameters, action class, high-risk side effects warning, and blank dependency fields.
+	badContract := DeterministicValidateToolContract(&ToolDefinition{
+		ID: "t-bad", Name: "Bad", Purpose: "Check rules",
+		ExecutionNature:     ExecutionNatureDeterministic,
+		SupportedOperations: []string{"op"},
+		Operations:          []ToolOperation{{OperationID: "o1", Name: "op", Parameters: []Parameter{{Name: "", Type: ""}}}},
+		Parameters:          []Parameter{{Name: "", Type: ""}},
+		ActionClass:         ActionClass(99),
+		RiskClassification:  RiskClassificationHigh,
+		Dependencies:        []Dependency{{Kind: "", RefID: ""}},
+	}, "corr-bad")
+	if badContract.Valid {
+		t.Fatal("expected invalid parameters/action_class/dependencies to fail")
+	}
+
+	// ProviderRefs contradictory availability rejected on create and update.
+	badProv := []ProviderReference{{ProviderID: "p1", ProviderType: "integration", Availability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "unavailable"}}}
+	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
+		TenantRef: "tenant-alpha", ID: "t-bad-prov", Name: "BadProv", Purpose: "p", ProviderRefs: badProv,
+	}); err == nil {
+		t.Fatal("expected contradictory provider availability on create to fail")
+	}
+	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
+		TenantRef: "tenant-alpha", ID: "t-upd-prov", Name: "UpdProv", Purpose: "p",
+	}); err != nil {
+		t.Fatalf("CreateDraftTool failed: %v", err)
+	}
+	if _, err := svc.UpdateDraftTool(ctx, &auth, &UpdateDraftToolRequest{
+		TenantRef: "tenant-alpha", ToolID: "t-upd-prov", ProviderRefs: badProv,
+	}); err == nil {
+		t.Fatal("expected contradictory provider availability on update to fail")
+	}
+
+	// Nil/blank service edge paths (ensuring error envelopes and full contract branch coverage).
+	if _, err := defaultSvc.ValidateToolContract(ctx, &auth, nil); err == nil {
+		t.Fatal("expected nil ValidateToolContract request to fail")
+	}
+	if _, err := defaultSvc.ValidateToolContract(ctx, nil, &ValidateToolContractRequest{TenantRef: "tenant-alpha"}); err == nil {
+		t.Fatal("expected nil auth ValidateToolContract to fail")
+	}
+	if _, err := svc.ValidateToolContract(ctx, &auth, &ValidateToolContractRequest{TenantRef: "tenant-alpha"}); err == nil {
+		t.Fatal("expected empty ValidateToolContract request to fail")
+	}
+	if _, err := svc.ValidateToolContract(ctx, &auth, &ValidateToolContractRequest{TenantRef: "tenant-alpha", ToolID: "missing"}); err == nil {
+		t.Fatal("expected missing ToolID ValidateToolContract to fail")
+	}
+	if _, err := svc.ValidateToolContract(ctx, &auth, &ValidateToolContractRequest{TenantRef: "tenant-alpha", ToolID: "tool-frozen"}); err != nil {
+		t.Fatalf("expected stored ToolID ValidateToolContract to succeed, got %v", err)
+	}
+	if _, err := svc.ValidateToolContract(ctx, &auth, &ValidateToolContractRequest{
+		TenantRef: "tenant-alpha",
+		Tool:      &ToolDefinition{ID: "t-x", TenantID: "tenant-bravo"},
+	}); err == nil {
+		t.Fatal("expected inline tool tenant mismatch to fail closed")
+	}
+	if _, err := svc.CreateDraftTool(ctx, &auth, nil); err == nil {
+		t.Fatal("expected nil CreateDraftTool request to fail")
+	}
+	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{TenantRef: "tenant-alpha", Name: "", Purpose: "p"}); err == nil {
+		t.Fatal("expected blank name CreateDraftTool to fail")
+	}
+	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{TenantRef: "tenant-alpha", Name: "n", Purpose: ""}); err == nil {
+		t.Fatal("expected blank purpose CreateDraftTool to fail")
+	}
+	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{TenantRef: "tenant-alpha", Name: "n", Purpose: "p", ExecutionNature: "bogus"}); err == nil {
+		t.Fatal("expected invalid execution nature CreateDraftTool to fail")
+	}
+	if _, err := svc.UpdateDraftTool(ctx, &auth, nil); err == nil {
+		t.Fatal("expected nil UpdateDraftTool request to fail")
+	}
+	if _, err := svc.UpdateDraftTool(ctx, &auth, &UpdateDraftToolRequest{TenantRef: "tenant-alpha", ToolID: "  "}); err == nil {
+		t.Fatal("expected blank toolID UpdateDraftTool to fail")
+	}
+	if _, err := svc.UpdateDraftTool(ctx, &auth, &UpdateDraftToolRequest{TenantRef: "tenant-alpha", ToolID: "nonexistent"}); err == nil {
+		t.Fatal("expected missing toolID UpdateDraftTool to fail")
 	}
 }
 
