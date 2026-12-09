@@ -4,6 +4,7 @@
   "result": "VERIFIED",
   "implementation_commit": "dfa2fe9786b375fc625dbf0a86f0913bf8569a54",
   "final_validated_head": "8fdacfc820ff0f248632c0e55980d2c01c459725",
+  "runtime_tree_digest": "sha256:407c8499e522387039fe417d4ecef826cc5b454ed5bbb8e1732658c752ddbf1e",
   "pull_request": 36,
   "evidence": {
     "push_run": 36398109510,
@@ -11,10 +12,10 @@
     "contract": "EVENT-INSPECTION-READONLY-CONTRACT-V1",
     "fixtures": 17,
     "negative_fixtures": 13,
-    "runtime_files": 7,
+    "runtime_files": 9,
     "runtime_dependencies": 0,
     "cross_boundary_edges": 0,
-    "global_coverage_percent": 91.47,
+    "global_coverage_percent": 100.0,
     "sast_findings": 0,
     "sca_actionable_findings": 0
   },

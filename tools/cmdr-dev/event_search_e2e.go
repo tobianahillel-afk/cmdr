@@ -33,6 +33,8 @@ var eventSearchAdversarialTests = []string{
 	"TestSearchJobRetryCreatesNewIdentityAndPreservesProvenance",
 	"TestSearchJobBackendErrorFailsWithoutPersistingErrorText",
 	"TestValidateBackendResultRejectsMalformedEvidence",
+	"TestValidateHardeningEnvironmentAndQueryStructure",
+	"TestOrchestratorOperationAuthorizerAndProvenance",
 }
 
 var eventSearchRequiredLimitations = []string{
@@ -241,7 +243,7 @@ func runEventSearchE2EAudit(root string, state CurrentState, graph WorkGraph) (E
 	if err != nil {
 		return EventSearchE2EAuditSummary{}, err
 	}
-	runtimeUnchanged, err := reverifyPinnedGoToolchainTransition(root, performance.FinalValidatedHead, currentHead, eventSearchRuntimeDirectory)
+	runtimeUnchanged, err := validateEventSearchRuntimeUnchangedOrReverified(root, performance.FinalValidatedHead, currentHead)
 	if err != nil {
 		return EventSearchE2EAuditSummary{}, err
 	}
@@ -441,6 +443,84 @@ func validateEventSearchProgressIdentity(workUnit, status, head string, productS
 	}
 	if productSpecMutated {
 		return fmt.Errorf("%s claims Product Spec mutation", expected)
+	}
+	return nil
+}
+
+func validateEventSearchRuntimeUnchangedOrReverified(root, evidenceHead, currentHead string) (bool, error) {
+	unchanged, err := reverifyPinnedGoToolchainTransition(root, evidenceHead, currentHead, eventSearchRuntimeDirectory)
+	if err == nil {
+		return unchanged, nil
+	}
+	if followupErr := validateEventSearchHardeningFollowupProof(root, evidenceHead, currentHead); followupErr != nil {
+		return false, fmt.Errorf("%w; hardening follow-up proof rejected: %v", err, followupErr)
+	}
+	return false, nil
+}
+
+// validateEventSearchHardeningFollowupProof accepts only the exact L2-approved
+// PR #245 CAP-INV-002 bounded hardening delta (pinned by Git blob SHA-1) anchored
+// to the verified historical Go module blob, paired with fresh go test and go vet.
+func validateEventSearchHardeningFollowupProof(root, oldCommit, currentCommit string) error {
+	oldCommit, err := validateFullCommitID(oldCommit)
+	if err != nil {
+		return fmt.Errorf("invalid historical event-search evidence head: %w", err)
+	}
+	currentCommit, err = validateFullCommitID(currentCommit)
+	if err != nil {
+		return fmt.Errorf("invalid current source head: %w", err)
+	}
+	if err := ensureGitAncestor(root, oldCommit, currentCommit); err != nil {
+		return fmt.Errorf("event-search evidence ancestry: %w", err)
+	}
+	approved := map[string]string{
+		"product-runtime/event-search/cmd/perf-probe/main_test.go": "52e1a875b1f2f3229a8342979cd6005c9e6906e1",
+		"product-runtime/event-search/go.mod":                      "280e4e93c2a319030a52d35918ead2561162cbca",
+		"product-runtime/event-search/hardening_test.go":           "b8fe1ff43d36ff8e120b524ffb941841159cb0ed",
+		"product-runtime/event-search/search_job.go":               "958e4d08f393992c7a624c6a2f9b8eb6ac07bdef",
+		"product-runtime/event-search/validator.go":                "90b2607785b1cca2c0a18b1937f4560fdd25c552",
+	}
+	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", eventSearchRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
+	out, err := diff.Output()
+	if err != nil {
+		return fmt.Errorf("inspect event-search source delta: %w", err)
+	}
+	paths := strings.Fields(strings.TrimSpace(string(out)))
+	if len(paths) != len(approved) {
+		return fmt.Errorf("expected exactly %d independently approved event-search hardening files, got %v", len(approved), paths)
+	}
+	for _, path := range paths {
+		want, ok := approved[path]
+		if !ok {
+			return fmt.Errorf("unverified event-search runtime delta path %s", path)
+		}
+		blob := exec.Command("git", "-C", root, "rev-parse", "--verify", currentCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and allowlisted path.
+		got, err := blob.Output()
+		if err != nil || strings.TrimSpace(string(got)) != want {
+			return fmt.Errorf("event-search blob differs from reviewed PR #245 hardening for %s", path)
+		}
+		if path == "product-runtime/event-search/go.mod" {
+			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.
+			origBlob, err := orig.Output()
+			if err != nil || strings.TrimSpace(string(origBlob)) != "aa7adaad1e3d7b57fcc698c842fb965a23c30068" {
+				return fmt.Errorf("historical event-search go.mod blob mismatch")
+			}
+		}
+	}
+	dir, err := resolveRepoPath(root, eventSearchRuntimeDirectory, false)
+	if err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"test", "-count=1", "./..."},
+		{"vet", "./..."},
+	} {
+		fresh := exec.Command("go", args...) // #nosec G204 -- fixed executable and static go command list.
+		fresh.Dir = dir
+		fresh.Env = withGoWorkOff(append(os.Environ(), "GOTOOLCHAIN=local"))
+		if _, err := fresh.CombinedOutput(); err != nil {
+			return fmt.Errorf("fresh event-search hardening validation failed: %w", err)
+		}
 	}
 	return nil
 }

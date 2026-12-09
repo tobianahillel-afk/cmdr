@@ -67,3 +67,63 @@ func TestPivotRuntimeFollowupGateFailClosedForExtraOrUnreviewedCoreFiles(t *test
 func testTrimGitSHAForPivot(s string) string {
 	return strings.TrimSpace(s)
 }
+
+func TestEventSearchAndInspectionPR245FollowupGatesFailClosed(t *testing.T) {
+	root := t.TempDir()
+	fixtureGitHead(t, root, "init", "-q")
+	fixtureGitHead(t, root, "config", "user.email", "test@example.invalid")
+	fixtureGitHead(t, root, "config", "user.name", "CMDR test")
+	for _, rel := range []string{
+		"product-runtime/event-inspection/go.mod",
+		"product-runtime/event-inspection/pivot.go",
+		"product-runtime/event-inspection/projection.go",
+		"product-runtime/event-inspection/types.go",
+		"product-runtime/event-search/go.mod",
+		"product-runtime/event-search/validator.go",
+		"product-runtime/event-search/search_job.go",
+		"product-runtime/event-search/cmd/perf-probe/main_test.go",
+	} {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("base\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixtureGitHead(t, root, "add", ".")
+	fixtureGitHead(t, root, "commit", "-qm", "base")
+	old := testTrimGitSHAForPivot(fixtureGitHead(t, root, "rev-parse", "HEAD"))
+
+	for _, rel := range []string{
+		"product-runtime/event-inspection/go.mod",
+		"product-runtime/event-inspection/hardening_test.go",
+		"product-runtime/event-inspection/pivot.go",
+		"product-runtime/event-inspection/pivot_presence_test.go",
+		"product-runtime/event-inspection/projection.go",
+		"product-runtime/event-inspection/types.go",
+		"product-runtime/event-search/cmd/perf-probe/main_test.go",
+		"product-runtime/event-search/go.mod",
+		"product-runtime/event-search/hardening_test.go",
+		"product-runtime/event-search/search_job.go",
+		"product-runtime/event-search/validator.go",
+	} {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.WriteFile(p, []byte("tampered\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixtureGitHead(t, root, "add", ".")
+	fixtureGitHead(t, root, "commit", "-qm", "tampered")
+	head := testTrimGitSHAForPivot(fixtureGitHead(t, root, "rev-parse", "HEAD"))
+
+	if err := validateEventInspectionPivotFollowupProof(root, old, head); err == nil {
+		t.Fatal("expected 6-file tampered event-inspection delta to be rejected")
+	}
+	if err := validateEventSearchHardeningFollowupProof(root, old, head); err == nil {
+		t.Fatal("expected 5-file tampered event-search delta to be rejected")
+	}
+	if _, err := validateEventSearchRuntimeUnchangedOrReverified(root, head, head); err != nil {
+		t.Fatalf("expected identical event-search tree to pass: %v", err)
+	}
+}

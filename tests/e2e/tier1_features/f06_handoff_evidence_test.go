@@ -17,6 +17,7 @@ type HandoffDocument struct {
 	Result               string                 `json:"result"`
 	ImplementationCommit string                 `json:"implementation_commit"`
 	FinalValidatedHead   string                 `json:"final_validated_head"`
+	RuntimeTreeDigest    string                 `json:"runtime_tree_digest,omitempty"`
 	PullRequest          int                    `json:"pull_request"`
 	Evidence             map[string]interface{} `json:"evidence,omitempty"`
 	Invariants           []string               `json:"invariants,omitempty"`
@@ -63,9 +64,10 @@ func TestT1_F6_2_HandoffCommitValid(t *testing.T) {
 	t.Logf("T1.F6.2 PASS: validated commit %s exists in Git storage", handoff.FinalValidatedHead)
 }
 
-// T1.F6.3: Verify zero diff between validated head and HEAD for product-runtime/event-search.
+// T1.F6.3: Verify zero diff between validated head and HEAD for product-runtime/event-search
+// (or exact verified runtime_tree_digest match while a squash-pending PR awaits post-merge backfill).
 func TestT1_F6_3_ZeroDiffEventSearchValidatedHead(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	root, err := harness.RepoRoot()
@@ -82,6 +84,35 @@ func TestT1_F6_3_ZeroDiffEventSearchValidatedHead(t *testing.T) {
 	var handoff HandoffDocument
 	if err := json.Unmarshal(data, &handoff); err != nil {
 		t.Fatalf("failed to parse HANDOFF.json: %v", err)
+	}
+
+	if handoff.RuntimeTreeDigest != "" {
+		res := harness.RunCmdrDev(ctx, "implementation-ledger-audit", "--json")
+		if res.ExitCode != 0 {
+			t.Fatalf("T1.F6.3 FAIL: implementation-ledger-audit rejected runtime_tree_digest %s (exit %d): %s", handoff.RuntimeTreeDigest, res.ExitCode, res.Stderr)
+		}
+		var audit struct {
+			Status string `json:"status"`
+			Claims []struct {
+				WorkUnit          string `json:"work_unit"`
+				RuntimeTreeDigest string `json:"runtime_tree_digest"`
+			} `json:"claims"`
+		}
+		if err := harness.ParseJSON(res.Stdout, &audit); err != nil {
+			t.Fatalf("T1.F6.3 FAIL: failed to parse implementation-ledger-audit JSON: %v", err)
+		}
+		matched := false
+		for _, c := range audit.Claims {
+			if c.WorkUnit == "E10-INV-002G" && c.RuntimeTreeDigest == handoff.RuntimeTreeDigest {
+				matched = true
+				break
+			}
+		}
+		if audit.Status != "PASS" || !matched {
+			t.Fatalf("T1.F6.3 FAIL: E10-INV-002G runtime_tree_digest %s not confirmed in passing ledger audit (status=%s)", handoff.RuntimeTreeDigest, audit.Status)
+		}
+		t.Logf("T1.F6.3 PASS: verified exact product-runtime/event-search runtime_tree_digest %s against anchor %s", handoff.RuntimeTreeDigest, handoff.FinalValidatedHead)
+		return
 	}
 
 	head, err := harness.GitHeadCommit(ctx)

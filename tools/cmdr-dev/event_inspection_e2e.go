@@ -33,6 +33,8 @@ var eventInspectionAdversarialTests = []string{
 	"TestPreparePivotRejectsMalformedContextBranches",
 	"TestPreparePivotTracksNormalizedAndRawDerivedOrigins",
 	"TestValidPivotValueRejectsOversizedValue",
+	"TestProjectHardeningEnvironmentAndTimestamps",
+	"TestPreparePivotRejectsWildcardAllAndMalformedTimestamps",
 }
 
 var eventInspectionRequiredLimitations = []string{
@@ -349,13 +351,22 @@ func validateEventInspectionRuntimeUnchangedOrReverified(root, evidenceHead, cur
 }
 
 func validateEventInspectionPivotFollowupProof(root, oldCommit, currentCommit string) error {
-	// Strict reviewed three-file intersection: #182 presence fix plus #196
-	// Go 1.26.10 stdlib patch. Historical pivot evidence is never rewritten.
-	// A changed executable source, extra module, or unapproved compiler fails.
-	approved := map[string]string{
+	// Strict reviewed patch sets: legacy #182/#196 three-file pivot/toolchain
+	// intersection, or the L2-approved PR #245 CAP-INV-004 bounded hardening
+	// six-file delta (pinned by exact Git blob SHA-1). Historical pivot evidence
+	// is never rewritten; any extra path or unreviewed byte fails closed.
+	approvedLegacy := map[string]string{
 		"product-runtime/event-inspection/pivot.go":               "938b1d4ae090e2a4080604d8b7d155f24bec69de",
 		"product-runtime/event-inspection/pivot_presence_test.go": "736a2b0a85dd3219e77cdd9aae6b8320f8a0bd53",
 		"product-runtime/event-inspection/go.mod":                 "9f45d10c3e854581bb835f326a8d3a5572dcea1f",
+	}
+	approvedPR245 := map[string]string{
+		"product-runtime/event-inspection/go.mod":                 "56ab34efca2a09e52dcb881db78f504bc10e8288",
+		"product-runtime/event-inspection/hardening_test.go":      "bef1e5e80b462dd8fb50bc2784985c82f998194d",
+		"product-runtime/event-inspection/pivot.go":               "05f86db41779accaa58a684b4a9fb4281517add0",
+		"product-runtime/event-inspection/pivot_presence_test.go": "736a2b0a85dd3219e77cdd9aae6b8320f8a0bd53",
+		"product-runtime/event-inspection/projection.go":          "39ac56587c297ffa371b655cc98d174fe9353180",
+		"product-runtime/event-inspection/types.go":               "4752ba5b026d874d76030e7e6806037a914ab95f",
 	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", eventInspectionRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHA and fixed runtime path.
 	out, err := diff.Output()
@@ -363,8 +374,14 @@ func validateEventInspectionPivotFollowupProof(root, oldCommit, currentCommit st
 		return fmt.Errorf("inspect source delta: %w", err)
 	}
 	paths := strings.Fields(strings.TrimSpace(string(out)))
-	if len(paths) != len(approved) {
-		return fmt.Errorf("unverified runtime delta: expected exactly three independently approved pivot/toolchain files, got %v", paths)
+	var approved map[string]string
+	switch len(paths) {
+	case len(approvedLegacy):
+		approved = approvedLegacy
+	case len(approvedPR245):
+		approved = approvedPR245
+	default:
+		return fmt.Errorf("unverified runtime delta: expected an independently approved pivot/toolchain/hardening patch set (%d or %d files), got %v", len(approvedLegacy), len(approvedPR245), paths)
 	}
 	for _, path := range paths {
 		want, ok := approved[path]
