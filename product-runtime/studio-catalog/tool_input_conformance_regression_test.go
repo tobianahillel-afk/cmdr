@@ -1073,3 +1073,187 @@ func TestCAPSTD004_L2Hardening_AllSecurityFindings(t *testing.T) {
 		t.Fatalf("P3 #10 regression: info issue affected determineWorstState: got %q", got)
 	}
 }
+
+func TestCAPSTD004_L2Round2Regressions(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemoryToolStore()
+
+	// Helper to install an available-reference tool directly into the store.
+	installTool := func(id, envID string, params []InputParameterDefinition, embeddedTenant string) {
+		t.Helper()
+		tenant := embeddedTenant
+		if tenant == "" {
+			tenant = "tenant-alpha"
+		}
+		tool := &ToolDefinition{
+			ID:              id,
+			TenantID:        "tenant-alpha",
+			EnvironmentID:   envID,
+			Name:            id,
+			Purpose:         "regression fixture",
+			FunctionalState: ToolStateAvailableReference,
+			Version:         VersionInfo{SemVer: "1.0.0", IsImmutable: true},
+			InputContract: &ToolInputContract{
+				ToolID:        id,
+				ToolVersion:   "1.0.0",
+				TenantID:      tenant,
+				EnvironmentID: envID,
+				Parameters:    params,
+			},
+		}
+		if err := store.Put(ctx, tool); err != nil {
+			t.Fatalf("store.Put(%s): %v", id, err)
+		}
+	}
+
+	installTool("tool-mssp-sec", "env-dev", []InputParameterDefinition{
+		{Name: "api_key", FunctionalType: FunctionalTypeSecretRef, Required: true},
+	}, "tenant-alpha")
+
+	// Round 2 P1 #1: MSSP caller binding a tenant-bravo secret while validating under active tenant-alpha
+	// MUST be rejected with cross-scope-blocked and ZERO outbound Settings probes.
+	msspProbes := 0
+	msspAuthz := &stubSecretAuthorizer{
+		fn: func(_ context.Context, req SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) {
+			msspProbes++
+			return SecretReferenceCheckResult{
+				Exists: true, Authorized: true, TenantID: req.TenantID, EnvironmentID: "env-dev", SecretType: "api-key",
+			}, nil
+		},
+	}
+	msspSvc := NewDefaultToolInputServiceWithAuthorizer(store, msspAuthz)
+	msspCaller := NewAuthContext("mssp-1", "tenant-alpha", []string{"tenant-alpha", "tenant-bravo"}, PermStudioLibraryRead).WithEnvironment("env-dev")
+	msspOut, err := msspSvc.ValidateInputBindings(ctx, &msspCaller, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-mssp-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("shared-key", "tenant-bravo", "env-dev", "api-key")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if msspProbes != 0 || msspOut.Valid || msspOut.SecretAuthorityVerified || msspOut.InvocationReady || msspOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("R2 P1 #1 regression: foreign-tenant MSSP secret was probed or certified: probes=%d out=%+v", msspProbes, msspOut)
+	}
+
+	// Round 2 P2 #2a: Two unscoped secret references resolving to conflicting authoritative environments must fail closed.
+	installTool("tool-two-sec", "", []InputParameterDefinition{
+		{Name: "s1", FunctionalType: FunctionalTypeSecretRef, Required: true},
+		{Name: "s2", FunctionalType: FunctionalTypeSecretRef, Required: true},
+	}, "tenant-alpha")
+	conflictAuthz := &stubSecretAuthorizer{
+		fn: func(_ context.Context, req SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) {
+			env := "env-dev"
+			if req.RefID == "sec-2" {
+				env = "env-prod"
+			}
+			return SecretReferenceCheckResult{Exists: true, Authorized: true, TenantID: "tenant-alpha", EnvironmentID: env, SecretType: "api-key"}, nil
+		},
+	}
+	unscopedCaller := NewAuthContext("u-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
+	conflictSvc := NewDefaultToolInputServiceWithAuthorizer(store, conflictAuthz)
+	conflictOut, err := conflictSvc.ValidateInputBindings(ctx, &unscopedCaller, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-two-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "s1", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "", "api-key")},
+			{ParameterName: "s2", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-2", "tenant-alpha", "", "api-key")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if conflictOut.Valid || conflictOut.SecretAuthorityVerified || conflictOut.InvocationReady || conflictOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("R2 P2 #2 regression: conflicting authoritative secret environments accepted: %+v", conflictOut)
+	}
+
+	// Round 2 P2 #2b: Empty res.EnvironmentID followed by non-empty res.EnvironmentID must also fail closed.
+	mixedEmptyAuthz := &stubSecretAuthorizer{
+		fn: func(_ context.Context, req SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) {
+			env := ""
+			if req.RefID == "sec-2" {
+				env = "env-dev"
+			}
+			return SecretReferenceCheckResult{Exists: true, Authorized: true, TenantID: "tenant-alpha", EnvironmentID: env, SecretType: "api-key"}, nil
+		},
+	}
+	mixedEmptyOut, err := NewDefaultToolInputServiceWithAuthorizer(store, mixedEmptyAuthz).ValidateInputBindings(ctx, &unscopedCaller, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-two-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "s1", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "", "api-key")},
+			{ParameterName: "s2", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-2", "tenant-alpha", "", "api-key")},
+		},
+	})
+	if err != nil || mixedEmptyOut.Valid || mixedEmptyOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("R2 P2 #2 regression: empty + scoped authoritative secret environments accepted: err=%v out=%+v", err, mixedEmptyOut)
+	}
+
+	// Round 2 P2 #2c: Matching authoritative res.EnvironmentID backfills ValidatedBinding.EnvironmentID,
+	// and rejects an accompanying unscoped entity-ref lacking that authoritative environment.
+	installTool("tool-sec-and-ent", "", []InputParameterDefinition{
+		{Name: "s1", FunctionalType: FunctionalTypeSecretRef, Required: true},
+		{Name: "host", FunctionalType: FunctionalTypeEntityRef, Required: true},
+	}, "tenant-alpha")
+	devOnlyAuthz := &stubSecretAuthorizer{
+		fn: func(_ context.Context, _ SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) {
+			return SecretReferenceCheckResult{Exists: true, Authorized: true, TenantID: "tenant-alpha", EnvironmentID: "env-dev", SecretType: "api-key"}, nil
+		},
+	}
+	secEntSvc := NewDefaultToolInputServiceWithAuthorizer(store, devOnlyAuthz)
+	unscopedEntOut, err := secEntSvc.ValidateInputBindings(ctx, &unscopedCaller, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-sec-and-ent", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "s1", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "", "api-key")},
+			{ParameterName: "host", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "h-1", Kind: "host", TenantID: "tenant-alpha"}},
+		},
+	})
+	if err != nil || unscopedEntOut.Valid || unscopedEntOut.State != ValidationStateCrossScopeBlocked {
+		t.Fatalf("R2 P2 #2 regression: unscoped entity-ref mixed with env-dev authoritative secret accepted: err=%v out=%+v", err, unscopedEntOut)
+	}
+	matchedTwoSecOut, err := NewDefaultToolInputServiceWithAuthorizer(store, devOnlyAuthz).ValidateInputBindings(ctx, &unscopedCaller, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-two-sec", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "s1", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "", "api-key")},
+			{ParameterName: "s2", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-2", "tenant-alpha", "", "api-key")},
+		},
+	})
+	if err != nil || !matchedTwoSecOut.Valid || !matchedTwoSecOut.SecretAuthorityVerified || !matchedTwoSecOut.InvocationReady {
+		t.Fatalf("R2 P2 #2 regression: matching unscoped authoritative secrets rejected: err=%v out=%+v", err, matchedTwoSecOut)
+	}
+	if matchedTwoSecOut.ValidatedBindings[0].EnvironmentID != "env-dev" || matchedTwoSecOut.ValidatedBindings[1].EnvironmentID != "env-dev" {
+		t.Fatalf("R2 P2 #2 regression: blank secret ValidatedBinding.EnvironmentID not backfilled: %+v", matchedTwoSecOut.ValidatedBindings)
+	}
+	matchedEntOut, err := secEntSvc.ValidateInputBindings(ctx, &unscopedCaller, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-sec-and-ent", ToolVersion: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "s1", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "env-dev", "api-key")},
+			{ParameterName: "host", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "h-1", Kind: "host", TenantID: "tenant-alpha", EnvironmentID: "env-dev"}},
+		},
+	})
+	if err != nil || !matchedEntOut.Valid || !matchedEntOut.SecretAuthorityVerified || !matchedEntOut.InvocationReady {
+		t.Fatalf("R2 P2 #2 regression: matching authoritative secret and entity env rejected: err=%v out=%+v", err, matchedEntOut)
+	}
+
+	// Round 2 P3 #3: SuggestInputMapping rejects mismatched embedded contract TenantID;
+	// validateEmptyBindingScope enforces scope.AuthorizedEnvironments and propagates state onto default ValidatedBinding.
+	installTool("tool-tenant-drift", "", []InputParameterDefinition{
+		{Name: "hostname", FunctionalType: FunctionalTypeString},
+	}, "tenant-bravo")
+	sugResp, err := secEntSvc.SuggestInputMapping(ctx, &unscopedCaller, &SuggestInputMappingRequest{
+		TenantRef: "tenant-alpha", ToolID: "tool-tenant-drift", AvailableFields: []string{"hostname"},
+	})
+	if err != nil || len(sugResp.Suggestions) != 0 {
+		t.Fatalf("R2 P3 #3 regression: SuggestInputMapping exposed tenant-drifted embedded contract: err=%v resp=%+v", err, sugResp)
+	}
+	defContract := &ToolInputContract{
+		ToolID: "tool-empty-env", ToolVersion: "1.0.0", TenantID: "tenant-alpha",
+		Parameters: []InputParameterDefinition{
+			{Name: "opt", FunctionalType: FunctionalTypeString, Required: false, DefaultValue: "safe"},
+		},
+	}
+	emptyEnvOut := DeterministicValidateInputBindings(defContract, []InputBinding{
+		{ParameterName: "opt", EnvironmentID: "env-prod"},
+	}, CallerScopeContext{TenantID: "tenant-alpha", AuthorizedTenants: []string{"tenant-alpha"}, AuthorizedEnvironments: []string{"env-dev"}}, "c-empty-env")
+	if emptyEnvOut.Valid || emptyEnvOut.State != ValidationStateCrossScopeBlocked || len(emptyEnvOut.ValidatedBindings) != 1 || emptyEnvOut.ValidatedBindings[0].ValidationState != ValidationStateCrossScopeBlocked {
+		t.Fatalf("R2 P3 #3 regression: empty optional binding unauthorized env or default state not propagated: %+v", emptyEnvOut)
+	}
+}

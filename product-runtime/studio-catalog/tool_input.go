@@ -1003,8 +1003,10 @@ func DeterministicValidateInputBindings(
 		// CASE A: Binding missing or empty
 		// -------------------------------------------------------------
 		if !exists || isBindingEmpty(binding) {
+			var emptyScopeIssues []InputValidationIssue
 			if exists {
-				if emptyScopeIssues := validateEmptyBindingScope(paramName, binding, trimmedCallerTenant, trimmedCallerEnv, scope.AuthorizedTenants); len(emptyScopeIssues) > 0 {
+				emptyScopeIssues = validateEmptyBindingScope(paramName, binding, trimmedCallerTenant, trimmedCallerEnv, scope.AuthorizedTenants, scope.AuthorizedEnvironments)
+				if len(emptyScopeIssues) > 0 {
 					outcome.Issues = append(outcome.Issues, emptyScopeIssues...)
 				}
 			}
@@ -1054,6 +1056,9 @@ func DeterministicValidateInputBindings(
 				if len(defaultIssues) > 0 {
 					paramState = determineWorstState(defaultIssues)
 					outcome.Issues = append(outcome.Issues, defaultIssues...)
+				}
+				if len(emptyScopeIssues) > 0 {
+					paramState = mergeValidationState(paramState, determineWorstState(emptyScopeIssues))
 				}
 
 				isMasked := param.IsSensitive || normType == FunctionalTypeSecretRef || looksLikeSensitiveParamName(paramName)
@@ -1207,7 +1212,7 @@ func inferAndCheckUnscopedEnvironment(
 	return distinctEnv, issues
 }
 
-func validateEmptyBindingScope(paramName string, binding InputBinding, callerTenant, callerEnv string, authorizedTenants []string) []InputValidationIssue {
+func validateEmptyBindingScope(paramName string, binding InputBinding, callerTenant, callerEnv string, authorizedTenants, authorizedEnvs []string) []InputValidationIssue {
 	var issues []InputValidationIssue
 	checkTenant := func(subject, rawTenant string) {
 		t := strings.TrimSpace(rawTenant)
@@ -1221,15 +1226,27 @@ func validateEmptyBindingScope(paramName string, binding InputBinding, callerTen
 			})
 		}
 	}
-	checkTenant("binding", binding.TenantID)
-	if envIssue := validateEnvironmentScope(paramName, "Empty binding", paramName, binding.EnvironmentID, callerEnv, false); envIssue != nil {
-		issues = append(issues, *envIssue)
+	checkEnv := func(subject, rawEnv string) {
+		if envIssue := validateEnvironmentScope(paramName, subject, paramName, rawEnv, callerEnv, false); envIssue != nil {
+			issues = append(issues, *envIssue)
+			return
+		}
+		env := strings.TrimSpace(rawEnv)
+		if env != "" && len(authorizedEnvs) > 0 && !containsTenant(authorizedEnvs, env) {
+			issues = append(issues, InputValidationIssue{
+				ParameterName: paramName,
+				Code:          string(ErrorCodeCrossScopeBlocked),
+				Message:       fmt.Sprintf("%s for parameter %q carries unauthorized environment scope (cross-scope-blocked)", subject, paramName),
+				Severity:      "error",
+				State:         ValidationStateCrossScopeBlocked,
+			})
+		}
 	}
+	checkTenant("binding", binding.TenantID)
+	checkEnv("Empty binding", binding.EnvironmentID)
 	if binding.SecretRef != nil {
 		checkTenant("secret reference", binding.SecretRef.TenantID)
-		if envIssue := validateEnvironmentScope(paramName, "Empty secret reference", paramName, binding.SecretRef.EnvironmentID, callerEnv, false); envIssue != nil {
-			issues = append(issues, *envIssue)
-		}
+		checkEnv("Empty secret reference", binding.SecretRef.EnvironmentID)
 		if binding.SecretRef.IsStale {
 			issues = append(issues, InputValidationIssue{
 				ParameterName: paramName,
@@ -1242,15 +1259,11 @@ func validateEmptyBindingScope(paramName string, binding InputBinding, callerTen
 	}
 	if binding.EntityRef != nil {
 		checkTenant("entity reference", binding.EntityRef.TenantID)
-		if envIssue := validateEnvironmentScope(paramName, "Empty entity reference", paramName, binding.EntityRef.EnvironmentID, callerEnv, false); envIssue != nil {
-			issues = append(issues, *envIssue)
-		}
+		checkEnv("Empty entity reference", binding.EntityRef.EnvironmentID)
 	}
 	if binding.QueryAssetRef != nil {
 		checkTenant("query asset reference", binding.QueryAssetRef.TenantID)
-		if envIssue := validateEnvironmentScope(paramName, "Empty query asset reference", paramName, binding.QueryAssetRef.EnvironmentID, callerEnv, false); envIssue != nil {
-			issues = append(issues, *envIssue)
-		}
+		checkEnv("Empty query asset reference", binding.QueryAssetRef.EnvironmentID)
 	}
 	return issues
 }
@@ -2578,6 +2591,21 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 		authorizer = nil
 	}
 
+	// Track authoritative environment convergence across all verified secret lookups and reference bindings.
+	observedResEnv := effectiveEnv
+	if observedResEnv == "" {
+		for _, vb := range outcome.ValidatedBindings {
+			if vb.FunctionalType == FunctionalTypeEntityRef || vb.FunctionalType == FunctionalTypeQueryAssetRef {
+				if env := strings.TrimSpace(vb.EnvironmentID); env != "" && !isWildcardScopeSelector(env) {
+					observedResEnv = env
+					break
+				}
+			}
+		}
+	}
+	sawEmptyResEnv := false
+	verifiedSecretEnvs := make(map[string]string)
+
 	seen := make(map[string]bool, len(contract.Parameters))
 	for _, param := range contract.Parameters {
 		pName := strings.TrimSpace(param.Name)
@@ -2625,6 +2653,16 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 			continue
 		}
 
+		// Reject any secret reference bound to a tenant other than the active authoritative tenant
+		// before issuing an outbound probe so projection TenantID and verified TenantID cannot diverge.
+		secTenant := strings.TrimSpace(sec.TenantID)
+		if secTenant != "" && secTenant != scope.TenantID {
+			recordIssue(pName, string(ErrorCodeCrossScopeBlocked),
+				fmt.Sprintf("Secret reference for parameter %q violates authorized tenant or environment scope (cross-scope-blocked)", pName),
+				"error", ValidationStateCrossScopeBlocked)
+			continue
+		}
+
 		secEnv := strings.TrimSpace(sec.EnvironmentID)
 		reqEnv := effectiveEnv
 		if reqEnv == "" {
@@ -2654,7 +2692,7 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 		// 1. Validate authoritative tenant and environment FIRST with a uniform diagnostic (never echo res.EnvironmentID).
 		resTenant := strings.TrimSpace(res.TenantID)
 		resEnv := strings.TrimSpace(res.EnvironmentID)
-		scopeMismatch := resTenant == "" || isWildcardScopeSelector(resTenant) || resTenant != scope.TenantID || isWildcardScopeSelector(resEnv)
+		scopeMismatch := resTenant == "" || isWildcardScopeSelector(resTenant) || resTenant != scope.TenantID || (secTenant != "" && resTenant != secTenant) || isWildcardScopeSelector(resEnv)
 		if !scopeMismatch && effectiveEnv != "" && (resEnv == "" || resEnv != effectiveEnv) {
 			scopeMismatch = true
 		}
@@ -2662,6 +2700,9 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 			scopeMismatch = true
 		}
 		if !scopeMismatch && resEnv != "" && len(scope.AuthorizedEnvironments) > 0 && !containsTenant(scope.AuthorizedEnvironments, resEnv) {
+			scopeMismatch = true
+		}
+		if !scopeMismatch && ((resEnv != "" && (sawEmptyResEnv || (observedResEnv != "" && observedResEnv != resEnv))) || (resEnv == "" && observedResEnv != "")) {
 			scopeMismatch = true
 		}
 		if scopeMismatch {
@@ -2676,6 +2717,13 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 				fmt.Sprintf("Secret reference for parameter %q is unavailable or unauthorized in Platform Settings", pName),
 				"error", ValidationStateRestrictedInput)
 			continue
+		}
+		// Latch verified authoritative environment only after scope, existence, and authorization succeed.
+		if resEnv != "" {
+			observedResEnv = resEnv
+			verifiedSecretEnvs[pName] = resEnv
+		} else {
+			sawEmptyResEnv = true
 		}
 		// 3. Only after scope, existence, and authorization pass, check lifecycle freshness and policy secret type.
 		if res.Revoked || res.Expired {
@@ -2696,6 +2744,25 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 				recordIssue(pName, string(ErrorCodeRestrictedInput),
 					fmt.Sprintf("Authoritative secret type for parameter %q is not permitted by policy", pName),
 					"error", ValidationStateRestrictedInput)
+			}
+		}
+	}
+
+	if observedResEnv != "" {
+		for i := range outcome.ValidatedBindings {
+			name := strings.TrimSpace(outcome.ValidatedBindings[i].ParameterName)
+			switch outcome.ValidatedBindings[i].FunctionalType {
+			case FunctionalTypeSecretRef:
+				if env, ok := verifiedSecretEnvs[name]; ok && strings.TrimSpace(outcome.ValidatedBindings[i].EnvironmentID) == "" {
+					outcome.ValidatedBindings[i].EnvironmentID = env
+				}
+			case FunctionalTypeEntityRef, FunctionalTypeQueryAssetRef:
+				vbEnv := strings.TrimSpace(outcome.ValidatedBindings[i].EnvironmentID)
+				if vbEnv == "" || vbEnv != observedResEnv {
+					recordIssue(name, string(ErrorCodeCrossScopeBlocked),
+						fmt.Sprintf("Reference for parameter %q violates authorized tenant or environment scope (cross-scope-blocked)", name),
+						"error", ValidationStateCrossScopeBlocked)
+				}
 			}
 		}
 	}
@@ -3004,7 +3071,8 @@ func (s *DefaultToolInputService) SuggestInputMapping(
 		tool, err := s.store.Get(ctx, trimmedTenant, trimmedToolID)
 		if err == nil && tool != nil && strings.TrimSpace(tool.TenantID) == trimmedTenant {
 			projected := projectToolInputContract(tool)
-			if toolMatchesCallerEnvironment(strings.TrimSpace(ac.EnvironmentID), ac.AuthorizedEnvironments, tool, projected) {
+			cTenant := strings.TrimSpace(projected.TenantID)
+			if (cTenant == "" || cTenant == trimmedTenant) && toolMatchesCallerEnvironment(strings.TrimSpace(ac.EnvironmentID), ac.AuthorizedEnvironments, tool, projected) {
 				params = projected.Parameters
 			}
 		}
