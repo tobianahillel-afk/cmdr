@@ -223,10 +223,7 @@ func (a *Asset) Clone() *Asset {
 		cp.Contributors = make([]string, len(a.Contributors))
 		copy(cp.Contributors, a.Contributors)
 	}
-	if a.Parameters != nil {
-		cp.Parameters = make([]Parameter, len(a.Parameters))
-		copy(cp.Parameters, a.Parameters)
-	}
+	cp.Parameters = cloneParameters(a.Parameters)
 	if a.Dependencies != nil {
 		cp.Dependencies = make([]Dependency, len(a.Dependencies))
 		copy(cp.Dependencies, a.Dependencies)
