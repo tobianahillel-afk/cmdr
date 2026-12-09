@@ -323,6 +323,9 @@ Avant d'autoriser la suppression des branches distantes sur `origin`, la totalit
 | **#237** | fix(e2e): widen 60s health-gate timeouts in T2.F14.5/T2.F15 and record PR #236 | `fix/m4-e2e-health-gate-timeouts` | `c4252d844345f7c306abde13926f013a4aff0b4d` | `CLOSED_INCORPORATED` | Widens T2.F14.5 and T2.F15.1..3 health-gate execution timeouts to 180s and records PR #236 closure state; merged into main at commit c4252d844345f7c306abde13926f013a4aff0b4d. |
 | **#238** | fix(health-gate): block replace path smuggling, enforce product-module edges, run Node tests, and record PR #237 | `fix/m4-replace-smuggling-and-node-gate` | `25554bce12ad9e010f7131f491b0291c89739437` | `CLOSED_INCORPORATED` | Blocks relative go.mod replace path smuggling, enforces product-module boundary edges, executes product-runtime Node unit tests in mainline-health-gate, and records PR #237 closure state; merged into main at commit 25554bce12ad9e010f7131f491b0291c89739437. |
 | **#239** | fix(health-gate): block go.work smuggling, enforce GOWORK=off, scan nested go.mod tests, and record PR #238 | `fix/m4-gowork-and-nested-gomod-gate` | `c779da455471ce30b156d69572d3738345d473b3` | `CLOSED_INCORPORATED` | Blocks go.work smuggling, enforces GOWORK=off across Go/Node runners, scans nested go.mod test suites in mainline-health-gate, adds tamper regression vectors, and records PR #238 closure state; merged into main at commit c779da455471ce30b156d69572d3738345d473b3. |
+| **#240** | cert: final baseline certification and CAP-STD-005 READY | `cert/final-baseline-certification` | `d2e70414b40e3857ddc04d75fa2a80dc0d2bc695` | `CLOSED_INCORPORATED` | Completes FINAL-BASELINE-CERTIFICATION (Security Deep 23 targets, Performance Deep 19 targets, product-module runtime security boundaries, SHA-bound evidence freshness, multi-dimensional-v1 alignment, E10-STD-005A-OUTPUT READY manifest, PR #239 closure); squash-merged into main at commit d2e70414b40e3857ddc04d75fa2a80dc0d2bc695. |
+| **#241** | fix(studio-catalog): CAP-STD-003 conformance remediation (availability, atomic immutability, transitions, anti-agent) | `fix/cap-std-003-conformance` | `5f345069b1e266b966367234183ba070c6472737` | `CLOSED_INCORPORATED` | Remediates CAP-STD-003 anomalies STD-003-A (unverified initial availability, authorized SetRuntimeAvailability), STD-003-B (composite tenant/ID key and atomic immutability), and STD-003-C (validated state transitions, structural ToolContractBoundary + per-field anti-agent scan), plus squash-safe orthogonal runtime_tree_digest and adding implementation_ledger.go to runtimeSecurityWatchedPaths; squash-merged without --admin at commit 5f345069b1e266b966367234183ba070c6472737. |
+| **#242** | fix(studio-catalog): CAP-STD-004 conformance remediation (#242) | `fix/cap-std-004-conformance` | `e995d3d0d9ea3ec929bdb8726e5cab05e9536f77` | `CLOSED_INCORPORATED` | Remediates CAP-STD-004 anomalies STD-004-A (tenant/environment isolation and wildcard blocking), STD-004-B (canonical-store vs draft-preview and exact tool/version pinning with uniform 404), STD-004-C (blank/duplicate/unknown parameter and multi-payload rejection), and STD-004-D (fail-closed SecretReferenceAuthorizer port, cross-tenant MSSP pre-probe rejection, authoritative environment convergence, and uniform denied-lookup anti-oracle for Codex P2), plus value-receiver redaction and cycle-safe deep copy; squash-merged without --admin at commit e995d3d0d9ea3ec929bdb8726e5cab05e9536f77. |
 
 ---
 
@@ -418,15 +421,15 @@ git push origin <commit_sha>:refs/heads/<branch_name>
 
 Le présent registre consacre la clôture formelle et traçable de la totalité de la dette technique Git accumulée sur le dépôt `cmdr`. En accord avec le mandat des Milestones 3, 4, 5 et 6, **la branche `main` est désormais l'unique source de vérité et la seule cible de développement et d'intégration**.
 
-- **Nombre total de PRs réconciliées :** 238 / 238 (100.0%, PR #1 à #239, #180 non assigné)
-- **CLOSED_INCORPORATED / MERGED :** 61 (25.6%)
-- **CLOSED_SUPERSEDED :** 176 (73.9%)
+- **Nombre total de PRs réconciliées :** 241 / 241 (100.0%, PR #1 à #242, #180 non assigné)
+- **CLOSED_INCORPORATED / MERGED :** 64 (26.6%)
+- **CLOSED_SUPERSEDED :** 176 (73.0%)
 - **CLOSED_REJECTED :** 1 (0.4%)
 - **STILL_REQUIRED restant :** 0 (0.0%)
 - **PRs ouvertes sur GitHub :** 0
 - **Tags de sauvegarde actifs sur origin :** 27 (21 tags de consolidation + 6 tags unmerged scellés, 100% vérifiés via `git ls-remote --tags origin "backup/*"`)
 - **Branches distantes obsolètes élaguées :** 171 branches historiques supprimées sur GitHub origin (après scellement cryptographique des 6 unmerged)
 - **Branches distantes actives sur origin :** 1 (`origin/main`)
-- **État d'intégration de `main` :** Conforme, stable, protégé (commit canonique `c779da455471ce30b156d69572d3738345d473b3`, suite CI 100% verte, branch protection active) et sous le contrôle permanent du `MAINLINE_HEALTH_GATE`.
-- **Causalité squash mono-PR :** Conformément à `ValidatePRRegisterConsistency` (`GitCommitExistsInDir`), une PR `#N` ne peut embarquer son propre SHA squash post-merge avant son intégration sur `main`. La PR de certification réconcilie donc intégralement la PR `#239` (`c779da455471ce30b156d69572d3738345d473b3`) dans le dépôt ; le SHA post-merge de la PR de certification est consigné dans le verdict final de certification et dans la réconciliation ultérieure.
+- **État d'intégration de `main` :** Conforme, stable, protégé (commit canonique `e995d3d0d9ea3ec929bdb8726e5cab05e9536f77`, checks obligatoires CI verts, branch protection active) et sous le contrôle permanent du `MAINLINE_HEALTH_GATE`.
+- **Causalité squash mono-PR :** Conformément à `ValidatePRRegisterConsistency` (`GitCommitExistsInDir`), une PR `#N` ne peut embarquer son propre SHA squash post-merge avant son intégration sur `main`. La PR #243 réconcilie donc intégralement les PRs `#240` (`d2e70414b40e3857ddc04d75fa2a80dc0d2bc695`), `#241` (`5f345069b1e266b966367234183ba070c6472737`) et `#242` (`e995d3d0d9ea3ec929bdb8726e5cab05e9536f77`) dans le dépôt ; le SHA post-merge de la PR #243 est consigné dans la réconciliation ultérieure.
 

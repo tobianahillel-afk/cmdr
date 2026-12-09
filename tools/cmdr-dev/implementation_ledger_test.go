@@ -395,3 +395,43 @@ func TestVerifyRuntimeClaimGitEvidenceWithDigest(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateLedgerRunIDUniqueness(t *testing.T) {
+	headA := strings.Repeat("a", 40)
+	headB := strings.Repeat("b", 40)
+	// Same final_validated_head sharing CI run IDs (e.g. co-located Studio capabilities) is permitted.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-004A-INPUT", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-INV-002G", finalHead: headB, pushRun: 200, pullRequestRun: 201},
+	}); err != nil {
+		t.Fatalf("expected co-located same-head and distinct-head claims to pass, got: %v", err)
+	}
+	// Identical push_run and pull_request_run fails closed.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headA, pushRun: 100, pullRequestRun: 100},
+	}); err == nil {
+		t.Fatal("expected identical push_run and pull_request_run to fail")
+	}
+	// Reused push_run across distinct validated heads fails closed.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-INV-002G", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headB, pushRun: 100, pullRequestRun: 201},
+	}); err == nil {
+		t.Fatal("expected reused push_run across distinct heads to fail")
+	}
+	// Reused pull_request_run across distinct validated heads fails closed.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-INV-002G", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headB, pushRun: 200, pullRequestRun: 101},
+	}); err == nil {
+		t.Fatal("expected reused pull_request_run across distinct heads to fail")
+	}
+	// Cross-role collision between push_run and pull_request_run fails closed.
+	if err := validateLedgerRunIDUniqueness([]ledgerRunClaim{
+		{workUnit: "E10-INV-002G", finalHead: headA, pushRun: 100, pullRequestRun: 101},
+		{workUnit: "E10-STD-003A-TOOL", finalHead: headB, pushRun: 101, pullRequestRun: 202},
+	}); err == nil {
+		t.Fatal("expected push_run colliding with pull_request_run to fail")
+	}
+}

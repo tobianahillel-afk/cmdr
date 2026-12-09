@@ -128,6 +128,7 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 	}
 	capabilities := map[string]bool{}
 	runtimeBoundaries := map[string]bool{}
+	var runClaims []ledgerRunClaim
 
 	for _, entry := range ledger.Entries {
 		if !activeCapabilities[entry.Capability] {
@@ -200,6 +201,20 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 
 		capabilities[entry.Capability] = true
 		runtimeBoundaries[entry.RuntimeBoundary] = true
+		runClaims = append(runClaims, ledgerRunClaim{
+			workUnit:       entry.WorkUnit,
+			finalHead:      finalHead,
+			pushRun:        handoff.Evidence.PushRun,
+			pullRequestRun: handoff.Evidence.PullRequestRun,
+		})
+		if successorHandoff != nil {
+			runClaims = append(runClaims, ledgerRunClaim{
+				workUnit:       successorWorkUnit,
+				finalHead:      successorHead,
+				pushRun:        successorHandoff.Evidence.PushRun,
+				pullRequestRun: successorHandoff.Evidence.PullRequestRun,
+			})
+		}
 		summary.Claims = append(summary.Claims, ImplementationLedgerClaim{
 			Capability: entry.Capability, WorkUnit: entry.WorkUnit,
 			RuntimeBoundary: entry.RuntimeBoundary, RuntimeRoot: entry.RuntimeRoot,
@@ -213,6 +228,9 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 			SCAActionable:          handoff.Evidence.SCAActionableFindings,
 		})
 	}
+	if err := validateLedgerRunIDUniqueness(runClaims); err != nil {
+		return summary, err
+	}
 	sort.Slice(summary.Claims, func(i, j int) bool { return summary.Claims[i].Capability < summary.Claims[j].Capability })
 	summary.VerifiedClaims = len(summary.Claims)
 	summary.Capabilities = len(capabilities)
@@ -221,6 +239,42 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 		return summary, fmt.Errorf("implementation ledger verification accounting mismatch")
 	}
 	return summary, nil
+}
+
+type ledgerRunClaim struct {
+	workUnit       string
+	finalHead      string
+	pushRun        int
+	pullRequestRun int
+}
+
+// validateLedgerRunIDUniqueness rejects reusing the same GitHub Actions run ID
+// across distinct final_validated_head commits, or across push_run and
+// pull_request_run roles, while permitting co-located capabilities validated
+// together at the exact same final_validated_head commit.
+func validateLedgerRunIDUniqueness(claims []ledgerRunClaim) error {
+	seenPush := make(map[int]ledgerRunClaim, len(claims))
+	seenPR := make(map[int]ledgerRunClaim, len(claims))
+	for _, c := range claims {
+		if c.pushRun == c.pullRequestRun {
+			return fmt.Errorf("implementation handoff %s reuses identical run id %d for both push_run and pull_request_run", c.workUnit, c.pushRun)
+		}
+		if prev, ok := seenPush[c.pushRun]; ok && prev.finalHead != c.finalHead {
+			return fmt.Errorf("implementation handoff %s reuses push_run %d recorded for %s at a different validated head %s", c.workUnit, c.pushRun, prev.workUnit, prev.finalHead)
+		}
+		if prev, ok := seenPR[c.pullRequestRun]; ok && prev.finalHead != c.finalHead {
+			return fmt.Errorf("implementation handoff %s reuses pull_request_run %d recorded for %s at a different validated head %s", c.workUnit, c.pullRequestRun, prev.workUnit, prev.finalHead)
+		}
+		if prev, ok := seenPR[c.pushRun]; ok {
+			return fmt.Errorf("implementation handoff %s push_run %d collides with pull_request_run recorded for %s", c.workUnit, c.pushRun, prev.workUnit)
+		}
+		if prev, ok := seenPush[c.pullRequestRun]; ok {
+			return fmt.Errorf("implementation handoff %s pull_request_run %d collides with push_run recorded for %s", c.workUnit, c.pullRequestRun, prev.workUnit)
+		}
+		seenPush[c.pushRun] = c
+		seenPR[c.pullRequestRun] = c
+	}
+	return nil
 }
 
 // verifyLedgerRuntimeEvidence preserves the original implementation-to-validation
