@@ -347,7 +347,7 @@
       "memory_limit_mib": 512,
       "concurrency": 1,
       "iterations": 250,
-      "rationale": "Bounded Go 1.26.11 standard-library benchmark of the actual already-authorized host's in-process two-route dispatch. Fresh subprocess enforces a Go heap GOMEMLIMIT hint, reports its observed peak Go heap, total allocation bytes and real route operations. Excludes code compilation from benchmark samples, owner/IAM/provider latency, TLS, network and production SLO; memory hint is a soft Go runtime limit and the observed peak is separately validated."
+      "rationale": "Bounded Go 1.26.12 standard-library benchmark of the actual already-authorized host's in-process two-route dispatch. Fresh subprocess enforces a Go heap GOMEMLIMIT hint, reports its observed peak Go heap, total allocation bytes and real route operations. Excludes code compilation from benchmark samples, owner/IAM/provider latency, TLS, network and production SLO; memory hint is a soft Go runtime limit and the observed peak is separately validated."
     },
     {
       "id": "PERF-DEEP-EVENT-INSPECTION-HOST",

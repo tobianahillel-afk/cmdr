@@ -4955,5 +4955,28 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Bounded CAP-INV-002 structural query pre-validator and fail-closed OperationAuthorizer port, CAP-INV-004 environment and UTC timestamp hardening, pinned cmdr-dev E2E follow-up blob verification, and PR #244 reconciliation."
+  },
+  {
+    "pr_number": 246,
+    "title": "chore(traceability): backfill final main SHAs and CI run IDs for STD-003/004/005 and INV-002/004 (#246)",
+    "head_branch": "chore/final-conformance-backfill",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Backfills exact post-squash main SHAs and verified CI run IDs across E10-STD-003A-TOOL, E10-STD-004A-INPUT, E10-STD-005A-OUTPUT (71185235f85d8550b0bd8f035ecff99f1fb544ef; push 48399277306 / PR 48394390241), E10-INV-002G, and E10-INV-004E (733cf28051ff6ca431de778bf30b4755d6aab4bd; push 48407960925 / PR 48403291845) leaving zero temporary runtime_tree_digest fields, settles runtime-security-evidence.json source_commit to 733cf28051ff6ca431de778bf30b4755d6aab4bd, updates engineering/implementation/CONFORMANCE-MATRIX.md and engineering/state/current.json, and reconciles PR #245; independent read-only L2 Round 1 L2_APPROVE at a1d5c0ba, 4/4 post-merge CI workflows green (engineering-kernel 48544241159, engineering-kernel-full 48544241161, security-deep 48544245281 23/23 PASS, performance-deep 48544250812 19/19 PASS), squash-merged without --admin at commit 1fbe5551f9c9a5fec73ba14540d5fd9a773c4ca4.",
+    "commit": "1fbe5551f9c9a5fec73ba14540d5fd9a773c4ca4",
+    "files_introduced": [
+      "engineering/implementation/CONFORMANCE-MATRIX.md",
+      "engineering/state/current.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "work/lots/E10-INV-002G/HANDOFF.json",
+      "work/lots/E10-INV-004E/HANDOFF.json",
+      "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+      "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
+      "work/lots/E10-STD-005A-OUTPUT/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Final post-squash SHA and CI run-ID backfill across all 5 updated ledgered HANDOFF.json files, settled runtime-security-evidence.json, updated CONFORMANCE-MATRIX.md and current.json, and PR #245 reconciliation."
   }
 ]

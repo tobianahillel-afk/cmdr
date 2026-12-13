@@ -1,6 +1,6 @@
 module github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host
 
-go 1.26.11
+go 1.26.12
 
 require github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection v0.0.0
 

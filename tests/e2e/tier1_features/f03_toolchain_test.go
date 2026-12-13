@@ -71,10 +71,10 @@ func TestT1_F3_3_SCAAbsenceOfGO20266859(t *testing.T) {
 		t.Fatalf("cmdr-dev sca-go failed: %s", res.Stderr)
 	}
 
-	if strings.Contains(res.Stdout, "GO-2026-6859") {
-		t.Fatal("vulnerability GO-2026-6859 detected in sca-go report")
+	if strings.Contains(res.Stdout, "GO-2026-6859") || strings.Contains(res.Stdout, "GO-2026-7052") {
+		t.Fatal("resolved stdlib vulnerability (GO-2026-6859 or GO-2026-7052) detected in sca-go report")
 	}
-	t.Log("T1.F3.3 PASS: GO-2026-6859 is completely absent from SCA findings")
+	t.Log("T1.F3.3 PASS: GO-2026-6859 and GO-2026-7052 are completely absent from SCA findings")
 }
 
 // T1.F3.4: Verify absence of stdlib HTTP/crypto vulnerabilities in findings.
@@ -100,7 +100,7 @@ func TestT1_F3_4_SCASecureStdlib(t *testing.T) {
 	t.Log("T1.F3.4 PASS: zero actionable stdlib HTTP/crypto vulnerabilities")
 }
 
-// T1.F3.5: Verify GOTOOLCHAIN=go1.26.11 is enforced during govulncheck execution.
+// T1.F3.5: Verify GOTOOLCHAIN=go1.26.12 is enforced during govulncheck execution.
 func TestT1_F3_5_SCAGoToolchainEnforced(t *testing.T) {
 	root, err := harness.RepoRoot()
 	if err != nil {
@@ -114,8 +114,8 @@ func TestT1_F3_5_SCAGoToolchainEnforced(t *testing.T) {
 	}
 
 	str := string(content)
-	if !strings.Contains(str, "GOTOOLCHAIN=go\"+engineeringGoVersion") && !strings.Contains(str, "GOTOOLCHAIN=go1.26.11") {
-		t.Fatal("security_static.go does not enforce pinned GOTOOLCHAIN=go1.26.11")
+	if !strings.Contains(str, "GOTOOLCHAIN=go\"+engineeringGoVersion") && !strings.Contains(str, "GOTOOLCHAIN=go1.26.12") {
+		t.Fatal("security_static.go does not enforce pinned GOTOOLCHAIN=go1.26.12")
 	}
-	t.Log("T1.F3.5 PASS: GOTOOLCHAIN=go1.26.11 is strictly enforced in security_static.go")
+	t.Log("T1.F3.5 PASS: GOTOOLCHAIN=go1.26.12 is strictly enforced in security_static.go")
 }

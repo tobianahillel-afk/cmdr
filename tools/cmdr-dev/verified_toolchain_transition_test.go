@@ -37,6 +37,13 @@ func TestGo12610PinnedVerifiedRuntimeTransitions(t *testing.T) {
 			if unchanged, err := checkPinnedGoToolchainDelta(root, old, patched, tc.dir); err != nil || unchanged {
 				t.Fatalf("approved module byte transition rejected: %v %v", unchanged, err)
 			}
+			writeInspectionToolchainFixture(t, root, path, module+"go 1.26.12\n")
+			gitInspectionToolchainFixture(t, root, "add", ".")
+			gitInspectionToolchainFixture(t, root, "commit", "-qm", "approved go 1.26.12 security fix")
+			patched12 := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
+			if unchanged, err := checkPinnedGoToolchainDelta(root, old, patched12, tc.dir); err != nil || unchanged {
+				t.Fatalf("approved Go 1.26.12 module byte transition rejected: %v %v", unchanged, err)
+			}
 			writeInspectionToolchainFixture(t, root, tc.dir+"/unreviewed.go", "package runtime\n")
 			gitInspectionToolchainFixture(t, root, "add", ".")
 			gitInspectionToolchainFixture(t, root, "commit", "-qm", "unapproved source")
@@ -44,7 +51,7 @@ func TestGo12610PinnedVerifiedRuntimeTransitions(t *testing.T) {
 			if _, err := checkPinnedGoToolchainDelta(root, old, badSource, tc.dir); err == nil {
 				t.Fatal("runtime code changed but historical attestation was falsely retained")
 			}
-			writeInspectionToolchainFixture(t, root, path, module+"go 1.26.12\n")
+			writeInspectionToolchainFixture(t, root, path, module+"go 1.26.13\n")
 			gitInspectionToolchainFixture(t, root, "add", ".")
 			gitInspectionToolchainFixture(t, root, "commit", "-qm", "unapproved later compiler")
 			other := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
@@ -123,7 +130,7 @@ func TestPinnedGoToolchainTransitionPerfProbeTestWhitelist(t *testing.T) {
 			gitInspectionToolchainFixture(t, root, "commit", "-qm", "old evidence")
 			old := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
 
-			writeInspectionToolchainFixture(t, root, goModPath, module+"go 1.26.11\n")
+			writeInspectionToolchainFixture(t, root, goModPath, module+"go 1.26.12\n")
 			writeInspectionToolchainFixture(t, root, extraPath, "package main\n// bumped iterations\n")
 			gitInspectionToolchainFixture(t, root, "add", ".")
 			gitInspectionToolchainFixture(t, root, "commit", "-qm", "approved transition + perf-probe delta")
@@ -140,5 +147,36 @@ func TestPinnedGoToolchainTransitionPerfProbeTestWhitelist(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGo12611To12612ForwardOnlyTransition(t *testing.T) {
+	root := t.TempDir()
+	gitInspectionToolchainFixture(t, root, "init", "-q")
+	gitInspectionToolchainFixture(t, root, "config", "user.email", "fixture@example.invalid")
+	gitInspectionToolchainFixture(t, root, "config", "user.name", "Toolchain forward-only fixture")
+	dir := "product-runtime/studio-catalog"
+	module := fmt.Sprintf("module github.com/tobianahillel-afk/cmdr/%s\n\n", dir)
+	goModPath := dir + "/go.mod"
+
+	writeInspectionToolchainFixture(t, root, goModPath, module+"go 1.26.11\n")
+	gitInspectionToolchainFixture(t, root, "add", ".")
+	gitInspectionToolchainFixture(t, root, "commit", "-qm", "verified on go 1.26.11")
+	base11 := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
+
+	writeInspectionToolchainFixture(t, root, goModPath, module+"go 1.26.12\n")
+	gitInspectionToolchainFixture(t, root, "add", ".")
+	gitInspectionToolchainFixture(t, root, "commit", "-qm", "security upgrade to go 1.26.12")
+	upgraded12 := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
+	if unchanged, err := checkPinnedGoToolchainDelta(root, base11, upgraded12, dir); err != nil || unchanged {
+		t.Fatalf("expected 1.26.11 -> 1.26.12 transition to succeed (unchanged=false), got unchanged=%v err=%v", unchanged, err)
+	}
+
+	writeInspectionToolchainFixture(t, root, goModPath, module+"go 1.26.10\n")
+	gitInspectionToolchainFixture(t, root, "add", ".")
+	gitInspectionToolchainFixture(t, root, "commit", "-qm", "illegal downgrade to go 1.26.10")
+	downgraded10 := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
+	if _, err := checkPinnedGoToolchainDelta(root, base11, downgraded10, dir); err == nil {
+		t.Fatal("downgrade from go 1.26.11 to go 1.26.10 must be rejected")
 	}
 }

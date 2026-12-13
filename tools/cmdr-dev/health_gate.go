@@ -405,8 +405,8 @@ func validateSecurityAudit(secScan SecretScanSummary, gates SecurityGateAuditSum
 		errs = append(errs, "security gate registry has 0 registered or blocking gates")
 		return errs
 	}
-	if goVersion != "1.26.11" {
-		errs = append(errs, fmt.Sprintf("engineering Go toolchain version mismatch: expected 1.26.11, got %s", goVersion))
+	if goVersion != engineeringGoVersion {
+		errs = append(errs, fmt.Sprintf("engineering Go toolchain version mismatch: expected %s, got %s", engineeringGoVersion, goVersion))
 		return errs
 	}
 	return nil

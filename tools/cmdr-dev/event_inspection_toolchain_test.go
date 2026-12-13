@@ -55,6 +55,15 @@ func TestEventInspectionToolchainDeltaRequiresExactApprovedGoModules(t *testing.
 	writeInspectionToolchainFixture(t, root, eventInspectionToolchainModPath,
 		"module github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection\n\ngo 1.26.12\n")
 	gitInspectionToolchainFixture(t, root, "add", ".")
+	gitInspectionToolchainFixture(t, root, "commit", "-qm", "approved go 1.26.12 stdlib security upgrade")
+	patch12612Head := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
+	if unchanged, err := validateEventInspectionRuntimeSourceDelta(root, evidenceHead, patch12612Head); err != nil || unchanged {
+		t.Fatalf("exact Go 1.26.12 security toolchain patch rejected or mislabeled unchanged: unchanged=%v err=%v", unchanged, err)
+	}
+
+	writeInspectionToolchainFixture(t, root, eventInspectionToolchainModPath,
+		"module github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection\n\ngo 1.26.13\n")
+	gitInspectionToolchainFixture(t, root, "add", ".")
 	gitInspectionToolchainFixture(t, root, "commit", "-qm", "different compiler declaration")
 	different := gitInspectionToolchainFixture(t, root, "rev-parse", "HEAD")
 	if _, err := validateEventInspectionRuntimeSourceDelta(root, evidenceHead, different); err == nil {

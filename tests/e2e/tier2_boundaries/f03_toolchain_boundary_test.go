@@ -185,8 +185,8 @@ func TestT2_F3_4_SCAReportMaintainsSchemaOnZeroFindings(t *testing.T) {
 	if parsed.Version != "v1.8.0" {
 		t.Fatalf("T2.F3.4 FAIL: expected version=v1.8.0, got %q", parsed.Version)
 	}
-	if parsed.GoVersion != "go1.26.11" {
-		t.Fatalf("T2.F3.4 FAIL: expected go_version=go1.26.11, got %q", parsed.GoVersion)
+	if parsed.GoVersion != "go1.26.12" {
+		t.Fatalf("T2.F3.4 FAIL: expected go_version=go1.26.12, got %q", parsed.GoVersion)
 	}
 	if parsed.Modules <= 0 {
 		t.Fatalf("T2.F3.4 FAIL: expected modules > 0, got %d", parsed.Modules)
@@ -232,23 +232,23 @@ func TestT2_F3_5_SCARejectsInvalidToolchainVersionFormat(t *testing.T) {
 		t.Fatalf("T2.F3.5 FAIL: TestGoSecurityEvidenceVersionMatchesModule failed: %v\nOutput: %s", unitErr, unitRes.Output)
 	}
 
-	// 3. Real cmdr-dev sca-go fails closed when go.mod contains invalid toolchain directive `go 1.26.11-rc1`
+	// 3. Real cmdr-dev sca-go fails closed when go.mod contains invalid toolchain directive `go 1.26.12-rc1`
 	mockRoot := harness.CloneIsolatedRepo(t, "f03-bad-gomod")
 	goModPath := filepath.Join(mockRoot, "tools", "cmdr-dev", "go.mod")
 	modBytes, err := os.ReadFile(goModPath)
 	if err != nil {
 		t.Fatalf("failed to read mock tools/cmdr-dev/go.mod: %v", err)
 	}
-	mutatedMod := strings.Replace(string(modBytes), "go 1.26.11", "go 1.26.11-rc1", 1)
+	mutatedMod := strings.Replace(string(modBytes), "go 1.26.12", "go 1.26.12-rc1", 1)
 	if mutatedMod == string(modBytes) {
-		t.Fatalf("T2.F3.5 setup error: could not locate 'go 1.26.11' in tools/cmdr-dev/go.mod")
+		t.Fatalf("T2.F3.5 setup error: could not locate 'go 1.26.12' in tools/cmdr-dev/go.mod")
 	}
 	if err := os.WriteFile(goModPath, []byte(mutatedMod), 0644); err != nil {
 		t.Fatalf("failed to write mutated go.mod: %v", err)
 	}
 	scaRes := harness.RunCmdrDev(ctx, "sca-go", "--root", mockRoot, "--json")
 	if scaRes.ExitCode == 0 {
-		t.Fatalf("T2.F3.5 FAIL: cmdr-dev sca-go succeeded despite invalid go 1.26.11-rc1 directive in go.mod")
+		t.Fatalf("T2.F3.5 FAIL: cmdr-dev sca-go succeeded despite invalid go 1.26.12-rc1 directive in go.mod")
 	}
 
 	t.Log("T2.F3.5 PASS: real Go CLI and cmdr-dev sca-go strictly reject malformed toolchain versions")
