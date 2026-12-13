@@ -764,12 +764,14 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 	if asset == nil {
 		return nil, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
 	}
-	if req.ExpectedRevision > 0 && asset.Revision != req.ExpectedRevision {
-		return nil, NewConcurrencyConflictError(req.AssetID, corrID)
-	}
+	priorRev := asset.Revision
 	valResult, errEnv := applyDraftUpdate(asset)
 	if errEnv != nil {
 		return nil, errEnv
+	}
+	// Enforce CAS revision AFTER scope, permission, and draft-immutability checks (L2 P1).
+	if req.ExpectedRevision > 0 && priorRev != req.ExpectedRevision {
+		return nil, NewConcurrencyConflictError(req.AssetID, corrID)
 	}
 	if err := s.store.Put(ctx, asset); err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to persist updated asset: %v", err), corrID, 500, false)
@@ -845,14 +847,56 @@ func compareSemVer(a, b parsedSemVer) int {
 		}
 		return 1
 	}
-	// Release > prerelease per SemVer 2.0.0
+	// Release > prerelease per SemVer 2.0.0 §11.3
 	if a.prerelease == "" && b.prerelease != "" {
 		return 1
 	}
 	if a.prerelease != "" && b.prerelease == "" {
 		return -1
 	}
-	return strings.Compare(a.prerelease, b.prerelease)
+	if a.prerelease == b.prerelease {
+		return 0
+	}
+	return compareSemVerPrerelease(a.prerelease, b.prerelease)
+}
+
+// compareSemVerPrerelease implements SemVer 2.0.0 §11.4 dot-separated identifier precedence.
+func compareSemVerPrerelease(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	minLen := len(pa)
+	if len(pb) < minLen {
+		minLen = len(pb)
+	}
+	for i := 0; i < minLen; i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		na, errA := strconv.Atoi(pa[i])
+		nb, errB := strconv.Atoi(pb[i])
+		aIsNum := errA == nil && pa[i] != "" && na >= 0
+		bIsNum := errB == nil && pb[i] != "" && nb >= 0
+		switch {
+		case aIsNum && bIsNum:
+			if na < nb {
+				return -1
+			}
+			return 1
+		case aIsNum && !bIsNum:
+			return -1 // numeric identifiers always have lower precedence than non-numeric
+		case !aIsNum && bIsNum:
+			return 1
+		default:
+			return strings.Compare(pa[i], pb[i])
+		}
+	}
+	if len(pa) < len(pb) {
+		return -1
+	}
+	if len(pa) > len(pb) {
+		return 1
+	}
+	return 0
 }
 
 // wouldCreateSupersessionCycle inspects the complete tenant supersession graph (both
@@ -988,6 +1032,13 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 			)
 		}
 
+		// Full-graph transitive cycle check (2-node, 3-node, N-node) BEFORE SemVer downgrade
+		// and conflict checks so closing any versioned chain loop (e.g. 1.0.0 -> 2.0.0 -> 3.0.0 -> 1.0.0)
+		// deterministically returns ErrorCodeCircularSupersession (L2 P2-1).
+		if wouldCreateSupersessionCycle(allTenantAssets, olderID, newerID) {
+			return NewCircularSupersessionError(olderID, corrID)
+		}
+
 		// SemVer compatibility check (AUDIT-C): reject malformed SemVer and version downgrades
 		if olderAsset.Version.SemVer != "" || newerAsset.Version.SemVer != "" {
 			oldSV, errOld := parseStrictSemVer(olderAsset.Version.SemVer)
@@ -1007,12 +1058,6 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 					false,
 				)
 			}
-		}
-
-		// Full-graph transitive cycle check (2-node, 3-node, N-node) BEFORE conflict checks so
-		// reverse or transitive loops always return ErrorCodeCircularSupersession deterministically.
-		if wouldCreateSupersessionCycle(allTenantAssets, olderID, newerID) {
-			return NewCircularSupersessionError(olderID, corrID)
 		}
 
 		// Prevent silent replacement of existing successor on olderAsset

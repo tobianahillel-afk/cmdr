@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -120,7 +121,10 @@ func assertNoIdentityRebinding(existing, candidate *Asset) error {
 }
 
 func assertImmutableContractFieldsUnchanged(existing, candidate *Asset) error {
-	if candidate.Name != existing.Name ||
+	if candidate.LifecycleState == LifecycleStateDraft ||
+		candidate.EnvironmentID != existing.EnvironmentID ||
+		candidate.Type != existing.Type ||
+		candidate.Name != existing.Name ||
 		candidate.DisplayName != existing.DisplayName ||
 		candidate.Description != existing.Description ||
 		candidate.ExecutionClass != existing.ExecutionClass ||
@@ -130,6 +134,7 @@ func assertImmutableContractFieldsUnchanged(existing, candidate *Asset) error {
 		candidate.HasNonAIFallback != existing.HasNonAIFallback ||
 		candidate.Version.VersionID != existing.Version.VersionID ||
 		candidate.Version.SemVer != existing.Version.SemVer ||
+		!reflect.DeepEqual(candidate.Tags, existing.Tags) ||
 		len(candidate.Parameters) != len(existing.Parameters) ||
 		len(candidate.Dependencies) != len(existing.Dependencies) {
 		return ErrImmutableAssetMutation
@@ -138,7 +143,8 @@ func assertImmutableContractFieldsUnchanged(existing, candidate *Asset) error {
 		if candidate.Parameters[i].Name != existing.Parameters[i].Name ||
 			candidate.Parameters[i].Type != existing.Parameters[i].Type ||
 			candidate.Parameters[i].Required != existing.Parameters[i].Required ||
-			candidate.Parameters[i].Description != existing.Parameters[i].Description {
+			candidate.Parameters[i].Description != existing.Parameters[i].Description ||
+			!reflect.DeepEqual(candidate.Parameters[i].DefaultValue, existing.Parameters[i].DefaultValue) {
 			return ErrImmutableAssetMutation
 		}
 	}
@@ -297,9 +303,6 @@ func (s *InMemoryStore) Update(ctx context.Context, tenantID, assetID string, ex
 	if !exists {
 		return nil, ErrAssetNotFound
 	}
-	if expectedRevision > 0 && existing.Revision != expectedRevision {
-		return nil, ErrConcurrencyConflict
-	}
 	wasImmutable := isAssetImmutable(existing)
 	if wasImmutable && !allowImmutableGovernance {
 		return nil, ErrImmutableAssetMutation
@@ -307,6 +310,11 @@ func (s *InMemoryStore) Update(ctx context.Context, tenantID, assetID string, ex
 	candidate := existing.Clone()
 	if err := mutate(candidate); err != nil {
 		return nil, err
+	}
+	// Check optimistic concurrency AFTER callback authorization/scope/state checks so
+	// cross-environment or unauthorized callers never receive a 409 existence/revision oracle (L2 P1).
+	if expectedRevision > 0 && existing.Revision != expectedRevision {
+		return nil, ErrConcurrencyConflict
 	}
 	if err := validateAssetStoreRecord(candidate); err != nil {
 		return nil, err
@@ -343,6 +351,9 @@ func (s *InMemoryStore) RecordSupersessionAtomic(
 	}
 	if err := validateStoreIdentifier(newerID, "newer_asset_id"); err != nil {
 		return nil, nil, err
+	}
+	if olderID == newerID {
+		return nil, nil, fmt.Errorf("older_asset_id and newer_asset_id must be distinct")
 	}
 	if validateAndMutate == nil {
 		return nil, nil, fmt.Errorf("validateAndMutate callback cannot be nil")

@@ -779,4 +779,144 @@ func TestREM02_EdgeCasesAndFallbackPaths(t *testing.T) {
 			t.Fatalf("GetAllAssetsAcrossTenants failed: len=%d err=%v", len(all), err)
 		}
 	})
+
+	t.Run("L2_HardeningRegressions_P1_P2_P3", func(t *testing.T) {
+		store := NewInMemoryStore()
+		svc := NewCatalogService(store)
+
+		// Seed a draft in env-prod and an immutable published asset in env-prod
+		prodDraft := createTestAsset("tenant-alpha", "prod-draft-oracle", "Prod Draft", AssetKindSkill, LifecycleStateDraft)
+		prodDraft.EnvironmentID = "env-prod"
+		prodDraft.Parameters = []Parameter{{Name: "p1", Type: "string", DefaultValue: "safe-default"}}
+		_, _ = store.Create(ctx, prodDraft)
+
+		prodPub := createTestAsset("tenant-alpha", "prod-pub-imm", "Prod Pub", AssetKindSkill, LifecycleStatePublished)
+		prodPub.EnvironmentID = "env-prod"
+		prodPub.Parameters = []Parameter{{Name: "p1", Type: "string", DefaultValue: map[string]any{"k": "v"}}}
+		_, _ = store.Create(ctx, prodPub)
+
+		// P1: Cross-env caller with ExpectedRevision > 0 MUST receive uniform 404 (never 409 existence/revision oracle!)
+		devAuth := adminAuth("tenant-alpha").WithEnvironment("env-dev", "env-dev")
+		for _, probeRev := range []uint64{1, 2, 999999} {
+			_, errOwn := svc.AssignOwner(ctx, devAuth, AssignOwnerRequest{
+				TenantRef: "tenant-alpha", AssetID: "prod-draft-oracle", ExpectedRevision: probeRev,
+				NewOwner: Owner{OwnerID: "usr-x", OwnerName: "X", OwnerType: "user"},
+			})
+			assertStatusCode(t, fmt.Sprintf("cross-env AssignOwner rev=%d", probeRev), errOwn, 404, ErrorCodeAssetNotFound)
+
+			_, errDraft := svc.UpdateDraftMetadata(ctx, devAuth, UpdateDraftMetadataRequest{
+				TenantRef: "tenant-alpha", AssetID: "prod-draft-oracle", ExpectedRevision: probeRev,
+				DisplayName: "Probe",
+			})
+			assertStatusCode(t, fmt.Sprintf("cross-env UpdateDraftMetadata rev=%d", probeRev), errDraft, 404, ErrorCodeAssetNotFound)
+		}
+
+		// P1: Caller lacking CanManageAssetKind with ExpectedRevision > 0 MUST receive 403 (never 409!)
+		readOnlyProd := NewAuthContext("usr-ro", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead).WithEnvironment("env-prod", "env-prod")
+		_, errROOwn := svc.AssignOwner(ctx, readOnlyProd, AssignOwnerRequest{
+			TenantRef: "tenant-alpha", AssetID: "prod-draft-oracle", ExpectedRevision: 999999,
+			NewOwner: Owner{OwnerID: "usr-x", OwnerName: "X", OwnerType: "user"},
+		})
+		assertStatusCode(t, "unauthorized AssignOwner with stale rev", errROOwn, 403, ErrorCodePermissionDenied)
+
+		_, errRODraft := svc.UpdateDraftMetadata(ctx, readOnlyProd, UpdateDraftMetadataRequest{
+			TenantRef: "tenant-alpha", AssetID: "prod-draft-oracle", ExpectedRevision: 999999,
+			DisplayName: "Probe",
+		})
+		assertStatusCode(t, "unauthorized UpdateDraftMetadata with stale rev", errRODraft, 403, ErrorCodePermissionDenied)
+
+		// P1: Legacy fallback path ALSO enforces 403/400 before 409
+		legacySvc := NewCatalogService(&legacyStoreWrapper{inner: store})
+		_, errLegRO := legacySvc.UpdateDraftMetadata(ctx, readOnlyProd, UpdateDraftMetadataRequest{
+			TenantRef: "tenant-alpha", AssetID: "prod-draft-oracle", ExpectedRevision: 999999,
+			DisplayName: "Probe",
+		})
+		assertStatusCode(t, "legacy unauthorized UpdateDraftMetadata with stale rev", errLegRO, 403, ErrorCodePermissionDenied)
+		_, errLegImm := legacySvc.UpdateDraftMetadata(ctx, auth, UpdateDraftMetadataRequest{
+			TenantRef: "tenant-alpha", AssetID: "prod-pub-imm", ExpectedRevision: 999999,
+			DisplayName: "Probe",
+		})
+		assertStatusCode(t, "legacy immutable UpdateDraftMetadata with stale rev", errLegImm, 400, ErrorCodeImmutableAssetMutation)
+
+		// P2-1: Strictly increasing versioned 3-node cycle (1.0.0 -> 2.0.0 -> 3.0.0, then 3.0.0 -> 1.0.0)
+		// MUST return ErrorCodeCircularSupersession (NOT masked by SemVer downgrade invalid-metadata!)
+		for _, spec := range []struct{ id, ver string }{
+			{"ver-cyc-1", "1.0.0"},
+			{"ver-cyc-2", "2.0.0"},
+			{"ver-cyc-3", "3.0.0"},
+		} {
+			a := createTestAsset("tenant-alpha", spec.id, spec.id, AssetKindSkill, LifecycleStatePublished)
+			a.Version.SemVer = spec.ver
+			_, _ = store.Create(ctx, a)
+		}
+		if _, err := svc.RecordSupersession(ctx, auth, RecordSupersessionRequest{
+			TenantRef: "tenant-alpha", OlderAssetID: "ver-cyc-1", NewerAssetID: "ver-cyc-2",
+		}); err != nil {
+			t.Fatalf("ver-cyc-1 -> ver-cyc-2 failed: %v", err)
+		}
+		if _, err := svc.RecordSupersession(ctx, auth, RecordSupersessionRequest{
+			TenantRef: "tenant-alpha", OlderAssetID: "ver-cyc-2", NewerAssetID: "ver-cyc-3",
+		}); err != nil {
+			t.Fatalf("ver-cyc-2 -> ver-cyc-3 failed: %v", err)
+		}
+		_, errVerCycle := svc.RecordSupersession(ctx, auth, RecordSupersessionRequest{
+			TenantRef: "tenant-alpha", OlderAssetID: "ver-cyc-3", NewerAssetID: "ver-cyc-1",
+		})
+		assertStatusCode(t, "strictly versioned 3-node cycle", errVerCycle, 400, ErrorCodeCircularSupersession)
+
+		// P2-2: Governance Update on immutable asset MUST block Parameter.DefaultValue, Tags, and LifecycleStateDraft regression
+		if _, err := store.Update(ctx, "tenant-alpha", "prod-pub-imm", 0, true, func(a *Asset) error {
+			a.Parameters[0].DefaultValue = map[string]any{"k": "TAMPERED"}
+			return nil
+		}); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("governance Update allowed Parameter.DefaultValue mutation on immutable asset: %v", err)
+		}
+		if _, err := store.Update(ctx, "tenant-alpha", "prod-pub-imm", 0, true, func(a *Asset) error {
+			a.Tags = append(a.Tags, "tampered-tag")
+			return nil
+		}); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("governance Update allowed Tags mutation on immutable asset: %v", err)
+		}
+		if _, err := store.Update(ctx, "tenant-alpha", "prod-pub-imm", 0, true, func(a *Asset) error {
+			a.LifecycleState = LifecycleStateDraft
+			return nil
+		}); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("governance Update allowed LifecycleStateDraft regression on immutable asset: %v", err)
+		}
+
+		// P3-1: InMemoryToolStore.UpdateDraft validates newly assigned EnvironmentID & List validates tenantID
+		toolStore := NewInMemoryToolStore()
+		noEnvTool := &ToolDefinition{TenantID: "tenant-alpha", ID: "tool-noenv", FunctionalState: ToolStateDraft}
+		if err := toolStore.Create(ctx, noEnvTool); err != nil {
+			t.Fatalf("ToolStore.Create failed: %v", err)
+		}
+		if _, err := toolStore.UpdateDraft(ctx, "tenant-alpha", "tool-noenv", func(td *ToolDefinition) error {
+			td.EnvironmentID = "../evil"
+			return nil
+		}); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("ToolStore.UpdateDraft accepted invalid new EnvironmentID: %v", err)
+		}
+		if _, err := toolStore.List(ctx, "bad/tenant"); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("ToolStore.List accepted invalid tenantID: %v", err)
+		}
+
+		// P3-2: RecordSupersessionAtomic directly rejects olderID == newerID at store layer
+		if _, _, err := store.RecordSupersessionAtomic(ctx, "tenant-alpha", "prod-pub-imm", "prod-pub-imm", func(o, n *Asset, all []*Asset) error {
+			return nil
+		}); err == nil {
+			t.Fatal("RecordSupersessionAtomic accepted olderID == newerID")
+		}
+
+		// P3-3: SemVer 2.0.0 §11.4 numeric prerelease precedence (alpha.2 < alpha.10, numeric < alpha)
+		p2, _ := parseStrictSemVer("1.0.0-alpha.2")
+		p10, _ := parseStrictSemVer("1.0.0-alpha.10")
+		if compareSemVer(p2, p10) >= 0 {
+			t.Fatalf("expected 1.0.0-alpha.2 < 1.0.0-alpha.10 per SemVer 2.0.0 §11.4")
+		}
+		pNum, _ := parseStrictSemVer("1.0.0-1")
+		pAlpha, _ := parseStrictSemVer("1.0.0-alpha")
+		if compareSemVer(pNum, pAlpha) >= 0 {
+			t.Fatalf("expected 1.0.0-1 < 1.0.0-alpha per SemVer 2.0.0 §11.4")
+		}
+	})
 }

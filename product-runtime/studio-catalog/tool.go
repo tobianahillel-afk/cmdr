@@ -638,6 +638,11 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 	if existing.EnvironmentID != "" && candidate.EnvironmentID != existing.EnvironmentID {
 		return nil, fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, candidate.EnvironmentID)
 	}
+	if candidate.EnvironmentID != "" {
+		if err := validateStoreIdentifier(candidate.EnvironmentID, "environment_id"); err != nil {
+			return nil, err
+		}
+	}
 	if candidate.FunctionalState != ToolStateDraft {
 		candidate.Version.IsImmutable = true
 	}
@@ -723,8 +728,11 @@ func (s *InMemoryToolStore) Delete(ctx context.Context, tenantID, toolID string)
 	return nil
 }
 
-// List returns all tools for a tenant, requiring both map key and stored entity tenant to match.
+// List returns all tools for a tenant, requiring valid tenantID and exact struct-key match.
 func (s *InMemoryToolStore) List(ctx context.Context, tenantID string) ([]*ToolDefinition, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var list []*ToolDefinition
