@@ -123,7 +123,7 @@ func TestDefectB_AssignOwner_ToolAsset_ReadOnlyUser_Forbidden(t *testing.T) {
 	_ = store.Put(ctx, toolAsset)
 
 	// User with only PermStudioLibraryRead and PermStudioBuilderRead attempts AssignOwner
-	readerAuth := NewAuthContext("usr-reader", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioBuilderRead)
+	readerAuth := NewAuthContext("usr-reader", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioBuilderRead).WithEnvironment("env-prod", "env-prod")
 	_, err := svc.AssignOwner(ctx, readerAuth, AssignOwnerRequest{
 		TenantRef: "tenant-alpha",
 		AssetID:   "tool-sec-01",
@@ -138,7 +138,7 @@ func TestDefectB_AssignOwner_ToolAsset_ReadOnlyUser_Forbidden(t *testing.T) {
 	}
 
 	// User with PermStudioArtifactManage succeeds
-	managerAuth := NewAuthContext("usr-manager", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioArtifactManage)
+	managerAuth := NewAuthContext("usr-manager", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
 	resp, err := svc.AssignOwner(ctx, managerAuth, AssignOwnerRequest{
 		TenantRef: "tenant-alpha",
 		AssetID:   "tool-sec-01",
@@ -260,7 +260,7 @@ func TestDefectD_ValidateMetadata_UnauthorizedAssetKind_Returns403(t *testing.T)
 	_ = store.Put(ctx, wf)
 
 	// Caller has library.read and skill.read, but lacks workflow.read
-	auth := NewAuthContext("usr-analyst", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead)
+	auth := NewAuthContext("usr-analyst", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead).WithEnvironment("env-prod", "env-prod")
 
 	_, err := svc.ValidateMetadata(ctx, auth, ValidateMetadataRequest{
 		TenantRef: "tenant-alpha",
@@ -284,7 +284,7 @@ func TestDefectD_SuggestClassificationAndTags_UnauthorizedAssetKind_Returns403(t
 	_ = store.Put(ctx, agent)
 
 	// Caller lacks automation-agent.read
-	auth := NewAuthContext("usr-analyst", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead)
+	auth := NewAuthContext("usr-analyst", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead).WithEnvironment("env-prod", "env-prod")
 
 	_, err := svc.SuggestClassificationAndTags(ctx, auth, SuggestTagsRequest{
 		TenantRef: "tenant-alpha",
@@ -331,7 +331,7 @@ func TestDefectD_GetSupersessionHistory_FiltersOutUnauthorizedAssetsInChain(t *t
 		nil,
 		PermStudioLibraryRead,
 		PermStudioWorkflowRead, // PermStudioSkillRead is OMITTED!
-	)
+	).WithEnvironment("env-prod", "env-prod")
 
 	// Caller requests history of wf-2
 	resp, err := svc.GetSupersessionHistory(ctx, wfOnlyAuth, SupersessionHistoryRequest{

@@ -7,20 +7,20 @@ import (
 
 // Canonical permission identifiers from cmdr-product-spec/14-security-permissions-and-trust/permission-catalog.md
 const (
-	PermStudioLibraryRead         = "perm.studio.library.read"
-	PermStudioSkillRead           = "perm.studio.skill.read"
-	PermStudioSkillManage         = "perm.studio.skill.manage"
-	PermStudioWorkflowRead        = "perm.studio.workflow.read"
-	PermStudioWorkflowManage      = "perm.studio.workflow.manage"
-	PermStudioAutomationAgentRead = "perm.studio.automation-agent.read"
+	PermStudioLibraryRead           = "perm.studio.library.read"
+	PermStudioSkillRead             = "perm.studio.skill.read"
+	PermStudioSkillManage           = "perm.studio.skill.manage"
+	PermStudioWorkflowRead          = "perm.studio.workflow.read"
+	PermStudioWorkflowManage        = "perm.studio.workflow.manage"
+	PermStudioAutomationAgentRead   = "perm.studio.automation-agent.read"
 	PermStudioAutomationAgentManage = "perm.studio.automation-agent.manage"
-	PermStudioAgentTeamRead       = "perm.studio.agent-team.read"
-	PermStudioAgentTeamManage     = "perm.studio.agent-team.manage"
-	PermStudioArtifactManage      = "perm.studio.artifact.manage"
-	PermCmdrStudioVersionRead     = "perm.cmdr-studio.version.read"
-	PermCmdrStudioVersionManage   = "perm.cmdr-studio.version.manage"
-	PermStudioBuilderRead         = "perm.studio.builder.read"
-	PermStudioControlRoomRead     = "perm.studio.control-room.read"
+	PermStudioAgentTeamRead         = "perm.studio.agent-team.read"
+	PermStudioAgentTeamManage       = "perm.studio.agent-team.manage"
+	PermStudioArtifactManage        = "perm.studio.artifact.manage"
+	PermCmdrStudioVersionRead       = "perm.cmdr-studio.version.read"
+	PermCmdrStudioVersionManage     = "perm.cmdr-studio.version.manage"
+	PermStudioBuilderRead           = "perm.studio.builder.read"
+	PermStudioControlRoomRead       = "perm.studio.control-room.read"
 )
 
 // AuthContext holds caller identity, tenant/environment authorization context, and permissions.
@@ -40,8 +40,12 @@ func isWildcardScopeSelector(v string) bool {
 }
 
 // WithEnvironment returns a copy of AuthContext bound to the specified environment and optional allowed set.
+// Control characters are preserved untouched so ValidateEnvironmentContext fails closed instead of silently laundering them.
 func (ac AuthContext) WithEnvironment(envID string, authorizedEnvs ...string) AuthContext {
-	ac.EnvironmentID = strings.TrimSpace(envID)
+	if !hasControlRune(envID) {
+		envID = strings.TrimSpace(envID)
+	}
+	ac.EnvironmentID = envID
 	if len(authorizedEnvs) > 0 {
 		ac.AuthorizedEnvironments = cloneStrings(authorizedEnvs)
 	}
@@ -182,9 +186,92 @@ func (ac *AuthContext) CanManageAssetKind(kind AssetKind) bool {
 	}
 }
 
+// ValidateEnvironmentContext validates the caller's environment authorization context resolved by the
+// trusted identity layer (tenant-scope-contract.md: "Environment optional/required by object",
+// "No wildcard default"). A wildcard, blank-entry, or control-character environment selector, or an
+// active environment absent from AuthorizedEnvironments, is rejected with 403 cross-scope-blocked.
+func ValidateEnvironmentContext(auth AuthContext, correlationID string) *ErrorEnvelope {
+	env := strings.TrimSpace(auth.EnvironmentID)
+	if isWildcardScopeSelector(env) || hasControlRune(auth.EnvironmentID) {
+		return NewError(ErrorCodeCrossScopeBlocked, "Wildcard or invalid caller environment selector is strictly forbidden (cross-scope-blocked)", correlationID, 403, false)
+	}
+	for _, ae := range auth.AuthorizedEnvironments {
+		trimmed := strings.TrimSpace(ae)
+		if trimmed == "" || isWildcardScopeSelector(trimmed) || hasControlRune(ae) {
+			return NewError(ErrorCodeCrossScopeBlocked, "Wildcard, blank, or invalid authorized_environments entry is forbidden (cross-scope-blocked)", correlationID, 403, false)
+		}
+	}
+	if env != "" && len(auth.AuthorizedEnvironments) > 0 && !containsTrimmed(auth.AuthorizedEnvironments, env) {
+		return NewError(ErrorCodeCrossScopeBlocked, "Active environment is not authorized for caller (cross-scope-blocked)", correlationID, 403, false)
+	}
+	return nil
+}
+
+// EnvironmentVisibleToCaller is the single Studio environment visibility policy (AUDIT-A).
+// Objects without an environment binding are tenant-scoped and remain visible within the validated tenant.
+// An environment-scoped object is visible only when it matches the caller's active environment (when set)
+// and belongs to the caller's AuthorizedEnvironments (when set). A caller with neither an active nor an
+// authorized environment cannot see environment-scoped objects (no implicit wildcard default).
+func EnvironmentVisibleToCaller(auth AuthContext, objectEnv string) bool {
+	obj := strings.TrimSpace(objectEnv)
+	if obj == "" {
+		return true
+	}
+	if isWildcardScopeSelector(obj) || hasControlRune(objectEnv) {
+		return false
+	}
+	caller := strings.TrimSpace(auth.EnvironmentID)
+	if isWildcardScopeSelector(caller) {
+		return false
+	}
+	if caller != "" && obj != caller {
+		return false
+	}
+	if len(auth.AuthorizedEnvironments) > 0 {
+		return containsTrimmed(auth.AuthorizedEnvironments, obj)
+	}
+	return caller != ""
+}
+
+// RequireActiveTenantMutation forbids Class 2 mutations (and clone preparation targeting a tenant) outside
+// the caller's active tenant, even when the target is in the MSSP Authorized Tenant Set (ADR-0008:
+// MSSP aggregation is read-only).
+func RequireActiveTenantMutation(auth AuthContext, tenantRef string, correlationID string) *ErrorEnvelope {
+	active := strings.TrimSpace(auth.TenantID)
+	if active == "" || strings.TrimSpace(tenantRef) != active {
+		return NewError(ErrorCodeCrossTenantMutationForbidden, "Cross-tenant mutation outside the active tenant is strictly forbidden", correlationID, 403, false)
+	}
+	return nil
+}
+
+// resolveMutationEnvironment determines the environment binding for a newly created Studio object.
+// An explicit request environment must be visible to the caller; an omitted one inherits the caller's
+// active environment (never an unauthorized fallback); with neither, the object is tenant-scoped.
+func resolveMutationEnvironment(auth AuthContext, requested string, correlationID string) (string, *ErrorEnvelope) {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return strings.TrimSpace(auth.EnvironmentID), nil
+	}
+	if isWildcardScopeSelector(req) || hasControlRune(requested) || !EnvironmentVisibleToCaller(auth, req) {
+		return "", NewError(ErrorCodeCrossScopeBlocked, "Requested environment is not authorized for caller (cross-scope-blocked)", correlationID, 403, false)
+	}
+	return req, nil
+}
+
+func containsTrimmed(set []string, target string) bool {
+	t := strings.TrimSpace(target)
+	for _, v := range set {
+		if strings.TrimSpace(v) == t {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateTenantScope enforces tenant scoping rules under tenant-scope-contract.md.
 // Active tenant (auth.TenantID) is always enforced, even when ATS is nil or empty.
 // Empty TenantID or ATS inconsistent with TenantID is rejected at entry.
+// The caller environment context is validated as part of the same scope check (AUDIT-A).
 func ValidateTenantScope(auth AuthContext, tenantRef string, correlationID string) *ErrorEnvelope {
 	activeTenant := strings.TrimSpace(auth.TenantID)
 	if activeTenant == "" {
@@ -278,7 +365,7 @@ func ValidateTenantScope(auth AuthContext, tenantRef string, correlationID strin
 		}
 	}
 
-	return nil
+	return ValidateEnvironmentContext(auth, correlationID)
 }
 
 // ValidateMSSPTenantSet enforces that all requested tenants are within the Authorized Tenant Set.
@@ -296,7 +383,7 @@ func ValidateMSSPTenantSet(requestedTenants []string, authorizedTenants []string
 
 	authMap := make(map[string]bool)
 	for _, at := range authorizedTenants {
-		authMap[at] = true
+		authMap[strings.TrimSpace(at)] = true
 	}
 
 	for _, rt := range requestedTenants {
@@ -328,14 +415,14 @@ func SanitizeAssetForInspect(original *Asset) *Asset {
 		return nil
 	}
 	stub := &Asset{
-		ID:                 original.ID,
-		TenantID:           original.TenantID,
-		EnvironmentID:      original.EnvironmentID,
-		Type:               original.Type,
-		Name:               original.Name,
-		DisplayName:        original.DisplayName,
-		Description:        "", // Redacted
-		Tags:               []string{},
+		ID:            original.ID,
+		TenantID:      original.TenantID,
+		EnvironmentID: original.EnvironmentID,
+		Type:          original.Type,
+		Name:          original.Name,
+		DisplayName:   original.DisplayName,
+		Description:   "", // Redacted
+		Tags:          []string{},
 		Owner: Owner{
 			OwnerID:     "redacted",
 			OwnerName:   "redacted",
@@ -343,7 +430,7 @@ func SanitizeAssetForInspect(original *Asset) *Asset {
 			IsUnknown:   true,
 			DisplayName: "owner unknown",
 		},
-		Contributors:       []string{},
+		Contributors: []string{},
 		Version: VersionInfo{
 			VersionID:   original.Version.VersionID,
 			SemVer:      original.Version.SemVer,
@@ -368,8 +455,8 @@ func SanitizeAssetForInspect(original *Asset) *Asset {
 			UpdatedAt: original.Provenance.UpdatedAt,
 		},
 		AuditTrail: []AuditRecord{},
-		CreatedAt: original.CreatedAt,
-		UpdatedAt: original.UpdatedAt,
+		CreatedAt:  original.CreatedAt,
+		UpdatedAt:  original.UpdatedAt,
 	}
 	return stub
 }

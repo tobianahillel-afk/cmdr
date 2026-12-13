@@ -803,6 +803,7 @@ func TestCAPSTD004_L2Hardening_AllSecurityFindings(t *testing.T) {
 		},
 	})
 	unscopedAuth := NewAuthContext("u1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
+	unscopedAuth.AuthorizedEnvironments = []string{"env-dev"}
 	outBlank, err := blankEnvSvc.ValidateInputBindings(ctx, &unscopedAuth, &ValidateInputBindingsRequest{
 		TenantRef: "tenant-alpha", ToolID: "tool-dev-sec", ToolVersion: "1.0.0",
 		Bindings: []InputBinding{{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-1", "tenant-alpha", "env-dev", "api-key")}},
@@ -990,7 +991,7 @@ func TestCAPSTD004_L2Hardening_AllSecurityFindings(t *testing.T) {
 	if _, err := blankEnvSvc.InspectToolInputContract(ctx, &devOnlyAuth, "tenant-alpha", "tool-prod-alias"); err == nil {
 		t.Fatal("expected prod tool hidden from dev-only AuthorizedEnvironments caller")
 	}
-	prodAuth := unscopedAuth.WithEnvironment("env-prod")
+	prodAuth := unscopedAuth.WithEnvironment("env-prod", "env-prod")
 	inspected, err := blankEnvSvc.InspectToolInputContract(ctx, &prodAuth, "tenant-alpha", "tool-prod-alias")
 	if err != nil || inspected.Parameters[0].DefaultValue != "***" {
 		t.Fatalf("P2 #8 regression: alias 'secret_ref' default not masked: err=%v val=%v", err, inspected.Parameters[0].DefaultValue)

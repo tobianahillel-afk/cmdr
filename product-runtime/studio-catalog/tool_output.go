@@ -728,10 +728,10 @@ func (s *DefaultToolOutputService) RegisterOutputContract(ctx context.Context, a
 	if s.tools != nil {
 		tool, err := s.tools.Get(ctx, tenantID, normalized.ToolID)
 		if err != nil || tool == nil || strings.TrimSpace(tool.TenantID) != tenantID ||
-			!contractMatchesCallerEnv(ac, strings.TrimSpace(tool.EnvironmentID)) {
+			!EnvironmentVisibleToCaller(ac, strings.TrimSpace(tool.EnvironmentID)) {
 			return nil, NewAssetNotFoundError(normalized.ToolID, tenantID, corr)
 		}
-		if toolEnv := strings.TrimSpace(tool.EnvironmentID); toolEnv != "" && normalized.EnvironmentID != toolEnv {
+		if toolEnv := strings.TrimSpace(tool.EnvironmentID); toolEnv != normalized.EnvironmentID {
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "Contract environment does not match canonical Tool environment", corr, 400, false)
 		}
 		if strings.TrimSpace(tool.Version.SemVer) != normalized.ToolVersion {
@@ -1305,17 +1305,10 @@ func authorizeOutputCaller(auth *AuthContext, tenantRef, corrID string, requireM
 }
 
 func contractMatchesCallerEnv(ac AuthContext, targetEnv string) bool {
-	callerEnv := strings.TrimSpace(ac.EnvironmentID)
-	if isWildcardScopeSelector(targetEnv) {
+	if ValidateEnvironmentContext(ac, "output-env") != nil {
 		return false
 	}
-	if callerEnv != "" && targetEnv != callerEnv {
-		return false
-	}
-	if len(ac.AuthorizedEnvironments) > 0 && (targetEnv == "" || !containsTenant(ac.AuthorizedEnvironments, targetEnv)) {
-		return false
-	}
-	return true
+	return EnvironmentVisibleToCaller(ac, targetEnv)
 }
 
 func isPinnedToolVersion(raw string) bool {

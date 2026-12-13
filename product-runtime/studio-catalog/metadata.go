@@ -436,8 +436,8 @@ func (s *DefaultCatalogService) ValidateMetadata(ctx context.Context, auth AuthC
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	// 4. Retrieve asset from store
-	asset, err := s.store.Get(ctx, req.TenantRef, req.AssetID)
+	// 4. Retrieve asset from store within validated tenant and caller environment scope
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
 	}
@@ -482,8 +482,8 @@ func (s *DefaultCatalogService) SuggestClassificationAndTags(ctx context.Context
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	// 4. Retrieve asset
-	asset, err := s.store.Get(ctx, req.TenantRef, req.AssetID)
+	// 4. Retrieve asset within validated tenant and caller environment scope
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
 	}
@@ -513,8 +513,11 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 		corrID = GenerateCorrelationID()
 	}
 
-	// 1. Tenant validation
+	// 1. Tenant validation & active-tenant mutation guard (forbids cross-tenant mutation even under MSSP ATS)
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corrID); errEnv != nil {
+		return nil, errEnv
+	}
+	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corrID); errEnv != nil {
 		return nil, errEnv
 	}
 
@@ -528,8 +531,8 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	// 4. Retrieve asset
-	asset, err := s.store.Get(ctx, req.TenantRef, req.AssetID)
+	// 4. Retrieve asset within active tenant and caller environment scope
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
 	}
@@ -596,8 +599,11 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 		corrID = GenerateCorrelationID()
 	}
 
-	// 1. Tenant validation
+	// 1. Tenant validation & active-tenant mutation guard
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corrID); errEnv != nil {
+		return nil, errEnv
+	}
+	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corrID); errEnv != nil {
 		return nil, errEnv
 	}
 
@@ -611,8 +617,8 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	// 4. Retrieve asset
-	asset, err := s.store.Get(ctx, req.TenantRef, req.AssetID)
+	// 4. Retrieve asset within active tenant and caller environment scope
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
 	}
@@ -705,8 +711,11 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 		corrID = GenerateCorrelationID()
 	}
 
-	// 1. Tenant validation
+	// 1. Tenant validation & active-tenant mutation guard
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corrID); errEnv != nil {
+		return nil, errEnv
+	}
+	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corrID); errEnv != nil {
 		return nil, errEnv
 	}
 
@@ -730,8 +739,8 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 		return nil, NewError(ErrorCodeInvalidMetadata, "An asset cannot supersede itself", corrID, 400, false)
 	}
 
-	// 4. Retrieve both assets
-	olderAsset, err := s.store.Get(ctx, req.TenantRef, olderID)
+	// 4. Retrieve both assets within active tenant and caller environment scope
+	olderAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, olderID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve older asset: %v", err), corrID, 500, false)
 	}
@@ -739,12 +748,15 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 		return nil, NewAssetNotFoundError(olderID, req.TenantRef, corrID)
 	}
 
-	newerAsset, err := s.store.Get(ctx, req.TenantRef, newerID)
+	newerAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, newerID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve newer asset: %v", err), corrID, 500, false)
 	}
 	if newerAsset == nil {
 		return nil, NewAssetNotFoundError(newerID, req.TenantRef, corrID)
+	}
+	if strings.TrimSpace(olderAsset.EnvironmentID) != strings.TrimSpace(newerAsset.EnvironmentID) {
+		return nil, NewError(ErrorCodeCrossScopeBlocked, "Supersession across different environment scopes is strictly forbidden (cross-scope-blocked)", corrID, 403, false)
 	}
 
 	// Verify manage permission for both asset kinds if version manage is not held
@@ -862,8 +874,8 @@ func (s *DefaultCatalogService) GetSupersessionHistory(ctx context.Context, auth
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	// 4. Retrieve target asset
-	targetAsset, err := s.store.Get(ctx, req.TenantRef, req.AssetID)
+	// 4. Retrieve target asset within tenant and caller environment scope
+	targetAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
 	}
@@ -888,7 +900,7 @@ func (s *DefaultCatalogService) GetSupersessionHistory(ctx context.Context, auth
 		}
 		visitedBack[currentOlderID] = true
 
-		ancestor, err := s.store.Get(ctx, req.TenantRef, currentOlderID)
+		ancestor, err := s.getScopedAsset(ctx, auth, req.TenantRef, currentOlderID)
 		if err != nil || ancestor == nil {
 			// Ancestor not in current store; stop tracing back
 			break
@@ -909,7 +921,7 @@ func (s *DefaultCatalogService) GetSupersessionHistory(ctx context.Context, auth
 		}
 		visitedFwd[currentNewerID] = true
 
-		descendant, err := s.store.Get(ctx, req.TenantRef, currentNewerID)
+		descendant, err := s.getScopedAsset(ctx, auth, req.TenantRef, currentNewerID)
 		if err != nil || descendant == nil {
 			// Descendant not in current store; stop tracing forward
 			break

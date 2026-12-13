@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Settled source_commit to main commit 733cf280 (PR #245, CAP-INV-002/CAP-INV-004 bounded runtime hardening); watched runtime tree unchanged in final backfill PR #246.",
-  "source_commit": "733cf28051ff6ca431de778bf30b4755d6aab4bd",
-  "watched_tree_digest": "sha256:d685cf3fea762178e110126a04997801817fde705d6b9762b8cbee598c062514",
-  "global_coverage_percent": 92.1557719054242,
+  "reason": "Measured runtime security evidence for REM-01 (AUDIT-A unified Studio environment isolation across CAP-STD-001..005); anchored at reachable origin/main 1fbe5551f9c9a5fec73ba14540d5fd9a773c4ca4 with exact watched_tree_digest for the candidate tree.",
+  "source_commit": "1fbe5551f9c9a5fec73ba14540d5fd9a773c4ca4",
+  "watched_tree_digest": "sha256:7d732f3c663c79a424e63884a7391e4dca554fddddfb423d97834d928670694d",
+  "global_coverage_percent": 92.09293782716503,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

@@ -196,7 +196,7 @@ func setupTestToolService(t *testing.T) (*DefaultToolService, *InMemoryToolStore
 func TestTool_Inspect_Nominal(t *testing.T) {
 	svc, _ := setupTestToolService(t)
 	ctx := context.Background()
-	auth := NewAuthContext("user-1", "tenant-alpha", nil, PermStudioLibraryRead)
+	auth := NewAuthContext("user-1", "tenant-alpha", nil, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
 
 	resp, err := svc.InspectTool(ctx, &auth, "tenant-alpha", "tool-text-formatter")
 	if err != nil {
@@ -295,7 +295,7 @@ func TestTool_Inspect_MSSP_AuthorizedTenantSet(t *testing.T) {
 	ctx := context.Background()
 
 	// MSSP operator with ATS = ["tenant-alpha", "tenant-bravo"]
-	authMSSP := NewAuthContext("mssp-op", "tenant-alpha", []string{"tenant-alpha", "tenant-bravo"}, PermStudioLibraryRead)
+	authMSSP := NewAuthContext("mssp-op", "tenant-alpha", []string{"tenant-alpha", "tenant-bravo"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
 
 	// 1. Can inspect tool in tenant-alpha
 	respA, errA := svc.InspectTool(ctx, &authMSSP, "tenant-alpha", "tool-text-formatter")
@@ -367,7 +367,7 @@ func TestTool_Inspect_DecoupledRuntimeAvailability(t *testing.T) {
 func TestTool_ValidateContract_NominalValid(t *testing.T) {
 	svc, _ := setupTestToolService(t)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", nil, PermStudioLibraryRead)
+	auth := NewAuthContext("designer-1", "tenant-alpha", nil, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
 
 	req := &ValidateToolContractRequest{
 		TenantRef: "tenant-alpha",
@@ -668,7 +668,7 @@ func TestTool_CreateDraft_CrossTenantMutation_Forbidden(t *testing.T) {
 func TestTool_UpdateDraft_Nominal(t *testing.T) {
 	svc, _ := setupTestToolService(t)
 	ctx := context.Background()
-	auth := NewAuthContext("builder-1", "tenant-alpha", nil, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("builder-1", "tenant-alpha", nil, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
 
 	req := &UpdateDraftToolRequest{
 		TenantRef:   "tenant-alpha",
@@ -730,7 +730,7 @@ func TestTool_UpdateDraft_ForbiddenStates_PublishedDeployed(t *testing.T) {
 	// States 'published' and 'deployed' are strictly forbidden under STD-1.
 	svc, _ := setupTestToolService(t)
 	ctx := context.Background()
-	auth := NewAuthContext("builder-1", "tenant-alpha", nil, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("builder-1", "tenant-alpha", nil, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
 
 	forbiddenStates := []ToolFunctionalState{"published", "deployed"}
 	for _, st := range forbiddenStates {
@@ -895,7 +895,7 @@ func TestTool_ToAsset_Conversion(t *testing.T) {
 	}
 
 	// Verify SetRuntimeAvailability
-	availAuth := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	availAuth := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
 	err = svc.SetRuntimeAvailability(ctx, &availAuth, "tenant-alpha", "tool-text-formatter", RuntimeAvailabilityStatus{
 		IsAvailable:  false,
 		HealthStatus: "degraded",

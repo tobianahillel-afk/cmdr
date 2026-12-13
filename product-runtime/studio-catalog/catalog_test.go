@@ -139,7 +139,7 @@ func adminAuth(tenantID string) AuthContext {
 		PermStudioArtifactManage,
 		PermCmdrStudioVersionRead,
 		PermCmdrStudioVersionManage,
-	)
+	).WithEnvironment("env-prod", "env-prod")
 }
 
 // ---------------------------------------------------------------------
@@ -864,7 +864,7 @@ func TestInspect_SameTenant_Unpermitted_SanitizedStub200(t *testing.T) {
 		[]string{"tenant-alpha"},
 		PermStudioLibraryRead,
 		PermStudioSkillRead,
-	)
+	).WithEnvironment("env-prod", "env-prod")
 
 	// Inspect workflow wfl-01 in same tenant
 	resp, err := svc.Inspect(ctx, auth, InspectRequest{
@@ -1134,7 +1134,7 @@ func TestToolAsset_GovernedByLibraryRead(t *testing.T) {
 	_, svc := setupTestStore(t)
 	ctx := context.Background()
 	// Caller only has library.read (no skill, workflow, or tool permission)
-	auth := NewAuthContext("usr-tool-user", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
+	auth := NewAuthContext("usr-tool-user", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
 
 	// Can inspect tool-01
 	resp, err := svc.Inspect(ctx, auth, InspectRequest{
@@ -1164,7 +1164,7 @@ func TestPermissionAliases_DualNamespace(t *testing.T) {
 		[]string{"tenant-alpha"},
 		PermStudioLibraryRead,
 		"perm.cmdr-studio.skill.read",
-	)
+	).WithEnvironment("env-prod", "env-prod")
 
 	// Inspecting skill should succeed via alias
 	resp, err := svc.Inspect(ctx, auth, InspectRequest{

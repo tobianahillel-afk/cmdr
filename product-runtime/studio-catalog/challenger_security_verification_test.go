@@ -79,9 +79,9 @@ func TestChallenger_DefectB_ToolRBACMutations_ReadOnlyRejected(t *testing.T) {
 	_ = catStore.Put(ctx, toolAsset)
 
 	// User identities with read-only permissions
-	readAuthLibrary := NewAuthContext("usr-reader-lib", "tenant-alpha", nil, PermStudioLibraryRead)
-	readAuthBuilder := NewAuthContext("usr-reader-bld", "tenant-alpha", nil, PermStudioBuilderRead)
-	readAuthCombined := NewAuthContext("usr-reader-both", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioBuilderRead)
+	readAuthLibrary := NewAuthContext("usr-reader-lib", "tenant-alpha", nil, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+	readAuthBuilder := NewAuthContext("usr-reader-bld", "tenant-alpha", nil, PermStudioBuilderRead).WithEnvironment("env-prod", "env-prod")
+	readAuthCombined := NewAuthContext("usr-reader-both", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioBuilderRead).WithEnvironment("env-prod", "env-prod")
 
 	readContexts := []*AuthContext{&readAuthLibrary, &readAuthBuilder, &readAuthCombined}
 
@@ -237,7 +237,7 @@ func TestChallenger_DefectD_MetadataAndLineageAuthorization(t *testing.T) {
 	_ = store.Put(ctx, agent)
 
 	// Caller has library read and skill read, but lacks automation-agent.read
-	authRestricted := NewAuthContext("usr-restricted", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead)
+	authRestricted := NewAuthContext("usr-restricted", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead).WithEnvironment("env-prod", "env-prod")
 
 	// 1. ValidateMetadata must return 403
 	_, errVM := svc.ValidateMetadata(ctx, authRestricted, ValidateMetadataRequest{
@@ -291,7 +291,7 @@ func TestChallenger_DefectD_MetadataAndLineageAuthorization(t *testing.T) {
 	_ = store.Put(ctx, w4)
 
 	// Caller only has Workflow read permission (lacks Skill and Agent permissions)
-	authWFOnly := NewAuthContext("usr-wf-dev", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioWorkflowRead)
+	authWFOnly := NewAuthContext("usr-wf-dev", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioWorkflowRead).WithEnvironment("env-prod", "env-prod")
 
 	histResp, errHist := svc.GetSupersessionHistory(ctx, authWFOnly, SupersessionHistoryRequest{
 		TenantRef: "tenant-alpha",
@@ -380,9 +380,11 @@ func TestChallenger_DefectE_AuditTrail_ProvenanceSpoofingDefense(t *testing.T) {
 
 	// 4. Empty PrincipalID in AuthContext should default to "unknown", never arbitrary input
 	authEmptyPrincipal := AuthContext{
-		PrincipalID: "",
-		TenantID:    "tenant-alpha",
-		Permissions: auth.Permissions,
+		PrincipalID:            "",
+		TenantID:               "tenant-alpha",
+		EnvironmentID:          "env-prod",
+		AuthorizedEnvironments: []string{"env-prod"},
+		Permissions:            auth.Permissions,
 	}
 	respAssign2, err := svc.AssignOwner(ctx, authEmptyPrincipal, AssignOwnerRequest{
 		TenantRef: "tenant-alpha",

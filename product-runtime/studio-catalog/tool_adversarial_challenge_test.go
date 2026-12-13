@@ -282,7 +282,7 @@ func TestChallenge_MSSP_CrossTenantMutation_UpdateDraft_Forbidden(t *testing.T) 
 func TestChallenge_Immutability_AllNonDraftStates_Rejected(t *testing.T) {
 	svc, store := setupTestToolService(t)
 	ctx := context.Background()
-	auth := NewAuthContext("builder-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("builder-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
 
 	nonDraftStates := []struct {
 		state  ToolFunctionalState
@@ -352,7 +352,7 @@ func TestChallenge_Immutability_AllNonDraftStates_Rejected(t *testing.T) {
 func TestChallenge_StateTransitions_PublishedDeployedAndInvalid(t *testing.T) {
 	svc, _ := setupTestToolService(t)
 	ctx := context.Background()
-	auth := NewAuthContext("builder-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("builder-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
 
 	forbiddenTransitions := []struct {
 		desc  string
@@ -503,8 +503,8 @@ func TestChallenge_Concurrency_HighContentionHarness(t *testing.T) {
 	const numWorkers = 30
 	const iterationsPerWorker = 20
 
-	authAlpha := NewAuthContext("worker-alpha", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermStudioBuilderRead)
-	authMSSP := NewAuthContext("worker-mssp", "tenant-alpha", []string{"tenant-alpha", "tenant-bravo"}, PermStudioLibraryRead, PermStudioBuilderRead)
+	authAlpha := NewAuthContext("worker-alpha", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermStudioBuilderRead).WithEnvironment("env-prod", "env-prod")
+	authMSSP := NewAuthContext("worker-mssp", "tenant-alpha", []string{"tenant-alpha", "tenant-bravo"}, PermStudioLibraryRead, PermStudioBuilderRead).WithEnvironment("env-prod", "env-prod")
 
 	var wg sync.WaitGroup
 	wg.Add(numWorkers)
