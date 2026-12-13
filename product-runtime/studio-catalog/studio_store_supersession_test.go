@@ -918,5 +918,195 @@ func TestREM02_EdgeCasesAndFallbackPaths(t *testing.T) {
 		if compareSemVer(pNum, pAlpha) >= 0 {
 			t.Fatalf("expected 1.0.0-1 < 1.0.0-alpha per SemVer 2.0.0 §11.4")
 		}
+		if compareSemVer(pAlpha, pNum) <= 0 {
+			t.Fatalf("expected 1.0.0-alpha > 1.0.0-1 per SemVer 2.0.0 §11.4")
+		}
+		if compareSemVer(p10, p2) <= 0 {
+			t.Fatalf("expected 1.0.0-alpha.10 > 1.0.0-alpha.2 per SemVer 2.0.0 §11.4")
+		}
+		pShort, _ := parseStrictSemVer("1.0.0-alpha")
+		pLong, _ := parseStrictSemVer("1.0.0-alpha.1")
+		if compareSemVer(pShort, pLong) >= 0 || compareSemVer(pLong, pShort) <= 0 {
+			t.Fatalf("expected shorter prerelease < longer prerelease per SemVer 2.0.0 §11.4")
+		}
+		if compareSemVer(pShort, pShort) != 0 {
+			t.Fatalf("expected identical prereleases to compare equal")
+		}
+	})
+
+	t.Run("ErrorEnvelopeSentinelAndCursorKeyRotation", func(t *testing.T) {
+		var nilEnv *ErrorEnvelope
+		if nilEnv.Error() != "" || nilEnv.Is(ErrInvalidInput) {
+			t.Fatal("nil ErrorEnvelope must return empty string and false for Is")
+		}
+		cases := []struct {
+			env    *ErrorEnvelope
+			target error
+		}{
+			{NewMissingInputError("p", "c1"), ErrMissingInput},
+			{NewInvalidInputError("p", "bad", "c2"), ErrInvalidInput},
+			{NewRestrictedInputError("p", "denied", "c3"), ErrRestrictedInput},
+			{NewCrossScopeBlockedError("p", "t2", "t1", "c4"), ErrCrossScopeBlocked},
+			{NewStaleReferenceError("r1", "c5"), ErrStaleReference},
+			{NewUnsupportedFunctionalTypeError("weird", "c6"), ErrUnsupportedFunctionalType},
+			{NewExecutionBlockedError("run", "c7"), ErrExecutionBlocked},
+			{NewError(ErrorCodeToolAlreadyExists, "dup", "c8", 409, false), ErrToolAlreadyExists},
+		}
+		for _, tc := range cases {
+			if !errors.Is(tc.env, tc.target) {
+				t.Fatalf("expected errors.Is(%v, %v) == true", tc.env.Code, tc.target)
+			}
+			if !tc.env.Is(&ErrorEnvelope{Code: tc.env.Code}) {
+				t.Fatalf("expected ErrorEnvelope.Is same-code match for %v", tc.env.Code)
+			}
+			if tc.env.Is(nil) {
+				t.Fatalf("expected ErrorEnvelope.Is(nil) == false")
+			}
+		}
+
+		// Cursor HMAC key rotation invalidates previously signed cursors
+		origKey := append([]byte(nil), getCursorHMACKey()...)
+		t.Cleanup(func() { SetCursorHMACKey(origKey) })
+		tok := EncodeCursor(CursorPayload{Version: 1, TenantID: "t1", EnvironmentID: "env-prod", TiebreakerID: "a1"})
+		if _, err := DecodeCursor(tok); err != nil {
+			t.Fatalf("DecodeCursor with original key failed: %v", err)
+		}
+		SetCursorHMACKey([]byte("rotated-test-hmac-key-32-bytes-00"))
+		if _, err := DecodeCursor(tok); err == nil {
+			t.Fatal("DecodeCursor must fail after HMAC key rotation")
+		}
+	})
+
+	t.Run("ToolStoreValidationAndCatalogFacets", func(t *testing.T) {
+		ts := NewInMemoryToolStore()
+		if err := ts.Create(ctx, nil); err == nil {
+			t.Fatal("ToolStore.Create(nil) must fail")
+		}
+		if err := ts.Create(ctx, &ToolDefinition{TenantID: "tenant-alpha", ID: "bad/id", FunctionalState: ToolStateDraft}); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("ToolStore.Create bad id expected ErrInvalidIdentifier, got %v", err)
+		}
+		if err := ts.Create(ctx, &ToolDefinition{TenantID: "tenant-alpha", ID: "t-badenv", EnvironmentID: "bad/env", FunctionalState: ToolStateDraft}); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("ToolStore.Create bad env expected ErrInvalidIdentifier, got %v", err)
+		}
+		if err := ts.Put(ctx, &ToolDefinition{TenantID: "tenant-alpha", ID: "t-badenv", EnvironmentID: "bad/env", FunctionalState: ToolStateDraft}); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("ToolStore.Put bad env expected ErrInvalidIdentifier, got %v", err)
+		}
+		if err := ts.Create(ctx, &ToolDefinition{TenantID: "tenant-alpha", ID: "t-ok", EnvironmentID: "env-prod", FunctionalState: ToolStateDraft}); err != nil {
+			t.Fatalf("ToolStore.Create ok failed: %v", err)
+		}
+		if err := ts.Put(ctx, &ToolDefinition{TenantID: "tenant-alpha", ID: "t-ok", EnvironmentID: "env-dev", FunctionalState: ToolStateDraft}); err == nil {
+			t.Fatal("ToolStore.Put must reject environment rebinding on existing draft")
+		}
+		if err := ts.UpdateRuntimeAvailability(ctx, "bad/tenant", "t-ok", unverifiedRuntimeAvailability()); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("UpdateRuntimeAvailability bad tenant expected ErrInvalidIdentifier, got %v", err)
+		}
+		if err := ts.UpdateRuntimeAvailability(ctx, "tenant-alpha", "bad/id", unverifiedRuntimeAvailability()); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("UpdateRuntimeAvailability bad id expected ErrInvalidIdentifier, got %v", err)
+		}
+		if err := ts.Delete(ctx, "bad/tenant", "t-ok"); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("ToolStore.Delete bad tenant expected ErrInvalidIdentifier, got %v", err)
+		}
+		if err := ts.Delete(ctx, "tenant-alpha", "bad/id"); !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("ToolStore.Delete bad id expected ErrInvalidIdentifier, got %v", err)
+		}
+
+		// Catalog Group / Search / Filter / Compare / Open / Inspect edge branches
+		store := NewInMemoryStore()
+		svc := NewCatalogService(store)
+		a1 := makeTestAsset("tenant-alpha", "grp-1", AssetKindSkill, "Alpha Skill", LifecycleStatePublished, RiskClassificationHigh)
+		a1.DeliveryMode = DeliveryModeDelivered
+		a2 := makeTestAsset("tenant-alpha", "grp-2", AssetKindWorkflow, "Beta Workflow", LifecycleStateDraft, RiskClassificationLow)
+		a2.DeliveryMode = DeliveryModePreview
+		_, _ = store.Create(ctx, a1)
+		_, _ = store.Create(ctx, a2)
+
+		for _, facet := range []GroupByFacet{FacetKind, FacetLifecycleState, FacetRiskClassification, FacetOwner} {
+			resp, err := svc.Group(ctx, auth, GroupRequest{TenantRef: "tenant-alpha", GroupBy: facet})
+			if err != nil || resp.TotalItems != 2 {
+				t.Fatalf("Group(%s) failed: resp=%+v err=%v", facet, resp, err)
+			}
+		}
+		if _, err := svc.Group(ctx, auth, GroupRequest{TenantRef: "tenant-alpha", GroupBy: "unsupported-facet"}); err == nil {
+			t.Fatal("Group with unsupported facet must fail")
+		}
+		noReadAuth := NewAuthContext("usr-none", "tenant-alpha", nil).WithEnvironment("env-prod", "env-prod")
+		if _, err := svc.Group(ctx, noReadAuth, GroupRequest{TenantRef: "tenant-alpha", GroupBy: FacetKind}); err == nil {
+			t.Fatal("Group without PermStudioLibraryRead must fail")
+		}
+		if _, err := svc.Search(ctx, auth, SearchRequest{TenantRef: "tenant-alpha", QueryText: "Alpha", SharedSearchAvailable: false, Limit: 1}); err != nil {
+			t.Fatalf("Search fallback failed: %v", err)
+		}
+		if _, err := svc.Search(ctx, auth, SearchRequest{TenantRef: "tenant-alpha", QueryText: "Alpha", Cursor: "bad-cursor"}); err == nil {
+			t.Fatal("Search with invalid cursor must fail")
+		}
+		if _, err := svc.Filter(ctx, auth, FilterRequest{
+			TenantRef: "tenant-alpha",
+			Criteria: FilterCriteria{
+				Kinds:           []AssetKind{AssetKindSkill},
+				LifecycleStates: []LifecycleState{LifecycleStatePublished},
+				RiskLevels:      []RiskClassification{RiskClassificationHigh},
+				Tags:            []string{"security"},
+			},
+			Limit: 1,
+		}); err != nil {
+			t.Fatalf("Filter with combined criteria failed: %v", err)
+		}
+		if _, err := svc.Filter(ctx, auth, FilterRequest{TenantRef: "tenant-alpha", Cursor: "bad-cursor"}); err == nil {
+			t.Fatal("Filter with invalid cursor must fail")
+		}
+		if _, err := svc.Compare(ctx, auth, CompareRequest{TenantRef: "tenant-alpha", BaseAssetID: "", TargetAssetID: "grp-2"}); err == nil {
+			t.Fatal("Compare with missing base ID must fail")
+		}
+		if _, err := svc.Open(ctx, auth, OpenRequest{TenantRef: "tenant-alpha", AssetID: "grp-1", ReturnOrigin: ""}); err == nil {
+			t.Fatal("Open without ReturnOrigin must fail")
+		}
+		if _, err := svc.Open(ctx, auth, OpenRequest{TenantRef: "tenant-alpha", AssetID: "", ReturnOrigin: "/studio"}); err == nil {
+			t.Fatal("Open without AssetID must fail")
+		}
+		if _, err := svc.Inspect(ctx, auth, InspectRequest{TenantRef: "tenant-alpha", AssetID: ""}); err == nil {
+			t.Fatal("Inspect without AssetID must fail")
+		}
+		if _, err := svc.Inspect(ctx, noReadAuth, InspectRequest{TenantRef: "tenant-alpha", AssetID: "grp-1"}); err == nil {
+			t.Fatal("Inspect without read permission must fail")
+		}
+		if _, err := svc.Compare(ctx, auth, CompareRequest{TenantRef: "tenant-alpha", BaseAssetID: "grp-1", TargetAssetID: ""}); err == nil {
+			t.Fatal("Compare without TargetAssetID must fail")
+		}
+		if _, err := svc.Compare(ctx, noReadAuth, CompareRequest{TenantRef: "tenant-alpha", BaseAssetID: "grp-1", TargetAssetID: "grp-2"}); err == nil {
+			t.Fatal("Compare without read permission must fail")
+		}
+		if _, err := svc.Compare(ctx, auth, CompareRequest{TenantRef: "tenant-alpha", BaseAssetID: "grp-1", TargetAssetID: "grp-2"}); err != nil {
+			t.Fatalf("Compare grp-1 vs grp-2 failed: %v", err)
+		}
+		if _, err := svc.ValidateMetadata(ctx, auth, ValidateMetadataRequest{TenantRef: "tenant-alpha", AssetID: ""}); err == nil {
+			t.Fatal("ValidateMetadata without AssetID must fail")
+		}
+		if _, err := svc.ValidateMetadata(ctx, noReadAuth, ValidateMetadataRequest{TenantRef: "tenant-alpha", AssetID: "grp-1"}); err == nil {
+			t.Fatal("ValidateMetadata without read permission must fail")
+		}
+		if _, err := svc.SuggestClassificationAndTags(ctx, auth, SuggestTagsRequest{TenantRef: "tenant-alpha", AssetID: ""}); err == nil {
+			t.Fatal("SuggestClassificationAndTags without AssetID must fail")
+		}
+		if _, err := svc.SuggestClassificationAndTags(ctx, noReadAuth, SuggestTagsRequest{TenantRef: "tenant-alpha", AssetID: "grp-1"}); err == nil {
+			t.Fatal("SuggestClassificationAndTags without read permission must fail")
+		}
+		if _, err := svc.SuggestClassificationAndTags(ctx, auth, SuggestTagsRequest{TenantRef: "tenant-alpha", AssetID: "missing-id"}); err == nil {
+			t.Fatal("SuggestClassificationAndTags on missing asset must fail")
+		}
+		if _, err := svc.AssignOwner(ctx, auth, AssignOwnerRequest{TenantRef: "tenant-alpha", AssetID: ""}); err == nil {
+			t.Fatal("AssignOwner without AssetID must fail")
+		}
+		if _, err := svc.UpdateDraftMetadata(ctx, auth, UpdateDraftMetadataRequest{TenantRef: "tenant-alpha", AssetID: ""}); err == nil {
+			t.Fatal("UpdateDraftMetadata without AssetID must fail")
+		}
+		if _, err := svc.RecordSupersession(ctx, auth, RecordSupersessionRequest{TenantRef: "tenant-alpha", OlderAssetID: "", NewerAssetID: "grp-2"}); err == nil {
+			t.Fatal("RecordSupersession without OlderAssetID must fail")
+		}
+		if _, err := svc.RecordSupersession(ctx, auth, RecordSupersessionRequest{TenantRef: "tenant-alpha", OlderAssetID: "bad/id", NewerAssetID: "grp-2"}); err == nil {
+			t.Fatal("RecordSupersession with slash OlderAssetID must fail")
+		}
+		if _, err := svc.RecordSupersession(ctx, auth, RecordSupersessionRequest{TenantRef: "tenant-alpha", OlderAssetID: "grp-1", NewerAssetID: "bad/id"}); err == nil {
+			t.Fatal("RecordSupersession with slash NewerAssetID must fail")
+		}
 	})
 }
