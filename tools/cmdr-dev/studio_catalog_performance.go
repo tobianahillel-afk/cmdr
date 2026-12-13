@@ -190,7 +190,7 @@ func main() {
 		[]string{"tenant-perf"},
 		studiocatalog.PermStudioLibraryRead,
 		studiocatalog.PermStudioSkillRead,
-	)
+	).WithEnvironment("env-prod", "env-prod")
 	req := studiocatalog.BrowseRequest{
 		TenantRef:     "tenant-perf",
 		Limit:         25,
