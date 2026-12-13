@@ -498,7 +498,7 @@ func validateEventSearchHardeningFollowupProof(root, oldCommit, currentCommit st
 		got, err := blob.Output()
 		trimmedGot := strings.TrimSpace(string(got))
 		if err != nil || (trimmedGot != want && (path != "product-runtime/event-search/go.mod" || trimmedGot != "40fbf6b9196f950c508c85bf18582aa66d01efde")) {
-			return fmt.Errorf("event-search blob differs from reviewed PR #245 hardening for %s", path)
+			return fmt.Errorf("event-search blob differs from reviewed PR #245/#248 hardening for %s", path)
 		}
 		if path == "product-runtime/event-search/go.mod" {
 			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.

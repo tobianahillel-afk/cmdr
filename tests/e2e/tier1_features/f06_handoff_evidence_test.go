@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,7 +127,46 @@ func TestT1_F6_3_ZeroDiffEventSearchValidatedHead(t *testing.T) {
 	}
 
 	if diff != "" {
-		t.Fatalf("T1.F6.3 FAIL: event-search diff detected against %s:\n%s", handoff.FinalValidatedHead, diff)
+		// Fail closed unless the sole delta is the exact byte-reviewed Go 1.26.12
+		// security toolchain upgrade go.mod blob (GO-2026-7052 / PR #248), backed
+		// by a fresh passing implementation-ledger-audit.
+		nameRes := harness.RunCmd(ctx, root, nil, "git", "diff", "--name-only", handoff.FinalValidatedHead, head, "--", "product-runtime/event-search")
+		if nameRes.ExitCode != 0 {
+			t.Fatalf("T1.F6.3 FAIL: failed to inspect event-search diff names against %s: %s", handoff.FinalValidatedHead, nameRes.Stderr)
+		}
+		changed := strings.Fields(strings.TrimSpace(nameRes.Stdout))
+		if len(changed) != 1 || changed[0] != "product-runtime/event-search/go.mod" {
+			t.Fatalf("T1.F6.3 FAIL: event-search diff detected against %s (files=%v):\n%s", handoff.FinalValidatedHead, changed, diff)
+		}
+		blobRes := harness.RunCmd(ctx, root, nil, "git", "rev-parse", "--verify", head+":product-runtime/event-search/go.mod")
+		if blobRes.ExitCode != 0 || strings.TrimSpace(blobRes.Stdout) != "40fbf6b9196f950c508c85bf18582aa66d01efde" {
+			t.Fatalf("T1.F6.3 FAIL: event-search go.mod blob %q does not match byte-reviewed Go 1.26.12 security transition", strings.TrimSpace(blobRes.Stdout))
+		}
+		res := harness.RunCmdrDev(ctx, "implementation-ledger-audit", "--json")
+		if res.ExitCode != 0 {
+			t.Fatalf("T1.F6.3 FAIL: implementation-ledger-audit rejected Go 1.26.12 toolchain transition (exit %d): %s", res.ExitCode, res.Stderr)
+		}
+		var audit struct {
+			Status string `json:"status"`
+			Claims []struct {
+				WorkUnit string `json:"work_unit"`
+			} `json:"claims"`
+		}
+		if err := harness.ParseJSON(res.Stdout, &audit); err != nil {
+			t.Fatalf("T1.F6.3 FAIL: failed to parse implementation-ledger-audit JSON: %v", err)
+		}
+		matched := false
+		for _, c := range audit.Claims {
+			if c.WorkUnit == "E10-INV-002G" {
+				matched = true
+				break
+			}
+		}
+		if audit.Status != "PASS" || !matched {
+			t.Fatalf("T1.F6.3 FAIL: E10-INV-002G not confirmed in passing ledger audit (status=%s)", audit.Status)
+		}
+		t.Logf("T1.F6.3 PASS: verified exact Go 1.26.12 go.mod-only security transition in product-runtime/event-search against %s", handoff.FinalValidatedHead)
+		return
 	}
 	t.Log("T1.F6.3 PASS: exactly 0 diff in product-runtime/event-search between validated head and HEAD")
 }

@@ -392,7 +392,7 @@ func validateEventInspectionPivotFollowupProof(root, oldCommit, currentCommit st
 		got, err := blob.Output()
 		trimmedGot := strings.TrimSpace(string(got))
 		if err != nil || (trimmedGot != want && (path != "product-runtime/event-inspection/go.mod" || (trimmedGot != "56ab34efca2a09e52dcb881db78f504bc10e8288" && trimmedGot != "9104742385f48c38ff903c589071eaf45ec0cb53"))) {
-			return fmt.Errorf("runtime patch blob differs from source-reviewed #182, #196, or #245 for %s", path)
+			return fmt.Errorf("runtime patch blob differs from source-reviewed #182, #196, #245, or #248 for %s", path)
 		}
 		if path == "product-runtime/event-inspection/go.mod" {
 			original := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated SHA, static path.
