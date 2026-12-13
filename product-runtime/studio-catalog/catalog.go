@@ -160,9 +160,40 @@ func (s *DefaultCatalogService) listScopedAssets(ctx context.Context, auth AuthC
 	return scoped, nil
 }
 
-// cursorMatchesScope binds an opaque cursor to the tenant and caller environment that produced it.
+// canonicalAuthorizedEnvs returns a sorted, deduplicated slice of trimmed authorized environments.
+func canonicalAuthorizedEnvs(envs []string) []string {
+	if len(envs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(envs))
+	out := make([]string, 0, len(envs))
+	for _, e := range envs {
+		t := strings.TrimSpace(e)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// cursorMatchesScope binds an opaque cursor to the tenant, caller environment, and authorized environment set that produced it.
 func cursorMatchesScope(p *CursorPayload, auth AuthContext, tenantRef string) bool {
-	return p != nil && p.TenantID == strings.TrimSpace(tenantRef) && p.EnvironmentID == strings.TrimSpace(auth.EnvironmentID)
+	if p == nil || p.TenantID != strings.TrimSpace(tenantRef) || p.EnvironmentID != strings.TrimSpace(auth.EnvironmentID) {
+		return false
+	}
+	want := canonicalAuthorizedEnvs(auth.AuthorizedEnvironments)
+	got := canonicalAuthorizedEnvs(p.AuthorizedEnvs)
+	if len(want) != len(got) {
+		return false
+	}
+	for i := range want {
+		if want[i] != got[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // clampLimit validates and bounds page limit between 1 and 100 (default 25).
@@ -265,14 +296,15 @@ func (s *DefaultCatalogService) Browse(ctx context.Context, auth AuthContext, re
 	if hasMore && len(pageItems) > 0 {
 		lastItem := pageItems[len(pageItems)-1]
 		cursorNext = EncodeCursor(CursorPayload{
-			Version:       1,
-			TenantID:      strings.TrimSpace(req.TenantRef),
-			EnvironmentID: strings.TrimSpace(auth.EnvironmentID),
-			SortField:     sortField,
-			SortDirection: sortDir,
-			LastValue:     getSortFieldValue(lastItem, sortField),
-			TiebreakerID:  lastItem.ID,
-			Fingerprint:   fmt.Sprintf("fp-%d", len(visible)),
+			Version:        1,
+			TenantID:       strings.TrimSpace(req.TenantRef),
+			EnvironmentID:  strings.TrimSpace(auth.EnvironmentID),
+			AuthorizedEnvs: canonicalAuthorizedEnvs(auth.AuthorizedEnvironments),
+			SortField:      sortField,
+			SortDirection:  sortDir,
+			LastValue:      getSortFieldValue(lastItem, sortField),
+			TiebreakerID:   lastItem.ID,
+			Fingerprint:    fmt.Sprintf("fp-%d", len(visible)),
 		})
 	}
 
@@ -387,14 +419,15 @@ func (s *DefaultCatalogService) Search(ctx context.Context, auth AuthContext, re
 	if hasMore && len(pageItems) > 0 {
 		lastItem := pageItems[len(pageItems)-1]
 		cursorNext = EncodeCursor(CursorPayload{
-			Version:       1,
-			TenantID:      strings.TrimSpace(req.TenantRef),
-			EnvironmentID: strings.TrimSpace(auth.EnvironmentID),
-			SortField:     "updated_at",
-			SortDirection: "desc",
-			LastValue:     lastItem.UpdatedAt.Format(time.RFC3339Nano),
-			TiebreakerID:  lastItem.ID,
-			Fingerprint:   fmt.Sprintf("search-%d", len(matched)),
+			Version:        1,
+			TenantID:       strings.TrimSpace(req.TenantRef),
+			EnvironmentID:  strings.TrimSpace(auth.EnvironmentID),
+			AuthorizedEnvs: canonicalAuthorizedEnvs(auth.AuthorizedEnvironments),
+			SortField:      "updated_at",
+			SortDirection:  "desc",
+			LastValue:      lastItem.UpdatedAt.Format(time.RFC3339Nano),
+			TiebreakerID:   lastItem.ID,
+			Fingerprint:    fmt.Sprintf("search-%d", len(matched)),
 		})
 	}
 
@@ -585,14 +618,15 @@ func (s *DefaultCatalogService) Filter(ctx context.Context, auth AuthContext, re
 	if hasMore && len(pageItems) > 0 {
 		lastItem := pageItems[len(pageItems)-1]
 		cursorNext = EncodeCursor(CursorPayload{
-			Version:       1,
-			TenantID:      strings.TrimSpace(req.TenantRef),
-			EnvironmentID: strings.TrimSpace(auth.EnvironmentID),
-			SortField:     sortField,
-			SortDirection: sortDir,
-			LastValue:     getSortFieldValue(lastItem, sortField),
-			TiebreakerID:  lastItem.ID,
-			Fingerprint:   fmt.Sprintf("filter-%d", len(filtered)),
+			Version:        1,
+			TenantID:       strings.TrimSpace(req.TenantRef),
+			EnvironmentID:  strings.TrimSpace(auth.EnvironmentID),
+			AuthorizedEnvs: canonicalAuthorizedEnvs(auth.AuthorizedEnvironments),
+			SortField:      sortField,
+			SortDirection:  sortDir,
+			LastValue:      getSortFieldValue(lastItem, sortField),
+			TiebreakerID:   lastItem.ID,
+			Fingerprint:    fmt.Sprintf("filter-%d", len(filtered)),
 		})
 	}
 

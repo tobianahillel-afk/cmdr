@@ -552,7 +552,9 @@ func normalizeOutputContract(contract ToolOutputContract) ToolOutputContract {
 	cp.TenantID = strings.TrimSpace(cp.TenantID)
 	cp.ToolID = strings.TrimSpace(cp.ToolID)
 	cp.ToolVersion = strings.TrimSpace(cp.ToolVersion)
-	cp.EnvironmentID = strings.TrimSpace(cp.EnvironmentID)
+	if !hasControlRune(cp.EnvironmentID) {
+		cp.EnvironmentID = strings.TrimSpace(cp.EnvironmentID)
+	}
 	return cp
 }
 
@@ -658,7 +660,7 @@ func DeterministicValidateToolOutputContract(contract *ToolOutputContract, corre
 	if tenantID == "" || hasControlRune(tenantID) || isWildcardScopeSelector(tenantID) {
 		addErr("tenant_id", ErrorCodeCrossScopeBlocked, "Contract requires a valid non-wildcard tenant_id")
 	}
-	if envID != "" && (hasControlRune(envID) || isWildcardScopeSelector(envID)) {
+	if hasControlRune(contract.EnvironmentID) || (envID != "" && isWildcardScopeSelector(envID)) {
 		addErr("environment_id", ErrorCodeCrossScopeBlocked, "Contract environment_id must not be a wildcard or contain control characters")
 	}
 	if contract.AllowAutoPromotion || strings.TrimSpace(contract.AutoPromotionTarget) != "" {
@@ -769,6 +771,7 @@ func (s *DefaultToolOutputService) InspectToolOutputContract(ctx context.Context
 		tool, tErr := s.tools.Get(ctx, tenantID, id)
 		if tErr != nil || tool == nil || strings.TrimSpace(tool.TenantID) != tenantID ||
 			strings.TrimSpace(tool.Version.SemVer) != strings.TrimSpace(contract.ToolVersion) ||
+			strings.TrimSpace(tool.EnvironmentID) != strings.TrimSpace(contract.EnvironmentID) ||
 			!contractMatchesCallerEnv(ac, strings.TrimSpace(tool.EnvironmentID)) {
 			return nil, NewAssetNotFoundError(id, tenantID, corr)
 		}
@@ -894,11 +897,14 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	sanitizer := newOutputSanitizer(sensitiveFields, restrictedFields, canReadRestricted, sortedSecrets)
 	sanitizedMap := sanitizer.sanitizeMap(raw.StructuredData, 0)
 
-	artifacts, resolvedArtEnv, aErr := sanitizeArtifactRefs(raw.ArtifactRefs, tenantID, effectiveEnv, ac.AuthorizedEnvironments, contract.SupportsArtifacts, canReadRestricted, canReadInvestigateArtifact, hasGovernResultRead, sortedSecrets, corr)
+	artifacts, resolvedArtEnv, aErr := sanitizeArtifactRefs(raw.ArtifactRefs, tenantID, effectiveEnv, ac, contract.SupportsArtifacts, canReadRestricted, canReadInvestigateArtifact, hasGovernResultRead, sortedSecrets, corr)
 	if aErr != nil {
 		return nil, aErr
 	}
 	if effectiveEnv == "" && resolvedArtEnv != "" {
+		if !contractMatchesCallerEnv(ac, resolvedArtEnv) {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment is not authorized for caller scope (cross-scope-blocked)", corr, 403, false)
+		}
 		effectiveEnv = resolvedArtEnv
 		prov.EnvironmentID = resolvedArtEnv
 	}
@@ -1188,7 +1194,7 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 	if stamp.tenantID != tenantID || strings.TrimSpace(req.Outcome.TenantID) != tenantID || strings.TrimSpace(req.Outcome.Provenance.TenantID) != tenantID {
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "Cannot link technical output across tenants (cross-scope-blocked)", corr, 403, false)
 	}
-	if isWildcardScopeSelector(targetEnv) || hasControlRune(targetEnv) || stamp.environmentID != outEnv || provEnv != outEnv ||
+	if isWildcardScopeSelector(targetEnv) || hasControlRune(req.EnvironmentRef) || hasControlRune(targetEnv) || stamp.environmentID != outEnv || provEnv != outEnv ||
 		!contractMatchesCallerEnv(ac, targetEnv) || !contractMatchesCallerEnv(ac, outEnv) ||
 		(outEnv != "" && targetEnv != "" && outEnv != targetEnv) ||
 		(outEnv != "" && targetEnv == "" && strings.TrimSpace(ac.EnvironmentID) != outEnv) ||
@@ -1393,7 +1399,7 @@ func redactProvenance(p ToolCallProvenance, sortedSecrets []string) ToolCallProv
 	return cp
 }
 
-func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv string, authorizedEnvs []string, supportsArtifacts, canReadRestricted, canReadInvestigateArtifact, hasGovernResultRead bool, sortedSecrets []string, corr string) ([]OutputArtifactRef, string, *ErrorEnvelope) {
+func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv string, ac AuthContext, supportsArtifacts, canReadRestricted, canReadInvestigateArtifact, hasGovernResultRead bool, sortedSecrets []string, corr string) ([]OutputArtifactRef, string, *ErrorEnvelope) {
 	if len(refs) == 0 {
 		return nil, effectiveEnv, nil
 	}
@@ -1410,7 +1416,7 @@ func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv strin
 		aEnv := strings.TrimSpace(a.EnvironmentID)
 		owner := strings.TrimSpace(a.Owner)
 		sha := strings.TrimSpace(a.SHA256)
-		if refID == "" || kind == "" || hasControlRune(refID) || hasControlRune(kind) || hasControlRune(aEnv) || hasControlRune(owner) || hasControlRune(sha) || isWildcardScopeSelector(refID) {
+		if refID == "" || kind == "" || hasControlRune(refID) || hasControlRune(kind) || hasControlRune(a.EnvironmentID) || hasControlRune(owner) || hasControlRune(sha) || isWildcardScopeSelector(refID) {
 			return nil, "", NewError(ErrorCodeInvalidInput, "Artifact reference contains invalid, empty, wildcard, or control-character fields", corr, 400, false)
 		}
 		isGovernResultRef := isReadOnlyGovernResultRef(kind, owner, a.ReadOnly)
@@ -1424,12 +1430,15 @@ func sanitizeArtifactRefs(refs []OutputArtifactRef, tenantID, effectiveEnv strin
 			return nil, "", NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment does not match call environment (cross-scope-blocked)", corr, 403, false)
 		}
 		if aEnv != "" {
+			if !contractMatchesCallerEnv(ac, aEnv) {
+				return nil, "", NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment is not authorized (cross-scope-blocked)", corr, 403, false)
+			}
 			observedEnv = aEnv
 		} else {
 			sawEmptyEnv = true
-		}
-		if len(authorizedEnvs) > 0 && (aEnv == "" || !containsTenant(authorizedEnvs, aEnv)) {
-			return nil, "", NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment is not authorized (cross-scope-blocked)", corr, 403, false)
+			if len(ac.AuthorizedEnvironments) > 0 {
+				return nil, "", NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment is not authorized (cross-scope-blocked)", corr, 403, false)
+			}
 		}
 		if isGovernResultRef && !hasGovernResultRead {
 			return nil, "", NewPermissionDeniedError(PermGovernResultRead, corr)

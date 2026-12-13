@@ -472,3 +472,278 @@ func TestREM01_StudioEnvironmentIsolationMatrix(t *testing.T) {
 		assertStatusCode(t, "MSSP RegisterOutputContract cross-tenant", errEnv, 403, ErrorCodeCrossScopeBlocked)
 	})
 }
+
+// TestREM01_L2HardeningRegressions covers every finding raised by L2 Round 1 (47fc2a60):
+// P1-1 (unscoped caller + tenant-scoped tool + env-scoped bindings/secrets),
+// P1-2 (unscoped caller + tenant-scoped output contract + env-scoped ArtifactRefs),
+// P2-1 (whitespace control-rune laundering "\n"/"\r"/"\t" and ValidateEnvironmentContext),
+// P2-2 (multi-env catalog cursor revocation when AuthorizedEnvironments shrinks),
+// P2-3 (InspectToolOutputContract tool/contract environment drift),
+// and cross-env enforcement on ValidateToolOutputContract / EvaluateTechnicalOutcome / ExplainToolError / PrepareConsumerOutputLink.
+func TestREM01_L2HardeningRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	fullPerms := []string{
+		PermStudioLibraryRead,
+		PermStudioSkillRead,
+		PermStudioArtifactManage,
+		PermCmdrStudioVersionRead,
+		PermInvestigateArtifactRead,
+		PermGovernResultRead,
+		PermCommandRead,
+	}
+	unscoped := NewAuthContext("usr-unscoped", "tenant-alpha", []string{"tenant-alpha"}, fullPerms...)
+	devAuth := NewAuthContext("usr-dev", "tenant-alpha", []string{"tenant-alpha"}, fullPerms...).WithEnvironment("env-dev", "env-dev")
+	prodAuth := NewAuthContext("usr-prod", "tenant-alpha", []string{"tenant-alpha"}, fullPerms...).WithEnvironment("env-prod", "env-prod")
+
+	t.Run("P1_1_UnscopedCallerCannotBindOrProbeEnvScopedResourcesViaTenantScopedTool", func(t *testing.T) {
+		toolStore := NewInMemoryToolStore()
+		_ = toolStore.Put(ctx, &ToolDefinition{
+			ID: "tool-global-refs", TenantID: "tenant-alpha", EnvironmentID: "",
+			Name: "Global Ref Tool", Purpose: "Tenant-scoped tool with ref params",
+			FunctionalState: ToolStateAvailableReference,
+			Version:         VersionInfo{VersionID: "v1.0.0", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+			ExecutionNature: ExecutionNatureDeterministic,
+			InputContract: &ToolInputContract{
+				ToolID: "tool-global-refs", ToolVersion: "1.0.0", TenantID: "tenant-alpha", EnvironmentID: "",
+				Parameters: []InputParameterDefinition{
+					{Name: "api_key", FunctionalType: FunctionalTypeSecretRef, Required: false},
+					{Name: "host", FunctionalType: FunctionalTypeEntityRef, Required: false},
+					{Name: "query", FunctionalType: FunctionalTypeQueryAssetRef, Required: false},
+				},
+			},
+		})
+
+		probeCount := 0
+		secretAuth := stubSecretAuthorizer{
+			fn: func(_ context.Context, _ SecretReferenceCheckRequest) (SecretReferenceCheckResult, error) {
+				probeCount++
+				return SecretReferenceCheckResult{
+					Exists: true, Authorized: true, TenantID: "tenant-alpha", EnvironmentID: "env-prod", SecretType: "api-key",
+				}, nil
+			},
+		}
+		inputSvc := NewDefaultToolInputServiceWithAuthorizer(toolStore, secretAuth)
+
+		// 1. Unscoped caller supplying env-prod EntityRef / QueryAssetRef / SecretRef is blocked BEFORE outbound probe.
+		out1, err := inputSvc.ValidateInputBindings(ctx, &unscoped, &ValidateInputBindingsRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-global-refs", ToolVersion: "1.0.0",
+			Bindings: []InputBinding{
+				{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-prod", "tenant-alpha", "env-prod", "api-key")},
+				{ParameterName: "host", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "host-prod", Kind: "host", TenantID: "tenant-alpha", EnvironmentID: "env-prod"}},
+				{ParameterName: "query", SourceType: BindingSourceAssetRef, QueryAssetRef: &QueryAssetReference{AssetID: "q-prod", TenantID: "tenant-alpha", EnvironmentID: "env-prod"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if out1.Valid || out1.State != ValidationStateCrossScopeBlocked || out1.InvocationReady || probeCount != 0 {
+			t.Fatalf("P1-1 regression: unscoped caller bypassed env check or triggered probe (calls=%d): %+v", probeCount, out1)
+		}
+
+		// 2. Unscoped caller supplying blank-env SecretRef where Settings returns env-prod secret MUST still fail closed.
+		out2, err := inputSvc.ValidateInputBindings(ctx, &unscoped, &ValidateInputBindingsRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-global-refs", ToolVersion: "1.0.0",
+			Bindings: []InputBinding{
+				{ParameterName: "api_key", SourceType: BindingSourceSecretRef, SecretRef: NewSecretReference("sec-blank-to-prod", "tenant-alpha", "", "api-key")},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if out2.Valid || out2.State != ValidationStateCrossScopeBlocked || out2.InvocationReady || out2.SecretAuthorityVerified {
+			t.Fatalf("P1-1 regression: unscoped caller accepted env-prod Settings response: %+v", out2)
+		}
+
+		// 3. Empty binding carrying env-prod metadata on unscoped caller is also cross-scope-blocked.
+		out3, err := inputSvc.ValidateInputBindings(ctx, &unscoped, &ValidateInputBindingsRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-global-refs", ToolVersion: "1.0.0",
+			Bindings: []InputBinding{
+				{ParameterName: "host", SourceType: BindingSourceEntityRef, EnvironmentID: "env-prod"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if out3.Valid || out3.State != ValidationStateCrossScopeBlocked {
+			t.Fatalf("P1-1 regression: empty binding env-prod not blocked for unscoped caller: %+v", out3)
+		}
+	})
+
+	t.Run("P1_2_UnscopedCallerCannotSealEnvViaArtifactRefsInEvaluateTechnicalOutcome", func(t *testing.T) {
+		toolStore := NewInMemoryToolStore()
+		_ = toolStore.Put(ctx, &ToolDefinition{
+			ID: "tool-global-out", TenantID: "tenant-alpha", EnvironmentID: "",
+			Name: "Global Output Tool", Purpose: "Tenant-scoped output tool",
+			FunctionalState: ToolStateAvailableReference,
+			Version:         VersionInfo{VersionID: "v1.0.0", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+			ExecutionNature: ExecutionNatureDeterministic,
+		})
+		outStore := NewInMemoryToolOutputContractStore()
+		outSvc := NewDefaultToolOutputService(outStore, toolStore)
+
+		c := sampleOutputContract("tenant-alpha", "")
+		c.ToolID = "tool-global-out"
+		c.ToolVersion = "1.0.0"
+		if _, errEnv := outSvc.RegisterOutputContract(ctx, &unscoped, c, "corr-p12-reg"); errEnv != nil {
+			t.Fatalf("register tenant-scoped contract failed: %v", errEnv)
+		}
+
+		prov := sampleProvenance("tenant-alpha", "", "corr-p12-eval")
+		prov.ToolID = "tool-global-out"
+		prov.ToolVersion = "1.0.0"
+		prov.EnvironmentID = ""
+		_, errEnv := outSvc.EvaluateTechnicalOutcome(ctx, &unscoped, "tenant-alpha", "tool-global-out", RawTechnicalOutputInput{
+			State:          ToolExecStateComplete,
+			StructuredData: map[string]any{"records": []string{"ok"}},
+			ArtifactRefs: []OutputArtifactRef{
+				{RefID: "art-prod-1", Kind: "log", TenantID: "tenant-alpha", EnvironmentID: "env-prod", Owner: "studio", ReadOnly: true},
+			},
+			Provenance: prov,
+		}, nil)
+		assertStatusCode(t, "P1-2 EvaluateTechnicalOutcome unscoped caller with env-prod artifact", errEnv, 403, ErrorCodeCrossScopeBlocked)
+
+		// Cross-env checks for ValidateToolOutputContract, EvaluateTechnicalOutcome, ExplainToolError, PrepareConsumerOutputLink.
+		prodC := sampleOutputContract("tenant-alpha", "env-prod")
+		prodC.ToolID = "tool-prod-out"
+		prodC.ToolVersion = "1.0.0"
+		_ = toolStore.Put(ctx, &ToolDefinition{
+			ID: "tool-prod-out", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+			Name: "Prod Out Tool", Purpose: "p", FunctionalState: ToolStateAvailableReference,
+			Version: VersionInfo{VersionID: "v1.0.0", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+		})
+		if _, errEnv := outSvc.RegisterOutputContract(ctx, &prodAuth, prodC, "corr-prod-reg"); errEnv != nil {
+			t.Fatalf("register prod contract failed: %v", errEnv)
+		}
+		vRes, errEnv := outSvc.ValidateToolOutputContract(ctx, &devAuth, "tenant-alpha", &prodC, "corr-val-xenv")
+		if errEnv != nil || vRes.Valid {
+			t.Fatalf("ValidateToolOutputContract must mark cross-env contract invalid, got res=%+v err=%v", vRes, errEnv)
+		}
+		prodProv := sampleProvenance("tenant-alpha", "env-prod", "corr-prod-eval")
+		prodProv.ToolID = "tool-prod-out"
+		prodProv.ToolVersion = "1.0.0"
+		prodOutcome, errEnv := outSvc.EvaluateTechnicalOutcome(ctx, &prodAuth, "tenant-alpha", "tool-prod-out", RawTechnicalOutputInput{
+			State:          ToolExecStateFailed,
+			StructuredData: map[string]any{"records": []string{}},
+			Error:          &ExecutionError{Code: "DNS_TIMEOUT", Category: "timeout", Message: "timed out"},
+			Provenance:     prodProv,
+		}, nil)
+		if errEnv != nil || prodOutcome == nil {
+			t.Fatalf("prod EvaluateTechnicalOutcome failed: %v", errEnv)
+		}
+		_, errEnv = outSvc.ExplainToolError(ctx, &devAuth, "tenant-alpha", prodOutcome, &prodC)
+		assertStatusCode(t, "ExplainToolError cross-env", errEnv, 403, ErrorCodeCrossScopeBlocked)
+		_, errEnv = outSvc.PrepareConsumerOutputLink(ctx, &devAuth, ConsumerOutputLinkRequest{
+			TenantRef: "tenant-alpha", EnvironmentRef: "env-prod", TargetProduct: "investigate",
+			TargetObjectRef: "case-1", Outcome: prodOutcome, CorrelationID: "corr-prod-eval",
+		})
+		assertStatusCode(t, "PrepareConsumerOutputLink cross-env", errEnv, 403, ErrorCodeCrossScopeBlocked)
+		// Whitespace control-rune in PrepareConsumerOutputLink EnvironmentRef fails closed (P2-1).
+		_, errEnv = outSvc.PrepareConsumerOutputLink(ctx, &prodAuth, ConsumerOutputLinkRequest{
+			TenantRef: "tenant-alpha", EnvironmentRef: "\n", TargetProduct: "investigate",
+			TargetObjectRef: "case-1", Outcome: prodOutcome, CorrelationID: "corr-prod-eval",
+		})
+		assertStatusCode(t, "PrepareConsumerOutputLink newline env", errEnv, 403, ErrorCodeCrossScopeBlocked)
+	})
+
+	t.Run("P2_1_WhitespaceControlRuneLaunderingBlockedEverywhere", func(t *testing.T) {
+		toolSvc := NewDefaultToolService(NewInMemoryToolStore())
+		inputSvc := NewDefaultToolInputService(NewInMemoryToolStore())
+
+		for _, ctrl := range []string{"\n", "\r", "\t", " \n "} {
+			if EnvironmentVisibleToCaller(devAuth, ctrl) {
+				t.Fatalf("EnvironmentVisibleToCaller laundered control rune %q", ctrl)
+			}
+			_, err := toolSvc.CreateDraftTool(ctx, &devAuth, &CreateDraftToolRequest{
+				TenantRef: "tenant-alpha", EnvironmentID: ctrl, Name: "Ctrl", Purpose: "p",
+			})
+			assertStatusCode(t, "CreateDraftTool control env", err, 403, ErrorCodeCrossScopeBlocked)
+
+			_, err = toolSvc.ValidateToolContract(ctx, &devAuth, &ValidateToolContractRequest{
+				TenantRef: "tenant-alpha",
+				Tool:      &ToolDefinition{ID: "t-ctrl", TenantID: "tenant-alpha", EnvironmentID: ctrl, Name: "Ctrl", Purpose: "p"},
+			})
+			assertStatusCode(t, "ValidateToolContract control env", err, 403, ErrorCodeCrossScopeBlocked)
+
+			_, err = inputSvc.SuggestInputMapping(ctx, &devAuth, &SuggestInputMappingRequest{
+				TenantRef:       "tenant-alpha",
+				Contract:        &ToolInputContract{ToolID: "t", ToolVersion: "1.0.0", TenantID: "tenant-alpha", EnvironmentID: ctrl},
+				AvailableFields: []string{"x"},
+			})
+			assertStatusCode(t, "SuggestInputMapping control env", err, 403, ErrorCodeCrossScopeBlocked)
+
+			outCtrl := DeterministicValidateToolOutputContract(&ToolOutputContract{
+				ToolID: "t", ToolVersion: "1.0.0", TenantID: "tenant-alpha", EnvironmentID: ctrl,
+				Fields: []OutputFieldDefinition{{Name: "r", FunctionalType: "string"}},
+			}, "corr-ctrl-out")
+			if outCtrl.Valid {
+				t.Fatalf("DeterministicValidateToolOutputContract laundered control env %q", ctrl)
+			}
+
+			// ScopeFromAuth preserves control runes and DeterministicValidateInputBindings rejects them.
+			ctrlAuth := devAuth.WithEnvironment("env-dev" + ctrl)
+			scope := ScopeFromAuth(&ctrlAuth)
+			if !hasControlRune(scope.EnvironmentID) {
+				t.Fatalf("ScopeFromAuth stripped control rune from %q", ctrlAuth.EnvironmentID)
+			}
+			inRes := DeterministicValidateInputBindings(sampleToolInputContract("tenant-alpha", "t"), nil, scope, "corr-ctrl-in")
+			if inRes.Valid || inRes.State != ValidationStateCrossScopeBlocked {
+				t.Fatalf("DeterministicValidateInputBindings did not reject control env %q: %+v", ctrl, inRes)
+			}
+		}
+		// Bad AuthorizedEnvironments inside CallerScopeContext fails DeterministicValidateInputBindings.
+		badScope := CallerScopeContext{TenantID: "tenant-alpha", AuthorizedEnvironments: []string{"*"}}
+		if res := DeterministicValidateInputBindings(sampleToolInputContract("tenant-alpha", "t"), nil, badScope, "corr-bad-ae"); res.Valid || res.State != ValidationStateCrossScopeBlocked {
+			t.Fatalf("expected wildcard AuthorizedEnvironments blocked in DeterministicValidateInputBindings, got %+v", res)
+		}
+	})
+
+	t.Run("P2_2_MultiEnvCursorRevocationBinding", func(t *testing.T) {
+		catStore := NewInMemoryStore()
+		catSvc := NewCatalogService(catStore)
+		for _, spec := range []struct{ id, env string }{
+			{"a-1", ""}, {"a-2", "env-dev"}, {"a-3", "env-prod"},
+		} {
+			a := createTestAsset("tenant-alpha", spec.id, spec.id, AssetKindSkill, LifecycleStateDraft)
+			a.EnvironmentID = spec.env
+			a.UpdatedAt = now
+			_ = catStore.Put(ctx, a)
+		}
+		multiAuth := NewAuthContext("usr-multi", "tenant-alpha", []string{"tenant-alpha"}, fullPerms...)
+		multiAuth.AuthorizedEnvironments = []string{"env-dev", "env-prod"}
+		page1, err := catSvc.Browse(ctx, multiAuth, BrowseRequest{TenantRef: "tenant-alpha", Limit: 1, SortField: "id", SortDirection: "asc"})
+		if err != nil || page1.Pagination.CursorNext == "" {
+			t.Fatalf("multi-env Browse page 1 failed: %v", err)
+		}
+		// Revoke env-prod while keeping EnvironmentID == "": replaying cursor MUST fail with 400 invalid-cursor.
+		revokedMulti := NewAuthContext("usr-multi", "tenant-alpha", []string{"tenant-alpha"}, fullPerms...)
+		revokedMulti.AuthorizedEnvironments = []string{"env-dev"}
+		_, curErr := catSvc.Browse(ctx, revokedMulti, BrowseRequest{
+			TenantRef: "tenant-alpha", Limit: 1, SortField: "id", SortDirection: "asc", Cursor: page1.Pagination.CursorNext,
+		})
+		assertStatusCode(t, "P2-2 revoked multi-env cursor replay", curErr, 400, ErrorCodeInvalidCursor)
+	})
+
+	t.Run("P2_3_InspectToolOutputContractRejectsToolContractEnvDrift", func(t *testing.T) {
+		toolStore := NewInMemoryToolStore()
+		outStore := NewInMemoryToolOutputContractStore()
+		outSvc := NewDefaultToolOutputService(outStore, toolStore)
+
+		_ = toolStore.Put(ctx, &ToolDefinition{
+			ID: "tool-drift", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+			Name: "Drift Tool", Purpose: "p", FunctionalState: ToolStateAvailableReference,
+			Version: VersionInfo{VersionID: "v1.0.0", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+		})
+		driftedContract := sampleOutputContract("tenant-alpha", "env-dev")
+		driftedContract.ToolID = "tool-drift"
+		driftedContract.ToolVersion = "1.0.0"
+		if err := outStore.Put(ctx, driftedContract); err != nil {
+			t.Fatalf("seed drifted contract failed: %v", err)
+		}
+		multiAuth := NewAuthContext("usr-multi", "tenant-alpha", []string{"tenant-alpha"}, fullPerms...)
+		multiAuth.AuthorizedEnvironments = []string{"env-dev", "env-prod"}
+		_, errEnv := outSvc.InspectToolOutputContract(ctx, &multiAuth, "tenant-alpha", "tool-drift", "corr-drift-404")
+		assertStatusCode(t, "P2-3 InspectToolOutputContract env drift", errEnv, 404, ErrorCodeAssetNotFound)
+	})
+}

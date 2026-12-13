@@ -304,14 +304,15 @@ type PaginationInfo struct {
 
 // CursorPayload represents decoded internal cursor structure.
 type CursorPayload struct {
-	Version       int    `json:"v"`
-	TenantID      string `json:"t"`
-	EnvironmentID string `json:"e,omitempty"`
-	SortField     string `json:"sf"`
-	SortDirection string `json:"sd"` // "asc" or "desc"
-	LastValue     string `json:"lv"`
-	TiebreakerID  string `json:"id"`
-	Fingerprint   string `json:"fp"`
+	Version        int      `json:"v"`
+	TenantID       string   `json:"t"`
+	EnvironmentID  string   `json:"e,omitempty"`
+	AuthorizedEnvs []string `json:"ae,omitempty"`
+	SortField      string   `json:"sf"`
+	SortDirection  string   `json:"sd"` // "asc" or "desc"
+	LastValue      string   `json:"lv"`
+	TiebreakerID   string   `json:"id"`
+	Fingerprint    string   `json:"fp"`
 }
 
 var (

@@ -213,11 +213,14 @@ func ValidateEnvironmentContext(auth AuthContext, correlationID string) *ErrorEn
 // and belongs to the caller's AuthorizedEnvironments (when set). A caller with neither an active nor an
 // authorized environment cannot see environment-scoped objects (no implicit wildcard default).
 func EnvironmentVisibleToCaller(auth AuthContext, objectEnv string) bool {
+	if hasControlRune(objectEnv) {
+		return false
+	}
 	obj := strings.TrimSpace(objectEnv)
 	if obj == "" {
 		return true
 	}
-	if isWildcardScopeSelector(obj) || hasControlRune(objectEnv) {
+	if isWildcardScopeSelector(obj) {
 		return false
 	}
 	caller := strings.TrimSpace(auth.EnvironmentID)
@@ -248,11 +251,14 @@ func RequireActiveTenantMutation(auth AuthContext, tenantRef string, correlation
 // An explicit request environment must be visible to the caller; an omitted one inherits the caller's
 // active environment (never an unauthorized fallback); with neither, the object is tenant-scoped.
 func resolveMutationEnvironment(auth AuthContext, requested string, correlationID string) (string, *ErrorEnvelope) {
+	if hasControlRune(requested) {
+		return "", NewError(ErrorCodeCrossScopeBlocked, "Requested environment contains forbidden control characters (cross-scope-blocked)", correlationID, 403, false)
+	}
 	req := strings.TrimSpace(requested)
 	if req == "" {
 		return strings.TrimSpace(auth.EnvironmentID), nil
 	}
-	if isWildcardScopeSelector(req) || hasControlRune(requested) || !EnvironmentVisibleToCaller(auth, req) {
+	if isWildcardScopeSelector(req) || !EnvironmentVisibleToCaller(auth, req) {
 		return "", NewError(ErrorCodeCrossScopeBlocked, "Requested environment is not authorized for caller (cross-scope-blocked)", correlationID, 403, false)
 	}
 	return req, nil
