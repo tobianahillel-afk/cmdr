@@ -421,8 +421,8 @@ func TestAdversarial_InMemoryStore_ConcurrentReadWriteStress(t *testing.T) {
 				assetID := fmt.Sprintf("asset-%02d", (workerID+i)%30)
 
 				switch op {
-				case 0: // Put
-					a := makeTestAsset("tenant-stress", assetID, AssetKindWorkflow, fmt.Sprintf("Wfl %d", i), LifecycleStatePublished, RiskClassificationMedium)
+				case 0: // Put (mutable drafts; immutable published assets are protected by ErrImmutableAssetMutation)
+					a := makeTestAsset("tenant-stress", assetID, AssetKindWorkflow, fmt.Sprintf("Wfl %d", i), LifecycleStateDraft, RiskClassificationMedium)
 					if err := store.Put(ctx, a); err != nil {
 						atomic.AddInt64(&errorCount, 1)
 					}

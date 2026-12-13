@@ -40,63 +40,388 @@ type Store interface {
 	GetAllAssetsAcrossTenants(ctx context.Context) ([]*Asset, error) // For internal oracle checking
 }
 
-// InMemoryStore provides a thread-safe in-memory store for assets.
+// AtomicAssetStore extends Store with unambiguous create/update separation,
+// optimistic concurrency control (CAS), immutability preservation, and
+// single-lock atomic supersession commits (AUDIT-B, AUDIT-C).
+type AtomicAssetStore interface {
+	Store
+	Create(ctx context.Context, asset *Asset) (*Asset, error)
+	Update(ctx context.Context, tenantID, assetID string, expectedRevision uint64, allowImmutableGovernance bool, mutate func(*Asset) error) (*Asset, error)
+	CompareAndSwap(ctx context.Context, expectedRevision uint64, asset *Asset) (*Asset, error)
+	RecordSupersessionAtomic(ctx context.Context, tenantID, olderID, newerID string, validateAndMutate func(older, newer *Asset, allTenantAssets []*Asset) error) (*Asset, *Asset, error)
+}
+
+type assetStoreKey struct {
+	tenantID string
+	assetID  string
+}
+
+const maxStoreIdentifierLen = 256
+
+// validateStoreIdentifier enforces strict non-ambiguous identifiers across Studio stores
+// (rejecting blanks, surrounding whitespace, control characters, path separators, wildcards, and traversal).
+func validateStoreIdentifier(value, field string) error {
+	if value == "" || strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%w: %s cannot be blank", ErrInvalidIdentifier, field)
+	}
+	if value != strings.TrimSpace(value) {
+		return fmt.Errorf("%w: %s must not contain leading or trailing whitespace", ErrInvalidIdentifier, field)
+	}
+	if len(value) > maxStoreIdentifierLen {
+		return fmt.Errorf("%w: %s exceeds maximum length %d", ErrInvalidIdentifier, field, maxStoreIdentifierLen)
+	}
+	if strings.Contains(value, "..") {
+		return fmt.Errorf("%w: %s must not contain traversal sequence '..'", ErrInvalidIdentifier, field)
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == '*' {
+			return fmt.Errorf("%w: %s contains forbidden character or control rune", ErrInvalidIdentifier, field)
+		}
+	}
+	return nil
+}
+
+func validateAssetStoreRecord(asset *Asset) error {
+	if asset == nil {
+		return fmt.Errorf("cannot store nil asset")
+	}
+	if err := validateStoreIdentifier(asset.TenantID, "tenant_id"); err != nil {
+		return err
+	}
+	if err := validateStoreIdentifier(asset.ID, "asset_id"); err != nil {
+		return err
+	}
+	if asset.EnvironmentID != "" {
+		if err := validateStoreIdentifier(asset.EnvironmentID, "environment_id"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isAssetImmutable(a *Asset) bool {
+	if a == nil {
+		return false
+	}
+	return a.LifecycleState != LifecycleStateDraft || a.Version.IsImmutable
+}
+
+func assertNoIdentityRebinding(existing, candidate *Asset) error {
+	if candidate.TenantID != existing.TenantID || candidate.ID != existing.ID {
+		return fmt.Errorf("cannot rebind asset identity from (%q,%q) to (%q,%q)", existing.TenantID, existing.ID, candidate.TenantID, candidate.ID)
+	}
+	if existing.EnvironmentID != "" && candidate.EnvironmentID != existing.EnvironmentID {
+		return fmt.Errorf("cannot rebind asset environment from %q to %q", existing.EnvironmentID, candidate.EnvironmentID)
+	}
+	if existing.Type != "" && candidate.Type != existing.Type {
+		return fmt.Errorf("cannot rebind asset kind from %q to %q", existing.Type, candidate.Type)
+	}
+	return nil
+}
+
+func assertImmutableContractFieldsUnchanged(existing, candidate *Asset) error {
+	if candidate.Name != existing.Name ||
+		candidate.DisplayName != existing.DisplayName ||
+		candidate.Description != existing.Description ||
+		candidate.ExecutionClass != existing.ExecutionClass ||
+		candidate.RiskClassification != existing.RiskClassification ||
+		candidate.DeliveryMode != existing.DeliveryMode ||
+		candidate.IsAIPowered != existing.IsAIPowered ||
+		candidate.HasNonAIFallback != existing.HasNonAIFallback ||
+		candidate.Version.VersionID != existing.Version.VersionID ||
+		candidate.Version.SemVer != existing.Version.SemVer ||
+		len(candidate.Parameters) != len(existing.Parameters) ||
+		len(candidate.Dependencies) != len(existing.Dependencies) {
+		return ErrImmutableAssetMutation
+	}
+	for i := range existing.Parameters {
+		if candidate.Parameters[i].Name != existing.Parameters[i].Name ||
+			candidate.Parameters[i].Type != existing.Parameters[i].Type ||
+			candidate.Parameters[i].Required != existing.Parameters[i].Required ||
+			candidate.Parameters[i].Description != existing.Parameters[i].Description {
+			return ErrImmutableAssetMutation
+		}
+	}
+	for i := range existing.Dependencies {
+		if candidate.Dependencies[i] != existing.Dependencies[i] {
+			return ErrImmutableAssetMutation
+		}
+	}
+	return nil
+}
+
+// InMemoryStore provides a thread-safe in-memory store for assets with composite struct keys,
+// strict identifier validation, CAS optimistic concurrency control, and version immutability.
 type InMemoryStore struct {
 	mu     sync.RWMutex
-	assets map[string]*Asset // keyed by tenantID + "/" + assetID
+	assets map[assetStoreKey]*Asset
 }
 
 // NewInMemoryStore initializes an empty in-memory store.
 func NewInMemoryStore() *InMemoryStore {
 	return &InMemoryStore{
-		assets: make(map[string]*Asset),
+		assets: make(map[assetStoreKey]*Asset),
 	}
 }
 
-// Get retrieves an asset by tenant and ID.
+// Get retrieves an asset by exact composite (tenantID, assetID) key.
 func (s *InMemoryStore) Get(ctx context.Context, tenantID, assetID string) (*Asset, error) {
+	if validateStoreIdentifier(tenantID, "tenant_id") != nil || validateStoreIdentifier(assetID, "asset_id") != nil {
+		return nil, nil
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	key := tenantID + "/" + assetID
-	a, ok := s.assets[key]
+	a, ok := s.assets[assetStoreKey{tenantID: tenantID, assetID: assetID}]
 	if !ok {
 		return nil, nil
 	}
 	return a.Clone(), nil
 }
 
-// List returns all assets for a given tenant.
+// List returns all assets strictly belonging to tenantID using exact struct-key equality.
 func (s *InMemoryStore) List(ctx context.Context, tenantID string) ([]*Asset, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	prefix := tenantID + "/"
 	var result []*Asset
 	for k, a := range s.assets {
-		if strings.HasPrefix(k, prefix) {
+		if k.tenantID == tenantID && a != nil && a.TenantID == tenantID {
 			result = append(result, a.Clone())
 		}
 	}
 	return result, nil
 }
 
-// Put stores or updates an asset.
-func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
-	if asset == nil {
-		return fmt.Errorf("cannot put nil asset")
+// Create atomically inserts a new asset, rejecting duplicates with ErrAssetAlreadyExists.
+func (s *InMemoryStore) Create(ctx context.Context, asset *Asset) (*Asset, error) {
+	if err := validateAssetStoreRecord(asset); err != nil {
+		return nil, err
 	}
+	key := assetStoreKey{tenantID: asset.TenantID, assetID: asset.ID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.assets[key]; exists {
+		return nil, ErrAssetAlreadyExists
+	}
+	cp := asset.Clone()
+	if cp.LifecycleState != LifecycleStateDraft {
+		cp.Version.IsImmutable = true
+	}
+	cp.Revision = 1
+	s.assets[key] = cp
+	return cp.Clone(), nil
+}
+
+// Put inserts a new asset or updates an existing mutable draft asset.
+// Overwriting any existing non-draft or immutable asset fails closed with ErrImmutableAssetMutation,
+// and silent identity/environment/kind rebinding is rejected.
+func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
+	if err := validateAssetStoreRecord(asset); err != nil {
+		return err
+	}
+	key := assetStoreKey{tenantID: asset.TenantID, assetID: asset.ID}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := asset.Clone()
-	key := cp.TenantID + "/" + cp.ID
+	if existing, exists := s.assets[key]; exists {
+		if isAssetImmutable(existing) {
+			return ErrImmutableAssetMutation
+		}
+		if err := assertNoIdentityRebinding(existing, cp); err != nil {
+			return err
+		}
+		cp.Revision = existing.Revision + 1
+	} else {
+		if cp.Revision == 0 {
+			cp.Revision = 1
+		}
+	}
+	if cp.LifecycleState != LifecycleStateDraft {
+		cp.Version.IsImmutable = true
+	}
 	s.assets[key] = cp
 	return nil
 }
 
-// Delete removes an asset by tenant and ID.
-func (s *InMemoryStore) Delete(ctx context.Context, tenantID, assetID string) error {
+// CompareAndSwap atomically replaces an existing mutable draft asset only when its revision matches expectedRevision.
+func (s *InMemoryStore) CompareAndSwap(ctx context.Context, expectedRevision uint64, asset *Asset) (*Asset, error) {
+	if expectedRevision == 0 {
+		return nil, fmt.Errorf("%w: expected revision must be > 0", ErrConcurrencyConflict)
+	}
+	if err := validateAssetStoreRecord(asset); err != nil {
+		return nil, err
+	}
+	key := assetStoreKey{tenantID: asset.TenantID, assetID: asset.ID}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := tenantID + "/" + assetID
+	existing, exists := s.assets[key]
+	if !exists {
+		return nil, ErrAssetNotFound
+	}
+	if isAssetImmutable(existing) {
+		return nil, ErrImmutableAssetMutation
+	}
+	if existing.Revision != expectedRevision {
+		return nil, ErrConcurrencyConflict
+	}
+	cp := asset.Clone()
+	if err := assertNoIdentityRebinding(existing, cp); err != nil {
+		return nil, err
+	}
+	if cp.LifecycleState != LifecycleStateDraft {
+		cp.Version.IsImmutable = true
+	}
+	cp.Revision = existing.Revision + 1
+	s.assets[key] = cp
+	return cp.Clone(), nil
+}
+
+// Update atomically loads an asset, verifies optional CAS revision and immutability rules,
+// runs mutate on a deep clone, prevents identity rebinding, increments Revision, and commits.
+func (s *InMemoryStore) Update(ctx context.Context, tenantID, assetID string, expectedRevision uint64, allowImmutableGovernance bool, mutate func(*Asset) error) (*Asset, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
+	if err := validateStoreIdentifier(assetID, "asset_id"); err != nil {
+		return nil, err
+	}
+	if mutate == nil {
+		return nil, fmt.Errorf("mutate callback cannot be nil")
+	}
+	key := assetStoreKey{tenantID: tenantID, assetID: assetID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, exists := s.assets[key]
+	if !exists {
+		return nil, ErrAssetNotFound
+	}
+	if expectedRevision > 0 && existing.Revision != expectedRevision {
+		return nil, ErrConcurrencyConflict
+	}
+	wasImmutable := isAssetImmutable(existing)
+	if wasImmutable && !allowImmutableGovernance {
+		return nil, ErrImmutableAssetMutation
+	}
+	candidate := existing.Clone()
+	if err := mutate(candidate); err != nil {
+		return nil, err
+	}
+	if err := validateAssetStoreRecord(candidate); err != nil {
+		return nil, err
+	}
+	if err := assertNoIdentityRebinding(existing, candidate); err != nil {
+		return nil, err
+	}
+	if wasImmutable && allowImmutableGovernance {
+		if err := assertImmutableContractFieldsUnchanged(existing, candidate); err != nil {
+			return nil, err
+		}
+		candidate.Version.IsImmutable = true
+	} else if candidate.LifecycleState != LifecycleStateDraft {
+		candidate.Version.IsImmutable = true
+	}
+	candidate.Revision = existing.Revision + 1
+	stored := candidate.Clone()
+	s.assets[key] = stored
+	return stored.Clone(), nil
+}
+
+// RecordSupersessionAtomic validates and commits a reciprocal supersession link between olderID
+// and newerID inside a single store write lock over the full tenant graph.
+func (s *InMemoryStore) RecordSupersessionAtomic(
+	ctx context.Context,
+	tenantID, olderID, newerID string,
+	validateAndMutate func(older, newer *Asset, allTenantAssets []*Asset) error,
+) (*Asset, *Asset, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, nil, err
+	}
+	if err := validateStoreIdentifier(olderID, "older_asset_id"); err != nil {
+		return nil, nil, err
+	}
+	if err := validateStoreIdentifier(newerID, "newer_asset_id"); err != nil {
+		return nil, nil, err
+	}
+	if validateAndMutate == nil {
+		return nil, nil, fmt.Errorf("validateAndMutate callback cannot be nil")
+	}
+
+	olderKey := assetStoreKey{tenantID: tenantID, assetID: olderID}
+	newerKey := assetStoreKey{tenantID: tenantID, assetID: newerID}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existingOlder, okOlder := s.assets[olderKey]
+	if !okOlder {
+		return nil, nil, ErrAssetNotFound
+	}
+	existingNewer, okNewer := s.assets[newerKey]
+	if !okNewer {
+		return nil, nil, ErrAssetNotFound
+	}
+
+	tenantSnapshot := make([]*Asset, 0, len(s.assets))
+	for k, a := range s.assets {
+		if k.tenantID == tenantID && a != nil && a.TenantID == tenantID {
+			tenantSnapshot = append(tenantSnapshot, a.Clone())
+		}
+	}
+
+	olderCand := existingOlder.Clone()
+	newerCand := existingNewer.Clone()
+	if err := validateAndMutate(olderCand, newerCand, tenantSnapshot); err != nil {
+		return nil, nil, err
+	}
+	if err := assertNoIdentityRebinding(existingOlder, olderCand); err != nil {
+		return nil, nil, err
+	}
+	if err := assertNoIdentityRebinding(existingNewer, newerCand); err != nil {
+		return nil, nil, err
+	}
+	if isAssetImmutable(existingOlder) {
+		if err := assertImmutableContractFieldsUnchanged(existingOlder, olderCand); err != nil {
+			return nil, nil, err
+		}
+	}
+	if isAssetImmutable(existingNewer) {
+		if err := assertImmutableContractFieldsUnchanged(existingNewer, newerCand); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	olderCand.Version.IsImmutable = true
+	if newerCand.LifecycleState != LifecycleStateDraft {
+		newerCand.Version.IsImmutable = true
+	}
+	olderCand.Revision = existingOlder.Revision + 1
+	newerCand.Revision = existingNewer.Revision + 1
+
+	storedOlder := olderCand.Clone()
+	storedNewer := newerCand.Clone()
+	s.assets[olderKey] = storedOlder
+	s.assets[newerKey] = storedNewer
+	return storedOlder.Clone(), storedNewer.Clone(), nil
+}
+
+// Delete removes a mutable draft asset by exact composite (tenantID, assetID) key.
+// Non-draft or immutable assets fail closed with ErrImmutableAssetMutation so immutability
+// cannot be bypassed via delete-and-recreate.
+func (s *InMemoryStore) Delete(ctx context.Context, tenantID, assetID string) error {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return err
+	}
+	if err := validateStoreIdentifier(assetID, "asset_id"); err != nil {
+		return err
+	}
+	key := assetStoreKey{tenantID: tenantID, assetID: assetID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, exists := s.assets[key]; exists && isAssetImmutable(existing) {
+		return ErrImmutableAssetMutation
+	}
 	delete(s.assets, key)
 	return nil
 }
@@ -114,7 +439,8 @@ func (s *InMemoryStore) GetAllAssetsAcrossTenants(ctx context.Context) ([]*Asset
 
 // DefaultCatalogService implements the CatalogService interface.
 type DefaultCatalogService struct {
-	store Store
+	store          Store
+	supersessionMu sync.Mutex // serializes fallback mutations on non-AtomicAssetStore implementations
 }
 
 // NewCatalogService creates a new CatalogService instance backed by the given store.

@@ -2,7 +2,9 @@ package studiocatalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -100,6 +102,7 @@ type AssignOwnerRequest struct {
 	TenantRef         string   `json:"tenant_ref"`
 	AuthorizedTenants []string `json:"authorized_tenants,omitempty"`
 	AssetID           string   `json:"asset_id"`
+	ExpectedRevision  uint64   `json:"expected_revision,omitempty"`
 	NewOwner          Owner    `json:"new_owner"`
 	Actor             string   `json:"actor"`
 	Reason            string   `json:"reason"`
@@ -118,6 +121,7 @@ type UpdateDraftMetadataRequest struct {
 	TenantRef          string             `json:"tenant_ref"`
 	AuthorizedTenants  []string           `json:"authorized_tenants,omitempty"`
 	AssetID            string             `json:"asset_id"`
+	ExpectedRevision   uint64             `json:"expected_revision,omitempty"`
 	DisplayName        string             `json:"display_name,omitempty"`
 	Description        string             `json:"description,omitempty"`
 	Tags               []string           `json:"tags,omitempty"`
@@ -166,10 +170,11 @@ type SupersessionHistoryRequest struct {
 
 // SupersessionHistoryResponse returns complete ordered lineage from root ancestor to latest active.
 type SupersessionHistoryResponse struct {
-	RootAssetID    string                    `json:"root_asset_id"`
-	LatestAssetID  string                    `json:"latest_asset_id"`
-	CurrentAssetID string                    `json:"current_asset_id"`
-	Chain          []SupersessionHistoryNode `json:"chain"`
+	RootAssetID        string                    `json:"root_asset_id"`
+	LatestAssetID      string                    `json:"latest_asset_id"`
+	CurrentAssetID     string                    `json:"current_asset_id"`
+	Chain              []SupersessionHistoryNode `json:"chain"`
+	HasRestrictedLinks bool                      `json:"has_restricted_links,omitempty"`
 }
 
 // ValidateAssetMetadata performs deterministic validation of asset metadata without requiring AI (REQ-PROD-016).
@@ -531,29 +536,7 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	// 4. Retrieve asset within active tenant and caller environment scope
-	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
-	if err != nil {
-		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
-	}
-
-	if asset == nil {
-		return nil, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
-	}
-
-	// 5. Manage permission check for asset kind
-	if !auth.CanManageAssetKind(asset.Type) {
-		return nil, NewPermissionDeniedError(fmt.Sprintf("manage permission for %s", asset.Type), corrID)
-	}
-
-	// 6. Normalize new owner per REQ-OBJ-009
-	prevOwner := asset.Owner
-	prevOwner.Normalize()
-
-	newOwner := req.NewOwner
-	newOwner.Normalize()
-
-	// 7. Audit trail entry (CAP-STD-002 Section 20)
+	// 4. Atomic owner update when backed by AtomicAssetStore (eliminating concurrent Get+Put lost updates)
 	actor := strings.TrimSpace(auth.PrincipalID)
 	if actor == "" {
 		actor = "unknown"
@@ -562,8 +545,72 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 	if reason == "" {
 		reason = "Asset owner reference assignment"
 	}
-
+	newOwner := req.NewOwner
+	newOwner.Normalize()
 	now := time.Now().UTC()
+
+	if atomicStore, ok := s.store.(AtomicAssetStore); ok {
+		var prevOwner Owner
+		updated, err := atomicStore.Update(ctx, strings.TrimSpace(req.TenantRef), strings.TrimSpace(req.AssetID), req.ExpectedRevision, true, func(asset *Asset) error {
+			if strings.TrimSpace(asset.TenantID) != strings.TrimSpace(req.TenantRef) || !EnvironmentVisibleToCaller(auth, asset.EnvironmentID) {
+				return NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
+			}
+			if !auth.CanManageAssetKind(asset.Type) {
+				return NewPermissionDeniedError(fmt.Sprintf("manage permission for %s", asset.Type), corrID)
+			}
+			prevOwner = asset.Owner
+			prevOwner.Normalize()
+			auditEntry := AuditRecord{
+				Timestamp:     now,
+				Actor:         actor,
+				Reason:        reason,
+				OldMetadata:   fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", prevOwner.OwnerID, prevOwner.OwnerName, prevOwner.IsUnknown),
+				NewMetadata:   fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", newOwner.OwnerID, newOwner.OwnerName, newOwner.IsUnknown),
+				Version:       asset.Version.SemVer,
+				TenantID:      asset.TenantID,
+				EnvironmentID: asset.EnvironmentID,
+				Action:        "assign_owner",
+			}
+			asset.Owner = newOwner
+			asset.UpdatedAt = now
+			asset.AuditTrail = append(asset.AuditTrail, auditEntry)
+			return nil
+		})
+		if err != nil {
+			if env, isEnv := err.(*ErrorEnvelope); isEnv {
+				return nil, env
+			}
+			if errors.Is(err, ErrAssetNotFound) || errors.Is(err, ErrInvalidIdentifier) {
+				return nil, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
+			}
+			if errors.Is(err, ErrConcurrencyConflict) {
+				return nil, NewConcurrencyConflictError(req.AssetID, corrID)
+			}
+			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to persist asset owner: %v", err), corrID, 500, false)
+		}
+		return &AssignOwnerResponse{
+			Asset:         updated,
+			PreviousOwner: prevOwner,
+			AssignedAt:    now,
+		}, nil
+	}
+
+	// Fallback path for legacy non-AtomicAssetStore wrappers
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
+	}
+	if asset == nil {
+		return nil, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
+	}
+	if !auth.CanManageAssetKind(asset.Type) {
+		return nil, NewPermissionDeniedError(fmt.Sprintf("manage permission for %s", asset.Type), corrID)
+	}
+	if req.ExpectedRevision > 0 && asset.Revision != req.ExpectedRevision {
+		return nil, NewConcurrencyConflictError(req.AssetID, corrID)
+	}
+	prevOwner := asset.Owner
+	prevOwner.Normalize()
 	auditEntry := AuditRecord{
 		Timestamp:     now,
 		Actor:         actor,
@@ -575,16 +622,12 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 		EnvironmentID: asset.EnvironmentID,
 		Action:        "assign_owner",
 	}
-
 	asset.Owner = newOwner
 	asset.UpdatedAt = now
 	asset.AuditTrail = append(asset.AuditTrail, auditEntry)
-
-	// 8. Persist updated asset
 	if err := s.store.Put(ctx, asset); err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to persist asset owner: %v", err), corrID, 500, false)
 	}
-
 	return &AssignOwnerResponse{
 		Asset:         asset.Clone(),
 		PreviousOwner: prevOwner,
@@ -617,57 +660,6 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	// 4. Retrieve asset within active tenant and caller environment scope
-	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
-	if err != nil {
-		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
-	}
-
-	if asset == nil {
-		return nil, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
-	}
-
-	// 5. Manage permission check
-	if !auth.CanManageAssetKind(asset.Type) {
-		return nil, NewPermissionDeniedError(fmt.Sprintf("manage permission for %s", asset.Type), corrID)
-	}
-
-	// 6. Immutability check: only draft assets can have metadata edited
-	if asset.LifecycleState != LifecycleStateDraft {
-		return nil, NewImmutableAssetMutationError(asset.ID, string(asset.LifecycleState), corrID)
-	}
-
-	// 7. Apply updates
-	if strings.TrimSpace(req.DisplayName) != "" {
-		asset.DisplayName = req.DisplayName
-	}
-	if strings.TrimSpace(req.Description) != "" {
-		asset.Description = req.Description
-	}
-	if req.Tags != nil {
-		asset.Tags = req.Tags
-	}
-	if strings.TrimSpace(string(req.RiskClassification)) != "" {
-		asset.RiskClassification = req.RiskClassification
-	}
-	if strings.TrimSpace(string(req.DeliveryMode)) != "" {
-		asset.DeliveryMode = req.DeliveryMode
-	}
-	if strings.TrimSpace(req.ExecutionClass) != "" {
-		asset.ExecutionClass = req.ExecutionClass
-	}
-	if req.IsAIPowered != nil {
-		asset.IsAIPowered = *req.IsAIPowered
-	}
-	if req.HasNonAIFallback != nil {
-		asset.HasNonAIFallback = *req.HasNonAIFallback
-	}
-
-	// 8. Re-evaluate validation
-	valResult := ValidateAssetMetadata(asset)
-	asset.FunctionalState = valResult.State
-
-	// 9. Audit trail
 	actor := strings.TrimSpace(auth.PrincipalID)
 	if actor == "" {
 		actor = "unknown"
@@ -676,27 +668,112 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 	if reason == "" {
 		reason = "Draft metadata update"
 	}
-
 	now := time.Now().UTC()
-	auditEntry := AuditRecord{
-		Timestamp:     now,
-		Actor:         actor,
-		Reason:        reason,
-		OldMetadata:   "draft-prior",
-		NewMetadata:   fmt.Sprintf("displayName=%s, risk=%s, delivery=%s", asset.DisplayName, asset.RiskClassification, asset.DeliveryMode),
-		Version:       asset.Version.SemVer,
-		TenantID:      asset.TenantID,
-		EnvironmentID: asset.EnvironmentID,
-		Action:        "update_draft",
-	}
-	asset.UpdatedAt = now
-	asset.AuditTrail = append(asset.AuditTrail, auditEntry)
 
-	// 10. Persist
+	applyDraftUpdate := func(asset *Asset) (MetadataValidationResult, *ErrorEnvelope) {
+		if strings.TrimSpace(asset.TenantID) != strings.TrimSpace(req.TenantRef) || !EnvironmentVisibleToCaller(auth, asset.EnvironmentID) {
+			return MetadataValidationResult{}, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
+		}
+		if !auth.CanManageAssetKind(asset.Type) {
+			return MetadataValidationResult{}, NewPermissionDeniedError(fmt.Sprintf("manage permission for %s", asset.Type), corrID)
+		}
+		if asset.LifecycleState != LifecycleStateDraft || asset.Version.IsImmutable {
+			return MetadataValidationResult{}, NewImmutableAssetMutationError(asset.ID, string(asset.LifecycleState), corrID)
+		}
+		if strings.TrimSpace(req.DisplayName) != "" {
+			asset.DisplayName = req.DisplayName
+		}
+		if strings.TrimSpace(req.Description) != "" {
+			asset.Description = req.Description
+		}
+		if req.Tags != nil {
+			asset.Tags = cloneStrings(req.Tags)
+		}
+		if strings.TrimSpace(string(req.RiskClassification)) != "" {
+			asset.RiskClassification = req.RiskClassification
+		}
+		if strings.TrimSpace(string(req.DeliveryMode)) != "" {
+			asset.DeliveryMode = req.DeliveryMode
+		}
+		if strings.TrimSpace(req.ExecutionClass) != "" {
+			asset.ExecutionClass = req.ExecutionClass
+		}
+		if req.IsAIPowered != nil {
+			asset.IsAIPowered = *req.IsAIPowered
+		}
+		if req.HasNonAIFallback != nil {
+			asset.HasNonAIFallback = *req.HasNonAIFallback
+		}
+		valResult := ValidateAssetMetadata(asset)
+		asset.FunctionalState = valResult.State
+		auditEntry := AuditRecord{
+			Timestamp:     now,
+			Actor:         actor,
+			Reason:        reason,
+			OldMetadata:   "draft-prior",
+			NewMetadata:   fmt.Sprintf("displayName=%s, risk=%s, delivery=%s", asset.DisplayName, asset.RiskClassification, asset.DeliveryMode),
+			Version:       asset.Version.SemVer,
+			TenantID:      asset.TenantID,
+			EnvironmentID: asset.EnvironmentID,
+			Action:        "update_draft",
+		}
+		asset.UpdatedAt = now
+		asset.AuditTrail = append(asset.AuditTrail, auditEntry)
+		return valResult, nil
+	}
+
+	if atomicStore, ok := s.store.(AtomicAssetStore); ok {
+		// Allow callback to run uniform scope/permission/state checks before immutability rejection
+		// so cross-env callers still receive uniform 404 and unauthorized callers receive 403.
+		var valResult MetadataValidationResult
+		updated, err := atomicStore.Update(ctx, strings.TrimSpace(req.TenantRef), strings.TrimSpace(req.AssetID), req.ExpectedRevision, true, func(asset *Asset) error {
+			vr, errEnv := applyDraftUpdate(asset)
+			if errEnv != nil {
+				return errEnv
+			}
+			valResult = vr
+			return nil
+		})
+		if err != nil {
+			if env, isEnv := err.(*ErrorEnvelope); isEnv {
+				return nil, env
+			}
+			if errors.Is(err, ErrAssetNotFound) || errors.Is(err, ErrInvalidIdentifier) {
+				return nil, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
+			}
+			if errors.Is(err, ErrConcurrencyConflict) {
+				return nil, NewConcurrencyConflictError(req.AssetID, corrID)
+			}
+			if errors.Is(err, ErrImmutableAssetMutation) {
+				return nil, NewImmutableAssetMutationError(req.AssetID, "immutable", corrID)
+			}
+			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to persist updated asset: %v", err), corrID, 500, false)
+		}
+		return &UpdateDraftMetadataResponse{
+			Asset:      updated,
+			Validation: valResult,
+			UpdatedAt:  now,
+		}, nil
+	}
+
+	// Fallback for legacy non-AtomicAssetStore wrappers
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve asset: %v", err), corrID, 500, false)
+	}
+	if asset == nil {
+		return nil, NewAssetNotFoundError(req.AssetID, req.TenantRef, corrID)
+	}
+	if req.ExpectedRevision > 0 && asset.Revision != req.ExpectedRevision {
+		return nil, NewConcurrencyConflictError(req.AssetID, corrID)
+	}
+	valResult, errEnv := applyDraftUpdate(asset)
+	if errEnv != nil {
+		return nil, errEnv
+	}
 	if err := s.store.Put(ctx, asset); err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to persist updated asset: %v", err), corrID, 500, false)
 	}
-
 	return &UpdateDraftMetadataResponse{
 		Asset:      asset.Clone(),
 		Validation: valResult,
@@ -704,7 +781,130 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 	}, nil
 }
 
-// RecordSupersession implements Class 2 linking of prior version to newer version (CAP-STD-002 Section 11, 12, 16).
+type parsedSemVer struct {
+	major      int
+	minor      int
+	patch      int
+	prerelease string
+}
+
+func parseStrictSemVer(raw string) (parsedSemVer, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s != raw {
+		return parsedSemVer{}, fmt.Errorf("semver %q is blank or contains surrounding whitespace", raw)
+	}
+	// Strip optional build metadata (+...)
+	if plusIdx := strings.IndexByte(s, '+'); plusIdx >= 0 {
+		if plusIdx == len(s)-1 {
+			return parsedSemVer{}, fmt.Errorf("semver %q has empty build metadata", raw)
+		}
+		s = s[:plusIdx]
+	}
+	prerelease := ""
+	if dashIdx := strings.IndexByte(s, '-'); dashIdx >= 0 {
+		prerelease = s[dashIdx+1:]
+		if prerelease == "" {
+			return parsedSemVer{}, fmt.Errorf("semver %q has empty prerelease suffix", raw)
+		}
+		s = s[:dashIdx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return parsedSemVer{}, fmt.Errorf("semver %q must have major.minor.patch", raw)
+	}
+	nums := make([]int, 3)
+	for i, part := range parts {
+		if part == "" || (len(part) > 1 && part[0] == '0') {
+			return parsedSemVer{}, fmt.Errorf("semver %q has invalid numeric component %q", raw, part)
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return parsedSemVer{}, fmt.Errorf("semver %q has non-numeric component %q", raw, part)
+		}
+		nums[i] = n
+	}
+	return parsedSemVer{major: nums[0], minor: nums[1], patch: nums[2], prerelease: prerelease}, nil
+}
+
+func compareSemVer(a, b parsedSemVer) int {
+	if a.major != b.major {
+		if a.major < b.major {
+			return -1
+		}
+		return 1
+	}
+	if a.minor != b.minor {
+		if a.minor < b.minor {
+			return -1
+		}
+		return 1
+	}
+	if a.patch != b.patch {
+		if a.patch < b.patch {
+			return -1
+		}
+		return 1
+	}
+	// Release > prerelease per SemVer 2.0.0
+	if a.prerelease == "" && b.prerelease != "" {
+		return 1
+	}
+	if a.prerelease != "" && b.prerelease == "" {
+		return -1
+	}
+	return strings.Compare(a.prerelease, b.prerelease)
+}
+
+// wouldCreateSupersessionCycle inspects the complete tenant supersession graph (both
+// forward SupersededBy edges and reverse Supersedes edges) to determine whether adding
+// directed edge olderID -> newerID creates a self, 2-node, 3-node, or arbitrary N-node cycle.
+func wouldCreateSupersessionCycle(allTenantAssets []*Asset, olderID, newerID string) bool {
+	if olderID == newerID {
+		return true
+	}
+	forwardAdj := make(map[string]map[string]struct{}, len(allTenantAssets))
+	addEdge := func(from, to string) {
+		if from == "" || to == "" {
+			return
+		}
+		if forwardAdj[from] == nil {
+			forwardAdj[from] = make(map[string]struct{})
+		}
+		forwardAdj[from][to] = struct{}{}
+	}
+	for _, a := range allTenantAssets {
+		if a == nil {
+			continue
+		}
+		if a.Supersession.SupersededBy != "" {
+			addEdge(a.ID, a.Supersession.SupersededBy)
+		}
+		if a.Supersession.Supersedes != "" {
+			addEdge(a.Supersession.Supersedes, a.ID)
+		}
+	}
+	// BFS from newerID following forward supersession edges; if olderID is reachable,
+	// adding olderID -> newerID closes a cycle.
+	visited := map[string]bool{newerID: true}
+	queue := []string{newerID}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for next := range forwardAdj[curr] {
+			if next == olderID {
+				return true
+			}
+			if !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	return false
+}
+
+// RecordSupersession implements Class 2 linking of prior version to newer version (CAP-STD-002 Section 11, 12, 16)
+// with full-graph transitive cycle rejection, kind/version compatibility, universal kind RBAC, and atomic dual commit.
 func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth AuthContext, req RecordSupersessionRequest) (*RecordSupersessionResponse, error) {
 	corrID := req.CorrelationID
 	if corrID == "" {
@@ -735,54 +935,14 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 	if olderID == "" || newerID == "" {
 		return nil, NewError(ErrorCodeMissingAssetID, "Both older_asset_id and newer_asset_id are required", corrID, 400, false)
 	}
-	if olderID == newerID {
-		return nil, NewError(ErrorCodeInvalidMetadata, "An asset cannot supersede itself", corrID, 400, false)
-	}
-
-	// 4. Retrieve both assets within active tenant and caller environment scope
-	olderAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, olderID)
-	if err != nil {
-		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve older asset: %v", err), corrID, 500, false)
-	}
-	if olderAsset == nil {
+	if validateStoreIdentifier(olderID, "older_asset_id") != nil {
 		return nil, NewAssetNotFoundError(olderID, req.TenantRef, corrID)
 	}
-
-	newerAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, newerID)
-	if err != nil {
-		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve newer asset: %v", err), corrID, 500, false)
-	}
-	if newerAsset == nil {
+	if validateStoreIdentifier(newerID, "newer_asset_id") != nil {
 		return nil, NewAssetNotFoundError(newerID, req.TenantRef, corrID)
 	}
-	if strings.TrimSpace(olderAsset.EnvironmentID) != strings.TrimSpace(newerAsset.EnvironmentID) {
-		return nil, NewError(ErrorCodeCrossScopeBlocked, "Supersession across different environment scopes is strictly forbidden (cross-scope-blocked)", corrID, 403, false)
-	}
-
-	// Verify manage permission for both asset kinds if version manage is not held
-	if !auth.HasPermission(PermCmdrStudioVersionManage) {
-		if !auth.CanManageAssetKind(olderAsset.Type) {
-			return nil, NewPermissionDeniedError(fmt.Sprintf("manage permission for older asset kind %s", olderAsset.Type), corrID)
-		}
-		if !auth.CanManageAssetKind(newerAsset.Type) {
-			return nil, NewPermissionDeniedError(fmt.Sprintf("manage permission for newer asset kind %s", newerAsset.Type), corrID)
-		}
-	}
-
-	// 5. Check if older asset is already superseded by a different asset
-	if olderAsset.Supersession.IsSuperseded && olderAsset.Supersession.SupersededBy != "" && olderAsset.Supersession.SupersededBy != newerID {
-		return nil, NewError(
-			ErrorCodeInvalidMetadata,
-			fmt.Sprintf("Asset %q is already superseded by %q", olderID, olderAsset.Supersession.SupersededBy),
-			corrID,
-			400,
-			false,
-		)
-	}
-
-	// 6. Check for circular supersession
-	if newerAsset.Supersession.SupersededBy == olderID || newerAsset.Supersession.Supersedes == newerID {
-		return nil, NewCircularSupersessionError(olderID, corrID)
+	if olderID == newerID {
+		return nil, NewError(ErrorCodeInvalidMetadata, "An asset cannot supersede itself", corrID, 400, false)
 	}
 
 	now := time.Now().UTC()
@@ -795,54 +955,198 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 		reason = fmt.Sprintf("Asset %s superseded by %s", olderID, newerID)
 	}
 
-	// Snapshot older asset for rollback guarantee if second write fails
-	originalOlder := olderAsset.Clone()
+	tenantRef := strings.TrimSpace(req.TenantRef)
 
-	// 7. Update older asset
-	olderAsset.Supersession.IsSuperseded = true
-	olderAsset.Supersession.SupersededBy = newerID
-	olderAsset.LifecycleState = LifecycleStateSuperseded
-	olderAsset.FunctionalState = FunctionalStateSuperseded
-	olderAsset.UpdatedAt = now
-	olderAsset.AuditTrail = append(olderAsset.AuditTrail, AuditRecord{
-		Timestamp:       now,
-		Actor:           actor,
-		Reason:          reason,
-		OldMetadata:     fmt.Sprintf("superseded_by=%s", olderAsset.Supersession.SupersededBy),
-		NewMetadata:     fmt.Sprintf("superseded_by=%s", newerID),
-		Version:         olderAsset.Version.SemVer,
-		TenantID:        olderAsset.TenantID,
-		EnvironmentID:   olderAsset.EnvironmentID,
-		Action:          "superseded",
-		SupersessionRef: newerID,
-	})
-
-	// 8. Update newer asset
-	newerAsset.Supersession.Supersedes = olderID
-	newerAsset.UpdatedAt = now
-	newerAsset.AuditTrail = append(newerAsset.AuditTrail, AuditRecord{
-		Timestamp:       now,
-		Actor:           actor,
-		Reason:          reason,
-		OldMetadata:     fmt.Sprintf("supersedes=%s", newerAsset.Supersession.Supersedes),
-		NewMetadata:     fmt.Sprintf("supersedes=%s", olderID),
-		Version:         newerAsset.Version.SemVer,
-		TenantID:        newerAsset.TenantID,
-		EnvironmentID:   newerAsset.EnvironmentID,
-		Action:          "supersedes",
-		SupersessionRef: olderID,
-	})
-
-	// 9. Persist both with rollback guarantee on older asset if newer asset write fails
-	if err := s.store.Put(ctx, olderAsset); err != nil {
-		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update older asset: %v", err), corrID, 500, false)
-	}
-	if err := s.store.Put(ctx, newerAsset); err != nil {
-		// Rollback older asset to maintain integrity
-		if rbErr := s.store.Put(ctx, originalOlder); rbErr != nil {
-			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update newer asset (%v) and rollback of older asset failed: %v", err, rbErr), corrID, 500, false)
+	validateAndMutatePair := func(olderAsset, newerAsset *Asset, allTenantAssets []*Asset) error {
+		// Scope & visibility checks (uniform 404 anti-oracle)
+		if olderAsset == nil || strings.TrimSpace(olderAsset.TenantID) != tenantRef || !EnvironmentVisibleToCaller(auth, olderAsset.EnvironmentID) {
+			return NewAssetNotFoundError(olderID, req.TenantRef, corrID)
 		}
-		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update newer asset: %v (older asset rolled back)", err), corrID, 500, false)
+		if newerAsset == nil || strings.TrimSpace(newerAsset.TenantID) != tenantRef || !EnvironmentVisibleToCaller(auth, newerAsset.EnvironmentID) {
+			return NewAssetNotFoundError(newerID, req.TenantRef, corrID)
+		}
+		if strings.TrimSpace(olderAsset.EnvironmentID) != strings.TrimSpace(newerAsset.EnvironmentID) {
+			return NewError(ErrorCodeCrossScopeBlocked, "Supersession across different environment scopes is strictly forbidden (cross-scope-blocked)", corrID, 403, false)
+		}
+
+		// Re-evaluate manage permissions for BOTH involved asset kinds unconditionally (AUDIT-C)
+		if !auth.CanManageAssetKind(olderAsset.Type) {
+			return NewPermissionDeniedError(fmt.Sprintf("manage permission for older asset kind %s", olderAsset.Type), corrID)
+		}
+		if !auth.CanManageAssetKind(newerAsset.Type) {
+			return NewPermissionDeniedError(fmt.Sprintf("manage permission for newer asset kind %s", newerAsset.Type), corrID)
+		}
+
+		// Kind compatibility check (AUDIT-C)
+		if olderAsset.Type != newerAsset.Type {
+			return NewError(
+				ErrorCodeInvalidMetadata,
+				fmt.Sprintf("Cannot supersede asset kind %q with incompatible kind %q", olderAsset.Type, newerAsset.Type),
+				corrID,
+				400,
+				false,
+			)
+		}
+
+		// SemVer compatibility check (AUDIT-C): reject malformed SemVer and version downgrades
+		if olderAsset.Version.SemVer != "" || newerAsset.Version.SemVer != "" {
+			oldSV, errOld := parseStrictSemVer(olderAsset.Version.SemVer)
+			if errOld != nil {
+				return NewError(ErrorCodeInvalidMetadata, fmt.Sprintf("Older asset %q has invalid semver: %v", olderID, errOld), corrID, 400, false)
+			}
+			newSV, errNew := parseStrictSemVer(newerAsset.Version.SemVer)
+			if errNew != nil {
+				return NewError(ErrorCodeInvalidMetadata, fmt.Sprintf("Newer asset %q has invalid semver: %v", newerID, errNew), corrID, 400, false)
+			}
+			if compareSemVer(newSV, oldSV) < 0 {
+				return NewError(
+					ErrorCodeInvalidMetadata,
+					fmt.Sprintf("Newer asset version %q cannot downgrade older asset version %q", newerAsset.Version.SemVer, olderAsset.Version.SemVer),
+					corrID,
+					400,
+					false,
+				)
+			}
+		}
+
+		// Full-graph transitive cycle check (2-node, 3-node, N-node) BEFORE conflict checks so
+		// reverse or transitive loops always return ErrorCodeCircularSupersession deterministically.
+		if wouldCreateSupersessionCycle(allTenantAssets, olderID, newerID) {
+			return NewCircularSupersessionError(olderID, corrID)
+		}
+
+		// Prevent silent replacement of existing successor on olderAsset
+		if (olderAsset.Supersession.IsSuperseded || olderAsset.Supersession.SupersededBy != "") && olderAsset.Supersession.SupersededBy != newerID {
+			return NewError(
+				ErrorCodeInvalidMetadata,
+				fmt.Sprintf("Asset %q is already superseded by %q", olderID, olderAsset.Supersession.SupersededBy),
+				corrID,
+				400,
+				false,
+			)
+		}
+		if olderAsset.Supersession.IsSuperseded && olderAsset.Supersession.SupersededBy == newerID {
+			return NewError(
+				ErrorCodeInvalidMetadata,
+				fmt.Sprintf("Asset %q is already superseded by %q", olderID, newerID),
+				corrID,
+				400,
+				false,
+			)
+		}
+
+		// Prevent silent replacement of existing predecessor on newerAsset (AUDIT-C)
+		if newerAsset.Supersession.Supersedes != "" && newerAsset.Supersession.Supersedes != olderID {
+			return NewError(
+				ErrorCodeInvalidMetadata,
+				fmt.Sprintf("Newer asset %q already supersedes %q; silent predecessor overwrite is forbidden", newerID, newerAsset.Supersession.Supersedes),
+				corrID,
+				400,
+				false,
+			)
+		}
+
+		// Mutate both assets consistently
+		olderAsset.Supersession.IsSuperseded = true
+		olderAsset.Supersession.SupersededBy = newerID
+		olderAsset.LifecycleState = LifecycleStateSuperseded
+		olderAsset.FunctionalState = FunctionalStateSuperseded
+		olderAsset.UpdatedAt = now
+		olderAsset.AuditTrail = append(olderAsset.AuditTrail, AuditRecord{
+			Timestamp:       now,
+			Actor:           actor,
+			Reason:          reason,
+			OldMetadata:     fmt.Sprintf("superseded_by=%s", olderAsset.Supersession.SupersededBy),
+			NewMetadata:     fmt.Sprintf("superseded_by=%s", newerID),
+			Version:         olderAsset.Version.SemVer,
+			TenantID:        olderAsset.TenantID,
+			EnvironmentID:   olderAsset.EnvironmentID,
+			Action:          "superseded",
+			SupersessionRef: newerID,
+		})
+
+		newerAsset.Supersession.Supersedes = olderID
+		newerAsset.UpdatedAt = now
+		newerAsset.AuditTrail = append(newerAsset.AuditTrail, AuditRecord{
+			Timestamp:       now,
+			Actor:           actor,
+			Reason:          reason,
+			OldMetadata:     fmt.Sprintf("supersedes=%s", newerAsset.Supersession.Supersedes),
+			NewMetadata:     fmt.Sprintf("supersedes=%s", olderID),
+			Version:         newerAsset.Version.SemVer,
+			TenantID:        newerAsset.TenantID,
+			EnvironmentID:   newerAsset.EnvironmentID,
+			Action:          "supersedes",
+			SupersessionRef: olderID,
+		})
+		return nil
+	}
+
+	// Atomic single-lock path (primary path on InMemoryStore / AtomicAssetStore)
+	if atomicStore, ok := s.store.(AtomicAssetStore); ok {
+		olderAfter, newerAfter, err := atomicStore.RecordSupersessionAtomic(ctx, tenantRef, olderID, newerID, validateAndMutatePair)
+		if err != nil {
+			if env, isEnv := err.(*ErrorEnvelope); isEnv {
+				return nil, env
+			}
+			if errors.Is(err, ErrAssetNotFound) || errors.Is(err, ErrInvalidIdentifier) {
+				// Return uniform 404 identifying the missing asset
+				existingOlder, _ := s.getScopedAsset(ctx, auth, req.TenantRef, olderID)
+				if existingOlder == nil {
+					return nil, NewAssetNotFoundError(olderID, req.TenantRef, corrID)
+				}
+				return nil, NewAssetNotFoundError(newerID, req.TenantRef, corrID)
+			}
+			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to record supersession atomically: %v", err), corrID, 500, false)
+		}
+		return &RecordSupersessionResponse{
+			OlderAsset: olderAfter.ToSummary(),
+			NewerAsset: newerAfter.ToSummary(),
+			RecordedAt: now,
+		}, nil
+	}
+
+	// Serialized fallback for custom non-AtomicAssetStore wrappers (e.g., fault-injection Store wrappers)
+	s.supersessionMu.Lock()
+	defer s.supersessionMu.Unlock()
+
+	olderAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, olderID)
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve older asset: %v", err), corrID, 500, false)
+	}
+	if olderAsset == nil {
+		return nil, NewAssetNotFoundError(olderID, req.TenantRef, corrID)
+	}
+	newerAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, newerID)
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve newer asset: %v", err), corrID, 500, false)
+	}
+	if newerAsset == nil {
+		return nil, NewAssetNotFoundError(newerID, req.TenantRef, corrID)
+	}
+	allTenantAssets, err := s.store.List(ctx, tenantRef)
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to inspect tenant supersession graph: %v", err), corrID, 500, false)
+	}
+
+	originalNewer := newerAsset.Clone()
+	if err := validateAndMutatePair(olderAsset, newerAsset, allTenantAssets); err != nil {
+		if env, isEnv := err.(*ErrorEnvelope); isEnv {
+			return nil, env
+		}
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Supersession validation failed: %v", err), corrID, 500, false)
+	}
+
+	// Write newerAsset first so if the second write (olderAsset -> Superseded) fails,
+	// olderAsset is never transitioned and newerAsset can be cleanly rolled back.
+	if err := s.store.Put(ctx, newerAsset); err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update newer asset: %v", err), corrID, 500, false)
+	}
+	if err := s.store.Put(ctx, olderAsset); err != nil {
+		if rbErr := s.store.Put(ctx, originalNewer); rbErr != nil {
+			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update older asset (%v) and rollback of newer asset failed: %v", err, rbErr), corrID, 500, false)
+		}
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update older asset: %v (newer asset rolled back)", err), corrID, 500, false)
 	}
 
 	return &RecordSupersessionResponse{
@@ -936,21 +1240,40 @@ func (s *DefaultCatalogService) GetSupersessionHistory(ctx context.Context, auth
 	fullChain = append(fullChain, targetAsset)
 	fullChain = append(fullChain, descendants...)
 
-	// Filter chain nodes: only assets where caller has read permission for that asset kind
-	var chainNodes []SupersessionHistoryNode
+	// Filter chain nodes: only assets where caller has read permission and environment scope
+	visibleAssets := make([]*Asset, 0, len(fullChain))
+	visibleIDs := make(map[string]bool, len(fullChain))
+	hasRestricted := false
 	for _, a := range fullChain {
-		if !auth.CanReadAssetKind(a.Type) {
-			continue // Exclude unauthorized assets in the chain
+		if !auth.CanReadAssetKind(a.Type) || !EnvironmentVisibleToCaller(auth, a.EnvironmentID) {
+			hasRestricted = true
+			continue // Exclude unauthorized or out-of-scope assets in the chain
 		}
+		visibleAssets = append(visibleAssets, a)
+		visibleIDs[a.ID] = true
+	}
+
+	chainNodes := make([]SupersessionHistoryNode, 0, len(visibleAssets))
+	for _, a := range visibleAssets {
 		isActive := !a.Supersession.IsSuperseded && a.LifecycleState != LifecycleStateRetired && a.LifecycleState != LifecycleStateArchived
+		supersedesRef := a.Supersession.Supersedes
+		if supersedesRef != "" && !visibleIDs[supersedesRef] {
+			supersedesRef = ""
+			hasRestricted = true
+		}
+		supersededByRef := a.Supersession.SupersededBy
+		if supersededByRef != "" && !visibleIDs[supersededByRef] {
+			supersededByRef = ""
+			hasRestricted = true
+		}
 		chainNodes = append(chainNodes, SupersessionHistoryNode{
 			AssetID:        a.ID,
 			Version:        a.Version.SemVer,
 			LifecycleState: a.LifecycleState,
 			IsCurrent:      a.ID == targetAsset.ID,
 			IsActive:       isActive,
-			Supersedes:     a.Supersession.Supersedes,
-			SupersededBy:   a.Supersession.SupersededBy,
+			Supersedes:     supersedesRef,
+			SupersededBy:   supersededByRef,
 			CreatedAt:      a.CreatedAt,
 			UpdatedAt:      a.UpdatedAt,
 			Owner:          a.Owner,
@@ -966,9 +1289,10 @@ func (s *DefaultCatalogService) GetSupersessionHistory(ctx context.Context, auth
 	}
 
 	return &SupersessionHistoryResponse{
-		RootAssetID:    rootID,
-		LatestAssetID:  latestID,
-		CurrentAssetID: targetAsset.ID,
-		Chain:          chainNodes,
+		RootAssetID:        rootID,
+		LatestAssetID:      latestID,
+		CurrentAssetID:     targetAsset.ID,
+		Chain:              chainNodes,
+		HasRestrictedLinks: hasRestricted,
 	}, nil
 }
