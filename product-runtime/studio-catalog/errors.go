@@ -19,6 +19,9 @@ var (
 	ErrUnsupportedFunctionalType = errors.New("unsupported-functional-type")
 	ErrExecutionBlocked          = errors.New("execution-blocked")
 	ErrToolAlreadyExists         = errors.New("tool-already-exists")
+	ErrAssetAlreadyExists        = errors.New("asset-already-exists")
+	ErrConcurrencyConflict       = errors.New("concurrency-conflict")
+	ErrInvalidIdentifier         = errors.New("invalid-identifier")
 	ErrImmutableAssetMutation    = errors.New("immutable-asset-mutation")
 	ErrAssetNotFound             = errors.New("asset-not-found")
 )
@@ -62,6 +65,8 @@ const (
 	// Metadata & Supersession errors (CAP-STD-002, CAP-STD-003)
 	ErrorCodeImmutableAssetMutation ErrorCode = "immutable-asset-mutation"
 	ErrorCodeToolAlreadyExists      ErrorCode = "tool-already-exists"
+	ErrorCodeAssetAlreadyExists     ErrorCode = "asset-already-exists"
+	ErrorCodeConcurrencyConflict    ErrorCode = "concurrency-conflict"
 	ErrorCodeInvalidMetadata        ErrorCode = "invalid-metadata"
 	ErrorCodeCircularSupersession   ErrorCode = "circular-supersession"
 
@@ -173,6 +178,28 @@ func NewCircularSupersessionError(assetID, correlationID string) *ErrorEnvelope 
 	)
 }
 
+// NewAssetAlreadyExistsError creates a 409 envelope when attempting to create a duplicate asset.
+func NewAssetAlreadyExistsError(assetID, correlationID string) *ErrorEnvelope {
+	return NewError(
+		ErrorCodeAssetAlreadyExists,
+		fmt.Sprintf("Asset %q already exists", assetID),
+		correlationID,
+		409,
+		false,
+	)
+}
+
+// NewConcurrencyConflictError creates a retryable 409 envelope on optimistic-locking revision mismatch.
+func NewConcurrencyConflictError(assetID, correlationID string) *ErrorEnvelope {
+	return NewError(
+		ErrorCodeConcurrencyConflict,
+		fmt.Sprintf("Concurrent modification detected for asset %q; reload latest revision and retry", assetID),
+		correlationID,
+		409,
+		true,
+	)
+}
+
 // NewMissingInputError creates a 400 envelope when a required parameter is missing without default.
 func NewMissingInputError(paramName, correlationID string) *ErrorEnvelope {
 	return NewError(
@@ -265,6 +292,16 @@ func (e *ErrorEnvelope) Is(target error) bool {
 		return target == ErrUnsupportedFunctionalType
 	case ErrorCodeExecutionBlocked:
 		return target == ErrExecutionBlocked
+	case ErrorCodeAssetAlreadyExists:
+		return target == ErrAssetAlreadyExists
+	case ErrorCodeToolAlreadyExists:
+		return target == ErrToolAlreadyExists
+	case ErrorCodeConcurrencyConflict:
+		return target == ErrConcurrencyConflict
+	case ErrorCodeImmutableAssetMutation:
+		return target == ErrImmutableAssetMutation
+	case ErrorCodeAssetNotFound:
+		return target == ErrAssetNotFound
 	}
 	return false
 }

@@ -203,6 +203,7 @@ type Asset struct {
 	Supersession       Supersession       `json:"supersession"`
 	Provenance         Provenance         `json:"provenance"`
 	AuditTrail         []AuditRecord      `json:"audit_trail,omitempty"`
+	Revision           uint64             `json:"revision,omitempty"`
 	CreatedAt          time.Time          `json:"created_at"`
 	UpdatedAt          time.Time          `json:"updated_at"`
 }

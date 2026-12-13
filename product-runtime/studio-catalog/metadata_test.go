@@ -28,7 +28,7 @@ func createTestAsset(tenantID, assetID, name string, kind AssetKind, state Lifec
 			VersionID:   "v-1.0.0",
 			SemVer:      "1.0.0",
 			CreatedAt:   time.Now().UTC(),
-			IsImmutable: true,
+			IsImmutable: state != LifecycleStateDraft,
 		},
 		LifecycleState:     state,
 		FunctionalState:    FunctionalStateReady,

@@ -576,13 +576,21 @@ func (s *InMemoryToolStore) Get(ctx context.Context, tenantID, toolID string) (*
 	return t.Clone(), nil
 }
 
-// Create atomically inserts a new tool definition, rejecting blank keys or overwrites of any existing tool in the tenant.
+// Create atomically inserts a new tool definition, rejecting invalid keys or overwrites of any existing tool in the tenant.
 func (s *InMemoryToolStore) Create(ctx context.Context, tool *ToolDefinition) error {
 	if tool == nil {
 		return fmt.Errorf("tool cannot be nil")
 	}
-	if strings.TrimSpace(tool.TenantID) == "" || strings.TrimSpace(tool.ID) == "" {
-		return fmt.Errorf("tool tenant_id and id cannot be blank")
+	if err := validateStoreIdentifier(tool.TenantID, "tenant_id"); err != nil {
+		return err
+	}
+	if err := validateStoreIdentifier(tool.ID, "tool_id"); err != nil {
+		return err
+	}
+	if tool.EnvironmentID != "" {
+		if err := validateStoreIdentifier(tool.EnvironmentID, "environment_id"); err != nil {
+			return err
+		}
 	}
 	key := toolKey(tool.TenantID, tool.ID)
 	s.mu.Lock()
@@ -590,15 +598,22 @@ func (s *InMemoryToolStore) Create(ctx context.Context, tool *ToolDefinition) er
 	if _, exists := s.tools[key]; exists {
 		return ErrToolAlreadyExists
 	}
-	s.tools[key] = tool.Clone()
+	cp := tool.Clone()
+	if cp.FunctionalState != ToolStateDraft {
+		cp.Version.IsImmutable = true
+	}
+	s.tools[key] = cp
 	return nil
 }
 
 // UpdateDraft atomically loads a mutable draft tool, applies mutate on a deep clone, and commits on success.
-// Non-draft or immutable tools fail closed with ErrImmutableAssetMutation, and callbacks cannot rebind TenantID or ID.
+// Non-draft or immutable tools fail closed with ErrImmutableAssetMutation, and callbacks cannot rebind TenantID, EnvironmentID, or ID.
 func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(toolID) == "" {
-		return nil, fmt.Errorf("tenant_id and tool_id cannot be blank")
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
+	if err := validateStoreIdentifier(toolID, "tool_id"); err != nil {
+		return nil, err
 	}
 	if mutate == nil {
 		return nil, fmt.Errorf("mutate callback cannot be nil")
@@ -620,6 +635,14 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 	if candidate.TenantID != existing.TenantID || candidate.ID != existing.ID {
 		return nil, fmt.Errorf("cannot rebind tool identity from (%q,%q) to (%q,%q)", existing.TenantID, existing.ID, candidate.TenantID, candidate.ID)
 	}
+	if existing.EnvironmentID != "" && candidate.EnvironmentID != existing.EnvironmentID {
+		return nil, fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, candidate.EnvironmentID)
+	}
+	if candidate.EnvironmentID != "" {
+		if err := validateStoreIdentifier(candidate.EnvironmentID, "environment_id"); err != nil {
+			return nil, err
+		}
+	}
 	if candidate.FunctionalState != ToolStateDraft {
 		candidate.Version.IsImmutable = true
 	}
@@ -629,8 +652,11 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 
 // UpdateRuntimeAvailability atomically updates only the decoupled runtime availability projection without mutating contract fields.
 func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error {
-	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(toolID) == "" {
-		return fmt.Errorf("tenant_id and tool_id cannot be blank")
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return err
+	}
+	if err := validateStoreIdentifier(toolID, "tool_id"); err != nil {
+		return err
 	}
 	normalized, err := validateRuntimeAvailabilityStatus(status)
 	if err != nil {
@@ -648,27 +674,50 @@ func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenan
 }
 
 // Put inserts a new tool definition or replaces an existing mutable draft.
-// Attempting to store blank keys or overwrite an existing non-draft or immutable tool definition fails closed.
+// Attempting to store invalid keys or overwrite an existing non-draft or immutable tool definition fails closed.
 func (s *InMemoryToolStore) Put(ctx context.Context, tool *ToolDefinition) error {
 	if tool == nil {
 		return fmt.Errorf("tool cannot be nil")
 	}
-	if strings.TrimSpace(tool.TenantID) == "" || strings.TrimSpace(tool.ID) == "" {
-		return fmt.Errorf("tool tenant_id and id cannot be blank")
+	if err := validateStoreIdentifier(tool.TenantID, "tenant_id"); err != nil {
+		return err
+	}
+	if err := validateStoreIdentifier(tool.ID, "tool_id"); err != nil {
+		return err
+	}
+	if tool.EnvironmentID != "" {
+		if err := validateStoreIdentifier(tool.EnvironmentID, "environment_id"); err != nil {
+			return err
+		}
 	}
 	key := toolKey(tool.TenantID, tool.ID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, exists := s.tools[key]; exists && (existing.FunctionalState != ToolStateDraft || existing.Version.IsImmutable) {
-		return ErrImmutableAssetMutation
+	if existing, exists := s.tools[key]; exists {
+		if existing.FunctionalState != ToolStateDraft || existing.Version.IsImmutable {
+			return ErrImmutableAssetMutation
+		}
+		if existing.EnvironmentID != "" && tool.EnvironmentID != existing.EnvironmentID {
+			return fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, tool.EnvironmentID)
+		}
 	}
-	s.tools[key] = tool.Clone()
+	cp := tool.Clone()
+	if cp.FunctionalState != ToolStateDraft {
+		cp.Version.IsImmutable = true
+	}
+	s.tools[key] = cp
 	return nil
 }
 
 // Delete removes a mutable draft tool by tenant and tool ID.
 // Non-draft or immutable tools fail closed with ErrImmutableAssetMutation so immutability cannot be bypassed via delete-and-recreate.
 func (s *InMemoryToolStore) Delete(ctx context.Context, tenantID, toolID string) error {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return err
+	}
+	if err := validateStoreIdentifier(toolID, "tool_id"); err != nil {
+		return err
+	}
 	key := toolKey(tenantID, toolID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -679,8 +728,11 @@ func (s *InMemoryToolStore) Delete(ctx context.Context, tenantID, toolID string)
 	return nil
 }
 
-// List returns all tools for a tenant, requiring both map key and stored entity tenant to match.
+// List returns all tools for a tenant, requiring valid tenantID and exact struct-key match.
 func (s *InMemoryToolStore) List(ctx context.Context, tenantID string) ([]*ToolDefinition, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var list []*ToolDefinition
