@@ -54,6 +54,18 @@ var approvedGo12611ModuleBlobs = map[string]string{
 	"product-runtime/studio-catalog":     "f2f3db5e9ff54ceaa45f7d3441dbcab4ee0b8de0",
 }
 
+// Approved one-time toolchain transitions for Go 1.26.12 stdlib security fix
+// (GO-2026-7052 / CVE-2026-97047). Pinned by exact Git blob SHA-1.
+var approvedGo12612ModuleBlobs = map[string]string{
+	"product-runtime/event-inspection":   "9104742385f48c38ff903c589071eaf45ec0cb53",
+	"product-runtime/event-search":       "40fbf6b9196f950c508c85bf18582aa66d01efde",
+	"product-runtime/hunt-management":    "2ba65af0ea36b59164a608270452bca60e2ce237",
+	"product-runtime/saved-query-assets": "7392be13a7ada8586f66d1b2b5f75810c52fcb84",
+	"product-runtime/case-queue":         "11d987363a6f9a6d712d744183d63a20889d36b1",
+	"product-runtime/context-envelope":   "b5add9402cbb87b72fb3dc46c21f683eb1a4b77f",
+	"product-runtime/studio-catalog":     "64f7f9eded6047aa27b52b9a2ff6f8befcd96670",
+}
+
 // checkPinnedGoToolchainDelta returns true ONLY for byte-identical historical
 // sources. A false,nil result means exactly one reviewed go.mod file changed
 // and requires a fresh execution proof; all other changes fail closed.
@@ -101,15 +113,29 @@ func checkPinnedGoToolchainDelta(root, evidenceHead, currentHead, runtimeDir str
 	}
 	cmdBefore := exec.Command("git", "-C", root, "rev-parse", "--verify", evidenceHead+":"+expected) // #nosec G204,G702 -- validated SHA and fixed registered module path.
 	foundBefore, err := cmdBefore.Output()
-	if err != nil || strings.TrimSpace(string(foundBefore)) != blobs.before {
+	trimmedBefore := strings.TrimSpace(string(foundBefore))
+	isOriginalBefore := err == nil && trimmedBefore == blobs.before
+	isGo12611Before := err == nil && trimmedBefore == approvedGo12611ModuleBlobs[runtimeDir]
+	if !isOriginalBefore && !isGo12611Before {
 		return false, fmt.Errorf("runtime compiler declaration does not match byte-reviewed historical Go source")
 	}
 
 	cmdAfter := exec.Command("git", "-C", root, "rev-parse", "--verify", currentHead+":"+expected) // #nosec G204,G702 -- validated SHA and fixed registered module path.
 	foundAfter, err := cmdAfter.Output()
 	trimmedAfter := strings.TrimSpace(string(foundAfter))
-	if err != nil || (trimmedAfter != blobs.after && trimmedAfter != approvedGo12611ModuleBlobs[runtimeDir]) {
-		return false, fmt.Errorf("runtime compiler declaration does not match byte-reviewed Go 1.26.10 or 1.26.11 security transition")
+	validAfter := false
+	if err == nil {
+		switch {
+		case isGo12611Before:
+			validAfter = trimmedAfter == approvedGo12612ModuleBlobs[runtimeDir]
+		case isOriginalBefore:
+			validAfter = trimmedAfter == blobs.after ||
+				trimmedAfter == approvedGo12611ModuleBlobs[runtimeDir] ||
+				trimmedAfter == approvedGo12612ModuleBlobs[runtimeDir]
+		}
+	}
+	if !validAfter {
+		return false, fmt.Errorf("runtime compiler declaration does not match byte-reviewed Go 1.26.10, 1.26.11, or 1.26.12 security transition")
 	}
 	return false, nil
 }

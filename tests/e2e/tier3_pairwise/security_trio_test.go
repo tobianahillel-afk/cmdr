@@ -53,7 +53,7 @@ type SCAReport struct {
 }
 
 // TestT3_03_SecurityToolchainAndEvidenceTrio_F2_F3_F4:
-// Asserts SAST taskkill fix (F2), toolchain GOTOOLCHAIN=go1.26.11 pin (F3), and
+// Asserts SAST taskkill fix (F2), toolchain GOTOOLCHAIN=go1.26.12 pin (F3), and
 // 11-scope evidence sync (F4) all succeed concurrently without toolchain version conflicts.
 func TestT3_03_SecurityToolchainAndEvidenceTrio_F2_F3_F4(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
@@ -112,15 +112,15 @@ func TestT3_03_SecurityToolchainAndEvidenceTrio_F2_F3_F4(t *testing.T) {
 	if err := harness.ParseJSON(scaRes.Stdout, &scaReport); err != nil {
 		t.Fatalf("failed to parse SCA JSON: %v\nStdout: %s", err, scaRes.Stdout)
 	}
-	if scaReport.GoVersion != "go1.26.11" {
-		t.Fatalf("expected SCA go_version=go1.26.11, got %q", scaReport.GoVersion)
+	if scaReport.GoVersion != "go1.26.12" {
+		t.Fatalf("expected SCA go_version=go1.26.12, got %q", scaReport.GoVersion)
 	}
 	if scaReport.ActionableFindings > 0 {
 		t.Fatalf("SCA reported %d actionable findings", scaReport.ActionableFindings)
 	}
 	for _, vuln := range scaReport.Vulnerabilities {
-		if vuln.OSV == "GO-2026-6859" {
-			t.Fatalf("F3 regression: GO-2026-6859 vulnerability present in SCA findings")
+		if vuln.OSV == "GO-2026-6859" || vuln.OSV == "GO-2026-7052" {
+			t.Fatalf("F3 regression: %s vulnerability present in SCA findings", vuln.OSV)
 		}
 	}
 
@@ -134,7 +134,7 @@ func TestT3_03_SecurityToolchainAndEvidenceTrio_F2_F3_F4(t *testing.T) {
 }
 
 // TestT3_10_SASTAndToolchainCoupling_F2_F3:
-// Asserts sast-go and sca-go execute under consistent Go 1.26.11 environment.
+// Asserts sast-go and sca-go execute under consistent Go 1.26.12 environment.
 func TestT3_10_SASTAndToolchainCoupling_F2_F3(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -152,18 +152,18 @@ func TestT3_10_SASTAndToolchainCoupling_F2_F3(t *testing.T) {
 	}
 	contentStr := string(content)
 
-	if !strings.Contains(contentStr, "1.26.11") {
-		t.Fatalf("security_static.go does not pin or reference 1.26.11")
+	if !strings.Contains(contentStr, "1.26.12") {
+		t.Fatalf("security_static.go does not pin or reference 1.26.12")
 	}
 
-	// 2. Verify tools/cmdr-dev/go.mod specifies go 1.26.11
+	// 2. Verify tools/cmdr-dev/go.mod specifies go 1.26.12
 	modPath := filepath.Join(root, "tools", "cmdr-dev", "go.mod")
 	modContent, err := os.ReadFile(modPath)
 	if err != nil {
 		t.Fatalf("failed to read %s: %v", modPath, err)
 	}
-	if !strings.Contains(string(modContent), "1.26.11") {
-		t.Fatalf("tools/cmdr-dev/go.mod does not specify Go 1.26.11: %s", string(modContent))
+	if !strings.Contains(string(modContent), "1.26.12") {
+		t.Fatalf("tools/cmdr-dev/go.mod does not specify Go 1.26.12: %s", string(modContent))
 	}
 
 	// 3. Execute sast-go and verify no toolchain parser errors
@@ -181,5 +181,5 @@ func TestT3_10_SASTAndToolchainCoupling_F2_F3(t *testing.T) {
 		t.Fatalf("sca-go failed with exit code %d: %s", scaRes.ExitCode, scaRes.Stderr)
 	}
 
-	t.Log("T3.10 PASS: SAST and SCA operate consistently under pinned Go 1.26.11 toolchain")
+	t.Log("T3.10 PASS: SAST and SCA operate consistently under pinned Go 1.26.12 toolchain")
 }

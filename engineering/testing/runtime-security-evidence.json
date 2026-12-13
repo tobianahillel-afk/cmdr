@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Settled source_commit to main commit 733cf280 (PR #245, CAP-INV-002/CAP-INV-004 bounded runtime hardening); watched runtime tree unchanged in final backfill PR #246.",
-  "source_commit": "733cf28051ff6ca431de778bf30b4755d6aab4bd",
-  "watched_tree_digest": "sha256:d685cf3fea762178e110126a04997801817fde705d6b9762b8cbee598c062514",
+  "reason": "Measured runtime security evidence after Go 1.26.12 stdlib security toolchain upgrade resolving GO-2026-7052 (CVE-2026-97047); anchored to main commit 1fbe5551 (PR #246).",
+  "source_commit": "1fbe5551f9c9a5fec73ba14540d5fd9a773c4ca4",
+  "watched_tree_digest": "sha256:b1e2502fd34dc4ba66db4a56791dde5c037ebec372ac391104ec57d8257c5037",
   "global_coverage_percent": 92.1557719054242,
   "scopes": [
     {

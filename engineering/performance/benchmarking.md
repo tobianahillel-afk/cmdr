@@ -8,7 +8,7 @@ A performance target contains a `workload_key`, not an arbitrary shell command. 
 
 The registered targets cover:
 
-- `18` Go `1.26.11` targets across `12` Go `product-runtime` and `product-module` boundaries (`10` `product-runtime` + `2` `product-module`, `0` `engineering-control-plane` targets);
+- `18` Go `1.26.12` targets across `12` Go `product-runtime` and `product-module` boundaries (`10` `product-runtime` + `2` `product-module`, `0` `engineering-control-plane` targets);
 - `1` Node `24.21.0` ES-module target (`event-search-frontend-state-update-v1` / `PERF-TGT-EVENT-SEARCH-FRONTEND-STATE`) executed via `engineering/performance/event-search/frontend-runtime-probe.mjs`.
 
 ## Measurement identity
@@ -19,7 +19,7 @@ Every executed result binds:
 - target ID and canonical target digest;
 - environment ID and canonical environment digest;
 - workload policy digest;
-- toolchain version (`go1.26.11` for Go targets, `node24.21.0` for the Event Search frontend target);
+- toolchain version (`go1.26.12` for Go targets, `node24.21.0` for the Event Search frontend target);
 - explicit warmup count and sample count through the workload policy.
 
 A relative baseline is reusable only when target, environment, workload and toolchain identity still match exactly.
