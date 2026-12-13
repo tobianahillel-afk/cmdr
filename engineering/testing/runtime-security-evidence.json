@@ -3,8 +3,8 @@
   "status": "measured",
   "reason": "Measured runtime security evidence for REM-02 (AUDIT-B Studio Catalog storage integrity & CAS + AUDIT-C full-graph transitive supersession atomicity); anchored at main b40e3d88 (PR #247).",
   "source_commit": "b40e3d88e653aa3e73e9f6389af62051340b2cb0",
-  "watched_tree_digest": "sha256:7c41095787014bf6be3076af071a6b3880f94e340e56f89dc76d1f46278f9cbe",
-  "global_coverage_percent": 92.2414550566734,
+  "watched_tree_digest": "sha256:d18540a3f9d84c80e563e961215715baabe9b29df673c4d83cb64d56dc235c2b",
+  "global_coverage_percent": 92.24016853932584,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

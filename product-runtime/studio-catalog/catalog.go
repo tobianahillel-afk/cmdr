@@ -221,9 +221,9 @@ func (s *InMemoryStore) Create(ctx context.Context, asset *Asset) (*Asset, error
 }
 
 // isImmutableSafeGovernancePut returns true ONLY when a Put over an existing immutable asset
-// preserves identity and every immutable contract field, preserves the existing audit trail
-// prefix, appends an explicit governance audit entry (assign_owner/superseded/supersedes),
-// and makes no lifecycle transition other than transitioning to LifecycleStateSuperseded.
+// preserves identity, every immutable contract and provenance/creation field, preserves the
+// exact existing audit trail prefix with strictly ONE newly appended governance entry, and
+// scopes every permitted field change strictly to the declared governance action.
 func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
 	if existing == nil || candidate == nil {
 		return false
@@ -234,12 +234,16 @@ func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
 	if err := assertImmutableContractFieldsUnchanged(existing, candidate); err != nil {
 		return false
 	}
-	if candidate.LifecycleState != existing.LifecycleState {
-		if candidate.LifecycleState != LifecycleStateSuperseded || !candidate.Supersession.IsSuperseded || candidate.Supersession.SupersededBy == "" {
-			return false
-		}
+	// Freeze provenance, creation timestamps, contributors, and consumers on immutable assets.
+	if !reflect.DeepEqual(candidate.Provenance, existing.Provenance) ||
+		!reflect.DeepEqual(candidate.Contributors, existing.Contributors) ||
+		!reflect.DeepEqual(candidate.Consumers, existing.Consumers) ||
+		!candidate.CreatedAt.Equal(existing.CreatedAt) ||
+		!candidate.Version.CreatedAt.Equal(existing.Version.CreatedAt) {
+		return false
 	}
-	if len(candidate.AuditTrail) <= len(existing.AuditTrail) {
+	// Strictly single append-only governance audit entry per Put.
+	if len(candidate.AuditTrail) != len(existing.AuditTrail)+1 {
 		return false
 	}
 	for i := range existing.AuditTrail {
@@ -248,7 +252,41 @@ func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
 		}
 	}
 	lastAction := candidate.AuditTrail[len(candidate.AuditTrail)-1].Action
-	return lastAction == "assign_owner" || lastAction == "superseded" || lastAction == "supersedes"
+	switch lastAction {
+	case "assign_owner":
+		return candidate.LifecycleState == existing.LifecycleState &&
+			candidate.FunctionalState == existing.FunctionalState &&
+			candidate.Supersession == existing.Supersession
+	case "superseded":
+		return candidate.Owner == existing.Owner &&
+			!existing.Supersession.IsSuperseded &&
+			existing.Supersession.SupersededBy == "" &&
+			candidate.LifecycleState == LifecycleStateSuperseded &&
+			candidate.FunctionalState == FunctionalStateSuperseded &&
+			candidate.Supersession.IsSuperseded &&
+			candidate.Supersession.SupersededBy != "" &&
+			candidate.Supersession.Supersedes == existing.Supersession.Supersedes
+	case "supersedes":
+		return candidate.Owner == existing.Owner &&
+			candidate.LifecycleState == existing.LifecycleState &&
+			candidate.FunctionalState == existing.FunctionalState &&
+			candidate.Supersession.IsSuperseded == existing.Supersession.IsSuperseded &&
+			candidate.Supersession.SupersededBy == existing.Supersession.SupersededBy &&
+			existing.Supersession.Supersedes == "" &&
+			candidate.Supersession.Supersedes != ""
+	case "supersedes_rollback":
+		return candidate.Owner == existing.Owner &&
+			candidate.LifecycleState == existing.LifecycleState &&
+			candidate.FunctionalState == existing.FunctionalState &&
+			candidate.Supersession.IsSuperseded == existing.Supersession.IsSuperseded &&
+			candidate.Supersession.SupersededBy == existing.Supersession.SupersededBy &&
+			len(existing.AuditTrail) > 0 &&
+			existing.AuditTrail[len(existing.AuditTrail)-1].Action == "supersedes" &&
+			existing.Supersession.Supersedes != "" &&
+			candidate.Supersession.Supersedes == ""
+	default:
+		return false
+	}
 }
 
 // Put inserts a new asset or updates an existing mutable draft asset.

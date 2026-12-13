@@ -1196,7 +1196,27 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update newer asset: %v", err), corrID, 500, false)
 	}
 	if err := s.store.Put(ctx, olderAsset); err != nil {
-		if rbErr := s.store.Put(ctx, originalNewer); rbErr != nil {
+		rbErr := s.store.Put(ctx, originalNewer)
+		if rbErr != nil && errors.Is(rbErr, ErrImmutableAssetMutation) {
+			// Append-only compensating rollback for immutable published assets on legacy 5-method Store wrappers.
+			compensating := newerAsset.Clone()
+			compensating.Supersession.Supersedes = originalNewer.Supersession.Supersedes
+			compensating.UpdatedAt = time.Now().UTC()
+			compensating.AuditTrail = append(compensating.AuditTrail, AuditRecord{
+				Timestamp:       compensating.UpdatedAt,
+				Actor:           actor,
+				Reason:          "Compensating rollback after failed older-asset supersession write",
+				OldMetadata:     fmt.Sprintf("supersedes=%s", olderID),
+				NewMetadata:     fmt.Sprintf("supersedes=%s", originalNewer.Supersession.Supersedes),
+				Version:         compensating.Version.SemVer,
+				TenantID:        compensating.TenantID,
+				EnvironmentID:   compensating.EnvironmentID,
+				Action:          "supersedes_rollback",
+				SupersessionRef: olderID,
+			})
+			rbErr = s.store.Put(ctx, compensating)
+		}
+		if rbErr != nil {
 			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update older asset (%v) and rollback of newer asset failed: %v", err, rbErr), corrID, 500, false)
 		}
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update older asset: %v (newer asset rolled back)", err), corrID, 500, false)

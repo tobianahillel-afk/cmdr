@@ -1175,6 +1175,51 @@ func TestREM02_EdgeCasesAndFallbackPaths(t *testing.T) {
 		if err := inner.Put(ctx, reorderedAudit); !errors.Is(err, ErrImmutableAssetMutation) {
 			t.Fatalf("Put allowed audit trail history rewrite on immutable asset: %v", err)
 		}
+		// L2 R4 P2-1: Action-scoped immutability guards (Provenance, multi-entry audit, un-superseding via assign_owner)
+		tamperedProv := storedV2.Clone()
+		tamperedProv.Provenance.CreatedBy = "forged-creator"
+		tamperedProv.AuditTrail = append(tamperedProv.AuditTrail, AuditRecord{Action: "assign_owner"})
+		if err := inner.Put(ctx, tamperedProv); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("Put allowed Provenance tampering on immutable asset: %v", err)
+		}
+		multiAudit := storedV2.Clone()
+		multiAudit.AuditTrail = append(multiAudit.AuditTrail, AuditRecord{Action: "spoofed"}, AuditRecord{Action: "assign_owner"})
+		if err := inner.Put(ctx, multiAudit); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("Put allowed multi-entry audit injection on immutable asset: %v", err)
+		}
+		storedV1, _ := inner.Get(ctx, "tenant-alpha", "leg-pub-v1")
+		unsuperseded := storedV1.Clone()
+		unsuperseded.Supersession.IsSuperseded = false
+		unsuperseded.Supersession.SupersededBy = ""
+		unsuperseded.AuditTrail = append(unsuperseded.AuditTrail, AuditRecord{Action: "assign_owner"})
+		if err := inner.Put(ctx, unsuperseded); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("Put allowed un-superseding immutable asset via assign_owner action: %v", err)
+		}
+
+		// L2 R4 P2-2: Published assets rollback cleanly via compensating append-only rollback when 2nd Put fails
+		rbInner := NewInMemoryStore()
+		rbWrapped := &failingSecondPutStore{Store: rbInner, failOn: 2}
+		rbSvc := NewCatalogService(rbWrapped)
+		rbOld := createTestAsset("tenant-alpha", "pub-rb-old", "Pub RB Old", AssetKindSkill, LifecycleStatePublished)
+		rbOld.Version.SemVer = "1.0.0"
+		rbNew := createTestAsset("tenant-alpha", "pub-rb-new", "Pub RB New", AssetKindSkill, LifecycleStatePublished)
+		rbNew.Version.SemVer = "2.0.0"
+		_, _ = rbInner.Create(ctx, rbOld)
+		_, _ = rbInner.Create(ctx, rbNew)
+
+		if _, err := rbSvc.RecordSupersession(ctx, auth, RecordSupersessionRequest{
+			TenantRef: "tenant-alpha", OlderAssetID: "pub-rb-old", NewerAssetID: "pub-rb-new",
+		}); err == nil {
+			t.Fatal("expected error when 2nd Put fails on published legacy rollback test")
+		}
+		rbOldAfter, _ := rbInner.Get(ctx, "tenant-alpha", "pub-rb-old")
+		rbNewAfter, _ := rbInner.Get(ctx, "tenant-alpha", "pub-rb-new")
+		if rbOldAfter.Supersession.IsSuperseded || rbOldAfter.Supersession.SupersededBy != "" || rbOldAfter.LifecycleState != LifecycleStatePublished {
+			t.Fatalf("published older asset corrupted on 2nd Put failure: %+v state=%s", rbOldAfter.Supersession, rbOldAfter.LifecycleState)
+		}
+		if rbNewAfter.Supersession.Supersedes != "" {
+			t.Fatalf("published newer asset Supersedes not rolled back on 2nd Put failure: %+v", rbNewAfter.Supersession)
+		}
 
 		// 2. Codex P2 #2: Chained UpdateDraftMetadata via legacy wrapper returns persisted revision (1 -> 2 -> 3)
 		legDraft := createTestAsset("tenant-alpha", "leg-draft-chain", "Draft Chain", AssetKindSkill, LifecycleStateDraft)
