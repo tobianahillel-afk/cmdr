@@ -335,7 +335,7 @@ func TestAssignOwner_ServiceNominalAndFallback(t *testing.T) {
 	}
 
 	// 3. Permission denied: caller lacks manage permission for asset kind
-	readerAuth := NewAuthContext("usr-reader", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead)
+	readerAuth := NewAuthContext("usr-reader", "tenant-alpha", nil, PermStudioLibraryRead, PermStudioSkillRead).WithEnvironment("env-prod", "env-prod")
 	_, errPerm := svc.AssignOwner(ctx, readerAuth, AssignOwnerRequest{
 		TenantRef: "tenant-alpha",
 		AssetID:   "skl-own-01",

@@ -14,7 +14,7 @@ func TestCAPSTD003_A_CreateDraftTool_UnverifiedRuntimeAvailability(t *testing.T)
 	store := NewInMemoryToolStore()
 	svc := NewDefaultToolService(store)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
 
 	created, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
 		TenantRef:           "tenant-alpha",
@@ -98,7 +98,7 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 	store := NewInMemoryToolStore()
 	svc := NewDefaultToolService(store)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
 	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
 		TenantRef:           "tenant-alpha",
 		ID:                  "tool-rt-update",
@@ -163,7 +163,7 @@ func TestCAPSTD003_B_CreateDraftTool_RejectsDuplicateAndNonDraftOverwrite(t *tes
 	store := NewInMemoryToolStore()
 	svc := NewDefaultToolService(store)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
 
 	immutableTool := &ToolDefinition{
 		ID:                  "tool-immutable-target",
@@ -280,7 +280,7 @@ func TestCAPSTD003_C_StateTransition_ValidationAndImmutabilityAndConcurrency(t *
 	store := NewInMemoryToolStore()
 	svc := NewDefaultToolService(store)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
 
 	// Incomplete draft (no SupportedOperations).
 	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
@@ -404,7 +404,7 @@ func TestCAPSTD003_C_StructuralAntiAgentBoundary(t *testing.T) {
 	store := NewInMemoryToolStore()
 	svc := NewDefaultToolService(store)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
 
 	badBoundaries := []struct {
 		name     string
@@ -490,7 +490,7 @@ func TestCAPSTD003_C_DeepCopyIsolation_IngestCloneAndToAsset(t *testing.T) {
 	store := NewInMemoryToolStore()
 	svc := NewDefaultToolService(store)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
 
 	defaultMap := map[string]any{"mode": "strict"}
 	params := []Parameter{{Name: "opts", Type: "object", DefaultValue: defaultMap}}
@@ -539,7 +539,7 @@ func TestCAPSTD003_C_UpdateDraftTool_AllFieldsAndStoreGuards(t *testing.T) {
 	store := NewInMemoryToolStore()
 	svc := NewDefaultToolService(store)
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage)
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
 
 	// Store nil and missing-key guards.
 	if err := store.Create(ctx, nil); err == nil {

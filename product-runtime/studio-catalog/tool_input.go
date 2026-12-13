@@ -657,16 +657,29 @@ func ScopeFromAuth(auth *AuthContext) CallerScopeContext {
 	if auth == nil {
 		return CallerScopeContext{}
 	}
+	envID := auth.EnvironmentID
+	if !hasControlRune(envID) {
+		envID = strings.TrimSpace(envID)
+	}
 	return CallerScopeContext{
 		PrincipalID:            strings.TrimSpace(auth.PrincipalID),
 		TenantID:               strings.TrimSpace(auth.TenantID),
-		EnvironmentID:          strings.TrimSpace(auth.EnvironmentID),
+		EnvironmentID:          envID,
 		AuthorizedTenants:      cloneStrings(auth.AuthorizedTenantSet),
 		AuthorizedEnvironments: cloneStrings(auth.AuthorizedEnvironments),
 	}
 }
 
 func validateEnvironmentScope(paramName, subject, refID, refEnv, callerEnv string, requireWhenCallerScoped bool) *InputValidationIssue {
+	if hasControlRune(refEnv) || hasControlRune(callerEnv) {
+		return &InputValidationIssue{
+			ParameterName: paramName,
+			Code:          string(ErrorCodeCrossScopeBlocked),
+			Message:       fmt.Sprintf("%s %q declares forbidden control characters in environment selector (cross-scope-blocked)", subject, refID),
+			Severity:      "error",
+			State:         ValidationStateCrossScopeBlocked,
+		}
+	}
 	trimmedRef := strings.TrimSpace(refEnv)
 	trimmedCaller := strings.TrimSpace(callerEnv)
 	if isWildcardScopeSelector(trimmedRef) {
@@ -796,11 +809,14 @@ func DeterministicValidateInputBindings(
 		})
 		return outcome
 	}
-	if trimmedCallerEnv != "" && len(scope.AuthorizedEnvironments) > 0 && !containsTenant(scope.AuthorizedEnvironments, trimmedCallerEnv) {
+	if envErr := ValidateEnvironmentContext(AuthContext{
+		EnvironmentID:          scope.EnvironmentID,
+		AuthorizedEnvironments: scope.AuthorizedEnvironments,
+	}, correlationID); envErr != nil {
 		outcome.State = ValidationStateCrossScopeBlocked
 		outcome.Issues = append(outcome.Issues, InputValidationIssue{
 			Code:     string(ErrorCodeCrossScopeBlocked),
-			Message:  fmt.Sprintf("Active caller environment %q is not present in authorized environment set", trimmedCallerEnv),
+			Message:  envErr.Message,
 			Severity: "error",
 			State:    ValidationStateCrossScopeBlocked,
 		})
@@ -864,20 +880,22 @@ func DeterministicValidateInputBindings(
 		outcome.Issues = append(outcome.Issues, *envIssue)
 		return outcome
 	}
-	// If the caller omitted EnvironmentID but the contract itself is environment-scoped, bind checks to the contract environment
-	// and verify membership in AuthorizedEnvironments when configured.
+	// If the caller omitted EnvironmentID but the contract itself is environment-scoped, verify
+	// authorization against the unified Studio environment visibility policy (no implicit wildcard default)
+	// before binding downstream checks to the contract environment.
 	if trimmedCallerEnv == "" && strings.TrimSpace(contract.EnvironmentID) != "" {
-		trimmedCallerEnv = strings.TrimSpace(contract.EnvironmentID)
-		if len(scope.AuthorizedEnvironments) > 0 && !containsTenant(scope.AuthorizedEnvironments, trimmedCallerEnv) {
+		candidateEnv := strings.TrimSpace(contract.EnvironmentID)
+		if !EnvironmentVisibleToCaller(AuthContext{EnvironmentID: trimmedCallerEnv, AuthorizedEnvironments: scope.AuthorizedEnvironments}, candidateEnv) {
 			outcome.State = ValidationStateCrossScopeBlocked
 			outcome.Issues = append(outcome.Issues, InputValidationIssue{
 				Code:     string(ErrorCodeCrossScopeBlocked),
-				Message:  fmt.Sprintf("Tool contract environment %q is not present in authorized environment set (cross-scope-blocked)", trimmedCallerEnv),
+				Message:  fmt.Sprintf("Tool contract environment %q is not authorized for caller scope (cross-scope-blocked)", candidateEnv),
 				Severity: "error",
 				State:    ValidationStateCrossScopeBlocked,
 			})
 			return outcome
 		}
+		trimmedCallerEnv = candidateEnv
 	}
 
 	// Build declared parameter set, rejecting blank or duplicate contract parameter definitions.
@@ -1126,6 +1144,16 @@ func inferAndCheckUnscopedEnvironment(
 		if isWildcardScopeSelector(env) {
 			return // Caught as cross-scope-blocked by per-binding validator.
 		}
+		if hasControlRune(rawEnv) {
+			issues = append(issues, InputValidationIssue{
+				ParameterName: paramName,
+				Code:          string(ErrorCodeCrossScopeBlocked),
+				Message:       fmt.Sprintf("%s for parameter %q declares forbidden control characters in environment_id (cross-scope-blocked)", subject, paramName),
+				Severity:      "error",
+				State:         ValidationStateCrossScopeBlocked,
+			})
+			return
+		}
 		if env == "" {
 			if requireIfAuthList && len(authorizedEnvs) > 0 {
 				issues = append(issues, InputValidationIssue{
@@ -1138,11 +1166,11 @@ func inferAndCheckUnscopedEnvironment(
 			}
 			return
 		}
-		if len(authorizedEnvs) > 0 && !containsTenant(authorizedEnvs, env) {
+		if !EnvironmentVisibleToCaller(AuthContext{AuthorizedEnvironments: authorizedEnvs}, env) {
 			issues = append(issues, InputValidationIssue{
 				ParameterName: paramName,
 				Code:          string(ErrorCodeCrossScopeBlocked),
-				Message:       fmt.Sprintf("%s environment %q is not present in authorized environment set (cross-scope-blocked)", subject, env),
+				Message:       fmt.Sprintf("%s environment %q is not authorized for caller scope (cross-scope-blocked)", subject, env),
 				Severity:      "error",
 				State:         ValidationStateCrossScopeBlocked,
 			})
@@ -1232,7 +1260,7 @@ func validateEmptyBindingScope(paramName string, binding InputBinding, callerTen
 			return
 		}
 		env := strings.TrimSpace(rawEnv)
-		if env != "" && len(authorizedEnvs) > 0 && !containsTenant(authorizedEnvs, env) {
+		if env != "" && !EnvironmentVisibleToCaller(AuthContext{EnvironmentID: callerEnv, AuthorizedEnvironments: authorizedEnvs}, env) {
 			issues = append(issues, InputValidationIssue{
 				ParameterName: paramName,
 				Code:          string(ErrorCodeCrossScopeBlocked),
@@ -2477,16 +2505,14 @@ func toolMatchesCallerEnvironment(callerEnv string, authorizedEnvs []string, too
 	if effectiveToolEnv == "" {
 		effectiveToolEnv = contractEnv
 	}
-	if callerEnv != "" && len(authorizedEnvs) > 0 && !containsTenant(authorizedEnvs, callerEnv) {
+	ac := AuthContext{
+		EnvironmentID:          strings.TrimSpace(callerEnv),
+		AuthorizedEnvironments: authorizedEnvs,
+	}
+	if ValidateEnvironmentContext(ac, "env-match") != nil {
 		return false
 	}
-	if callerEnv != "" && effectiveToolEnv != "" && callerEnv != effectiveToolEnv {
-		return false
-	}
-	if effectiveToolEnv != "" && len(authorizedEnvs) > 0 && !containsTenant(authorizedEnvs, effectiveToolEnv) {
-		return false
-	}
-	return true
+	return EnvironmentVisibleToCaller(ac, effectiveToolEnv)
 }
 
 func projectToolInputContract(tool *ToolDefinition) *ToolInputContract {
@@ -2668,6 +2694,16 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 		if reqEnv == "" {
 			reqEnv = secEnv
 		}
+		callerEnvAuth := AuthContext{
+			EnvironmentID:          effectiveEnv,
+			AuthorizedEnvironments: scope.AuthorizedEnvironments,
+		}
+		if hasControlRune(sec.EnvironmentID) || (reqEnv != "" && !EnvironmentVisibleToCaller(callerEnvAuth, reqEnv)) {
+			recordIssue(pName, string(ErrorCodeCrossScopeBlocked),
+				fmt.Sprintf("Secret reference for parameter %q violates authorized tenant or environment scope (cross-scope-blocked)", pName),
+				"error", ValidationStateCrossScopeBlocked)
+			continue
+		}
 		var requiredScope string
 		if param.SecretRefPolicy != nil {
 			requiredScope = strings.TrimSpace(param.SecretRefPolicy.RequiredScope)
@@ -2707,7 +2743,7 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 		if !scopeMismatch && secEnv != "" && (resEnv == "" || resEnv != secEnv) {
 			scopeMismatch = true
 		}
-		if !scopeMismatch && resEnv != "" && len(scope.AuthorizedEnvironments) > 0 && !containsTenant(scope.AuthorizedEnvironments, resEnv) {
+		if !scopeMismatch && (hasControlRune(res.EnvironmentID) || (resEnv != "" && !EnvironmentVisibleToCaller(callerEnvAuth, resEnv))) {
 			scopeMismatch = true
 		}
 		if !scopeMismatch && ((resEnv != "" && (sawEmptyResEnv || (observedResEnv != "" && observedResEnv != resEnv))) || (resEnv == "" && observedResEnv != "")) {
@@ -2823,12 +2859,12 @@ func (s *DefaultToolInputService) validateInputBindingsWithContract(
 
 	scope := ScopeFromAuth(&ac)
 	reqEnv := strings.TrimSpace(req.EnvironmentID)
-	if isWildcardScopeSelector(scope.EnvironmentID) || isWildcardScopeSelector(reqEnv) {
-		return nil, nil, NewError(ErrorCodeCrossScopeBlocked, "Wildcard environment selectors are strictly forbidden", corrID, 403, false)
+	if isWildcardScopeSelector(scope.EnvironmentID) || isWildcardScopeSelector(reqEnv) || hasControlRune(req.EnvironmentID) {
+		return nil, nil, NewError(ErrorCodeCrossScopeBlocked, "Wildcard or invalid environment selectors are strictly forbidden", corrID, 403, false)
 	}
-	if scope.EnvironmentID != "" && reqEnv != "" && scope.EnvironmentID != reqEnv {
+	if reqEnv != "" && !EnvironmentVisibleToCaller(ac, reqEnv) {
 		return nil, nil, NewError(ErrorCodeCrossScopeBlocked,
-			fmt.Sprintf("Requested environment %q does not match caller environment %q", reqEnv, scope.EnvironmentID),
+			fmt.Sprintf("Requested environment %q is not authorized for caller scope", reqEnv),
 			corrID, 403, false)
 	}
 	if scope.EnvironmentID == "" && reqEnv != "" {
@@ -2940,6 +2976,9 @@ func (s *DefaultToolInputService) PrepareCorrectedBindings(
 
 	tenantRef := strings.TrimSpace(string(req.TenantRef))
 	if err := ValidateTenantScope(ac, tenantRef, corrID); err != nil {
+		return nil, err
+	}
+	if err := RequireActiveTenantMutation(ac, tenantRef, corrID); err != nil {
 		return nil, err
 	}
 
@@ -3067,6 +3106,13 @@ func (s *DefaultToolInputService) SuggestInputMapping(
 	trimmedToolID := strings.TrimSpace(req.ToolID)
 	var params []InputParameterDefinition
 	if req.Contract != nil {
+		cTenant := strings.TrimSpace(req.Contract.TenantID)
+		if cTenant != "" && cTenant != trimmedTenant {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "Inline contract tenant does not match requested tenant_ref (cross-scope-blocked)", corrID, 403, false)
+		}
+		if !EnvironmentVisibleToCaller(ac, req.Contract.EnvironmentID) {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "Inline contract environment violates caller authorized scope (cross-scope-blocked)", corrID, 403, false)
+		}
 		params = req.Contract.Parameters
 	} else if trimmedToolID != "" && s.store != nil {
 		tool, err := s.store.Get(ctx, trimmedTenant, trimmedToolID)

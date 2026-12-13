@@ -124,6 +124,78 @@ func NewCatalogService(store Store) *DefaultCatalogService {
 	}
 }
 
+// getScopedAsset resolves an asset strictly inside the validated tenant and the caller's environment scope.
+// It returns (nil, nil) when the asset is absent, bound to another tenant, or outside the caller's
+// environment scope, so callers emit a uniform 404 before any kind-specific permission check (anti-oracle).
+func (s *DefaultCatalogService) getScopedAsset(ctx context.Context, auth AuthContext, tenantRef, assetID string) (*Asset, error) {
+	tenant := strings.TrimSpace(tenantRef)
+	id := strings.TrimSpace(assetID)
+	if tenant == "" || id == "" {
+		return nil, nil
+	}
+	a, err := s.store.Get(ctx, tenant, id)
+	if err != nil || a == nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.TenantID) != tenant || strings.TrimSpace(a.ID) != id || !EnvironmentVisibleToCaller(auth, a.EnvironmentID) {
+		return nil, nil
+	}
+	return a, nil
+}
+
+// listScopedAssets lists assets bound to the validated tenant and visible in the caller's environment scope.
+func (s *DefaultCatalogService) listScopedAssets(ctx context.Context, auth AuthContext, tenantRef string) ([]*Asset, error) {
+	tenant := strings.TrimSpace(tenantRef)
+	assets, err := s.store.List(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
+	scoped := make([]*Asset, 0, len(assets))
+	for _, a := range assets {
+		if a == nil || strings.TrimSpace(a.TenantID) != tenant || !EnvironmentVisibleToCaller(auth, a.EnvironmentID) {
+			continue
+		}
+		scoped = append(scoped, a)
+	}
+	return scoped, nil
+}
+
+// canonicalAuthorizedEnvs returns a sorted, deduplicated slice of trimmed authorized environments.
+func canonicalAuthorizedEnvs(envs []string) []string {
+	if len(envs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(envs))
+	out := make([]string, 0, len(envs))
+	for _, e := range envs {
+		t := strings.TrimSpace(e)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// cursorMatchesScope binds an opaque cursor to the tenant, caller environment, and authorized environment set that produced it.
+func cursorMatchesScope(p *CursorPayload, auth AuthContext, tenantRef string) bool {
+	if p == nil || p.TenantID != strings.TrimSpace(tenantRef) || p.EnvironmentID != strings.TrimSpace(auth.EnvironmentID) {
+		return false
+	}
+	want := canonicalAuthorizedEnvs(auth.AuthorizedEnvironments)
+	got := canonicalAuthorizedEnvs(p.AuthorizedEnvs)
+	if len(want) != len(got) {
+		return false
+	}
+	for i := range want {
+		if want[i] != got[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // clampLimit validates and bounds page limit between 1 and 100 (default 25).
 func clampLimit(limit int) int {
 	if limit <= 0 {
@@ -152,8 +224,8 @@ func (s *DefaultCatalogService) Browse(ctx context.Context, auth AuthContext, re
 		return nil, NewPermissionDeniedError(PermStudioLibraryRead, corrID)
 	}
 
-	// 3. Retrieve assets for tenant
-	assets, err := s.store.List(ctx, req.TenantRef)
+	// 3. Retrieve assets for tenant within caller environment scope
+	assets, err := s.listScopedAssets(ctx, auth, req.TenantRef)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve catalog assets", corrID, 500, true)
 	}
@@ -187,7 +259,7 @@ func (s *DefaultCatalogService) Browse(ctx context.Context, auth AuthContext, re
 	startIndex := 0
 	if req.Cursor != "" {
 		payload, err := DecodeCursor(req.Cursor)
-		if err != nil || payload.TenantID != req.TenantRef || payload.SortField != sortField || payload.SortDirection != sortDir {
+		if err != nil || !cursorMatchesScope(payload, auth, req.TenantRef) || payload.SortField != sortField || payload.SortDirection != sortDir {
 			return nil, NewError(ErrorCodeInvalidCursor, "Invalid or expired cursor token", corrID, 400, false)
 		}
 		// Find index of tiebreaker
@@ -224,13 +296,15 @@ func (s *DefaultCatalogService) Browse(ctx context.Context, auth AuthContext, re
 	if hasMore && len(pageItems) > 0 {
 		lastItem := pageItems[len(pageItems)-1]
 		cursorNext = EncodeCursor(CursorPayload{
-			Version:       1,
-			TenantID:      req.TenantRef,
-			SortField:     sortField,
-			SortDirection: sortDir,
-			LastValue:     getSortFieldValue(lastItem, sortField),
-			TiebreakerID:  lastItem.ID,
-			Fingerprint:   fmt.Sprintf("fp-%d", len(visible)),
+			Version:        1,
+			TenantID:       strings.TrimSpace(req.TenantRef),
+			EnvironmentID:  strings.TrimSpace(auth.EnvironmentID),
+			AuthorizedEnvs: canonicalAuthorizedEnvs(auth.AuthorizedEnvironments),
+			SortField:      sortField,
+			SortDirection:  sortDir,
+			LastValue:      getSortFieldValue(lastItem, sortField),
+			TiebreakerID:   lastItem.ID,
+			Fingerprint:    fmt.Sprintf("fp-%d", len(visible)),
 		})
 	}
 
@@ -266,7 +340,7 @@ func (s *DefaultCatalogService) Search(ctx context.Context, auth AuthContext, re
 		return nil, NewError(ErrorCodeInvalidFilterParameter, "Search query text cannot be empty", corrID, 400, false)
 	}
 
-	assets, err := s.store.List(ctx, req.TenantRef)
+	assets, err := s.listScopedAssets(ctx, auth, req.TenantRef)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve search assets", corrID, 500, true)
 	}
@@ -305,7 +379,7 @@ func (s *DefaultCatalogService) Search(ctx context.Context, auth AuthContext, re
 	startIndex := 0
 	if req.Cursor != "" {
 		payload, err := DecodeCursor(req.Cursor)
-		if err != nil || payload.TenantID != req.TenantRef {
+		if err != nil || !cursorMatchesScope(payload, auth, req.TenantRef) {
 			return nil, NewError(ErrorCodeInvalidCursor, "Invalid search cursor", corrID, 400, false)
 		}
 		found := false
@@ -345,13 +419,15 @@ func (s *DefaultCatalogService) Search(ctx context.Context, auth AuthContext, re
 	if hasMore && len(pageItems) > 0 {
 		lastItem := pageItems[len(pageItems)-1]
 		cursorNext = EncodeCursor(CursorPayload{
-			Version:       1,
-			TenantID:      req.TenantRef,
-			SortField:     "updated_at",
-			SortDirection: "desc",
-			LastValue:     lastItem.UpdatedAt.Format(time.RFC3339Nano),
-			TiebreakerID:  lastItem.ID,
-			Fingerprint:   fmt.Sprintf("search-%d", len(matched)),
+			Version:        1,
+			TenantID:       strings.TrimSpace(req.TenantRef),
+			EnvironmentID:  strings.TrimSpace(auth.EnvironmentID),
+			AuthorizedEnvs: canonicalAuthorizedEnvs(auth.AuthorizedEnvironments),
+			SortField:      "updated_at",
+			SortDirection:  "desc",
+			LastValue:      lastItem.UpdatedAt.Format(time.RFC3339Nano),
+			TiebreakerID:   lastItem.ID,
+			Fingerprint:    fmt.Sprintf("search-%d", len(matched)),
 		})
 	}
 
@@ -382,7 +458,7 @@ func (s *DefaultCatalogService) Filter(ctx context.Context, auth AuthContext, re
 		return nil, NewPermissionDeniedError(PermStudioLibraryRead, corrID)
 	}
 
-	assets, err := s.store.List(ctx, req.TenantRef)
+	assets, err := s.listScopedAssets(ctx, auth, req.TenantRef)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve filter assets", corrID, 500, true)
 	}
@@ -507,7 +583,7 @@ func (s *DefaultCatalogService) Filter(ctx context.Context, auth AuthContext, re
 	startIndex := 0
 	if req.Cursor != "" {
 		payload, err := DecodeCursor(req.Cursor)
-		if err != nil || payload.TenantID != req.TenantRef {
+		if err != nil || !cursorMatchesScope(payload, auth, req.TenantRef) {
 			return nil, NewError(ErrorCodeInvalidCursor, "Invalid filter cursor", corrID, 400, false)
 		}
 		found := false
@@ -542,13 +618,15 @@ func (s *DefaultCatalogService) Filter(ctx context.Context, auth AuthContext, re
 	if hasMore && len(pageItems) > 0 {
 		lastItem := pageItems[len(pageItems)-1]
 		cursorNext = EncodeCursor(CursorPayload{
-			Version:       1,
-			TenantID:      req.TenantRef,
-			SortField:     sortField,
-			SortDirection: sortDir,
-			LastValue:     getSortFieldValue(lastItem, sortField),
-			TiebreakerID:  lastItem.ID,
-			Fingerprint:   fmt.Sprintf("filter-%d", len(filtered)),
+			Version:        1,
+			TenantID:       strings.TrimSpace(req.TenantRef),
+			EnvironmentID:  strings.TrimSpace(auth.EnvironmentID),
+			AuthorizedEnvs: canonicalAuthorizedEnvs(auth.AuthorizedEnvironments),
+			SortField:      sortField,
+			SortDirection:  sortDir,
+			LastValue:      getSortFieldValue(lastItem, sortField),
+			TiebreakerID:   lastItem.ID,
+			Fingerprint:    fmt.Sprintf("filter-%d", len(filtered)),
 		})
 	}
 
@@ -592,7 +670,7 @@ func (s *DefaultCatalogService) Group(ctx context.Context, auth AuthContext, req
 		)
 	}
 
-	assets, err := s.store.List(ctx, req.TenantRef)
+	assets, err := s.listScopedAssets(ctx, auth, req.TenantRef)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve grouping assets", corrID, 500, true)
 	}
@@ -692,8 +770,8 @@ func (s *DefaultCatalogService) Open(ctx context.Context, auth AuthContext, req 
 		return nil, NewError(ErrorCodeMissingReturnOrigin, "Return origin is required to open an asset", corrID, 400, false)
 	}
 
-	// Existence Oracle Elimination: Look up in active tenant
-	asset, err := s.store.Get(ctx, req.TenantRef, req.AssetID)
+	// Existence Oracle Elimination: Look up in active tenant and caller environment scope
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to inspect asset", corrID, 500, true)
 	}
@@ -711,16 +789,21 @@ func (s *DefaultCatalogService) Open(ctx context.Context, auth AuthContext, req 
 	targetSurface := "builder"
 	surfaceRoute := fmt.Sprintf("/studio/builder/%s/%s", asset.Type, asset.ID)
 
+	contextTokens := map[string]string{
+		"tenant_id": strings.TrimSpace(req.TenantRef),
+		"type":      string(asset.Type),
+	}
+	if env := strings.TrimSpace(asset.EnvironmentID); env != "" {
+		contextTokens["environment_id"] = env
+	}
+
 	return &OpenResponse{
 		TargetSurface: targetSurface,
 		SurfaceRoute:  surfaceRoute,
 		AssetID:       asset.ID,
 		VersionID:     asset.Version.VersionID,
 		ReturnOrigin:  req.ReturnOrigin,
-		ContextTokens: map[string]string{
-			"tenant_id": req.TenantRef,
-			"type":      string(asset.Type),
-		},
+		ContextTokens: contextTokens,
 	}, nil
 }
 
@@ -743,8 +826,8 @@ func (s *DefaultCatalogService) Inspect(ctx context.Context, auth AuthContext, r
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required to inspect an asset", corrID, 400, false)
 	}
 
-	// Retrieve asset in tenant
-	asset, err := s.store.Get(ctx, req.TenantRef, req.AssetID)
+	// Retrieve asset in tenant and caller environment scope
+	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve asset", corrID, 500, true)
 	}
@@ -784,7 +867,7 @@ func (s *DefaultCatalogService) Compare(ctx context.Context, auth AuthContext, r
 		return nil, NewError(ErrorCodeMissingAssetID, "Both base_asset_id and target_asset_id are required for comparison", corrID, 400, false)
 	}
 
-	baseAsset, err := s.store.Get(ctx, req.TenantRef, req.BaseAssetID)
+	baseAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.BaseAssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve base asset", corrID, 500, true)
 	}
@@ -792,7 +875,7 @@ func (s *DefaultCatalogService) Compare(ctx context.Context, auth AuthContext, r
 		return nil, NewAssetNotFoundError(req.BaseAssetID, req.TenantRef, corrID)
 	}
 
-	targetAsset, err := s.store.Get(ctx, req.TenantRef, req.TargetAssetID)
+	targetAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.TargetAssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve target asset", corrID, 500, true)
 	}
@@ -887,18 +970,22 @@ func (s *DefaultCatalogService) ClonePreparation(ctx context.Context, auth AuthC
 		return nil, NewError(ErrorCodeMissingAssetID, "Source asset ID is required for clone preparation", corrID, 400, false)
 	}
 
-	// Strictly prohibit cross-tenant cloning under ADR-0008
-	if req.TargetTenantRef != "" && req.TargetTenantRef != req.TenantRef {
+	// Strictly prohibit cross-tenant cloning under ADR-0008, and clone preparation outside the active tenant.
+	targetTenant := strings.TrimSpace(req.TargetTenantRef)
+	if targetTenant != "" && targetTenant != strings.TrimSpace(req.TenantRef) {
 		return nil, NewError(
 			ErrorCodeCrossTenantMutationForbidden,
-			fmt.Sprintf("Cross-tenant cloning from %q to %q is strictly forbidden", req.TenantRef, req.TargetTenantRef),
+			"Cross-tenant cloning is strictly forbidden",
 			corrID,
 			403,
 			false,
 		)
 	}
+	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corrID); errEnv != nil {
+		return nil, errEnv
+	}
 
-	source, err := s.store.Get(ctx, req.TenantRef, req.SourceAssetID)
+	source, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.SourceAssetID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve source asset", corrID, 500, true)
 	}
@@ -940,7 +1027,7 @@ func (s *DefaultCatalogService) ClonePreparation(ctx context.Context, auth AuthC
 	clone.Dependencies = sanitizedDeps
 
 	// Record provenance
-	chain := make([]string, len(source.Provenance.ProvenanceChain))
+	chain := make([]string, len(source.Provenance.ProvenanceChain), len(source.Provenance.ProvenanceChain)+1)
 	copy(chain, source.Provenance.ProvenanceChain)
 	sourceRef := fmt.Sprintf("%s@%s", source.ID, source.Version.SemVer)
 	chain = append(chain, sourceRef)
@@ -962,16 +1049,17 @@ func (s *DefaultCatalogService) ClonePreparation(ctx context.Context, auth AuthC
 	clone.CreatedAt = now
 	clone.UpdatedAt = now
 
+	tenant := strings.TrimSpace(req.TenantRef)
 	return &ClonePreparationResponse{
 		DraftClone: DraftCloneDescriptor{
 			DraftAssetID:      draftID,
 			ClonedFromID:      source.ID,
 			SourceVersion:     source.Version.SemVer,
-			SourceTenantID:    req.TenantRef,
-			TargetTenantID:    req.TenantRef,
+			SourceTenantID:    tenant,
+			TargetTenantID:    tenant,
 			ClonedBy:          clonedBy,
 			ClonedAt:          now,
-			ProvenanceChain:   chain,
+			ProvenanceChain:   cloneStrings(chain),
 			PrefilledMetadata: clone,
 		},
 	}, nil

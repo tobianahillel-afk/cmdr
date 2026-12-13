@@ -253,6 +253,7 @@ func (a *Asset) ToSummary() AssetSummary {
 	return AssetSummary{
 		ID:                 a.ID,
 		TenantID:           a.TenantID,
+		EnvironmentID:      a.EnvironmentID,
 		Type:               a.Type,
 		Name:               a.Name,
 		DisplayName:        a.DisplayName,
@@ -274,6 +275,7 @@ func (a *Asset) ToSummary() AssetSummary {
 type AssetSummary struct {
 	ID                 string             `json:"id"`
 	TenantID           string             `json:"tenant_id"`
+	EnvironmentID      string             `json:"environment_id,omitempty"`
 	Type               AssetKind          `json:"type"`
 	Name               string             `json:"name"`
 	DisplayName        string             `json:"display_name"`
@@ -302,13 +304,15 @@ type PaginationInfo struct {
 
 // CursorPayload represents decoded internal cursor structure.
 type CursorPayload struct {
-	Version       int    `json:"v"`
-	TenantID      string `json:"t"`
-	SortField     string `json:"sf"`
-	SortDirection string `json:"sd"` // "asc" or "desc"
-	LastValue     string `json:"lv"`
-	TiebreakerID  string `json:"id"`
-	Fingerprint   string `json:"fp"`
+	Version        int      `json:"v"`
+	TenantID       string   `json:"t"`
+	EnvironmentID  string   `json:"e,omitempty"`
+	AuthorizedEnvs []string `json:"ae,omitempty"`
+	SortField      string   `json:"sf"`
+	SortDirection  string   `json:"sd"` // "asc" or "desc"
+	LastValue      string   `json:"lv"`
+	TiebreakerID   string   `json:"id"`
+	Fingerprint    string   `json:"fp"`
 }
 
 var (
@@ -401,14 +405,14 @@ type BrowseResponse struct {
 
 // SearchRequest specifies text search parameters.
 type SearchRequest struct {
-	TenantRef              string    `json:"tenant_ref"`
-	AuthorizedTenants      []string  `json:"authorized_tenants,omitempty"`
-	QueryText              string    `json:"query_text"`
-	Kind                   AssetKind `json:"kind,omitempty"`
-	Limit                  int       `json:"limit,omitempty"`
-	Cursor                 string    `json:"cursor,omitempty"`
-	SharedSearchAvailable  bool      `json:"shared_search_available"` // If false, fallback to local search with "partial" state
-	CorrelationID          string    `json:"correlation_id,omitempty"`
+	TenantRef             string    `json:"tenant_ref"`
+	AuthorizedTenants     []string  `json:"authorized_tenants,omitempty"`
+	QueryText             string    `json:"query_text"`
+	Kind                  AssetKind `json:"kind,omitempty"`
+	Limit                 int       `json:"limit,omitempty"`
+	Cursor                string    `json:"cursor,omitempty"`
+	SharedSearchAvailable bool      `json:"shared_search_available"` // If false, fallback to local search with "partial" state
+	CorrelationID         string    `json:"correlation_id,omitempty"`
 }
 
 // SearchResponse returns matching asset summaries.
@@ -532,24 +536,24 @@ type DependencyChange struct {
 
 // StructuralDiff details side-by-side differences.
 type StructuralDiff struct {
-	ParametersAdded            []Parameter        `json:"parameters_added"`
-	ParametersRemoved          []Parameter        `json:"parameters_removed"`
-	ParametersModified         []Parameter        `json:"parameters_modified"`
-	DependenciesChanged        []DependencyChange `json:"dependencies_changed"`
-	RiskClassificationChanged  bool               `json:"risk_classification_changed"`
-	OldRisk                    RiskClassification `json:"old_risk"`
-	NewRisk                    RiskClassification `json:"new_risk"`
-	AIFlagChanged              bool               `json:"ai_flag_changed"`
-	LifecycleChanged           bool               `json:"lifecycle_changed"`
-	OldLifecycle               LifecycleState     `json:"old_lifecycle"`
-	NewLifecycle               LifecycleState     `json:"new_lifecycle"`
+	ParametersAdded           []Parameter        `json:"parameters_added"`
+	ParametersRemoved         []Parameter        `json:"parameters_removed"`
+	ParametersModified        []Parameter        `json:"parameters_modified"`
+	DependenciesChanged       []DependencyChange `json:"dependencies_changed"`
+	RiskClassificationChanged bool               `json:"risk_classification_changed"`
+	OldRisk                   RiskClassification `json:"old_risk"`
+	NewRisk                   RiskClassification `json:"new_risk"`
+	AIFlagChanged             bool               `json:"ai_flag_changed"`
+	LifecycleChanged          bool               `json:"lifecycle_changed"`
+	OldLifecycle              LifecycleState     `json:"old_lifecycle"`
+	NewLifecycle              LifecycleState     `json:"new_lifecycle"`
 }
 
 // CompareResponse returns structural diff between two assets.
 type CompareResponse struct {
-	Base  AssetSummary   `json:"base"`
+	Base   AssetSummary   `json:"base"`
 	Target AssetSummary   `json:"target"`
-	Diff  StructuralDiff `json:"diff"`
+	Diff   StructuralDiff `json:"diff"`
 }
 
 // ClonePreparationRequest specifies clone preparation parameters.

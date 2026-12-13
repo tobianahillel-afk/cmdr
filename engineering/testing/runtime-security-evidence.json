@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence after Go 1.26.12 stdlib security toolchain upgrade resolving GO-2026-7052 (CVE-2026-97047); anchored to main commit 1fbe5551 (PR #246).",
-  "source_commit": "1fbe5551f9c9a5fec73ba14540d5fd9a773c4ca4",
-  "watched_tree_digest": "sha256:b1e2502fd34dc4ba66db4a56791dde5c037ebec372ac391104ec57d8257c5037",
-  "global_coverage_percent": 92.1557719054242,
+  "reason": "Measured runtime security evidence for REM-01 (AUDIT-A unified Studio environment isolation + L2 hardening across CAP-STD-001..005) merged with Go 1.26.12 main 708d28a7 (PR #248).",
+  "source_commit": "708d28a7eabb7fdb6e21d1c0bf78b12a2739e159",
+  "watched_tree_digest": "sha256:2bcd6e8546357cab890aa88a17a2b4797a78ff643c6ca20a0c28691e3440cd84",
+  "global_coverage_percent": 92.0128087831656,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

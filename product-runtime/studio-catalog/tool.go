@@ -478,54 +478,54 @@ type ValidateToolContractResponse = ValidationResult
 
 // CreateDraftToolRequest parameters for creating a new draft tool definition (Class 2).
 type CreateDraftToolRequest struct {
-	TenantRef           TenantRef           `json:"tenant_ref"`
-	EnvironmentID       string              `json:"environment_id,omitempty"`
-	ID                  string              `json:"id,omitempty"`
-	Name                string              `json:"name"`
-	DisplayName         string              `json:"display_name,omitempty"`
-	Description         string              `json:"description,omitempty"`
-	Purpose             string              `json:"purpose"`
+	TenantRef           TenantRef            `json:"tenant_ref"`
+	EnvironmentID       string               `json:"environment_id,omitempty"`
+	ID                  string               `json:"id,omitempty"`
+	Name                string               `json:"name"`
+	DisplayName         string               `json:"display_name,omitempty"`
+	Description         string               `json:"description,omitempty"`
+	Purpose             string               `json:"purpose"`
 	Owner               Owner                `json:"owner"`
 	ExecutionNature     ExecutionNature      `json:"execution_nature"`
 	Boundary            ToolContractBoundary `json:"boundary,omitempty"`
 	SupportedOperations []string             `json:"supported_operations"`
-	Operations          []ToolOperation     `json:"operations,omitempty"`
-	Parameters          []Parameter         `json:"parameters,omitempty"`
-	OutputParameters    []Parameter         `json:"output_parameters,omitempty"`
-	Dependencies        []Dependency        `json:"dependencies,omitempty"`
-	ProviderRefs        []ProviderReference `json:"provider_refs,omitempty"`
-	Consumers           []Consumer          `json:"consumers,omitempty"`
-	ActionClass         ActionClass         `json:"action_class"`
-	RiskClassification  RiskClassification  `json:"risk_classification"`
-	SideEffects         SideEffectContext   `json:"side_effects"`
-	Limitations         []string            `json:"limitations,omitempty"`
-	Reason              string              `json:"reason,omitempty"`
+	Operations          []ToolOperation      `json:"operations,omitempty"`
+	Parameters          []Parameter          `json:"parameters,omitempty"`
+	OutputParameters    []Parameter          `json:"output_parameters,omitempty"`
+	Dependencies        []Dependency         `json:"dependencies,omitempty"`
+	ProviderRefs        []ProviderReference  `json:"provider_refs,omitempty"`
+	Consumers           []Consumer           `json:"consumers,omitempty"`
+	ActionClass         ActionClass          `json:"action_class"`
+	RiskClassification  RiskClassification   `json:"risk_classification"`
+	SideEffects         SideEffectContext    `json:"side_effects"`
+	Limitations         []string             `json:"limitations,omitempty"`
+	Reason              string               `json:"reason,omitempty"`
 }
 
 // UpdateDraftToolRequest parameters for updating an existing draft tool definition (Class 2).
 type UpdateDraftToolRequest struct {
-	TenantRef           TenantRef           `json:"tenant_ref"`
-	ToolID              string              `json:"tool_id"`
-	Name                string              `json:"name,omitempty"`
-	DisplayName         string              `json:"display_name,omitempty"`
-	Description         string              `json:"description,omitempty"`
-	Purpose             string              `json:"purpose,omitempty"`
-	Owner               *Owner              `json:"owner,omitempty"`
+	TenantRef           TenantRef             `json:"tenant_ref"`
+	ToolID              string                `json:"tool_id"`
+	Name                string                `json:"name,omitempty"`
+	DisplayName         string                `json:"display_name,omitempty"`
+	Description         string                `json:"description,omitempty"`
+	Purpose             string                `json:"purpose,omitempty"`
+	Owner               *Owner                `json:"owner,omitempty"`
 	ExecutionNature     ExecutionNature       `json:"execution_nature,omitempty"`
 	Boundary            *ToolContractBoundary `json:"boundary,omitempty"`
 	FunctionalState     ToolFunctionalState   `json:"functional_state,omitempty"`
-	SupportedOperations []string            `json:"supported_operations,omitempty"`
-	Operations          []ToolOperation     `json:"operations,omitempty"`
-	Parameters          []Parameter         `json:"parameters,omitempty"`
-	OutputParameters    []Parameter         `json:"output_parameters,omitempty"`
-	Dependencies        []Dependency        `json:"dependencies,omitempty"`
-	ProviderRefs        []ProviderReference `json:"provider_refs,omitempty"`
-	Consumers           []Consumer          `json:"consumers,omitempty"`
-	ActionClass         *ActionClass        `json:"action_class,omitempty"`
-	RiskClassification  RiskClassification  `json:"risk_classification,omitempty"`
-	SideEffects         *SideEffectContext  `json:"side_effects,omitempty"`
-	Limitations         []string            `json:"limitations,omitempty"`
-	Reason              string              `json:"reason,omitempty"`
+	SupportedOperations []string              `json:"supported_operations,omitempty"`
+	Operations          []ToolOperation       `json:"operations,omitempty"`
+	Parameters          []Parameter           `json:"parameters,omitempty"`
+	OutputParameters    []Parameter           `json:"output_parameters,omitempty"`
+	Dependencies        []Dependency          `json:"dependencies,omitempty"`
+	ProviderRefs        []ProviderReference   `json:"provider_refs,omitempty"`
+	Consumers           []Consumer            `json:"consumers,omitempty"`
+	ActionClass         *ActionClass          `json:"action_class,omitempty"`
+	RiskClassification  RiskClassification    `json:"risk_classification,omitempty"`
+	SideEffects         *SideEffectContext    `json:"side_effects,omitempty"`
+	Limitations         []string              `json:"limitations,omitempty"`
+	Reason              string                `json:"reason,omitempty"`
 }
 
 // -------------------------------------------------------------------------
@@ -745,6 +745,23 @@ func ensureAuth(auth *AuthContext) AuthContext {
 	return *auth
 }
 
+// getScopedTool resolves a tool definition strictly inside the validated tenant and caller environment scope.
+func (s *DefaultToolService) getScopedTool(ctx context.Context, ac AuthContext, tenantRef TenantRef, toolID string) (*ToolDefinition, error) {
+	tenant := strings.TrimSpace(tenantRef)
+	id := strings.TrimSpace(toolID)
+	if tenant == "" || id == "" {
+		return nil, nil
+	}
+	tool, err := s.store.Get(ctx, tenant, id)
+	if err != nil || tool == nil {
+		return nil, err
+	}
+	if strings.TrimSpace(tool.TenantID) != tenant || strings.TrimSpace(tool.ID) != id || !EnvironmentVisibleToCaller(ac, tool.EnvironmentID) {
+		return nil, nil
+	}
+	return tool, nil
+}
+
 // -------------------------------------------------------------------------
 // Class 0: Inspect Tool Implementation (CAP-STD-003 §12, §16)
 // -------------------------------------------------------------------------
@@ -774,15 +791,16 @@ func (s *DefaultToolService) InspectTool(ctx context.Context, auth *AuthContext,
 		return nil, NewError(ErrorCodeMissingAssetID, "Tool ID is required for inspection", corrID, 400, false)
 	}
 
-	// 4. Retrieve tool from store
-	tool, err := s.store.Get(ctx, tenantRef, trimmedToolID)
+	// 4. Retrieve tool from store within validated tenant and caller environment scope
+	trimmedTenant := strings.TrimSpace(tenantRef)
+	tool, err := s.getScopedTool(ctx, ac, trimmedTenant, trimmedToolID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve tool: %v", err), corrID, 500, true)
 	}
 
-	// 5. Anti-oracle uniform 404: if not found in this tenant, return 404
+	// 5. Anti-oracle uniform 404: if not found in this tenant or environment scope, return 404
 	if tool == nil {
-		return nil, NewAssetNotFoundError(trimmedToolID, tenantRef, corrID)
+		return nil, NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
 	}
 
 	// 6. REQ-OBJ-009: Normalize owner
@@ -835,8 +853,11 @@ func (s *DefaultToolService) ValidateToolContract(ctx context.Context, auth *Aut
 		} else if strings.TrimSpace(target.TenantID) != tenantRef {
 			return nil, NewAssetNotFoundError(target.ID, tenantRef, corrID)
 		}
+		if !EnvironmentVisibleToCaller(ac, target.EnvironmentID) {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "Tool environment violates caller authorized scope (cross-scope-blocked)", corrID, 403, false)
+		}
 	} else if strings.TrimSpace(req.ToolID) != "" {
-		existing, err := s.store.Get(ctx, tenantRef, strings.TrimSpace(req.ToolID))
+		existing, err := s.getScopedTool(ctx, ac, tenantRef, strings.TrimSpace(req.ToolID))
 		if err != nil {
 			return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to lookup tool: %v", err), corrID, 500, true)
 		}
@@ -1267,9 +1288,13 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 			corrID, 403, false)
 	}
 
-	// 2. Validate authoring permission
+	// 2. Validate authoring permission and resolve authorized environment scope
 	if !ac.CanManageAssetKind(AssetKindTool) {
 		return nil, NewPermissionDeniedError(PermStudioArtifactManage, corrID)
+	}
+	resolvedEnv, envErr := resolveMutationEnvironment(ac, req.EnvironmentID, corrID)
+	if envErr != nil {
+		return nil, envErr
 	}
 
 	// 3. Validate mandatory fields
@@ -1328,13 +1353,14 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 
 	audit := []AuditRecord{
 		{
-			Timestamp:   now,
-			Actor:       actor,
-			Reason:      reason,
-			Version:     "0.1.0",
-			TenantID:    req.TenantRef,
-			Action:      "create_draft",
-			NewMetadata: fmt.Sprintf("Created tool draft %s (%s)", name, toolID),
+			Timestamp:     now,
+			Actor:         actor,
+			Reason:        reason,
+			Version:       "0.1.0",
+			TenantID:      tenantRef,
+			EnvironmentID: resolvedEnv,
+			Action:        "create_draft",
+			NewMetadata:   fmt.Sprintf("Created tool draft %s (%s)", name, toolID),
 		},
 	}
 
@@ -1355,7 +1381,7 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 	tool := &ToolDefinition{
 		ID:                  toolID,
 		TenantID:            tenantRef,
-		EnvironmentID:       strings.TrimSpace(req.EnvironmentID),
+		EnvironmentID:       resolvedEnv,
 		Name:                name,
 		DisplayName:         displayName,
 		Description:         req.Description,
@@ -1453,8 +1479,19 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 	if toolID == "" {
 		return nil, NewError(ErrorCodeMissingAssetID, "Tool ID is required for update", corrID, 400, false)
 	}
+	// Anti-oracle environment pre-check before immutability check inside UpdateDraft.
+	scopedTool, scopeErr := s.getScopedTool(ctx, ac, tenantRef, toolID)
+	if scopeErr != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to lookup tool: %v", scopeErr), corrID, 500, true)
+	}
+	if scopedTool == nil {
+		return nil, NewAssetNotFoundError(toolID, tenantRef, corrID)
+	}
 
 	updated, err := s.store.UpdateDraft(ctx, tenantRef, toolID, func(existing *ToolDefinition) error {
+		if !EnvironmentVisibleToCaller(ac, existing.EnvironmentID) {
+			return ErrAssetNotFound
+		}
 		// State transition check: 'published' and 'deployed' are forbidden under STD-1, and only canonical exits from draft are allowed.
 		if req.FunctionalState != "" {
 			normState := strings.ToLower(strings.TrimSpace(string(req.FunctionalState)))
@@ -1616,14 +1653,15 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 		}
 
 		existing.AuditTrail = append(existing.AuditTrail, AuditRecord{
-			Timestamp:   now,
-			Actor:       actor,
-			Reason:      reason,
-			OldMetadata: fmt.Sprintf("state=%s; description=%s", prevState, oldDesc),
-			NewMetadata: fmt.Sprintf("state=%s; fields=%s; description=%s", existing.FunctionalState, strings.Join(changedFields, ","), existing.Description),
-			Version:     existing.Version.SemVer,
-			TenantID:    req.TenantRef,
-			Action:      action,
+			Timestamp:     now,
+			Actor:         actor,
+			Reason:        reason,
+			OldMetadata:   fmt.Sprintf("state=%s; description=%s", prevState, oldDesc),
+			NewMetadata:   fmt.Sprintf("state=%s; fields=%s; description=%s", existing.FunctionalState, strings.Join(changedFields, ","), existing.Description),
+			Version:       existing.Version.SemVer,
+			TenantID:      tenantRef,
+			EnvironmentID: existing.EnvironmentID,
+			Action:        action,
 		})
 		return nil
 	})
@@ -1675,6 +1713,13 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 	normalized, err := validateRuntimeAvailabilityStatus(status)
 	if err != nil {
 		return NewInvalidMetadataError(err.Error(), corrID)
+	}
+	scopedTool, scopeErr := s.getScopedTool(ctx, ac, trimmedTenant, trimmedToolID)
+	if scopeErr != nil {
+		return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to lookup tool: %v", scopeErr), corrID, 500, true)
+	}
+	if scopedTool == nil {
+		return NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
 	}
 	if err := s.store.UpdateRuntimeAvailability(ctx, trimmedTenant, trimmedToolID, normalized); err != nil {
 		if errors.Is(err, ErrAssetNotFound) {

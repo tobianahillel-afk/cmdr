@@ -600,7 +600,7 @@ func TestAdversarial_Inspect_UnpermittedAsset_SanitizedStub200(t *testing.T) {
 		[]string{"tenant-alpha"},
 		PermStudioLibraryRead,
 		// PermStudioSkillRead is intentionally omitted!
-	)
+	).WithEnvironment("env-prod", "env-prod")
 
 	resp, err := svc.Inspect(ctx, auth, InspectRequest{
 		TenantRef: "tenant-alpha",
@@ -704,7 +704,7 @@ func TestAdversarial_Inspect_StoreImmutability_OriginalAssetUnaffected(t *testin
 		"tenant-alpha",
 		[]string{"tenant-alpha"},
 		PermStudioLibraryRead,
-	)
+	).WithEnvironment("env-prod", "env-prod")
 	_, err := svc.Inspect(ctx, authRestricted, InspectRequest{
 		TenantRef: "tenant-alpha",
 		AssetID:   "skl-01",
