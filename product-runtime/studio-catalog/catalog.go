@@ -220,9 +220,41 @@ func (s *InMemoryStore) Create(ctx context.Context, asset *Asset) (*Asset, error
 	return cp.Clone(), nil
 }
 
+// isImmutableSafeGovernancePut returns true ONLY when a Put over an existing immutable asset
+// preserves identity and every immutable contract field, preserves the existing audit trail
+// prefix, appends an explicit governance audit entry (assign_owner/superseded/supersedes),
+// and makes no lifecycle transition other than transitioning to LifecycleStateSuperseded.
+func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
+	if existing == nil || candidate == nil {
+		return false
+	}
+	if err := assertNoIdentityRebinding(existing, candidate); err != nil {
+		return false
+	}
+	if err := assertImmutableContractFieldsUnchanged(existing, candidate); err != nil {
+		return false
+	}
+	if candidate.LifecycleState != existing.LifecycleState {
+		if candidate.LifecycleState != LifecycleStateSuperseded || !candidate.Supersession.IsSuperseded || candidate.Supersession.SupersededBy == "" {
+			return false
+		}
+	}
+	if len(candidate.AuditTrail) <= len(existing.AuditTrail) {
+		return false
+	}
+	for i := range existing.AuditTrail {
+		if candidate.AuditTrail[i] != existing.AuditTrail[i] {
+			return false
+		}
+	}
+	lastAction := candidate.AuditTrail[len(candidate.AuditTrail)-1].Action
+	return lastAction == "assign_owner" || lastAction == "superseded" || lastAction == "supersedes"
+}
+
 // Put inserts a new asset or updates an existing mutable draft asset.
-// Overwriting any existing non-draft or immutable asset fails closed with ErrImmutableAssetMutation,
-// and silent identity/environment/kind rebinding is rejected.
+// Overwriting any existing non-draft or immutable asset fails closed with ErrImmutableAssetMutation
+// unless the write is a strictly immutable-safe governance append (owner assignment or supersession
+// linking preserving all contract fields and the append-only audit trail), and silent rebinding is rejected.
 func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
 	if err := validateAssetStoreRecord(asset); err != nil {
 		return err
@@ -233,10 +265,13 @@ func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
 	cp := asset.Clone()
 	if existing, exists := s.assets[key]; exists {
 		if isAssetImmutable(existing) {
-			return ErrImmutableAssetMutation
-		}
-		if err := assertNoIdentityRebinding(existing, cp); err != nil {
-			return err
+			if !isImmutableSafeGovernancePut(existing, cp) {
+				return ErrImmutableAssetMutation
+			}
+		} else {
+			if err := assertNoIdentityRebinding(existing, cp); err != nil {
+				return err
+			}
 		}
 		cp.Revision = existing.Revision + 1
 	} else {

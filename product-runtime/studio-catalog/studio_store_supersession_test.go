@@ -1109,4 +1109,87 @@ func TestREM02_EdgeCasesAndFallbackPaths(t *testing.T) {
 			t.Fatal("RecordSupersession with slash NewerAssetID must fail")
 		}
 	})
+
+	t.Run("CodexP2_LegacyWrapperGovernanceAndPersistedRevision", func(t *testing.T) {
+		inner := NewInMemoryStore()
+		legacy := &legacyStoreWrapper{inner: inner}
+		legacySvc := NewCatalogService(legacy)
+
+		// 1. Codex P2 #1: AssignOwner and RecordSupersession on PUBLISHED assets work via 5-method Store wrapper
+		pubV1 := createTestAsset("tenant-alpha", "leg-pub-v1", "Published V1", AssetKindSkill, LifecycleStatePublished)
+		pubV1.Version.SemVer = "1.0.0"
+		pubV2 := createTestAsset("tenant-alpha", "leg-pub-v2", "Published V2", AssetKindSkill, LifecycleStatePublished)
+		pubV2.Version.SemVer = "2.0.0"
+		_, _ = inner.Create(ctx, pubV1)
+		_, _ = inner.Create(ctx, pubV2)
+
+		ownResp, err := legacySvc.AssignOwner(ctx, auth, AssignOwnerRequest{
+			TenantRef: "tenant-alpha", AssetID: "leg-pub-v1", ExpectedRevision: 1,
+			NewOwner: Owner{OwnerID: "usr-new", OwnerName: "New Owner", OwnerType: "user"},
+		})
+		if err != nil {
+			t.Fatalf("AssignOwner on published asset via legacy Store wrapper failed: %v", err)
+		}
+		// Codex P2 #2: Returned revision must equal persisted revision (2), allowing chained CAS!
+		if ownResp.Asset.Revision != 2 {
+			t.Fatalf("expected persisted revision 2 from legacy AssignOwner, got %d", ownResp.Asset.Revision)
+		}
+		ownResp2, err := legacySvc.AssignOwner(ctx, auth, AssignOwnerRequest{
+			TenantRef: "tenant-alpha", AssetID: "leg-pub-v1", ExpectedRevision: ownResp.Asset.Revision,
+			NewOwner: Owner{OwnerID: "usr-next", OwnerName: "Next Owner", OwnerType: "user"},
+		})
+		if err != nil || ownResp2.Asset.Revision != 3 {
+			t.Fatalf("chained CAS AssignOwner using returned revision failed: resp=%v err=%v", ownResp2, err)
+		}
+
+		// RecordSupersession on published assets via legacy Store wrapper succeeds
+		supResp, err := legacySvc.RecordSupersession(ctx, auth, RecordSupersessionRequest{
+			TenantRef: "tenant-alpha", OlderAssetID: "leg-pub-v1", NewerAssetID: "leg-pub-v2",
+		})
+		if err != nil || supResp.OlderAsset.LifecycleState != LifecycleStateSuperseded {
+			t.Fatalf("RecordSupersession on published assets via legacy Store wrapper failed: resp=%v err=%v", supResp, err)
+		}
+
+		// Contract tampering or audit-trail truncation via direct Put STILL fails closed with ErrImmutableAssetMutation
+		storedV2, _ := inner.Get(ctx, "tenant-alpha", "leg-pub-v2")
+		tamperedContract := storedV2.Clone()
+		tamperedContract.DisplayName = "Tampered Despite Governance Action"
+		tamperedContract.AuditTrail = append(tamperedContract.AuditTrail, AuditRecord{Action: "assign_owner"})
+		if err := inner.Put(ctx, tamperedContract); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("Put allowed contract tamper disguised as governance update: %v", err)
+		}
+		badLifecycle := storedV2.Clone()
+		badLifecycle.LifecycleState = LifecycleStateRetired
+		badLifecycle.AuditTrail = append(badLifecycle.AuditTrail, AuditRecord{Action: "assign_owner"})
+		if err := inner.Put(ctx, badLifecycle); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("Put allowed unauthorized lifecycle transition on immutable asset: %v", err)
+		}
+		truncatedAudit := storedV2.Clone()
+		truncatedAudit.AuditTrail = []AuditRecord{{Action: "assign_owner"}}
+		if err := inner.Put(ctx, truncatedAudit); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("Put allowed audit trail truncation on immutable asset: %v", err)
+		}
+		reorderedAudit := storedV2.Clone()
+		reorderedAudit.AuditTrail[0].Reason = "tampered-history"
+		reorderedAudit.AuditTrail = append(reorderedAudit.AuditTrail, AuditRecord{Action: "assign_owner"})
+		if err := inner.Put(ctx, reorderedAudit); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("Put allowed audit trail history rewrite on immutable asset: %v", err)
+		}
+
+		// 2. Codex P2 #2: Chained UpdateDraftMetadata via legacy wrapper returns persisted revision (1 -> 2 -> 3)
+		legDraft := createTestAsset("tenant-alpha", "leg-draft-chain", "Draft Chain", AssetKindSkill, LifecycleStateDraft)
+		_, _ = inner.Create(ctx, legDraft)
+		d1, err := legacySvc.UpdateDraftMetadata(ctx, auth, UpdateDraftMetadataRequest{
+			TenantRef: "tenant-alpha", AssetID: "leg-draft-chain", ExpectedRevision: 1, DisplayName: "Rev 2",
+		})
+		if err != nil || d1.Asset.Revision != 2 {
+			t.Fatalf("legacy UpdateDraftMetadata #1 expected rev 2: resp=%v err=%v", d1, err)
+		}
+		d2, err := legacySvc.UpdateDraftMetadata(ctx, auth, UpdateDraftMetadataRequest{
+			TenantRef: "tenant-alpha", AssetID: "leg-draft-chain", ExpectedRevision: d1.Asset.Revision, DisplayName: "Rev 3",
+		})
+		if err != nil || d2.Asset.Revision != 3 {
+			t.Fatalf("chained legacy UpdateDraftMetadata #2 using returned revision failed: resp=%v err=%v", d2, err)
+		}
+	})
 }

@@ -625,8 +625,12 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 	asset.Owner = newOwner
 	asset.UpdatedAt = now
 	asset.AuditTrail = append(asset.AuditTrail, auditEntry)
+	asset.Revision = asset.Revision + 1
 	if err := s.store.Put(ctx, asset); err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to persist asset owner: %v", err), corrID, 500, false)
+	}
+	if persisted, gErr := s.store.Get(ctx, strings.TrimSpace(req.TenantRef), strings.TrimSpace(req.AssetID)); gErr == nil && persisted != nil {
+		asset = persisted
 	}
 	return &AssignOwnerResponse{
 		Asset:         asset.Clone(),
@@ -773,8 +777,12 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 	if req.ExpectedRevision > 0 && priorRev != req.ExpectedRevision {
 		return nil, NewConcurrencyConflictError(req.AssetID, corrID)
 	}
+	asset.Revision = priorRev + 1
 	if err := s.store.Put(ctx, asset); err != nil {
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to persist updated asset: %v", err), corrID, 500, false)
+	}
+	if persisted, gErr := s.store.Get(ctx, strings.TrimSpace(req.TenantRef), strings.TrimSpace(req.AssetID)); gErr == nil && persisted != nil {
+		asset = persisted
 	}
 	return &UpdateDraftMetadataResponse{
 		Asset:      asset.Clone(),
