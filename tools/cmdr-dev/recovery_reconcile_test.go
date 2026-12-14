@@ -129,11 +129,11 @@ func initReconcileGit(t *testing.T) string {
 
 func reconcileCheckpointAndClaim(head, kind string) (ResumeCheckpoint, WorkLeaseRegistry) {
 	return ResumeCheckpoint{
-		Status: resumeStatusForEvent(kind), WorkUnit: "E7-REC-001C", Events: 1,
-		LastSequence: 1, LastEventID: "EVT-TEST0001", LastEventKind: kind,
-		AgentID: "AGENT-test", LeaseID: "LEASE-TEST0001", HeadSHA: head,
-	}, WorkLeaseRegistry{Claims: []WorkLease{{
-		ID: "LEASE-TEST0001", WorkUnit: "E7-REC-001C", AgentID: "AGENT-test", BaseHeadSHA: head,
-		AcquiredAt: "2026-09-23T10:00:00Z", ExpiresAt: "2026-09-23T14:00:00Z",
-	}}}
+			Status: resumeStatusForEvent(kind), WorkUnit: "E7-REC-001C", Events: 1,
+			LastSequence: 1, LastEventID: "EVT-TEST0001", LastEventKind: kind,
+			AgentID: "AGENT-test", LeaseID: "LEASE-TEST0001", HeadSHA: head,
+		}, WorkLeaseRegistry{Claims: []WorkLease{{
+			ID: "LEASE-TEST0001", WorkUnit: "E7-REC-001C", AgentID: "AGENT-test", BaseHeadSHA: head,
+			AcquiredAt: "2026-09-23T10:00:00Z", ExpiresAt: "2026-09-23T14:00:00Z",
+		}}}
 }
