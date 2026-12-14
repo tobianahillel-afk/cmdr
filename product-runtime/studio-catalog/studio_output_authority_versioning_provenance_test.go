@@ -1133,4 +1133,93 @@ func TestREM0509_L2Round1AdversarialRegressions(t *testing.T) {
 	if _, errEnv := mismatchSvc.ListToolOutputContractVersions(ctx, &reader, "tenant-alpha", "tool-dns-lookup", "c-mm-2"); errEnv == nil || errEnv.HTTPStatus != 404 {
 		t.Fatalf("P3-1 regression: mismatched contract.ToolID in List must return 404, got %v", errEnv)
 	}
+
+	// Codex P2 #1: Canonical provenance must be verified BEFORE display redaction so legitimate calls whose
+	// normalized InputRefs/RuntimeSource match built-in or RawSecrets redaction patterns verify against the owner,
+	// while the emitted ToolExecutionOutcome and JSON strictly redact the sensitive values.
+	synthProvVal := "SYNTH_CANONICAL_" + "TOK_VAL_7711"
+	canonicalInputRef := "input-ref-token=" + synthProvVal
+	canonicalRuntime := "worker-token=" + synthProvVal
+	var observedReq ToolCallVerificationRequest
+	exactOwnerVerifier := stubFuncToolCallVerifier(func(_ context.Context, req ToolCallVerificationRequest) (ToolCallVerificationResult, error) {
+		observedReq = req
+		if req.RuntimeSource != canonicalRuntime || len(req.InputRefs) != 1 || req.InputRefs[0] != canonicalInputRef {
+			return ToolCallVerificationResult{Verified: false, CallExists: false, Reason: "redacted provenance reached verifier"}, nil
+		}
+		return ToolCallVerificationResult{
+			Verified: true, CallExists: true, CallID: req.CallID,
+			ToolID: req.ToolID, ToolVersion: req.ToolVersion, TenantID: req.TenantID, EnvironmentID: req.EnvironmentID,
+			CallerPrincipalID: req.CallerPrincipalID, RuntimeSource: canonicalRuntime,
+			CorrelationID: req.CorrelationID, InputRefs: []string{canonicalInputRef}, TraceRef: "trace-canonical-unredacted",
+		}, nil
+	})
+	svc.WithToolCallProvenanceVerifier(exactOwnerVerifier)
+	pCanon := sampleProvenance("tenant-alpha", "env-dev", "corr-codex-p2-1")
+	pCanon.RuntimeSource = canonicalRuntime
+	pCanon.InputRefs = []string{canonicalInputRef}
+	outCanon, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+		RawSecrets: []string{synthProvVal},
+		Provenance: pCanon,
+	}, nil)
+	if errEnv != nil || !outCanon.ProvenanceVerified {
+		t.Fatalf("Codex P2 #1 regression: verifier must receive canonical unredacted provenance, got err=%v observed=%+v", errEnv, observedReq)
+	}
+	canonJSON, mErr := json.Marshal(*outCanon)
+	if mErr != nil {
+		t.Fatalf("marshal outCanon: %v", mErr)
+	}
+	if strings.Contains(string(canonJSON), synthProvVal) || strings.Contains(outCanon.Provenance.RuntimeSource, synthProvVal) || strings.Contains(outCanon.Provenance.InputRefs[0], synthProvVal) {
+		t.Fatalf("Codex P2 #1 regression: emitted outcome or JSON leaked unredacted provenance secret: %s", canonJSON)
+	}
+	if _, linkErr := svc.PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+		TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: "govern", TargetObjectRef: "res-codex-1", Outcome: outCanon,
+	}); linkErr != nil {
+		t.Fatalf("Codex P2 #1 regression: sealed redacted outcome must remain linkable: %v", linkErr)
+	}
+
+	// Codex P2 #2: compareVersionStrings must define a strict transitive total order across mixed SemVer and opaque
+	// pinned identifiers (e.g., 2.0.0, 10.0.0, 15-release, 1.0.0+a, 1.0.0+b, alpha-1).
+	mixedVersions := []string{"10.0.0", "15-release", "2.0.0", "1.0.0+b", "1.0.0+a", "alpha-1", "1.0.0-rc.1"}
+	for _, a := range mixedVersions {
+		if compareVersionStrings(a, a) != 0 {
+			t.Fatalf("Codex P2 #2 regression: compareVersionStrings(%q, %q) != 0", a, a)
+		}
+		for _, b := range mixedVersions {
+			ab := compareVersionStrings(a, b)
+			ba := compareVersionStrings(b, a)
+			if ab != -ba {
+				t.Fatalf("Codex P2 #2 regression: asymmetry for (%q, %q): %d vs %d", a, b, ab, ba)
+			}
+			for _, c := range mixedVersions {
+				bc := compareVersionStrings(b, c)
+				ac := compareVersionStrings(a, c)
+				if ab < 0 && bc < 0 && ac >= 0 {
+					t.Fatalf("Codex P2 #2 regression: non-transitive cycle %q < %q < %q but cmp(%q,%q)=%d", a, b, c, a, c, ac)
+				}
+			}
+		}
+	}
+	// Verify deterministic ListVersions across mixed opaque & SemVer entries on OutputContractStore.
+	mixStore := NewInMemoryToolOutputContractStore()
+	for _, ver := range []string{"2.0.0", "15-release", "10.0.0", "alpha-1"} {
+		mc := sampleOutputContract("tenant-alpha", "env-dev")
+		mc.ToolID = "tool-mix"
+		mc.ToolVersion = ver
+		if err := mixStore.Put(ctx, mc); err != nil {
+			t.Fatalf("mixStore.Put(%s): %v", ver, err)
+		}
+	}
+	mixList, err := mixStore.ListVersions(ctx, "tenant-alpha", "tool-mix")
+	if err != nil || len(mixList) != 4 ||
+		mixList[0].ToolVersion != "15-release" || mixList[1].ToolVersion != "alpha-1" ||
+		mixList[2].ToolVersion != "2.0.0" || mixList[3].ToolVersion != "10.0.0" {
+		t.Fatalf("Codex P2 #2 regression: expected deterministic total order [15-release, alpha-1, 2.0.0, 10.0.0], got err=%v list=%+v", err, mixList)
+	}
+}
+
+type stubFuncToolCallVerifier func(context.Context, ToolCallVerificationRequest) (ToolCallVerificationResult, error)
+
+func (f stubFuncToolCallVerifier) VerifyToolCall(ctx context.Context, req ToolCallVerificationRequest) (ToolCallVerificationResult, error) {
+	return f(ctx, req)
 }

@@ -1207,7 +1207,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	}
 
 	sortedSecrets := sortSecretsDesc(raw.RawSecrets)
-	effectiveEnv, prov, pErr := validateAndNormalizeProvenance(ac, tenantID, contract, raw.Provenance, sortedSecrets, corr)
+	effectiveEnv, rawProv, pErr := validateAndNormalizeProvenance(ac, tenantID, contract, raw.Provenance, corr)
 	if pErr != nil {
 		return nil, pErr
 	}
@@ -1219,9 +1219,9 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	if dErr != nil {
 		return nil, NewError(ErrorCodeInvalidInput, "Failed to compute canonical digest for technical output", corr, 400, false)
 	}
-	if prov.OutputDigest == "" {
-		prov.OutputDigest = computedDigest
-	} else if !outputDigestPattern.MatchString(prov.OutputDigest) || prov.OutputDigest != computedDigest {
+	if rawProv.OutputDigest == "" {
+		rawProv.OutputDigest = computedDigest
+	} else if !outputDigestPattern.MatchString(rawProv.OutputDigest) || rawProv.OutputDigest != computedDigest {
 		return nil, NewError(ErrorCodeOutputDigestMismatch, "Provenance output_digest does not match canonical technical output digest", corr, 400, false)
 	}
 
@@ -1251,11 +1251,11 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "Artifact reference environment is not authorized for caller scope (cross-scope-blocked)", corr, 403, false)
 		}
 		effectiveEnv = resolvedArtEnv
-		prov.EnvironmentID = resolvedArtEnv
+		rawProv.EnvironmentID = resolvedArtEnv
 	}
 
-	// AUDIT-K: Verify canonical Tool Call existence, exact version, inputs, caller, runtime, correlation,
-	// and finalized scope with the wired CAP-STD-008/009 owner before emitting an authoritative technical outcome.
+	// AUDIT-K: Verify canonical unredacted Tool Call existence, exact version, inputs, caller, runtime,
+	// correlation, and finalized scope with the wired CAP-STD-008/009 owner BEFORE applying display redaction.
 	provenanceVerified := false
 	traceRef := ""
 	if authority == ContractAuthorityCanonicalStore {
@@ -1264,14 +1264,14 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 			EnvironmentID:     effectiveEnv,
 			ToolID:            strings.TrimSpace(contract.ToolID),
 			ToolVersion:       strings.TrimSpace(contract.ToolVersion),
-			CallID:            prov.CallID,
+			CallID:            rawProv.CallID,
 			CorrelationID:     corr,
-			CallerPrincipalID: prov.CallerPrincipalID,
-			RuntimeSource:     prov.RuntimeSource,
-			InputRefs:         cloneStrings(prov.InputRefs),
-			OutputDigest:      prov.OutputDigest,
-			StartedAt:         prov.StartedAt,
-			CompletedAt:       prov.CompletedAt,
+			CallerPrincipalID: rawProv.CallerPrincipalID,
+			RuntimeSource:     rawProv.RuntimeSource,
+			InputRefs:         cloneStrings(rawProv.InputRefs),
+			OutputDigest:      rawProv.OutputDigest,
+			StartedAt:         rawProv.StartedAt,
+			CompletedAt:       rawProv.CompletedAt,
 		})
 		if verErr != nil || !verRes.Verified || !verRes.CallExists {
 			reason := "Tool call provenance verifier rejected nonexistent or unverified tool call (AUDIT-K)"
@@ -1280,17 +1280,17 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 			}
 			return nil, NewError(ErrorCodeUnverifiedToolCall, reason, corr, 403, false)
 		}
-		if strings.TrimSpace(verRes.CallID) != prov.CallID ||
+		if strings.TrimSpace(verRes.CallID) != rawProv.CallID ||
 			strings.TrimSpace(verRes.ToolID) != strings.TrimSpace(contract.ToolID) ||
 			strings.TrimSpace(verRes.ToolVersion) != strings.TrimSpace(contract.ToolVersion) ||
 			strings.TrimSpace(verRes.TenantID) != tenantID ||
 			strings.TrimSpace(verRes.EnvironmentID) != effectiveEnv ||
-			strings.TrimSpace(verRes.CallerPrincipalID) != prov.CallerPrincipalID ||
-			strings.TrimSpace(verRes.RuntimeSource) != prov.RuntimeSource ||
+			strings.TrimSpace(verRes.CallerPrincipalID) != rawProv.CallerPrincipalID ||
+			strings.TrimSpace(verRes.RuntimeSource) != rawProv.RuntimeSource ||
 			strings.TrimSpace(verRes.CorrelationID) != corr {
 			return nil, NewError(ErrorCodeUnverifiedToolCall, "Canonical tool call attributes returned by owner do not match submitted provenance (AUDIT-K)", corr, 403, false)
 		}
-		if !equalStringSlicesIgnoreNil(verRes.InputRefs, prov.InputRefs) {
+		if !equalStringSlicesIgnoreNil(verRes.InputRefs, rawProv.InputRefs) {
 			return nil, NewError(ErrorCodeUnverifiedToolCall, "Canonical tool call input_refs returned by owner do not match submitted provenance (AUDIT-K)", corr, 403, false)
 		}
 		if hasControlRune(verRes.TraceRef) {
@@ -1299,6 +1299,8 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		traceRef = redactOutputText(strings.TrimSpace(verRes.TraceRef), sortedSecrets)
 		provenanceVerified = true
 	}
+	// Apply display redaction ONLY to the emitted outcome provenance after owner verification completes.
+	prov := redactProvenance(rawProv, sortedSecrets)
 
 	warnings := make([]TechnicalWarning, 0, len(raw.Warnings))
 	stale := raw.Stale || prov.FreshnessStatus == "stale"
@@ -1758,17 +1760,26 @@ func isPinnedToolVersion(raw string) bool {
 	return true
 }
 
-// compareVersionStrings orders two version strings by strict SemVer when both parse cleanly,
-// falling back to deterministic lexicographic order otherwise.
+// compareVersionStrings defines a strict total ordering across both SemVer and opaque
+// pinned identifiers: non-SemVer opaque identifiers sort deterministically before strict
+// SemVer identifiers (which are ordered semantically, tie-broken lexicographically for
+// build metadata), preventing non-transitive cycles in sort.Slice across mixed formats.
 func compareVersionStrings(a, b string) int {
 	as := strings.TrimSpace(a)
 	bs := strings.TrimSpace(b)
-	if svA, errA := parseStrictSemVer(as); errA == nil {
-		if svB, errB := parseStrictSemVer(bs); errB == nil {
-			if cmp := compareSemVer(svA, svB); cmp != 0 {
-				return cmp
-			}
+	svA, errA := parseStrictSemVer(as)
+	svB, errB := parseStrictSemVer(bs)
+	if errA == nil && errB == nil {
+		if cmp := compareSemVer(svA, svB); cmp != 0 {
+			return cmp
 		}
+		return strings.Compare(as, bs)
+	}
+	if errA != nil && errB == nil {
+		return -1
+	}
+	if errA == nil && errB != nil {
+		return 1
 	}
 	return strings.Compare(as, bs)
 }
@@ -1790,7 +1801,7 @@ func shouldAdvanceLatestVersion(existingVer, candidateVer string) bool {
 	return true
 }
 
-func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *ToolOutputContract, raw ToolCallProvenance, sortedSecrets []string, corr string) (string, ToolCallProvenance, *ErrorEnvelope) {
+func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *ToolOutputContract, raw ToolCallProvenance, corr string) (string, ToolCallProvenance, *ErrorEnvelope) {
 	// Reject control characters on raw untrimmed strings before TrimSpace can silently strip edge runes.
 	if hasControlRune(raw.ToolID) || hasControlRune(raw.ToolVersion) ||
 		hasControlRune(raw.CallID) || hasControlRune(raw.CorrelationID) || hasControlRune(raw.CallerPrincipalID) ||
@@ -1853,7 +1864,6 @@ func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *T
 	if !contractMatchesCallerEnv(ac, effectiveEnv) {
 		return "", ToolCallProvenance{}, NewError(ErrorCodeCrossScopeBlocked, "Effective environment violates caller authorized scope (cross-scope-blocked)", corr, 403, false)
 	}
-	prov = redactProvenance(prov, sortedSecrets)
 	return effectiveEnv, prov, nil
 }
 
