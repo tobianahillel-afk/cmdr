@@ -28,11 +28,11 @@ type browserPivotTime struct {
 }
 
 type browserPivotReturn struct {
-	TenantRef     string `json:"tenantRef"`
+	TenantRef      string `json:"tenantRef"`
 	EnvironmentRef string `json:"environmentRef"`
-	EventRef      string `json:"eventRef"`
-	CorrelationID string `json:"correlationId"`
-	Origin        string `json:"origin"`
+	EventRef       string `json:"eventRef"`
+	CorrelationID  string `json:"correlationId"`
+	Origin         string `json:"origin"`
 }
 
 type browserPivotDraft struct {
@@ -82,8 +82,9 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF ||
-		!validRef(q.TenantRef) || q.TenantRef == "*" ||
-		!validRef(q.EnvironmentRef) || !validRef(q.EventRef) ||
+		!validRef(q.TenantRef) || isWildcardScope(q.TenantRef) ||
+		!validRef(q.EnvironmentRef) || isWildcardScope(q.EnvironmentRef) ||
+		!validRef(q.EventRef) ||
 		!validRef(q.JobID) || !validRef(q.RunID) ||
 		!validRef(q.CorrelationID) || !validRef(q.SourceHint) ||
 		!validField(q.Field) || !q.ValuePresent {
@@ -137,13 +138,13 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 		CorrelationID: d.CorrelationID, Field: d.Field, Value: d.Value,
 		FieldOrigin: d.FieldOrigin, SourceRef: d.SourceRef,
 		DataSourceRef: d.DataSourceRef,
-		TimeRange: browserPivotTime{Start: d.TimeRange.Start, End: d.TimeRange.End},
+		TimeRange:     browserPivotTime{Start: d.TimeRange.Start, End: d.TimeRange.End},
 		ReturnContext: browserPivotReturn{
-			TenantRef: d.ReturnContext.TenantRef,
+			TenantRef:      d.ReturnContext.TenantRef,
 			EnvironmentRef: d.ReturnContext.EnvironmentRef,
-			EventRef: d.ReturnContext.EventRef,
-			CorrelationID: d.ReturnContext.CorrelationID,
-			Origin: d.ReturnContext.Origin,
+			EventRef:       d.ReturnContext.EventRef,
+			CorrelationID:  d.ReturnContext.CorrelationID,
+			Origin:         d.ReturnContext.Origin,
 		},
 		AuditRequired: result.AuditRequired,
 	}

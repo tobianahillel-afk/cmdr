@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for REM-05/REM-09 (AUDIT-F mandatory output contract authority, AUDIT-G historical multi-version asset/tool/contract retention, AUDIT-K fail-closed tool call provenance verifier); anchored at main 001cc53d (PR #250).",
-  "source_commit": "001cc53d147a0200a866b775a2a571fd74748974",
-  "watched_tree_digest": "sha256:2b4c531cba82f5016fa0d5a1d01ebb698f9e2fcf0e5dd62b57e16a812a3d4d1f",
-  "global_coverage_percent": 92.33934008063852,
+  "reason": "Measured runtime security evidence for REM-06/REM-07 (AUDIT-H strict Event Search/Inspection consumer wiring + AUDIT-I authoritative SearchJobCoordinator & durable FileSearchJobStore); anchored at main 28ce4d51 (PR #251).",
+  "source_commit": "28ce4d510bc641de9736ae7b9e6bcaf7b3732dfb",
+  "watched_tree_digest": "sha256:cc1da9096433926d8c64f791cd5049eaf46ecf830a3bb2853de55243098c01cb",
+  "global_coverage_percent": 92.21935786266698,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
