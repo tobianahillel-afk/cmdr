@@ -270,7 +270,7 @@ func TestParsePilotCoverageProfileRejectsForeignModule(t *testing.T) {
 
 func TestRuntimeSecurityAdaptersAreExplicitForKnownRuntimes(t *testing.T) {
 	adapters := runtimeSecurityAdapters()
-	for _, id := range []string{pilotRuntimeBoundaryID, eventSearchRuntimeBoundaryID, eventInspectionRuntimeBoundaryID, "event-inspection-http-host-runtime", huntManagementRuntimeBoundaryID, savedQueryAssetsRuntimeBoundaryID, caseQueueRuntimeBoundaryID, "command-work-queue-runtime", "investigation-timeline-runtime", "command-investigate-host-runtime", "studio-catalog-runtime", "case-search-workbench-runtime"} {
+	for _, id := range []string{pilotRuntimeBoundaryID, eventSearchRuntimeBoundaryID, eventInspectionRuntimeBoundaryID, "event-inspection-http-host-runtime", huntManagementRuntimeBoundaryID, savedQueryAssetsRuntimeBoundaryID, caseQueueRuntimeBoundaryID, "command-work-queue-runtime", "investigation-timeline-runtime", "command-investigate-host-runtime", "platform-settings-runtime", "studio-catalog-runtime", "case-search-workbench-runtime"} {
 		adapter, ok := adapters[id]
 		if !ok {
 			t.Fatalf("missing explicit runtime security adapter %s", id)
@@ -290,7 +290,7 @@ func TestRuntimeSecurityAdaptersAreExplicitForKnownRuntimes(t *testing.T) {
 		!containsString(frontend.TestFiles, "e2e.test.mjs") {
 		t.Fatalf("incomplete frontend runtime security adapter: %#v", frontend)
 	}
-	if len(adapters) != 13 {
+	if len(adapters) != 14 {
 		t.Fatalf("unexpected implicit runtime security adapters: %#v", adapters)
 	}
 }

@@ -199,6 +199,14 @@ func runtimeSecurityAdapters() map[string]runtimeSecurityAdapter {
 			AuthorizationTestRegex: eventSearchFrontendAuthorizationTestRegexp,
 			TenantTestRegex:        eventSearchFrontendTenantTestRegexp,
 		},
+		"platform-settings-runtime": {
+			BoundaryID:             "platform-settings-runtime",
+			RuntimeRoot:            "product-runtime/platform-settings",
+			RuntimeKind:            "go",
+			ModuleIdentity:         "github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings",
+			AuthorizationTestRegex: "^TestAuthorization.*",
+			TenantTestRegex:        "^TestTenantIsolation.*|^TestAuthorizationAndTenantIsolation.*",
+		},
 		"studio-catalog-runtime": {
 			BoundaryID:             "studio-catalog-runtime",
 			RuntimeRoot:            "product-runtime/studio-catalog",

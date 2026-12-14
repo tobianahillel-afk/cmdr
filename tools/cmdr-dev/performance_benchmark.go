@@ -139,6 +139,7 @@ var knownBenchmarkHandlerKeys = map[string]bool{
 	"builtin-case-queue-handoff-v1":                true,
 	"builtin-investigation-timeline-projection-v1": true,
 	"builtin-investigation-timeline-navigation-v1": true,
+	"builtin-platform-settings-secret-check-v1":    true,
 	"builtin-studio-catalog-browse-v1":             true,
 	"builtin-case-search-workbench-search-v1":      true,
 }
@@ -673,6 +674,20 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 		}
 		return func() (BenchmarkSample, error) {
 			observation, err := probe.run(20_000, "handoff")
+			if err != nil {
+				return BenchmarkSample{}, err
+			}
+			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+			}}}, nil
+		}, cleanup, nil
+	case "builtin-platform-settings-secret-check-v1":
+		probe, cleanup, err := preparePlatformSettingsProbe(root)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		return func() (BenchmarkSample, error) {
+			observation, err := probe.run(10_000)
 			if err != nil {
 				return BenchmarkSample{}, err
 			}

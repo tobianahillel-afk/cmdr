@@ -155,13 +155,24 @@
       ]
     },
     {
+      "id": "platform-settings-runtime",
+      "kind": "product-module",
+      "roots": [
+        "product-runtime/platform-settings/**"
+      ],
+      "mutable_by_implementation": true,
+      "may_depend_on": []
+    },
+    {
       "id": "studio-catalog-runtime",
       "kind": "product-module",
       "roots": [
         "product-runtime/studio-catalog/**"
       ],
       "mutable_by_implementation": true,
-      "may_depend_on": []
+      "may_depend_on": [
+        "platform-settings-runtime"
+      ]
     },
     {
       "id": "case-search-workbench-runtime",

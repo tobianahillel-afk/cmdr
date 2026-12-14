@@ -370,6 +370,27 @@
       "rationale": "Actual first-party local httptest HTTP benchmark; measured allocations B/op, calls per second and ns/op under synthetic authorized Search/Telemetry stubs. No peak-heap evidence is provided by go test -benchmem and no peak-heap or network/production SLO claim is made."
     },
     {
+      "id": "PERF-DEEP-PLATFORM-SETTINGS-SECRET-CHECK",
+      "performance_target_id": "PERF-TGT-PLATFORM-SETTINGS-SECRET-CHECK",
+      "kind": "resource",
+      "handler_key": "builtin-platform-settings-secret-check-v1",
+      "stages": [
+        "nightly",
+        "release",
+        "on-demand"
+      ],
+      "trigger_paths": [
+        "product-runtime/platform-settings/**",
+        "tools/cmdr-dev/platform_settings_performance.go"
+      ],
+      "duration_seconds": 0,
+      "timeout_seconds": 30,
+      "memory_limit_mib": 128,
+      "concurrency": 1,
+      "iterations": 10000,
+      "rationale": "Bounded resource validation of the implemented CAP-SET-009 consumer secret-reference verification path using a standalone standard-library probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes external secret vaults and production SLOs."
+    },
+    {
       "id": "PERF-DEEP-STUDIO-CATALOG-BROWSE",
       "performance_target_id": "PERF-TGT-STUDIO-CATALOG-BROWSE",
       "kind": "resource",

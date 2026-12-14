@@ -124,6 +124,7 @@ var knownDeepPerformanceHandlerKeys = map[string]bool{
 	"builtin-case-queue-handoff-v1":                true,
 	"builtin-investigation-timeline-projection-v1": true,
 	"builtin-investigation-timeline-navigation-v1": true,
+	"builtin-platform-settings-secret-check-v1":    true,
 	"builtin-studio-catalog-browse-v1":             true,
 	"builtin-case-search-workbench-search-v1":      true,
 }
@@ -659,6 +660,24 @@ func runDeepPerformanceHandler(ctx context.Context, root string, target DeepPerf
 			result.ThroughputOpsPerSec = float64(observation.Operations) / (float64(observation.ElapsedNS) / float64(time.Second))
 		}
 		return result, nil
+	}
+	if target.HandlerKey == "builtin-platform-settings-secret-check-v1" {
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		probe, cleanup, err := preparePlatformSettingsProbeContext(ctx, root)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		defer cleanup()
+		observation, err := probe.runResource(ctx, target.Iterations, target.MemoryLimitMiB)
+		if err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return DeepPerformanceObservation{}, err
+		}
+		return observation, nil
 	}
 	if target.HandlerKey == "builtin-studio-catalog-browse-v1" {
 		if err := ctx.Err(); err != nil {

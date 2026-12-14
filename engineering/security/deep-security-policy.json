@@ -278,6 +278,30 @@
       "synthetic_only": true
     },
     {
+      "id": "FUZZ-PLATFORM-SETTINGS-SECRET-REF",
+      "gate_id": "SEC-FUZZ-001",
+      "kind": "fuzz",
+      "boundary_id": "platform-settings-runtime",
+      "owner": "CAP-SET-009",
+      "target": "FuzzSecretReferenceInputSanitization",
+      "seed": "platform-settings-secret-ref-v1",
+      "configuration": "go-fuzz-5s-v1",
+      "minimum_duration_seconds": 5,
+      "synthetic_only": true
+    },
+    {
+      "id": "RACE-PLATFORM-SETTINGS",
+      "gate_id": "SEC-RACE-001",
+      "kind": "race",
+      "boundary_id": "platform-settings-runtime",
+      "owner": "CAP-SET-009",
+      "target": "./...",
+      "seed": "unit-suite-v1",
+      "configuration": "go-test-race-v1",
+      "minimum_duration_seconds": 1,
+      "synthetic_only": true
+    },
+    {
       "id": "RACE-STUDIO-CATALOG",
       "gate_id": "SEC-RACE-001",
       "kind": "race",

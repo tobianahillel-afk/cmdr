@@ -78,8 +78,8 @@ func TestT1_F4_2_SecurityEvidenceElevenScopes(t *testing.T) {
 			expectedCount++
 		}
 	}
-	if expectedCount != 13 {
-		t.Fatalf("expected 13 runtime+module boundaries in boundaries.json, got %d", expectedCount)
+	if expectedCount != 14 {
+		t.Fatalf("expected 14 runtime+module boundaries in boundaries.json, got %d", expectedCount)
 	}
 
 	evidencePath := filepath.Join(root, "engineering", "testing", "runtime-security-evidence.json")
@@ -100,7 +100,7 @@ func TestT1_F4_2_SecurityEvidenceElevenScopes(t *testing.T) {
 	for _, s := range evidence.Scopes {
 		seen[s.BoundaryID] = true
 	}
-	for _, requiredModule := range []string{"studio-catalog-runtime", "case-search-workbench-runtime"} {
+	for _, requiredModule := range []string{"platform-settings-runtime", "studio-catalog-runtime", "case-search-workbench-runtime"} {
 		if !seen[requiredModule] {
 			t.Fatalf("expected product-module scope %q in runtime-security-evidence.json", requiredModule)
 		}
