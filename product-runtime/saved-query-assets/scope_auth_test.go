@@ -32,7 +32,9 @@ func newAllowingAssetResolver() *stubAssetResolver {
 			return ResolvedAsset{
 				Exists: true, Allowed: true, TenantRef: tenantRef, Kind: kind,
 				AuthorRef: "author-1", ValidationState: ValidationValidated,
-				ParameterNames: []string{"host"}, LineageRef: "asset-parent-1",
+				RequiredSourceIDs:      []string{"source-edr"},
+				RequiredFieldsBySource: map[string][]string{"source-edr": {"host.name"}},
+				ParameterNames:         []string{"host"}, LineageRef: "asset-parent-1",
 				ReplacementAssetRef: "asset-next-1",
 			}, nil
 		},
@@ -345,7 +347,11 @@ func TestAUDIT_J_SavedQueryAssetsScopeAndOwnerResolution(t *testing.T) {
 	// Verify stale & incompatible diagnostics in ProjectAuthorized.
 	staleR := newAllowingAssetResolver()
 	staleR.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
-		return ResolvedAsset{Exists: true, Allowed: true, TenantRef: t, Kind: k, AuthorRef: "a", ValidationState: ValidationStale, ParameterNames: []string{"host"}}, nil
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: t, Kind: k, AuthorRef: "a",
+			ValidationState: ValidationStale, ParameterNames: []string{"host"},
+			RequiredFieldsBySource: map[string][]string{"source-edr": {"host.name"}},
+		}, nil
 	}
 	staleR.source = func(_ context.Context, t, _ string, fieldNames []string) (ResolvedSource, error) {
 		fields := make([]ResolvedField, len(fieldNames))
@@ -554,5 +560,235 @@ func TestAUDIT_J_SavedQueryAssetsScopeAndOwnerResolution(t *testing.T) {
 				t.Fatalf("case %s: got allowed=%t err=%q, want %q", tc.name, h.Allowed, h.ErrorCode, tc.want)
 			}
 		})
+	}
+}
+
+func TestCodexPR253_CanonicalRequiredFieldsCompleteness(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Exact Codex repro: denying host.name rejects original input AND input with cleared Fields list.
+	denyHostR := newAllowingAssetResolver()
+	denyHostR.source = func(_ context.Context, tenantRef, _ string, fieldNames []string) (ResolvedSource, error) {
+		fields := make([]ResolvedField, len(fieldNames))
+		for i, name := range fieldNames {
+			fields[i] = ResolvedField{Name: name, Allowed: name != "host.name", State: FieldAvailable}
+		}
+		return ResolvedSource{Exists: true, Allowed: true, TenantRef: tenantRef, State: SourceAvailable, Fields: fields}, nil
+	}
+	origIn := validInput()
+	origIn.AuthorizedEnvironments = []string{"env-prod"}
+	if r := ProjectAuthorized(ctx, origIn, denyHostR); r.Allowed || r.ErrorCode != ErrorFieldAccessDenied {
+		t.Fatalf("expected original denied host.name rejection, got %#v", r)
+	}
+	clearedIn := validInput()
+	clearedIn.AuthorizedEnvironments = []string{"env-prod"}
+	clearedIn.Sources[0].Fields = nil
+	if r := ProjectAuthorized(ctx, clearedIn, denyHostR); r.Allowed || r.ErrorCode != ErrorFieldAccessDenied {
+		t.Fatalf("Codex P2: clearing Input.Sources[].Fields must NOT bypass denied canonical required field, got %#v", r)
+	}
+
+	// 2. CAP-INV-006: removed canonical required field makes projection incompatible even when caller clears Input.Sources[].Fields.
+	removedHostR := newAllowingAssetResolver()
+	removedHostR.source = func(_ context.Context, tenantRef, _ string, fieldNames []string) (ResolvedSource, error) {
+		fields := make([]ResolvedField, len(fieldNames))
+		for i, name := range fieldNames {
+			st := FieldAvailable
+			if name == "host.name" {
+				st = FieldRemoved
+			}
+			fields[i] = ResolvedField{Name: name, Allowed: true, State: st}
+		}
+		return ResolvedSource{Exists: true, Allowed: true, TenantRef: tenantRef, State: SourceAvailable, Fields: fields}, nil
+	}
+	remRes := ProjectAuthorized(ctx, clearedIn, removedHostR)
+	if !remRes.Allowed || remRes.Compatibility != "incompatible" || remRes.HandoffEligible {
+		t.Fatalf("Codex P2: removed canonical required field must mark asset incompatible & ineligible, got %#v", remRes)
+	}
+
+	// 3. Recovery: when canonical required field is allowed, clearing caller Fields still recovers it in Projection & Handoff Draft.
+	allowR := newAllowingAssetResolver()
+	recRes := ProjectAuthorized(ctx, clearedIn, allowR)
+	if !recRes.Allowed || recRes.Projection == nil || len(recRes.Projection.Sources) != 1 || len(recRes.Projection.Sources[0].Fields) != 1 || recRes.Projection.Sources[0].Fields[0].Name != "host.name" {
+		t.Fatalf("Codex P2: expected canonical host.name recovered in Projection, got %#v", recRes)
+	}
+	recH := BuildExecutionHandoffAuthorized(ctx, recRes, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, allowR)
+	if !recH.Allowed || recH.Draft == nil || !recH.Draft.Authoritative || len(recH.Draft.Sources) != 1 || len(recH.Draft.Sources[0].RequiredFields) != 1 || recH.Draft.Sources[0].RequiredFields[0] != "host.name" {
+		t.Fatalf("Codex P2: expected canonical host.name preserved in Handoff Draft, got %#v", recH)
+	}
+
+	// 4. Canonical required fields declared by ResolvedQuery alone are also enforced.
+	queryDeclaredR := newAllowingAssetResolver()
+	queryDeclaredR.asset = func(_ context.Context, tenantRef, _ string, kind AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Kind: kind,
+			AuthorRef: "author-1", ValidationState: ValidationValidated,
+			ParameterNames: []string{"host"},
+		}, nil
+	}
+	queryDeclaredR.query = func(_ context.Context, tenantRef, _, version string) (ResolvedQuery, error) {
+		return ResolvedQuery{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Version: version,
+			RequiredFieldsBySource: map[string][]string{"source-edr": {"host.name", "event.action"}},
+		}, nil
+	}
+	qRes := ProjectAuthorized(ctx, clearedIn, queryDeclaredR)
+	if !qRes.Allowed || qRes.Projection == nil || len(qRes.Projection.Sources[0].Fields) != 2 {
+		t.Fatalf("expected query-declared canonical fields recovered, got %#v", qRes)
+	}
+	queryDeniedR := *queryDeclaredR
+	queryDeniedR.source = denyHostR.source
+	if r := ProjectAuthorized(ctx, clearedIn, &queryDeniedR); r.Allowed || r.ErrorCode != ErrorFieldAccessDenied {
+		t.Fatalf("expected query-declared denied field rejection, got %#v", r)
+	}
+
+	// 5. Tampered projection & live drift at BuildExecutionHandoffAuthorized fail closed.
+	tamperedProj := recRes
+	cpProj := *recRes.Projection
+	cpProj.Sources = []ProjectedSource{{ID: "source-edr", TenantRef: "tenant-a", State: SourceAvailable, Fields: nil}}
+	tamperedProj.Projection = &cpProj
+	if h := BuildExecutionHandoffAuthorized(ctx, tamperedProj, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, denyHostR); h.Allowed || h.ErrorCode != ErrorFieldAccessDenied {
+		t.Fatalf("tampered projection missing denied canonical field must return ErrorFieldAccessDenied, got %#v", h)
+	}
+	if h := BuildExecutionHandoffAuthorized(ctx, tamperedProj, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, allowR); h.Allowed || h.ErrorCode != ErrorHandoffIneligible {
+		t.Fatalf("tampered projection missing canonical field must return ErrorHandoffIneligible, got %#v", h)
+	}
+	driftFieldR := newAllowingAssetResolver()
+	driftFieldR.asset = func(_ context.Context, tenantRef, _ string, kind AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Kind: kind,
+			AuthorRef: "author-1", ValidationState: ValidationValidated,
+			RequiredFieldsBySource: map[string][]string{"source-edr": {"host.name", "process.pid"}},
+			ParameterNames:         []string{"host"},
+		}, nil
+	}
+	if h := BuildExecutionHandoffAuthorized(ctx, recRes, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, driftFieldR); h.Allowed || h.ErrorCode != ErrorHandoffIneligible {
+		t.Fatalf("live drift adding canonical required field must fail closed with ErrorHandoffIneligible, got %#v", h)
+	}
+
+	// 6. Undeclared canonical prerequisites, duplicate sources/fields, extra undeclared source, and invalid canonical IDs fail closed.
+	undeclaredR := newAllowingAssetResolver()
+	undeclaredR.asset = func(_ context.Context, tenantRef, _ string, kind AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Kind: kind,
+			AuthorRef: "author-1", ValidationState: ValidationValidated,
+			ParameterNames: []string{"host"},
+		}, nil
+	}
+	if r := ProjectAuthorized(ctx, origIn, undeclaredR); r.Allowed || r.ErrorCode != ErrorMissingSourcePrerequisites {
+		t.Fatalf("undeclared canonical prerequisites must fail closed in ProjectAuthorized, got %#v", r)
+	}
+	if h := BuildExecutionHandoffAuthorized(ctx, recRes, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, undeclaredR); h.Allowed || h.ErrorCode != ErrorMissingSourcePrerequisites {
+		t.Fatalf("undeclared canonical prerequisites must fail closed in BuildExecutionHandoffAuthorized, got %#v", h)
+	}
+
+	dupSrcIn := validInput()
+	dupSrcIn.AuthorizedEnvironments = []string{"env-prod"}
+	dupSrcIn.Sources = append(dupSrcIn.Sources, dupSrcIn.Sources[0])
+	if r := ProjectAuthorized(ctx, dupSrcIn, allowR); r.Allowed || r.ErrorCode != ErrorInvalidSource {
+		t.Fatalf("duplicate input source must fail closed, got %#v", r)
+	}
+	extraSrcIn := validInput()
+	extraSrcIn.AuthorizedEnvironments = []string{"env-prod"}
+	extraSrcIn.Sources = append(extraSrcIn.Sources, Source{ID: "source-undeclared", TenantRef: "tenant-a", State: SourceAvailable})
+	if r := ProjectAuthorized(ctx, extraSrcIn, allowR); r.Allowed || r.ErrorCode != ErrorMissingSourcePrerequisites {
+		t.Fatalf("undeclared extra source must fail closed, got %#v", r)
+	}
+	dupFieldIn := validInput()
+	dupFieldIn.AuthorizedEnvironments = []string{"env-prod"}
+	dupFieldIn.Sources[0].Fields = []Field{{Name: "host.name", State: FieldAvailable}, {Name: "host.name", State: FieldAvailable}}
+	if r := ProjectAuthorized(ctx, dupFieldIn, allowR); r.Allowed || r.ErrorCode != ErrorInvalidField {
+		t.Fatalf("duplicate caller field must fail closed, got %#v", r)
+	}
+
+	badCanonicalSrcR := newAllowingAssetResolver()
+	badCanonicalSrcR.asset = func(_ context.Context, tenantRef, _ string, kind AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Kind: kind,
+			AuthorRef: "author-1", ValidationState: ValidationValidated,
+			RequiredSourceIDs: []string{"*"},
+		}, nil
+	}
+	if r := ProjectAuthorized(ctx, origIn, badCanonicalSrcR); r.Allowed || r.ErrorCode != ErrorInvalidSource {
+		t.Fatalf("wildcard canonical source ID must fail closed, got %#v", r)
+	}
+	badCanonicalQuerySrcR := newAllowingAssetResolver()
+	badCanonicalQuerySrcR.query = func(_ context.Context, tenantRef, _, version string) (ResolvedQuery, error) {
+		return ResolvedQuery{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Version: version,
+			RequiredSourceIDs: []string{"*"},
+		}, nil
+	}
+	if r := ProjectAuthorized(ctx, origIn, badCanonicalQuerySrcR); r.Allowed || r.ErrorCode != ErrorInvalidSource {
+		t.Fatalf("wildcard canonical query source ID must fail closed, got %#v", r)
+	}
+	badCanonicalMapSrcR := newAllowingAssetResolver()
+	badCanonicalMapSrcR.asset = func(_ context.Context, tenantRef, _ string, kind AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Kind: kind,
+			AuthorRef: "author-1", ValidationState: ValidationValidated,
+			RequiredFieldsBySource: map[string][]string{"*": {"host.name"}},
+		}, nil
+	}
+	if r := ProjectAuthorized(ctx, origIn, badCanonicalMapSrcR); r.Allowed || r.ErrorCode != ErrorInvalidSource {
+		t.Fatalf("wildcard canonical RequiredFieldsBySource key must fail closed, got %#v", r)
+	}
+	badCanonicalFieldR := newAllowingAssetResolver()
+	badCanonicalFieldR.query = func(_ context.Context, tenantRef, _, version string) (ResolvedQuery, error) {
+		return ResolvedQuery{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Version: version,
+			RequiredFieldsBySource: map[string][]string{"source-edr": {" "}},
+		}, nil
+	}
+	if r := ProjectAuthorized(ctx, origIn, badCanonicalFieldR); r.Allowed || r.ErrorCode != ErrorInvalidField {
+		t.Fatalf("blank canonical required field must fail closed, got %#v", r)
+	}
+	noFieldMapSrcR := newAllowingAssetResolver()
+	noFieldMapSrcR.asset = func(_ context.Context, tenantRef, _ string, kind AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: tenantRef, Kind: kind,
+			AuthorRef: "author-1", ValidationState: ValidationValidated,
+			RequiredSourceIDs: []string{"source-edr"},
+		}, nil
+	}
+	if r := ProjectAuthorized(ctx, origIn, noFieldMapSrcR); r.Allowed || r.ErrorCode != ErrorMissingSourcePrerequisites {
+		t.Fatalf("source in RequiredSourceIDs without RequiredFieldsBySource entry must fail closed, got %#v", r)
+	}
+	if h := BuildExecutionHandoffAuthorized(ctx, recRes, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, noFieldMapSrcR); h.Allowed || h.ErrorCode != ErrorMissingSourcePrerequisites {
+		t.Fatalf("handoff with source missing RequiredFieldsBySource entry must fail closed, got %#v", h)
+	}
+	badDraftSrcProj := recRes
+	cpBadSrc := *recRes.Projection
+	cpBadSrc.Sources = []ProjectedSource{
+		{ID: "source-edr", TenantRef: "tenant-a", State: SourceAvailable, Fields: []ProjectedField{{Name: "host.name", State: FieldAvailable}}},
+		{ID: "source-edr", TenantRef: "tenant-a", State: SourceAvailable, Fields: []ProjectedField{{Name: "host.name", State: FieldAvailable}}},
+	}
+	badDraftSrcProj.Projection = &cpBadSrc
+	if h := BuildExecutionHandoffAuthorized(ctx, badDraftSrcProj, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, allowR); h.Allowed || h.ErrorCode != ErrorInvalidSource {
+		t.Fatalf("duplicate draft source must fail closed in handoff, got %#v", h)
+	}
+	badDraftFieldProj := recRes
+	cpBadFld := *recRes.Projection
+	cpBadFld.Sources = []ProjectedSource{
+		{ID: "source-edr", TenantRef: "tenant-a", State: SourceAvailable, Fields: []ProjectedField{{Name: "host.name", State: FieldAvailable}, {Name: "host.name", State: FieldAvailable}}},
+	}
+	badDraftFieldProj.Projection = &cpBadFld
+	if h := BuildExecutionHandoffAuthorized(ctx, badDraftFieldProj, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, allowR); h.Allowed || h.ErrorCode != ErrorInvalidField {
+		t.Fatalf("duplicate draft field must fail closed in handoff, got %#v", h)
 	}
 }

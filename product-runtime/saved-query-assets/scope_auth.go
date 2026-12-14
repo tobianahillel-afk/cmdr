@@ -10,32 +10,36 @@ import (
 )
 
 // ResolvedAsset is the authoritative owner view of a Saved Search / Query Asset.
-// When QueryRef, QueryVersion, or RequiredSourceIDs are populated by the canonical
-// owner, ProjectAuthorized and BuildExecutionHandoffAuthorized enforce exact binding
-// so callers cannot detach a QueryRef or strip prerequisite Data Sources.
+// When QueryRef, QueryVersion, RequiredSourceIDs, or RequiredFieldsBySource are
+// populated by the canonical owner, ProjectAuthorized and BuildExecutionHandoffAuthorized
+// enforce exact binding so callers cannot detach a QueryRef or strip prerequisite
+// Data Sources or required fields.
 type ResolvedAsset struct {
-	Exists              bool
-	Allowed             bool
-	TenantRef           string
-	Kind                AssetKind
-	AuthorRef           string
-	ValidationState     ValidationState
-	QueryRef            string
-	QueryVersion        string
-	RequiredSourceIDs   []string
-	ParameterNames      []string
-	LineageRef          string
-	DeprecationReason   string
-	ReplacementAssetRef string
+	Exists                 bool
+	Allowed                bool
+	TenantRef              string
+	Kind                   AssetKind
+	AuthorRef              string
+	ValidationState        ValidationState
+	QueryRef               string
+	QueryVersion           string
+	RequiredSourceIDs      []string
+	RequiredFieldsBySource map[string][]string
+	ParameterNames         []string
+	LineageRef             string
+	DeprecationReason      string
+	ReplacementAssetRef    string
 }
 
 // ResolvedQuery is the authoritative Shared Capabilities view of a versioned Query.
 type ResolvedQuery struct {
-	Exists         bool
-	Allowed        bool
-	TenantRef      string
-	EnvironmentRef string
-	Version        string
+	Exists                 bool
+	Allowed                bool
+	TenantRef              string
+	EnvironmentRef         string
+	Version                string
+	RequiredSourceIDs      []string
+	RequiredFieldsBySource map[string][]string
 }
 
 // ResolvedField is the authoritative field availability & access status for a Data Source.
@@ -149,17 +153,6 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 	if asset.QueryVersion != "" && asset.QueryVersion != in.QueryVersion {
 		return reject(ErrorMissingQueryVersion)
 	}
-	if len(asset.RequiredSourceIDs) > 0 {
-		providedSources := make(map[string]bool, len(in.Sources))
-		for _, s := range in.Sources {
-			providedSources[s.ID] = true
-		}
-		for _, reqID := range asset.RequiredSourceIDs {
-			if strings.TrimSpace(reqID) == "" || !providedSources[reqID] {
-				return reject(ErrorMissingSourcePrerequisites)
-			}
-		}
-	}
 
 	query, err := resolver.ResolveQuery(ctx, in.TenantRef, in.QueryRef, in.QueryVersion)
 	if err != nil {
@@ -227,18 +220,45 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 		parameters[i] = parameter
 	}
 
-	sources := make([]ProjectedSource, 0, len(in.Sources))
+	prereqs, prereqErr := extractCanonicalPrerequisites(asset, query)
+	if prereqErr != "" {
+		return reject(prereqErr)
+	}
+	providedSources := make(map[string]bool, len(in.Sources))
 	for _, reqSource := range in.Sources {
 		if strings.TrimSpace(reqSource.ID) == "" || isWildcardScope(reqSource.ID) || !validScopeRef(reqSource.ID) {
 			return reject(ErrorInvalidSource)
 		}
-		fieldNames := make([]string, len(reqSource.Fields))
-		for i, f := range reqSource.Fields {
-			if strings.TrimSpace(f.Name) == "" {
+		if providedSources[reqSource.ID] {
+			return reject(ErrorInvalidSource)
+		}
+		providedSources[reqSource.ID] = true
+	}
+	for reqID := range prereqs.requiredSources {
+		if !providedSources[reqID] {
+			return reject(ErrorMissingSourcePrerequisites)
+		}
+	}
+
+	sources := make([]ProjectedSource, 0, len(in.Sources))
+	for _, reqSource := range in.Sources {
+		canonicalFields, declared := prereqs.fieldsBySource[reqSource.ID]
+		if !declared {
+			return reject(ErrorMissingSourcePrerequisites)
+		}
+		callerFieldNames := make([]string, 0, len(reqSource.Fields))
+		seenCallerFields := make(map[string]bool, len(reqSource.Fields))
+		for _, f := range reqSource.Fields {
+			if strings.TrimSpace(f.Name) == "" || !validScopeRef(f.Name) {
 				return reject(ErrorInvalidField)
 			}
-			fieldNames[i] = f.Name
+			if seenCallerFields[f.Name] {
+				return reject(ErrorInvalidField)
+			}
+			seenCallerFields[f.Name] = true
+			callerFieldNames = append(callerFieldNames, f.Name)
 		}
+		fieldNames := mergeFieldNames(canonicalFields, callerFieldNames)
 		resolvedSrc, sErr := resolver.ResolveSource(ctx, in.TenantRef, reqSource.ID, fieldNames)
 		if sErr != nil {
 			return reject(ErrorOwnerResolutionFailed)
@@ -297,7 +317,7 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 			resolvedFieldByName[field.Name] = field
 			projected.Fields = append(projected.Fields, ProjectedField{Name: field.Name, State: field.State})
 		}
-		// Fail closed if the canonical owner omitted any requested prerequisite field.
+		// Fail closed if the canonical owner omitted any canonical or requested prerequisite field.
 		for _, reqField := range fieldNames {
 			if _, present := resolvedFieldByName[reqField]; !present {
 				return reject(ErrorFieldAccessDenied)
@@ -384,17 +404,6 @@ func BuildExecutionHandoffAuthorized(ctx context.Context, projected Result, in H
 	if asset.QueryVersion != "" && asset.QueryVersion != draft.QueryVersion {
 		return reject(ErrorMissingQueryVersion)
 	}
-	if len(asset.RequiredSourceIDs) > 0 {
-		draftSources := make(map[string]bool, len(draft.Sources))
-		for _, s := range draft.Sources {
-			draftSources[s.ID] = true
-		}
-		for _, reqID := range asset.RequiredSourceIDs {
-			if strings.TrimSpace(reqID) == "" || !draftSources[reqID] {
-				return reject(ErrorMissingSourcePrerequisites)
-			}
-		}
-	}
 	liveParams := make(map[string]bool, len(asset.ParameterNames))
 	for _, pName := range asset.ParameterNames {
 		if strings.TrimSpace(pName) == "" {
@@ -418,8 +427,38 @@ func BuildExecutionHandoffAuthorized(ctx context.Context, projected Result, in H
 	if query.EnvironmentRef != "" && query.EnvironmentRef != draft.EnvironmentRef {
 		return reject(ErrorCrossEnvironmentQuery)
 	}
+
+	prereqs, prereqErr := extractCanonicalPrerequisites(asset, query)
+	if prereqErr != "" {
+		return reject(prereqErr)
+	}
+	draftSources := make(map[string]bool, len(draft.Sources))
+	for _, s := range draft.Sources {
+		if strings.TrimSpace(s.ID) == "" || isWildcardScope(s.ID) || !validScopeRef(s.ID) || draftSources[s.ID] {
+			return reject(ErrorInvalidSource)
+		}
+		draftSources[s.ID] = true
+	}
+	for reqID := range prereqs.requiredSources {
+		if !draftSources[reqID] {
+			return reject(ErrorMissingSourcePrerequisites)
+		}
+	}
+
 	for _, src := range draft.Sources {
-		resolvedSrc, sErr := resolver.ResolveSource(ctx, draft.TenantRef, src.ID, src.RequiredFields)
+		canonicalFields, declared := prereqs.fieldsBySource[src.ID]
+		if !declared {
+			return reject(ErrorMissingSourcePrerequisites)
+		}
+		draftFieldSet := make(map[string]bool, len(src.RequiredFields))
+		for _, fName := range src.RequiredFields {
+			if strings.TrimSpace(fName) == "" || !validScopeRef(fName) || draftFieldSet[fName] {
+				return reject(ErrorInvalidField)
+			}
+			draftFieldSet[fName] = true
+		}
+		mergedFields := mergeFieldNames(canonicalFields, src.RequiredFields)
+		resolvedSrc, sErr := resolver.ResolveSource(ctx, draft.TenantRef, src.ID, mergedFields)
 		if sErr != nil {
 			return reject(ErrorOwnerResolutionFailed)
 		}
@@ -448,14 +487,107 @@ func BuildExecutionHandoffAuthorized(ctx context.Context, projected Result, in H
 			}
 			resolvedFieldByName[f.Name] = f
 		}
-		for _, reqField := range src.RequiredFields {
+		for _, reqField := range mergedFields {
 			if _, present := resolvedFieldByName[reqField]; !present {
 				return reject(ErrorFieldAccessDenied)
+			}
+		}
+		for _, canonicalField := range canonicalFields {
+			if !draftFieldSet[canonicalField] {
+				return reject(ErrorHandoffIneligible)
 			}
 		}
 	}
 	draft.Authoritative = true
 	return base
+}
+
+type canonicalPrerequisites struct {
+	requiredSources map[string]bool
+	fieldsBySource  map[string][]string
+}
+
+// extractCanonicalPrerequisites resolves authoritative per-source field prerequisites from
+// the canonical Saved Search / Query Asset and Shared Query owners. Callers cannot strip
+// required sources or required fields, and resolvers cannot leave prerequisites undeclared.
+func extractCanonicalPrerequisites(asset ResolvedAsset, query ResolvedQuery) (canonicalPrerequisites, ErrorCode) {
+	out := canonicalPrerequisites{
+		requiredSources: make(map[string]bool),
+		fieldsBySource:  make(map[string][]string),
+	}
+	fieldSets := make(map[string]map[string]bool)
+
+	addSourceIDs := func(ids []string) ErrorCode {
+		for _, id := range ids {
+			if strings.TrimSpace(id) == "" || isWildcardScope(id) || !validScopeRef(id) {
+				return ErrorInvalidSource
+			}
+			out.requiredSources[id] = true
+		}
+		return ""
+	}
+	addFieldsMap := func(m map[string][]string) ErrorCode {
+		for srcID, fields := range m {
+			if strings.TrimSpace(srcID) == "" || isWildcardScope(srcID) || !validScopeRef(srcID) {
+				return ErrorInvalidSource
+			}
+			out.requiredSources[srcID] = true
+			if _, exists := fieldSets[srcID]; !exists {
+				fieldSets[srcID] = make(map[string]bool, len(fields))
+			}
+			for _, fName := range fields {
+				if strings.TrimSpace(fName) == "" || !validScopeRef(fName) {
+					return ErrorInvalidField
+				}
+				fieldSets[srcID][fName] = true
+			}
+		}
+		return ""
+	}
+
+	if code := addSourceIDs(asset.RequiredSourceIDs); code != "" {
+		return canonicalPrerequisites{}, code
+	}
+	if code := addSourceIDs(query.RequiredSourceIDs); code != "" {
+		return canonicalPrerequisites{}, code
+	}
+	if code := addFieldsMap(asset.RequiredFieldsBySource); code != "" {
+		return canonicalPrerequisites{}, code
+	}
+	if code := addFieldsMap(query.RequiredFieldsBySource); code != "" {
+		return canonicalPrerequisites{}, code
+	}
+	if len(out.requiredSources) == 0 {
+		return canonicalPrerequisites{}, ErrorMissingSourcePrerequisites
+	}
+	for srcID, set := range fieldSets {
+		names := make([]string, 0, len(set))
+		for fName := range set {
+			names = append(names, fName)
+		}
+		sort.Strings(names)
+		out.fieldsBySource[srcID] = names
+	}
+	return out, ""
+}
+
+func mergeFieldNames(canonicalFields, callerFields []string) []string {
+	seen := make(map[string]bool, len(canonicalFields)+len(callerFields))
+	merged := make([]string, 0, len(canonicalFields)+len(callerFields))
+	for _, name := range canonicalFields {
+		if !seen[name] {
+			seen[name] = true
+			merged = append(merged, name)
+		}
+	}
+	for _, name := range callerFields {
+		if !seen[name] {
+			seen[name] = true
+			merged = append(merged, name)
+		}
+	}
+	sort.Strings(merged)
+	return merged
 }
 
 func isWildcardScope(value string) bool {
