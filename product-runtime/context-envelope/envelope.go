@@ -38,7 +38,7 @@ const (
 type ErrorCode string
 
 const (
-	ErrorInvalidTenantRef  ErrorCode = "invalid-tenant-ref"
+	ErrorInvalidTenantRef   ErrorCode = "invalid-tenant-ref"
 	ErrorUnsafeReturnOrigin ErrorCode = "unsafe-return-origin"
 )
 
@@ -80,23 +80,24 @@ func Project(in Input) Result {
 	}
 
 	if in.SourceTenantRef == "" {
-		return masked(StateSourceMissing, "source-missing", in.ReturnOrigin)
+		return masked(StateSourceMissing, "source-missing")
 	}
 	if !validReference(in.SourceTenantRef) || !validReference(in.DestinationTenantRef) {
 		return invalid(ErrorInvalidTenantRef)
 	}
 
 	if in.DestinationAuthorization != AuthorizationAllow {
-		return masked(StatePermissionDenied, "permission-denied", in.ReturnOrigin)
+		return masked(StatePermissionDenied, "permission-denied")
 	}
 	if !in.ContextFresh {
-		return masked(StateExpired, "expired", in.ReturnOrigin)
+		return masked(StateExpired, "expired")
 	}
 
 	if in.SourceTenantRef != in.DestinationTenantRef {
+		// AUDIT-L: never carry source tenant's return-origin across a tenant boundary.
 		return visibleIncompatible(
 			in.DestinationTenantRef,
-			in.ReturnOrigin,
+			"",
 			in.DestinationRequiresEnvironment,
 			true,
 			"tenant-changed",
@@ -107,7 +108,7 @@ func Project(in Input) Result {
 		if in.DestinationRequiresEnvironment {
 			return visibleIncompatible(
 				in.DestinationTenantRef,
-				in.ReturnOrigin,
+				scrubObjectReturnOrigin(in.ReturnOrigin),
 				true,
 				false,
 				"environment-required",
@@ -119,9 +120,10 @@ func Project(in Input) Result {
 	if !validReference(in.EnvironmentRef) ||
 		!validReference(in.EnvironmentTenantRef) ||
 		in.EnvironmentTenantRef != in.DestinationTenantRef {
+		// AUDIT-L: environment belongs to another tenant or is malformed; scrub return-origin.
 		return visibleIncompatible(
 			in.DestinationTenantRef,
-			in.ReturnOrigin,
+			"",
 			in.DestinationRequiresEnvironment,
 			true,
 			"environment-tenant-mismatch",
@@ -131,7 +133,7 @@ func Project(in Input) Result {
 	if !in.EnvironmentCompatible {
 		return visibleIncompatible(
 			in.DestinationTenantRef,
-			in.ReturnOrigin,
+			scrubObjectReturnOrigin(in.ReturnOrigin),
 			in.DestinationRequiresEnvironment,
 			true,
 			"environment-incompatible",
@@ -149,10 +151,10 @@ func invalid(code ErrorCode) Result {
 	}
 }
 
-func masked(state State, reason, returnOrigin string) Result {
+func masked(state State, reason string) Result {
 	return Result{
 		State:                state,
-		ReturnOrigin:         returnOrigin,
+		ReturnOrigin:         "",
 		Cleared:              true,
 		ClearedReason:        reason,
 		ProtectedRefsVisible: false,
@@ -186,12 +188,27 @@ func validReference(value string) bool {
 	if len(value) < 1 || len(value) > maxReferenceBytes || !utf8.ValidString(value) {
 		return false
 	}
+	if strings.EqualFold(value, "all") {
+		return false
+	}
 	for _, r := range value {
-		if r == '*' || unicode.IsSpace(r) || unicode.IsControl(r) {
+		if r == '*' || r == '%' || unicode.IsSpace(r) || unicode.IsControl(r) {
 			return false
 		}
 	}
 	return true
+}
+
+var canonicalRouteRoots = map[string]bool{
+	"settings":    true,
+	"command":     true,
+	"investigate": true,
+	"studio":      true,
+	"govern":      true,
+	"endpoint":    true,
+	"respond":     true,
+	"intel":       true,
+	"collect":     true,
 }
 
 func validReturnOrigin(value string) bool {
@@ -200,11 +217,11 @@ func validReturnOrigin(value string) bool {
 	}
 	if len(value) > maxReturnOriginBytes || !utf8.ValidString(value) ||
 		!strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") ||
-		strings.Contains(value, "\\") {
+		strings.Contains(value, "\\") || strings.Contains(value, "%") {
 		return false
 	}
 	for _, r := range value {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return false
 		}
 	}
@@ -212,11 +229,34 @@ func validReturnOrigin(value string) bool {
 	if err != nil {
 		return false
 	}
-	return !parsed.IsAbs() &&
-		parsed.Host == "" &&
-		parsed.Scheme == "" &&
-		parsed.Opaque == "" &&
-		parsed.RawQuery == "" &&
-		parsed.Fragment == "" &&
-		!parsed.ForceQuery
+	if parsed.IsAbs() || parsed.Host != "" || parsed.Scheme != "" ||
+		parsed.Opaque != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		parsed.ForceQuery {
+		return false
+	}
+	segments := strings.Split(value[1:], "/")
+	if len(segments) == 0 || !canonicalRouteRoots[segments[0]] {
+		return false
+	}
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*:") {
+			return false
+		}
+	}
+	return true
+}
+
+// scrubObjectReturnOrigin retains only non-sensitive tenant-level collection routes
+// (at most 2 canonical segments under /settings) when environment compatibility fails,
+// scrubbing any deep object-bearing or environment-bound route to prevent leaking
+// protected object identifiers across incompatible environments (AUDIT-L).
+func scrubObjectReturnOrigin(origin string) string {
+	if origin == "" || !validReturnOrigin(origin) {
+		return ""
+	}
+	segments := strings.Split(origin[1:], "/")
+	if segments[0] == "settings" && len(segments) <= 2 {
+		return origin
+	}
+	return ""
 }

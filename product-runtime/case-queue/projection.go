@@ -46,14 +46,20 @@ func Project(in Input) Result {
 	if strings.TrimSpace(in.TenantRef) == "" {
 		return reject(ErrorMissingTenant)
 	}
-	if in.TenantRef == "*" {
+	if isWildcardScope(in.TenantRef) || !validScopeRef(in.TenantRef) {
 		return reject(ErrorWildcardTenant)
 	}
-	if !contains(in.AuthorizedTenants, in.TenantRef) {
+	if !containsValidScope(in.AuthorizedTenants, in.TenantRef) {
 		return reject(ErrorCrossTenant)
 	}
 	if strings.TrimSpace(in.EnvironmentRef) == "" {
 		return reject(ErrorMissingEnvironment)
+	}
+	if isWildcardScope(in.EnvironmentRef) || !validScopeRef(in.EnvironmentRef) {
+		return reject(ErrorWildcardEnvironment)
+	}
+	if len(in.AuthorizedEnvironments) > 0 && !containsValidScope(in.AuthorizedEnvironments, in.EnvironmentRef) {
+		return reject(ErrorUnauthorizedEnvironment)
 	}
 
 	requestFilters, code := validateFilters(in.Filters)
@@ -77,6 +83,11 @@ func Project(in Input) Result {
 		}
 		if view.TenantRef != in.TenantRef {
 			return reject(ErrorCrossTenantSavedView)
+		}
+		if view.EnvironmentRef != "" {
+			if isWildcardScope(view.EnvironmentRef) || !validScopeRef(view.EnvironmentRef) || view.EnvironmentRef != in.EnvironmentRef {
+				return reject(ErrorCrossEnvironmentSavedView)
+			}
 		}
 		if strings.TrimSpace(view.Version) == "" {
 			return reject(ErrorMissingSavedViewVersion)
@@ -163,6 +174,11 @@ func Project(in Input) Result {
 		if item.TenantRef != in.TenantRef {
 			return reject(ErrorCrossTenantCase)
 		}
+		if item.EnvironmentRef != "" {
+			if isWildcardScope(item.EnvironmentRef) || !validScopeRef(item.EnvironmentRef) || item.EnvironmentRef != in.EnvironmentRef {
+				return reject(ErrorCrossEnvironmentCase)
+			}
+		}
 		if strings.TrimSpace(item.ID) == "" {
 			return reject(ErrorMissingCaseID)
 		}
@@ -207,6 +223,11 @@ func Project(in Input) Result {
 			if incident.TenantRef != in.TenantRef {
 				return reject(ErrorCrossTenantIncident)
 			}
+			if incident.EnvironmentRef != "" {
+				if isWildcardScope(incident.EnvironmentRef) || !validScopeRef(incident.EnvironmentRef) || incident.EnvironmentRef != in.EnvironmentRef {
+					return reject(ErrorCrossEnvironmentIncident)
+				}
+			}
 			switch incident.AccessDecision {
 			case "deny":
 				row.permissionFilteredElements++
@@ -243,6 +264,11 @@ func Project(in Input) Result {
 		for _, finding := range item.Findings {
 			if finding.TenantRef != in.TenantRef {
 				return reject(ErrorCrossTenantFinding)
+			}
+			if finding.EnvironmentRef != "" {
+				if isWildcardScope(finding.EnvironmentRef) || !validScopeRef(finding.EnvironmentRef) || finding.EnvironmentRef != in.EnvironmentRef {
+					return reject(ErrorCrossEnvironmentFinding)
+				}
 			}
 			if finding.CaseID != item.ID {
 				return reject(ErrorFindingCaseMismatch)

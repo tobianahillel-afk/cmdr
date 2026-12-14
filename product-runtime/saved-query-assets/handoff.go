@@ -20,6 +20,9 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		return reject(ErrorHandoffIneligible)
 	}
 	if strings.TrimSpace(in.TenantRef) == "" || strings.TrimSpace(in.EnvironmentRef) == "" ||
+		isWildcardScope(in.TenantRef) || !validScopeRef(in.TenantRef) ||
+		isWildcardScope(in.EnvironmentRef) || !validScopeRef(in.EnvironmentRef) ||
+		(len(in.AuthorizedEnvironments) > 0 && !containsValidScope(in.AuthorizedEnvironments, in.EnvironmentRef)) ||
 		in.TenantRef != projection.TenantRef || in.EnvironmentRef != projection.EnvironmentRef ||
 		projection.QueryTenantRef != projection.TenantRef ||
 		strings.TrimSpace(projection.QueryRef) == "" || strings.TrimSpace(projection.QueryVersion) == "" {
@@ -87,6 +90,7 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		SourceReevaluationRequired:     true,
 		PermissionReevaluationRequired: true,
 		OriginalAssetImmutable:         true,
+		Authoritative:                  projection.Authoritative,
 	}
 	return result
 }

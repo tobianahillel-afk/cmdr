@@ -24,6 +24,7 @@ var pilotAdversarialTests = []string{
 	"TestProjectRejectsInvalidTenantReferences",
 	"TestProjectRejectsUnsafeReturnOrigins",
 	"TestProjectUnknownAuthorizationFailsClosed",
+	"TestAUDIT_L_ReturnContextHardening",
 }
 
 type PilotClosureHandoff struct {
@@ -430,4 +431,73 @@ func parsePilotAdversarialTestEvents(data []byte) (PilotAdversarialTestSummary, 
 		return summary, fmt.Errorf("pilot adversarial runtime tests incomplete: passed=%v expected=%v", values, expected)
 	}
 	return summary, nil
+}
+
+// validatePilotContextEnvelopeHardeningFollowupProof accepts only the exact
+// L2-approved PR #253 REM-10 (AUDIT-L) 6-file CAP-SET-004 hardening delta
+// (pinned by Git blob SHA-1) anchored to the verified E9-PILOT-001C-PERF Go
+// module blob, paired with fresh go test and go vet.
+func validatePilotContextEnvelopeHardeningFollowupProof(root, oldCommit, currentCommit string) error {
+	oldCommit, err := validateFullCommitID(oldCommit)
+	if err != nil {
+		return fmt.Errorf("invalid historical context-envelope evidence head: %w", err)
+	}
+	currentCommit, err = validateFullCommitID(currentCommit)
+	if err != nil {
+		return fmt.Errorf("invalid current source head: %w", err)
+	}
+	if err := ensureGitAncestor(root, oldCommit, currentCommit); err != nil {
+		return fmt.Errorf("context-envelope evidence ancestry: %w", err)
+	}
+	approvedPR253 := map[string]string{
+		"product-runtime/context-envelope/cmd/perf-probe/main_test.go": "b3a155cd44dcac7246cc5096d02a20534deffd31",
+		"product-runtime/context-envelope/envelope.go":                 "0b1f08e7eff8ac254047c41fa62501d2e7afb96e",
+		"product-runtime/context-envelope/envelope_test.go":            "a8daedfe153e98447574fb359b92e35535ceb6a3",
+		"product-runtime/context-envelope/go.mod":                      "b5add9402cbb87b72fb3dc46c21f683eb1a4b77f",
+		"product-runtime/context-envelope/return_guard.go":             "93fa50c016c1ca7558eb4782aa6ef30d0c4b0261",
+		"product-runtime/context-envelope/return_guard_test.go":        "68028c34aced58bd06d74dca78f06639007bc71e",
+	}
+	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", pilotSecurityRuntimeRoot) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
+	out, err := diff.Output()
+	if err != nil {
+		return fmt.Errorf("inspect context-envelope source delta: %w", err)
+	}
+	paths := strings.Fields(strings.TrimSpace(string(out)))
+	if len(paths) != len(approvedPR253) {
+		return fmt.Errorf("expected exactly %d independently approved context-envelope hardening files, got %v", len(approvedPR253), paths)
+	}
+	for _, path := range paths {
+		want, ok := approvedPR253[path]
+		if !ok {
+			return fmt.Errorf("unverified context-envelope runtime delta path %s", path)
+		}
+		blob := exec.Command("git", "-C", root, "rev-parse", "--verify", currentCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and allowlisted path.
+		got, err := blob.Output()
+		if err != nil || strings.TrimSpace(string(got)) != want {
+			return fmt.Errorf("context-envelope blob differs from reviewed PR #253 hardening for %s", path)
+		}
+		if path == "product-runtime/context-envelope/go.mod" {
+			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.
+			origBlob, err := orig.Output()
+			if err != nil || strings.TrimSpace(string(origBlob)) != "dee4dd95ad9fb62dff955c9254176f180b0bfca2" {
+				return fmt.Errorf("historical context-envelope go.mod blob mismatch")
+			}
+		}
+	}
+	dir, err := resolveRepoPath(root, pilotSecurityRuntimeRoot, false)
+	if err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"test", "-count=1", "./..."},
+		{"vet", "./..."},
+	} {
+		fresh := exec.Command("go", args...) // #nosec G204 -- fixed executable and static go command list.
+		fresh.Dir = dir
+		fresh.Env = withGoWorkOff(append(os.Environ(), "GOTOOLCHAIN=local"))
+		if _, err := fresh.CombinedOutput(); err != nil {
+			return fmt.Errorf("fresh context-envelope hardening validation failed: %w", err)
+		}
+	}
+	return nil
 }

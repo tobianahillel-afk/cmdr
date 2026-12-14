@@ -378,6 +378,11 @@ func verifyRuntimeClaimGitEvidenceWithDigest(root, implementationCommit, finalVa
 					return nil
 				}
 			}
+			if baseRoot == pilotSecurityRuntimeRoot {
+				if err := validatePilotContextEnvelopeHardeningFollowupProof(root, finalValidatedHead, currentHead); err == nil {
+					return nil
+				}
+			}
 			if _, err := reverifyPinnedGoToolchainTransition(root, finalValidatedHead, currentHead, baseRoot); err == nil {
 				return nil
 			}

@@ -12,6 +12,8 @@ const (
 	ErrorWildcardTenant                 ErrorCode = "wildcard-tenant"
 	ErrorCrossTenant                    ErrorCode = "cross-tenant"
 	ErrorMissingEnvironment             ErrorCode = "missing-environment"
+	ErrorWildcardEnvironment            ErrorCode = "wildcard-environment"
+	ErrorUnauthorizedEnvironment        ErrorCode = "unauthorized-environment"
 	ErrorInvalidFilterField             ErrorCode = "invalid-filter-field"
 	ErrorEmptyFilterValue               ErrorCode = "empty-filter-value"
 	ErrorInvalidSortField               ErrorCode = "invalid-sort-field"
@@ -19,6 +21,7 @@ const (
 	ErrorDuplicateSortField             ErrorCode = "duplicate-sort-field"
 	ErrorMissingSavedViewID             ErrorCode = "missing-saved-view-id"
 	ErrorCrossTenantSavedView           ErrorCode = "cross-tenant-saved-view"
+	ErrorCrossEnvironmentSavedView      ErrorCode = "cross-environment-saved-view"
 	ErrorMissingSavedViewVersion        ErrorCode = "missing-saved-view-version"
 	ErrorSavedViewAccessDenied          ErrorCode = "saved-view-access-denied"
 	ErrorInvalidSavedViewAccessDecision ErrorCode = "invalid-saved-view-access-decision"
@@ -26,6 +29,7 @@ const (
 	ErrorInvalidSavedViewField          ErrorCode = "invalid-saved-view-field"
 	ErrorDuplicateSavedViewField        ErrorCode = "duplicate-saved-view-field"
 	ErrorCrossTenantCase                ErrorCode = "cross-tenant-case"
+	ErrorCrossEnvironmentCase           ErrorCode = "cross-environment-case"
 	ErrorMissingCaseID                  ErrorCode = "missing-case-id"
 	ErrorDuplicateCaseID                ErrorCode = "duplicate-case-id"
 	ErrorInvalidCaseAccessDecision      ErrorCode = "invalid-case-access-decision"
@@ -33,13 +37,17 @@ const (
 	ErrorInvalidCaseUpdatedAt           ErrorCode = "invalid-case-updated-at"
 	ErrorInvalidCaseFreshness           ErrorCode = "invalid-case-freshness"
 	ErrorCrossTenantIncident            ErrorCode = "cross-tenant-incident"
+	ErrorCrossEnvironmentIncident       ErrorCode = "cross-environment-incident"
 	ErrorInvalidIncidentAccessDecision  ErrorCode = "invalid-incident-access-decision"
 	ErrorInvalidIncidentState           ErrorCode = "invalid-incident-state"
 	ErrorCrossTenantFinding             ErrorCode = "cross-tenant-finding"
+	ErrorCrossEnvironmentFinding        ErrorCode = "cross-environment-finding"
 	ErrorFindingCaseMismatch            ErrorCode = "finding-case-mismatch"
 	ErrorInvalidFindingAccessDecision   ErrorCode = "invalid-finding-access-decision"
 	ErrorInvalidFindingState            ErrorCode = "invalid-finding-state"
 	ErrorInvalidActivityState           ErrorCode = "invalid-activity-state"
+	ErrorOwnerResolverRequired          ErrorCode = "owner-resolver-required"
+	ErrorOwnerResolutionFailed          ErrorCode = "owner-resolution-failed"
 )
 
 type Filter struct {
@@ -72,6 +80,7 @@ type SavedViewSort struct {
 type SavedView struct {
 	ID             string            `json:"id"`
 	TenantRef      string            `json:"tenant_ref"`
+	EnvironmentRef string            `json:"environment_ref,omitempty"`
 	Version        string            `json:"version"`
 	AccessDecision string            `json:"access_decision"`
 	Fields         []SavedViewField  `json:"fields"`
@@ -82,6 +91,7 @@ type SavedView struct {
 type IncidentContext struct {
 	ID             string `json:"id"`
 	TenantRef      string `json:"tenant_ref"`
+	EnvironmentRef string `json:"environment_ref,omitempty"`
 	AccessDecision string `json:"access_decision"`
 	State          string `json:"state"`
 	Priority       string `json:"priority"`
@@ -93,6 +103,7 @@ type IncidentContext struct {
 type FindingContext struct {
 	ID             string `json:"id"`
 	TenantRef      string `json:"tenant_ref"`
+	EnvironmentRef string `json:"environment_ref,omitempty"`
 	CaseID         string `json:"case_id"`
 	AccessDecision string `json:"access_decision"`
 	State          string `json:"state"`
@@ -103,6 +114,7 @@ type FindingContext struct {
 type CaseSnapshot struct {
 	ID             string           `json:"id"`
 	TenantRef      string           `json:"tenant_ref"`
+	EnvironmentRef string           `json:"environment_ref,omitempty"`
 	HumanID        string           `json:"human_id"`
 	Title          string           `json:"title"`
 	Status         string           `json:"status"`
@@ -120,6 +132,7 @@ type Input struct {
 	TenantRef                     string         `json:"tenant_ref"`
 	AuthorizedTenants             []string       `json:"authorized_tenants"`
 	EnvironmentRef                string         `json:"environment_ref"`
+	AuthorizedEnvironments        []string       `json:"authorized_environments,omitempty"`
 	SearchQuery                   string         `json:"search_query"`
 	Filters                       []Filter       `json:"filters"`
 	Sort                          []SortSpec     `json:"sort"`
@@ -150,6 +163,7 @@ type Projection struct {
 	PermissionFilteredElements int        `json:"permission_filtered_elements"`
 	AppliedSavedViewFields     []string   `json:"applied_saved_view_fields"`
 	AppliedSort                []SortSpec `json:"applied_sort"`
+	Authoritative              bool       `json:"authoritative,omitempty"`
 }
 
 type Result struct {

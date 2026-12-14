@@ -61,7 +61,7 @@ func ApplySavedView(tenantRef string, view *SavedView) SavedViewApplication {
 	}
 
 	sanitized := &SavedView{
-		ID: view.ID, TenantRef: view.TenantRef, Version: view.Version, AccessDecision: "allow",
+		ID: view.ID, TenantRef: view.TenantRef, EnvironmentRef: view.EnvironmentRef, Version: view.Version, AccessDecision: "allow",
 		Fields: []SavedViewField{}, Filters: []SavedViewFilter{}, Sort: []SavedViewSort{},
 	}
 	fieldSeen := map[string]bool{}
@@ -166,6 +166,7 @@ func ProjectWithSavedViewFallback(in Input) Result {
 func cloneInputForSavedView(in Input) Input {
 	out := in
 	out.AuthorizedTenants = append([]string{}, in.AuthorizedTenants...)
+	out.AuthorizedEnvironments = append([]string{}, in.AuthorizedEnvironments...)
 	out.Filters = make([]Filter, len(in.Filters))
 	for i, filter := range in.Filters {
 		out.Filters[i] = cloneFilter(filter)

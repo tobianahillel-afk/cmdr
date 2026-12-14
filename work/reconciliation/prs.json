@@ -5147,5 +5147,35 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "REM-05 (AUDIT-F/G) canonical ToolStore output authority & multi-version retention, REM-09 (AUDIT-K) fail-closed ToolCallProvenanceVerifier & full outcome seal, Codex P2 remediation, refreshed Studio digests, and PR #250 reconciliation."
+  },
+  {
+    "pr_number": 252,
+    "title": "fix(investigate): REM-06 (AUDIT-H) strict validation wiring and REM-07 (AUDIT-I) authoritative SearchJob coordinator (#252)",
+    "head_branch": "fix/rem-06-07-investigate-strict-validation-search-jobs",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Remediates AUDIT-H (P1) strict validation and authorization consumer wiring across event-inspection-host (fail-closed AuthorizedEnvironments, wildcard rejection, mandatory Event.EnvironmentRef, ProjectStrict), case-search-workbench (NewAuthorizedOrchestrator, CreateAuthorized/ExecuteAuthorized, BackendResult.EnvironmentRef), and event-search (OpJobCreate, CreateAuthorized, strict BackendResult.EnvironmentRef), and AUDIT-I (P2) authoritative concurrent SearchJobCoordinator & durable atomic FileSearchJobStore (composite tenant/jobID CAS, live context cancellation, exclusive shared-store ExecutionOwner claim & cross-coordinator cancel broker addressing Codex P2 PRRT_kwDOR7G4ec7D1rsF, pre-write maxSnapshotBytes cap addressing Codex P1 PRRT_kwDOR7G4ec7D1rr9, monotonic wall-clock transitions, zero-valued denied responses, restart recovery, and all mandatory -race suites; event-search-runtime 90.54%, event-inspection-http-host-runtime 94.76%, case-search-workbench-runtime 93.10%, event-search-frontend 87/87 Node tests, global 92.22%), pins approvedPR252 blobs in event_search_e2e.go, refreshes digests, and reconciles PR #251; independent read-only L2 Round 4 L2_APPROVE at 7c42f0373329d7406fec5c1aa61e80f5cffc84a8, PR engineering-kernel 49306869073 PASS, engineering-kernel-full 49306869050 PASS, browser-to-host 49306869068 PASS, inspection-host 49306869269 3/3 PASS, coexist 49306869280 3/3 PASS, squash-merged without --admin at commit 2443e61b427bd54f899473b2a2789cccb7ac1ea9.",
+    "commit": "2443e61b427bd54f899473b2a2789cccb7ac1ea9",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/case-search-workbench/search.go",
+      "product-runtime/case-search-workbench/search_test.go",
+      "product-runtime/event-inspection-host/http.go",
+      "product-runtime/event-inspection-host/http_test.go",
+      "product-runtime/event-inspection-host/pivot_http.go",
+      "product-runtime/event-inspection-host/testdata/fixture/main.go",
+      "product-runtime/event-search/cmd/perf-probe/main.go",
+      "product-runtime/event-search/coordinator.go",
+      "product-runtime/event-search/coordinator_test.go",
+      "product-runtime/event-search/search_job.go",
+      "tools/cmdr-dev/event_search_e2e.go",
+      "work/lots/E10-INV-002G/HANDOFF.json",
+      "work/lots/E10-INV-004E/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "REM-06 (AUDIT-H) strict Investigate validation/authorization consumer wiring, REM-07 (AUDIT-I) authoritative concurrent SearchJobCoordinator & durable FileSearchJobStore, Codex P1/P2 remediation, refreshed digests, and PR #251 reconciliation."
   }
 ]
