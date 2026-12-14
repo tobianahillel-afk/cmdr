@@ -198,6 +198,9 @@ func (o *Orchestrator) create(ctx context.Context, in Input, audit AuditContext,
 	if !validAuditContext(audit) {
 		return SearchJob{}, ErrInvalidAuditContext
 	}
+	if strict && (o == nil || isNilInterface(o.authorizer)) {
+		return SearchJob{}, fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobCreate)
+	}
 	if err := o.checkReady(); err != nil {
 		return SearchJob{}, err
 	}
@@ -286,6 +289,7 @@ func (o *Orchestrator) transitionToRunning(job SearchJob, audit AuditContext) (S
 	if err != nil {
 		return job, err
 	}
+	now = monotonicNextTime(now, job.UpdatedAt)
 	job.State = JobRunning
 	job.Version++
 	job.UpdatedAt = now
@@ -560,6 +564,7 @@ func (o *Orchestrator) cancelFromExecution(job SearchJob, audit AuditContext) (S
 	if err != nil {
 		return job, err
 	}
+	now = monotonicNextTime(now, job.UpdatedAt)
 	job.State = JobCancelled
 	job.ResultRefs = nil
 	job.FailedSources = nil
@@ -574,6 +579,7 @@ func (o *Orchestrator) failExecution(job SearchJob, audit AuditContext, code str
 	if err != nil {
 		now = job.UpdatedAt
 	}
+	now = monotonicNextTime(now, job.UpdatedAt)
 	job.State = JobFailed
 	job.ResultRefs = nil
 	job.FailedSources = nil
@@ -583,6 +589,13 @@ func (o *Orchestrator) failExecution(job SearchJob, audit AuditContext, code str
 	event.ErrorCodes = []string{code}
 	job.AuditTrail = append(job.AuditTrail, event)
 	return job
+}
+
+func monotonicNextTime(now, prev time.Time) time.Time {
+	if now.Before(prev) {
+		return prev
+	}
+	return now
 }
 
 func (o *Orchestrator) nextIdentity(prefix string) (string, error) {

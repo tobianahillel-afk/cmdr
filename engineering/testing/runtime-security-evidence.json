@@ -3,8 +3,8 @@
   "status": "measured",
   "reason": "Measured runtime security evidence for REM-06/REM-07 (AUDIT-H strict Event Search/Inspection consumer wiring + AUDIT-I authoritative SearchJobCoordinator & durable FileSearchJobStore); anchored at main 28ce4d51 (PR #251).",
   "source_commit": "28ce4d510bc641de9736ae7b9e6bcaf7b3732dfb",
-  "watched_tree_digest": "sha256:90a86a84d8abae54f2e168f5311e9440d045ded93b1457672366ce0702984419",
-  "global_coverage_percent": 92.24615872010138,
+  "watched_tree_digest": "sha256:8c6914763d436018a1c144705b6e7f07ef7a5f4c806854dad13715c81cca13a8",
+  "global_coverage_percent": 92.21269566585386,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

@@ -229,7 +229,7 @@ func isWildcardScope(s string) bool {
 
 func resolvedAuthorizedEnvironments(session Session) ([]string, bool) {
 	if len(session.AuthorizedEnvironments) == 0 {
-		return []string{session.Environment}, true
+		return nil, false
 	}
 	out := make([]string, 0, len(session.AuthorizedEnvironments))
 	matched := false

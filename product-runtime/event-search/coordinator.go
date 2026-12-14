@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const maxSnapshotBytes = 16 << 20
+
 var (
 	ErrJobNotFound        = errors.New("search job not found")
 	ErrJobAlreadyExists   = errors.New("search job already exists")
@@ -66,7 +68,10 @@ func (s *InMemorySearchJobStore) Create(ctx context.Context, job SearchJob) erro
 	if s == nil {
 		return ErrInvalidStore
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err := validateJobIdentity(job); err != nil {
@@ -74,6 +79,9 @@ func (s *InMemorySearchJobStore) Create(ctx context.Context, job SearchJob) erro
 	}
 	if job.Version != 1 || job.State != JobQueued {
 		return ErrIllegalTransition
+	}
+	if err := validateJobStateInvariants(job); err != nil {
+		return err
 	}
 	key := jobStoreKey{tenantRef: job.Provenance.TenantRef, jobID: job.ID}
 	s.mu.Lock()
@@ -98,7 +106,10 @@ func (s *InMemorySearchJobStore) Get(ctx context.Context, tenantRef, jobID strin
 	if s == nil {
 		return SearchJob{}, ErrInvalidStore
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		return SearchJob{}, context.Canceled
+	}
+	if ctx.Err() != nil {
 		return SearchJob{}, ctx.Err()
 	}
 	if strings.TrimSpace(tenantRef) == "" || isWildcardScope(tenantRef) || !validOpaqueReference(jobID) {
@@ -117,7 +128,10 @@ func (s *InMemorySearchJobStore) CompareAndSwap(ctx context.Context, expectedVer
 	if s == nil {
 		return SearchJob{}, ErrInvalidStore
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		return SearchJob{}, context.Canceled
+	}
+	if ctx.Err() != nil {
 		return SearchJob{}, ctx.Err()
 	}
 	if expectedVersion == 0 {
@@ -157,7 +171,10 @@ func (s *InMemorySearchJobStore) ListByTenant(ctx context.Context, tenantRef str
 	if s == nil {
 		return nil, ErrInvalidStore
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		return nil, context.Canceled
+	}
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if strings.TrimSpace(tenantRef) == "" || isWildcardScope(tenantRef) {
@@ -179,12 +196,56 @@ func (s *InMemorySearchJobStore) ListAll(ctx context.Context) ([]SearchJob, erro
 	if s == nil {
 		return nil, ErrInvalidStore
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		return nil, context.Canceled
+	}
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.snapshotLocked(), nil
+}
+
+func validateJobStateInvariants(job SearchJob) error {
+	if !validJobState(job.State) {
+		return fmt.Errorf("%w: unsupported job state %q", ErrIllegalTransition, job.State)
+	}
+	if job.UpdatedAt.Before(job.CreatedAt) {
+		return ErrIllegalTransition
+	}
+	allowedSources := stringSet(job.Provenance.Sources)
+	failedSources := make(map[string]bool, len(job.FailedSources))
+	for _, f := range job.FailedSources {
+		if !allowedSources[f.Source] || failedSources[f.Source] || !validOpaqueReference(f.Code) {
+			return ErrIllegalTransition
+		}
+		failedSources[f.Source] = true
+	}
+	for _, ref := range job.ResultRefs {
+		if !allowedSources[ref.Source] || failedSources[ref.Source] || !validOpaqueReference(ref.Ref) {
+			return ErrIllegalTransition
+		}
+	}
+	switch job.State {
+	case JobQueued, JobRunning, JobCancelled:
+		if len(job.ResultRefs) != 0 || len(job.FailedSources) != 0 {
+			return ErrIllegalTransition
+		}
+	case JobCompleted:
+		if len(job.FailedSources) != 0 {
+			return ErrIllegalTransition
+		}
+	case JobPartial:
+		if len(job.FailedSources) == 0 {
+			return ErrIllegalTransition
+		}
+	case JobFailed:
+		if len(job.ResultRefs) != 0 {
+			return ErrIllegalTransition
+		}
+	}
+	return nil
 }
 
 func validateStoreTransition(existing, candidate SearchJob) error {
@@ -196,6 +257,9 @@ func validateStoreTransition(existing, candidate SearchJob) error {
 	}
 	if !provenanceEqual(existing.Provenance, candidate.Provenance) {
 		return ErrInvalidIdentity
+	}
+	if err := validateJobStateInvariants(candidate); err != nil {
+		return err
 	}
 	if len(candidate.AuditTrail) < len(existing.AuditTrail) {
 		return ErrIllegalTransition
@@ -285,12 +349,34 @@ func NewFileSearchJobStore(path string) (*FileSearchJobStore, error) {
 	}
 	mem.onCommit = store.writeSnapshotAtomic
 
-	raw, err := os.ReadFile(clean)
+	info, err := os.Lstat(clean)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return store, nil
 		}
+		return nil, fmt.Errorf("%w: stat snapshot: %v", ErrInvalidStore, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: snapshot path must be a regular file", ErrInvalidStore)
+	}
+	if info.Size() > maxSnapshotBytes {
+		return nil, fmt.Errorf("%w: snapshot exceeds maximum size", ErrInvalidStore)
+	}
+	f, err := os.Open(clean) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
+	if err != nil {
+		return nil, fmt.Errorf("%w: open snapshot: %v", ErrInvalidStore, err)
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, fmt.Errorf("%w: snapshot file identity mismatch", ErrInvalidStore)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSnapshotBytes+1))
+	if err != nil {
 		return nil, fmt.Errorf("%w: read snapshot: %v", ErrInvalidStore, err)
+	}
+	if len(raw) > maxSnapshotBytes {
+		return nil, fmt.Errorf("%w: snapshot exceeds maximum size", ErrInvalidStore)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return store, nil
@@ -309,8 +395,11 @@ func NewFileSearchJobStore(path string) (*FileSearchJobStore, error) {
 		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrInvalidStore, snap.SchemaVersion)
 	}
 	for _, job := range snap.Jobs {
-		if err := validateJobIdentity(job); err != nil || !validJobState(job.State) {
+		if err := validateJobIdentity(job); err != nil {
 			return nil, fmt.Errorf("%w: invalid persisted job: %v", ErrInvalidStore, err)
+		}
+		if err := validateJobStateInvariants(job); err != nil {
+			return nil, fmt.Errorf("%w: invalid persisted job invariants: %v", ErrInvalidStore, err)
 		}
 		key := jobStoreKey{tenantRef: job.Provenance.TenantRef, jobID: job.ID}
 		if _, dup := mem.jobs[key]; dup {
@@ -322,6 +411,11 @@ func NewFileSearchJobStore(path string) (*FileSearchJobStore, error) {
 }
 
 func (s *FileSearchJobStore) writeSnapshotAtomic(list []SearchJob) error {
+	if info, err := os.Lstat(s.path); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("snapshot target is not a regular file")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	raw, err := json.MarshalIndent(searchJobSnapshot{
 		SchemaVersion: 1,
 		Jobs:          list,
@@ -448,6 +542,9 @@ func (c *SearchJobCoordinator) Start(ctx context.Context, tenantRef, jobID strin
 	if c == nil {
 		return SearchJob{}, ErrInvalidStore
 	}
+	if ctx == nil {
+		return SearchJob{}, fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobStart)
+	}
 	if !validAuditContext(audit) {
 		return SearchJob{}, ErrInvalidAuditContext
 	}
@@ -456,7 +553,7 @@ func (c *SearchJobCoordinator) Start(ctx context.Context, tenantRef, jobID strin
 		return SearchJob{}, err
 	}
 	if err := c.orchestrator.authorize(ctx, OpJobStart, current, audit, true); err != nil {
-		return current, err
+		return SearchJob{}, err
 	}
 	if expectedVersion > 0 && current.Version != expectedVersion {
 		return current, ErrVersionConflict
@@ -478,6 +575,9 @@ func (c *SearchJobCoordinator) Cancel(ctx context.Context, tenantRef, jobID stri
 	if c == nil {
 		return SearchJob{}, ErrInvalidStore
 	}
+	if ctx == nil {
+		return SearchJob{}, fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobCancel)
+	}
 	if !validAuditContext(audit) {
 		return SearchJob{}, ErrInvalidAuditContext
 	}
@@ -486,7 +586,7 @@ func (c *SearchJobCoordinator) Cancel(ctx context.Context, tenantRef, jobID stri
 		return SearchJob{}, err
 	}
 	if err := c.orchestrator.authorize(ctx, OpJobCancel, current, audit, true); err != nil {
-		return current, err
+		return SearchJob{}, err
 	}
 	key := jobStoreKey{tenantRef: current.Provenance.TenantRef, jobID: current.ID}
 
@@ -506,6 +606,7 @@ func (c *SearchJobCoordinator) Cancel(ctx context.Context, tenantRef, jobID stri
 		c.mu.Unlock()
 		return latest, err
 	}
+	now = monotonicNextTime(now, latest.UpdatedAt)
 	cancelled := cloneJob(latest)
 	cancelled.State = JobCancelled
 	cancelled.ResultRefs = nil
@@ -550,7 +651,7 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 		return SearchJob{}, err
 	}
 	if err := c.orchestrator.authorize(ctx, OpJobExecute, initial, audit, true); err != nil {
-		return initial, err
+		return SearchJob{}, err
 	}
 
 	key := jobStoreKey{tenantRef: initial.Provenance.TenantRef, jobID: initial.ID}
@@ -606,6 +707,13 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 		}
 		c.mu.Unlock()
 	}()
+
+	if errors.Is(execCtx.Err(), context.Canceled) {
+		return c.commitCancelIfStillRunning(runningJob, audit)
+	}
+	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		return c.commitFailureIfStillRunning(runningJob, audit, "context-deadline", fmt.Errorf("%w: context deadline", ErrBackendExecution))
+	}
 
 	result, backendErr := c.orchestrator.backend.Execute(execCtx, backendRequest(runningJob))
 
@@ -690,6 +798,7 @@ func (c *SearchJobCoordinator) commitResultIfStillRunning(runningJob SearchJob, 
 	if err != nil {
 		return latest, err
 	}
+	now = monotonicNextTime(now, latest.UpdatedAt)
 	finished := cloneJob(latest)
 	finished.State = state
 	finished.ResultRefs = refs
@@ -710,6 +819,9 @@ func (c *SearchJobCoordinator) commitResultIfStillRunning(runningJob SearchJob, 
 func (c *SearchJobCoordinator) Retry(ctx context.Context, tenantRef, jobID string, audit AuditContext) (SearchJob, error) {
 	if c == nil {
 		return SearchJob{}, ErrInvalidStore
+	}
+	if ctx == nil {
+		return SearchJob{}, fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobRetry)
 	}
 	if !validAuditContext(audit) {
 		return SearchJob{}, ErrInvalidAuditContext
@@ -736,6 +848,9 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 	if c == nil {
 		return nil, ErrInvalidStore
 	}
+	if ctx == nil {
+		return nil, context.Canceled
+	}
 	if !validAuditContext(audit) {
 		return nil, ErrInvalidAuditContext
 	}
@@ -756,7 +871,14 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 			continue
 		}
 		latest, getErr := c.store.Get(ctx, job.Provenance.TenantRef, job.ID)
-		if getErr != nil || latest.State != JobRunning {
+		if getErr != nil {
+			c.mu.Unlock()
+			if errors.Is(getErr, ErrJobNotFound) {
+				continue
+			}
+			return recovered, getErr
+		}
+		if latest.State != JobRunning {
 			c.mu.Unlock()
 			continue
 		}
@@ -765,6 +887,7 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 			c.mu.Unlock()
 			return recovered, tErr
 		}
+		now = monotonicNextTime(now, latest.UpdatedAt)
 		failed := cloneJob(latest)
 		failed.State = JobFailed
 		failed.ResultRefs = nil

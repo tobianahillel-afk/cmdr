@@ -38,6 +38,7 @@ var eventSearchAdversarialTests = []string{
 	"TestAUDIT_H_CreateAuthorizedAndStrictBackendEnvironment",
 	"TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency",
 	"TestAUDIT_I_StoreAndCoordinatorEdgeCases",
+	"TestAUDIT_I_L2Round1AdversarialRegressions",
 }
 
 var eventSearchRequiredLimitations = []string{
@@ -487,11 +488,11 @@ func validateEventSearchHardeningFollowupProof(root, oldCommit, currentCommit st
 	approvedPR252 := map[string]string{
 		"product-runtime/event-search/cmd/perf-probe/main.go":      "38652360e40b492ad486c1af2f3217b69b9f2096",
 		"product-runtime/event-search/cmd/perf-probe/main_test.go": "52e1a875b1f2f3229a8342979cd6005c9e6906e1",
-		"product-runtime/event-search/coordinator.go":              "d084defc7171d94c1c952f353674f3966ebf9b5f",
-		"product-runtime/event-search/coordinator_test.go":         "e5339aca96e7c2d89e010f482cef9f177237f29b",
+		"product-runtime/event-search/coordinator.go":              "ba50446c776b1c2ddd8b72aa0efdbec0c6faf876",
+		"product-runtime/event-search/coordinator_test.go":         "6e6db0635f6af66f833d6cbddd5d5de66e37fbe9",
 		"product-runtime/event-search/go.mod":                      "40fbf6b9196f950c508c85bf18582aa66d01efde",
 		"product-runtime/event-search/hardening_test.go":           "b8fe1ff43d36ff8e120b524ffb941841159cb0ed",
-		"product-runtime/event-search/search_job.go":               "37aa83c45b8417257fe02fde0289d1da1f443e5c",
+		"product-runtime/event-search/search_job.go":               "f92c2bfdcabee70aa9c39f12184bc592515a3bb3",
 		"product-runtime/event-search/validator.go":                "90b2607785b1cca2c0a18b1937f4560fdd25c552",
 	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", eventSearchRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.

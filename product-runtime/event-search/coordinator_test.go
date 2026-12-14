@@ -1024,3 +1024,218 @@ func TestAUDIT_I_StoreAndCoordinatorEdgeCases(t *testing.T) {
 		t.Fatalf("late backend completion overwrote JobCancelled: err=%v job=%+v", gotErr, gotJob)
 	}
 }
+
+type failingGetStore struct {
+	*InMemorySearchJobStore
+	getErr error
+}
+
+func (f failingGetStore) Get(_ context.Context, _, _ string) (SearchJob, error) {
+	return SearchJob{}, f.getErr
+}
+
+// TestAUDIT_I_L2Round1AdversarialRegressions locks down every P1/P2/P3 finding from independent L2 Round 1.
+func TestAUDIT_I_L2Round1AdversarialRegressions(t *testing.T) {
+	ctx := context.Background()
+	auth := newAllowAllAuthorizer()
+	backend := funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		return BackendResult{
+			TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+			CompletedSources: req.Sources, ResultRefs: []ResultReference{{Source: req.Sources[0], Ref: "evt-secret-1"}},
+		}, nil
+	}}
+	orch, _ := NewAuthorizedOrchestrator(backend, auth)
+	coord, _ := NewSearchJobCoordinator(orch, NewInMemorySearchJobStore())
+	created, err := coord.Create(ctx, strictValidInput(), testAudit())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-1: Denied Start, Cancel, Execute, and Retry MUST return strictly zero-valued SearchJob{}.
+	assertZeroJob := func(op string, j SearchJob, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("P1-1 (%s): expected ErrOperationUnauthorized, got %v", op, err)
+		}
+		if j.ID != "" || j.RunID != "" || j.Provenance.QueryText != "" || len(j.Provenance.Sources) != 0 ||
+			len(j.ResultRefs) != 0 || len(j.FailedSources) != 0 || len(j.AuditTrail) != 0 || j.Version != 0 {
+			t.Fatalf("P1-1 (%s): denied operation leaked SearchJob data: %+v", op, j)
+		}
+	}
+	auth.SetAllowed(OpJobStart, false)
+	j, err := coord.Start(ctx, "tenant-a", created.ID, 1, testAudit())
+	assertZeroJob("Start", j, err)
+	auth.SetAllowed(OpJobStart, true)
+
+	auth.SetAllowed(OpJobCancel, false)
+	j, err = coord.Cancel(ctx, "tenant-a", created.ID, testAudit())
+	assertZeroJob("Cancel", j, err)
+	auth.SetAllowed(OpJobCancel, true)
+
+	auth.SetAllowed(OpJobExecute, false)
+	j, err = coord.Execute(ctx, "tenant-a", created.ID, testAudit())
+	assertZeroJob("Execute", j, err)
+	auth.SetAllowed(OpJobExecute, true)
+
+	done, err := coord.Execute(ctx, "tenant-a", created.ID, testAudit())
+	if err != nil || done.State != JobCompleted {
+		t.Fatalf("Execute: %v %+v", err, done)
+	}
+	auth.SetAllowed(OpJobRetry, false)
+	j, err = coord.Retry(ctx, "tenant-a", done.ID, testAudit())
+	assertZeroJob("Retry", j, err)
+	auth.SetAllowed(OpJobRetry, true)
+
+	// P2-1: Symlink load/save rejection, oversized snapshot rejection, and persisted/stored state-result invariants.
+	tmpDir := t.TempDir()
+	realTarget := filepath.Join(tmpDir, "real.json")
+	_ = os.WriteFile(realTarget, []byte(`{"schema_version":1,"jobs":[]}`), 0o600)
+	symPath := filepath.Join(tmpDir, "link.json")
+	if symErr := os.Symlink(realTarget, symPath); symErr == nil {
+		if _, err := NewFileSearchJobStore(symPath); !errors.Is(err, ErrInvalidStore) {
+			t.Fatalf("P2-1: NewFileSearchJobStore must reject symlink path, got %v", err)
+		}
+		// Existing FileSearchJobStore must also refuse overwriting a path swapped to a symlink.
+		swapPath := filepath.Join(tmpDir, "swap.json")
+		swapStore, err := NewFileSearchJobStore(swapPath)
+		if err != nil {
+			t.Fatalf("init swapStore: %v", err)
+		}
+		_ = os.Symlink(realTarget, swapPath)
+		jSwap, _ := orch.CreateAuthorized(ctx, strictValidInput(), testAudit())
+		if err := swapStore.Create(ctx, jSwap); !errors.Is(err, ErrInvalidStore) {
+			t.Fatalf("P2-1: writeSnapshotAtomic must refuse replacing symlink, got %v", err)
+		}
+	}
+	oversized := filepath.Join(tmpDir, "huge.json")
+	if f, err := os.Create(oversized); err == nil {
+		_ = f.Truncate(maxSnapshotBytes + 1024)
+		_ = f.Close()
+		if _, err := NewFileSearchJobStore(oversized); !errors.Is(err, ErrInvalidStore) {
+			t.Fatalf("P2-1: oversized snapshot must fail closed, got %v", err)
+		}
+	}
+	// State-result invariants in Create, CAS, and persisted JSON.
+	baseQueued, _ := orch.CreateAuthorized(ctx, strictValidInput(), testAudit())
+	badInvariants := []struct {
+		name string
+		edit func(*SearchJob)
+	}{
+		{"invalid-state", func(s *SearchJob) { s.State = "bogus" }},
+		{"updated-before-created", func(s *SearchJob) { s.UpdatedAt = s.CreatedAt.Add(-time.Second) }},
+		{"queued-with-results", func(s *SearchJob) { s.ResultRefs = []ResultReference{{Source: "source-a", Ref: "r1"}} }},
+		{"queued-with-failures", func(s *SearchJob) { s.FailedSources = []SourceFailure{{Source: "source-a", Code: "err"}} }},
+		{"completed-with-failures", func(s *SearchJob) {
+			s.State = JobCompleted
+			s.FailedSources = []SourceFailure{{Source: "source-a", Code: "err"}}
+		}},
+		{"partial-without-failures", func(s *SearchJob) { s.State = JobPartial }},
+		{"failed-with-results", func(s *SearchJob) {
+			s.State = JobFailed
+			s.ResultRefs = []ResultReference{{Source: "source-a", Ref: "r1"}}
+		}},
+		{"foreign-result-source", func(s *SearchJob) {
+			s.State = JobCompleted
+			s.ResultRefs = []ResultReference{{Source: "source-foreign", Ref: "r1"}}
+		}},
+		{"foreign-failed-source", func(s *SearchJob) {
+			s.State = JobPartial
+			s.FailedSources = []SourceFailure{{Source: "source-foreign", Code: "err"}}
+		}},
+	}
+	for _, tc := range badInvariants {
+		cand := cloneJob(baseQueued)
+		tc.edit(&cand)
+		err := validateJobStateInvariants(cand)
+		if !errors.Is(err, ErrIllegalTransition) || strings.Contains(err.Error(), "<nil>") {
+			t.Fatalf("P2-1 (%s): expected clean ErrIllegalTransition, got %v", tc.name, err)
+		}
+	}
+	mem := NewInMemorySearchJobStore()
+	badQueued := cloneJob(baseQueued)
+	badQueued.ResultRefs = []ResultReference{{Source: "source-a", Ref: "r1"}}
+	if err := mem.Create(ctx, badQueued); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("P2-1: Create must reject queued job with ResultRefs, got %v", err)
+	}
+	_ = mem.Create(ctx, baseQueued)
+	badRun := cloneJob(baseQueued)
+	badRun.State = JobRunning
+	badRun.Version = 2
+	badRun.ResultRefs = []ResultReference{{Source: "source-a", Ref: "r1"}}
+	if _, err := mem.CompareAndSwap(ctx, 1, badRun); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("P2-1: CAS must reject running job with ResultRefs, got %v", err)
+	}
+
+	// P2-2: RecoverInterruptedRuns propagates mid-loop store.Get errors and handles backward wall-clock steps.
+	runningStore := NewInMemorySearchJobStore()
+	runCoord, _ := NewSearchJobCoordinator(orch, runningStore)
+	jOrphan, _ := runCoord.Create(ctx, strictValidInput(), testAudit())
+	_, _ = runCoord.Start(ctx, "tenant-a", jOrphan.ID, 1, testAudit())
+	errStore := failingGetStore{InMemorySearchJobStore: runningStore, getErr: ErrInvalidStore}
+	errCoord, _ := NewSearchJobCoordinator(orch, errStore)
+	if _, err := errCoord.RecoverInterruptedRuns(ctx, testAudit()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("P2-2: RecoverInterruptedRuns swallowed mid-loop store.Get error: %v", err)
+	}
+	// Backward wall-clock step across restart recovery must clamp monotonically instead of failing CAS.
+	futureClock := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	pastClock := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	clockVal := futureClock
+	skewOrch, _ := newOrchestrator(backend, func() time.Time { return clockVal }, randomOpaqueID)
+	skewOrch.authorizer = auth
+	skewStore := NewInMemorySearchJobStore()
+	skewCoord, _ := NewSearchJobCoordinator(skewOrch, skewStore)
+	jSkew, err := skewCoord.Create(ctx, strictValidInput(), testAudit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jSkew, err = skewCoord.Start(ctx, "tenant-a", jSkew.ID, 1, testAudit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Step wall clock backwards before restart recovery!
+	clockVal = pastClock
+	restartedSkewCoord, _ := NewSearchJobCoordinator(skewOrch, skewStore)
+	rec, err := restartedSkewCoord.RecoverInterruptedRuns(ctx, AuditContext{ActorRef: "recovery", Rationale: "clock skew recovery"})
+	if err != nil || len(rec) != 1 || rec[0].State != JobFailed || rec[0].UpdatedAt.Before(jSkew.UpdatedAt) {
+		t.Fatalf("P2-2: backward wall-clock step bricked recovery: err=%v rec=%+v", err, rec)
+	}
+	// Cancel with backward wall clock also succeeds monotonically.
+	jSkewCancel, _ := restartedSkewCoord.Create(ctx, strictValidInput(), testAudit())
+	clockVal = pastClock.Add(-time.Hour)
+	if cJob, err := restartedSkewCoord.Cancel(ctx, "tenant-a", jSkewCancel.ID, testAudit()); err != nil || cJob.State != JobCancelled {
+		t.Fatalf("P2-2: backward wall-clock step bricked Cancel: err=%v job=%+v", err, cJob)
+	}
+
+	// P3-2 & P3-3: nil ctx rejected across store/coordinator, and nil *Orchestrator.CreateAuthorized returns ErrOperationUnauthorized.
+	if err := mem.Create(nil, baseQueued); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P3-2: nil ctx Create: %v", err)
+	}
+	if _, err := mem.Get(nil, "tenant-a", baseQueued.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P3-2: nil ctx Get: %v", err)
+	}
+	if _, err := mem.CompareAndSwap(nil, 1, baseQueued); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P3-2: nil ctx CAS: %v", err)
+	}
+	if _, err := mem.ListByTenant(nil, "tenant-a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P3-2: nil ctx ListByTenant: %v", err)
+	}
+	if _, err := mem.ListAll(nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P3-2: nil ctx ListAll: %v", err)
+	}
+	if _, err := coord.Start(nil, "tenant-a", created.ID, 1, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("P3-2: nil ctx coord Start: %v", err)
+	}
+	if _, err := coord.Cancel(nil, "tenant-a", created.ID, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("P3-2: nil ctx coord Cancel: %v", err)
+	}
+	if _, err := coord.Retry(nil, "tenant-a", done.ID, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("P3-2: nil ctx coord Retry: %v", err)
+	}
+	if _, err := coord.RecoverInterruptedRuns(nil, testAudit()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P3-2: nil ctx coord Recover: %v", err)
+	}
+	var nilOrch *Orchestrator
+	if _, err := nilOrch.CreateAuthorized(ctx, strictValidInput(), testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("P3-3: nil Orchestrator.CreateAuthorized must return ErrOperationUnauthorized, got %v", err)
+	}
+}

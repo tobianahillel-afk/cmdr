@@ -440,10 +440,25 @@ func TestAUDIT_H_StrictEnvironmentAndWildcardHardening(t *testing.T) {
 		}
 	}
 
-	// 4. Legacy single-env session (AuthorizedEnvironments == nil) still works under ProjectStrict when Event.EnvironmentRef matches.
-	s, sr, ev := standardOwners()
-	s.scope.AuthorizedEnvironments = nil
-	if w := doRequest(t, newTestHandler(t, s, sr, ev), standardRequest()); w.Code != http.StatusOK {
-		t.Fatalf("legacy single-env session with attributed Event.EnvironmentRef failed: %d %s", w.Code, w.Body.String())
+	// 4. Missing or empty Session.AuthorizedEnvironments (both nil and []string{}) must fail closed with
+	// uniform 404 before consulting downstream search or telemetry owners on both inspect & pivot (AUDIT-H).
+	for _, tc := range []struct {
+		name string
+		envs []string
+	}{
+		{"nil-authorized-envs", nil},
+		{"empty-authorized-envs", []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, sr, ev := standardOwners()
+			s.scope.AuthorizedEnvironments = tc.envs
+			h := newTestHandler(t, s, sr, ev)
+			if w := doRequest(t, h, standardRequest()); w.Code != http.StatusNotFound || sr.calls != 0 || ev.calls != 0 || strings.Contains(w.Body.String(), "192.0.2.4") {
+				t.Fatalf("inspect %s failed open: code=%d search=%d telemetry=%d body=%s", tc.name, w.Code, sr.calls, ev.calls, w.Body.String())
+			}
+			if status, body := pivotRequest(t, h, nil); status != http.StatusNotFound || sr.calls != 0 || ev.calls != 0 || strings.Contains(body, "192.0.2.4") {
+				t.Fatalf("pivot %s failed open: code=%d search=%d telemetry=%d body=%s", tc.name, status, sr.calls, ev.calls, body)
+			}
+		})
 	}
 }
