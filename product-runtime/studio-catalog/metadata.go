@@ -5,15 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 )
 
+const auditRedactedSentinel = "__CMDR_REDACTED__"
+
+var auditSecretKVPattern = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?header|authorization))(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)`)
+
 // scrubAuditText redacts inline secret-like tokens/credentials (auth headers, Bearer/Basic,
-// credential URLs, JWTs, known API/cloud prefixes, quoted/unquoted/prefixed KV pairs) and
-// control characters before storing text in immutable audit trail entries (AUDIT-D).
+// credential URLs, JWTs, known API/cloud prefixes, quoted/unquoted/prefixed KV pairs including
+// passwd and auth_header) and control characters before storing text in immutable audit trail
+// entries (AUDIT-D).
 func scrubAuditText(raw string) string {
 	cleaned := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
@@ -21,11 +27,12 @@ func scrubAuditText(raw string) string {
 		}
 		return r
 	}, raw)
-	cleaned = inlineAuthHeaderPattern.ReplaceAllString(cleaned, "${1}[REDACTED]")
-	cleaned = inlineBearerPattern.ReplaceAllString(cleaned, "Bearer [REDACTED]")
-	cleaned = inlineCredURLPattern.ReplaceAllString(cleaned, "${1}[REDACTED]@")
-	cleaned = inlineTokenPattern.ReplaceAllString(cleaned, "${1}[REDACTED]")
-	cleaned = inlineSecretKVPattern.ReplaceAllString(cleaned, "${1}${2}[REDACTED]")
+	cleaned = inlineAuthHeaderPattern.ReplaceAllString(cleaned, "${1}"+auditRedactedSentinel)
+	cleaned = inlineBearerPattern.ReplaceAllString(cleaned, "Bearer "+auditRedactedSentinel)
+	cleaned = inlineCredURLPattern.ReplaceAllString(cleaned, "${1}"+auditRedactedSentinel+"@")
+	cleaned = inlineTokenPattern.ReplaceAllString(cleaned, "${1}"+auditRedactedSentinel)
+	cleaned = auditSecretKVPattern.ReplaceAllString(cleaned, "${1}${2}"+auditRedactedSentinel)
+	cleaned = strings.ReplaceAll(cleaned, auditRedactedSentinel, "[REDACTED]")
 	return strings.TrimSpace(cleaned)
 }
 

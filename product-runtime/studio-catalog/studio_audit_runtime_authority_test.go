@@ -570,8 +570,11 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 			secret string
 		}{
 			{"quoted_password", `password="supersecretvalue1"`, "supersecretvalue1"},
+			{"passwd_kv", `passwd=supersecretpasswd1`, "supersecretpasswd1"},
+			{"auth_header_kv", `auth_header=mysecretauthhdr99`, "mysecretauthhdr99"},
 			{"single_quoted_token", `token='mysecrettoken99'`, "mysecrettoken99"},
 			{"json_api_key", `{"api_key": "topsecretjsonkey"}`, "topsecretjsonkey"},
+			{"api_key_sk_token", `api_key=sk-1234567890abcdef`, "sk-1234567890abcdef"},
 			{"prefixed_db_password", `db_password=myDbPass1234`, "myDbPass1234"},
 			{"prefixed_jwt_token", `jwt_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123456`, "eyJhbGciOiJIUzI1NiJ9"},
 			{"basic_auth_header", `Authorization: Basic dXNlcjpwYXNzMTIz`, "dXNlcjpwYXNzMTIz"},
@@ -583,6 +586,9 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 			out := scrubAuditText(tc.input)
 			if strings.Contains(out, tc.secret) {
 				t.Errorf("scrubAuditText(%s) leaked secret %q in %q", tc.name, tc.secret, out)
+			}
+			if !strings.Contains(out, "[REDACTED]") || strings.Contains(out, "[REDACTED]]") {
+				t.Errorf("scrubAuditText(%s) produced malformed redaction marker: %q", tc.name, out)
 			}
 		}
 
