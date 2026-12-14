@@ -293,17 +293,18 @@ func validatePilotFixtures(contract PilotExecutableContract, fixtures PilotFixtu
 		if fixture.Expected.State == "permission-denied" || fixture.Expected.State == "expired" ||
 			fixture.Expected.State == "source-missing" {
 			if fixture.Expected.TenantRef != "" || fixture.Expected.EnvironmentRef != "" ||
+				fixture.Expected.ReturnOrigin != "" ||
 				fixture.Expected.ProtectedRefsVisible || !fixture.Expected.TraceMinimalOnly {
-				return fmt.Errorf("fixture %s leaks protected refs for state %s", fixture.ID, fixture.Expected.State)
+				return fmt.Errorf("fixture %s leaks protected refs or return origin for state %s", fixture.ID, fixture.Expected.State)
 			}
 		}
 		if fixture.Input.SourceTenantRef != fixture.Input.DestinationTenantRef && fixture.Input.SourceTenantRef != "" &&
-			fixture.Expected.EnvironmentRef != "" {
-			return fmt.Errorf("fixture %s preserves environment across tenant change", fixture.ID)
+			(fixture.Expected.EnvironmentRef != "" || fixture.Expected.ReturnOrigin != "") {
+			return fmt.Errorf("fixture %s preserves environment or return origin across tenant change", fixture.ID)
 		}
 		if fixture.Input.EnvironmentRef != "" && fixture.Input.EnvironmentTenantRef != fixture.Input.DestinationTenantRef &&
-			fixture.Expected.EnvironmentRef != "" {
-			return fmt.Errorf("fixture %s preserves cross-tenant environment", fixture.ID)
+			(fixture.Expected.EnvironmentRef != "" || fixture.Expected.ReturnOrigin != "") {
+			return fmt.Errorf("fixture %s preserves cross-tenant environment or return origin", fixture.ID)
 		}
 	}
 	for id, present := range required {

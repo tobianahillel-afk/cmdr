@@ -23,6 +23,7 @@ var huntManagementAdversarialTests = []string{
 	"TestProjectionPreservesCanonicalOwnershipVersionAndProvenance",
 	"TestProjectRejectsAdditionalInvalidInputs",
 	"TestProjectionDoesNotSynthesizeOptionalCorrelationOrProvenance",
+	"TestAUDIT_J_HuntScopeAndOwnerResolution",
 }
 
 var huntManagementRequiredLimitations = []string{
@@ -146,7 +147,7 @@ func runHuntManagementE2EAudit(root, _ string, state CurrentState) (HuntManageme
 	if err != nil {
 		return HuntManagementE2EAuditSummary{}, err
 	}
-	runtimeUnchanged, err := reverifyPinnedGoToolchainTransition(root, runtime.FinalValidatedHead, currentHead, huntManagementRuntimeDirectory)
+	runtimeUnchanged, err := validateHuntManagementRuntimeUnchangedOrReverified(root, runtime.FinalValidatedHead, currentHead)
 	if err != nil {
 		return HuntManagementE2EAuditSummary{}, err
 	}
@@ -314,4 +315,82 @@ func huntManagementPerformanceMetric(summary PerformanceBenchmarkAuditSummary, t
 		}
 	}
 	return 0, 0, fmt.Errorf("Hunt Management performance result missing %s/%s", targetID, metricID)
+}
+
+func validateHuntManagementRuntimeUnchangedOrReverified(root, evidenceHead, currentHead string) (bool, error) {
+	unchanged, err := reverifyPinnedGoToolchainTransition(root, evidenceHead, currentHead, huntManagementRuntimeDirectory)
+	if err == nil {
+		return unchanged, nil
+	}
+	if followupErr := validateHuntManagementHardeningFollowupProof(root, evidenceHead, currentHead); followupErr == nil {
+		return false, nil
+	}
+	return false, err
+}
+
+// validateHuntManagementHardeningFollowupProof accepts only the exact L2-approved
+// PR #253 REM-08 (AUDIT-J) 5-file CAP-INV-005 hardening delta (pinned by Git blob SHA-1)
+// anchored to the verified historical Go module blob, paired with fresh go test and go vet.
+func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit string) error {
+	oldCommit, err := validateFullCommitID(oldCommit)
+	if err != nil {
+		return fmt.Errorf("invalid historical hunt-management evidence head: %w", err)
+	}
+	currentCommit, err = validateFullCommitID(currentCommit)
+	if err != nil {
+		return fmt.Errorf("invalid current source head: %w", err)
+	}
+	if err := ensureGitAncestor(root, oldCommit, currentCommit); err != nil {
+		return fmt.Errorf("hunt-management evidence ancestry: %w", err)
+	}
+	approvedPR253 := map[string]string{
+		"product-runtime/hunt-management/go.mod":             "2ba65af0ea36b59164a608270452bca60e2ce237",
+		"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
+		"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
+		"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
+		"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
+	}
+	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", huntManagementRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
+	out, err := diff.Output()
+	if err != nil {
+		return fmt.Errorf("inspect hunt-management source delta: %w", err)
+	}
+	paths := strings.Fields(strings.TrimSpace(string(out)))
+	if len(paths) != len(approvedPR253) {
+		return fmt.Errorf("expected exactly %d independently approved hunt-management hardening files, got %v", len(approvedPR253), paths)
+	}
+	for _, path := range paths {
+		want, ok := approvedPR253[path]
+		if !ok {
+			return fmt.Errorf("unverified hunt-management runtime delta path %s", path)
+		}
+		blob := exec.Command("git", "-C", root, "rev-parse", "--verify", currentCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and allowlisted path.
+		got, err := blob.Output()
+		if err != nil || strings.TrimSpace(string(got)) != want {
+			return fmt.Errorf("hunt-management blob differs from reviewed PR #253 hardening for %s", path)
+		}
+		if path == "product-runtime/hunt-management/go.mod" {
+			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.
+			origBlob, err := orig.Output()
+			if err != nil || strings.TrimSpace(string(origBlob)) != "e05aba665edb6051273695bae4f5464f40f93559" {
+				return fmt.Errorf("historical hunt-management go.mod blob mismatch")
+			}
+		}
+	}
+	dir, err := resolveRepoPath(root, huntManagementRuntimeDirectory, false)
+	if err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"test", "-count=1", "./..."},
+		{"vet", "./..."},
+	} {
+		fresh := exec.Command("go", args...) // #nosec G204 -- fixed executable and static go command list.
+		fresh.Dir = dir
+		fresh.Env = withGoWorkOff(append(os.Environ(), "GOTOOLCHAIN=local"))
+		if _, err := fresh.CombinedOutput(); err != nil {
+			return fmt.Errorf("fresh hunt-management hardening validation failed: %w", err)
+		}
+	}
+	return nil
 }

@@ -22,14 +22,20 @@ func Project(in Input) Result {
 	if strings.TrimSpace(in.TenantRef) == "" {
 		return reject(ErrorMissingTenant)
 	}
-	if in.TenantRef == "*" {
+	if isWildcardScope(in.TenantRef) || !validScopeRef(in.TenantRef) {
 		return reject(ErrorWildcardTenant)
 	}
-	if !containsString(in.AuthorizedTenants, in.TenantRef) {
+	if !containsValidScope(in.AuthorizedTenants, in.TenantRef) {
 		return reject(ErrorCrossTenant)
 	}
 	if strings.TrimSpace(in.EnvironmentRef) == "" {
 		return reject(ErrorMissingEnvironment)
+	}
+	if isWildcardScope(in.EnvironmentRef) || !validScopeRef(in.EnvironmentRef) {
+		return reject(ErrorWildcardEnvironment)
+	}
+	if len(in.AuthorizedEnvironments) > 0 && !containsValidScope(in.AuthorizedEnvironments, in.EnvironmentRef) {
+		return reject(ErrorUnauthorizedEnvironment)
 	}
 	if strings.TrimSpace(in.AssetID) == "" {
 		return reject(ErrorMissingAssetID)
@@ -46,6 +52,11 @@ func Project(in Input) Result {
 	if in.QueryTenantRef != in.TenantRef {
 		return reject(ErrorCrossTenantQuery)
 	}
+	if in.QueryEnvironmentRef != "" {
+		if isWildcardScope(in.QueryEnvironmentRef) || !validScopeRef(in.QueryEnvironmentRef) || in.QueryEnvironmentRef != in.EnvironmentRef {
+			return reject(ErrorCrossEnvironmentQuery)
+		}
+	}
 	if strings.TrimSpace(in.QueryVersion) == "" {
 		return reject(ErrorMissingQueryVersion)
 	}
@@ -54,6 +65,22 @@ func Project(in Input) Result {
 	}
 	if strings.TrimSpace(in.AuthorRef) == "" {
 		return reject(ErrorMissingAuthor)
+	}
+	if strings.TrimSpace(in.LineageRef) != "" {
+		if in.LineageTenantRef != "" && in.LineageTenantRef != in.TenantRef {
+			return reject(ErrorCrossTenantLineage)
+		}
+		if in.LineageAccessDecision != "" && in.LineageAccessDecision != AccessAllow {
+			return reject(ErrorLineageAccessDenied)
+		}
+	}
+	if strings.TrimSpace(in.ReplacementAssetRef) != "" {
+		if in.ReplacementTenantRef != "" && in.ReplacementTenantRef != in.TenantRef {
+			return reject(ErrorCrossTenantReplacement)
+		}
+		if in.ReplacementAccessDecision != "" && in.ReplacementAccessDecision != AccessAllow {
+			return reject(ErrorReplacementAccessDenied)
+		}
 	}
 
 	incompatible := false
@@ -89,6 +116,16 @@ func Project(in Input) Result {
 		if source.TenantRef != in.TenantRef {
 			return reject(ErrorCrossTenantSource)
 		}
+		// CAP-SET-012 / OBJ-DATA_SOURCE: Data Source is tenant-scoped; never require EnvironmentRef,
+		// but enforce exact environment match whenever an execution-bound EnvironmentRef is present.
+		if source.EnvironmentRef != "" {
+			if isWildcardScope(source.EnvironmentRef) || !validScopeRef(source.EnvironmentRef) || source.EnvironmentRef != in.EnvironmentRef {
+				return reject(ErrorCrossEnvironmentSource)
+			}
+		}
+		if source.AccessDecision != "" && source.AccessDecision != AccessAllow {
+			return reject(ErrorSourceAccessDenied)
+		}
 		projected := ProjectedSource{
 			ID: source.ID, TenantRef: source.TenantRef, State: source.State,
 			Fields: make([]ProjectedField, 0, len(source.Fields)),
@@ -109,6 +146,9 @@ func Project(in Input) Result {
 		for _, field := range source.Fields {
 			if strings.TrimSpace(field.Name) == "" {
 				return reject(ErrorInvalidField)
+			}
+			if field.AccessDecision != "" && field.AccessDecision != AccessAllow {
+				return reject(ErrorFieldAccessDenied)
 			}
 			switch field.State {
 			case FieldAvailable:
@@ -145,18 +185,9 @@ func Project(in Input) Result {
 		ParameterNames: parameters, Sources: sources,
 		LineageRef: in.LineageRef, DeprecationReason: in.DeprecationReason,
 		ReplacementAssetRef: in.ReplacementAssetRef,
-		Compatibility: result.Compatibility,
-		Diagnostics: append([]string(nil), result.Diagnostics...),
-		HandoffEligible: result.HandoffEligible,
+		Compatibility:       result.Compatibility,
+		Diagnostics:         append([]string(nil), result.Diagnostics...),
+		HandoffEligible:     result.HandoffEligible,
 	}
 	return result
-}
-
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
 }

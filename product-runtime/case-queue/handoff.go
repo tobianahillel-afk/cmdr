@@ -48,6 +48,7 @@ type WorkspaceHandoff struct {
 	EnvironmentRef string `json:"environment_ref"`
 	CaseUpdatedAt  string `json:"case_updated_at"`
 	ReturnToken    string `json:"return_token"`
+	Authoritative  bool   `json:"authoritative,omitempty"`
 }
 
 type HandoffResult struct {
@@ -58,7 +59,7 @@ type HandoffResult struct {
 }
 
 type returnEnvelope struct {
-	Version int `json:"version"`
+	Version int         `json:"version"`
 	State   ReturnState `json:"state"`
 }
 
@@ -152,7 +153,8 @@ func OpenCaseWorkspace(in Input, selectedCaseID string, scroll int, origin strin
 	return HandoffResult{Allowed: true, AuditRequired: true, Handoff: &WorkspaceHandoff{
 		ScreenID: CaseWorkspaceScreen, CaseID: row.Case.ID, TenantRef: in.TenantRef,
 		EnvironmentRef: in.EnvironmentRef, CaseUpdatedAt: row.Case.UpdatedAt,
-		ReturnToken: base64.RawURLEncoding.EncodeToString(payload),
+		ReturnToken:   base64.RawURLEncoding.EncodeToString(payload),
+		Authoritative: projection.Projection.Authoritative,
 	}}
 }
 
@@ -178,8 +180,9 @@ func RestoreCaseQueue(token string, current Input) (ReturnState, ErrorCode) {
 	}
 	state := envelope.State
 	if envelope.Version != returnTokenVersion || !validOrigin(state.Origin) ||
-		state.TenantRef == "" || state.TenantRef == "*" ||
-		state.TenantRef != current.TenantRef || state.EnvironmentRef == "" ||
+		state.TenantRef == "" || isWildcardScope(state.TenantRef) || !validScopeRef(state.TenantRef) ||
+		state.TenantRef != current.TenantRef ||
+		state.EnvironmentRef == "" || isWildcardScope(state.EnvironmentRef) || !validScopeRef(state.EnvironmentRef) ||
 		state.EnvironmentRef != current.EnvironmentRef ||
 		state.SelectedCaseID == "" || !safeSearch(state.SearchQuery) ||
 		state.ScrollOffset < 0 || state.ScrollOffset > maxReturnScroll {

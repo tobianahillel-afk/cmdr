@@ -29,6 +29,7 @@ var savedQueryAssetsAdversarialTests = []string{
 	"TestBuildExecutionHandoffRejectsScopeMismatch",
 	"TestBuildExecutionHandoffRejectsUnknownAndDuplicateParameterBindings",
 	"TestExecutionHandoffDraftContainsNoSearchJobIdentityOrState",
+	"TestAUDIT_J_SavedQueryAssetsScopeAndOwnerResolution",
 }
 
 var savedQueryAssetsRequiredLimitations = []string{
@@ -210,7 +211,7 @@ func runSavedQueryAssetsE2EAudit(root, _ string, state CurrentState) (SavedQuery
 	if err != nil {
 		return SavedQueryAssetsE2EAuditSummary{}, err
 	}
-	runtimeUnchanged, err := reverifyPinnedGoToolchainTransition(root, handoffProgress.FinalValidatedHead, currentHead, savedQueryAssetsRuntimeDirectory)
+	runtimeUnchanged, err := validateSavedQueryAssetsRuntimeUnchangedOrReverified(root, handoffProgress.FinalValidatedHead, currentHead)
 	if err != nil {
 		return SavedQueryAssetsE2EAuditSummary{}, err
 	}
@@ -443,4 +444,83 @@ func savedQueryAssetsPerformanceMetric(summary PerformanceBenchmarkAuditSummary,
 		}
 	}
 	return 0, 0, fmt.Errorf("Saved Query Assets performance result missing %s/%s", targetID, metricID)
+}
+
+func validateSavedQueryAssetsRuntimeUnchangedOrReverified(root, evidenceHead, currentHead string) (bool, error) {
+	unchanged, err := reverifyPinnedGoToolchainTransition(root, evidenceHead, currentHead, savedQueryAssetsRuntimeDirectory)
+	if err == nil {
+		return unchanged, nil
+	}
+	if followupErr := validateSavedQueryAssetsHardeningFollowupProof(root, evidenceHead, currentHead); followupErr == nil {
+		return false, nil
+	}
+	return false, err
+}
+
+// validateSavedQueryAssetsHardeningFollowupProof accepts only the exact L2-approved
+// PR #253 REM-08 (AUDIT-J) 6-file CAP-INV-006 hardening delta (pinned by Git blob SHA-1)
+// anchored to the verified historical Go module blob, paired with fresh go test and go vet.
+func validateSavedQueryAssetsHardeningFollowupProof(root, oldCommit, currentCommit string) error {
+	oldCommit, err := validateFullCommitID(oldCommit)
+	if err != nil {
+		return fmt.Errorf("invalid historical saved-query-assets evidence head: %w", err)
+	}
+	currentCommit, err = validateFullCommitID(currentCommit)
+	if err != nil {
+		return fmt.Errorf("invalid current source head: %w", err)
+	}
+	if err := ensureGitAncestor(root, oldCommit, currentCommit); err != nil {
+		return fmt.Errorf("saved-query-assets evidence ancestry: %w", err)
+	}
+	approvedPR253 := map[string]string{
+		"product-runtime/saved-query-assets/go.mod":             "7392be13a7ada8586f66d1b2b5f75810c52fcb84",
+		"product-runtime/saved-query-assets/handoff.go":         "e773f6b31be8cb1af6f3fa3373dae5341b26f3c0",
+		"product-runtime/saved-query-assets/projection.go":      "c0c955c6b286a005584e220d5df3db9716dcc265",
+		"product-runtime/saved-query-assets/scope_auth.go":      "f7197ef64b62fd5c55cd536c58ad7d70fa7b1965",
+		"product-runtime/saved-query-assets/scope_auth_test.go": "e2e4d777f7d3150194b21d5f02ece2db70c64429",
+		"product-runtime/saved-query-assets/types.go":           "ffc1dc9ced4d62b430e57fe5f8d1cd75ab5a600e",
+	}
+	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", savedQueryAssetsRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
+	out, err := diff.Output()
+	if err != nil {
+		return fmt.Errorf("inspect saved-query-assets source delta: %w", err)
+	}
+	paths := strings.Fields(strings.TrimSpace(string(out)))
+	if len(paths) != len(approvedPR253) {
+		return fmt.Errorf("expected exactly %d independently approved saved-query-assets hardening files, got %v", len(approvedPR253), paths)
+	}
+	for _, path := range paths {
+		want, ok := approvedPR253[path]
+		if !ok {
+			return fmt.Errorf("unverified saved-query-assets runtime delta path %s", path)
+		}
+		blob := exec.Command("git", "-C", root, "rev-parse", "--verify", currentCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and allowlisted path.
+		got, err := blob.Output()
+		if err != nil || strings.TrimSpace(string(got)) != want {
+			return fmt.Errorf("saved-query-assets blob differs from reviewed PR #253 hardening for %s", path)
+		}
+		if path == "product-runtime/saved-query-assets/go.mod" {
+			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.
+			origBlob, err := orig.Output()
+			if err != nil || strings.TrimSpace(string(origBlob)) != "6c1ebc18e40d413a998916d42194cc0230d33a1a" {
+				return fmt.Errorf("historical saved-query-assets go.mod blob mismatch")
+			}
+		}
+	}
+	dir, err := resolveRepoPath(root, savedQueryAssetsRuntimeDirectory, false)
+	if err != nil {
+		return err
+	}
+	for _, args := range [][]string{
+		{"test", "-count=1", "./..."},
+		{"vet", "./..."},
+	} {
+		fresh := exec.Command("go", args...) // #nosec G204 -- fixed executable and static go command list.
+		fresh.Dir = dir
+		fresh.Env = withGoWorkOff(append(os.Environ(), "GOTOOLCHAIN=local"))
+		if _, err := fresh.CombinedOutput(); err != nil {
+			return fmt.Errorf("fresh saved-query-assets hardening validation failed: %w", err)
+		}
+	}
+	return nil
 }

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for REM-06/REM-07 (AUDIT-H strict Event Search/Inspection consumer wiring + AUDIT-I authoritative SearchJobCoordinator & durable FileSearchJobStore); anchored at main 28ce4d51 (PR #251).",
-  "source_commit": "28ce4d510bc641de9736ae7b9e6bcaf7b3732dfb",
-  "watched_tree_digest": "sha256:cc1da9096433926d8c64f791cd5049eaf46ecf830a3bb2853de55243098c01cb",
-  "global_coverage_percent": 92.21935786266698,
+  "reason": "Measured runtime security evidence for REM-08/REM-10 (AUDIT-J canonical linked-object scoping & server-side owner resolution across Investigate + AUDIT-L context-envelope canonical route & ReturnOrigin hardening); anchored at main 2443e61b (PR #252).",
+  "source_commit": "2443e61b427bd54f899473b2a2789cccb7ac1ea9",
+  "watched_tree_digest": "sha256:d816e7e5adcb4e98db35c52284536c4cf49a24a420757d14ac32d8d550bf62bd",
+  "global_coverage_percent": 92.4217707251965,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

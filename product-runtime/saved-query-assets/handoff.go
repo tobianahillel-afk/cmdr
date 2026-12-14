@@ -20,8 +20,13 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		return reject(ErrorHandoffIneligible)
 	}
 	if strings.TrimSpace(in.TenantRef) == "" || strings.TrimSpace(in.EnvironmentRef) == "" ||
+		isWildcardScope(in.TenantRef) || !validScopeRef(in.TenantRef) ||
+		isWildcardScope(in.EnvironmentRef) || !validScopeRef(in.EnvironmentRef) ||
+		(len(in.AuthorizedEnvironments) > 0 && !containsValidScope(in.AuthorizedEnvironments, in.EnvironmentRef)) ||
 		in.TenantRef != projection.TenantRef || in.EnvironmentRef != projection.EnvironmentRef ||
 		projection.QueryTenantRef != projection.TenantRef ||
+		strings.TrimSpace(projection.AssetID) == "" ||
+		(projection.AssetKind != AssetSavedSearch && projection.AssetKind != AssetQueryAsset) ||
 		strings.TrimSpace(projection.QueryRef) == "" || strings.TrimSpace(projection.QueryVersion) == "" {
 		return reject(ErrorHandoffScopeMismatch)
 	}
@@ -55,6 +60,9 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		})
 	}
 
+	if len(projection.Sources) == 0 {
+		return reject(ErrorHandoffIneligible)
+	}
 	sources := make([]HandoffSourceContext, 0, len(projection.Sources))
 	for _, source := range projection.Sources {
 		if strings.TrimSpace(source.ID) == "" || source.TenantRef != projection.TenantRef {
@@ -87,6 +95,7 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		SourceReevaluationRequired:     true,
 		PermissionReevaluationRequired: true,
 		OriginalAssetImmutable:         true,
+		Authoritative:                  false,
 	}
 	return result
 }

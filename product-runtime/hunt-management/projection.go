@@ -19,14 +19,20 @@ func Project(in Input) Result {
 	if strings.TrimSpace(in.TenantRef) == "" {
 		return reject(ErrorMissingTenant)
 	}
-	if in.TenantRef == "*" {
+	if isWildcardScope(in.TenantRef) || !validScopeRef(in.TenantRef) {
 		return reject(ErrorWildcardTenant)
 	}
-	if !containsString(in.AuthorizedTenants, in.TenantRef) {
+	if !containsValidScope(in.AuthorizedTenants, in.TenantRef) {
 		return reject(ErrorCrossTenant)
 	}
 	if strings.TrimSpace(in.EnvironmentRef) == "" {
 		return reject(ErrorMissingEnvironment)
+	}
+	if isWildcardScope(in.EnvironmentRef) || !validScopeRef(in.EnvironmentRef) {
+		return reject(ErrorWildcardEnvironment)
+	}
+	if len(in.AuthorizedEnvironments) > 0 && !containsValidScope(in.AuthorizedEnvironments, in.EnvironmentRef) {
+		return reject(ErrorUnauthorizedEnvironment)
 	}
 	if strings.TrimSpace(in.Question) == "" {
 		return reject(ErrorMissingQuestion)
@@ -62,6 +68,11 @@ func Project(in Input) Result {
 		if ref.TenantRef != in.TenantRef {
 			return reject(ErrorCrossTenantReference)
 		}
+		if ref.EnvironmentRef != "" {
+			if isWildcardScope(ref.EnvironmentRef) || !validScopeRef(ref.EnvironmentRef) || ref.EnvironmentRef != in.EnvironmentRef {
+				return reject(ErrorCrossEnvironmentReference)
+			}
+		}
 		if ref.AccessDecision != AccessAllow {
 			return reject(ErrorReferenceAccessDenied)
 		}
@@ -76,8 +87,8 @@ func Project(in Input) Result {
 			visibleQueries[ref.ID] = true
 		}
 		projected = append(projected, ProjectedReference{
-			Kind: ref.Kind, ID: ref.ID, TenantRef: ref.TenantRef, QueryRef: ref.QueryRef,
-			State: ref.State, CanonicalOwner: owner, Version: ref.Version, ProvenanceRef: ref.ProvenanceRef,
+			Kind: ref.Kind, ID: ref.ID, TenantRef: ref.TenantRef, EnvironmentRef: ref.EnvironmentRef,
+			QueryRef: ref.QueryRef, State: ref.State, CanonicalOwner: owner, Version: ref.Version, ProvenanceRef: ref.ProvenanceRef,
 		})
 	}
 	for _, ref := range projected {
@@ -93,7 +104,7 @@ func Project(in Input) Result {
 		TenantRef: in.TenantRef, EnvironmentRef: in.EnvironmentRef,
 		Question: in.Question, Scope: in.Scope,
 		TimeRange: TimeRange{Start: in.TimeStart, End: in.TimeEnd},
-		OwnerRef: in.OwnerRef, ContributorRefs: contributors,
+		OwnerRef:  in.OwnerRef, ContributorRefs: contributors,
 		References: projected, Limitations: limitations,
 		Complete: len(limitations) == 0, CorrelationID: in.CorrelationID,
 	}
@@ -111,13 +122,4 @@ func canonicalOwner(kind ReferenceKind) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
 }

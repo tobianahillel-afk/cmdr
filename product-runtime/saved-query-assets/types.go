@@ -4,34 +4,46 @@ package savedqueryassets
 type ErrorCode string
 
 const (
-	ErrorNone                        ErrorCode = ""
-	ErrorMutationOpenDecision        ErrorCode = "mutation-open-decision"
-	ErrorSearchJobExecutionForbidden ErrorCode = "search-job-execution-forbidden"
-	ErrorMissingTenant               ErrorCode = "missing-tenant"
-	ErrorWildcardTenant              ErrorCode = "wildcard-tenant"
-	ErrorCrossTenant                 ErrorCode = "cross-tenant"
-	ErrorMissingEnvironment          ErrorCode = "missing-environment"
-	ErrorMissingAssetID              ErrorCode = "missing-asset-id"
-	ErrorInvalidAssetKind            ErrorCode = "invalid-asset-kind"
-	ErrorAssetAccessDenied           ErrorCode = "asset-access-denied"
-	ErrorMissingQueryRef             ErrorCode = "missing-query-ref"
-	ErrorCrossTenantQuery            ErrorCode = "cross-tenant-query"
-	ErrorMissingQueryVersion         ErrorCode = "missing-query-version"
-	ErrorQueryAccessDenied           ErrorCode = "query-access-denied"
-	ErrorMissingAuthor               ErrorCode = "missing-author"
-	ErrorInvalidValidationState      ErrorCode = "invalid-validation-state"
-	ErrorInvalidParameter            ErrorCode = "invalid-parameter"
-	ErrorMissingSourcePrerequisites  ErrorCode = "missing-source-prerequisites"
-	ErrorInvalidSource               ErrorCode = "invalid-source"
-	ErrorCrossTenantSource           ErrorCode = "cross-tenant-source"
-	ErrorInvalidSourceState          ErrorCode = "invalid-source-state"
-	ErrorInvalidField                ErrorCode = "invalid-field"
-	ErrorInvalidFieldState           ErrorCode = "invalid-field-state"
+	ErrorNone                         ErrorCode = ""
+	ErrorMutationOpenDecision         ErrorCode = "mutation-open-decision"
+	ErrorSearchJobExecutionForbidden  ErrorCode = "search-job-execution-forbidden"
+	ErrorMissingTenant                ErrorCode = "missing-tenant"
+	ErrorWildcardTenant               ErrorCode = "wildcard-tenant"
+	ErrorCrossTenant                  ErrorCode = "cross-tenant"
+	ErrorMissingEnvironment           ErrorCode = "missing-environment"
+	ErrorWildcardEnvironment          ErrorCode = "wildcard-environment"
+	ErrorUnauthorizedEnvironment      ErrorCode = "unauthorized-environment"
+	ErrorMissingAssetID               ErrorCode = "missing-asset-id"
+	ErrorInvalidAssetKind             ErrorCode = "invalid-asset-kind"
+	ErrorAssetAccessDenied            ErrorCode = "asset-access-denied"
+	ErrorMissingQueryRef              ErrorCode = "missing-query-ref"
+	ErrorCrossTenantQuery             ErrorCode = "cross-tenant-query"
+	ErrorCrossEnvironmentQuery        ErrorCode = "cross-environment-query"
+	ErrorMissingQueryVersion          ErrorCode = "missing-query-version"
+	ErrorQueryAccessDenied            ErrorCode = "query-access-denied"
+	ErrorMissingAuthor                ErrorCode = "missing-author"
+	ErrorInvalidValidationState       ErrorCode = "invalid-validation-state"
+	ErrorInvalidParameter             ErrorCode = "invalid-parameter"
+	ErrorMissingSourcePrerequisites   ErrorCode = "missing-source-prerequisites"
+	ErrorInvalidSource                ErrorCode = "invalid-source"
+	ErrorCrossTenantSource            ErrorCode = "cross-tenant-source"
+	ErrorCrossEnvironmentSource       ErrorCode = "cross-environment-source"
+	ErrorSourceAccessDenied           ErrorCode = "source-access-denied"
+	ErrorInvalidSourceState           ErrorCode = "invalid-source-state"
+	ErrorInvalidField                 ErrorCode = "invalid-field"
+	ErrorFieldAccessDenied            ErrorCode = "field-access-denied"
+	ErrorInvalidFieldState            ErrorCode = "invalid-field-state"
+	ErrorCrossTenantLineage           ErrorCode = "cross-tenant-lineage"
+	ErrorLineageAccessDenied          ErrorCode = "lineage-access-denied"
+	ErrorCrossTenantReplacement       ErrorCode = "cross-tenant-replacement"
+	ErrorReplacementAccessDenied      ErrorCode = "replacement-access-denied"
+	ErrorOwnerResolverRequired        ErrorCode = "owner-resolver-required"
+	ErrorOwnerResolutionFailed        ErrorCode = "owner-resolution-failed"
 	ErrorHandoffProjectionUnavailable ErrorCode = "handoff-projection-unavailable"
-	ErrorHandoffIneligible             ErrorCode = "handoff-ineligible"
-	ErrorHandoffScopeMismatch          ErrorCode = "handoff-scope-mismatch"
-	ErrorHandoffUnknownParameter       ErrorCode = "handoff-unknown-parameter"
-	ErrorHandoffDuplicateParameter     ErrorCode = "handoff-duplicate-parameter"
+	ErrorHandoffIneligible            ErrorCode = "handoff-ineligible"
+	ErrorHandoffScopeMismatch         ErrorCode = "handoff-scope-mismatch"
+	ErrorHandoffUnknownParameter      ErrorCode = "handoff-unknown-parameter"
+	ErrorHandoffDuplicateParameter    ErrorCode = "handoff-duplicate-parameter"
 )
 
 type AssetKind string
@@ -74,37 +86,46 @@ const (
 )
 
 type Field struct {
-	Name  string     `json:"name"`
-	State FieldState `json:"state"`
+	Name           string         `json:"name"`
+	State          FieldState     `json:"state"`
+	AccessDecision AccessDecision `json:"access_decision,omitempty"`
 }
 
 type Source struct {
-	ID        string      `json:"id"`
-	TenantRef string      `json:"tenant_ref"`
-	State     SourceState `json:"state"`
-	Fields    []Field     `json:"fields"`
+	ID             string         `json:"id"`
+	TenantRef      string         `json:"tenant_ref"`
+	EnvironmentRef string         `json:"environment_ref,omitempty"`
+	AccessDecision AccessDecision `json:"access_decision,omitempty"`
+	State          SourceState    `json:"state"`
+	Fields         []Field        `json:"fields"`
 }
 
 type Input struct {
-	TenantRef                   string         `json:"tenant_ref"`
-	AuthorizedTenants           []string       `json:"authorized_tenants"`
-	EnvironmentRef              string         `json:"environment_ref"`
-	AssetID                     string         `json:"asset_id"`
-	AssetKind                   AssetKind      `json:"asset_kind"`
-	AssetAccessDecision         AccessDecision `json:"asset_access_decision"`
-	QueryRef                    string         `json:"query_ref"`
-	QueryTenantRef              string         `json:"query_tenant_ref"`
-	QueryVersion                string         `json:"query_version"`
-	QueryAccessDecision         AccessDecision `json:"query_access_decision"`
-	AuthorRef                   string         `json:"author_ref"`
+	TenantRef                   string          `json:"tenant_ref"`
+	AuthorizedTenants           []string        `json:"authorized_tenants"`
+	EnvironmentRef              string          `json:"environment_ref"`
+	AuthorizedEnvironments      []string        `json:"authorized_environments,omitempty"`
+	AssetID                     string          `json:"asset_id"`
+	AssetKind                   AssetKind       `json:"asset_kind"`
+	AssetAccessDecision         AccessDecision  `json:"asset_access_decision"`
+	QueryRef                    string          `json:"query_ref"`
+	QueryTenantRef              string          `json:"query_tenant_ref"`
+	QueryEnvironmentRef         string          `json:"query_environment_ref,omitempty"`
+	QueryVersion                string          `json:"query_version"`
+	QueryAccessDecision         AccessDecision  `json:"query_access_decision"`
+	AuthorRef                   string          `json:"author_ref"`
 	ValidationState             ValidationState `json:"validation_state"`
-	ParameterNames              []string       `json:"parameter_names"`
-	Sources                     []Source       `json:"sources"`
-	LineageRef                  string         `json:"lineage_ref"`
-	DeprecationReason           string         `json:"deprecation_reason"`
-	ReplacementAssetRef         string         `json:"replacement_asset_ref"`
-	MutationRequested           string         `json:"mutation_requested"`
-	SearchJobExecutionRequested bool           `json:"search_job_execution_requested"`
+	ParameterNames              []string        `json:"parameter_names"`
+	Sources                     []Source        `json:"sources"`
+	LineageRef                  string          `json:"lineage_ref"`
+	LineageTenantRef            string          `json:"lineage_tenant_ref,omitempty"`
+	LineageAccessDecision       AccessDecision  `json:"lineage_access_decision,omitempty"`
+	DeprecationReason           string          `json:"deprecation_reason"`
+	ReplacementAssetRef         string          `json:"replacement_asset_ref"`
+	ReplacementTenantRef        string          `json:"replacement_tenant_ref,omitempty"`
+	ReplacementAccessDecision   AccessDecision  `json:"replacement_access_decision,omitempty"`
+	MutationRequested           string          `json:"mutation_requested"`
+	SearchJobExecutionRequested bool            `json:"search_job_execution_requested"`
 }
 
 type ProjectedField struct {
@@ -137,6 +158,7 @@ type Projection struct {
 	Compatibility       string
 	Diagnostics         []string
 	HandoffEligible     bool
+	Authoritative       bool
 }
 
 type Result struct {
@@ -170,9 +192,10 @@ type ReturnContextToken struct {
 }
 
 type HandoffInput struct {
-	TenantRef       string
-	EnvironmentRef  string
-	ParameterValues []ParameterValue
+	TenantRef              string
+	EnvironmentRef         string
+	AuthorizedEnvironments []string
+	ParameterValues        []ParameterValue
 }
 
 type ExecutionHandoffDraft struct {
@@ -188,6 +211,7 @@ type ExecutionHandoffDraft struct {
 	SourceReevaluationRequired     bool
 	PermissionReevaluationRequired bool
 	OriginalAssetImmutable         bool
+	Authoritative                  bool
 }
 
 type HandoffResult struct {

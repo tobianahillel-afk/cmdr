@@ -54,7 +54,7 @@ func TestProjectRejectsInvalidTenantReferences(t *testing.T) {
 		DestinationTenantRef:     "tenant-a",
 		DestinationAuthorization: AuthorizationAllow,
 		ContextFresh:             true,
-		ReturnOrigin:             "/safe",
+		ReturnOrigin:             "/settings/tenants",
 	}
 	bad := []string{
 		"*",
@@ -90,11 +90,26 @@ func TestProjectRejectsUnsafeReturnOrigins(t *testing.T) {
 	bad := []string{
 		"https://example.invalid/path",
 		"//example.invalid/path",
-		"/safe?token=synthetic",
-		"/safe#fragment",
-		"/safe\\windows",
-		"/safe\x00control",
-		strings.Repeat("/x", 600),
+		"/settings/tenants?token=synthetic",
+		"/settings/tenants#fragment",
+		"/settings\\windows",
+		"/settings\x00control",
+		"/unknown-product/path",
+		"/investigate/cases/../secret",
+		"/investigate/cases/%2e%2e/secret",
+		"/investigate/cases//double-slash",
+		"/investigate/cases/",
+		"/investigate/cases/*",
+		"/investigate/cases/case:forged",
+		"/settings/tenants#",
+		"/investigate/cases#",
+		"/settings/tenants;matrix=1",
+		"/investigate/cases/<script>",
+		"/investigate/cases/case'1",
+		"/investigate/cases/case\"1",
+		"/investigate/cases/case\u200b1",
+		"/investigate/cases/case\u202e1",
+		strings.Repeat("/settings", 120),
 	}
 	for _, origin := range bad {
 		in := base
@@ -112,11 +127,12 @@ func TestProjectUnknownAuthorizationFailsClosed(t *testing.T) {
 		DestinationTenantRef:     "tenant-a",
 		DestinationAuthorization: AuthorizationOutcome("unknown"),
 		ContextFresh:             true,
-		ReturnOrigin:             "/safe",
+		ReturnOrigin:             "/settings/tenants",
 	})
 	if got.State != StatePermissionDenied ||
 		got.TenantRef != "" ||
 		got.EnvironmentRef != "" ||
+		got.ReturnOrigin != "" ||
 		got.ProtectedRefsVisible ||
 		!got.TraceMinimalOnly {
 		t.Fatalf("unknown authorization did not fail closed: %#v", got)
