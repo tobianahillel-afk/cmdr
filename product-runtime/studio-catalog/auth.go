@@ -21,6 +21,7 @@ const (
 	PermCmdrStudioVersionManage     = "perm.cmdr-studio.version.manage"
 	PermStudioBuilderRead           = "perm.studio.builder.read"
 	PermStudioControlRoomRead       = "perm.studio.control-room.read"
+	PermStudioRuntimeHealthReport   = "perm.studio.runtime-health.report"
 )
 
 // AuthContext holds caller identity, tenant/environment authorization context, and permissions.
@@ -136,6 +137,11 @@ func resolvePermissionAlias(perm string) string {
 		return "perm.cmdr-studio.artifact.manage"
 	case "perm.cmdr-studio.artifact.manage":
 		return PermStudioArtifactManage
+
+	case PermStudioRuntimeHealthReport:
+		return "perm.cmdr-studio.runtime-health.report"
+	case "perm.cmdr-studio.runtime-health.report":
+		return PermStudioRuntimeHealthReport
 
 	default:
 		return ""

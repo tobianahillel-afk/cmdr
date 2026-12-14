@@ -234,8 +234,13 @@ func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
 	if err := assertImmutableContractFieldsUnchanged(existing, candidate); err != nil {
 		return false
 	}
-	// Freeze provenance, creation timestamps, contributors, and consumers on immutable assets.
-	if !reflect.DeepEqual(candidate.Provenance, existing.Provenance) ||
+	// Freeze immutable provenance origin, creation timestamps, contributors, and consumers on immutable assets
+	// (UpdatedBy/UpdatedAt may advance strictly alongside a valid governance audit entry).
+	if candidate.Provenance.CreatedBy != existing.Provenance.CreatedBy ||
+		!candidate.Provenance.CreatedAt.Equal(existing.Provenance.CreatedAt) ||
+		candidate.Provenance.ParentID != existing.Provenance.ParentID ||
+		candidate.Provenance.ClonedFrom != existing.Provenance.ClonedFrom ||
+		!reflect.DeepEqual(candidate.Provenance.ProvenanceChain, existing.Provenance.ProvenanceChain) ||
 		!reflect.DeepEqual(candidate.Contributors, existing.Contributors) ||
 		!reflect.DeepEqual(candidate.Consumers, existing.Consumers) ||
 		!candidate.CreatedAt.Equal(existing.CreatedAt) ||
@@ -251,7 +256,19 @@ func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
 			return false
 		}
 	}
-	lastAction := candidate.AuditTrail[len(candidate.AuditTrail)-1].Action
+	// Bind Provenance.UpdatedBy/UpdatedAt strictly to either unchanged values or the appended governance AuditRecord.
+	lastEntry := candidate.AuditTrail[len(candidate.AuditTrail)-1]
+	provUnchanged := candidate.Provenance.UpdatedBy == existing.Provenance.UpdatedBy &&
+		candidate.Provenance.UpdatedAt.Equal(existing.Provenance.UpdatedAt)
+	provMatchesAudit := strings.TrimSpace(lastEntry.Actor) != "" &&
+		!lastEntry.Timestamp.IsZero() &&
+		candidate.Provenance.UpdatedBy == lastEntry.Actor &&
+		candidate.Provenance.UpdatedAt.Equal(lastEntry.Timestamp) &&
+		!candidate.Provenance.UpdatedAt.Before(existing.Provenance.UpdatedAt)
+	if !provUnchanged && !provMatchesAudit {
+		return false
+	}
+	lastAction := lastEntry.Action
 	switch lastAction {
 	case "assign_owner":
 		return candidate.LifecycleState == existing.LifecycleState &&

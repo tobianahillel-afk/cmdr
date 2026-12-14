@@ -5,9 +5,12 @@
 package studiocatalog
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +95,7 @@ type RuntimeAvailabilityStatus struct {
 	IsAvailable         bool      `json:"is_available"`
 	HealthStatus        string    `json:"health_status"` // "unverified", "unknown", "available", "unavailable", "partial", "stale", "degraded"
 	CheckedAt           time.Time `json:"checked_at"`
+	ExpiresAt           time.Time `json:"expires_at,omitempty"`
 	Message             string    `json:"message,omitempty"`
 	AuthoritativeSource string    `json:"authoritative_source,omitempty"`
 	EvidenceRef         string    `json:"evidence_ref,omitempty"`
@@ -151,6 +155,9 @@ func validateRuntimeAvailabilityStatus(status RuntimeAvailabilityStatus) (Runtim
 	if !normalized.CheckedAt.IsZero() {
 		normalized.CheckedAt = normalized.CheckedAt.UTC()
 	}
+	if !normalized.ExpiresAt.IsZero() {
+		normalized.ExpiresAt = normalized.ExpiresAt.UTC()
+	}
 	switch normalized.HealthStatus {
 	case "available", "unavailable", "partial", "stale", "degraded", "unverified", "unknown":
 	default:
@@ -169,7 +176,7 @@ func normalizeProviderRefs(refs []ProviderReference) ([]ProviderReference, error
 	cloned := cloneProviderRefs(refs)
 	for i := range cloned {
 		av := cloned[i].Availability
-		if !av.IsAvailable && strings.TrimSpace(av.HealthStatus) == "" && av.CheckedAt.IsZero() &&
+		if !av.IsAvailable && strings.TrimSpace(av.HealthStatus) == "" && av.CheckedAt.IsZero() && av.ExpiresAt.IsZero() &&
 			strings.TrimSpace(av.Message) == "" && strings.TrimSpace(av.AuthoritativeSource) == "" && strings.TrimSpace(av.EvidenceRef) == "" {
 			cloned[i].Availability = unverifiedRuntimeAvailability()
 			continue
@@ -177,6 +184,15 @@ func normalizeProviderRefs(refs []ProviderReference) ([]ProviderReference, error
 		norm, err := validateRuntimeAvailabilityStatus(av)
 		if err != nil {
 			return nil, fmt.Errorf("provider_refs[%d].availability: %w", i, err)
+		}
+		// AUDIT-E: Draft authoring must never self-attest any operational runtime health state,
+		// timestamp, expiration, or authority provenance; only 'unverified' or 'unknown' without
+		// forged authority metadata is permitted during authoring.
+		if norm.IsAvailable || (norm.HealthStatus != "unverified" && norm.HealthStatus != "unknown") {
+			return nil, fmt.Errorf("provider_refs[%d].availability: draft authoring cannot self-attest operational runtime status %q without CAP-STD-015 runtime health authority", i, norm.HealthStatus)
+		}
+		if norm.AuthoritativeSource != "" || norm.EvidenceRef != "" || !norm.CheckedAt.IsZero() || !norm.ExpiresAt.IsZero() {
+			return nil, fmt.Errorf("provider_refs[%d].availability: draft authoring cannot supply runtime health authority provenance, checked_at, or expires_at", i)
 		}
 		cloned[i].Availability = norm
 	}
@@ -651,6 +667,7 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 }
 
 // UpdateRuntimeAvailability atomically updates only the decoupled runtime availability projection without mutating contract fields.
+// Enforces monotonic CheckedAt timestamps so stale or replayed older health reports fail closed with ErrStaleReference (AUDIT-E).
 func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error {
 	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
 		return err
@@ -668,6 +685,11 @@ func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenan
 	existing, ok := s.tools[key]
 	if !ok {
 		return ErrAssetNotFound
+	}
+	if !existing.RuntimeAvailability.CheckedAt.IsZero() {
+		if normalized.CheckedAt.IsZero() || normalized.CheckedAt.Before(existing.RuntimeAvailability.CheckedAt) {
+			return ErrStaleReference
+		}
 	}
 	existing.RuntimeAvailability = normalized
 	return nil
@@ -771,9 +793,44 @@ type ToolService interface {
 	Trigger(ctx context.Context, auth *AuthContext, toolID string, payload any) error
 }
 
+const (
+	// DefaultRuntimeHealthMaxAge defines the default freshness TTL for authoritative runtime availability reports (AUDIT-E / CAP-STD-015).
+	DefaultRuntimeHealthMaxAge = 5 * time.Minute
+	maxRuntimeHealthFutureSkew = 1 * time.Minute
+)
+
+// RuntimeHealthVerificationRequest carries the scope and reported availability payload to an
+// authoritative runtime-health owner (CAP-STD-003 §8, §19; CAP-STD-015).
+type RuntimeHealthVerificationRequest struct {
+	TenantID            string                    `json:"tenant_id"`
+	EnvironmentID       string                    `json:"environment_id,omitempty"`
+	ToolID              string                    `json:"tool_id"`
+	ReporterPrincipalID string                    `json:"reporter_principal_id"`
+	Status              RuntimeAvailabilityStatus `json:"status"`
+	ReportedAt          time.Time                 `json:"reported_at"`
+}
+
+// RuntimeHealthVerificationResult carries the authoritative verification verdict, provenance,
+// and optional freshness TTL returned by a RuntimeHealthAuthority.
+type RuntimeHealthVerificationResult struct {
+	Authorized          bool          `json:"authorized"`
+	AuthoritativeSource string        `json:"authoritative_source,omitempty"`
+	EvidenceRef         string        `json:"evidence_ref,omitempty"`
+	FreshnessTTL        time.Duration `json:"freshness_ttl,omitempty"`
+	Reason              string        `json:"reason,omitempty"`
+}
+
+// RuntimeHealthAuthority is the owner-service port for verifying runtime operational health
+// reports independently from Studio authoring permissions (AUDIT-E, preparing CAP-STD-015).
+type RuntimeHealthAuthority interface {
+	VerifyRuntimeHealthReport(ctx context.Context, req RuntimeHealthVerificationRequest) (RuntimeHealthVerificationResult, error)
+}
+
 // DefaultToolService implements ToolService.
 type DefaultToolService struct {
-	store ToolStore
+	store                  ToolStore
+	runtimeHealthAuthority RuntimeHealthAuthority
+	runtimeHealthMaxAge    time.Duration
 }
 
 // NewDefaultToolService constructs a new DefaultToolService with the provided store.
@@ -782,8 +839,57 @@ func NewDefaultToolService(store ToolStore) *DefaultToolService {
 		store = NewInMemoryToolStore()
 	}
 	return &DefaultToolService{
-		store: store,
+		store:               store,
+		runtimeHealthMaxAge: DefaultRuntimeHealthMaxAge,
 	}
+}
+
+// WithRuntimeHealthAuthority attaches an authoritative runtime health verifier (CAP-STD-015).
+func (s *DefaultToolService) WithRuntimeHealthAuthority(authority RuntimeHealthAuthority) *DefaultToolService {
+	s.runtimeHealthAuthority = authority
+	return s
+}
+
+// WithRuntimeHealthMaxAge configures the maximum freshness TTL for runtime availability projections.
+func (s *DefaultToolService) WithRuntimeHealthMaxAge(maxAge time.Duration) *DefaultToolService {
+	if maxAge > 0 {
+		s.runtimeHealthMaxAge = maxAge
+	}
+	return s
+}
+
+func (s *DefaultToolService) effectiveRuntimeHealthMaxAge() time.Duration {
+	if s.runtimeHealthMaxAge > 0 {
+		return s.runtimeHealthMaxAge
+	}
+	return DefaultRuntimeHealthMaxAge
+}
+
+// projectFreshRuntimeAvailability projects an expired, untimestamped, or future-skewed 'available'
+// runtime status safely as 'stale'/'unverified' on read without mutating the immutable ToolDefinition contract (AUDIT-E).
+func (s *DefaultToolService) projectFreshRuntimeAvailability(status RuntimeAvailabilityStatus, now time.Time) RuntimeAvailabilityStatus {
+	normHealth := strings.ToLower(strings.TrimSpace(status.HealthStatus))
+	if status.IsAvailable || normHealth == "available" {
+		if status.CheckedAt.IsZero() {
+			status.IsAvailable = false
+			status.HealthStatus = "unverified"
+			status.Message = "Runtime availability report is missing checked_at and is unverified"
+			return status
+		}
+		if status.CheckedAt.After(now.Add(maxRuntimeHealthFutureSkew)) {
+			status.IsAvailable = false
+			status.HealthStatus = "stale"
+			status.Message = "Runtime availability report carries a future timestamp beyond allowed clock skew and is stale"
+			return status
+		}
+		if (!status.ExpiresAt.IsZero() && now.After(status.ExpiresAt)) || now.Sub(status.CheckedAt) > s.effectiveRuntimeHealthMaxAge() {
+			status.IsAvailable = false
+			status.HealthStatus = "stale"
+			status.Message = "Runtime availability report exceeded freshness TTL and is stale"
+			return status
+		}
+	}
+	return status
 }
 
 // ensureAuth safely extracts an AuthContext even if nil was passed.
@@ -855,16 +961,19 @@ func (s *DefaultToolService) InspectTool(ctx context.Context, auth *AuthContext,
 		return nil, NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
 	}
 
-	// 6. REQ-OBJ-009: Normalize owner
+	// 6. REQ-OBJ-009: Normalize owner and apply freshness TTL projection on read (AUDIT-E)
 	tool.Owner.Normalize()
+	now := time.Now().UTC()
+	projectedAvail := s.projectFreshRuntimeAvailability(tool.RuntimeAvailability, now)
+	tool.RuntimeAvailability = projectedAvail
 
 	// 7. Assemble Class 0 inspection response
 	resp := &InspectToolResponse{
 		Tool:                tool,
-		RuntimeAvailability: tool.RuntimeAvailability,
+		RuntimeAvailability: projectedAvail,
 		IsExecutable:        false, // REQ-PROD-006: definition inspection never confers execution rights
 		CorrelationID:       corrID,
-		InspectedAt:         time.Now().UTC(),
+		InspectedAt:         now,
 	}
 
 	return resp, nil
@@ -921,7 +1030,8 @@ func (s *DefaultToolService) ValidateToolContract(ctx context.Context, auth *Aut
 		return nil, NewError(ErrorCodeInvalidContract, "Either Tool object or ToolID must be provided for contract validation", corrID, 400, false)
 	}
 
-	// 4. Execute deterministic validation checklist
+	// 4. Project freshness TTL on decoupled runtime availability and execute deterministic checklist
+	target.RuntimeAvailability = s.projectFreshRuntimeAvailability(target.RuntimeAvailability, time.Now().UTC())
 	result := DeterministicValidateToolContract(target, corrID)
 	return result, nil
 }
@@ -1393,12 +1503,9 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 	}
 
 	now := time.Now().UTC()
-	actor := ac.PrincipalID
-	if actor == "" {
-		actor = "automation-designer"
-	}
+	actor := sanitizeAuditActor(ac.PrincipalID)
 
-	reason := req.Reason
+	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = "Initial draft creation"
 	}
@@ -1411,8 +1518,9 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 			Version:       "0.1.0",
 			TenantID:      tenantRef,
 			EnvironmentID: resolvedEnv,
+			CorrelationID: corrID,
 			Action:        "create_draft",
-			NewMetadata:   fmt.Sprintf("Created tool draft %s (%s)", name, toolID),
+			NewMetadata:   scrubAuditText(fmt.Sprintf("Created tool draft %s (%s)", name, toolID)),
 		},
 	}
 
@@ -1574,40 +1682,31 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 		}
 
 		now := time.Now().UTC()
-		actor := ac.PrincipalID
-		if actor == "" {
-			actor = "automation-designer"
-		}
+		actor := sanitizeAuditActor(ac.PrincipalID)
 
+		// Capture exact pre-mutation snapshot before applying any field edits (AUDIT-D).
+		beforeSnapshot := existing.Clone()
 		prevState := existing.FunctionalState
-		oldDesc := existing.Description
-		var changedFields []string
 
 		if strings.TrimSpace(req.Name) != "" {
 			existing.Name = strings.TrimSpace(req.Name)
-			changedFields = append(changedFields, "name")
 		}
 		if strings.TrimSpace(req.DisplayName) != "" {
 			existing.DisplayName = strings.TrimSpace(req.DisplayName)
-			changedFields = append(changedFields, "display_name")
 		}
 		if req.Description != "" {
 			existing.Description = req.Description
-			changedFields = append(changedFields, "description")
 		}
 		if strings.TrimSpace(req.Purpose) != "" {
 			existing.Purpose = strings.TrimSpace(req.Purpose)
-			changedFields = append(changedFields, "purpose")
 		}
 		if req.Owner != nil {
 			owner := *req.Owner
 			owner.Normalize()
 			existing.Owner = owner
-			changedFields = append(changedFields, "owner")
 		}
 		if req.ExecutionNature != "" {
 			existing.ExecutionNature = req.ExecutionNature
-			changedFields = append(changedFields, "execution_nature")
 		}
 		if req.Boundary != nil {
 			b := *req.Boundary
@@ -1617,35 +1716,26 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 				b.ObjectKind = strings.ToLower(strings.TrimSpace(b.ObjectKind))
 			}
 			existing.Boundary = b
-			changedFields = append(changedFields, "boundary")
 		} else if strings.TrimSpace(existing.Boundary.ObjectKind) == "" {
 			existing.Boundary.ObjectKind = string(AssetKindTool)
 		}
 		if req.FunctionalState != "" {
 			existing.FunctionalState = req.FunctionalState
-			if req.FunctionalState != prevState {
-				changedFields = append(changedFields, fmt.Sprintf("functional_state:%s->%s", prevState, req.FunctionalState))
-			}
 		}
 		if req.SupportedOperations != nil {
 			existing.SupportedOperations = cloneStrings(req.SupportedOperations)
-			changedFields = append(changedFields, "supported_operations")
 		}
 		if req.Operations != nil {
 			existing.Operations = cloneToolOperations(req.Operations)
-			changedFields = append(changedFields, "operations")
 		}
 		if req.Parameters != nil {
 			existing.Parameters = cloneParameters(req.Parameters)
-			changedFields = append(changedFields, "parameters")
 		}
 		if req.OutputParameters != nil {
 			existing.OutputParameters = cloneParameters(req.OutputParameters)
-			changedFields = append(changedFields, "output_parameters")
 		}
 		if req.Dependencies != nil {
 			existing.Dependencies = cloneDependencies(req.Dependencies)
-			changedFields = append(changedFields, "dependencies")
 		}
 		if req.ProviderRefs != nil {
 			providerRefs, pErr := normalizeProviderRefs(req.ProviderRefs)
@@ -1653,27 +1743,21 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 				return NewInvalidMetadataError(pErr.Error(), corrID)
 			}
 			existing.ProviderRefs = providerRefs
-			changedFields = append(changedFields, "provider_refs")
 		}
 		if req.Consumers != nil {
 			existing.Consumers = cloneConsumers(req.Consumers)
-			changedFields = append(changedFields, "consumers")
 		}
 		if req.ActionClass != nil {
 			existing.ActionClass = *req.ActionClass
-			changedFields = append(changedFields, "action_class")
 		}
 		if req.RiskClassification != "" {
 			existing.RiskClassification = req.RiskClassification
-			changedFields = append(changedFields, "risk_classification")
 		}
 		if req.SideEffects != nil {
 			existing.SideEffects = *req.SideEffects
-			changedFields = append(changedFields, "side_effects")
 		}
 		if req.Limitations != nil {
 			existing.Limitations = cloneStrings(req.Limitations)
-			changedFields = append(changedFields, "limitations")
 		}
 
 		// Require full deterministic contract validation before promoting a draft to review-ready or available-reference.
@@ -1699,20 +1783,22 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 		existing.Provenance.UpdatedBy = actor
 		existing.Provenance.UpdatedAt = now
 
-		reason := req.Reason
+		reason := scrubAuditText(strings.TrimSpace(req.Reason))
 		if reason == "" {
 			reason = "Draft tool update"
 		}
 
+		oldMeta, newMeta := buildDraftToolAuditDiff(beforeSnapshot, existing)
 		existing.AuditTrail = append(existing.AuditTrail, AuditRecord{
 			Timestamp:     now,
 			Actor:         actor,
 			Reason:        reason,
-			OldMetadata:   fmt.Sprintf("state=%s; description=%s", prevState, oldDesc),
-			NewMetadata:   fmt.Sprintf("state=%s; fields=%s; description=%s", existing.FunctionalState, strings.Join(changedFields, ","), existing.Description),
+			OldMetadata:   oldMeta,
+			NewMetadata:   newMeta,
 			Version:       existing.Version.SemVer,
 			TenantID:      tenantRef,
 			EnvironmentID: existing.EnvironmentID,
+			CorrelationID: corrID,
 			Action:        action,
 		})
 		return nil
@@ -1734,13 +1820,155 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 	return updated, nil
 }
 
+func sanitizeParametersForAudit(params []Parameter) []Parameter {
+	if len(params) == 0 {
+		return nil
+	}
+	san := newOutputSanitizer(nil, nil, false, nil)
+	out := make([]Parameter, len(params))
+	for i, p := range params {
+		cp := p
+		cp.Name = scrubAuditText(p.Name)
+		cp.Type = scrubAuditText(p.Type)
+		cp.Description = scrubAuditText(p.Description)
+		if p.DefaultValue != nil {
+			if looksLikeSensitiveParamName(p.Name) {
+				cp.DefaultValue = "[REDACTED]"
+			} else {
+				cp.DefaultValue = san.sanitizeAny(deepCopyValue(p.DefaultValue), 0)
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func sanitizeOperationsForAudit(ops []ToolOperation) []ToolOperation {
+	if len(ops) == 0 {
+		return nil
+	}
+	out := make([]ToolOperation, len(ops))
+	for i, op := range ops {
+		cp := op
+		cp.OperationID = scrubAuditText(op.OperationID)
+		cp.Name = scrubAuditText(op.Name)
+		cp.Description = scrubAuditText(op.Description)
+		cp.Parameters = sanitizeParametersForAudit(op.Parameters)
+		cp.OutputParameters = sanitizeParametersForAudit(op.OutputParameters)
+		cp.SideEffectContext.MutationScope = scrubAuditText(op.SideEffectContext.MutationScope)
+		cp.SideEffectContext.Description = scrubAuditText(op.SideEffectContext.Description)
+		out[i] = cp
+	}
+	return out
+}
+
+func marshalAuditSlice(v any) string {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || (rv.Kind() == reflect.Slice && rv.Len() == 0) {
+		return "[]"
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "[]"
+	}
+	return scrubAuditText(strings.TrimSpace(buf.String()))
+}
+
+func equalSliceIgnoreNil[T any](a, b []T) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// buildDraftToolAuditDiff computes exact, lossless pre-mutation vs post-mutation diffs across all
+// mutable ToolDefinition contract fields (including nested parameter defaults/descriptions,
+// dependency constraints, and operation details), recording only fields that actually changed (AUDIT-D).
+func buildDraftToolAuditDiff(before, after *ToolDefinition) (string, string) {
+	if before == nil || after == nil {
+		return "", ""
+	}
+	var oldParts, newParts []string
+	addStr := func(field, oldVal, newVal string) {
+		if oldVal != newVal {
+			oldParts = append(oldParts, fmt.Sprintf("%s=%s", field, scrubAuditText(oldVal)))
+			newParts = append(newParts, fmt.Sprintf("%s=%s", field, scrubAuditText(newVal)))
+		}
+	}
+	if before.FunctionalState != after.FunctionalState {
+		oldParts = append(oldParts, fmt.Sprintf("functional_state=%s", before.FunctionalState))
+		newParts = append(newParts, fmt.Sprintf("functional_state:%s->%s", before.FunctionalState, after.FunctionalState))
+	}
+	addStr("name", before.Name, after.Name)
+	addStr("display_name", before.DisplayName, after.DisplayName)
+	addStr("description", before.Description, after.Description)
+	addStr("purpose", before.Purpose, after.Purpose)
+	if before.Owner != after.Owner {
+		oldParts = append(oldParts, fmt.Sprintf("owner=%s(%s:%s/%s)", scrubAuditText(before.Owner.OwnerID), scrubAuditText(before.Owner.OwnerType), scrubAuditText(before.Owner.OwnerName), scrubAuditText(before.Owner.DisplayName)))
+		newParts = append(newParts, fmt.Sprintf("owner=%s(%s:%s/%s)", scrubAuditText(after.Owner.OwnerID), scrubAuditText(after.Owner.OwnerType), scrubAuditText(after.Owner.OwnerName), scrubAuditText(after.Owner.DisplayName)))
+	}
+	addStr("execution_nature", string(before.ExecutionNature), string(after.ExecutionNature))
+	if before.Boundary != after.Boundary {
+		oldParts = append(oldParts, fmt.Sprintf("boundary=%+v", before.Boundary))
+		newParts = append(newParts, fmt.Sprintf("boundary=%+v", after.Boundary))
+	}
+	if before.ActionClass != after.ActionClass {
+		oldParts = append(oldParts, fmt.Sprintf("action_class=%d", before.ActionClass))
+		newParts = append(newParts, fmt.Sprintf("action_class=%d", after.ActionClass))
+	}
+	addStr("risk_classification", string(before.RiskClassification), string(after.RiskClassification))
+	if before.SideEffects != after.SideEffects {
+		oldParts = append(oldParts, fmt.Sprintf("side_effects={has=%t,scope=%s,rev=%t,desc=%s}", before.SideEffects.HasSideEffects, scrubAuditText(before.SideEffects.MutationScope), before.SideEffects.IsReversible, scrubAuditText(before.SideEffects.Description)))
+		newParts = append(newParts, fmt.Sprintf("side_effects={has=%t,scope=%s,rev=%t,desc=%s}", after.SideEffects.HasSideEffects, scrubAuditText(after.SideEffects.MutationScope), after.SideEffects.IsReversible, scrubAuditText(after.SideEffects.Description)))
+	}
+	if !equalStringSlicesIgnoreNil(before.SupportedOperations, after.SupportedOperations) {
+		oldParts = append(oldParts, fmt.Sprintf("supported_operations=[%s]", scrubAuditText(strings.Join(before.SupportedOperations, ","))))
+		newParts = append(newParts, fmt.Sprintf("supported_operations=[%s]", scrubAuditText(strings.Join(after.SupportedOperations, ","))))
+	}
+	if !equalSliceIgnoreNil(before.Operations, after.Operations) {
+		oldParts = append(oldParts, fmt.Sprintf("operations=%s", marshalAuditSlice(sanitizeOperationsForAudit(before.Operations))))
+		newParts = append(newParts, fmt.Sprintf("operations=%s", marshalAuditSlice(sanitizeOperationsForAudit(after.Operations))))
+	}
+	if !equalSliceIgnoreNil(before.Parameters, after.Parameters) {
+		oldParts = append(oldParts, fmt.Sprintf("parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(before.Parameters))))
+		newParts = append(newParts, fmt.Sprintf("parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(after.Parameters))))
+	}
+	if !equalSliceIgnoreNil(before.OutputParameters, after.OutputParameters) {
+		oldParts = append(oldParts, fmt.Sprintf("output_parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(before.OutputParameters))))
+		newParts = append(newParts, fmt.Sprintf("output_parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(after.OutputParameters))))
+	}
+	if !equalSliceIgnoreNil(before.Dependencies, after.Dependencies) {
+		oldParts = append(oldParts, fmt.Sprintf("dependencies=%s", marshalAuditSlice(before.Dependencies)))
+		newParts = append(newParts, fmt.Sprintf("dependencies=%s", marshalAuditSlice(after.Dependencies)))
+	}
+	if !equalSliceIgnoreNil(before.ProviderRefs, after.ProviderRefs) {
+		oldParts = append(oldParts, fmt.Sprintf("provider_refs=%s", marshalAuditSlice(before.ProviderRefs)))
+		newParts = append(newParts, fmt.Sprintf("provider_refs=%s", marshalAuditSlice(after.ProviderRefs)))
+	}
+	if !equalSliceIgnoreNil(before.Consumers, after.Consumers) {
+		oldParts = append(oldParts, fmt.Sprintf("consumers=%s", marshalAuditSlice(before.Consumers)))
+		newParts = append(newParts, fmt.Sprintf("consumers=%s", marshalAuditSlice(after.Consumers)))
+	}
+	if !equalStringSlicesIgnoreNil(before.Limitations, after.Limitations) {
+		oldParts = append(oldParts, fmt.Sprintf("limitations=[%s]", scrubAuditText(strings.Join(before.Limitations, ","))))
+		newParts = append(newParts, fmt.Sprintf("limitations=[%s]", scrubAuditText(strings.Join(after.Limitations, ","))))
+	}
+	if len(oldParts) == 0 {
+		return "no_field_change", "no_field_change"
+	}
+	return strings.Join(oldParts, "; "), strings.Join(newParts, "; ")
+}
+
 // -------------------------------------------------------------------------
 // Operational Decoupled Runtime Health Updates
 // -------------------------------------------------------------------------
 
 // SetRuntimeAvailability atomically updates runtime availability status without modifying immutable contract definitions.
-// Enforces caller authentication, tenant scope isolation (forbidding cross-tenant writes), asset manage authorization,
-// non-blank identifiers, and consistent runtime availability projections.
+// AUDIT-E: Strictly separates runtime-health reporting authority (PermStudioRuntimeHealthReport + RuntimeHealthAuthority)
+// from Studio tool authoring permissions (PermStudioArtifactManage), enforces provenance, freshness TTL, and monotonic timestamps,
+// and fails closed on unverified 'available' claims when no CAP-STD-015 RuntimeHealthAuthority is wired.
 func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error {
 	corrID := GenerateCorrelationID()
 	ac := ensureAuth(auth)
@@ -1755,8 +1983,9 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 			fmt.Sprintf("Cross-tenant runtime availability update from %q to %q is strictly forbidden", callerTenant, trimmedTenant),
 			corrID, 403, false)
 	}
-	if !ac.CanManageAssetKind(AssetKindTool) {
-		return NewPermissionDeniedError(PermStudioArtifactManage, corrID)
+	// AUDIT-E: Authoring permission (PermStudioArtifactManage) alone MUST NOT update operational runtime health.
+	if !ac.HasPermission(PermStudioRuntimeHealthReport) {
+		return NewPermissionDeniedError(PermStudioRuntimeHealthReport, corrID)
 	}
 	trimmedToolID := strings.TrimSpace(toolID)
 	if trimmedToolID == "" {
@@ -1766,6 +1995,12 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 	if err != nil {
 		return NewInvalidMetadataError(err.Error(), corrID)
 	}
+	now := time.Now().UTC()
+	if !normalized.CheckedAt.IsZero() && normalized.CheckedAt.After(now.Add(maxRuntimeHealthFutureSkew)) {
+		return NewInvalidMetadataError("runtime availability checked_at cannot be in the future beyond allowed clock skew", corrID)
+	}
+
+	// Uniform anti-oracle environment check before verifying operational timestamps, monotonicity, or authority.
 	scopedTool, scopeErr := s.getScopedTool(ctx, ac, trimmedTenant, trimmedToolID)
 	if scopeErr != nil {
 		return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to lookup tool: %v", scopeErr), corrID, 500, true)
@@ -1773,9 +2008,91 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 	if scopedTool == nil {
 		return NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
 	}
+
+	// Never trust caller-supplied ExpiresAt; it is computed strictly by authoritative TTL logic below.
+	normalized.ExpiresAt = time.Time{}
+
+	// Require non-zero checked_at for all operational statuses (available, unavailable, partial, stale, degraded).
+	isOperationalStatus := normalized.HealthStatus != "unverified" && normalized.HealthStatus != "unknown"
+	if isOperationalStatus && normalized.CheckedAt.IsZero() {
+		return NewInvalidMetadataError(
+			fmt.Sprintf("runtime availability status %q requires a non-zero checked_at timestamp", normalized.HealthStatus),
+			corrID,
+		)
+	}
+
+	// Service-level monotonic watermark check (defense-in-depth for custom ToolStore implementations too):
+	// never allow a zero or older timestamp to reset/rewind a non-zero watermark.
+	if !scopedTool.RuntimeAvailability.CheckedAt.IsZero() {
+		if normalized.CheckedAt.IsZero() || normalized.CheckedAt.Before(scopedTool.RuntimeAvailability.CheckedAt) {
+			return NewStaleReferenceError(trimmedToolID, corrID)
+		}
+	}
+
+	maxAge := s.effectiveRuntimeHealthMaxAge()
+	if s.runtimeHealthAuthority != nil {
+		verRes, verErr := s.runtimeHealthAuthority.VerifyRuntimeHealthReport(ctx, RuntimeHealthVerificationRequest{
+			TenantID:            trimmedTenant,
+			EnvironmentID:       scopedTool.EnvironmentID,
+			ToolID:              trimmedToolID,
+			ReporterPrincipalID: sanitizeAuditActor(ac.PrincipalID),
+			Status:              normalized,
+			ReportedAt:          now,
+		})
+		if verErr != nil || !verRes.Authorized {
+			reason := "runtime health authority rejected availability report"
+			if scrubbed := scrubAuditText(verRes.Reason); scrubbed != "" {
+				reason = scrubbed
+			}
+			return NewError(ErrorCodePermissionDenied, reason, corrID, 403, false)
+		}
+		if strings.TrimSpace(verRes.AuthoritativeSource) != "" {
+			normalized.AuthoritativeSource = strings.TrimSpace(verRes.AuthoritativeSource)
+		}
+		if strings.TrimSpace(verRes.EvidenceRef) != "" {
+			normalized.EvidenceRef = strings.TrimSpace(verRes.EvidenceRef)
+		}
+		if verRes.FreshnessTTL > 0 && verRes.FreshnessTTL < maxAge {
+			maxAge = verRes.FreshnessTTL
+		}
+	} else {
+		// Fail closed on unverified 'available' declarations when no CAP-STD-015 RuntimeHealthAuthority is wired.
+		if normalized.IsAvailable || normalized.HealthStatus == "available" {
+			return NewError(
+				ErrorCodePermissionDenied,
+				"Unverified 'available' runtime declarations are forbidden without a wired CAP-STD-015 RuntimeHealthAuthority",
+				corrID,
+				403,
+				false,
+			)
+		}
+	}
+
+	// Authoritative origin & evidence provenance required for all non-unverified/unknown operational reports.
+	if isOperationalStatus {
+		if normalized.AuthoritativeSource == "" || normalized.EvidenceRef == "" {
+			return NewInvalidMetadataError(
+				fmt.Sprintf("runtime availability status %q requires non-empty authoritative_source and evidence_ref provenance", normalized.HealthStatus),
+				corrID,
+			)
+		}
+	}
+
+	// Enforce freshness TTL and persist authoritative ExpiresAt for 'available' claims.
+	if normalized.HealthStatus == "available" {
+		expiresAt := normalized.CheckedAt.Add(maxAge)
+		if now.After(expiresAt) {
+			return NewStaleReferenceError(trimmedToolID, corrID)
+		}
+		normalized.ExpiresAt = expiresAt
+	}
+
 	if err := s.store.UpdateRuntimeAvailability(ctx, trimmedTenant, trimmedToolID, normalized); err != nil {
 		if errors.Is(err, ErrAssetNotFound) {
 			return NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
+		}
+		if errors.Is(err, ErrStaleReference) {
+			return NewStaleReferenceError(trimmedToolID, corrID)
 		}
 		return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update runtime availability: %v", err), corrID, 500, true)
 	}

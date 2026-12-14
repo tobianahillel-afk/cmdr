@@ -96,9 +96,11 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 	}
 
 	store := NewInMemoryToolStore()
-	svc := NewDefaultToolService(store)
+	svc := NewDefaultToolService(store).WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
+		authorized: true, source: "runtime-owner", evidence: "probe-123",
+	})
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage, PermStudioRuntimeHealthReport).WithEnvironment("env-dev", "env-dev")
 	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
 		TenantRef:           "tenant-alpha",
 		ID:                  "tool-rt-update",
@@ -350,12 +352,19 @@ func TestCAPSTD003_C_StateTransition_ValidationAndImmutabilityAndConcurrency(t *
 		t.Fatalf("expected 400 immutable-asset-mutation after promotion, got %v", err)
 	}
 
-	// SetRuntimeAvailability continues to work on immutable tools without altering contract fields.
+	// SetRuntimeAvailability continues to work on immutable tools without altering contract fields
+	// when invoked by an authorized runtime-health reporter backed by a CAP-STD-015 authority.
+	svc.WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
+		authorized: true, source: "runtime-owner", evidence: "probe-immutable-01",
+	})
+	rtAuth := NewAuthContext("runtime-probe-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioRuntimeHealthReport).WithEnvironment("env-dev", "env-dev")
 	now := time.Now().UTC()
-	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "tool-incomplete", RuntimeAvailabilityStatus{
-		IsAvailable:  true,
-		HealthStatus: "available",
-		CheckedAt:    now,
+	if err := svc.SetRuntimeAvailability(ctx, &rtAuth, "tenant-alpha", "tool-incomplete", RuntimeAvailabilityStatus{
+		IsAvailable:         true,
+		HealthStatus:        "available",
+		CheckedAt:           now,
+		AuthoritativeSource: "runtime-owner",
+		EvidenceRef:         "probe-immutable-01",
 	}); err != nil {
 		t.Fatalf("SetRuntimeAvailability on immutable tool should succeed: %v", err)
 	}

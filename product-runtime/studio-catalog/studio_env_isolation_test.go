@@ -265,8 +265,9 @@ func TestREM01_StudioEnvironmentIsolationMatrix(t *testing.T) {
 		assertStatusCode(t, "UpdateDraftTool cross-env anti-oracle", err, 404, ErrorCodeAssetNotFound)
 
 		// SetRuntimeAvailability on foreign-env tool returns uniform 404.
-		err = toolSvc.SetRuntimeAvailability(ctx, &devAuth, "tenant-alpha", "tool-prod-immutable", RuntimeAvailabilityStatus{
-			IsAvailable: false, HealthStatus: "degraded", CheckedAt: now,
+		devHealthAuth := NewAuthContext("probe-dev", "tenant-alpha", nil, PermStudioRuntimeHealthReport).WithEnvironment("env-dev", "env-dev")
+		err = toolSvc.SetRuntimeAvailability(ctx, &devHealthAuth, "tenant-alpha", "tool-prod-immutable", RuntimeAvailabilityStatus{
+			IsAvailable: false, HealthStatus: "degraded", CheckedAt: now, AuthoritativeSource: "probe", EvidenceRef: "ev-1",
 		})
 		assertStatusCode(t, "SetRuntimeAvailability cross-env", err, 404, ErrorCodeAssetNotFound)
 
