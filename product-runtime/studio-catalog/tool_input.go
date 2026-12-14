@@ -2380,15 +2380,16 @@ type ToolInputService interface {
 // to verify existence, caller permission, freshness/revocation, secret type, and tenant/environment scope.
 // No raw secret value is ever requested or transmitted across this boundary.
 type SecretReferenceCheckRequest struct {
-	RefID               string `json:"ref_id"`
-	Owner               string `json:"owner"`
-	SecretType          string `json:"secret_type,omitempty"`
-	RequiredScope       string `json:"required_scope,omitempty"`
-	TenantID            string `json:"tenant_id"`
-	EnvironmentID       string `json:"environment_id,omitempty"`
-	CallerPrincipalID   string `json:"caller_principal_id"`
-	CallerTenantID      string `json:"caller_tenant_id"`
-	CallerEnvironmentID string `json:"caller_environment_id,omitempty"`
+	RefID                        string   `json:"ref_id"`
+	Owner                        string   `json:"owner"`
+	SecretType                   string   `json:"secret_type,omitempty"`
+	RequiredScope                string   `json:"required_scope,omitempty"`
+	TenantID                     string   `json:"tenant_id"`
+	EnvironmentID                string   `json:"environment_id,omitempty"`
+	CallerPrincipalID            string   `json:"caller_principal_id"`
+	CallerTenantID               string   `json:"caller_tenant_id"`
+	CallerEnvironmentID          string   `json:"caller_environment_id,omitempty"`
+	CallerAuthorizedEnvironments []string `json:"caller_authorized_environments,omitempty"`
 }
 
 // SecretReferenceCheckResult carries the authoritative non-secret verification outcome from Platform Settings.
@@ -2710,15 +2711,16 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 			requiredScope = strings.TrimSpace(param.SecretRefPolicy.RequiredScope)
 		}
 		res, err := authorizer.VerifySecretReference(ctx, SecretReferenceCheckRequest{
-			RefID:               strings.TrimSpace(sec.RefID),
-			Owner:               "Settings",
-			SecretType:          strings.TrimSpace(sec.SecretType),
-			RequiredScope:       requiredScope,
-			TenantID:            scope.TenantID, // Strictly pin outbound lookup to the active validated tenant.
-			EnvironmentID:       reqEnv,
-			CallerPrincipalID:   scope.PrincipalID,
-			CallerTenantID:      scope.TenantID,
-			CallerEnvironmentID: effectiveEnv,
+			RefID:                        strings.TrimSpace(sec.RefID),
+			Owner:                        "Settings",
+			SecretType:                   strings.TrimSpace(sec.SecretType),
+			RequiredScope:                requiredScope,
+			TenantID:                     scope.TenantID, // Strictly pin outbound lookup to the active validated tenant.
+			EnvironmentID:                reqEnv,
+			CallerPrincipalID:            scope.PrincipalID,
+			CallerTenantID:               scope.TenantID,
+			CallerEnvironmentID:          effectiveEnv,
+			CallerAuthorizedEnvironments: cloneStrings(scope.AuthorizedEnvironments),
 		})
 		if err != nil {
 			recordIssue(pName, string(ErrorCodeRestrictedInput),

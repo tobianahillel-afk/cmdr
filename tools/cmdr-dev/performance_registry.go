@@ -141,6 +141,7 @@ var knownPerformanceWorkloadKeys = map[string]bool{
 	"case-queue-handoff-v1":                       true,
 	"investigation-timeline-projection-v1":        true,
 	"investigation-timeline-navigation-v1":        true,
+	"platform-settings-secret-check-v1":           true,
 	"studio-catalog-browse-v1":                    true,
 	"case-search-workbench-search-v1":             true,
 }

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for REM-08/REM-10 (AUDIT-J canonical linked-object scoping & server-side owner resolution across Investigate + AUDIT-L context-envelope canonical route & ReturnOrigin hardening); anchored at main 2443e61b (PR #252).",
-  "source_commit": "2443e61b427bd54f899473b2a2789cccb7ac1ea9",
-  "watched_tree_digest": "sha256:d816e7e5adcb4e98db35c52284536c4cf49a24a420757d14ac32d8d550bf62bd",
-  "global_coverage_percent": 92.4217707251965,
+  "reason": "Measured runtime security evidence for Phase 2 PR #254 (CAP-SET-009 Platform Settings Secret Reference administration + CAP-STD-015 Studio Provider/Runtime/Integration/Secret Reference boundaries + real Settings port wiring + L2 Round 1 remediation across 14 implemented boundaries); anchored at main c8832958 (PR #253).",
+  "source_commit": "c8832958f304d231270e8ffdab2c978a44970913",
+  "watched_tree_digest": "sha256:b79cb209c39ad3a68099b8cacd50dc5c44c47af9cadb27faa78101bc8c074b3e",
+  "global_coverage_percent": 92.2944525354164,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
@@ -88,6 +88,14 @@
     },
     {
       "boundary_id": "event-inspection-http-host-runtime",
+      "implementation_state": "implemented",
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
+      "authorization_negative_passed": true,
+      "tenant_isolation_negative_passed": true
+    },
+    {
+      "boundary_id": "platform-settings-runtime",
       "implementation_state": "implemented",
       "changed_security_critical": false,
       "changed_security_critical_coverage_percent": null,

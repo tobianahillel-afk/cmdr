@@ -529,6 +529,37 @@
       "rationale": "Reuses the verified existing 1 ms coarse in-process projector budget for the upstream projection only; the host has no invented HTTP p95/network provider SLO and is separately assessed with a synthetic Go benchmark."
     },
     {
+      "id": "PERF-TGT-PLATFORM-SETTINGS-SECRET-CHECK",
+      "scope_kind": "product-runtime",
+      "boundary_id": "platform-settings-runtime",
+      "owner_path": "product-runtime/platform-settings/**",
+      "workload_key": "platform-settings-secret-check-v1",
+      "workload_description": "Deterministic in-process CAP-SET-009 Secret Reference consumer boundary verification over InMemorySecretReferenceStore with tenant, environment, consumer, scope, type, and expiry checks; excludes external Vault/KMS I/O and production SLOs.",
+      "environment_id": "PERF-ENV-GITHUB-UBUNTU-SHARED",
+      "stages": [
+        "pr",
+        "on-demand"
+      ],
+      "trigger_paths": [
+        "product-runtime/platform-settings/**",
+        "engineering/performance/benchmark-policy.json",
+        "engineering/performance/performance-registry.json",
+        "tools/cmdr-dev/platform_settings_performance.go"
+      ],
+      "metrics": [
+        {
+          "id": "platform-settings-secret-check-p95-latency",
+          "kind": "latency",
+          "unit": "ms",
+          "aggregation": "p95",
+          "comparator": "upper-bound",
+          "budget": 1,
+          "max_relative_regression_percent": 0
+        }
+      ],
+      "rationale": "Bounded shared-CI absolute p95 ceiling for local CAP-SET-009 opaque secret-reference consumer verification; excludes durable storage, external providers, and production SLOs."
+    },
+    {
       "id": "PERF-TGT-STUDIO-CATALOG-BROWSE",
       "scope_kind": "product-runtime",
       "boundary_id": "studio-catalog-runtime",

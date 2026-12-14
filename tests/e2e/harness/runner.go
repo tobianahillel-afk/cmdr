@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// RuntimeGoModules lists all 12 Go product-runtime modules.
+// RuntimeGoModules lists all 13 Go product-runtime modules.
 var RuntimeGoModules = []string{
 	"product-runtime/case-queue",
 	"product-runtime/case-search-workbench",
@@ -22,6 +22,7 @@ var RuntimeGoModules = []string{
 	"product-runtime/event-search",
 	"product-runtime/hunt-management",
 	"product-runtime/investigation-timeline",
+	"product-runtime/platform-settings",
 	"product-runtime/saved-query-assets",
 	"product-runtime/studio-catalog",
 	"product-runtime/work-queue",

@@ -128,6 +128,17 @@
       "tenant_isolation_rationale": "Trusted host session determines principal/Tenant/environment independently; mismatched client Tenant/environment or foreign Event owner identity must produce a generic denial without an Event projection."
     },
     {
+      "boundary_id": "platform-settings-runtime",
+      "owner": "CAP-SET-009",
+      "security_critical_paths": [
+        "product-runtime/platform-settings/**"
+      ],
+      "authorization_required": true,
+      "authorization_rationale": "CAP-SET-009 Secret Reference administration and Settings dependency health projections enforce RBAC, SoD, step-up, OPEN-013 governance, and consumer boundaries with zero raw secret read-back; executable module must prove authorization-negative behavior before acceptance.",
+      "tenant_isolation_required": true,
+      "tenant_isolation_rationale": "Platform Settings Secret References and Provider/Runtime/Integration projections are strictly tenant-scoped with optional validated environment scope; executable module must prove cross-tenant, cross-environment, and wildcard isolation before acceptance."
+    },
+    {
       "boundary_id": "studio-catalog-runtime",
       "owner": "E10-STD-001C-RUNTIME",
       "security_critical_paths": [
