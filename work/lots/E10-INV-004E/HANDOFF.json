@@ -6,8 +6,8 @@
   "final_validated_head": "733cf28051ff6ca431de778bf30b4755d6aab4bd",
   "pull_request": 245,
   "evidence": {
-    "push_run": 48407960925,
-    "pull_request_run": 48403291845,
+    "push_run": 48407961039,
+    "pull_request_run": 48403291999,
     "contract": "EVENT-INSPECTION-READONLY-CONTRACT-V1",
     "fixtures": 17,
     "negative_fixtures": 13,
