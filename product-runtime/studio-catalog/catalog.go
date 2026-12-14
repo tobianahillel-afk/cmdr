@@ -256,7 +256,19 @@ func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
 			return false
 		}
 	}
-	lastAction := candidate.AuditTrail[len(candidate.AuditTrail)-1].Action
+	// Bind Provenance.UpdatedBy/UpdatedAt strictly to either unchanged values or the appended governance AuditRecord.
+	lastEntry := candidate.AuditTrail[len(candidate.AuditTrail)-1]
+	provUnchanged := candidate.Provenance.UpdatedBy == existing.Provenance.UpdatedBy &&
+		candidate.Provenance.UpdatedAt.Equal(existing.Provenance.UpdatedAt)
+	provMatchesAudit := strings.TrimSpace(lastEntry.Actor) != "" &&
+		!lastEntry.Timestamp.IsZero() &&
+		candidate.Provenance.UpdatedBy == lastEntry.Actor &&
+		candidate.Provenance.UpdatedAt.Equal(lastEntry.Timestamp) &&
+		!candidate.Provenance.UpdatedAt.Before(existing.Provenance.UpdatedAt)
+	if !provUnchanged && !provMatchesAudit {
+		return false
+	}
+	lastAction := lastEntry.Action
 	switch lastAction {
 	case "assign_owner":
 		return candidate.LifecycleState == existing.LifecycleState &&

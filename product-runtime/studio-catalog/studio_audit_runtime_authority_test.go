@@ -3,6 +3,7 @@ package studiocatalog
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -410,6 +411,372 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 		}
 		if staleVal.DecoupledRuntimeStatus != "stale" {
 			t.Fatalf("expected ValidateToolContract DecoupledRuntimeStatus='stale', got %q", staleVal.DecoupledRuntimeStatus)
+		}
+	})
+}
+
+// TestREM0304_L2AdversarialRegressions directly tests every P1/P2/P3 finding identified
+// during independent adversarial L2 Round 1 review of PR #250.
+func TestREM0304_L2AdversarialRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	authorAuth := NewAuthContext("author-l2", "tenant-alpha", []string{"tenant-alpha"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioSkillManage, PermCmdrStudioVersionManage,
+	).WithEnvironment("env-dev", "env-dev")
+	healthAuth := NewAuthContext("health-l2", "tenant-alpha", []string{"tenant-alpha"},
+		PermStudioLibraryRead, PermStudioRuntimeHealthReport,
+	).WithEnvironment("env-dev", "env-dev")
+
+	t.Run("P1_1_ZeroCheckedAtWatermarkResetAndOperationalTimestampRequired", func(t *testing.T) {
+		store := NewInMemoryToolStore()
+		svc := NewDefaultToolService(store).WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
+			authorized: true, source: "cap-std-015-owner", evidence: "ev-p1-1", ttl: 5 * time.Minute,
+		})
+		if _, err := svc.CreateDraftTool(ctx, &authorAuth, &CreateDraftToolRequest{
+			TenantRef: "tenant-alpha", ID: "tool-wm", Name: "Watermark Tool", Purpose: "Test replay defense",
+		}); err != nil {
+			t.Fatalf("CreateDraftTool: %v", err)
+		}
+
+		// Operational statuses without CheckedAt MUST be rejected (400 invalid-metadata).
+		for _, st := range []string{"degraded", "unavailable", "partial", "stale"} {
+			err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+				IsAvailable: false, HealthStatus: st, AuthoritativeSource: "mon", EvidenceRef: "ev-0",
+			})
+			assertStatusCode(t, "operational status "+st+" requires CheckedAt", err, 400, ErrorCodeInvalidMetadata)
+		}
+
+		// T1 available -> T2 unavailable.
+		t1 := now.Add(-30 * time.Second)
+		t2 := now.Add(-5 * time.Second)
+		if err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+			IsAvailable: true, HealthStatus: "available", CheckedAt: t1,
+		}); err != nil {
+			t.Fatalf("T1 available: %v", err)
+		}
+		if err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+			IsAvailable: false, HealthStatus: "unavailable", CheckedAt: t2, AuthoritativeSource: "mon", EvidenceRef: "ev-outage",
+		}); err != nil {
+			t.Fatalf("T2 unavailable: %v", err)
+		}
+
+		// Attempting to reset watermark to zero via unknown/unverified MUST fail with 400 stale-reference!
+		errReset := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+			IsAvailable: false, HealthStatus: "unknown", CheckedAt: time.Time{},
+		})
+		assertStatusCode(t, "zero CheckedAt cannot reset non-zero watermark", errReset, 400, ErrorCodeStaleReference)
+
+		// Store-level direct zero CheckedAt overwrite also fails closed with ErrStaleReference.
+		if err := store.UpdateRuntimeAvailability(ctx, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+			IsAvailable: false, HealthStatus: "unknown", CheckedAt: time.Time{},
+		}); !errors.Is(err, ErrStaleReference) {
+			t.Fatalf("expected ErrStaleReference on store zero watermark reset, got %v", err)
+		}
+
+		// Replaying T1 after blocked reset STILL fails with 400 stale-reference; tool stays unavailable.
+		errReplay := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+			IsAvailable: true, HealthStatus: "available", CheckedAt: t1,
+		})
+		assertStatusCode(t, "replaying T1 after blocked reset fails", errReplay, 400, ErrorCodeStaleReference)
+		insp, _ := svc.InspectTool(ctx, &healthAuth, "tenant-alpha", "tool-wm")
+		if insp.RuntimeAvailability.IsAvailable || insp.RuntimeAvailability.HealthStatus != "unavailable" {
+			t.Fatalf("expected tool to remain unavailable, got %+v", insp.RuntimeAvailability)
+		}
+	})
+
+	t.Run("P1_2_And_P3_1_AuthorityTTLPerReportPersistenceCaseInsensitiveAndFutureSkewProjection", func(t *testing.T) {
+		store := NewInMemoryToolStore()
+		// Default service maxAge = 5m, authority grants tighter per-report TTL = 20s.
+		svc := NewDefaultToolService(store).WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
+			authorized: true, source: "cap-std-015-tight", evidence: "ev-ttl-tight", ttl: 20 * time.Second,
+		})
+		if _, err := svc.CreateDraftTool(ctx, &authorAuth, &CreateDraftToolRequest{
+			TenantRef: "tenant-alpha", ID: "tool-ttl", Name: "TTL Tool", Purpose: "Test persisted ExpiresAt",
+		}); err != nil {
+			t.Fatalf("CreateDraftTool: %v", err)
+		}
+
+		// Write with CheckedAt = now - 25s exceeds authority's 20s TTL -> rejected on write!
+		errTooOld := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
+			IsAvailable: true, HealthStatus: "available", CheckedAt: now.Add(-25 * time.Second), Message: "All probes healthy",
+		})
+		assertStatusCode(t, "write exceeding authority TTL rejected", errTooOld, 400, ErrorCodeStaleReference)
+
+		// Write with CheckedAt = now - 5s succeeds and persists ExpiresAt = CheckedAt + 20s (caller forged ExpiresAt ignored).
+		tFresh := now.Add(-5 * time.Second)
+		if err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
+			IsAvailable: true, HealthStatus: "available", CheckedAt: tFresh, ExpiresAt: now.Add(24 * time.Hour), Message: "All probes healthy",
+		}); err != nil {
+			t.Fatalf("fresh tight-TTL write failed: %v", err)
+		}
+		stored, _ := store.Get(ctx, "tenant-alpha", "tool-ttl")
+		wantExp := tFresh.Add(20 * time.Second)
+		if !stored.RuntimeAvailability.ExpiresAt.Equal(wantExp) {
+			t.Fatalf("expected persisted ExpiresAt=%v (forged ignored), got %v", wantExp, stored.RuntimeAvailability.ExpiresAt)
+		}
+
+		// Once ExpiresAt passes (tested via projectFreshRuntimeAvailability at wantExp+1s), default 5m service
+		// projects 'stale' AND replaces stale 'All probes healthy' message (P3-1)!
+		decayed := svc.projectFreshRuntimeAvailability(stored.RuntimeAvailability, wantExp.Add(time.Second))
+		if decayed.IsAvailable || decayed.HealthStatus != "stale" || strings.Contains(decayed.Message, "All probes healthy") {
+			t.Fatalf("expected authority ExpiresAt decay to stale with replaced message, got %+v", decayed)
+		}
+
+		// Inline ValidateToolContract with uppercase "AVAILABLE" and 24h old CheckedAt -> projected 'stale'.
+		oldInline := &ToolDefinition{
+			ID: "tool-inline", TenantID: "tenant-alpha", EnvironmentID: "env-dev", Name: "Inline", Purpose: "Check case-insensitive freshness",
+			FunctionalState: ToolStateDraft, ExecutionNature: ExecutionNatureDeterministic, SupportedOperations: []string{"op"},
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "AVAILABLE", CheckedAt: now.Add(-24 * time.Hour), Message: "All probes healthy"},
+		}
+		resOld, err := svc.ValidateToolContract(ctx, &healthAuth, &ValidateToolContractRequest{TenantRef: "tenant-alpha", Tool: oldInline})
+		if err != nil || resOld.DecoupledRuntimeStatus != "stale" {
+			t.Fatalf("expected uppercase expired inline tool to project 'stale', err=%v status=%q", err, resOld.DecoupledRuntimeStatus)
+		}
+
+		// Inline ValidateToolContract with future CheckedAt (+24h) -> projected 'stale'.
+		futureInline := oldInline.Clone()
+		futureInline.RuntimeAvailability = RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now.Add(24 * time.Hour)}
+		resFut, err := svc.ValidateToolContract(ctx, &healthAuth, &ValidateToolContractRequest{TenantRef: "tenant-alpha", Tool: futureInline})
+		if err != nil || resFut.DecoupledRuntimeStatus != "stale" {
+			t.Fatalf("expected future-skewed inline tool to project 'stale', err=%v status=%q", err, resFut.DecoupledRuntimeStatus)
+		}
+
+		// Inline ValidateToolContract with missing CheckedAt -> projected 'unverified'.
+		zeroInline := oldInline.Clone()
+		zeroInline.RuntimeAvailability = RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available"}
+		resZero, err := svc.ValidateToolContract(ctx, &healthAuth, &ValidateToolContractRequest{TenantRef: "tenant-alpha", Tool: zeroInline})
+		if err != nil || resZero.DecoupledRuntimeStatus != "unverified" {
+			t.Fatalf("expected zero-checked_at inline tool to project 'unverified', err=%v status=%q", err, resZero.DecoupledRuntimeStatus)
+		}
+
+		// P3-1: whitespace/control-only authority rejection reason falls back to non-empty default error message.
+		blankReasonSvc := NewDefaultToolService(store).WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
+			authorized: false, reason: "\n\t  \r",
+		})
+		errBlankReason := blankReasonSvc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
+			IsAvailable: true, HealthStatus: "available", CheckedAt: now,
+		})
+		env, ok := errBlankReason.(*ErrorEnvelope)
+		if !ok || env.HTTPStatus != 403 || strings.TrimSpace(env.Message) == "" {
+			t.Fatalf("expected non-empty fallback 403 message for blank authority reason, got %+v", errBlankReason)
+		}
+	})
+
+	t.Run("P2_1_And_P3_1_AuditSecretRedactionCorrelationSanitizationAndNilEmptyTags", func(t *testing.T) {
+		samples := []struct {
+			name   string
+			input  string
+			secret string
+		}{
+			{"quoted_password", `password="supersecretvalue1"`, "supersecretvalue1"},
+			{"single_quoted_token", `token='mysecrettoken99'`, "mysecrettoken99"},
+			{"json_api_key", `{"api_key": "topsecretjsonkey"}`, "topsecretjsonkey"},
+			{"prefixed_db_password", `db_password=myDbPass1234`, "myDbPass1234"},
+			{"prefixed_jwt_token", `jwt_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123456`, "eyJhbGciOiJIUzI1NiJ9"},
+			{"basic_auth_header", `Authorization: Basic dXNlcjpwYXNzMTIz`, "dXNlcjpwYXNzMTIz"},
+			{"cred_url", `https://admin:s3cr3tpass@db.internal/v1`, "s3cr3tpass"},
+			{"stripe_live_key", `key sk_live_1234567890abcdef`, "sk_live_1234567890abcdef"},
+			{"github_ghu_token", `tok ghu_1234567890abcdef`, "ghu_1234567890abcdef"},
+		}
+		for _, tc := range samples {
+			out := scrubAuditText(tc.input)
+			if strings.Contains(out, tc.secret) {
+				t.Errorf("scrubAuditText(%s) leaked secret %q in %q", tc.name, tc.secret, out)
+			}
+		}
+
+		// Whitespace/control-injected CorrelationID and PrincipalID must be scrubbed in AuditRecords.
+		store := NewInMemoryStore()
+		svc := NewCatalogService(store)
+		_, _ = store.Create(ctx, &Asset{
+			ID: "asset-scrub", TenantID: "tenant-alpha", EnvironmentID: "env-dev", Type: AssetKindSkill,
+			Name: "Scrub Asset", DisplayName: "Before", LifecycleState: LifecycleStateDraft, FunctionalState: FunctionalStatePartial,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0"}, CreatedAt: now, UpdatedAt: now,
+		})
+		dirtyAuth := NewAuthContext("alice\nINJECTED password=pwnedsecret", "tenant-alpha", []string{"tenant-alpha"},
+			PermStudioLibraryRead, PermStudioSkillManage,
+		).WithEnvironment("env-dev", "env-dev")
+
+		// Blank whitespace CorrelationID regenerates a non-empty ID; nil-vs-empty tags yields no_field_change (P3-1).
+		respNoOp, err := svc.UpdateDraftMetadata(ctx, dirtyAuth, UpdateDraftMetadataRequest{
+			TenantRef: "tenant-alpha", AssetID: "asset-scrub", Tags: []string{}, CorrelationID: "   \t\n ",
+		})
+		if err != nil {
+			t.Fatalf("UpdateDraftMetadata no-op failed: %v", err)
+		}
+		a1 := respNoOp.Asset.AuditTrail[len(respNoOp.Asset.AuditTrail)-1]
+		if strings.TrimSpace(a1.CorrelationID) == "" || strings.ContainsAny(a1.CorrelationID, "\n\r\t") {
+			t.Fatalf("expected regenerated clean CorrelationID, got %q", a1.CorrelationID)
+		}
+		if strings.Contains(a1.Actor, "pwnedsecret") || strings.ContainsAny(a1.Actor, "\n\r") {
+			t.Fatalf("actor leaked secret or control char: %q", a1.Actor)
+		}
+		if a1.OldMetadata != "no_field_change" || a1.NewMetadata != "no_field_change" {
+			t.Fatalf("P3-1: nil-vs-empty tags should be no_field_change, got old=%q new=%q", a1.OldMetadata, a1.NewMetadata)
+		}
+
+		// Secret-injected CorrelationID is scrubbed before persisting.
+		respDirtyCorr, err := svc.AssignOwner(ctx, dirtyAuth, AssignOwnerRequest{
+			TenantRef: "tenant-alpha", AssetID: "asset-scrub",
+			NewOwner:      Owner{OwnerID: "owner-1", OwnerName: "SecOps", OwnerType: "team"},
+			CorrelationID: "corr-1\nINJECTED password=rawcorrsecret",
+		})
+		if err != nil {
+			t.Fatalf("AssignOwner failed: %v", err)
+		}
+		a2 := respDirtyCorr.Asset.AuditTrail[len(respDirtyCorr.Asset.AuditTrail)-1]
+		if strings.Contains(a2.CorrelationID, "rawcorrsecret") || strings.ContainsAny(a2.CorrelationID, "\n\r") {
+			t.Fatalf("AuditRecord.CorrelationID leaked secret or control char: %q", a2.CorrelationID)
+		}
+	})
+
+	t.Run("P2_2_GovernancePutBindsProvenanceUpdatedByAndUpdatedAtToAuditEntry", func(t *testing.T) {
+		store := NewInMemoryStore()
+		pub := &Asset{
+			ID: "asset-pub-gov", TenantID: "tenant-alpha", EnvironmentID: "env-dev", Type: AssetKindSkill,
+			Name: "Pub Gov", DisplayName: "Pub Gov", LifecycleState: LifecycleStatePublished, FunctionalState: FunctionalStateReady,
+			Version:    VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now.Add(-time.Hour), IsImmutable: true},
+			Provenance: Provenance{CreatedBy: "creator-1", CreatedAt: now.Add(-time.Hour), UpdatedBy: "creator-1", UpdatedAt: now.Add(-time.Minute)},
+			CreatedAt:  now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute),
+		}
+		created, err := store.Create(ctx, pub)
+		if err != nil {
+			t.Fatalf("store.Create: %v", err)
+		}
+
+		// Spoofed Provenance.UpdatedBy != AuditRecord.Actor MUST fail closed with ErrImmutableAssetMutation!
+		spoofActor := created.Clone()
+		spoofActor.Owner = Owner{OwnerID: "o2", OwnerName: "Owner Two", OwnerType: "team"}
+		spoofActor.Provenance.UpdatedBy = "spoofed-root"
+		spoofActor.Provenance.UpdatedAt = now
+		spoofActor.AuditTrail = append(spoofActor.AuditTrail, AuditRecord{
+			Timestamp: now, Actor: "alice", Reason: "assign", Action: "assign_owner", Version: "1.0.0", TenantID: "tenant-alpha",
+		})
+		if err := store.Put(ctx, spoofActor); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("expected ErrImmutableAssetMutation for spoofed Provenance.UpdatedBy, got %v", err)
+		}
+
+		// Backdated Provenance.UpdatedAt MUST fail closed with ErrImmutableAssetMutation!
+		backdated := created.Clone()
+		backdated.Owner = Owner{OwnerID: "o2", OwnerName: "Owner Two", OwnerType: "team"}
+		oldTS := now.Add(-2 * time.Hour)
+		backdated.Provenance.UpdatedBy = "alice"
+		backdated.Provenance.UpdatedAt = oldTS
+		backdated.AuditTrail = append(backdated.AuditTrail, AuditRecord{
+			Timestamp: oldTS, Actor: "alice", Reason: "assign", Action: "assign_owner", Version: "1.0.0", TenantID: "tenant-alpha",
+		})
+		if err := store.Put(ctx, backdated); !errors.Is(err, ErrImmutableAssetMutation) {
+			t.Fatalf("expected ErrImmutableAssetMutation for backdated Provenance.UpdatedAt, got %v", err)
+		}
+
+		// Legitimate governance Put with UpdatedBy/UpdatedAt bound to AuditRecord succeeds.
+		legit := created.Clone()
+		legit.Owner = Owner{OwnerID: "o2", OwnerName: "Owner Two", OwnerType: "team"}
+		legit.Provenance.UpdatedBy = "alice"
+		legit.Provenance.UpdatedAt = now
+		legit.AuditTrail = append(legit.AuditTrail, AuditRecord{
+			Timestamp: now, Actor: "alice", Reason: "assign", Action: "assign_owner", Version: "1.0.0", TenantID: "tenant-alpha",
+		})
+		if err := store.Put(ctx, legit); err != nil {
+			t.Fatalf("expected valid governance Put bound to AuditRecord to succeed, got %v", err)
+		}
+	})
+
+	t.Run("P2_3_DraftProviderRefsRejectOperationalStatesAndForgedProvenance", func(t *testing.T) {
+		store := NewInMemoryToolStore()
+		svc := NewDefaultToolService(store)
+		badAvails := []struct {
+			name string
+			av   RuntimeAvailabilityStatus
+		}{
+			{"degraded", RuntimeAvailabilityStatus{HealthStatus: "degraded"}},
+			{"unavailable", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}},
+			{"partial", RuntimeAvailabilityStatus{HealthStatus: "partial"}},
+			{"stale", RuntimeAvailabilityStatus{HealthStatus: "stale"}},
+			{"forged_source_on_unverified", RuntimeAvailabilityStatus{HealthStatus: "unverified", AuthoritativeSource: "cap-std-015-owner"}},
+			{"forged_evidence_on_unknown", RuntimeAvailabilityStatus{HealthStatus: "unknown", EvidenceRef: "ev-forged"}},
+			{"forged_checked_at", RuntimeAvailabilityStatus{HealthStatus: "unknown", CheckedAt: now.Add(365 * 24 * time.Hour)}},
+			{"forged_expires_at", RuntimeAvailabilityStatus{HealthStatus: "unknown", ExpiresAt: now.Add(time.Hour)}},
+		}
+		for i, tc := range badAvails {
+			_, err := svc.CreateDraftTool(ctx, &authorAuth, &CreateDraftToolRequest{
+				TenantRef: "tenant-alpha", ID: fmt.Sprintf("tool-bad-prov-%d", i), Name: "BadProv", Purpose: "Reject forged provider availability",
+				ProviderRefs: []ProviderReference{{ProviderID: "p1", ProviderType: "runtime-host", Availability: tc.av}},
+			})
+			assertStatusCode(t, "draft provider_refs rejects "+tc.name, err, 400, ErrorCodeInvalidMetadata)
+		}
+		// Clean unknown without provenance is permitted.
+		if _, err := svc.CreateDraftTool(ctx, &authorAuth, &CreateDraftToolRequest{
+			TenantRef: "tenant-alpha", ID: "tool-ok-prov", Name: "OkProv", Purpose: "Accept clean unknown provider status",
+			ProviderRefs: []ProviderReference{{ProviderID: "p1", ProviderType: "runtime-host", Availability: RuntimeAvailabilityStatus{HealthStatus: "unknown"}}},
+		}); err != nil {
+			t.Fatalf("expected clean unknown provider ref to succeed, got %v", err)
+		}
+	})
+
+	t.Run("P2_4_UpdateDraftToolExactSecurityCriticalDiffsAndNoOp", func(t *testing.T) {
+		store := NewInMemoryToolStore()
+		svc := NewDefaultToolService(store)
+		if _, err := svc.CreateDraftTool(ctx, &authorAuth, &CreateDraftToolRequest{
+			TenantRef: "tenant-alpha", ID: "tool-diff", Name: "Tool Diff", Purpose: "Initial purpose",
+			ExecutionNature: ExecutionNatureDeterministic, ActionClass: ActionClass0Observation,
+			SupportedOperations: []string{"read"},
+		}); err != nil {
+			t.Fatalf("CreateDraftTool: %v", err)
+		}
+
+		// Re-submitting identical Name must record no_field_change (no false positive).
+		noOp, err := svc.UpdateDraftTool(ctx, &authorAuth, &UpdateDraftToolRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-diff", Name: "Tool Diff",
+		})
+		if err != nil {
+			t.Fatalf("UpdateDraftTool no-op failed: %v", err)
+		}
+		aNoOp := noOp.AuditTrail[len(noOp.AuditTrail)-1]
+		if aNoOp.OldMetadata != "no_field_change" || aNoOp.NewMetadata != "no_field_change" {
+			t.Fatalf("expected no_field_change on unchanged re-submission, got old=%q new=%q", aNoOp.OldMetadata, aNoOp.NewMetadata)
+		}
+
+		// Escalating security-critical fields MUST capture exact pre and post values!
+		newClass := ActionClass4Destructive
+		newSE := SideEffectContext{HasSideEffects: true, MutationScope: "remote-target", IsReversible: false, Description: "mutates target with password=secret999"}
+		newOwner := Owner{OwnerID: "owner-sec", OwnerName: "SecOps", OwnerType: "team"}
+		esc, err := svc.UpdateDraftTool(ctx, &authorAuth, &UpdateDraftToolRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-diff",
+			ActionClass:         &newClass,
+			ExecutionNature:     ExecutionNatureAICapable,
+			Owner:               &newOwner,
+			SideEffects:         &newSE,
+			Boundary:            &ToolContractBoundary{ObjectKind: "tool"},
+			SupportedOperations: []string{"read", "isolate"},
+			Operations:          []ToolOperation{{OperationID: "op-1", Name: "isolate", Description: "Isolate host", SideEffectContext: newSE}},
+			Parameters:          []Parameter{{Name: "host_id", Type: "string", Required: true}},
+			OutputParameters:    []Parameter{{Name: "status", Type: "string", Required: true}},
+			Dependencies:        []Dependency{{Kind: "secret_reference", RefID: "sec-1"}},
+			ProviderRefs:        []ProviderReference{{ProviderID: "edr-host", ProviderType: "runtime-host"}},
+			Consumers:           []Consumer{{ConsumerType: "workflow", ConsumerRef: "wf-ir"}},
+			Limitations:         []string{"single-host-only"},
+		})
+		if err != nil {
+			t.Fatalf("UpdateDraftTool escalation failed: %v", err)
+		}
+		aEsc := esc.AuditTrail[len(esc.AuditTrail)-1]
+		for _, wantOld := range []string{"action_class=0", "execution_nature=deterministic", "owner=unknown", "side_effects={has=false", "supported_operations=[read]"} {
+			if !strings.Contains(aEsc.OldMetadata, wantOld) {
+				t.Errorf("OldMetadata missing %q: %q", wantOld, aEsc.OldMetadata)
+			}
+		}
+		for _, wantNew := range []string{"action_class=4", "execution_nature=ai-capable", "owner=owner-sec", "side_effects={has=true", "supported_operations=[read,isolate]", "operations=[op-1:isolate", "parameters=[host_id:string(req=true)]", "output_parameters=[status:string(req=true)]", "dependencies=[secret_reference:sec-1]", "provider_refs=[runtime-host:edr-host", "consumers=[workflow:wf-ir]", "limitations=[single-host-only]"} {
+			if !strings.Contains(aEsc.NewMetadata, wantNew) {
+				t.Errorf("NewMetadata missing %q: %q", wantNew, aEsc.NewMetadata)
+			}
+		}
+		if strings.Contains(aEsc.NewMetadata, "secret999") {
+			t.Fatalf("UpdateDraftTool audit leaked secret in NewMetadata: %q", aEsc.NewMetadata)
+		}
+		if strings.Contains(aEsc.NewMetadata, "name=") {
+			t.Fatalf("unchanged field 'name' should not appear in diff: %q", aEsc.NewMetadata)
 		}
 	})
 }

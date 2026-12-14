@@ -3,8 +3,8 @@
   "status": "measured",
   "reason": "Measured runtime security evidence for REM-03/REM-04 (AUDIT-D exact pre-mutation metadata/tool audit diffs + AUDIT-E runtime availability authority separation & CAP-STD-015 fail-closed port); anchored at main 07b271f7 (PR #249).",
   "source_commit": "07b271f7616a930db3916dde39104c42e9f24020",
-  "watched_tree_digest": "sha256:cc03c8a368dc67edad7879f79c0e30c1e7c7d44f804c13ab8e3f8479f13bee11",
-  "global_coverage_percent": 92.31170638371891,
+  "watched_tree_digest": "sha256:e8a52d52ad4f0c1a33f147b741a97926f8b8d597b15c28201190b458ad2d5954",
+  "global_coverage_percent": 92.36410698878343,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

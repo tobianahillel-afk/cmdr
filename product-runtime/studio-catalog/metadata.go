@@ -5,31 +5,50 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
-var (
-	auditSecretKVRe    = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?header|authorization)\s*[:=]\s*([^\s,;"']+)`)
-	auditBearerRe      = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`)
-	auditKnownPrefixRe = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,})\b`)
-)
-
-// scrubAuditText redacts inline secret-like tokens/credentials and control characters before
-// storing text in immutable audit trail entries (AUDIT-D).
+// scrubAuditText redacts inline secret-like tokens/credentials (auth headers, Bearer/Basic,
+// credential URLs, JWTs, known API/cloud prefixes, quoted/unquoted/prefixed KV pairs) and
+// control characters before storing text in immutable audit trail entries (AUDIT-D).
 func scrubAuditText(raw string) string {
 	cleaned := strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
 	}, raw)
-	cleaned = auditBearerRe.ReplaceAllString(cleaned, "Bearer [REDACTED]")
-	cleaned = auditKnownPrefixRe.ReplaceAllString(cleaned, "[REDACTED]")
-	cleaned = auditSecretKVRe.ReplaceAllString(cleaned, "${1}=[REDACTED]")
+	cleaned = inlineAuthHeaderPattern.ReplaceAllString(cleaned, "${1}[REDACTED]")
+	cleaned = inlineBearerPattern.ReplaceAllString(cleaned, "Bearer [REDACTED]")
+	cleaned = inlineCredURLPattern.ReplaceAllString(cleaned, "${1}[REDACTED]@")
+	cleaned = inlineTokenPattern.ReplaceAllString(cleaned, "${1}[REDACTED]")
+	cleaned = inlineSecretKVPattern.ReplaceAllString(cleaned, "${1}${2}[REDACTED]")
 	return strings.TrimSpace(cleaned)
+}
+
+func sanitizeAuditCorrelationID(raw string) string {
+	if cleaned := scrubAuditText(raw); cleaned != "" {
+		return cleaned
+	}
+	return GenerateCorrelationID()
+}
+
+func sanitizeAuditActor(principalID string) string {
+	// AUDIT-D: Strip control characters/secrets and never fabricate an authenticated role persona.
+	if cleaned := scrubAuditText(principalID); cleaned != "" {
+		return cleaned
+	}
+	return "unknown"
+}
+
+func equalStringSlicesIgnoreNil(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // buildDraftMetadataAuditDiff computes exact pre-mutation vs post-mutation diffs for every
@@ -47,7 +66,7 @@ func buildDraftMetadataAuditDiff(before, after *Asset) (string, string) {
 	}
 	add("display_name", before.DisplayName, after.DisplayName)
 	add("description", before.Description, after.Description)
-	if !reflect.DeepEqual(before.Tags, after.Tags) {
+	if !equalStringSlicesIgnoreNil(before.Tags, after.Tags) {
 		oldParts = append(oldParts, fmt.Sprintf("tags=[%s]", scrubAuditText(strings.Join(before.Tags, ","))))
 		newParts = append(newParts, fmt.Sprintf("tags=[%s]", scrubAuditText(strings.Join(after.Tags, ","))))
 	}
@@ -573,10 +592,7 @@ func (s *DefaultCatalogService) SuggestClassificationAndTags(ctx context.Context
 
 // AssignOwner implements Class 2 assignment of owner reference with explicit unknown fallback (REQ-OBJ-009).
 func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContext, req AssignOwnerRequest) (*AssignOwnerResponse, error) {
-	corrID := req.CorrelationID
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
-	}
+	corrID := sanitizeAuditCorrelationID(req.CorrelationID)
 
 	// 1. Tenant validation & active-tenant mutation guard (forbids cross-tenant mutation even under MSSP ATS)
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corrID); errEnv != nil {
@@ -597,10 +613,7 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 	}
 
 	// 4. Atomic owner update when backed by AtomicAssetStore (eliminating concurrent Get+Put lost updates)
-	actor := strings.TrimSpace(auth.PrincipalID)
-	if actor == "" {
-		actor = "unknown"
-	}
+	actor := sanitizeAuditActor(auth.PrincipalID)
 	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = "Asset owner reference assignment"
@@ -707,10 +720,7 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 
 // UpdateDraftMetadata implements Class 2 editing of draft metadata.
 func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth AuthContext, req UpdateDraftMetadataRequest) (*UpdateDraftMetadataResponse, error) {
-	corrID := req.CorrelationID
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
-	}
+	corrID := sanitizeAuditCorrelationID(req.CorrelationID)
 
 	// 1. Tenant validation & active-tenant mutation guard
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corrID); errEnv != nil {
@@ -730,10 +740,7 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required", corrID, 400, false)
 	}
 
-	actor := strings.TrimSpace(auth.PrincipalID)
-	if actor == "" {
-		actor = "unknown"
-	}
+	actor := sanitizeAuditActor(auth.PrincipalID)
 	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = "Draft metadata update"
@@ -1030,10 +1037,7 @@ func wouldCreateSupersessionCycle(allTenantAssets []*Asset, olderID, newerID str
 // RecordSupersession implements Class 2 linking of prior version to newer version (CAP-STD-002 Section 11, 12, 16)
 // with full-graph transitive cycle rejection, kind/version compatibility, universal kind RBAC, and atomic dual commit.
 func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth AuthContext, req RecordSupersessionRequest) (*RecordSupersessionResponse, error) {
-	corrID := req.CorrelationID
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
-	}
+	corrID := sanitizeAuditCorrelationID(req.CorrelationID)
 
 	// 1. Tenant validation & active-tenant mutation guard
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corrID); errEnv != nil {
@@ -1070,10 +1074,7 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 	}
 
 	now := time.Now().UTC()
-	actor := strings.TrimSpace(auth.PrincipalID)
-	if actor == "" {
-		actor = "unknown"
-	}
+	actor := sanitizeAuditActor(auth.PrincipalID)
 	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = fmt.Sprintf("Asset %s superseded by %s", olderID, newerID)
@@ -1286,11 +1287,15 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 			// Append-only compensating rollback for immutable published assets on legacy 5-method Store wrappers.
 			compensating := newerAsset.Clone()
 			compensating.Supersession.Supersedes = originalNewer.Supersession.Supersedes
-			compensating.UpdatedAt = time.Now().UTC()
+			rollbackAt := time.Now().UTC()
+			if rollbackAt.Before(compensating.Provenance.UpdatedAt) {
+				rollbackAt = compensating.Provenance.UpdatedAt
+			}
+			compensating.UpdatedAt = rollbackAt
 			compensating.Provenance.UpdatedBy = actor
-			compensating.Provenance.UpdatedAt = compensating.UpdatedAt
+			compensating.Provenance.UpdatedAt = rollbackAt
 			compensating.AuditTrail = append(compensating.AuditTrail, AuditRecord{
-				Timestamp:       compensating.UpdatedAt,
+				Timestamp:       rollbackAt,
 				Actor:           actor,
 				Reason:          "Compensating rollback after failed older-asset supersession write",
 				OldMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", olderID)),
@@ -1319,10 +1324,7 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 
 // GetSupersessionHistory implements historical lineage navigation (CAP-STD-002 Section 11, 16, 25).
 func (s *DefaultCatalogService) GetSupersessionHistory(ctx context.Context, auth AuthContext, req SupersessionHistoryRequest) (*SupersessionHistoryResponse, error) {
-	corrID := req.CorrelationID
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
-	}
+	corrID := sanitizeAuditCorrelationID(req.CorrelationID)
 
 	// 1. Tenant validation
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corrID); errEnv != nil {
