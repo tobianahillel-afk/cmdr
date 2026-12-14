@@ -22,7 +22,7 @@ func (s sessions) ResolveInspectionSession(r *http.Request) (context.Context, ho
 	if r.Header.Get("Authorization") != "Bearer "+s.token {
 		return nil, host.Session{}, errors.New("unauthenticated synthetic client")
 	}
-	return r.Context(), host.Session{Principal: "analyst", Tenant: "tenant-a", Environment: "prod"}, nil
+	return r.Context(), host.Session{Principal: "analyst", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}, nil
 }
 
 type searchOwner struct{}
@@ -43,13 +43,13 @@ func (telemetryOwner) ReadAuthorizedInspectionEvent(_ context.Context, s host.Se
 	return host.AuthorizedEvent{
 		Allowed: true, RawDecision: inspection.AccessDeny, RenderDecision: inspection.AccessAllow,
 		Event: inspection.Event{
-			Ref: "event-1", TenantRef: s.Tenant, State: inspection.StatePartial,
-			Source: inspection.SourceMetadata{SourceRef: "edr", DataSourceRef: "endpoint-a", Kind: "telemetry"},
-			Parser: inspection.ParserMetadata{ParserRef: "parser-a", Version: "v1", Status: "degraded"},
-			SourceFields: map[string]string{"source.ip": "192.0.2.4"},
+			Ref: "event-1", TenantRef: s.Tenant, EnvironmentRef: s.Environment, State: inspection.StatePartial,
+			Source:           inspection.SourceMetadata{SourceRef: "edr", DataSourceRef: "endpoint-a", Kind: "telemetry"},
+			Parser:           inspection.ParserMetadata{ParserRef: "parser-a", Version: "v1", Status: "degraded"},
+			SourceFields:     map[string]string{"source.ip": "192.0.2.4"},
 			NormalizedFields: map[string]string{"network.client.ip": "192.0.2.4"},
-			MissingFields: []string{"network.server.ip"},
-			RawPayload: []byte("RAW-PRIVATE-STRING"), RenderedPayload: []byte("rendered authorized"),
+			MissingFields:    []string{"network.server.ip"},
+			RawPayload:       []byte("RAW-PRIVATE-STRING"), RenderedPayload: []byte("rendered authorized"),
 			RawDerivedSensitive: map[string]string{"secret.token": "RAW-PRIVATE-STRING"},
 			Enrichments: []inspection.EventEnrichment{{
 				Producer: "detector-a", Version: "v3", Freshness: "stale",

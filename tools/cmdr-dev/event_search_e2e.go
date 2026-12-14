@@ -35,6 +35,9 @@ var eventSearchAdversarialTests = []string{
 	"TestValidateBackendResultRejectsMalformedEvidence",
 	"TestValidateHardeningEnvironmentAndQueryStructure",
 	"TestOrchestratorOperationAuthorizerAndProvenance",
+	"TestAUDIT_H_CreateAuthorizedAndStrictBackendEnvironment",
+	"TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency",
+	"TestAUDIT_I_StoreAndCoordinatorEdgeCases",
 }
 
 var eventSearchRequiredLimitations = []string{
@@ -459,8 +462,9 @@ func validateEventSearchRuntimeUnchangedOrReverified(root, evidenceHead, current
 }
 
 // validateEventSearchHardeningFollowupProof accepts only the exact L2-approved
-// PR #245 CAP-INV-002 bounded hardening delta (pinned by Git blob SHA-1) anchored
-// to the verified historical Go module blob, paired with fresh go test and go vet.
+// PR #245 (5-file) or PR #252 REM-06/REM-07 (8-file) CAP-INV-002 hardening delta
+// (pinned by Git blob SHA-1) anchored to the verified historical Go module blob,
+// paired with fresh go test and go vet.
 func validateEventSearchHardeningFollowupProof(root, oldCommit, currentCommit string) error {
 	oldCommit, err := validateFullCommitID(oldCommit)
 	if err != nil {
@@ -473,11 +477,21 @@ func validateEventSearchHardeningFollowupProof(root, oldCommit, currentCommit st
 	if err := ensureGitAncestor(root, oldCommit, currentCommit); err != nil {
 		return fmt.Errorf("event-search evidence ancestry: %w", err)
 	}
-	approved := map[string]string{
+	approvedPR245 := map[string]string{
 		"product-runtime/event-search/cmd/perf-probe/main_test.go": "52e1a875b1f2f3229a8342979cd6005c9e6906e1",
 		"product-runtime/event-search/go.mod":                      "280e4e93c2a319030a52d35918ead2561162cbca",
 		"product-runtime/event-search/hardening_test.go":           "b8fe1ff43d36ff8e120b524ffb941841159cb0ed",
 		"product-runtime/event-search/search_job.go":               "958e4d08f393992c7a624c6a2f9b8eb6ac07bdef",
+		"product-runtime/event-search/validator.go":                "90b2607785b1cca2c0a18b1937f4560fdd25c552",
+	}
+	approvedPR252 := map[string]string{
+		"product-runtime/event-search/cmd/perf-probe/main.go":      "38652360e40b492ad486c1af2f3217b69b9f2096",
+		"product-runtime/event-search/cmd/perf-probe/main_test.go": "52e1a875b1f2f3229a8342979cd6005c9e6906e1",
+		"product-runtime/event-search/coordinator.go":              "d084defc7171d94c1c952f353674f3966ebf9b5f",
+		"product-runtime/event-search/coordinator_test.go":         "e5339aca96e7c2d89e010f482cef9f177237f29b",
+		"product-runtime/event-search/go.mod":                      "40fbf6b9196f950c508c85bf18582aa66d01efde",
+		"product-runtime/event-search/hardening_test.go":           "b8fe1ff43d36ff8e120b524ffb941841159cb0ed",
+		"product-runtime/event-search/search_job.go":               "37aa83c45b8417257fe02fde0289d1da1f443e5c",
 		"product-runtime/event-search/validator.go":                "90b2607785b1cca2c0a18b1937f4560fdd25c552",
 	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", eventSearchRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
@@ -486,8 +500,14 @@ func validateEventSearchHardeningFollowupProof(root, oldCommit, currentCommit st
 		return fmt.Errorf("inspect event-search source delta: %w", err)
 	}
 	paths := strings.Fields(strings.TrimSpace(string(out)))
-	if len(paths) != len(approved) {
-		return fmt.Errorf("expected exactly %d independently approved event-search hardening files, got %v", len(approved), paths)
+	var approved map[string]string
+	switch len(paths) {
+	case len(approvedPR245):
+		approved = approvedPR245
+	case len(approvedPR252):
+		approved = approvedPR252
+	default:
+		return fmt.Errorf("expected exactly %d or %d independently approved event-search hardening files, got %v", len(approvedPR245), len(approvedPR252), paths)
 	}
 	for _, path := range paths {
 		want, ok := approved[path]
@@ -498,7 +518,7 @@ func validateEventSearchHardeningFollowupProof(root, oldCommit, currentCommit st
 		got, err := blob.Output()
 		trimmedGot := strings.TrimSpace(string(got))
 		if err != nil || (trimmedGot != want && (path != "product-runtime/event-search/go.mod" || trimmedGot != "40fbf6b9196f950c508c85bf18582aa66d01efde")) {
-			return fmt.Errorf("event-search blob differs from reviewed PR #245/#248 hardening for %s", path)
+			return fmt.Errorf("event-search blob differs from reviewed PR #245/#248/#252 hardening for %s", path)
 		}
 		if path == "product-runtime/event-search/go.mod" {
 			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.

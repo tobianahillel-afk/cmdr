@@ -29,6 +29,7 @@ const (
 type Operation string
 
 const (
+	OpJobCreate  Operation = "search-job.create"
 	OpJobStart   Operation = "search-job.start"
 	OpJobExecute Operation = "search-job.execute"
 	OpJobCancel  Operation = "search-job.cancel"
@@ -177,16 +178,40 @@ func newOrchestrator(backend Backend, now func() time.Time, newID func(string) (
 	return &Orchestrator{backend: backend, now: now, newID: newID}, nil
 }
 
+// Create constructs a queued SearchJob while preserving backward compatibility
+// with legacy/fixture callers that omit AuthorizedEnvironments or QueryText.
+// When an OperationAuthorizer is attached (via NewAuthorizedOrchestrator), OpJobCreate
+// is enforced automatically. Authoritative production paths MUST call CreateAuthorized
+// (which enforces ValidateStrict plus fail-closed OpJobCreate with caller ctx).
 func (o *Orchestrator) Create(in Input, audit AuditContext) (SearchJob, error) {
+	return o.create(context.Background(), in, audit, false)
+}
+
+// CreateAuthorized enforces ValidateStrict (mandatory AuthorizedEnvironments and
+// structurally valid QueryText) and fail-closed OpJobCreate authorization via ctx
+// before constructing a queued SearchJob (AUDIT-H).
+func (o *Orchestrator) CreateAuthorized(ctx context.Context, in Input, audit AuditContext) (SearchJob, error) {
+	return o.create(ctx, in, audit, true)
+}
+
+func (o *Orchestrator) create(ctx context.Context, in Input, audit AuditContext, strict bool) (SearchJob, error) {
 	if !validAuditContext(audit) {
 		return SearchJob{}, ErrInvalidAuditContext
 	}
 	if err := o.checkReady(); err != nil {
 		return SearchJob{}, err
 	}
-	validated := Validate(in)
+	var validated Result
+	if strict {
+		validated = ValidateStrict(in)
+	} else {
+		validated = Validate(in)
+	}
 	if !validated.Allowed {
 		return SearchJob{}, fmt.Errorf("event search validation rejected: %s", validated.ErrorCode)
+	}
+	if err := o.authorizeEnvelope(ctx, OpJobCreate, validated.Envelope, audit, strict); err != nil {
+		return SearchJob{}, err
 	}
 
 	jobID, err := o.nextIdentity("job")
@@ -365,7 +390,8 @@ func (o *Orchestrator) execute(ctx context.Context, job SearchJob, audit AuditCo
 		return o.failExecution(job, audit, "backend-execution"), ErrBackendExecution
 	}
 
-	state, refs, failures, err := validateBackendResult(job, result)
+	requireEnv := requireAuth || !isNilInterface(o.authorizer)
+	state, refs, failures, err := validateBackendResultWithPolicy(job, result, requireEnv)
 	if err != nil {
 		return o.failExecution(job, audit, "backend-result-invalid"), err
 	}
@@ -459,6 +485,33 @@ func (o *Orchestrator) checkReady() error {
 	return nil
 }
 
+func (o *Orchestrator) authorizeEnvelope(ctx context.Context, op Operation, env Envelope, audit AuditContext, requireConfigured bool) error {
+	if o == nil || isNilInterface(o.authorizer) {
+		if requireConfigured {
+			return fmt.Errorf("%w: %s", ErrOperationUnauthorized, op)
+		}
+		return nil
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return fmt.Errorf("%w: %s", ErrOperationUnauthorized, op)
+	}
+	req := OperationAuthRequest{
+		Operation:      op,
+		ActorRef:       audit.ActorRef,
+		TenantRef:      env.TenantRef,
+		EnvironmentRef: env.EnvironmentRef,
+		Sources:        append([]string(nil), env.Sources...),
+		CorrelationID:  env.CorrelationID,
+		QueryVersion:   env.QueryVersion,
+		QueryText:      env.QueryText,
+		Rationale:      audit.Rationale,
+	}
+	if err := o.authorizer.AuthorizeOperation(ctx, req); err != nil {
+		return fmt.Errorf("%w: %s", ErrOperationUnauthorized, op)
+	}
+	return nil
+}
+
 func (o *Orchestrator) authorize(ctx context.Context, op Operation, job SearchJob, audit AuditContext, requireConfigured bool) error {
 	if o == nil || isNilInterface(o.authorizer) {
 		if requireConfigured {
@@ -466,7 +519,7 @@ func (o *Orchestrator) authorize(ctx context.Context, op Operation, job SearchJo
 		}
 		return nil
 	}
-	if ctx == nil {
+	if ctx == nil || ctx.Err() != nil {
 		return fmt.Errorf("%w: %s", ErrOperationUnauthorized, op)
 	}
 	req := OperationAuthRequest{
@@ -572,13 +625,21 @@ func backendRequest(job SearchJob) BackendRequest {
 }
 
 func validateBackendResult(job SearchJob, result BackendResult) (JobState, []ResultReference, []SourceFailure, error) {
+	return validateBackendResultWithPolicy(job, result, false)
+}
+
+func validateBackendResultWithPolicy(job SearchJob, result BackendResult, requireEnvironment bool) (JobState, []ResultReference, []SourceFailure, error) {
 	reject := func(reason string) (JobState, []ResultReference, []SourceFailure, error) {
 		return JobFailed, nil, nil, fmt.Errorf("%w: %s", ErrBackendResultInvalid, reason)
 	}
 	if result.TenantRef != job.Provenance.TenantRef {
 		return reject("tenant mismatch")
 	}
-	if result.EnvironmentRef != "" && result.EnvironmentRef != job.Provenance.EnvironmentRef {
+	if requireEnvironment {
+		if strings.TrimSpace(result.EnvironmentRef) == "" || result.EnvironmentRef != job.Provenance.EnvironmentRef {
+			return reject("environment mismatch")
+		}
+	} else if result.EnvironmentRef != "" && result.EnvironmentRef != job.Provenance.EnvironmentRef {
 		return reject("environment mismatch")
 	}
 

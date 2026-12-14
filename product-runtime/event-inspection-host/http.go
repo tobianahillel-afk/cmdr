@@ -25,9 +25,10 @@ var opaqueRef = regexp.MustCompile(`^[A-Za-z0-9_.:/-]{1,256}$`)
 
 // Session is populated by trusted host authentication, never request JSON.
 type Session struct {
-	Principal   string
-	Tenant      string
-	Environment string
+	Principal              string
+	Tenant                 string
+	Environment            string
+	AuthorizedEnvironments []string
 }
 
 type SessionResolver interface {
@@ -151,7 +152,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, http.StatusBadRequest)
 		return
 	}
-	if !validRef(query.TenantRef) || query.TenantRef == "*" || !validRef(query.EnvironmentRef) ||
+	if !validRef(query.TenantRef) || isWildcardScope(query.TenantRef) ||
+		!validRef(query.EnvironmentRef) || isWildcardScope(query.EnvironmentRef) ||
 		!validRef(query.EventRef) || !validRef(query.JobID) || !validRef(query.RunID) ||
 		!validRef(query.CorrelationID) || !validRef(query.SourceHint) {
 		unavailable(w, http.StatusBadRequest)
@@ -186,8 +188,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *handler) authorizedInspection(r *http.Request, query Request) (context.Context, inspection.Result, AuthorizedEvent, Session, bool) {
 	ctx, session, err := h.sessions.ResolveInspectionSession(r)
 	if err != nil || ctx == nil || ctx.Err() != nil || !validRef(session.Principal) ||
-		!validRef(session.Tenant) || !validRef(session.Environment) ||
+		!validRef(session.Tenant) || isWildcardScope(session.Tenant) ||
+		!validRef(session.Environment) || isWildcardScope(session.Environment) ||
 		session.Tenant != query.TenantRef || session.Environment != query.EnvironmentRef {
+		return nil, inspection.Result{}, AuthorizedEvent{}, Session{}, false
+	}
+	authEnvs, ok := resolvedAuthorizedEnvironments(session)
+	if !ok {
 		return nil, inspection.Result{}, AuthorizedEvent{}, Session{}, false
 	}
 	// Authorization is source-owned. The query and sourceHint never grant access.
@@ -197,19 +204,48 @@ func (h *handler) authorizedInspection(r *http.Request, query Request) (context.
 	}
 	owned, err := h.events.ReadAuthorizedInspectionEvent(ctx, session, query)
 	if err != nil || !owned.Allowed || ctx.Err() != nil || r.Context().Err() != nil ||
-		owned.Event.Ref != query.EventRef || owned.Event.TenantRef != session.Tenant {
+		owned.Event.Ref != query.EventRef || owned.Event.TenantRef != session.Tenant ||
+		owned.Event.EnvironmentRef != session.Environment {
 		return nil, inspection.Result{}, AuthorizedEvent{}, Session{}, false
 	}
-	result := inspection.Project(inspection.Input{
+	result := inspection.ProjectStrict(inspection.Input{
 		TenantRef: session.Tenant, AuthorizedTenants: []string{session.Tenant},
-		EnvironmentRef: session.Environment, Permissions: []string{inspection.PermissionTelemetryRead},
-		RawAccessDecision: owned.RawDecision, RenderedAccessDecision: owned.RenderDecision,
+		EnvironmentRef: session.Environment, AuthorizedEnvironments: authEnvs,
+		RequireEventEnvironment: true,
+		Permissions:             []string{inspection.PermissionTelemetryRead},
+		RawAccessDecision:       owned.RawDecision, RenderedAccessDecision: owned.RenderDecision,
 		CorrelationID: query.CorrelationID, Event: owned.Event,
 	})
 	if !result.Allowed || result.Projection == nil {
 		return nil, inspection.Result{}, AuthorizedEvent{}, Session{}, false
 	}
 	return ctx, result, owned, session, true
+}
+
+func isWildcardScope(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed == "*" || trimmed == "%" || strings.EqualFold(trimmed, "all")
+}
+
+func resolvedAuthorizedEnvironments(session Session) ([]string, bool) {
+	if len(session.AuthorizedEnvironments) == 0 {
+		return []string{session.Environment}, true
+	}
+	out := make([]string, 0, len(session.AuthorizedEnvironments))
+	matched := false
+	for _, env := range session.AuthorizedEnvironments {
+		if !validRef(env) || isWildcardScope(env) {
+			return nil, false
+		}
+		if env == session.Environment {
+			matched = true
+		}
+		out = append(out, env)
+	}
+	if !matched {
+		return nil, false
+	}
+	return out, true
 }
 
 func validRef(s string) bool { return opaqueRef.MatchString(s) }
@@ -239,30 +275,30 @@ type browserEnrichment struct {
 }
 
 type browserProjection struct {
-	Kind                string                            `json:"kind"`
-	TenantRef           string                            `json:"tenantRef"`
-	EnvironmentRef      string                            `json:"environmentRef"`
-	EventRef            string                            `json:"eventRef"`
-	CorrelationID       string                            `json:"correlationId"`
-	State               inspection.EventState             `json:"state"`
-	Source              browserSource                     `json:"source"`
-	Parser              browserParser                     `json:"parser"`
-	SourceFields        map[string]string                 `json:"sourceFields"`
-	NormalizedFields    map[string]string                 `json:"normalizedFields"`
-	RawDerivedSensitive map[string]string                 `json:"rawDerivedSensitive,omitempty"`
-	MissingFields       []string                          `json:"missingFields"`
-	Enrichments         []browserEnrichment               `json:"enrichments"`
-	Raw                 payload                            `json:"raw"`
-	Rendered            payload                            `json:"rendered"`
+	Kind                string                `json:"kind"`
+	TenantRef           string                `json:"tenantRef"`
+	EnvironmentRef      string                `json:"environmentRef"`
+	EventRef            string                `json:"eventRef"`
+	CorrelationID       string                `json:"correlationId"`
+	State               inspection.EventState `json:"state"`
+	Source              browserSource         `json:"source"`
+	Parser              browserParser         `json:"parser"`
+	SourceFields        map[string]string     `json:"sourceFields"`
+	NormalizedFields    map[string]string     `json:"normalizedFields"`
+	RawDerivedSensitive map[string]string     `json:"rawDerivedSensitive,omitempty"`
+	MissingFields       []string              `json:"missingFields"`
+	Enrichments         []browserEnrichment   `json:"enrichments"`
+	Raw                 payload               `json:"raw"`
+	Rendered            payload               `json:"rendered"`
 }
 
 func toBrowserProjection(p inspection.Projection, raw, rendered inspection.AccessDecision) (browserProjection, bool) {
 	result := browserProjection{
 		Kind: "inspection", TenantRef: p.TenantRef, EnvironmentRef: p.EnvironmentRef,
 		EventRef: p.EventRef, CorrelationID: p.CorrelationID, State: p.State,
-		Source: browserSource{SourceRef: p.Source.SourceRef, DataSourceRef: p.Source.DataSourceRef},
-		Parser: browserParser{ParserRef: p.Parser.ParserRef, Version: p.Parser.Version, Status: p.Parser.Status},
-		SourceFields: p.SourceFields,
+		Source:           browserSource{SourceRef: p.Source.SourceRef, DataSourceRef: p.Source.DataSourceRef},
+		Parser:           browserParser{ParserRef: p.Parser.ParserRef, Version: p.Parser.Version, Status: p.Parser.Status},
+		SourceFields:     p.SourceFields,
 		NormalizedFields: p.NormalizedFields, RawDerivedSensitive: p.RawDerivedSensitive,
 		MissingFields: p.MissingFields, Enrichments: make([]browserEnrichment, 0, len(p.Enrichments)),
 		Raw: payload{Access: "denied"}, Rendered: payload{Access: "denied"},
@@ -273,7 +309,9 @@ func toBrowserProjection(p inspection.Projection, raw, rendered inspection.Acces
 		return browserProjection{}, false
 	}
 	for _, field := range p.MissingFields {
-		if !validField(field) { return browserProjection{}, false }
+		if !validField(field) {
+			return browserProjection{}, false
+		}
 	}
 	for _, e := range p.Enrichments {
 		if !validRef(e.Producer) || !boundedText(e.Version, 256) ||
@@ -286,11 +324,15 @@ func toBrowserProjection(p inspection.Projection, raw, rendered inspection.Acces
 		})
 	}
 	if raw == inspection.AccessAllow {
-		if !utf8.Valid(p.RawPayload) || len(p.RawPayload) > 65536 { return browserProjection{}, false }
+		if !utf8.Valid(p.RawPayload) || len(p.RawPayload) > 65536 {
+			return browserProjection{}, false
+		}
 		result.Raw = payload{Access: "allowed", Text: string(p.RawPayload)}
 	}
 	if rendered == inspection.AccessAllow {
-		if !utf8.Valid(p.RenderedPayload) || len(p.RenderedPayload) > 65536 { return browserProjection{}, false }
+		if !utf8.Valid(p.RenderedPayload) || len(p.RenderedPayload) > 65536 {
+			return browserProjection{}, false
+		}
 		result.Rendered = payload{Access: "allowed", Text: string(p.RenderedPayload)}
 	}
 	return result, true
@@ -307,9 +349,13 @@ func boundedText(s string, max int) bool {
 }
 
 func boundedFields(fields map[string]string) bool {
-	if len(fields) > 256 { return false }
+	if len(fields) > 256 {
+		return false
+	}
 	for k, v := range fields {
-		if !validField(k) || !boundedText(v, 4096) { return false }
+		if !validField(k) || !boundedText(v, 4096) {
+			return false
+		}
 	}
 	return true
 }

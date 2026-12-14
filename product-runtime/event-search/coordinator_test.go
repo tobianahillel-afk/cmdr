@@ -1,0 +1,1026 @@
+package eventsearch
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type toggleAuthorizer struct {
+	mu      sync.RWMutex
+	allowed map[Operation]bool
+	reqs    []OperationAuthRequest
+}
+
+func newAllowAllAuthorizer() *toggleAuthorizer {
+	return &toggleAuthorizer{
+		allowed: map[Operation]bool{
+			OpJobCreate:  true,
+			OpJobStart:   true,
+			OpJobExecute: true,
+			OpJobCancel:  true,
+			OpJobRetry:   true,
+		},
+	}
+}
+
+func (a *toggleAuthorizer) SetAllowed(op Operation, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.allowed[op] = ok
+}
+
+func (a *toggleAuthorizer) AuthorizeOperation(_ context.Context, req OperationAuthRequest) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.reqs = append(a.reqs, req)
+	if !a.allowed[req.Operation] {
+		return errors.New("INTERNAL_PDP_DENY_DETAIL")
+	}
+	return nil
+}
+
+type funcBackend struct {
+	fn func(context.Context, BackendRequest) (BackendResult, error)
+}
+
+func (f funcBackend) Execute(ctx context.Context, req BackendRequest) (BackendResult, error) {
+	return f.fn(ctx, req)
+}
+
+func strictValidInput() Input {
+	in := validInput()
+	in.AuthorizedEnvironments = []string{"env-prod"}
+	in.QueryText = "host=web-01 AND level=error"
+	in.RequireQueryText = true
+	return in
+}
+
+func TestAUDIT_H_CreateAuthorizedAndStrictBackendEnvironment(t *testing.T) {
+	ctx := context.Background()
+	auth := newAllowAllAuthorizer()
+	backend := funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		return BackendResult{
+			TenantRef:        req.TenantRef,
+			EnvironmentRef:   req.EnvironmentRef,
+			CompletedSources: append([]string(nil), req.Sources...),
+			ResultRefs:       []ResultReference{{Source: req.Sources[0], Ref: "evt-1"}},
+		}, nil
+	}}
+	orch, err := NewAuthorizedOrchestrator(backend, auth)
+	if err != nil {
+		t.Fatalf("NewAuthorizedOrchestrator: %v", err)
+	}
+
+	// Legacy orchestrator fails closed on CreateAuthorized.
+	legacy, _ := NewOrchestrator(backend)
+	if _, err := legacy.CreateAuthorized(ctx, strictValidInput(), testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("expected ErrOperationUnauthorized from legacy CreateAuthorized, got %v", err)
+	}
+	// Nil ctx or cancelled ctx fails closed on CreateAuthorized.
+	if _, err := orch.CreateAuthorized(nil, strictValidInput(), testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("expected ErrOperationUnauthorized on nil ctx, got %v", err)
+	}
+	// Missing AuthorizedEnvironments or blank QueryText rejected by ValidateStrict in CreateAuthorized.
+	noEnv := strictValidInput()
+	noEnv.AuthorizedEnvironments = nil
+	if _, err := orch.CreateAuthorized(ctx, noEnv, testAudit()); err == nil || !strings.Contains(err.Error(), string(ErrorUnauthorizedEnvironment)) {
+		t.Fatalf("expected unauthorized-environment from CreateAuthorized, got %v", err)
+	}
+	noQuery := strictValidInput()
+	noQuery.QueryText = ""
+	if _, err := orch.CreateAuthorized(ctx, noQuery, testAudit()); err == nil || !strings.Contains(err.Error(), string(ErrorInvalidQuery)) {
+		t.Fatalf("expected invalid-query from CreateAuthorized, got %v", err)
+	}
+
+	// Revoking OpJobCreate rejects BOTH CreateAuthorized and Create on an authorized orchestrator.
+	auth.SetAllowed(OpJobCreate, false)
+	if _, err := orch.CreateAuthorized(ctx, strictValidInput(), testAudit()); !errors.Is(err, ErrOperationUnauthorized) || strings.Contains(err.Error(), "INTERNAL_PDP_DENY_DETAIL") {
+		t.Fatalf("expected sanitized ErrOperationUnauthorized on denied CreateAuthorized, got %v", err)
+	}
+	if _, err := orch.Create(strictValidInput(), testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("expected OpJobCreate enforcement in Create when authorizer is configured, got %v", err)
+	}
+	auth.SetAllowed(OpJobCreate, true)
+
+	job, err := orch.CreateAuthorized(ctx, strictValidInput(), testAudit())
+	if err != nil || job.State != JobQueued || job.Provenance.QueryText != "host=web-01 AND level=error" {
+		t.Fatalf("CreateAuthorized failed: err=%v job=%+v", err, job)
+	}
+
+	// Authoritative ExecuteAuthorized MUST reject BackendResult with empty EnvironmentRef.
+	missingEnvBackend := funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		return BackendResult{
+			TenantRef:        req.TenantRef,
+			EnvironmentRef:   "",
+			CompletedSources: append([]string(nil), req.Sources...),
+			ResultRefs:       []ResultReference{{Source: req.Sources[0], Ref: "evt-leak"}},
+		}, nil
+	}}
+	strictOrch, err := NewAuthorizedOrchestrator(missingEnvBackend, auth)
+	if err != nil {
+		t.Fatalf("NewAuthorizedOrchestrator: %v", err)
+	}
+	failed, err := strictOrch.ExecuteAuthorized(ctx, job, testAudit())
+	if !errors.Is(err, ErrBackendResultInvalid) || failed.State != JobFailed || len(failed.ResultRefs) != 0 {
+		t.Fatalf("expected ErrBackendResultInvalid on empty BackendResult.EnvironmentRef, got state=%s refs=%v err=%v", failed.State, failed.ResultRefs, err)
+	}
+}
+
+// TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency covers all 7 mandatory AUDIT-I tests:
+// 1. Cancel before start
+// 2. Cancel during live execution (bound to backend context)
+// 3. Simultaneous cancel vs completion race
+// 4. Double execution prevention
+// 5. Concurrent retry with unique IDs/RunIDs
+// 6. Permission revocation across Create/Start/Execute/Cancel/Retry
+// 7. Restart and durable restoration (+ timeout partial-result preservation)
+func TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+
+	// Constructor fail-closed checks.
+	legacyOrch, _ := NewOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		return BackendResult{TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, CompletedSources: req.Sources}, nil
+	}})
+	if _, err := NewSearchJobCoordinator(legacyOrch, NewInMemorySearchJobStore()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("expected fail-closed rejection when orchestrator lacks authorizer, got %v", err)
+	}
+	authCheck := newAllowAllAuthorizer()
+	authOrchCheck, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		return BackendResult{TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, CompletedSources: req.Sources}, nil
+	}}, authCheck)
+	var typedNilStore *InMemorySearchJobStore
+	if _, err := NewSearchJobCoordinator(authOrchCheck, typedNilStore); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("expected ErrInvalidStore for typed-nil store, got %v", err)
+	}
+
+	// 1. Cancel before start: queued -> cancelled, backend never called, subsequent Execute rejected.
+	t.Run("1_cancel_before_start", func(t *testing.T) {
+		var calls atomic.Int32
+		auth := newAllowAllAuthorizer()
+		orch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+			calls.Add(1)
+			return BackendResult{TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, CompletedSources: req.Sources}, nil
+		}}, auth)
+		coord, err := NewSearchJobCoordinator(orch, NewInMemorySearchJobStore())
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := coord.Create(ctx, strictValidInput(), testAudit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelled, err := coord.Cancel(ctx, "tenant-a", created.ID, testAudit())
+		if err != nil || cancelled.State != JobCancelled || cancelled.Version != 2 {
+			t.Fatalf("cancel before start failed: err=%v job=%+v", err, cancelled)
+		}
+		if _, err := coord.Execute(ctx, "tenant-a", created.ID, testAudit()); !errors.Is(err, ErrIllegalTransition) {
+			t.Fatalf("expected ErrIllegalTransition executing cancelled job, got %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("backend was invoked on pre-cancelled job: %d", calls.Load())
+		}
+		// Cross-tenant lookup fails closed.
+		if _, err := coord.Get(ctx, "tenant-b", created.ID); !errors.Is(err, ErrJobNotFound) {
+			t.Fatalf("cross-tenant Get did not fail with ErrJobNotFound: %v", err)
+		}
+	})
+
+	// 2. Cancel during live execution: Cancel fires live execCtx.Done() and commits JobCancelled with zero results.
+	t.Run("2_cancel_during_live_execution", func(t *testing.T) {
+		startedCh := make(chan struct{})
+		observedCancel := make(chan bool, 1)
+		auth := newAllowAllAuthorizer()
+		orch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(execCtx context.Context, req BackendRequest) (BackendResult, error) {
+			close(startedCh)
+			<-execCtx.Done()
+			observedCancel <- errors.Is(execCtx.Err(), context.Canceled)
+			return BackendResult{
+				TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+				CompletedSources: req.Sources, ResultRefs: []ResultReference{{Source: req.Sources[0], Ref: "late-ref"}},
+			}, execCtx.Err()
+		}}, auth)
+		coord, _ := NewSearchJobCoordinator(orch, NewInMemorySearchJobStore())
+		created, err := coord.Create(ctx, strictValidInput(), testAudit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		execDone := make(chan SearchJob, 1)
+		execErr := make(chan error, 1)
+		go func() {
+			j, e := coord.Execute(ctx, "tenant-a", created.ID, testAudit())
+			execDone <- j
+			execErr <- e
+		}()
+		<-startedCh
+		cancelled, err := coord.Cancel(ctx, "tenant-a", created.ID, AuditContext{ActorRef: "analyst-2", Rationale: "stop live run"})
+		if err != nil || cancelled.State != JobCancelled {
+			t.Fatalf("Cancel during live execution failed: err=%v job=%+v", err, cancelled)
+		}
+		if !<-observedCancel {
+			t.Fatal("backend context did not observe live context.Canceled")
+		}
+		finalJob := <-execDone
+		if err := <-execErr; err != nil {
+			t.Fatalf("Execute returned unexpected error after live cancel: %v", err)
+		}
+		if finalJob.State != JobCancelled || len(finalJob.ResultRefs) != 0 {
+			t.Fatalf("late results leaked after live cancel: %+v", finalJob)
+		}
+		stored, _ := coord.Get(ctx, "tenant-a", created.ID)
+		if stored.State != JobCancelled || len(stored.ResultRefs) != 0 {
+			t.Fatalf("authoritative store state corrupted after cancel: %+v", stored)
+		}
+	})
+
+	// 3. Simultaneous cancel vs completion race (25 iterations under -race).
+	t.Run("3_simultaneous_cancel_and_completion", func(t *testing.T) {
+		for iter := 0; iter < 25; iter++ {
+			ready := make(chan struct{})
+			release := make(chan struct{})
+			auth := newAllowAllAuthorizer()
+			orch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+				close(ready)
+				<-release
+				return BackendResult{
+					TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+					CompletedSources: req.Sources, ResultRefs: []ResultReference{{Source: req.Sources[0], Ref: "evt-race"}},
+				}, nil
+			}}, auth)
+			coord, _ := NewSearchJobCoordinator(orch, NewInMemorySearchJobStore())
+			created, err := coord.Create(ctx, strictValidInput(), testAudit())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var execJob, cancelJob SearchJob
+			var execErr, cancelErr error
+			go func() {
+				defer wg.Done()
+				execJob, execErr = coord.Execute(ctx, "tenant-a", created.ID, testAudit())
+			}()
+			<-ready
+			go func() {
+				defer wg.Done()
+				cancelJob, cancelErr = coord.Cancel(ctx, "tenant-a", created.ID, AuditContext{ActorRef: "analyst-race", Rationale: "race cancel"})
+			}()
+			close(release)
+			wg.Wait()
+
+			stored, err := coord.Get(ctx, "tenant-a", created.ID)
+			if err != nil {
+				t.Fatalf("iter %d: Get failed: %v", iter, err)
+			}
+			if stored.State != JobCompleted && stored.State != JobCancelled {
+				t.Fatalf("iter %d: non-terminal or invalid final state %q", iter, stored.State)
+			}
+			if stored.State == JobCancelled {
+				if len(stored.ResultRefs) != 0 || execErr != nil || execJob.State != JobCancelled || cancelErr != nil || cancelJob.State != JobCancelled {
+					t.Fatalf("iter %d: cancel won in store but inconsistent results: stored=%+v exec=(%s,%v) cancel=(%s,%v)",
+						iter, stored, execJob.State, execErr, cancelJob.State, cancelErr)
+				}
+			} else {
+				if len(stored.ResultRefs) != 1 || execErr != nil || execJob.State != JobCompleted || !errors.Is(cancelErr, ErrIllegalTransition) {
+					t.Fatalf("iter %d: complete won in store but inconsistent results: stored=%+v exec=(%s,%v) cancel=(%s,%v)",
+						iter, stored, execJob.State, execErr, cancelJob.State, cancelErr)
+				}
+			}
+		}
+	})
+
+	// 4. Double execution prevention: concurrent Execute calls invoke backend strictly once.
+	t.Run("4_double_execution_prevented", func(t *testing.T) {
+		var calls atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		auth := newAllowAllAuthorizer()
+		orch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+			calls.Add(1)
+			close(entered)
+			<-release
+			return BackendResult{
+				TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+				CompletedSources: req.Sources, ResultRefs: []ResultReference{{Source: req.Sources[0], Ref: "evt-once"}},
+			}, nil
+		}}, auth)
+		coord, _ := NewSearchJobCoordinator(orch, NewInMemorySearchJobStore())
+		created, _ := coord.Create(ctx, strictValidInput(), testAudit())
+		// Pre-start with optimistic version check + conflict check.
+		if _, err := coord.Start(ctx, "tenant-a", created.ID, 99, testAudit()); !errors.Is(err, ErrVersionConflict) {
+			t.Fatalf("expected ErrVersionConflict on stale Start version, got %v", err)
+		}
+		started, err := coord.Start(ctx, "tenant-a", created.ID, 1, testAudit())
+		if err != nil || started.State != JobRunning || started.Version != 2 {
+			t.Fatalf("Start failed: err=%v job=%+v", err, started)
+		}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		var firstJob SearchJob
+		var firstErr error
+		go func() {
+			defer wg.Done()
+			firstJob, firstErr = coord.Execute(ctx, "tenant-a", created.ID, testAudit())
+		}()
+		<-entered
+		// Second concurrent Execute MUST fail closed with ErrDuplicateExecution without calling backend.
+		if _, dupErr := coord.Execute(ctx, "tenant-a", created.ID, testAudit()); !errors.Is(dupErr, ErrDuplicateExecution) {
+			t.Fatalf("expected ErrDuplicateExecution on concurrent Execute, got %v", dupErr)
+		}
+		close(release)
+		wg.Wait()
+		if firstErr != nil || firstJob.State != JobCompleted || calls.Load() != 1 {
+			t.Fatalf("unexpected double-exec outcome: err=%v state=%s calls=%d", firstErr, firstJob.State, calls.Load())
+		}
+		// Third Execute after completion MUST fail closed with ErrIllegalTransition.
+		if _, postErr := coord.Execute(ctx, "tenant-a", created.ID, testAudit()); !errors.Is(postErr, ErrIllegalTransition) {
+			t.Fatalf("expected ErrIllegalTransition after completion, got %v", postErr)
+		}
+	})
+
+	// 5. Concurrent retry: N concurrent Retry calls produce N unique JobIDs & RunIDs linked via ParentRunID.
+	t.Run("5_concurrent_retry", func(t *testing.T) {
+		auth := newAllowAllAuthorizer()
+		orch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+			return BackendResult{
+				TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+				CompletedSources: req.Sources,
+			}, nil
+		}}, auth)
+		store := NewInMemorySearchJobStore()
+		coord, _ := NewSearchJobCoordinator(orch, store)
+		created, _ := coord.Create(ctx, strictValidInput(), testAudit())
+		done, err := coord.Execute(ctx, "tenant-a", created.ID, testAudit())
+		if err != nil || done.State != JobCompleted {
+			t.Fatalf("initial execute failed: err=%v job=%+v", err, done)
+		}
+		const n = 12
+		results := make([]SearchJob, n)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], errs[idx] = coord.Retry(ctx, "tenant-a", done.ID, AuditContext{
+					ActorRef: "analyst-retry", Rationale: "concurrent retry verification",
+				})
+			}(i)
+		}
+		wg.Wait()
+		seenJobs := map[string]bool{done.ID: true}
+		seenRuns := map[string]bool{done.RunID: true}
+		for i := 0; i < n; i++ {
+			if errs[i] != nil {
+				t.Fatalf("retry %d failed: %v", i, errs[i])
+			}
+			r := results[i]
+			if r.State != JobQueued || r.Provenance.ParentRunID != done.RunID || seenJobs[r.ID] || seenRuns[r.RunID] {
+				t.Fatalf("retry %d violated unique identity/provenance: %+v", i, r)
+			}
+			seenJobs[r.ID] = true
+			seenRuns[r.RunID] = true
+		}
+		all, err := store.ListByTenant(ctx, "tenant-a")
+		if err != nil || len(all) != n+1 {
+			t.Fatalf("expected %d persisted jobs, got err=%v count=%d", n+1, err, len(all))
+		}
+	})
+
+	// 6. Permission revocation: revoking Execute, Cancel, or Retry fails closed without mutating store or invoking backend.
+	t.Run("6_permission_revocation", func(t *testing.T) {
+		var calls atomic.Int32
+		auth := newAllowAllAuthorizer()
+		orch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+			calls.Add(1)
+			return BackendResult{
+				TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+				CompletedSources: req.Sources,
+			}, nil
+		}}, auth)
+		coord, _ := NewSearchJobCoordinator(orch, NewInMemorySearchJobStore())
+		j1, err := coord.Create(ctx, strictValidInput(), testAudit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Revoke Execute after Create.
+		auth.SetAllowed(OpJobExecute, false)
+		if _, err := coord.Execute(ctx, "tenant-a", j1.ID, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("expected ErrOperationUnauthorized after Execute revocation, got %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatal("backend executed despite revoked OpJobExecute")
+		}
+		// Revoke Cancel.
+		auth.SetAllowed(OpJobCancel, false)
+		if _, err := coord.Cancel(ctx, "tenant-a", j1.ID, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("expected ErrOperationUnauthorized after Cancel revocation, got %v", err)
+		}
+		stored, _ := coord.Get(ctx, "tenant-a", j1.ID)
+		if stored.State != JobQueued || stored.Version != 1 {
+			t.Fatalf("revoked operations mutated job state: %+v", stored)
+		}
+		// Restore Execute, complete job, then revoke Retry.
+		auth.SetAllowed(OpJobExecute, true)
+		done, err := coord.Execute(ctx, "tenant-a", j1.ID, testAudit())
+		if err != nil || done.State != JobCompleted {
+			t.Fatalf("execute failed after restore: err=%v job=%+v", err, done)
+		}
+		auth.SetAllowed(OpJobRetry, false)
+		if _, err := coord.Retry(ctx, "tenant-a", j1.ID, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+			t.Fatalf("expected ErrOperationUnauthorized after Retry revocation, got %v", err)
+		}
+	})
+
+	// 7. Restart and durable restoration + timeout & partial-result preservation.
+	t.Run("7_restart_restore_and_timeout_partial", func(t *testing.T) {
+		snapPath := filepath.Join(t.TempDir(), "search-jobs.json")
+		store1, err := NewFileSearchJobStore(snapPath)
+		if err != nil {
+			t.Fatalf("NewFileSearchJobStore: %v", err)
+		}
+		auth := newAllowAllAuthorizer()
+		var mode atomic.Int32 // 0=complete, 1=timeout-partial, 2=timeout-hard
+		orch1, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(execCtx context.Context, req BackendRequest) (BackendResult, error) {
+			switch mode.Load() {
+			case 1:
+				<-execCtx.Done()
+				return BackendResult{
+					TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+					CompletedSources: []string{req.Sources[0]},
+					ResultRefs:       []ResultReference{{Source: req.Sources[0], Ref: "partial-evt-1"}},
+					FailedSources:    []SourceFailure{{Source: req.Sources[1], Code: "source-timeout"}},
+				}, execCtx.Err()
+			case 2:
+				<-execCtx.Done()
+				return BackendResult{}, execCtx.Err()
+			default:
+				return BackendResult{
+					TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+					CompletedSources: req.Sources,
+					ResultRefs:       []ResultReference{{Source: req.Sources[0], Ref: "dur-evt-1"}},
+				}, nil
+			}
+		}}, auth)
+		coord1, err := NewSearchJobCoordinator(orch1, store1, WithExecutionTimeout(25*time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Create & complete job A.
+		jobA, err := coord1.Create(ctx, strictValidInput(), testAudit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobA, err = coord1.Execute(ctx, "tenant-a", jobA.ID, testAudit())
+		if err != nil || jobA.State != JobCompleted {
+			t.Fatalf("jobA execute: err=%v state=%s", err, jobA.State)
+		}
+
+		// Create & run job B hitting timeout WITH valid partial results -> JobPartial preserved!
+		mode.Store(1)
+		inMulti := strictValidInput()
+		inMulti.Sources = []string{"source-a", "source-b"}
+		inMulti.AuthorizedSources = []string{"source-a", "source-b"}
+		jobB, err := coord1.Create(ctx, inMulti, testAudit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobB, err = coord1.Execute(ctx, "tenant-a", jobB.ID, testAudit())
+		if err != nil || jobB.State != JobPartial || len(jobB.ResultRefs) != 1 || len(jobB.FailedSources) != 1 {
+			t.Fatalf("expected JobPartial with preserved results on partial timeout, got err=%v job=%+v", err, jobB)
+		}
+
+		// Create & run job C hitting hard timeout without partial results -> JobFailed.
+		mode.Store(2)
+		jobC, err := coord1.Create(ctx, strictValidInput(), testAudit())
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobC, err = coord1.Execute(ctx, "tenant-a", jobC.ID, testAudit())
+		if !errors.Is(err, ErrBackendExecution) || jobC.State != JobFailed {
+			t.Fatalf("expected JobFailed on hard timeout, got err=%v job=%+v", err, jobC)
+		}
+
+		// Create job D and start it (simulating crash mid-run before finish), and leave job E queued.
+		mode.Store(0)
+		jobD, _ := coord1.Create(ctx, strictValidInput(), testAudit())
+		jobD, err = coord1.Start(ctx, "tenant-a", jobD.ID, 1, testAudit())
+		if err != nil || jobD.State != JobRunning {
+			t.Fatalf("jobD start: err=%v state=%s", err, jobD.State)
+		}
+		jobE, _ := coord1.Create(ctx, strictValidInput(), testAudit())
+
+		// Simulate process restart: reload FileSearchJobStore from disk into a brand-new Coordinator.
+		store2, err := NewFileSearchJobStore(snapPath)
+		if err != nil {
+			t.Fatalf("reload FileSearchJobStore: %v", err)
+		}
+		coord2, err := NewSearchJobCoordinator(orch1, store2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := coord2.RecoverInterruptedRuns(ctx, AuditContext{ActorRef: "system-recovery", Rationale: "recover interrupted runs after restart"})
+		if err != nil || len(recovered) != 1 || recovered[0].ID != jobD.ID || recovered[0].State != JobFailed {
+			t.Fatalf("RecoverInterruptedRuns mismatch: err=%v recovered=%+v", err, recovered)
+		}
+		// Verify completed, partial, failed, and queued jobs survived restart intact.
+		gotA, err := coord2.Get(ctx, "tenant-a", jobA.ID)
+		if err != nil || gotA.State != JobCompleted || len(gotA.ResultRefs) != 1 || gotA.ResultRefs[0].Ref != "dur-evt-1" || len(gotA.AuditTrail) != 3 {
+			t.Fatalf("restored jobA mismatch: err=%v job=%+v", err, gotA)
+		}
+		gotB, err := coord2.Get(ctx, "tenant-a", jobB.ID)
+		if err != nil || gotB.State != JobPartial || len(gotB.ResultRefs) != 1 || len(gotB.FailedSources) != 1 {
+			t.Fatalf("restored jobB mismatch: err=%v job=%+v", err, gotB)
+		}
+		gotE, err := coord2.Get(ctx, "tenant-a", jobE.ID)
+		if err != nil || gotE.State != JobQueued {
+			t.Fatalf("restored queued jobE mismatch: err=%v job=%+v", err, gotE)
+		}
+		// Queued jobE can still execute after restart!
+		doneE, err := coord2.Execute(ctx, "tenant-a", jobE.ID, testAudit())
+		if err != nil || doneE.State != JobCompleted {
+			t.Fatalf("post-restart execution of queued jobE failed: err=%v job=%+v", err, doneE)
+		}
+		// Recovered failed jobD can be retried after restart!
+		retryD, err := coord2.Retry(ctx, "tenant-a", jobD.ID, testAudit())
+		if err != nil || retryD.State != JobQueued || retryD.Provenance.ParentRunID != jobD.RunID {
+			t.Fatalf("post-restart retry of recovered jobD failed: err=%v job=%+v", err, retryD)
+		}
+
+		// FileSearchJobStore negative validation: relative path, corrupt JSON, trailing data, unsupported schema.
+		if _, err := NewFileSearchJobStore("relative/path.json"); !errors.Is(err, ErrInvalidStore) {
+			t.Fatalf("expected ErrInvalidStore on relative path, got %v", err)
+		}
+		badPath := filepath.Join(t.TempDir(), "corrupt.json")
+		_ = os.WriteFile(badPath, []byte(`{"schema_version":99,"jobs":[]}`), 0o600)
+		if _, err := NewFileSearchJobStore(badPath); !errors.Is(err, ErrInvalidStore) {
+			t.Fatalf("expected ErrInvalidStore on unsupported schema, got %v", err)
+		}
+		trailPath := filepath.Join(t.TempDir(), "trail.json")
+		_ = os.WriteFile(trailPath, []byte(`{"schema_version":1,"jobs":[]}{}`), 0o600)
+		if _, err := NewFileSearchJobStore(trailPath); !errors.Is(err, ErrInvalidStore) {
+			t.Fatalf("expected ErrInvalidStore on trailing data, got %v", err)
+		}
+		emptyPath := filepath.Join(t.TempDir(), "empty.json")
+		_ = os.WriteFile(emptyPath, []byte("   \n"), 0o600)
+		if st, err := NewFileSearchJobStore(emptyPath); err != nil || st == nil {
+			t.Fatalf("expected empty snapshot file to initialize cleanly, got err=%v", err)
+		}
+		badJobPath := filepath.Join(t.TempDir(), "bad-job.json")
+		_ = os.WriteFile(badJobPath, []byte(`{"schema_version":1,"jobs":[{"ID":"bad","State":"bogus"}]}`), 0o600)
+		if _, err := NewFileSearchJobStore(badJobPath); !errors.Is(err, ErrInvalidStore) {
+			t.Fatalf("expected ErrInvalidStore on invalid persisted job, got %v", err)
+		}
+	})
+}
+
+func TestAUDIT_I_StoreAndCoordinatorEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	canceledCtx, cancelFn := context.WithCancel(ctx)
+	cancelFn()
+
+	// Nil receiver guards on InMemorySearchJobStore and SearchJobCoordinator.
+	var nilStore *InMemorySearchJobStore
+	if err := nilStore.Create(ctx, SearchJob{}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil Create: %v", err)
+	}
+	if _, err := nilStore.Get(ctx, "tenant-a", "job-1"); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil Get: %v", err)
+	}
+	if _, err := nilStore.CompareAndSwap(ctx, 1, SearchJob{}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil CAS: %v", err)
+	}
+	if _, err := nilStore.ListByTenant(ctx, "tenant-a"); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil ListByTenant: %v", err)
+	}
+	if _, err := nilStore.ListAll(ctx); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil ListAll: %v", err)
+	}
+	var nilCoord *SearchJobCoordinator
+	if _, err := nilCoord.Create(ctx, strictValidInput(), testAudit()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord Create: %v", err)
+	}
+	if _, err := nilCoord.Get(ctx, "tenant-a", "job-1"); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord Get: %v", err)
+	}
+	if _, err := nilCoord.Start(ctx, "tenant-a", "job-1", 1, testAudit()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord Start: %v", err)
+	}
+	if _, err := nilCoord.Cancel(ctx, "tenant-a", "job-1", testAudit()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord Cancel: %v", err)
+	}
+	if _, err := nilCoord.Execute(ctx, "tenant-a", "job-1", testAudit()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord Execute: %v", err)
+	}
+	if _, err := nilCoord.Retry(ctx, "tenant-a", "job-1", testAudit()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord Retry: %v", err)
+	}
+	if _, err := nilCoord.RecoverInterruptedRuns(ctx, testAudit()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord Recover: %v", err)
+	}
+
+	// Store validation, duplicate creation, CAS conflicts, immutability, sorting, and cancelled ctx.
+	store := NewInMemorySearchJobStore()
+	auth := newAllowAllAuthorizer()
+	backend := funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		return BackendResult{
+			TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+			CompletedSources: req.Sources,
+		}, nil
+	}}
+	orch, _ := NewAuthorizedOrchestrator(backend, auth)
+	job1, err := orch.CreateAuthorized(ctx, strictValidInput(), testAudit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(canceledCtx, job1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on Create, got %v", err)
+	}
+	if _, err := store.Get(canceledCtx, "tenant-a", job1.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on Get, got %v", err)
+	}
+	if _, err := store.CompareAndSwap(canceledCtx, 1, job1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on CAS, got %v", err)
+	}
+	if _, err := store.ListByTenant(canceledCtx, "tenant-a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on ListByTenant, got %v", err)
+	}
+	if _, err := store.ListAll(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on ListAll, got %v", err)
+	}
+	if _, err := store.ListByTenant(ctx, "*"); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("expected ErrInvalidIdentity on wildcard ListByTenant, got %v", err)
+	}
+	if _, err := store.Get(ctx, "*", job1.ID); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("expected ErrJobNotFound on wildcard Get, got %v", err)
+	}
+	badStateJob := cloneJob(job1)
+	badStateJob.State = JobCompleted
+	if err := store.Create(ctx, badStateJob); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition creating non-queued job, got %v", err)
+	}
+	if err := store.Create(ctx, SearchJob{}); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("expected ErrInvalidIdentity creating invalid job, got %v", err)
+	}
+	if err := store.Create(ctx, job1); err != nil {
+		t.Fatalf("store.Create job1: %v", err)
+	}
+	if err := store.Create(ctx, job1); !errors.Is(err, ErrJobAlreadyExists) {
+		t.Fatalf("expected ErrJobAlreadyExists, got %v", err)
+	}
+
+	// CAS error cases: version 0, invalid identity, missing job, illegal state, provenance rebinding, audit truncation.
+	if _, err := store.CompareAndSwap(ctx, 0, job1); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict for expectedVersion=0, got %v", err)
+	}
+	if _, err := store.CompareAndSwap(ctx, 1, SearchJob{}); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("expected ErrInvalidIdentity in CAS, got %v", err)
+	}
+	missing := cloneJob(job1)
+	missing.ID = "job-absent"
+	if _, err := store.CompareAndSwap(ctx, 1, missing); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("expected ErrJobNotFound in CAS, got %v", err)
+	}
+	jumpComplete := cloneJob(job1)
+	jumpComplete.State = JobCompleted
+	jumpComplete.Version = 2
+	if _, err := store.CompareAndSwap(ctx, 1, jumpComplete); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition queued->completed, got %v", err)
+	}
+	rebindProv := cloneJob(job1)
+	rebindProv.State = JobRunning
+	rebindProv.Version = 2
+	rebindProv.Provenance.QueryText = "tampered=1"
+	if _, err := store.CompareAndSwap(ctx, 1, rebindProv); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("expected ErrInvalidIdentity on provenance mutation in CAS, got %v", err)
+	}
+	truncAudit := cloneJob(job1)
+	truncAudit.State = JobRunning
+	truncAudit.Version = 2
+	truncAudit.AuditTrail = nil
+	if _, err := store.CompareAndSwap(ctx, 1, truncAudit); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition on audit truncation in CAS, got %v", err)
+	}
+	tamperAudit := cloneJob(job1)
+	tamperAudit.State = JobRunning
+	tamperAudit.Version = 2
+	tamperAudit.AuditTrail[0].Rationale = "rewritten"
+	if _, err := store.CompareAndSwap(ctx, 1, tamperAudit); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition on audit rewrite in CAS, got %v", err)
+	}
+	// Running -> queued backward transition rejected; terminal -> running rejected.
+	runningJob := cloneJob(job1)
+	runningJob.State = JobRunning
+	runningJob.Version = 2
+	if _, err := store.CompareAndSwap(ctx, 1, runningJob); err != nil {
+		t.Fatalf("CAS queued->running: %v", err)
+	}
+	backToQueued := cloneJob(runningJob)
+	backToQueued.State = JobQueued
+	backToQueued.Version = 3
+	if _, err := store.CompareAndSwap(ctx, 2, backToQueued); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition running->queued, got %v", err)
+	}
+	completed := cloneJob(runningJob)
+	completed.State = JobCompleted
+	completed.Version = 3
+	if _, err := store.CompareAndSwap(ctx, 2, completed); err != nil {
+		t.Fatalf("CAS running->completed: %v", err)
+	}
+	reopen := cloneJob(completed)
+	reopen.State = JobRunning
+	reopen.Version = 4
+	if _, err := store.CompareAndSwap(ctx, 3, reopen); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition on terminal CAS, got %v", err)
+	}
+
+	// Multi-tenant deterministic sorting in ListAll + FileSearchJobStore rollback on persist error.
+	inB := strictValidInput()
+	inB.TenantRef = "tenant-b"
+	inB.AuthorizedTenants = []string{"tenant-b"}
+	jobB, err := orch.CreateAuthorized(ctx, inB, testAudit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(ctx, jobB); err != nil {
+		t.Fatal(err)
+	}
+	all, err := store.ListAll(ctx)
+	if err != nil || len(all) != 2 || all[0].Provenance.TenantRef != "tenant-a" || all[1].Provenance.TenantRef != "tenant-b" {
+		t.Fatalf("ListAll deterministic tenant ordering failed: err=%v all=%+v", err, all)
+	}
+
+	// Coordinator edge paths: nil orchestrator, invalid audit, nil ctx Execute, backend error, invalid backend result, caller ctx cancel.
+	if _, err := NewSearchJobCoordinator(nil, store); err == nil {
+		t.Fatal("expected error for nil orchestrator")
+	}
+	var backendMode atomic.Int32
+	edgeOrch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(execCtx context.Context, req BackendRequest) (BackendResult, error) {
+		switch backendMode.Load() {
+		case 1:
+			return BackendResult{}, errors.New("backend boom")
+		case 2:
+			return BackendResult{TenantRef: "tenant-wrong", EnvironmentRef: req.EnvironmentRef, CompletedSources: req.Sources}, nil
+		case 3:
+			<-execCtx.Done()
+			return BackendResult{}, execCtx.Err()
+		default:
+			return BackendResult{TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, CompletedSources: req.Sources}, nil
+		}
+	}}, auth)
+	coord, err := NewSearchJobCoordinator(edgeOrch, NewInMemorySearchJobStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.Execute(nil, "tenant-a", "job-1", testAudit()); !errors.Is(err, ErrBackendExecution) {
+		t.Fatalf("expected ErrBackendExecution on nil ctx Execute, got %v", err)
+	}
+	if _, err := coord.Start(ctx, "tenant-a", "job-1", 1, AuditContext{}); !errors.Is(err, ErrInvalidAuditContext) {
+		t.Fatalf("expected ErrInvalidAuditContext on Start, got %v", err)
+	}
+	if _, err := coord.Cancel(ctx, "tenant-a", "job-1", AuditContext{}); !errors.Is(err, ErrInvalidAuditContext) {
+		t.Fatalf("expected ErrInvalidAuditContext on Cancel, got %v", err)
+	}
+	if _, err := coord.Execute(ctx, "tenant-a", "job-1", AuditContext{}); !errors.Is(err, ErrInvalidAuditContext) {
+		t.Fatalf("expected ErrInvalidAuditContext on Execute, got %v", err)
+	}
+	if _, err := coord.Retry(ctx, "tenant-a", "job-1", AuditContext{}); !errors.Is(err, ErrInvalidAuditContext) {
+		t.Fatalf("expected ErrInvalidAuditContext on Retry, got %v", err)
+	}
+	if _, err := coord.RecoverInterruptedRuns(ctx, AuditContext{}); !errors.Is(err, ErrInvalidAuditContext) {
+		t.Fatalf("expected ErrInvalidAuditContext on RecoverInterruptedRuns, got %v", err)
+	}
+
+	jErr, _ := coord.Create(ctx, strictValidInput(), testAudit())
+	backendMode.Store(1)
+	if failed, err := coord.Execute(ctx, "tenant-a", jErr.ID, testAudit()); !errors.Is(err, ErrBackendExecution) || failed.State != JobFailed {
+		t.Fatalf("expected backend error -> JobFailed, got state=%s err=%v", failed.State, err)
+	}
+	jBadRes, _ := coord.Create(ctx, strictValidInput(), testAudit())
+	backendMode.Store(2)
+	if failed, err := coord.Execute(ctx, "tenant-a", jBadRes.ID, testAudit()); !errors.Is(err, ErrBackendResultInvalid) || failed.State != JobFailed {
+		t.Fatalf("expected invalid backend result -> JobFailed, got state=%s err=%v", failed.State, err)
+	}
+	// Caller context cancel mid-execution triggers commitCancelIfStillRunning -> JobCancelled.
+	jCallerCancel, _ := coord.Create(ctx, strictValidInput(), testAudit())
+	backendMode.Store(3)
+	callCtx, callCancel := context.WithCancel(ctx)
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		callCancel()
+	}()
+	if res, err := coord.Execute(callCtx, "tenant-a", jCallerCancel.ID, testAudit()); err != nil || res.State != JobCancelled {
+		t.Fatalf("expected caller-cancel mid-run -> JobCancelled, got state=%s err=%v", res.State, err)
+	}
+	// Start on terminal job fails with ErrIllegalTransition.
+	if _, err := coord.Start(ctx, "tenant-a", jCallerCancel.ID, 0, testAudit()); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition starting cancelled job, got %v", err)
+	}
+	if validJobState("bogus-state") {
+		t.Fatal("validJobState accepted bogus state")
+	}
+
+	// Additional error-branch coverage for store persist rollback, deterministic sort tie-breakers,
+	// missing job operations, and RecoverInterruptedRuns skipping active in-flight runs.
+	failPersistStore := NewInMemorySearchJobStore()
+	failPersistStore.onCommit = func([]SearchJob) error { return errors.New("disk full") }
+	jPersist, _ := orch.CreateAuthorized(ctx, strictValidInput(), testAudit())
+	if err := failPersistStore.Create(ctx, jPersist); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("expected persist rollback error on Create, got %v", err)
+	}
+	failPersistStore.onCommit = nil
+	if err := failPersistStore.Create(ctx, jPersist); err != nil {
+		t.Fatalf("Create after clearing onCommit: %v", err)
+	}
+	failPersistStore.onCommit = func([]SearchJob) error { return errors.New("disk full") }
+	jPersistRun := cloneJob(jPersist)
+	jPersistRun.State = JobRunning
+	jPersistRun.Version = 2
+	if _, err := failPersistStore.CompareAndSwap(ctx, 1, jPersistRun); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("expected persist rollback error on CAS, got %v", err)
+	}
+	if got, _ := failPersistStore.Get(ctx, "tenant-a", jPersist.ID); got.State != JobQueued || got.Version != 1 {
+		t.Fatalf("CAS persist failure did not roll back state: %+v", got)
+	}
+	// Missing-job errors across Start, Cancel, Execute, Retry.
+	if _, err := coord.Start(ctx, "tenant-a", "job-missing", 1, testAudit()); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("Start missing job: %v", err)
+	}
+	if _, err := coord.Cancel(ctx, "tenant-a", "job-missing", testAudit()); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("Cancel missing job: %v", err)
+	}
+	if _, err := coord.Execute(ctx, "tenant-a", "job-missing", testAudit()); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("Execute missing job: %v", err)
+	}
+	if _, err := coord.Retry(ctx, "tenant-a", "job-missing", testAudit()); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("Retry missing job: %v", err)
+	}
+	// Start fails when OpJobStart is revoked.
+	jRevStart, _ := coord.Create(ctx, strictValidInput(), testAudit())
+	auth.SetAllowed(OpJobStart, false)
+	if _, err := coord.Start(ctx, "tenant-a", jRevStart.ID, 1, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("expected ErrOperationUnauthorized on revoked Start, got %v", err)
+	}
+	auth.SetAllowed(OpJobStart, true)
+	// Same-timestamp sort tie-breaking on ID + RecoverInterruptedRuns skipping active live run.
+	fixedTime := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	sameA := cloneJob(jPersist)
+	sameA.ID = "job-aaa"
+	sameA.CreatedAt = fixedTime
+	sameB := cloneJob(jPersist)
+	sameB.ID = "job-bbb"
+	sameB.CreatedAt = fixedTime
+	sorted := []SearchJob{sameB, sameA}
+	sortJobsDeterministic(sorted)
+	if sorted[0].ID != "job-aaa" || sorted[1].ID != "job-bbb" {
+		t.Fatalf("expected ID tie-break sort, got %+v", sorted)
+	}
+	// RecoverInterruptedRuns skips a currently active in-flight run.
+	liveEntered := make(chan struct{})
+	liveRelease := make(chan struct{})
+	liveOrch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		close(liveEntered)
+		<-liveRelease
+		return BackendResult{TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, CompletedSources: req.Sources}, nil
+	}}, auth)
+	liveCoord, _ := NewSearchJobCoordinator(liveOrch, NewInMemorySearchJobStore())
+	jLive, _ := liveCoord.Create(ctx, strictValidInput(), testAudit())
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		_, _ = liveCoord.Execute(ctx, "tenant-a", jLive.ID, testAudit())
+	}()
+	<-liveEntered
+	rec, err := liveCoord.RecoverInterruptedRuns(ctx, testAudit())
+	if err != nil || len(rec) != 0 {
+		t.Fatalf("RecoverInterruptedRuns must skip active in-flight run, got err=%v rec=%+v", err, rec)
+	}
+	close(liveRelease)
+	<-doneCh
+
+	// Extra edge coverage: zero-value store map init, FileSearchJobStore dir/corrupt/dup/mkdir-fail,
+	// validateStoreTransition RunID/UpdatedAt/Version, Cancel/Retry terminal/non-terminal errors,
+	// and Cancel-wins-over-late-failure in commitFailureIfStillRunning.
+	var zeroStore InMemorySearchJobStore
+	if err := zeroStore.Create(ctx, jPersist); err != nil {
+		t.Fatalf("zero-value store Create: %v", err)
+	}
+	if _, err := NewFileSearchJobStore(t.TempDir()); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("expected ErrInvalidStore opening directory as file, got %v", err)
+	}
+	badJSON := filepath.Join(t.TempDir(), "bad.json")
+	_ = os.WriteFile(badJSON, []byte("{bad"), 0o600)
+	if _, err := NewFileSearchJobStore(badJSON); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("expected ErrInvalidStore on bad JSON, got %v", err)
+	}
+	// Duplicate job ID in persisted snapshot rejected on load.
+	dupSnap := filepath.Join(t.TempDir(), "dup.json")
+	dupStore, _ := NewFileSearchJobStore(dupSnap)
+	_ = dupStore.Create(ctx, jPersist)
+	rawSnap, _ := os.ReadFile(dupSnap)
+	dupRaw := strings.Replace(string(rawSnap), "[\n", "[\n", 1)
+	if idx := strings.Index(dupRaw, "{"); idx >= 0 {
+		// Duplicate the single job object inside "jobs": [ ... ]
+		jStart := strings.Index(dupRaw, "\"jobs\": [")
+		jEnd := strings.LastIndex(dupRaw, "]")
+		if jStart > 0 && jEnd > jStart {
+			inner := strings.TrimSpace(dupRaw[jStart+len("\"jobs\": [") : jEnd])
+			dupContent := dupRaw[:jStart+len("\"jobs\": [")] + "\n" + inner + ",\n" + inner + "\n" + dupRaw[jEnd:]
+			_ = os.WriteFile(dupSnap, []byte(dupContent), 0o600)
+			if _, err := NewFileSearchJobStore(dupSnap); !errors.Is(err, ErrInvalidStore) {
+				t.Fatalf("expected ErrInvalidStore on duplicate persisted job, got %v", err)
+			}
+		}
+	}
+	// File-as-parent path triggers writeSnapshotAtomic MkdirAll error and rolls back Create.
+	parentDir := t.TempDir()
+	blockerFile := filepath.Join(parentDir, "not-a-dir")
+	badFileStore, err := NewFileSearchJobStore(filepath.Join(blockerFile, "sub", "jobs.json"))
+	if err != nil {
+		t.Fatalf("init badFileStore: %v", err)
+	}
+	_ = os.WriteFile(blockerFile, []byte("x"), 0o600)
+	if err := badFileStore.Create(ctx, jPersist); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("expected ErrInvalidStore when snapshot dir cannot be created, got %v", err)
+	}
+	// validateStoreTransition: RunID change, backward UpdatedAt, skipped Version.
+	badRunID := cloneJob(jPersist)
+	badRunID.State = JobRunning
+	badRunID.Version = 2
+	badRunID.RunID = "run-other"
+	if err := validateStoreTransition(jPersist, badRunID); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition on RunID change, got %v", err)
+	}
+	badTime := cloneJob(jPersist)
+	badTime.State = JobRunning
+	badTime.Version = 2
+	badTime.UpdatedAt = jPersist.UpdatedAt.Add(-time.Second)
+	if err := validateStoreTransition(jPersist, badTime); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition on backward UpdatedAt, got %v", err)
+	}
+	// Cancel on terminal job & Retry on queued job fail closed.
+	if _, err := coord.Cancel(ctx, "tenant-a", jErr.ID, testAudit()); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition cancelling failed job, got %v", err)
+	}
+	jQueued, _ := coord.Create(ctx, strictValidInput(), testAudit())
+	if _, err := coord.Retry(ctx, "tenant-a", jQueued.ID, testAudit()); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("expected ErrIllegalTransition retrying queued job, got %v", err)
+	}
+	// Cancel wins over late backend error in commitFailureIfStillRunning.
+	failStarted := make(chan struct{})
+	failRelease := make(chan struct{})
+	failOrch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, _ BackendRequest) (BackendResult, error) {
+		close(failStarted)
+		<-failRelease
+		return BackendResult{}, errors.New("late backend failure")
+	}}, auth)
+	failCoord, _ := NewSearchJobCoordinator(failOrch, NewInMemorySearchJobStore())
+	jLateFail, _ := failCoord.Create(ctx, strictValidInput(), testAudit())
+	lfDone := make(chan SearchJob, 1)
+	lfErr := make(chan error, 1)
+	go func() {
+		j, e := failCoord.Execute(ctx, "tenant-a", jLateFail.ID, testAudit())
+		lfDone <- j
+		lfErr <- e
+	}()
+	<-failStarted
+	if cJob, cErr := failCoord.Cancel(ctx, "tenant-a", jLateFail.ID, testAudit()); cErr != nil || cJob.State != JobCancelled {
+		t.Fatalf("Cancel before late backend error failed: err=%v job=%+v", cErr, cJob)
+	}
+	close(failRelease)
+	if gotJob, gotErr := <-lfDone, <-lfErr; gotErr != nil || gotJob.State != JobCancelled {
+		t.Fatalf("late backend error overwrote JobCancelled: err=%v job=%+v", gotErr, gotJob)
+	}
+	// Cancel wins over late backend completion in commitResultIfStillRunning.
+	okStarted := make(chan struct{})
+	okRelease := make(chan struct{})
+	okOrch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {
+		close(okStarted)
+		<-okRelease
+		return BackendResult{TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, CompletedSources: req.Sources}, nil
+	}}, auth)
+	okCoord, _ := NewSearchJobCoordinator(okOrch, NewInMemorySearchJobStore())
+	jLateOk, _ := okCoord.Create(ctx, strictValidInput(), testAudit())
+	loDone := make(chan SearchJob, 1)
+	loErr := make(chan error, 1)
+	go func() {
+		j, e := okCoord.Execute(ctx, "tenant-a", jLateOk.ID, testAudit())
+		loDone <- j
+		loErr <- e
+	}()
+	<-okStarted
+	if cJob, cErr := okCoord.Cancel(ctx, "tenant-a", jLateOk.ID, testAudit()); cErr != nil || cJob.State != JobCancelled {
+		t.Fatalf("Cancel before late backend completion failed: err=%v job=%+v", cErr, cJob)
+	}
+	close(okRelease)
+	if gotJob, gotErr := <-loDone, <-loErr; gotErr != nil || gotJob.State != JobCancelled || len(gotJob.ResultRefs) != 0 {
+		t.Fatalf("late backend completion overwrote JobCancelled: err=%v job=%+v", gotErr, gotJob)
+	}
+}

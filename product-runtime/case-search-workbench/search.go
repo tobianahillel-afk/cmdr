@@ -80,6 +80,7 @@ func (b *caseSearchBackend) Execute(ctx context.Context, req search.BackendReque
 	}
 	result := search.BackendResult{
 		TenantRef:        req.TenantRef,
+		EnvironmentRef:   req.EnvironmentRef,
 		CompletedSources: append([]string(nil), req.Sources...),
 	}
 	for _, entry := range rows {
@@ -215,7 +216,8 @@ func runCaseSearch(ctx context.Context, data timeline.MemoryTimelineData, opts s
 	sort.Strings(sources)
 	input := search.Input{
 		TenantRef: principal.Tenant, AuthorizedTenants: []string{principal.Tenant},
-		EnvironmentRef: principal.Environment, TimeStart: opts.From, TimeEnd: opts.To,
+		EnvironmentRef: principal.Environment, AuthorizedEnvironments: []string{principal.Environment},
+		TimeStart: opts.From, TimeEnd: opts.To,
 		Sources: sources, AuthorizedSources: append([]string(nil), sources...),
 		// A synthetic offline operator is intentionally granted all four
 		// demonstration job roles; real deployment MUST inject IAM decisions.
@@ -223,7 +225,7 @@ func runCaseSearch(ctx context.Context, data timeline.MemoryTimelineData, opts s
 			search.PermissionSearchExecute, search.PermissionQueryRead,
 			search.PermissionSearchManage, search.PermissionTelemetryRead,
 		},
-		QueryPresent: true, QueryValid: true,
+		QueryPresent: true, QueryValid: true, QueryText: opts.Query, RequireQueryText: true,
 		CorrelationID: "local-case-search", QueryVersion: "local-text-search-v1",
 	}
 	backend := &caseSearchBackend{
@@ -231,16 +233,22 @@ func runCaseSearch(ctx context.Context, data timeline.MemoryTimelineData, opts s
 		tenant: principal.Tenant, environment: principal.Environment,
 		query: strings.ToLower(opts.Query), sourceKinds: sourceKinds,
 	}
-	orchestrator, err := search.NewOrchestrator(backend)
+	localAuth := workbenchLocalAuthorizer{
+		principal:   principal.ID,
+		tenant:      principal.Tenant,
+		environment: principal.Environment,
+		sources:     authorized,
+	}
+	orchestrator, err := search.NewAuthorizedOrchestrator(backend, localAuth)
 	if err != nil {
 		return caseSearchReceipt{}, err
 	}
 	audit := search.AuditContext{ActorRef: opts.Principal, Rationale: "offline-read-only-case-search"}
-	job, err := orchestrator.Create(input, audit)
+	job, err := orchestrator.CreateAuthorized(ctx, input, audit)
 	if err != nil {
 		return caseSearchReceipt{}, errors.New("search job input rejected")
 	}
-	job, err = orchestrator.Execute(ctx, job, audit)
+	job, err = orchestrator.ExecuteAuthorized(ctx, job, audit)
 	if err != nil {
 		return caseSearchReceipt{}, errors.New("authorized search job failed")
 	}
@@ -253,4 +261,35 @@ func runCaseSearch(ctx context.Context, data timeline.MemoryTimelineData, opts s
 		QueryScope: "authorized-telemetry-timeline-reference-and-provenance-only",
 		Job:        job,
 	}, nil
+}
+
+// workbenchLocalAuthorizer is an offline fixture-only OperationAuthorizer used solely
+// by the local Case Search workbench CLI/integration composition (AUDIT-H).
+// Production deployments MUST supply an external IAM/PDP OperationAuthorizer.
+type workbenchLocalAuthorizer struct {
+	principal   string
+	tenant      string
+	environment string
+	sources     map[string]bool
+}
+
+func (a workbenchLocalAuthorizer) AuthorizeOperation(ctx context.Context, req search.OperationAuthRequest) error {
+	if ctx == nil || ctx.Err() != nil {
+		return errors.New("context unavailable")
+	}
+	if req.ActorRef != a.principal || req.TenantRef != a.tenant || req.EnvironmentRef != a.environment {
+		return errors.New("workbench scope denied")
+	}
+	if req.Operation != search.OpJobCreate && req.Operation != search.OpJobExecute {
+		return errors.New("workbench operation not granted")
+	}
+	if len(req.Sources) == 0 {
+		return errors.New("empty source scope")
+	}
+	for _, src := range req.Sources {
+		if !a.sources[src] {
+			return errors.New("unauthorized workbench source")
+		}
+	}
+	return nil
 }

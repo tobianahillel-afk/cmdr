@@ -40,6 +40,7 @@ type completedBackend struct{}
 func (completedBackend) Execute(_ context.Context, req eventsearch.BackendRequest) (eventsearch.BackendResult, error) {
 	return eventsearch.BackendResult{
 		TenantRef:        req.TenantRef,
+		EnvironmentRef:   req.EnvironmentRef,
 		CompletedSources: append([]string(nil), req.Sources...),
 	}, nil
 }
@@ -96,25 +97,28 @@ func runProbeOperation(iterations int, mode string, memoryLimitMiB int, operatio
 	}
 
 	input := eventsearch.Input{
-		TenantRef:         "tenant-a",
-		AuthorizedTenants: []string{"tenant-a"},
-		EnvironmentRef:    "env-prod",
-		TimeStart:         "2026-09-24T10:00:00Z",
-		TimeEnd:           "2026-09-24T11:00:00Z",
-		Sources:           []string{"source-a"},
-		AuthorizedSources: []string{"source-a"},
+		TenantRef:              "tenant-a",
+		AuthorizedTenants:      []string{"tenant-a"},
+		EnvironmentRef:         "env-prod",
+		AuthorizedEnvironments: []string{"env-prod"},
+		TimeStart:              "2026-09-24T10:00:00Z",
+		TimeEnd:                "2026-09-24T11:00:00Z",
+		Sources:                []string{"source-a"},
+		AuthorizedSources:      []string{"source-a"},
 		Permissions: []string{
 			eventsearch.PermissionSearchExecute,
 			eventsearch.PermissionQueryRead,
 			eventsearch.PermissionSearchManage,
 			eventsearch.PermissionTelemetryRead,
 		},
-		QueryPresent:  true,
-		QueryValid:    true,
-		CorrelationID: "corr-perf-001",
-		QueryVersion:  "query-v1",
+		QueryPresent:     true,
+		QueryValid:       true,
+		QueryText:        "host=web-01",
+		RequireQueryText: true,
+		CorrelationID:    "corr-perf-001",
+		QueryVersion:     "query-v1",
 	}
-	if got := eventsearch.Validate(input); !got.Allowed || !got.ProtectedDataVisible ||
+	if got := eventsearch.ValidateStrict(input); !got.Allowed || !got.ProtectedDataVisible ||
 		got.Envelope.TenantRef != "tenant-a" || got.Envelope.CorrelationID != "corr-perf-001" {
 		return observation{}, fmt.Errorf("synthetic Event Search validation preflight failed")
 	}

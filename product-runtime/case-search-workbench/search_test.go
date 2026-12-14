@@ -183,3 +183,52 @@ func TestCaseSearchJobCLIReadsActualSnapshotAndWritesNoPartialDenials(t *testing
 		t.Fatalf("cancelled search emitted partial receipt: %v %s", err, out.String())
 	}
 }
+
+func TestAUDIT_H_CaseSearchWorkbenchStrictAuthorizerAndEnvironment(t *testing.T) {
+	// Strict QueryText structural validation via ValidateStrict rejects wildcard-only & unbalanced queries.
+	for _, badQuery := range []string{"*", "(unclosed", "host=\"unterminated"} {
+		opts := testOptions()
+		opts.Query = badQuery
+		if got, err := runCaseSearch(context.Background(), testOwner(), opts); err == nil || got.Job.ID != "" {
+			t.Fatalf("expected strict QueryText rejection for %q, got err=%v job=%+v", badQuery, err, got.Job)
+		}
+	}
+
+	// Verify workbenchLocalAuthorizer fails closed on unauthorized actor/tenant/env/op/source/ctx.
+	auth := workbenchLocalAuthorizer{
+		principal:   "analyst-a",
+		tenant:      "tenant-a",
+		environment: "lab",
+		sources:     map[string]bool{"telemetry-early": true},
+	}
+	baseReq := search.OperationAuthRequest{
+		Operation:      search.OpJobExecute,
+		ActorRef:       "analyst-a",
+		TenantRef:      "tenant-a",
+		EnvironmentRef: "lab",
+		Sources:        []string{"telemetry-early"},
+	}
+	if err := auth.AuthorizeOperation(context.Background(), baseReq); err != nil {
+		t.Fatalf("expected valid workbench authz, got %v", err)
+	}
+	if err := auth.AuthorizeOperation(nil, baseReq); err == nil {
+		t.Fatal("expected nil ctx rejection")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*search.OperationAuthRequest)
+	}{
+		{"wrong-actor", func(r *search.OperationAuthRequest) { r.ActorRef = "analyst-b" }},
+		{"wrong-tenant", func(r *search.OperationAuthRequest) { r.TenantRef = "tenant-b" }},
+		{"wrong-env", func(r *search.OperationAuthRequest) { r.EnvironmentRef = "prod" }},
+		{"ungranted-op", func(r *search.OperationAuthRequest) { r.Operation = search.OpJobCancel }},
+		{"empty-sources", func(r *search.OperationAuthRequest) { r.Sources = nil }},
+		{"foreign-source", func(r *search.OperationAuthRequest) { r.Sources = []string{"private-secret"} }},
+	} {
+		req := baseReq
+		tc.edit(&req)
+		if err := auth.AuthorizeOperation(context.Background(), req); err == nil {
+			t.Fatalf("workbenchLocalAuthorizer accepted %s", tc.name)
+		}
+	}
+}

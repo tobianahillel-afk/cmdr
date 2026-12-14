@@ -5119,5 +5119,33 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "REM-03 (AUDIT-D) lossless scrubbed audit diffs and provenance binding, REM-04 (AUDIT-E) runtime availability authority separation and monotonic freshness TTL, Codex P2 remediation, refreshed Studio evidence digests, and PR #249 reconciliation."
+  },
+  {
+    "pr_number": 251,
+    "title": "fix(studio-catalog): REM-05 (AUDIT-F/G) output authority & historical versions and REM-09 (AUDIT-K) tool call provenance verifier (#251)",
+    "head_branch": "fix/rem-05-09-studio-output-authority-versions-provenance",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Remediates AUDIT-F (P1) mandatory canonical ToolStore authority and caller-draft/draft-preview mode separation in CAP-STD-005 output contracts, AUDIT-G (P2) historical multi-version asset/tool/output-contract retention with full cross-field collision protection, strict SemVer latest non-regression, transitive mixed-version total ordering (Codex P2 PRRT_kwDOR7G4ec7Dvv5W), and environment-rebinding rejection across versions, and AUDIT-K (P1) fail-closed ToolCallProvenanceVerifier port verifying unredacted normalized provenance prior to display redaction (Codex P2 PRRT_kwDOR7G4ec7Dvv5T) plus full evaluatedOutcomeStamp & computeSealedOutcomeDigest sealing enforced in both PrepareConsumerOutputLink and MarshalJSON; adds studio_output_authority_versioning_provenance_test.go (91.96% changed-file coverage, 91.9% package, 92.34% global), refreshes Studio evidence digests, and reconciles PR #250; independent read-only L2 Round 3 L2_APPROVE at f95ff2d39d37be33124908db4421f596d93edc94, PR engineering-kernel 49268753606 PASS and engineering-kernel-full 49268753749 PASS, post-merge main engineering-kernel 49273701304 PASS and engineering-kernel-full 49273701464 PASS, squash-merged without --admin at commit 28ce4d510bc641de9736ae7b9e6bcaf7b3732dfb.",
+    "commit": "28ce4d510bc641de9736ae7b9e6bcaf7b3732dfb",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/studio-catalog/catalog.go",
+      "product-runtime/studio-catalog/studio_env_isolation_test.go",
+      "product-runtime/studio-catalog/studio_output_authority_versioning_provenance_test.go",
+      "product-runtime/studio-catalog/tool.go",
+      "product-runtime/studio-catalog/tool_input.go",
+      "product-runtime/studio-catalog/tool_output.go",
+      "product-runtime/studio-catalog/tool_output_adversarial_challenge_test.go",
+      "product-runtime/studio-catalog/tool_output_test.go",
+      "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+      "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
+      "work/lots/E10-STD-005A-OUTPUT/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "REM-05 (AUDIT-F/G) canonical ToolStore output authority & multi-version retention, REM-09 (AUDIT-K) fail-closed ToolCallProvenanceVerifier & full outcome seal, Codex P2 remediation, refreshed Studio digests, and PR #250 reconciliation."
   }
 ]
