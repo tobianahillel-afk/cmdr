@@ -2331,6 +2331,7 @@ func (r PrepareCorrectedBindingsResponse) GoString() string {
 type SuggestInputMappingRequest struct {
 	TenantRef       TenantRef          `json:"tenant_ref"`
 	ToolID          string             `json:"tool_id"`
+	ToolVersion     string             `json:"tool_version,omitempty"`
 	Contract        *ToolInputContract `json:"contract,omitempty"`
 	AvailableFields []string           `json:"available_fields"`
 	CorrelationID   string             `json:"correlation_id,omitempty"`
@@ -2890,15 +2891,41 @@ func (s *DefaultToolInputService) validateInputBindingsWithContract(
 		if reqToolID == "" {
 			return nil, nil, NewInvalidInputError("tool_id", "tool_id is required for authoritative input validation", corrID)
 		}
-		if reqVer == "" {
+		if !isPinnedToolVersion(reqVer) {
 			return nil, nil, NewInvalidInputError("tool_version", "pinned tool_version is required for authoritative input validation", corrID)
 		}
 		if s.store == nil {
 			return nil, nil, NewAssetNotFoundError(reqToolID, tenantRef, corrID)
 		}
-		tool, err := s.store.Get(ctx, tenantRef, reqToolID)
-		if err != nil {
-			return nil, nil, err
+		var tool *ToolDefinition
+		var err error
+		if vs, ok := s.store.(VersionedToolStore); ok {
+			tool, err = vs.GetByVersion(ctx, tenantRef, reqToolID, reqVer)
+			if err != nil {
+				return nil, nil, err
+			}
+			// Preserve anti-oracle ordering: if exact version is absent, distinguish between
+			// "tool exists in caller's authorized scope at a different version" (400 mismatch)
+			// vs "tool absent or foreign tenant/env" (uniform 404).
+			if tool == nil {
+				latest, lErr := s.store.Get(ctx, tenantRef, reqToolID)
+				if lErr != nil {
+					return nil, nil, lErr
+				}
+				if latest == nil || strings.TrimSpace(latest.TenantID) != tenantRef {
+					return nil, nil, NewAssetNotFoundError(reqToolID, tenantRef, corrID)
+				}
+				latestContract := projectToolInputContract(latest)
+				if !toolMatchesCallerEnvironment(scope.EnvironmentID, scope.AuthorizedEnvironments, latest, latestContract) {
+					return nil, nil, NewAssetNotFoundError(reqToolID, tenantRef, corrID)
+				}
+				return nil, nil, NewInvalidInputError("tool_version", fmt.Sprintf("requested tool_version %q does not match any canonical tool version", reqVer), corrID)
+			}
+		} else {
+			tool, err = s.store.Get(ctx, tenantRef, reqToolID)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 		if tool == nil || strings.TrimSpace(tool.TenantID) != tenantRef {
 			return nil, nil, NewAssetNotFoundError(reqToolID, tenantRef, corrID)
@@ -3115,7 +3142,21 @@ func (s *DefaultToolInputService) SuggestInputMapping(
 		}
 		params = req.Contract.Parameters
 	} else if trimmedToolID != "" && s.store != nil {
-		tool, err := s.store.Get(ctx, trimmedTenant, trimmedToolID)
+		var tool *ToolDefinition
+		var err error
+		reqVer := strings.TrimSpace(req.ToolVersion)
+		if reqVer != "" {
+			if vs, ok := s.store.(VersionedToolStore); ok {
+				tool, err = vs.GetByVersion(ctx, trimmedTenant, trimmedToolID, reqVer)
+			} else {
+				tool, err = s.store.Get(ctx, trimmedTenant, trimmedToolID)
+				if err == nil && tool != nil && strings.TrimSpace(tool.Version.SemVer) != reqVer {
+					tool = nil
+				}
+			}
+		} else {
+			tool, err = s.store.Get(ctx, trimmedTenant, trimmedToolID)
+		}
 		if err == nil && tool != nil && strings.TrimSpace(tool.TenantID) == trimmedTenant {
 			projected := projectToolInputContract(tool)
 			cTenant := strings.TrimSpace(projected.TenantID)

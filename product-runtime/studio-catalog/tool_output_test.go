@@ -48,6 +48,28 @@ func sampleProvenance(tenant, env, corr string) ToolCallProvenance {
 	}
 }
 
+// echoToolCallVerifier is a test-only CAP-STD-008/009 ToolCallProvenanceVerifier stub used
+// by existing CAP-STD-005 contract/redaction/isolation tests; dedicated AUDIT-K tests exercise
+// unwired fail-closed denial, missing calls, and every attribute mismatch.
+type echoToolCallVerifier struct{}
+
+func (echoToolCallVerifier) VerifyToolCall(_ context.Context, req ToolCallVerificationRequest) (ToolCallVerificationResult, error) {
+	return ToolCallVerificationResult{
+		Verified:          true,
+		CallExists:        true,
+		CallID:            req.CallID,
+		ToolID:            req.ToolID,
+		ToolVersion:       req.ToolVersion,
+		TenantID:          req.TenantID,
+		EnvironmentID:     req.EnvironmentID,
+		CallerPrincipalID: req.CallerPrincipalID,
+		RuntimeSource:     req.RuntimeSource,
+		CorrelationID:     req.CorrelationID,
+		InputRefs:         cloneStrings(req.InputRefs),
+		TraceRef:          "trace-" + req.CallID,
+	}, nil
+}
+
 func setupOutputTestService(t *testing.T) (*DefaultToolOutputService, *InMemoryToolOutputContractStore, *InMemoryToolStore, AuthContext, AuthContext) {
 	t.Helper()
 	ctx := context.Background()
@@ -64,7 +86,7 @@ func setupOutputTestService(t *testing.T) (*DefaultToolOutputService, *InMemoryT
 	}); err != nil {
 		t.Fatalf("tStore.Put: %v", err)
 	}
-	svc := NewDefaultToolOutputService(cStore, tStore)
+	svc := NewDefaultToolOutputService(cStore, tStore).WithToolCallProvenanceVerifier(echoToolCallVerifier{})
 	mgr := NewAuthContext("mgr-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermStudioArtifactManage, PermCmdrStudioVersionRead).WithEnvironment("env-dev", "env-dev")
 	reader := NewAuthContext("analyst-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermInvestigateArtifactRead, PermGovernResultRead, PermCommandRead).WithEnvironment("env-dev", "env-dev")
 	return svc, cStore, tStore, mgr, reader
