@@ -136,7 +136,7 @@ func assertNoIdentityRebinding(existing, candidate *Asset) error {
 	if candidate.TenantID != existing.TenantID || candidate.ID != existing.ID {
 		return fmt.Errorf("cannot rebind asset identity from (%q,%q) to (%q,%q)", existing.TenantID, existing.ID, candidate.TenantID, candidate.ID)
 	}
-	if existing.EnvironmentID != "" && candidate.EnvironmentID != existing.EnvironmentID {
+	if candidate.EnvironmentID != existing.EnvironmentID {
 		return fmt.Errorf("cannot rebind asset environment from %q to %q", existing.EnvironmentID, candidate.EnvironmentID)
 	}
 	if existing.Type != "" && candidate.Type != existing.Type {
@@ -220,17 +220,38 @@ func (s *InMemoryStore) syncVersionLocked(existing, stored *Asset) {
 	}
 }
 
-func (s *InMemoryStore) collidesWithOtherImmutableVersionLocked(existing, candidate *Asset) bool {
-	newVer := canonicalAssetVersionKey(candidate)
-	if newVer == "" {
-		return false
-	}
-	oldVer := canonicalAssetVersionKey(existing)
-	if existing != nil && newVer == oldVer {
-		return false
-	}
-	if prior, ok := s.versions[assetVersionKey{tenantID: candidate.TenantID, assetID: candidate.ID, version: newVer}]; ok && isAssetImmutable(prior) {
+func versionRefsOverlap(aSemVer, aVerID, bSemVer, bVerID string) bool {
+	as := strings.TrimSpace(aSemVer)
+	av := strings.TrimSpace(aVerID)
+	bs := strings.TrimSpace(bSemVer)
+	bv := strings.TrimSpace(bVerID)
+	if as != "" && (as == bs || as == bv) {
 		return true
+	}
+	if av != "" && (av == bs || av == bv) {
+		return true
+	}
+	return false
+}
+
+func (s *InMemoryStore) collidesWithOtherVersionLocked(existing, candidate *Asset) bool {
+	if candidate == nil {
+		return false
+	}
+	oldKey := ""
+	if existing != nil {
+		oldKey = canonicalAssetVersionKey(existing)
+	}
+	for k, prior := range s.versions {
+		if k.tenantID != candidate.TenantID || k.assetID != candidate.ID || prior == nil {
+			continue
+		}
+		if existing != nil && oldKey != "" && k.version == oldKey {
+			continue
+		}
+		if versionRefsOverlap(candidate.Version.SemVer, candidate.Version.VersionID, prior.Version.SemVer, prior.Version.VersionID) {
+			return true
+		}
 	}
 	return false
 }
@@ -273,8 +294,8 @@ func (s *InMemoryStore) ListVersions(ctx context.Context, tenantID, assetID stri
 		}
 	}
 	sort.Slice(versions, func(i, j int) bool {
-		if versions[i].Version.SemVer != versions[j].Version.SemVer {
-			return versions[i].Version.SemVer < versions[j].Version.SemVer
+		if cmp := compareVersionStrings(versions[i].Version.SemVer, versions[j].Version.SemVer); cmp != 0 {
+			return cmp < 0
 		}
 		return versions[i].Version.VersionID < versions[j].Version.VersionID
 	})
@@ -305,19 +326,16 @@ func (s *InMemoryStore) RegisterVersion(ctx context.Context, asset *Asset) (*Ass
 	if _, exists := s.versions[vKey]; exists {
 		return nil, ErrImmutableAssetMutation
 	}
-	for k, prior := range s.versions {
-		if k.tenantID == asset.TenantID && k.assetID == asset.ID && prior != nil {
-			if strings.TrimSpace(prior.Version.SemVer) == semVer || (verID != "" && strings.TrimSpace(prior.Version.VersionID) == verID) {
-				return nil, ErrImmutableAssetMutation
-			}
-		}
-	}
 	cp := asset.Clone()
 	cp.Version.SemVer = semVer
 	if verID != "" {
 		cp.Version.VersionID = verID
 	}
-	if existing, exists := s.assets[key]; exists {
+	if s.collidesWithOtherVersionLocked(nil, cp) {
+		return nil, ErrImmutableAssetMutation
+	}
+	existing, exists := s.assets[key]
+	if exists {
 		if err := assertNoIdentityRebinding(existing, cp); err != nil {
 			return nil, err
 		}
@@ -329,7 +347,9 @@ func (s *InMemoryStore) RegisterVersion(ctx context.Context, asset *Asset) (*Ass
 		cp.Version.IsImmutable = true
 	}
 	s.versions[vKey] = cp
-	s.assets[key] = cp
+	if !exists || shouldAdvanceLatestVersion(existing.Version.SemVer, cp.Version.SemVer) {
+		s.assets[key] = cp
+	}
 	return cp.Clone(), nil
 }
 
@@ -495,12 +515,12 @@ func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
 				return err
 			}
 		}
-		if s.collidesWithOtherImmutableVersionLocked(existing, cp) {
+		if s.collidesWithOtherVersionLocked(existing, cp) {
 			return ErrImmutableAssetMutation
 		}
 		cp.Revision = existing.Revision + 1
 	} else {
-		if s.collidesWithOtherImmutableVersionLocked(nil, cp) {
+		if s.collidesWithOtherVersionLocked(nil, cp) {
 			return ErrImmutableAssetMutation
 		}
 		if cp.Revision == 0 {
@@ -540,7 +560,7 @@ func (s *InMemoryStore) CompareAndSwap(ctx context.Context, expectedRevision uin
 	if err := assertNoIdentityRebinding(existing, cp); err != nil {
 		return nil, err
 	}
-	if s.collidesWithOtherImmutableVersionLocked(existing, cp) {
+	if s.collidesWithOtherVersionLocked(existing, cp) {
 		return nil, ErrImmutableAssetMutation
 	}
 	if cp.LifecycleState != LifecycleStateDraft {
@@ -598,7 +618,7 @@ func (s *InMemoryStore) Update(ctx context.Context, tenantID, assetID string, ex
 	} else if candidate.LifecycleState != LifecycleStateDraft {
 		candidate.Version.IsImmutable = true
 	}
-	if s.collidesWithOtherImmutableVersionLocked(existing, candidate) {
+	if s.collidesWithOtherVersionLocked(existing, candidate) {
 		return nil, ErrImmutableAssetMutation
 	}
 	candidate.Revision = existing.Revision + 1

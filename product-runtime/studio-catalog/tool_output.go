@@ -292,8 +292,51 @@ type evaluatedOutcomeStamp struct {
 	environmentID      string
 	callID             string
 	correlationID      string
+	callerPrincipalID  string
+	runtimeSource      string
+	inputRefs          []string
 	outputDigest       string
+	startedAt          time.Time
+	completedAt        time.Time
+	freshnessStatus    string
 	state              ToolExecutionState
+	valid              bool
+	stale              bool
+	partialPreserved   bool
+}
+
+func (o ToolExecutionOutcome) matchesEvaluatedSeal() bool {
+	s := o.evaluatedStamp
+	if !s.sealed || s.payloadDigest == "" {
+		return false
+	}
+	if o.ToolID != s.toolID ||
+		o.ToolVersion != s.toolVersion ||
+		o.TenantID != s.tenantID ||
+		o.EnvironmentID != s.environmentID ||
+		o.State != s.state ||
+		o.Valid != s.valid ||
+		o.Stale != s.stale ||
+		o.PartialPreserved != s.partialPreserved ||
+		o.ProvenanceVerified != s.provenanceVerified ||
+		o.TraceRef != s.traceRef ||
+		o.Provenance.ToolID != s.toolID ||
+		o.Provenance.ToolVersion != s.toolVersion ||
+		o.Provenance.TenantID != s.tenantID ||
+		o.Provenance.EnvironmentID != s.environmentID ||
+		o.Provenance.CallID != s.callID ||
+		o.Provenance.CorrelationID != s.correlationID ||
+		o.Provenance.CallerPrincipalID != s.callerPrincipalID ||
+		o.Provenance.RuntimeSource != s.runtimeSource ||
+		o.Provenance.OutputDigest != s.outputDigest ||
+		o.Provenance.FreshnessStatus != s.freshnessStatus ||
+		!equalStringSlicesIgnoreNil(o.Provenance.InputRefs, s.inputRefs) ||
+		!o.Provenance.StartedAt.Equal(s.startedAt) ||
+		!o.Provenance.CompletedAt.Equal(s.completedAt) {
+		return false
+	}
+	recomputed, err := computeSealedOutcomeDigest(o)
+	return err == nil && recomputed == s.payloadDigest
 }
 
 func (o ToolExecutionOutcome) effectiveAuthority() (ContractAuthority, ValidationMode) {
@@ -325,8 +368,15 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 	cp.AIIndependent = true
 	cp.HumanSummary = redactOutputText(o.HumanSummary, nil)
 	cp.Provenance = redactProvenance(o.Provenance, nil)
-	cp.ProvenanceVerified = o.evaluatedStamp.sealed && o.evaluatedStamp.provenanceVerified
-	cp.TraceRef = redactOutputText(o.evaluatedStamp.traceRef, nil)
+	sealIntact := o.matchesEvaluatedSeal()
+	if sealIntact {
+		cp.ProvenanceVerified = o.evaluatedStamp.provenanceVerified
+		cp.TraceRef = redactOutputText(o.evaluatedStamp.traceRef, nil)
+	} else {
+		// Fail closed on post-evaluation mutation: never emit provenance_verified=true or a sealed trace_ref for tampered outcomes.
+		cp.ProvenanceVerified = false
+		cp.TraceRef = ""
+	}
 	if o.evaluatedStamp.sealed {
 		cp.ToolID = o.evaluatedStamp.toolID
 		cp.ToolVersion = o.evaluatedStamp.toolVersion
@@ -339,7 +389,13 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 		cp.Provenance.EnvironmentID = o.evaluatedStamp.environmentID
 		cp.Provenance.CallID = o.evaluatedStamp.callID
 		cp.Provenance.CorrelationID = o.evaluatedStamp.correlationID
+		cp.Provenance.CallerPrincipalID = redactOutputText(o.evaluatedStamp.callerPrincipalID, nil)
+		cp.Provenance.RuntimeSource = redactOutputText(o.evaluatedStamp.runtimeSource, nil)
+		cp.Provenance.InputRefs = redactStringSlice(cloneStrings(o.evaluatedStamp.inputRefs), nil)
 		cp.Provenance.OutputDigest = o.evaluatedStamp.outputDigest
+		cp.Provenance.StartedAt = o.evaluatedStamp.startedAt
+		cp.Provenance.CompletedAt = o.evaluatedStamp.completedAt
+		cp.Provenance.FreshnessStatus = o.evaluatedStamp.freshnessStatus
 	}
 	if o.StructuredOutput != nil {
 		sensitive := make(map[string]bool, len(o.MaskedFields)+len(o.declaredSensitive))
@@ -643,16 +699,19 @@ func (s *InMemoryToolOutputContractStore) Put(_ context.Context, contract ToolOu
 	if _, exists := s.versions[vKey]; exists {
 		return ErrImmutableAssetMutation
 	}
-	// Reject silent environment rebinding across versions of the same (tenantID, toolID).
-	if latestVer, hasLatest := s.latest[lKey]; hasLatest {
+	// Reject ANY environment rebinding across versions of the same (tenantID, toolID), including "" <-> "env-*".
+	latestVer, hasLatest := s.latest[lKey]
+	if hasLatest {
 		if existing, ok := s.versions[toolOutputVersionKey{tenantID: cp.TenantID, toolID: cp.ToolID, toolVersion: latestVer}]; ok {
-			if existing.EnvironmentID != "" && cp.EnvironmentID != existing.EnvironmentID {
+			if cp.EnvironmentID != existing.EnvironmentID {
 				return ErrInvalidOutputContract
 			}
 		}
 	}
 	s.versions[vKey] = cp
-	s.latest[lKey] = cp.ToolVersion
+	if !hasLatest || shouldAdvanceLatestVersion(latestVer, cp.ToolVersion) {
+		s.latest[lKey] = cp.ToolVersion
+	}
 	return nil
 }
 
@@ -721,7 +780,7 @@ func (s *InMemoryToolOutputContractStore) ListVersions(_ context.Context, tenant
 		}
 	}
 	sort.Slice(list, func(i, j int) bool {
-		return list[i].ToolVersion < list[j].ToolVersion
+		return compareVersionStrings(list[i].ToolVersion, list[j].ToolVersion) < 0
 	})
 	return list, nil
 }
@@ -920,25 +979,27 @@ func (s *DefaultToolOutputService) RegisterOutputContract(ctx context.Context, a
 // InspectToolOutputContract returns a deep copy of the latest canonical ToolOutputContract with
 // mandatory parent ToolStore verification and uniform 404 anti-oracle protection (Class 0, AUDIT-F).
 func (s *DefaultToolOutputService) InspectToolOutputContract(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID, correlationID string) (*ToolOutputContract, *ErrorEnvelope) {
-	return s.inspectToolOutputContract(ctx, auth, tenantRef, toolID, "", correlationID)
+	return s.inspectToolOutputContract(ctx, auth, tenantRef, toolID, "", false, correlationID)
 }
 
 // InspectToolOutputContractVersion returns a deep copy of a specific pinned historical or current
 // canonical ToolOutputContract without falling back to latest (Class 0, AUDIT-F, AUDIT-G).
 func (s *DefaultToolOutputService) InspectToolOutputContractVersion(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID, toolVersion, correlationID string) (*ToolOutputContract, *ErrorEnvelope) {
-	corr := ensureOutputCorrID(correlationID)
-	ver := strings.TrimSpace(toolVersion)
-	if !isPinnedToolVersion(ver) {
-		return nil, NewError(ErrorCodeToolVersionMismatch, "Explicit pinned tool_version is required to inspect a historical output contract", corr, 400, false)
-	}
-	return s.inspectToolOutputContract(ctx, auth, tenantRef, toolID, ver, corr)
+	return s.inspectToolOutputContract(ctx, auth, tenantRef, toolID, toolVersion, true, correlationID)
 }
 
-func (s *DefaultToolOutputService) inspectToolOutputContract(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID, toolVersion, correlationID string) (*ToolOutputContract, *ErrorEnvelope) {
+func (s *DefaultToolOutputService) inspectToolOutputContract(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID, toolVersion string, requireVersion bool, correlationID string) (*ToolOutputContract, *ErrorEnvelope) {
 	corr := ensureOutputCorrID(correlationID)
 	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), corr, false)
 	if envErr != nil {
 		return nil, envErr
+	}
+	if requireVersion {
+		ver := strings.TrimSpace(toolVersion)
+		if hasControlRune(toolVersion) || !isPinnedToolVersion(ver) {
+			return nil, NewError(ErrorCodeToolVersionMismatch, "Explicit pinned tool_version is required to inspect a historical output contract", corr, 400, false)
+		}
+		toolVersion = ver
 	}
 	if s.contracts == nil {
 		return nil, NewAssetNotFoundError(strings.TrimSpace(toolID), tenantID, corr)
@@ -965,6 +1026,7 @@ func (s *DefaultToolOutputService) inspectToolOutputContract(ctx context.Context
 		contract, err = s.contracts.Get(ctx, tenantID, id)
 	}
 	if err != nil || contract == nil || strings.TrimSpace(contract.TenantID) != tenantID ||
+		strings.TrimSpace(contract.ToolID) != id ||
 		!contractMatchesCallerEnv(ac, strings.TrimSpace(contract.EnvironmentID)) {
 		return nil, NewAssetNotFoundError(id, tenantID, corr)
 	}
@@ -979,6 +1041,7 @@ func (s *DefaultToolOutputService) inspectToolOutputContract(ctx context.Context
 		tool, tErr = s.tools.Get(ctx, tenantID, id)
 	}
 	if tErr != nil || tool == nil || strings.TrimSpace(tool.TenantID) != tenantID ||
+		strings.TrimSpace(tool.ID) != id ||
 		strings.TrimSpace(tool.Version.SemVer) != strings.TrimSpace(contract.ToolVersion) ||
 		strings.TrimSpace(tool.EnvironmentID) != strings.TrimSpace(contract.EnvironmentID) ||
 		!contractMatchesCallerEnv(ac, strings.TrimSpace(tool.EnvironmentID)) {
@@ -1021,11 +1084,12 @@ func (s *DefaultToolOutputService) ListToolOutputContractVersions(ctx context.Co
 	}
 	visible := make([]*ToolOutputContract, 0, len(raw))
 	for _, c := range raw {
-		if c == nil || strings.TrimSpace(c.TenantID) != tenantID || !contractMatchesCallerEnv(ac, strings.TrimSpace(c.EnvironmentID)) {
+		if c == nil || strings.TrimSpace(c.TenantID) != tenantID || strings.TrimSpace(c.ToolID) != id || !contractMatchesCallerEnv(ac, strings.TrimSpace(c.EnvironmentID)) {
 			continue
 		}
 		tool, tErr := s.lookupCanonicalToolVersion(ctx, tenantID, id, strings.TrimSpace(c.ToolVersion))
 		if tErr != nil || tool == nil || strings.TrimSpace(tool.TenantID) != tenantID ||
+			strings.TrimSpace(tool.ID) != id ||
 			strings.TrimSpace(tool.Version.SemVer) != strings.TrimSpace(c.ToolVersion) ||
 			strings.TrimSpace(tool.EnvironmentID) != strings.TrimSpace(c.EnvironmentID) ||
 			!contractMatchesCallerEnv(ac, strings.TrimSpace(tool.EnvironmentID)) {
@@ -1078,12 +1142,13 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	raw RawTechnicalOutputInput,
 	inlineContract *ToolOutputContract,
 ) (*ToolExecutionOutcome, *ErrorEnvelope) {
-	rawCorr := strings.TrimSpace(raw.Provenance.CorrelationID)
-	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), ensureOutputCorrID(rawCorr), false)
+	rawCorrUntrimmed := raw.Provenance.CorrelationID
+	rawCorr := strings.TrimSpace(rawCorrUntrimmed)
+	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), ensureOutputCorrID(rawCorrUntrimmed), false)
 	if envErr != nil {
 		return nil, envErr
 	}
-	if rawCorr == "" || hasControlRune(rawCorr) {
+	if rawCorr == "" || hasControlRune(rawCorrUntrimmed) {
 		return nil, NewError(ErrorCodeMissingCorrelation, "Tool call provenance correlation_id is mandatory; unattributed technical output cannot be projected (CAP-STD-005 §8)", GenerateCorrelationID(), 400, false)
 	}
 	corr := rawCorr
@@ -1116,7 +1181,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 			return nil, NewError(ErrorCodeUnverifiedToolCall, "Authoritative technical outcome evaluation requires a wired CAP-STD-008/009 ToolCallProvenanceVerifier (AUDIT-K)", corr, 403, false)
 		}
 		provVer := strings.TrimSpace(raw.Provenance.ToolVersion)
-		if !isPinnedToolVersion(provVer) {
+		if hasControlRune(raw.Provenance.ToolVersion) || !isPinnedToolVersion(provVer) {
 			return nil, NewError(ErrorCodeToolVersionMismatch, "Provenance tool_version must be an exact pinned version", corr, 400, false)
 		}
 		// AUDIT-G: Resolve exact historical/current contract by pinned Provenance.ToolVersion (never re-interpret old calls with latest).
@@ -1210,12 +1275,12 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		})
 		if verErr != nil || !verRes.Verified || !verRes.CallExists {
 			reason := "Tool call provenance verifier rejected nonexistent or unverified tool call (AUDIT-K)"
-			if scrubbed := scrubAuditText(verRes.Reason); scrubbed != "" {
+			if scrubbed := redactOutputText(scrubAuditText(verRes.Reason), sortedSecrets); strings.TrimSpace(scrubbed) != "" {
 				reason = scrubbed
 			}
 			return nil, NewError(ErrorCodeUnverifiedToolCall, reason, corr, 403, false)
 		}
-		if (strings.TrimSpace(verRes.CallID) != "" && strings.TrimSpace(verRes.CallID) != prov.CallID) ||
+		if strings.TrimSpace(verRes.CallID) != prov.CallID ||
 			strings.TrimSpace(verRes.ToolID) != strings.TrimSpace(contract.ToolID) ||
 			strings.TrimSpace(verRes.ToolVersion) != strings.TrimSpace(contract.ToolVersion) ||
 			strings.TrimSpace(verRes.TenantID) != tenantID ||
@@ -1225,7 +1290,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 			strings.TrimSpace(verRes.CorrelationID) != corr {
 			return nil, NewError(ErrorCodeUnverifiedToolCall, "Canonical tool call attributes returned by owner do not match submitted provenance (AUDIT-K)", corr, 403, false)
 		}
-		if verRes.InputRefs != nil && !equalStringSlicesIgnoreNil(verRes.InputRefs, prov.InputRefs) {
+		if !equalStringSlicesIgnoreNil(verRes.InputRefs, prov.InputRefs) {
 			return nil, NewError(ErrorCodeUnverifiedToolCall, "Canonical tool call input_refs returned by owner do not match submitted provenance (AUDIT-K)", corr, 403, false)
 		}
 		if hasControlRune(verRes.TraceRef) {
@@ -1362,12 +1427,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		(len(sanitizedMap) > 0 || strings.TrimSpace(raw.HumanSummary) != "" || len(artifacts) > 0)
 
 	sanitizedSummary := redactOutputText(raw.HumanSummary, sortedSecrets)
-	payloadDigest, pdErr := computeCanonicalOutputDigest(finalState, sanitizedMap, sanitizedSummary, artifacts, warnings, projErr)
-	if pdErr != nil {
-		return nil, NewError(ErrorCodeInvalidInput, "Failed to seal canonical sanitized technical output digest", corr, 400, false)
-	}
-
-	return &ToolExecutionOutcome{
+	outcome := &ToolExecutionOutcome{
 		Valid:                         !hasErrIssue,
 		ToolID:                        strings.TrimSpace(contract.ToolID),
 		ToolVersion:                   strings.TrimSpace(contract.ToolVersion),
@@ -1401,34 +1461,49 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		contractAuthority:             authority,
 		validationMode:                mode,
 		canonicalState:                finalState,
-		evaluatedStamp: evaluatedOutcomeStamp{
-			sealed:             true,
-			provenanceVerified: provenanceVerified,
-			traceRef:           traceRef,
-			payloadDigest:      payloadDigest,
-			toolID:             strings.TrimSpace(contract.ToolID),
-			toolVersion:        strings.TrimSpace(contract.ToolVersion),
-			tenantID:           tenantID,
-			environmentID:      effectiveEnv,
-			callID:             prov.CallID,
-			correlationID:      prov.CorrelationID,
-			outputDigest:       prov.OutputDigest,
-			state:              finalState,
-		},
-	}, nil
+	}
+	payloadDigest, pdErr := computeSealedOutcomeDigest(*outcome)
+	if pdErr != nil {
+		return nil, NewError(ErrorCodeInvalidInput, "Failed to seal canonical sanitized technical output digest", corr, 400, false)
+	}
+	outcome.evaluatedStamp = evaluatedOutcomeStamp{
+		sealed:             true,
+		provenanceVerified: provenanceVerified,
+		traceRef:           traceRef,
+		payloadDigest:      payloadDigest,
+		toolID:             outcome.ToolID,
+		toolVersion:        outcome.ToolVersion,
+		tenantID:           outcome.TenantID,
+		environmentID:      outcome.EnvironmentID,
+		callID:             prov.CallID,
+		correlationID:      prov.CorrelationID,
+		callerPrincipalID:  prov.CallerPrincipalID,
+		runtimeSource:      prov.RuntimeSource,
+		inputRefs:          cloneStrings(prov.InputRefs),
+		outputDigest:       prov.OutputDigest,
+		startedAt:          prov.StartedAt,
+		completedAt:        prov.CompletedAt,
+		freshnessStatus:    prov.FreshnessStatus,
+		state:              finalState,
+		valid:              outcome.Valid,
+		stale:              outcome.Stale,
+		partialPreserved:   outcome.PartialPreserved,
+	}
+	return outcome, nil
 }
 
 // ExplainToolError yields a deterministic, AI-free explanation of a technical outcome state/error without secret echoes (Class 1).
 func (s *DefaultToolOutputService) ExplainToolError(_ context.Context, auth *AuthContext, tenantRef TenantRef, outcome *ToolExecutionOutcome, contract *ToolOutputContract) (*ErrorExplanation, *ErrorEnvelope) {
-	rawCorr := ""
+	rawCorrUntrimmed := ""
 	if outcome != nil {
-		rawCorr = strings.TrimSpace(outcome.Provenance.CorrelationID)
+		rawCorrUntrimmed = outcome.Provenance.CorrelationID
 	}
-	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), ensureOutputCorrID(rawCorr), false)
+	rawCorr := strings.TrimSpace(rawCorrUntrimmed)
+	ac, tenantID, envErr := authorizeOutputCaller(auth, string(tenantRef), ensureOutputCorrID(rawCorrUntrimmed), false)
 	if envErr != nil {
 		return nil, envErr
 	}
-	if outcome == nil || rawCorr == "" || hasControlRune(rawCorr) {
+	if outcome == nil || rawCorr == "" || hasControlRune(rawCorrUntrimmed) {
 		return nil, NewError(ErrorCodeMissingCorrelation, "Attributed ToolExecutionOutcome with valid correlation_id is required", GenerateCorrelationID(), 400, false)
 	}
 	outEnv := strings.TrimSpace(outcome.EnvironmentID)
@@ -1495,19 +1570,21 @@ func (s *DefaultToolOutputService) ExplainToolError(_ context.Context, auth *Aut
 // PrepareConsumerOutputLink emits a Class 2 reversible read-only link reference to a consuming product without requalification (CAP-STD-005 §12, §17).
 // Only authoritative canonical-store outcomes may be linked to consuming products.
 func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, auth *AuthContext, req ConsumerOutputLinkRequest) (*ConsumerOutputLinkRef, *ErrorEnvelope) {
-	reqCorr := strings.TrimSpace(req.CorrelationID)
-	ac, tenantID, envErr := authorizeOutputCaller(auth, string(req.TenantRef), ensureOutputCorrID(reqCorr), false)
+	reqCorrUntrimmed := req.CorrelationID
+	reqCorr := strings.TrimSpace(reqCorrUntrimmed)
+	ac, tenantID, envErr := authorizeOutputCaller(auth, string(req.TenantRef), ensureOutputCorrID(reqCorrUntrimmed), false)
 	if envErr != nil {
 		return nil, envErr
 	}
 	if req.Outcome == nil {
-		return nil, NewError(ErrorCodeInvalidInput, "Attributed ToolExecutionOutcome is required", ensureOutputCorrID(reqCorr), 400, false)
+		return nil, NewError(ErrorCodeInvalidInput, "Attributed ToolExecutionOutcome is required", ensureOutputCorrID(reqCorrUntrimmed), 400, false)
 	}
-	provCorr := strings.TrimSpace(req.Outcome.Provenance.CorrelationID)
-	if provCorr == "" || hasControlRune(provCorr) {
+	provCorrUntrimmed := req.Outcome.Provenance.CorrelationID
+	provCorr := strings.TrimSpace(provCorrUntrimmed)
+	if provCorr == "" || hasControlRune(provCorrUntrimmed) {
 		return nil, NewError(ErrorCodeMissingCorrelation, "Outcome provenance correlation_id is required to prepare a consumer output link", GenerateCorrelationID(), 400, false)
 	}
-	if reqCorr != "" && (hasControlRune(reqCorr) || reqCorr != provCorr) {
+	if hasControlRune(reqCorrUntrimmed) || (reqCorr != "" && reqCorr != provCorr) {
 		return nil, NewError(ErrorCodeInvalidInput, "Request correlation_id must match outcome provenance correlation_id", provCorr, 400, false)
 	}
 	corr := provCorr
@@ -1552,9 +1629,8 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 		stamp.outputDigest != digest || stamp.state != req.Outcome.State {
 		return nil, NewError(ErrorCodeInvalidOutputContract, "Outcome identity, provenance, or canonical state does not match its immutable evaluated snapshot (CAP-STD-005 §20)", corr, 400, false)
 	}
-	recomputedPayload, rpErr := computeCanonicalOutputDigest(req.Outcome.State, req.Outcome.StructuredOutput, req.Outcome.HumanSummary, req.Outcome.ArtifactRefs, req.Outcome.Warnings, req.Outcome.Error)
-	if rpErr != nil || recomputedPayload != stamp.payloadDigest {
-		return nil, NewError(ErrorCodeOutputDigestMismatch, "Outcome payload was modified after authoritative evaluation (CAP-STD-005 §20)", corr, 400, false)
+	if !req.Outcome.matchesEvaluatedSeal() {
+		return nil, NewError(ErrorCodeOutputDigestMismatch, "Outcome payload or provenance was modified after authoritative evaluation (CAP-STD-005 §20)", corr, 400, false)
 	}
 	effectiveEnv := outEnv
 	if effectiveEnv == "" {
@@ -1660,8 +1736,14 @@ func contractMatchesCallerEnv(ac AuthContext, targetEnv string) bool {
 }
 
 func isPinnedToolVersion(raw string) bool {
+	if hasControlRune(raw) {
+		return false
+	}
 	v := strings.TrimSpace(raw)
-	if v == "" || hasControlRune(v) || isWildcardScopeSelector(v) {
+	if v == "" || len(v) > maxStoreIdentifierLen || hasControlRune(v) || isWildcardScopeSelector(v) {
+		return false
+	}
+	if strings.Contains(v, "/") || strings.Contains(v, "\\") || strings.Contains(v, "..") {
 		return false
 	}
 	switch strings.ToLower(v) {
@@ -1676,10 +1758,42 @@ func isPinnedToolVersion(raw string) bool {
 	return true
 }
 
+// compareVersionStrings orders two version strings by strict SemVer when both parse cleanly,
+// falling back to deterministic lexicographic order otherwise.
+func compareVersionStrings(a, b string) int {
+	as := strings.TrimSpace(a)
+	bs := strings.TrimSpace(b)
+	if svA, errA := parseStrictSemVer(as); errA == nil {
+		if svB, errB := parseStrictSemVer(bs); errB == nil {
+			if cmp := compareSemVer(svA, svB); cmp != 0 {
+				return cmp
+			}
+		}
+	}
+	return strings.Compare(as, bs)
+}
+
+// shouldAdvanceLatestVersion returns true when candidateVer should advance the latest pointer
+// over existingVer. When both parse as strict SemVer, registering an older historical version
+// (candidate < existing) preserves the newer latest pointer without regression (AUDIT-G).
+func shouldAdvanceLatestVersion(existingVer, candidateVer string) bool {
+	existing := strings.TrimSpace(existingVer)
+	candidate := strings.TrimSpace(candidateVer)
+	if existing == "" {
+		return true
+	}
+	if svE, errE := parseStrictSemVer(existing); errE == nil {
+		if svC, errC := parseStrictSemVer(candidate); errC == nil {
+			return compareSemVer(svC, svE) >= 0
+		}
+	}
+	return true
+}
+
 func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *ToolOutputContract, raw ToolCallProvenance, sortedSecrets []string, corr string) (string, ToolCallProvenance, *ErrorEnvelope) {
 	// Reject control characters on raw untrimmed strings before TrimSpace can silently strip edge runes.
 	if hasControlRune(raw.ToolID) || hasControlRune(raw.ToolVersion) ||
-		hasControlRune(raw.CallID) || hasControlRune(raw.CallerPrincipalID) ||
+		hasControlRune(raw.CallID) || hasControlRune(raw.CorrelationID) || hasControlRune(raw.CallerPrincipalID) ||
 		hasControlRune(raw.TenantID) || hasControlRune(raw.EnvironmentID) ||
 		hasControlRune(raw.RuntimeSource) || hasControlRune(raw.OutputDigest) ||
 		hasControlRune(raw.FreshnessStatus) {
@@ -2107,6 +2221,56 @@ func redactOutputText(text string, sortedSecrets []string) string {
 	return out
 }
 
+func computeSealedOutcomeDigest(o ToolExecutionOutcome) (string, error) {
+	envelope := struct {
+		Valid              bool                    `json:"valid"`
+		ToolID             string                  `json:"tool_id"`
+		ToolVersion        string                  `json:"tool_version"`
+		TenantID           string                  `json:"tenant_id"`
+		EnvironmentID      string                  `json:"environment_id,omitempty"`
+		ProvenanceVerified bool                    `json:"provenance_verified"`
+		TraceRef           string                  `json:"trace_ref,omitempty"`
+		State              ToolExecutionState      `json:"state"`
+		Stale              bool                    `json:"stale"`
+		PartialPreserved   bool                    `json:"partial_preserved"`
+		StructuredOutput   map[string]any          `json:"structured_output,omitempty"`
+		HumanSummary       string                  `json:"human_summary,omitempty"`
+		ArtifactRefs       []OutputArtifactRef     `json:"artifact_refs,omitempty"`
+		Warnings           []TechnicalWarning      `json:"warnings,omitempty"`
+		Error              *ExecutionError         `json:"error,omitempty"`
+		MaskedFields       []string                `json:"masked_fields,omitempty"`
+		RestrictedFields   []string                `json:"restricted_fields,omitempty"`
+		ValidationIssues   []OutputValidationIssue `json:"validation_issues,omitempty"`
+		Provenance         ToolCallProvenance      `json:"provenance"`
+	}{
+		Valid:              o.Valid,
+		ToolID:             o.ToolID,
+		ToolVersion:        o.ToolVersion,
+		TenantID:           o.TenantID,
+		EnvironmentID:      o.EnvironmentID,
+		ProvenanceVerified: o.ProvenanceVerified,
+		TraceRef:           o.TraceRef,
+		State:              o.State,
+		Stale:              o.Stale,
+		PartialPreserved:   o.PartialPreserved,
+		StructuredOutput:   o.StructuredOutput,
+		HumanSummary:       o.HumanSummary,
+		ArtifactRefs:       o.ArtifactRefs,
+		Warnings:           o.Warnings,
+		Error:              o.Error,
+		MaskedFields:       o.MaskedFields,
+		RestrictedFields:   o.RestrictedFields,
+		ValidationIssues:   o.ValidationIssues,
+		Provenance:         o.Provenance,
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
 func computeCanonicalOutputDigest(state ToolExecutionState, structured map[string]any, summary string, artifacts []OutputArtifactRef, warnings []TechnicalWarning, execErr *ExecutionError) (string, error) {
 	envelope := struct {
 		State          ToolExecutionState  `json:"state"`
@@ -2354,8 +2518,10 @@ func hasControlRune(s string) bool {
 }
 
 func ensureOutputCorrID(corrID string) string {
-	if c := strings.TrimSpace(corrID); c != "" && !hasControlRune(c) {
-		return c
+	if !hasControlRune(corrID) {
+		if c := strings.TrimSpace(corrID); c != "" {
+			return c
+		}
 	}
 	return GenerateCorrelationID()
 }

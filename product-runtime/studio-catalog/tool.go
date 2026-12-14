@@ -636,17 +636,24 @@ func (s *InMemoryToolStore) syncVersionLocked(existing, stored *ToolDefinition) 
 	}
 }
 
-func (s *InMemoryToolStore) collidesWithOtherImmutableVersionLocked(existing, candidate *ToolDefinition) bool {
-	newVer := canonicalToolVersionKey(candidate)
-	if newVer == "" {
+func (s *InMemoryToolStore) collidesWithOtherVersionLocked(existing, candidate *ToolDefinition) bool {
+	if candidate == nil {
 		return false
 	}
-	oldVer := canonicalToolVersionKey(existing)
-	if existing != nil && newVer == oldVer {
-		return false
+	oldKey := ""
+	if existing != nil {
+		oldKey = canonicalToolVersionKey(existing)
 	}
-	if prior, ok := s.versions[toolVersionKey{tenantID: candidate.TenantID, toolID: candidate.ID, version: newVer}]; ok && isToolImmutable(prior) {
-		return true
+	for k, prior := range s.versions {
+		if k.tenantID != candidate.TenantID || k.toolID != candidate.ID || prior == nil {
+			continue
+		}
+		if existing != nil && oldKey != "" && k.version == oldKey {
+			continue
+		}
+		if versionRefsOverlap(candidate.Version.SemVer, candidate.Version.VersionID, prior.Version.SemVer, prior.Version.VersionID) {
+			return true
+		}
 	}
 	return false
 }
@@ -704,8 +711,8 @@ func (s *InMemoryToolStore) ListVersions(ctx context.Context, tenantID, toolID s
 		}
 	}
 	sort.Slice(list, func(i, j int) bool {
-		if list[i].Version.SemVer != list[j].Version.SemVer {
-			return list[i].Version.SemVer < list[j].Version.SemVer
+		if cmp := compareVersionStrings(list[i].Version.SemVer, list[j].Version.SemVer); cmp != 0 {
+			return cmp < 0
 		}
 		return list[i].Version.VersionID < list[j].Version.VersionID
 	})
@@ -747,28 +754,27 @@ func (s *InMemoryToolStore) RegisterVersion(ctx context.Context, tool *ToolDefin
 	if _, exists := s.versions[vKey]; exists {
 		return ErrImmutableAssetMutation
 	}
-	for k, prior := range s.versions {
-		if k.tenantID == tool.TenantID && k.toolID == tool.ID && prior != nil {
-			if strings.TrimSpace(prior.Version.SemVer) == semVer || (verID != "" && strings.TrimSpace(prior.Version.VersionID) == verID) {
-				return ErrImmutableAssetMutation
-			}
-		}
-	}
-	if existing, exists := s.tools[key]; exists {
-		if existing.EnvironmentID != "" && tool.EnvironmentID != existing.EnvironmentID {
-			return fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, tool.EnvironmentID)
-		}
-	}
 	cp := tool.Clone()
 	cp.Version.SemVer = semVer
 	if verID != "" {
 		cp.Version.VersionID = verID
 	}
+	if s.collidesWithOtherVersionLocked(nil, cp) {
+		return ErrImmutableAssetMutation
+	}
+	existing, exists := s.tools[key]
+	if exists {
+		if cp.EnvironmentID != existing.EnvironmentID {
+			return fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, cp.EnvironmentID)
+		}
+	}
 	if cp.FunctionalState != ToolStateDraft {
 		cp.Version.IsImmutable = true
 	}
 	s.versions[vKey] = cp
-	s.tools[key] = cp
+	if !exists || shouldAdvanceLatestVersion(existing.Version.SemVer, cp.Version.SemVer) {
+		s.tools[key] = cp
+	}
 	return nil
 }
 
@@ -833,15 +839,15 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 	if candidate.TenantID != existing.TenantID || candidate.ID != existing.ID {
 		return nil, fmt.Errorf("cannot rebind tool identity from (%q,%q) to (%q,%q)", existing.TenantID, existing.ID, candidate.TenantID, candidate.ID)
 	}
-	if existing.EnvironmentID != "" && candidate.EnvironmentID != existing.EnvironmentID {
-		return nil, fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, candidate.EnvironmentID)
-	}
 	if candidate.EnvironmentID != "" {
 		if err := validateStoreIdentifier(candidate.EnvironmentID, "environment_id"); err != nil {
 			return nil, err
 		}
 	}
-	if s.collidesWithOtherImmutableVersionLocked(existing, candidate) {
+	if candidate.EnvironmentID != existing.EnvironmentID {
+		return nil, fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, candidate.EnvironmentID)
+	}
+	if s.collidesWithOtherVersionLocked(existing, candidate) {
 		return nil, ErrImmutableAssetMutation
 	}
 	if candidate.FunctionalState != ToolStateDraft {
@@ -913,12 +919,12 @@ func (s *InMemoryToolStore) Put(ctx context.Context, tool *ToolDefinition) error
 		if isToolImmutable(existing) {
 			return ErrImmutableAssetMutation
 		}
-		if existing.EnvironmentID != "" && tool.EnvironmentID != existing.EnvironmentID {
+		if tool.EnvironmentID != existing.EnvironmentID {
 			return fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, tool.EnvironmentID)
 		}
 	}
 	cp := tool.Clone()
-	if s.collidesWithOtherImmutableVersionLocked(existing, cp) {
+	if s.collidesWithOtherVersionLocked(existing, cp) {
 		return ErrImmutableAssetMutation
 	}
 	if cp.FunctionalState != ToolStateDraft {
@@ -1228,7 +1234,7 @@ func (s *DefaultToolService) InspectToolVersion(ctx context.Context, auth *AuthC
 		return nil, NewError(ErrorCodeMissingAssetID, "Tool ID is required for version inspection", corrID, 400, false)
 	}
 	trimmedVer := strings.TrimSpace(version)
-	if !isPinnedToolVersion(trimmedVer) {
+	if hasControlRune(version) || !isPinnedToolVersion(trimmedVer) {
 		return nil, NewInvalidMetadataError("Explicit pinned tool version is required", corrID)
 	}
 	trimmedTenant := strings.TrimSpace(tenantRef)
@@ -1280,6 +1286,9 @@ func (s *DefaultToolService) ListToolVersions(ctx context.Context, auth *AuthCon
 		}
 	}
 	if err != nil {
+		if errors.Is(err, ErrInvalidIdentifier) {
+			return nil, NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
+		}
 		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to list tool versions: %v", err), corrID, 500, true)
 	}
 	now := time.Now().UTC()

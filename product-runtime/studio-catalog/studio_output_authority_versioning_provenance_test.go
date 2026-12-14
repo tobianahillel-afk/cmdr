@@ -761,3 +761,376 @@ func TestREM0509_VersionedStoreAndFallbackEdgePaths(t *testing.T) {
 		t.Fatalf("expected 404 on legacy non-matching version InspectToolOutputContractVersion, got %v", errEnv)
 	}
 }
+
+type mismatchedIDOutputStore struct {
+	contract ToolOutputContract
+}
+
+func (m mismatchedIDOutputStore) Put(_ context.Context, _ ToolOutputContract) error { return nil }
+func (m mismatchedIDOutputStore) Get(_ context.Context, _, _ string) (*ToolOutputContract, error) {
+	cp := m.contract.Clone()
+	return &cp, nil
+}
+func (m mismatchedIDOutputStore) GetByVersion(_ context.Context, _, _, _ string) (*ToolOutputContract, error) {
+	cp := m.contract.Clone()
+	return &cp, nil
+}
+func (m mismatchedIDOutputStore) ListVersions(_ context.Context, _, _ string) ([]*ToolOutputContract, error) {
+	cp := m.contract.Clone()
+	return []*ToolOutputContract{&cp}, nil
+}
+
+// TestREM0509_L2Round1AdversarialRegressions locks down every P1/P2/P3 finding from independent L2 Round 1.
+func TestREM0509_L2Round1AdversarialRegressions(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewAuthContext("mgr-l2r1", "tenant-alpha", []string{"tenant-alpha"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermCmdrStudioVersionRead, PermGovernResultRead,
+	).WithEnvironment("env-dev", "env-dev")
+	reader := NewAuthContext("reader-l2r1", "tenant-alpha", []string{"tenant-alpha"},
+		PermStudioLibraryRead, PermGovernResultRead,
+	).WithEnvironment("env-dev", "env-dev")
+	noPerm := NewAuthContext("noperm-l2r1", "tenant-alpha", []string{"tenant-alpha"}).WithEnvironment("env-dev", "env-dev")
+
+	// P1-1: Verifier returning nil InputRefs for a zero-input call must reject forged non-empty prov.InputRefs,
+	// and blank verRes.CallID must always be rejected.
+	svc, _, _, _, _ := setupOutputTestService(t)
+	if _, errEnv := svc.RegisterOutputContract(ctx, &mgr, sampleOutputContract("tenant-alpha", "env-dev"), "corr-l2r1-reg"); errEnv != nil {
+		t.Fatalf("RegisterOutputContract: %v", errEnv)
+	}
+	provWithInputs := sampleProvenance("tenant-alpha", "env-dev", "corr-p1-1")
+	provWithInputs.InputRefs = []string{"forged-input-ref"}
+	nilInputVerifier := stubToolCallVerifier{res: ToolCallVerificationResult{
+		Verified: true, CallExists: true, CallID: provWithInputs.CallID,
+		ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		CallerPrincipalID: provWithInputs.CallerPrincipalID, RuntimeSource: provWithInputs.RuntimeSource,
+		CorrelationID: "corr-p1-1", InputRefs: nil, TraceRef: "trace-p1-1",
+	}}
+	svc.WithToolCallProvenanceVerifier(nilInputVerifier)
+	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+		Provenance: provWithInputs,
+	}, nil); errEnv == nil || errEnv.Code != ErrorCodeUnverifiedToolCall {
+		t.Fatalf("P1-1 regression: nil verifier InputRefs must reject non-empty prov.InputRefs, got %v", errEnv)
+	}
+	blankCallIDVerifier := stubToolCallVerifier{res: ToolCallVerificationResult{
+		Verified: true, CallExists: true, CallID: "",
+		ToolID: "tool-dns-lookup", ToolVersion: "1.2.0", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		CallerPrincipalID: provWithInputs.CallerPrincipalID, RuntimeSource: provWithInputs.RuntimeSource,
+		CorrelationID: "corr-p1-1", InputRefs: []string{"forged-input-ref"}, TraceRef: "trace-p1-1",
+	}}
+	svc.WithToolCallProvenanceVerifier(blankCallIDVerifier)
+	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+		Provenance: provWithInputs,
+	}, nil); errEnv == nil || errEnv.Code != ErrorCodeUnverifiedToolCall {
+		t.Fatalf("P1-1 regression: blank verifier CallID must be rejected, got %v", errEnv)
+	}
+
+	// P3-1: Verifier rejection Reason containing a raw secret must be redacted using sortedSecrets.
+	synthRawSec := "SYNTH_RAW_" + "VERIFIER_SECRET_9911"
+	secretReasonVerifier := stubToolCallVerifier{res: ToolCallVerificationResult{
+		Verified: false, CallExists: false,
+		Reason: "owner rejected token " + synthRawSec + " Authorization: Bearer " + synthRawSec,
+	}}
+	svc.WithToolCallProvenanceVerifier(secretReasonVerifier)
+	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+		State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+		RawSecrets: []string{synthRawSec},
+		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-p3-1"),
+	}, nil); errEnv == nil || strings.Contains(errEnv.Message, synthRawSec) {
+		t.Fatalf("P3-1 regression: verifier rejection reason leaked raw secret: %+v", errEnv)
+	}
+
+	// P1-2: Full outcome + provenance sealing in both PrepareConsumerOutputLink AND MarshalJSON.
+	svc.WithToolCallProvenanceVerifier(echoToolCallVerifier{})
+	makeIntactOutcome := func() *ToolExecutionOutcome {
+		p := sampleProvenance("tenant-alpha", "env-dev", "corr-p1-2")
+		p.InputRefs = []string{"inp-canonical-1"}
+		out, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State: ToolExecStateComplete, HumanSummary: "intact summary",
+			StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+			Provenance:     p,
+		}, nil)
+		if errEnv != nil {
+			t.Fatalf("EvaluateTechnicalOutcome intact: %v", errEnv)
+		}
+		return out
+	}
+	intact := makeIntactOutcome()
+	rawIntact, err := json.Marshal(*intact)
+	if err != nil {
+		t.Fatalf("marshal intact: %v", err)
+	}
+	if !strings.Contains(string(rawIntact), `"provenance_verified":true`) || !strings.Contains(string(rawIntact), `"trace_ref":"trace-`) {
+		t.Fatalf("intact outcome must preserve provenance_verified=true and trace_ref in JSON: %s", rawIntact)
+	}
+	tamperCases := []struct {
+		name   string
+		mutate func(*ToolExecutionOutcome)
+	}{
+		{"human_summary", func(o *ToolExecutionOutcome) { o.HumanSummary = "forged summary" }},
+		{"valid_flag", func(o *ToolExecutionOutcome) { o.Valid = false }},
+		{"stale_flag", func(o *ToolExecutionOutcome) { o.Stale = true }},
+		{"partial_preserved", func(o *ToolExecutionOutcome) { o.PartialPreserved = true }},
+		{"validation_issues", func(o *ToolExecutionOutcome) { o.ValidationIssues = []OutputValidationIssue{{Code: "forged"}} }},
+		{"masked_fields", func(o *ToolExecutionOutcome) { o.MaskedFields = []string{"forged"} }},
+		{"restricted_fields", func(o *ToolExecutionOutcome) { o.RestrictedFields = []string{"forged"} }},
+		{"caller_principal", func(o *ToolExecutionOutcome) { o.Provenance.CallerPrincipalID = "forged-actor" }},
+		{"runtime_source", func(o *ToolExecutionOutcome) { o.Provenance.RuntimeSource = "forged-runtime" }},
+		{"input_refs", func(o *ToolExecutionOutcome) { o.Provenance.InputRefs = []string{"forged-input"} }},
+		{"started_at", func(o *ToolExecutionOutcome) { o.Provenance.StartedAt = o.Provenance.StartedAt.Add(-time.Minute) }},
+		{"completed_at", func(o *ToolExecutionOutcome) { o.Provenance.CompletedAt = o.Provenance.CompletedAt.Add(time.Minute) }},
+		{"freshness_status", func(o *ToolExecutionOutcome) { o.Provenance.FreshnessStatus = "stale" }},
+		{"trace_ref", func(o *ToolExecutionOutcome) { o.TraceRef = "forged-trace" }},
+	}
+	for _, tc := range tamperCases {
+		t.Run("P1-2_tamper_"+tc.name, func(t *testing.T) {
+			o := makeIntactOutcome()
+			tc.mutate(o)
+			if _, linkErr := svc.PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+				TenantRef: "tenant-alpha", EnvironmentRef: "env-dev",
+				TargetProduct: "govern", TargetObjectRef: "res-p1-2", Outcome: o,
+			}); linkErr == nil || linkErr.Code != ErrorCodeOutputDigestMismatch {
+				t.Fatalf("P1-2 regression (%s): tampered outcome linked unexpectedly: %v", tc.name, linkErr)
+			}
+			b, mErr := json.Marshal(*o)
+			if mErr != nil {
+				t.Fatalf("marshal tampered (%s): %v", tc.name, mErr)
+			}
+			js := string(b)
+			if !strings.Contains(js, `"provenance_verified":false`) || strings.Contains(js, `"trace_ref"`) {
+				t.Fatalf("P1-2 regression (%s): MarshalJSON emitted provenance_verified=true or trace_ref on tampered outcome: %s", tc.name, js)
+			}
+			if strings.Contains(js, "forged-actor") || strings.Contains(js, "forged-runtime") || strings.Contains(js, "forged-input") {
+				t.Fatalf("P1-2 regression (%s): MarshalJSON leaked forged provenance attribute: %s", tc.name, js)
+			}
+		})
+	}
+
+	// P1-4: Untrimmed control runes in CorrelationID must fail closed in Evaluate, Explain, and PrepareConsumerOutputLink.
+	for _, badCorr := range []string{"corr-ctrl\n", "\rcorr-ctrl", "corr-ctrl\t"} {
+		badProv := sampleProvenance("tenant-alpha", "env-dev", badCorr)
+		if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
+			State: ToolExecStateComplete, StructuredData: map[string]any{"records": []string{"1.1.1.1"}},
+			Provenance: badProv,
+		}, nil); errEnv == nil || errEnv.Code != ErrorCodeMissingCorrelation {
+			t.Fatalf("P1-4 regression: EvaluateTechnicalOutcome accepted control-rune correlation %q: %v", badCorr, errEnv)
+		}
+		badOut := makeIntactOutcome()
+		badOut.Provenance.CorrelationID = badCorr
+		if _, errEnv := svc.ExplainToolError(ctx, &reader, "tenant-alpha", badOut, nil); errEnv == nil || errEnv.Code != ErrorCodeMissingCorrelation {
+			t.Fatalf("P1-4 regression: ExplainToolError accepted control-rune correlation %q: %v", badCorr, errEnv)
+		}
+		if _, errEnv := svc.PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+			TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: "govern", TargetObjectRef: "res-1",
+			Outcome: badOut,
+		}); errEnv == nil || errEnv.Code != ErrorCodeMissingCorrelation {
+			t.Fatalf("P1-4 regression: PrepareConsumerOutputLink accepted control-rune outcome correlation %q: %v", badCorr, errEnv)
+		}
+		goodOut := makeIntactOutcome()
+		if _, errEnv := svc.PrepareConsumerOutputLink(ctx, &reader, ConsumerOutputLinkRequest{
+			TenantRef: "tenant-alpha", EnvironmentRef: "env-dev", TargetProduct: "govern", TargetObjectRef: "res-1",
+			CorrelationID: badCorr, Outcome: goodOut,
+		}); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
+			t.Fatalf("P1-4 regression: PrepareConsumerOutputLink accepted control-rune request correlation %q: %v", badCorr, errEnv)
+		}
+	}
+
+	// P1-3 + P1-5 + P2-2 + P3-1: Cross-field & draft-vs-draft version collision, out-of-order SemVer latest non-regression,
+	// SemVer-ordered ListVersions ("10.0.0" > "2.0.0"), and "" -> "env-prod" environment rebinding rejection.
+	aStore := NewInMemoryStore()
+	aV2 := &Asset{
+		ID: "ast-order", TenantID: "tenant-alpha", EnvironmentID: "",
+		Type: AssetKindSkill, Name: "Order Asset", LifecycleState: LifecycleStatePublished,
+		Version: VersionInfo{VersionID: "2.0.0-vid", SemVer: "2.0.0", IsImmutable: true},
+	}
+	if _, err := aStore.RegisterVersion(ctx, aV2); err != nil {
+		t.Fatalf("register asset v2: %v", err)
+	}
+	// P2-2: "" -> "env-prod" rebinding across versions must be rejected.
+	aRebind := aV2.Clone()
+	aRebind.EnvironmentID = "env-prod"
+	aRebind.Version = VersionInfo{VersionID: "3.0.0-vid", SemVer: "3.0.0", IsImmutable: true}
+	if _, err := aStore.RegisterVersion(ctx, aRebind); err == nil {
+		t.Fatal("P2-2 regression: asset '' -> 'env-prod' environment rebinding must fail")
+	}
+	// P1-3: Cross-field collision (candidate SemVer == prior VersionID, or candidate VersionID == prior SemVer).
+	aCross1 := aV2.Clone()
+	aCross1.Version = VersionInfo{VersionID: "v-new", SemVer: "2.0.0-vid", IsImmutable: true}
+	if _, err := aStore.RegisterVersion(ctx, aCross1); !errors.Is(err, ErrImmutableAssetMutation) {
+		t.Fatalf("P1-3 regression: asset cross-field SemVer==prior.VersionID collision must fail, got %v", err)
+	}
+	aCross2 := aV2.Clone()
+	aCross2.Version = VersionInfo{VersionID: "2.0.0", SemVer: "2.1.0", IsImmutable: true}
+	if _, err := aStore.RegisterVersion(ctx, aCross2); !errors.Is(err, ErrImmutableAssetMutation) {
+		t.Fatalf("P1-3 regression: asset cross-field VersionID==prior.SemVer collision must fail, got %v", err)
+	}
+	// P1-5: Backfilling historical 1.0.0 after 2.0.0 must NOT regress latest pointer!
+	aV1 := aV2.Clone()
+	aV1.Version = VersionInfo{VersionID: "1.0.0-vid", SemVer: "1.0.0", IsImmutable: true}
+	if _, err := aStore.RegisterVersion(ctx, aV1); err != nil {
+		t.Fatalf("register historical asset v1: %v", err)
+	}
+	latestA, _ := aStore.Get(ctx, "tenant-alpha", "ast-order")
+	if latestA == nil || latestA.Version.SemVer != "2.0.0" {
+		t.Fatalf("P1-5 regression: backfilling 1.0.0 regressed asset latest pointer to %+v", latestA)
+	}
+	// Register 10.0.0 draft + another draft 11.0.0 to test draft-vs-draft collision & SemVer sorting.
+	aV10 := aV2.Clone()
+	aV10.LifecycleState = LifecycleStateDraft
+	aV10.Version = VersionInfo{VersionID: "10.0.0-vid", SemVer: "10.0.0", IsImmutable: false}
+	if _, err := aStore.RegisterVersion(ctx, aV10); err != nil {
+		t.Fatalf("register asset v10 draft: %v", err)
+	}
+	aV11 := aV2.Clone()
+	aV11.LifecycleState = LifecycleStateDraft
+	aV11.Version = VersionInfo{VersionID: "11.0.0-vid", SemVer: "11.0.0", IsImmutable: false}
+	if _, err := aStore.RegisterVersion(ctx, aV11); err != nil {
+		t.Fatalf("register asset v11 draft: %v", err)
+	}
+	// P1-3: Mutating draft 11.0.0 to collide with draft 10.0.0 (by SemVer OR cross-field VersionID) must fail!
+	if _, err := aStore.Update(ctx, "tenant-alpha", "ast-order", 0, false, func(a *Asset) error {
+		a.Version.SemVer = "10.0.0"
+		return nil
+	}); !errors.Is(err, ErrImmutableAssetMutation) {
+		t.Fatalf("P1-3 regression: draft-vs-draft SemVer collision in Asset.Update must fail, got %v", err)
+	}
+	if _, err := aStore.Update(ctx, "tenant-alpha", "ast-order", 0, false, func(a *Asset) error {
+		a.Version.VersionID = "10.0.0"
+		return nil
+	}); !errors.Is(err, ErrImmutableAssetMutation) {
+		t.Fatalf("P1-3 regression: draft-vs-draft cross-field VersionID==prior.SemVer collision in Asset.Update must fail, got %v", err)
+	}
+	aList, err := aStore.ListVersions(ctx, "tenant-alpha", "ast-order")
+	if err != nil || len(aList) != 4 || aList[0].Version.SemVer != "1.0.0" || aList[1].Version.SemVer != "2.0.0" || aList[2].Version.SemVer != "10.0.0" || aList[3].Version.SemVer != "11.0.0" {
+		t.Fatalf("P3-1 regression: Asset ListVersions must sort by SemVer (1.0.0, 2.0.0, 10.0.0, 11.0.0), got err=%v list=%+v", err, aList)
+	}
+
+	// Same P1-3, P1-5, P2-2, P3-1 guarantees for InMemoryToolStore and InMemoryToolOutputContractStore.
+	tStore := NewInMemoryToolStore()
+	cStore := NewInMemoryToolOutputContractStore()
+	tV2 := &ToolDefinition{
+		ID: "tool-ord", TenantID: "tenant-alpha", EnvironmentID: "",
+		Name: "Order Tool", Purpose: "p", FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{VersionID: "2.0.0-tid", SemVer: "2.0.0", IsImmutable: true},
+	}
+	if err := tStore.RegisterVersion(ctx, tV2); err != nil {
+		t.Fatalf("register tool v2: %v", err)
+	}
+	tRebind := tV2.Clone()
+	tRebind.EnvironmentID = "env-dev"
+	tRebind.Version = VersionInfo{VersionID: "3.0.0-tid", SemVer: "3.0.0", IsImmutable: true}
+	if err := tStore.RegisterVersion(ctx, tRebind); err == nil {
+		t.Fatal("P2-2 regression: tool '' -> 'env-dev' environment rebinding must fail")
+	}
+	tCross := tV2.Clone()
+	tCross.Version = VersionInfo{VersionID: "2.0.0", SemVer: "2.1.0", IsImmutable: true}
+	if err := tStore.RegisterVersion(ctx, tCross); !errors.Is(err, ErrImmutableAssetMutation) {
+		t.Fatalf("P1-3 regression: tool cross-field collision must fail, got %v", err)
+	}
+	tV1 := tV2.Clone()
+	tV1.Version = VersionInfo{VersionID: "1.0.0-tid", SemVer: "1.0.0", IsImmutable: true}
+	if err := tStore.RegisterVersion(ctx, tV1); err != nil {
+		t.Fatalf("register historical tool v1: %v", err)
+	}
+	latestT, _ := tStore.Get(ctx, "tenant-alpha", "tool-ord")
+	if latestT == nil || latestT.Version.SemVer != "2.0.0" {
+		t.Fatalf("P1-5 regression: backfilling tool 1.0.0 regressed latest pointer to %+v", latestT)
+	}
+	tV10 := tV2.Clone()
+	tV10.FunctionalState = ToolStateDraft
+	tV10.Version = VersionInfo{VersionID: "10.0.0-tid", SemVer: "10.0.0", IsImmutable: false}
+	if err := tStore.RegisterVersion(ctx, tV10); err != nil {
+		t.Fatalf("register tool v10 draft: %v", err)
+	}
+	tV11 := tV2.Clone()
+	tV11.FunctionalState = ToolStateDraft
+	tV11.Version = VersionInfo{VersionID: "11.0.0-tid", SemVer: "11.0.0", IsImmutable: false}
+	if err := tStore.RegisterVersion(ctx, tV11); err != nil {
+		t.Fatalf("register tool v11 draft: %v", err)
+	}
+	if _, err := tStore.UpdateDraft(ctx, "tenant-alpha", "tool-ord", func(td *ToolDefinition) error {
+		td.Version.VersionID = "10.0.0"
+		return nil
+	}); !errors.Is(err, ErrImmutableAssetMutation) {
+		t.Fatalf("P1-3 regression: draft-vs-draft cross-field collision in Tool.UpdateDraft must fail, got %v", err)
+	}
+	tList, err := tStore.ListVersions(ctx, "tenant-alpha", "tool-ord")
+	if err != nil || len(tList) != 4 || tList[0].Version.SemVer != "1.0.0" || tList[1].Version.SemVer != "2.0.0" || tList[2].Version.SemVer != "10.0.0" || tList[3].Version.SemVer != "11.0.0" {
+		t.Fatalf("P3-1 regression: Tool ListVersions must sort by SemVer, got err=%v list=%+v", err, tList)
+	}
+
+	cV2 := sampleOutputContract("tenant-alpha", "")
+	cV2.ToolID = "tool-ord"
+	cV2.ToolVersion = "2.0.0"
+	if err := cStore.Put(ctx, cV2); err != nil {
+		t.Fatalf("cStore.Put v2: %v", err)
+	}
+	cRebind := cV2
+	cRebind.EnvironmentID = "env-dev"
+	cRebind.ToolVersion = "3.0.0"
+	if err := cStore.Put(ctx, cRebind); !errors.Is(err, ErrInvalidOutputContract) {
+		t.Fatalf("P2-2 regression: output contract '' -> 'env-dev' rebinding must fail, got %v", err)
+	}
+	cV1 := cV2
+	cV1.ToolVersion = "1.0.0"
+	if err := cStore.Put(ctx, cV1); err != nil {
+		t.Fatalf("cStore.Put historical v1: %v", err)
+	}
+	cV10 := cV2
+	cV10.ToolVersion = "10.0.0"
+	if err := cStore.Put(ctx, cV10); err != nil {
+		t.Fatalf("cStore.Put v10: %v", err)
+	}
+	latestC, _ := cStore.Get(ctx, "tenant-alpha", "tool-ord")
+	if latestC == nil || latestC.ToolVersion != "10.0.0" {
+		t.Fatalf("P1-5 regression: expected output contract latest to advance to 10.0.0 and not regress to 1.0.0, got %+v", latestC)
+	}
+	// Backfilling 1.5.0 after 10.0.0 must keep latest at 10.0.0.
+	cV15 := cV2
+	cV15.ToolVersion = "1.5.0"
+	if err := cStore.Put(ctx, cV15); err != nil {
+		t.Fatalf("cStore.Put historical v1.5: %v", err)
+	}
+	latestC2, _ := cStore.Get(ctx, "tenant-alpha", "tool-ord")
+	if latestC2 == nil || latestC2.ToolVersion != "10.0.0" {
+		t.Fatalf("P1-5 regression: backfilling 1.5.0 regressed contract latest to %+v", latestC2)
+	}
+	cList, err := cStore.ListVersions(ctx, "tenant-alpha", "tool-ord")
+	if err != nil || len(cList) != 4 || cList[0].ToolVersion != "1.0.0" || cList[1].ToolVersion != "1.5.0" || cList[2].ToolVersion != "2.0.0" || cList[3].ToolVersion != "10.0.0" {
+		t.Fatalf("P3-1 regression: OutputContract ListVersions must sort by SemVer, got err=%v list=%+v", err, cList)
+	}
+
+	// P2-1 + P2-2 + P3-1: Auth before version validation, control-rune & path-traversal rejection in isPinnedToolVersion,
+	// uniform 404 on invalid toolID in ListToolVersions, and mismatched ToolID filtering.
+	if _, errEnv := svc.InspectToolOutputContractVersion(ctx, &noPerm, "tenant-alpha", "tool-dns-lookup", "latest", "c-auth-first"); errEnv == nil || errEnv.HTTPStatus != 403 {
+		t.Fatalf("P2-1 regression: unauthorized caller with invalid toolVersion must receive 403 before 400, got %v", errEnv)
+	}
+	if _, errEnv := svc.InspectToolOutputContractVersion(ctx, &reader, "tenant-alpha", "tool-dns-lookup", "1.2.0\n", "c-ctrl-ver"); errEnv == nil || errEnv.HTTPStatus != 400 {
+		t.Fatalf("P2-1 regression: raw control rune in toolVersion must be rejected with 400, got %v", errEnv)
+	}
+	toolSvc := NewDefaultToolService(tStore)
+	if _, err := toolSvc.InspectToolVersion(ctx, &mgr, "tenant-alpha", "tool-ord", "2.0.0\n"); err == nil {
+		t.Fatal("P2-1 regression: InspectToolVersion must reject raw control rune in version")
+	}
+	if _, err := toolSvc.ListToolVersions(ctx, &mgr, "tenant-alpha", "bad/tool\x00"); err == nil {
+		t.Fatal("P2-1 regression: invalid toolID in ListToolVersions must fail")
+	} else if errEnv, ok := err.(*ErrorEnvelope); !ok || errEnv.HTTPStatus != 404 {
+		t.Fatalf("P2-1 regression: invalid toolID in ListToolVersions must return uniform 404 (not 500), got %+v", err)
+	}
+	for _, badVer := range []string{"1.0.0\n", "1.0.0/../../etc", "1.0.0\\x", "1..0", strings.Repeat("a", maxStoreIdentifierLen+1)} {
+		if isPinnedToolVersion(badVer) {
+			t.Fatalf("P2-2 regression: isPinnedToolVersion accepted unsafe version %q", badVer)
+		}
+	}
+	// P3-1: Misbehaving store returning mismatched ToolID must be filtered out with uniform 404.
+	wrongContract := sampleOutputContract("tenant-alpha", "env-dev")
+	wrongContract.ToolID = "other-tool"
+	mismatchSvc := NewDefaultToolOutputService(mismatchedIDOutputStore{contract: wrongContract}, tStore)
+	if _, errEnv := mismatchSvc.InspectToolOutputContract(ctx, &reader, "tenant-alpha", "tool-dns-lookup", "c-mm-1"); errEnv == nil || errEnv.HTTPStatus != 404 {
+		t.Fatalf("P3-1 regression: mismatched contract.ToolID must return 404, got %v", errEnv)
+	}
+	if _, errEnv := mismatchSvc.ListToolOutputContractVersions(ctx, &reader, "tenant-alpha", "tool-dns-lookup", "c-mm-2"); errEnv == nil || errEnv.HTTPStatus != 404 {
+		t.Fatalf("P3-1 regression: mismatched contract.ToolID in List must return 404, got %v", errEnv)
+	}
+}
