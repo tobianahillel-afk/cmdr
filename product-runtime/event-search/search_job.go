@@ -110,16 +110,17 @@ type SourceFailure struct {
 }
 
 type SearchJob struct {
-	ID            string
-	RunID         string
-	State         JobState
-	Version       uint64
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	Provenance    JobProvenance
-	ResultRefs    []ResultReference
-	FailedSources []SourceFailure
-	AuditTrail    []AuditEvent
+	ID             string
+	RunID          string
+	State          JobState
+	Version        uint64
+	ExecutionOwner string `json:"execution_owner,omitempty"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	Provenance     JobProvenance
+	ResultRefs     []ResultReference
+	FailedSources  []SourceFailure
+	AuditTrail     []AuditEvent
 }
 
 type BackendRequest struct {
@@ -566,6 +567,7 @@ func (o *Orchestrator) cancelFromExecution(job SearchJob, audit AuditContext) (S
 	}
 	now = monotonicNextTime(now, job.UpdatedAt)
 	job.State = JobCancelled
+	job.ExecutionOwner = ""
 	job.ResultRefs = nil
 	job.FailedSources = nil
 	job.Version++
@@ -581,6 +583,7 @@ func (o *Orchestrator) failExecution(job SearchJob, audit AuditContext, code str
 	}
 	now = monotonicNextTime(now, job.UpdatedAt)
 	job.State = JobFailed
+	job.ExecutionOwner = ""
 	job.ResultRefs = nil
 	job.FailedSources = nil
 	job.Version++
