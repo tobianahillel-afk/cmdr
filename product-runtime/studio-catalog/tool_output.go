@@ -600,18 +600,19 @@ type VersionedToolOutputContractStore interface {
 // ToolCallVerificationRequest carries canonical Tool Call provenance fields to the CAP-STD-008/009
 // Tool Call owner for server-side verification before authoritative output qualification (AUDIT-K).
 type ToolCallVerificationRequest struct {
-	TenantID          string    `json:"tenant_id"`
-	EnvironmentID     string    `json:"environment_id,omitempty"`
-	ToolID            string    `json:"tool_id"`
-	ToolVersion       string    `json:"tool_version"`
-	CallID            string    `json:"call_id"`
-	CorrelationID     string    `json:"correlation_id"`
-	CallerPrincipalID string    `json:"caller_principal_id"`
-	RuntimeSource     string    `json:"runtime_source"`
-	InputRefs         []string  `json:"input_refs,omitempty"`
-	OutputDigest      string    `json:"output_digest"`
-	StartedAt         time.Time `json:"started_at"`
-	CompletedAt       time.Time `json:"completed_at"`
+	TenantID          string             `json:"tenant_id"`
+	EnvironmentID     string             `json:"environment_id,omitempty"`
+	ToolID            string             `json:"tool_id"`
+	ToolVersion       string             `json:"tool_version"`
+	CallID            string             `json:"call_id"`
+	CorrelationID     string             `json:"correlation_id"`
+	CallerPrincipalID string             `json:"caller_principal_id"`
+	RuntimeSource     string             `json:"runtime_source"`
+	InputRefs         []string           `json:"input_refs,omitempty"`
+	OutputDigest      string             `json:"output_digest"`
+	ExecutionState    ToolExecutionState `json:"execution_state,omitempty"`
+	StartedAt         time.Time          `json:"started_at"`
+	CompletedAt       time.Time          `json:"completed_at"`
 }
 
 // ToolCallVerificationResult carries the authoritative verification verdict and canonical attributes
@@ -1270,6 +1271,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 			RuntimeSource:     rawProv.RuntimeSource,
 			InputRefs:         cloneStrings(rawProv.InputRefs),
 			OutputDigest:      rawProv.OutputDigest,
+			ExecutionState:    raw.State,
 			StartedAt:         rawProv.StartedAt,
 			CompletedAt:       rawProv.CompletedAt,
 		})

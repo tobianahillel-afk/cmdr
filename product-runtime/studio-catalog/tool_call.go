@@ -24,6 +24,11 @@ var (
 	ErrInvalidToolCallTransition = errors.New("invalid-tool-call-transition")
 )
 
+const (
+	defaultToolCallFreshnessTTL = 5 * time.Minute
+	maxToolCallFreshnessTTL     = 1 * time.Hour // Upper bound preventing disabled staleness (P3-1)
+)
+
 // ToolCallRequestState defines the exact 6 canonical CAP-STD-008 §14 request states.
 type ToolCallRequestState string
 
@@ -109,6 +114,7 @@ type ToolCallRecord struct {
 	InputRefs               []string               `json:"input_refs,omitempty"`
 	SecretRefIDs            []string               `json:"secret_ref_ids,omitempty"` // Opaque ref IDs only; raw values never stored
 	MaskedSecretDisplay     string                 `json:"masked_secret_display,omitempty"`
+	RequiresSensitiveInvoke bool                   `json:"requires_sensitive_invoke,omitempty"`
 	RuntimeSource           string                 `json:"runtime_source"`
 	RuntimeProviderRefs     []string               `json:"runtime_provider_refs,omitempty"`
 	GovernAuthorityRef      string                 `json:"govern_authority_ref,omitempty"`
@@ -397,6 +403,29 @@ func (s *FileToolCallStore) snapshotLimit() int {
 	return s.maxSnapshotBytes
 }
 
+func validateToolCallSnapshotEntry(c *ToolCallRecord) error {
+	if c == nil || validateStoreIdentifier(c.TenantID, "tenant_id") != nil || validateStoreIdentifier(c.CallID, "call_id") != nil || !c.State.IsValid() {
+		return fmt.Errorf("%w: invalid tool-call entry in snapshot", ErrStudioCorruptSnapshot)
+	}
+	if c.EnvironmentID != "" && (validateStoreIdentifier(c.EnvironmentID, "environment_id") != nil || isWildcardScopeSelector(c.EnvironmentID)) {
+		return fmt.Errorf("%w: invalid environment_id in tool-call snapshot", ErrStudioCorruptSnapshot)
+	}
+	if validateStoreIdentifier(c.ToolID, "tool_id") != nil || !isPinnedToolVersion(c.ToolVersion) || validateStoreIdentifier(c.RuntimeSource, "runtime_source") != nil {
+		return fmt.Errorf("%w: invalid tool or runtime identifiers in tool-call snapshot", ErrStudioCorruptSnapshot)
+	}
+	if c.Version == 0 {
+		return fmt.Errorf("%w: tool-call version must be >= 1", ErrStudioCorruptSnapshot)
+	}
+	if err := validateCanonicalReturnOrigin(c.ReturnOrigin); err != nil {
+		return fmt.Errorf("%w: invalid return_origin in tool-call snapshot: %v", ErrStudioCorruptSnapshot, err)
+	}
+	if c.IsAutomationRun || c.IsResponseRun || c.IsGenericJob ||
+		c.AutoCreatedGovernResult || c.AutoCreatedEvidence || c.AutoCreatedFinding || c.AutoCreatedIncident {
+		return fmt.Errorf("%w: non-equivalence invariant violated in tool-call snapshot", ErrStudioCorruptSnapshot)
+	}
+	return nil
+}
+
 func (s *FileToolCallStore) loadLocked() error {
 	data, exists, err := readBoundedStudioSnapshot(s.path, s.snapshotLimit())
 	if err != nil || !exists {
@@ -414,8 +443,8 @@ func (s *FileToolCallStore) loadLocked() error {
 	}
 	loaded := make(map[toolCallKey]*ToolCallRecord, len(snap.Calls))
 	for _, c := range snap.Calls {
-		if c == nil || validateStoreIdentifier(c.TenantID, "tenant_id") != nil || validateStoreIdentifier(c.CallID, "call_id") != nil || !c.State.IsValid() {
-			return fmt.Errorf("%w: invalid tool-call entry in snapshot", ErrStudioCorruptSnapshot)
+		if err := validateToolCallSnapshotEntry(c); err != nil {
+			return err
 		}
 		k := toolCallKey{tenantID: c.TenantID, callID: c.CallID}
 		if _, dup := loaded[k]; dup {
@@ -533,8 +562,6 @@ func (s *FileToolCallStore) CompareAndSwap(ctx context.Context, expectedVersion 
 // ToolCallService (CAP-STD-008 + CAP-STD-009 + CAP-STD-016)
 // -------------------------------------------------------------------------
 
-const defaultToolCallFreshnessTTL = 5 * time.Minute
-
 // ToolCallService orchestrates CAP-STD-008 Tool Call preparation, CAP-STD-009 lifecycle/provenance
 // reconciliation, and CAP-STD-016 cross-product handoffs without executing commands (REQ-PROD-006).
 type ToolCallService struct {
@@ -599,7 +626,89 @@ func validateSafeStringList(values []string, field string) error {
 	return nil
 }
 
+func validateBindingsSecretSafety(bindings []InputBinding) error {
+	for _, b := range bindings {
+		if err := validateStoreIdentifier(b.ParameterName, "parameter_name"); err != nil || looksLikeRawSecret(b.ParameterName) {
+			return fmt.Errorf("invalid binding parameter_name")
+		}
+		if sVal, ok := b.Value.(string); ok {
+			if hasControlRune(sVal) || looksLikeRawSecret(sVal) {
+				return fmt.Errorf("raw secret material or control character forbidden in binding value")
+			}
+		}
+		if b.SecretRef != nil {
+			if err := validateStoreIdentifier(b.SecretRef.RefID, "secret_ref_id"); err != nil || looksLikeRawSecret(b.SecretRef.RefID) {
+				return fmt.Errorf("invalid secret reference id")
+			}
+			if looksLikeRawSecret(b.SecretRef.MaskedValue) || hasControlRune(b.SecretRef.MaskedValue) {
+				return fmt.Errorf("invalid secret reference masked_value")
+			}
+		}
+		if b.EntityRef != nil {
+			if err := validateStoreIdentifier(b.EntityRef.RefID, "entity_id"); err != nil || looksLikeRawSecret(b.EntityRef.RefID) {
+				return fmt.Errorf("invalid entity reference id")
+			}
+		}
+		if b.QueryAssetRef != nil {
+			if err := validateStoreIdentifier(b.QueryAssetRef.AssetID, "query_asset_id"); err != nil || looksLikeRawSecret(b.QueryAssetRef.AssetID) {
+				return fmt.Errorf("invalid query asset reference id")
+			}
+		}
+	}
+	return nil
+}
+
+func (s *ToolCallService) resolvePinnedTool(ctx context.Context, tenantID, toolID, version string) (*ToolDefinition, error) {
+	if s.tools == nil {
+		return nil, nil
+	}
+	if vs, ok := s.tools.(VersionedToolStore); ok && version != "" {
+		if t, err := vs.GetByVersion(ctx, tenantID, toolID, version); err != nil {
+			return nil, err
+		} else if t != nil {
+			return t, nil
+		}
+	}
+	t, err := s.tools.Get(ctx, tenantID, toolID)
+	if err != nil || t == nil {
+		return nil, err
+	}
+	if version != "" && strings.TrimSpace(t.Version.SemVer) != version && strings.TrimSpace(t.Version.VersionID) != version {
+		return nil, nil
+	}
+	return t, nil
+}
+
+func runtimeSourceMatchesTool(tool *ToolDefinition, runtimeSource string) bool {
+	if tool == nil {
+		return true
+	}
+	allowed := make(map[string]bool)
+	for _, pr := range tool.ProviderRefs {
+		if id := strings.TrimSpace(pr.ProviderID); id != "" {
+			allowed[id] = true
+		}
+	}
+	for _, dep := range tool.Dependencies {
+		k := strings.ToLower(strings.TrimSpace(dep.Kind))
+		if k == "runtime" || k == "provider" || k == "integration" {
+			if id := strings.TrimSpace(dep.RefID); id != "" {
+				allowed[id] = true
+			}
+		}
+	}
+	if src := strings.TrimSpace(tool.RuntimeAvailability.AuthoritativeSource); src != "" {
+		allowed[src] = true
+	}
+	// When the tool explicitly declares runtime/provider bindings, RuntimeSource must match one of them (P1-2).
+	if len(allowed) == 0 {
+		return true
+	}
+	return allowed[strings.TrimSpace(runtimeSource)]
+}
+
 // PrepareToolCall implements CAP-STD-008 attributed, version-pinned, scope-bound Tool Call preparation.
+// Fails closed when EligibilityService or CAP-STD-004 ToolInputService is unwired (P0-2).
 func (s *ToolCallService) PrepareToolCall(
 	ctx context.Context,
 	auth AuthContext,
@@ -616,6 +725,7 @@ func (s *ToolCallService) PrepareToolCall(
 	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
+	tenantID := strings.TrimSpace(req.TenantRef)
 	if !auth.HasPermission(PermStudioLibraryRead) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read is required to prepare a Tool Call", corr, 403, false)
 	}
@@ -657,18 +767,8 @@ func (s *ToolCallService) PrepareToolCall(
 	if govRef != "" && (validateStoreIdentifier(govRef, "govern_authority_ref") != nil || looksLikeRawSecret(govRef)) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid govern_authority_ref", corr, 400, false)
 	}
-	for _, b := range req.Bindings {
-		if err := validateStoreIdentifier(b.ParameterName, "parameter_name"); err != nil || looksLikeRawSecret(b.ParameterName) {
-			return nil, NewError(ErrorCodeInvalidInput, "invalid binding parameter_name", corr, 400, false)
-		}
-		if b.SecretRef != nil {
-			if err := validateStoreIdentifier(b.SecretRef.RefID, "secret_ref_id"); err != nil || looksLikeRawSecret(b.SecretRef.RefID) {
-				return nil, NewError(ErrorCodeInvalidInput, "invalid secret reference id", corr, 400, false)
-			}
-			if looksLikeRawSecret(b.SecretRef.MaskedValue) || hasControlRune(b.SecretRef.MaskedValue) {
-				return nil, NewError(ErrorCodeInvalidInput, "invalid secret reference masked_value", corr, 400, false)
-			}
-		}
+	if err := validateBindingsSecretSafety(req.Bindings); err != nil {
+		return nil, NewError(ErrorCodeInvalidInput, err.Error(), corr, 400, false)
 	}
 
 	resolvedEnv, envErr := resolveMutationEnvironment(auth, req.EnvironmentID, corr)
@@ -676,12 +776,31 @@ func (s *ToolCallService) PrepareToolCall(
 		return nil, envErr
 	}
 
-	// Step 1: Validate CAP-STD-007 eligibility (permissions, governance, dependency compatibility, runtime freshness).
+	// Fail closed when CAP-STD-007 EligibilityService or CAP-STD-004 ToolInputService is unwired (P0-2).
 	if s.eligibility == nil {
 		return nil, NewError(ErrorCodeUnavailableRuntime, "CAP-STD-007 EligibilityService is unavailable", corr, 503, true)
 	}
+	if s.inputs == nil {
+		return nil, NewError(ErrorCodeUnavailableRuntime, "CAP-STD-004 ToolInputService is unavailable; Tool Call preparation fails closed", corr, 503, true)
+	}
+
+	// Verify pinned Tool & declared RuntimeSource binding via ToolStore (P1-2).
+	pinnedTool, toolErr := s.resolvePinnedTool(ctx, tenantID, req.ToolID, pinnedVer)
+	if toolErr != nil {
+		return nil, NewError(ErrorCodeInternalError, "failed to load pinned tool definition", corr, 500, true)
+	}
+	if pinnedTool != nil {
+		if pinnedTool.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, pinnedTool.EnvironmentID) {
+			return nil, NewAssetNotFoundError(req.ToolID, tenantID, corr)
+		}
+		if !runtimeSourceMatchesTool(pinnedTool, req.RuntimeSource) {
+			return nil, NewError(ErrorCodeInvalidInput, "runtime_source does not match any declared Tool runtime or provider reference", corr, 400, false)
+		}
+	}
+
+	// Step 1: Validate CAP-STD-007 eligibility (permissions, governance, dependency compatibility, runtime freshness).
 	elig, eligErr := s.eligibility.EvaluateEligibility(ctx, auth, EvaluateEligibilityRequest{
-		TenantRef:                 req.TenantRef,
+		TenantRef:                 tenantID,
 		EnvironmentID:             resolvedEnv,
 		ToolID:                    req.ToolID,
 		ToolVersion:               pinnedVer,
@@ -711,6 +830,7 @@ func (s *ToolCallService) PrepareToolCall(
 		CallerObjectRef:         req.CallerObjectRef,
 		Reason:                  strings.TrimSpace(req.Reason),
 		Targets:                 cloneStrings(req.Targets),
+		RequiresSensitiveInvoke: elig.RequiresSensitiveInvoke,
 		RuntimeSource:           req.RuntimeSource,
 		RuntimeProviderRefs:     cloneStrings(req.RuntimeProviderRefs),
 		GovernAuthorityRef:      elig.VerifiedGovernAuthorityRef,
@@ -756,72 +876,103 @@ func (s *ToolCallService) PrepareToolCall(
 		return rec.Clone(), nil
 	}
 
-	// Step 2: Validate inputs via real CAP-STD-004 ToolInputService (retaining ONLY opaque Secret Reference IDs).
-	inputRefs := make([]string, 0, len(req.Bindings))
-	secretRefIDs := make([]string, 0)
-	if s.inputs != nil {
-		authCopy := auth
-		valResp, valErr := s.inputs.ValidateInputBindings(ctx, &authCopy, &ValidateInputBindingsRequest{
-			TenantRef:     elig.TenantID,
-			EnvironmentID: effectiveEnv,
-			ToolID:        elig.ToolID,
-			ToolVersion:   pinnedVer,
-			Bindings:      req.Bindings,
-			CorrelationID: corr,
-		})
-		if valErr != nil {
-			if env, ok := valErr.(*ErrorEnvelope); ok {
-				return nil, env
-			}
-			return nil, NewError(ErrorCodeInvalidInput, "input validation failed", corr, 400, false)
+	// Step 2: Mandatory CAP-STD-004 input validation & CAP-SET-009 secret verification (P0-2).
+	authCopy := auth
+	valResp, valErr := s.inputs.ValidateInputBindings(ctx, &authCopy, &ValidateInputBindingsRequest{
+		TenantRef:     elig.TenantID,
+		EnvironmentID: effectiveEnv,
+		ToolID:        elig.ToolID,
+		ToolVersion:   pinnedVer,
+		Bindings:      req.Bindings,
+		CorrelationID: corr,
+	})
+	if valErr != nil {
+		if env, ok := valErr.(*ErrorEnvelope); ok {
+			return nil, env
 		}
-		if !valResp.Valid {
+		return nil, NewError(ErrorCodeInvalidInput, "input validation failed", corr, 400, false)
+	}
+	if !valResp.Valid {
+		switch valResp.State {
+		case ValidationStateRestrictedInput, ValidationStateCrossScopeBlocked:
+			rec.RequestState = CallReqStatePermissionBlocked
+			rec.State = CallStatePermissionBlocked
+		case ValidationStateMissingInput, ValidationStateUnvalidated:
 			rec.RequestState = CallReqStateValidationPending
 			rec.State = CallStateValidationPending
-			if valResp.State == ValidationStateRestrictedInput || valResp.State == ValidationStateCrossScopeBlocked {
-				rec.RequestState = CallReqStatePermissionBlocked
-				rec.State = CallStatePermissionBlocked
-			}
-			for _, iss := range valResp.Issues {
-				msg := iss.Code + ":" + iss.ParameterName
-				rec.Errors = append(rec.Errors, msg)
-			}
-			rec.StatusHistory = []ToolCallStatusEvent{{
-				EventID: s.nextID("ev-call"), ToState: rec.State, ActorOrSource: "studio-input-validation",
-				Message: "CAP-STD-004 input validation failed", EventTime: now, RecordedAt: now,
-			}}
-			rec.ProvenanceChain = []string{fmt.Sprintf("v1:prepare:%s:%s:%s", rec.State, rec.InitiatorPrincipalID, corr)}
-			if err := s.store.Create(ctx, rec); err != nil {
-				return nil, NewError(ErrorCodeInternalError, "failed to persist tool call", corr, 500, false)
-			}
-			return rec.Clone(), nil
+		default:
+			// ValidationStateInvalid / ValidationStateUnsupported -> Rejected (P0-2).
+			rec.RequestState = CallReqStateRejected
+			rec.State = CallStateRejected
 		}
-		for _, vb := range valResp.ValidatedBindings {
-			if vb.FunctionalType == FunctionalTypeSecretRef {
-				if vb.RefID != "" {
-					secretRefIDs = append(secretRefIDs, vb.RefID)
-					inputRefs = append(inputRefs, "secret-ref:"+vb.ParameterName+"="+vb.RefID)
-				}
-			} else {
-				inputRefs = append(inputRefs, "param:"+vb.ParameterName)
+		for _, iss := range valResp.Issues {
+			rec.Errors = append(rec.Errors, iss.Code+":"+iss.ParameterName)
+		}
+		rec.StatusHistory = []ToolCallStatusEvent{{
+			EventID: s.nextID("ev-call"), ToState: rec.State, ActorOrSource: "studio-input-validation",
+			Message: "CAP-STD-004 input validation blocked call preparation", EventTime: now, RecordedAt: now,
+		}}
+		rec.ProvenanceChain = []string{fmt.Sprintf("v1:prepare:%s:%s:%s", rec.State, rec.InitiatorPrincipalID, corr)}
+		if err := s.store.Create(ctx, rec); err != nil {
+			return nil, NewError(ErrorCodeInternalError, "failed to persist tool call", corr, 500, false)
+		}
+		return rec.Clone(), nil
+	}
+
+	// Enforce InvocationReady and propagate secret-reference environment scope onto rec.EnvironmentID (P0-2).
+	inputRefs := make([]string, 0, len(valResp.ValidatedBindings))
+	secretRefIDs := make([]string, 0)
+	for _, vb := range valResp.ValidatedBindings {
+		vbEnv := strings.TrimSpace(vb.EnvironmentID)
+		if vbEnv != "" {
+			if !EnvironmentVisibleToCaller(auth, vbEnv) {
+				return nil, NewError(ErrorCodeCrossScopeBlocked, "verified binding environment is outside caller scope", corr, 403, false)
+			}
+			if rec.EnvironmentID == "" {
+				rec.EnvironmentID = vbEnv
+			} else if rec.EnvironmentID != vbEnv {
+				return nil, NewError(ErrorCodeCrossScopeBlocked, "conflicting environments across verified bindings and call scope", corr, 403, false)
 			}
 		}
-	} else {
-		for _, b := range req.Bindings {
-			if err := validateStoreIdentifier(b.ParameterName, "parameter_name"); err != nil || looksLikeRawSecret(b.ParameterName) {
-				return nil, NewError(ErrorCodeInvalidInput, "invalid binding parameter_name", corr, 400, false)
+		if vb.FunctionalType == FunctionalTypeSecretRef {
+			rec.RequiresSensitiveInvoke = true
+			if vb.RefID != "" {
+				secretRefIDs = append(secretRefIDs, vb.RefID)
+				inputRefs = append(inputRefs, "secret-ref:"+vb.ParameterName+"="+vb.RefID)
 			}
-			if b.SourceType == BindingSourceSecretRef && b.SecretRef != nil {
-				if err := validateStoreIdentifier(b.SecretRef.RefID, "secret_ref_id"); err != nil || looksLikeRawSecret(b.SecretRef.RefID) {
-					return nil, NewError(ErrorCodeInvalidInput, "invalid secret reference id", corr, 400, false)
-				}
-				secretRefIDs = append(secretRefIDs, strings.TrimSpace(b.SecretRef.RefID))
-				inputRefs = append(inputRefs, "secret-ref:"+strings.TrimSpace(b.ParameterName)+"="+strings.TrimSpace(b.SecretRef.RefID))
-			} else {
-				inputRefs = append(inputRefs, "param:"+strings.TrimSpace(b.ParameterName))
-			}
+		} else {
+			inputRefs = append(inputRefs, "param:"+vb.ParameterName)
 		}
 	}
+	if len(secretRefIDs) > 0 && !valResp.SecretAuthorityVerified {
+		rec.RequestState = CallReqStatePermissionBlocked
+		rec.State = CallStatePermissionBlocked
+		rec.Errors = append(rec.Errors, "secret-authority-unverified")
+		rec.StatusHistory = []ToolCallStatusEvent{{
+			EventID: s.nextID("ev-call"), ToState: rec.State, ActorOrSource: "studio-input-validation",
+			Message: "Platform Settings CAP-SET-009 secret authority not verified", EventTime: now, RecordedAt: now,
+		}}
+		rec.ProvenanceChain = []string{fmt.Sprintf("v1:prepare:%s:%s:%s", rec.State, rec.InitiatorPrincipalID, corr)}
+		if err := s.store.Create(ctx, rec); err != nil {
+			return nil, NewError(ErrorCodeInternalError, "failed to persist tool call", corr, 500, false)
+		}
+		return rec.Clone(), nil
+	}
+	if !valResp.InvocationReady {
+		rec.RequestState = CallReqStateRejected
+		rec.State = CallStateRejected
+		rec.Errors = append(rec.Errors, "tool-not-invocation-ready")
+		rec.StatusHistory = []ToolCallStatusEvent{{
+			EventID: s.nextID("ev-call"), ToState: rec.State, ActorOrSource: "studio-input-validation",
+			Message: "CAP-STD-004 InvocationReady is false (tool contract not available-reference or incomplete)", EventTime: now, RecordedAt: now,
+		}}
+		rec.ProvenanceChain = []string{fmt.Sprintf("v1:prepare:%s:%s:%s", rec.State, rec.InitiatorPrincipalID, corr)}
+		if err := s.store.Create(ctx, rec); err != nil {
+			return nil, NewError(ErrorCodeInternalError, "failed to persist tool call", corr, 500, false)
+		}
+		return rec.Clone(), nil
+	}
+
 	sort.Strings(inputRefs)
 	sort.Strings(secretRefIDs)
 	rec.InputRefs = inputRefs
@@ -845,8 +996,8 @@ func (s *ToolCallService) PrepareToolCall(
 	return rec.Clone(), nil
 }
 
-// MarkCallSubmitted records handoff of a ready Tool Call to its external runtime owner (ready -> queued).
-// Studio never executes commands itself (REQ-PROD-006); this strictly transitions the lifecycle projection.
+// MarkCallSubmitted records handoff of a fresh, still-eligible ready Tool Call to its external runtime owner
+// (ready -> queued). Re-verifies sensitive invoke permission, freshness expiry, and CAP-STD-007 eligibility (P1-2).
 func (s *ToolCallService) MarkCallSubmitted(
 	ctx context.Context,
 	auth AuthContext,
@@ -863,6 +1014,7 @@ func (s *ToolCallService) MarkCallSubmitted(
 	if errEnv := RequireActiveTenantMutation(auth, tenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
+	tenantID := strings.TrimSpace(tenantRef)
 	if !auth.HasPermission(PermStudioToolInvoke) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool.invoke is required to submit a prepared Tool Call", corr, 403, false)
 	}
@@ -872,13 +1024,13 @@ func (s *ToolCallService) MarkCallSubmitted(
 	if envID != "" && (hasControlRune(envID) || isWildcardScopeSelector(envID) || !EnvironmentVisibleToCaller(auth, envID)) {
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment is invalid or unauthorized", corr, 403, false)
 	}
-	cur, err := s.store.Get(ctx, tenantRef, callID)
+	cur, err := s.store.Get(ctx, tenantID, callID)
 	if err != nil {
-		return nil, NewAssetNotFoundError(callID, tenantRef, corr)
+		return nil, NewAssetNotFoundError(callID, tenantID, corr)
 	}
 	if cur.EnvironmentID != "" {
 		if !EnvironmentVisibleToCaller(auth, cur.EnvironmentID) {
-			return nil, NewAssetNotFoundError(callID, tenantRef, corr)
+			return nil, NewAssetNotFoundError(callID, tenantID, corr)
 		}
 		if envID != "" && strings.TrimSpace(envID) != cur.EnvironmentID {
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "environment mismatch on tool call submission", corr, 403, false)
@@ -887,6 +1039,34 @@ func (s *ToolCallService) MarkCallSubmitted(
 	if cur.State != CallStateReady {
 		return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("only ready tool calls may be submitted, current state is %q", cur.State), corr, 400, false)
 	}
+	// Reject stale/expired ready call before dispatch (P1-2).
+	if !cur.FreshnessExpiresAt.IsZero() && !now.Before(cur.FreshnessExpiresAt) {
+		return nil, NewError(ErrorCodeStaleReference, "prepared tool call eligibility has expired; re-prepare before submitting", corr, 409, false)
+	}
+	// Enforce sensitive invoke permission when call carries secret references or sensitive risk (P1-2).
+	if (cur.RequiresSensitiveInvoke || len(cur.SecretRefIDs) > 0) && !auth.HasPermission(PermStudioToolSensitiveInvoke) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool.sensitive-invoke is required to submit sensitive tool calls", corr, 403, false)
+	}
+	// Re-verify CAP-STD-007 eligibility right before submission (P1-2).
+	if s.eligibility == nil {
+		return nil, NewError(ErrorCodeUnavailableRuntime, "CAP-STD-007 EligibilityService is unavailable", corr, 503, true)
+	}
+	reElig, eligErr := s.eligibility.EvaluateEligibility(ctx, auth, EvaluateEligibilityRequest{
+		TenantRef:                 cur.TenantID,
+		EnvironmentID:             cur.EnvironmentID,
+		ToolID:                    cur.ToolID,
+		ToolVersion:               cur.ToolVersion,
+		GovernAuthorityRef:        cur.GovernAuthorityRef,
+		RequireAvailableReference: true,
+		CorrelationID:             corr,
+	})
+	if eligErr != nil {
+		return nil, eligErr
+	}
+	if !reElig.Eligible {
+		return nil, NewError(ErrorCodePermissionDenied, fmt.Sprintf("tool call is no longer eligible for submission (%s)", reElig.State), corr, 403, false)
+	}
+
 	next := cur.Clone()
 	next.Version = cur.Version + 1
 	next.State = CallStateQueued
@@ -926,7 +1106,8 @@ func validToolCallRuntimeTransition(from, to ToolCallLifecycleState) bool {
 }
 
 // ReconcileRuntimeStatus applies an authoritative runtime status event onto CAP-STD-009 lifecycle state
-// with monotonic event-time checking, idempotent duplicate absorption, and append-only provenance.
+// with strict PermStudioToolCallReconcile (P2-1), bounded FreshnessTTL (P3-1), monotonic event-time checking,
+// idempotent duplicate absorption, and append-only provenance.
 func (s *ToolCallService) ReconcileRuntimeStatus(
 	ctx context.Context,
 	auth AuthContext,
@@ -943,7 +1124,9 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
-	if !auth.HasPermission(PermStudioToolCallReconcile) && !auth.HasPermission(PermStudioRuntimeHealthReport) {
+	tenantID := strings.TrimSpace(req.TenantRef)
+	// Strictly require PermStudioToolCallReconcile (no RuntimeHealthReport fallback, P2-1).
+	if !auth.HasPermission(PermStudioToolCallReconcile) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.reconcile is required to reconcile runtime status", corr, 403, false)
 	}
 	if err := validateStoreIdentifier(req.CallID, "call_id"); err != nil || looksLikeRawSecret(req.CallID) {
@@ -960,6 +1143,9 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	}
 	if req.ProgressPercent < 0 || req.ProgressPercent > 100 {
 		return nil, NewError(ErrorCodeInvalidInput, "progress_percent must be between 0 and 100", corr, 400, false)
+	}
+	if req.FreshnessTTL < 0 || req.FreshnessTTL > maxToolCallFreshnessTTL {
+		return nil, NewError(ErrorCodeInvalidInput, "freshness_ttl must be within [0, 1h]", corr, 400, false)
 	}
 	if req.EventTime.IsZero() || req.EventTime.After(now.Add(1*time.Minute)) {
 		return nil, NewError(ErrorCodeInvalidInput, "event_time must be non-zero and not in the future", corr, 400, false)
@@ -980,13 +1166,13 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment is invalid or unauthorized", corr, 403, false)
 	}
 
-	cur, err := s.store.Get(ctx, req.TenantRef, req.CallID)
+	cur, err := s.store.Get(ctx, tenantID, req.CallID)
 	if err != nil {
-		return nil, NewAssetNotFoundError(req.CallID, req.TenantRef, corr)
+		return nil, NewAssetNotFoundError(req.CallID, tenantID, corr)
 	}
 	if cur.EnvironmentID != "" {
 		if !EnvironmentVisibleToCaller(auth, cur.EnvironmentID) {
-			return nil, NewAssetNotFoundError(req.CallID, req.TenantRef, corr)
+			return nil, NewAssetNotFoundError(req.CallID, tenantID, corr)
 		}
 		if req.EnvironmentID != "" && strings.TrimSpace(req.EnvironmentID) != cur.EnvironmentID {
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "environment mismatch on runtime reconciliation", corr, 403, false)
@@ -1024,7 +1210,8 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	next.ProducedRefs = append(next.ProducedRefs, req.ProducedRefs...)
 	next.ProcessedEventIDs = append(next.ProcessedEventIDs, req.EventID)
 	evTime := req.EventTime.UTC()
-	if next.StartedAt.IsZero() && (req.TargetState == CallStateRunning || req.TargetState == CallStatePartial || req.TargetState == CallStateCompleted) {
+	if next.StartedAt.IsZero() && (req.TargetState == CallStateRunning || req.TargetState == CallStatePartial ||
+		req.TargetState == CallStateCompleted || req.TargetState == CallStateFailed || req.TargetState == CallStateTimeout) {
 		next.StartedAt = evTime
 	}
 	if req.TargetState.IsTerminal() {
@@ -1032,7 +1219,7 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	}
 	next.LastRuntimeEventAt = evTime
 	ttl := req.FreshnessTTL
-	if ttl <= 0 {
+	if ttl == 0 {
 		ttl = defaultToolCallFreshnessTTL
 	}
 	next.FreshnessExpiresAt = evTime.Add(ttl)
@@ -1056,8 +1243,7 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 }
 
 // RequestCancel implements authorized CAP-STD-009 §12 Class 2 cancellation request.
-// Pre-dispatch local calls transition to cancelled immediately; in-flight runtime calls record
-// cancel_requested=true without fabricating terminal cancellation until runtime confirms.
+// Strictly requires PermStudioToolCallCancel (P2-1) and handles repeated in-flight requests idempotently (P3-1).
 func (s *ToolCallService) RequestCancel(
 	ctx context.Context,
 	auth AuthContext,
@@ -1074,7 +1260,9 @@ func (s *ToolCallService) RequestCancel(
 	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
-	if !auth.HasPermission(PermStudioToolCallCancel) && !auth.HasPermission(PermStudioArtifactManage) {
+	tenantID := strings.TrimSpace(req.TenantRef)
+	// Strictly require PermStudioToolCallCancel (no ArtifactManage fallback, P2-1).
+	if !auth.HasPermission(PermStudioToolCallCancel) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.cancel is required to cancel a Tool Call", corr, 403, false)
 	}
 	if strings.TrimSpace(req.Reason) == "" || len(req.Reason) > 1024 || hasControlRune(req.Reason) || looksLikeRawSecret(req.Reason) {
@@ -1086,13 +1274,13 @@ func (s *ToolCallService) RequestCancel(
 	if req.EnvironmentID != "" && (hasControlRune(req.EnvironmentID) || isWildcardScopeSelector(req.EnvironmentID) || !EnvironmentVisibleToCaller(auth, req.EnvironmentID)) {
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment is invalid or unauthorized", corr, 403, false)
 	}
-	cur, err := s.store.Get(ctx, req.TenantRef, req.CallID)
+	cur, err := s.store.Get(ctx, tenantID, req.CallID)
 	if err != nil {
-		return nil, NewAssetNotFoundError(req.CallID, req.TenantRef, corr)
+		return nil, NewAssetNotFoundError(req.CallID, tenantID, corr)
 	}
 	if cur.EnvironmentID != "" {
 		if !EnvironmentVisibleToCaller(auth, cur.EnvironmentID) {
-			return nil, NewAssetNotFoundError(req.CallID, req.TenantRef, corr)
+			return nil, NewAssetNotFoundError(req.CallID, tenantID, corr)
 		}
 		if req.EnvironmentID != "" && strings.TrimSpace(req.EnvironmentID) != cur.EnvironmentID {
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "environment mismatch on cancel request", corr, 403, false)
@@ -1101,6 +1289,10 @@ func (s *ToolCallService) RequestCancel(
 	if cur.State.IsTerminal() {
 		return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("cannot cancel terminal tool call in state %q", cur.State), corr, 400, false)
 	}
+	// Idempotent handling when cancellation was already requested for an in-flight call (P3-1).
+	if cur.CancelRequested {
+		return cur.Clone(), nil
+	}
 
 	next := cur.Clone()
 	next.Version = cur.Version + 1
@@ -1108,7 +1300,6 @@ func (s *ToolCallService) RequestCancel(
 	next.CancelRequestedBy = sanitizeAuditActor(auth.PrincipalID)
 	next.CancelRequestedAt = now
 	next.UpdatedAt = now
-	// Pre-dispatch local calls can be cancelled immediately; dispatched runtime calls wait for runtime confirmation.
 	if cur.State == CallStatePrepared || cur.State == CallStateValidationPending || cur.State == CallStateReady {
 		next.State = CallStateCancelled
 		next.CompletedAt = now
@@ -1125,8 +1316,8 @@ func (s *ToolCallService) RequestCancel(
 	return next.Clone(), nil
 }
 
-// InspectToolCall returns a scope-isolated CAP-STD-009 projection with explicit staleness detection
-// (never fabricating completion when runtime status is stale, CAP-STD-009 §25).
+// InspectToolCall returns a scope-isolated CAP-STD-009 projection strictly requiring PermStudioToolCallRead (P2-1),
+// with explicit staleness detection (never fabricating completion when runtime status is stale, CAP-STD-009 §25).
 func (s *ToolCallService) InspectToolCall(
 	ctx context.Context,
 	auth AuthContext,
@@ -1136,15 +1327,19 @@ func (s *ToolCallService) InspectToolCall(
 	if errEnv := ValidateTenantScope(auth, tenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
-	if !auth.HasPermission(PermStudioLibraryRead) && !auth.HasPermission(PermStudioToolCallRead) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read or perm.studio.library.read is required", corr, 403, false)
+	tenantID := strings.TrimSpace(tenantRef)
+	if !auth.HasPermission(PermStudioToolCallRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read is required to inspect Tool Calls", corr, 403, false)
 	}
-	cur, err := s.store.Get(ctx, tenantRef, callID)
+	if err := validateStoreIdentifier(callID, "call_id"); err != nil || looksLikeRawSecret(callID) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid call_id", corr, 400, false)
+	}
+	cur, err := s.store.Get(ctx, tenantID, callID)
 	if err != nil {
-		return nil, NewAssetNotFoundError(callID, tenantRef, corr)
+		return nil, NewAssetNotFoundError(callID, tenantID, corr)
 	}
 	if cur.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, cur.EnvironmentID) {
-		return nil, NewAssetNotFoundError(callID, tenantRef, corr)
+		return nil, NewAssetNotFoundError(callID, tenantID, corr)
 	}
 	now := s.now().UTC()
 	stale := !cur.State.IsTerminal() && !cur.FreshnessExpiresAt.IsZero() && !now.Before(cur.FreshnessExpiresAt)
@@ -1163,7 +1358,8 @@ func (s *ToolCallService) InspectToolCall(
 	}, nil
 }
 
-// ListToolCalls lists Tool Calls filtered strictly by caller tenant and environment visibility.
+// ListToolCalls lists Tool Calls strictly requiring PermStudioToolCallRead (P2-1),
+// filtered by caller tenant and environment visibility.
 func (s *ToolCallService) ListToolCalls(
 	ctx context.Context,
 	auth AuthContext,
@@ -1173,10 +1369,11 @@ func (s *ToolCallService) ListToolCalls(
 	if errEnv := ValidateTenantScope(auth, tenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
-	if !auth.HasPermission(PermStudioLibraryRead) && !auth.HasPermission(PermStudioToolCallRead) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read or perm.studio.library.read is required", corr, 403, false)
+	tenantID := strings.TrimSpace(tenantRef)
+	if !auth.HasPermission(PermStudioToolCallRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read is required to list Tool Calls", corr, 403, false)
 	}
-	all, err := s.store.List(ctx, tenantRef)
+	all, err := s.store.List(ctx, tenantID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "failed to list tool calls", corr, 500, true)
 	}
@@ -1190,8 +1387,9 @@ func (s *ToolCallService) ListToolCalls(
 	return out, nil
 }
 
-// PrepareCrossProductHandoff constructs a CAP-STD-016 cross-product handoff package
-// preserving ownership, exact refs, return-origin, trace, and strict non-equivalence guarantees.
+// PrepareCrossProductHandoff constructs a CAP-STD-016 Class 2 cross-product handoff package
+// enforcing RequireActiveTenantMutation (ADR-0008), PermStudioToolCallRead, exact refs, return-origin,
+// and strict non-equivalence guarantees (P2-1).
 func (s *ToolCallService) PrepareCrossProductHandoff(
 	ctx context.Context,
 	auth AuthContext,
@@ -1201,8 +1399,12 @@ func (s *ToolCallService) PrepareCrossProductHandoff(
 	if errEnv := ValidateTenantScope(auth, tenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
-	if !auth.HasPermission(PermStudioLibraryRead) && !auth.HasPermission(PermStudioToolCallRead) {
-		return nil, NewError(ErrorCodePermissionDenied, "read permission is required for cross-product handoff", corr, 403, false)
+	if errEnv := RequireActiveTenantMutation(auth, tenantRef, corr); errEnv != nil {
+		return nil, errEnv
+	}
+	tenantID := strings.TrimSpace(tenantRef)
+	if !auth.HasPermission(PermStudioToolCallRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read is required for cross-product handoff", corr, 403, false)
 	}
 	dest := strings.ToLower(strings.TrimSpace(destinationProduct))
 	switch dest {
@@ -1210,7 +1412,7 @@ func (s *ToolCallService) PrepareCrossProductHandoff(
 	default:
 		return nil, NewError(ErrorCodeInvalidInput, "unsupported destination_product for CAP-STD-016 handoff", corr, 400, false)
 	}
-	view, errEnv := s.InspectToolCall(ctx, auth, tenantRef, callID)
+	view, errEnv := s.InspectToolCall(ctx, auth, tenantID, callID)
 	if errEnv != nil {
 		return nil, errEnv
 	}
@@ -1218,7 +1420,7 @@ func (s *ToolCallService) PrepareCrossProductHandoff(
 	state := HandoffStateComplete
 	if view.IsStale {
 		state = HandoffStateStale
-	} else if c.State == CallStatePermissionBlocked || c.State == CallStateRejected || c.State == CallStateRuntimeUnavailable {
+	} else if c.State == CallStatePermissionBlocked || c.State == CallStateRejected || c.State == CallStateRuntimeUnavailable || c.State == CallStateUnsupported {
 		state = HandoffStateBlocked
 	} else if c.State == CallStatePartial || !c.State.IsTerminal() {
 		state = HandoffStatePartial
@@ -1273,13 +1475,27 @@ func (s *ToolCallService) Trigger(_ context.Context, _ AuthContext, _ any) error
 
 // CanonicalToolCallProvenanceVerifier verifies authoritative Tool Execution Outcomes (CAP-STD-005)
 // directly against the canonical CAP-STD-008/009 ToolCallStore (zero mocks/stubs in production).
+// Enforces anti-oracle scope checks first (P1-1), non-stale outcome-bearing states, and strict
+// canonical StartedAt/CompletedAt verification (P0-1).
 type CanonicalToolCallProvenanceVerifier struct {
 	store ToolCallStore
+	now   func() time.Time
 }
 
 // NewCanonicalToolCallProvenanceVerifier creates the real CAP-STD-008/009 -> CAP-STD-005 verifier.
 func NewCanonicalToolCallProvenanceVerifier(store ToolCallStore) *CanonicalToolCallProvenanceVerifier {
-	return &CanonicalToolCallProvenanceVerifier{store: store}
+	return &CanonicalToolCallProvenanceVerifier{
+		store: store,
+		now:   func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// WithClock overrides the verifier clock for deterministic freshness & timestamp testing (P0-1).
+func (v *CanonicalToolCallProvenanceVerifier) WithClock(fn func() time.Time) *CanonicalToolCallProvenanceVerifier {
+	if fn != nil {
+		v.now = fn
+	}
+	return v
 }
 
 func stringSetEqual(a, b []string) bool {
@@ -1298,12 +1514,19 @@ func stringSetEqual(a, b []string) bool {
 	return true
 }
 
-// VerifyToolCall strictly validates existence, tenant/env scope, exact pinned Tool/version,
-// caller principal, runtime owner, correlation ID, canonical input_refs, and runtime execution state.
+func strictCleanToken(s string) bool {
+	return s != "" && s == strings.TrimSpace(s) && !hasControlRune(s)
+}
+
+// VerifyToolCall strictly validates existence, tenant/env scope (BEFORE state checks to eliminate
+// cross-environment existence/lifecycle oracles, P1-1), non-stale outcome-bearing state, exact
+// pinned Tool/version, caller principal, runtime owner, correlation ID, canonical input_refs,
+// and exact canonical StartedAt/CompletedAt timestamps (P0-1).
 func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 	ctx context.Context,
 	req ToolCallVerificationRequest,
 ) (ToolCallVerificationResult, error) {
+	const notFoundReason = "tool call does not exist in canonical CAP-STD-008/009 store"
 	if v == nil || v.store == nil {
 		return ToolCallVerificationResult{
 			Verified:   false,
@@ -1311,34 +1534,86 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 			Reason:     "canonical CAP-STD-008/009 ToolCallStore is unavailable",
 		}, nil
 	}
-	rec, err := v.store.Get(ctx, strings.TrimSpace(req.TenantID), strings.TrimSpace(req.CallID))
+	// Reject untrimmed, blank, or control-rune request fields upfront (P0-1).
+	if !strictCleanToken(req.TenantID) || !strictCleanToken(req.CallID) ||
+		!strictCleanToken(req.ToolID) || !strictCleanToken(req.ToolVersion) ||
+		!strictCleanToken(req.CallerPrincipalID) || !strictCleanToken(req.RuntimeSource) ||
+		!strictCleanToken(req.CorrelationID) ||
+		(req.EnvironmentID != "" && !strictCleanToken(req.EnvironmentID)) {
+		return ToolCallVerificationResult{
+			Verified:   false,
+			CallExists: false,
+			Reason:     "invalid or untrimmed tool call verification attributes",
+		}, nil
+	}
+
+	rec, err := v.store.Get(ctx, req.TenantID, req.CallID)
 	if err != nil {
 		if errors.Is(err, ErrToolCallNotFound) {
-			return ToolCallVerificationResult{
-				Verified:   false,
-				CallExists: false,
-				Reason:     "tool call does not exist in canonical CAP-STD-008/009 store",
-			}, nil
+			return ToolCallVerificationResult{Verified: false, CallExists: false, Reason: notFoundReason}, nil
 		}
 		return ToolCallVerificationResult{Verified: false, CallExists: false, Reason: "tool call lookup failed"}, err
 	}
-	// Require the Tool Call to have genuinely entered runtime execution (not merely prepared/rejected/blocked).
+
+	// Check TenantID and EnvironmentID FIRST so cross-environment probes receive the exact same
+	// uniform CallExists=false response as non-existent calls (eliminates cross-env oracle, P1-1).
+	if rec.TenantID != req.TenantID || rec.EnvironmentID != req.EnvironmentID {
+		return ToolCallVerificationResult{Verified: false, CallExists: false, Reason: notFoundReason}, nil
+	}
+
+	// Reject malformed canonical records with empty required attributes (P0-1).
+	if !strictCleanToken(rec.ToolID) || !strictCleanToken(rec.ToolVersion) ||
+		!strictCleanToken(rec.InitiatorPrincipalID) || !strictCleanToken(rec.RuntimeSource) ||
+		!strictCleanToken(rec.CorrelationID) {
+		return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "canonical tool call record is incomplete"}, nil
+	}
+
+	now := time.Now().UTC()
+	if v.now != nil {
+		now = v.now().UTC()
+	}
+
+	// Reject stale non-terminal calls so stale runtime state can never fabricate an authoritative outcome (P0-1, CAP-STD-009 §25).
+	if !rec.State.IsTerminal() && !rec.FreshnessExpiresAt.IsZero() && !now.Before(rec.FreshnessExpiresAt) {
+		return ToolCallVerificationResult{
+			Verified:   false,
+			CallExists: true,
+			Reason:     "tool call runtime status is stale and cannot authorize technical outcome",
+		}, nil
+	}
+
+	// Require an outcome-bearing execution state (never prepared/ready/queued/accepted/running/cancelled/blocked, P0-1)
+	// and verify reported ExecutionState matches canonical lifecycle state so failed/timeout/partial cannot mint complete!
 	switch rec.State {
-	case CallStateRunning, CallStatePartial, CallStateCompleted, CallStateFailed, CallStateTimeout:
+	case CallStateCompleted:
+		if req.ExecutionState != "" && req.ExecutionState != ToolExecStateComplete && req.ExecutionState != ToolExecStateWarning {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical completed tool call"}, nil
+		}
+	case CallStatePartial:
+		if req.ExecutionState != "" && req.ExecutionState != ToolExecStatePartial && req.ExecutionState != ToolExecStateWarning {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical partial tool call"}, nil
+		}
+	case CallStateFailed:
+		if req.ExecutionState != "" && req.ExecutionState != ToolExecStateFailed {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical failed tool call"}, nil
+		}
+	case CallStateTimeout:
+		if req.ExecutionState != "" && req.ExecutionState != ToolExecStateTimeout {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical timeout tool call"}, nil
+		}
 	default:
 		return ToolCallVerificationResult{
 			Verified:   false,
 			CallExists: true,
-			Reason:     fmt.Sprintf("tool call state %q has not executed in runtime", rec.State),
+			Reason:     fmt.Sprintf("tool call state %q is not an outcome-bearing execution state", rec.State),
 		}, nil
 	}
-	if rec.TenantID != strings.TrimSpace(req.TenantID) ||
-		rec.EnvironmentID != strings.TrimSpace(req.EnvironmentID) ||
-		rec.ToolID != strings.TrimSpace(req.ToolID) ||
-		rec.ToolVersion != strings.TrimSpace(req.ToolVersion) ||
-		rec.InitiatorPrincipalID != strings.TrimSpace(req.CallerPrincipalID) ||
-		rec.RuntimeSource != strings.TrimSpace(req.RuntimeSource) ||
-		rec.CorrelationID != strings.TrimSpace(req.CorrelationID) {
+
+	if rec.ToolID != req.ToolID ||
+		rec.ToolVersion != req.ToolVersion ||
+		rec.InitiatorPrincipalID != req.CallerPrincipalID ||
+		rec.RuntimeSource != req.RuntimeSource ||
+		rec.CorrelationID != req.CorrelationID {
 		return ToolCallVerificationResult{
 			Verified:   false,
 			CallExists: true,
@@ -1352,13 +1627,75 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 			Reason:     "tool call input_refs do not match canonical CAP-STD-008/009 record",
 		}, nil
 	}
-	if !req.StartedAt.IsZero() && !rec.CreatedAt.IsZero() && req.StartedAt.Before(rec.CreatedAt.Add(-1*time.Minute)) {
+
+	// Strict timestamp verification against canonical call lifecycle timestamps & clock (P0-1).
+	if req.StartedAt.IsZero() {
 		return ToolCallVerificationResult{
 			Verified:   false,
 			CallExists: true,
-			Reason:     "tool call started_at predates canonical call creation",
+			Reason:     "started_at is required for canonical tool call verification",
 		}, nil
 	}
+	reqStart := req.StartedAt.UTC()
+	if reqStart.After(now.Add(1 * time.Minute)) {
+		return ToolCallVerificationResult{
+			Verified:   false,
+			CallExists: true,
+			Reason:     "started_at cannot be in the future",
+		}, nil
+	}
+	if !rec.CreatedAt.IsZero() && reqStart.Before(rec.CreatedAt.UTC()) {
+		return ToolCallVerificationResult{
+			Verified:   false,
+			CallExists: true,
+			Reason:     "started_at cannot predate canonical tool call creation",
+		}, nil
+	}
+	if !rec.StartedAt.IsZero() && !reqStart.Equal(rec.StartedAt.UTC()) {
+		return ToolCallVerificationResult{
+			Verified:   false,
+			CallExists: true,
+			Reason:     "started_at does not match canonical tool call started_at",
+		}, nil
+	}
+	if rec.State.IsTerminal() {
+		if rec.CompletedAt.IsZero() || req.CompletedAt.IsZero() {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "completed_at is required for terminal canonical tool call verification",
+			}, nil
+		}
+		reqComp := req.CompletedAt.UTC()
+		if reqComp.Before(reqStart) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "completed_at cannot predate started_at",
+			}, nil
+		}
+		if reqComp.After(now.Add(1 * time.Minute)) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "completed_at cannot be in the future",
+			}, nil
+		}
+		if !reqComp.Equal(rec.CompletedAt.UTC()) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "completed_at does not match canonical tool call completed_at",
+			}, nil
+		}
+	} else if !req.CompletedAt.IsZero() {
+		return ToolCallVerificationResult{
+			Verified:   false,
+			CallExists: true,
+			Reason:     "completed_at must be zero for non-terminal partial tool call",
+		}, nil
+	}
+
 	return ToolCallVerificationResult{
 		Verified:          true,
 		CallExists:        true,

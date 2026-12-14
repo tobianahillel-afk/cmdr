@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const maxStudioSnapshotBytes = 16 << 20 // 16 MiB atomic snapshot cap
@@ -168,7 +172,12 @@ func (s *FileCatalogStore) loadLocked() error {
 			return fmt.Errorf("%w: duplicate asset version (%s,%s,%s)", ErrStudioCorruptSnapshot, v.TenantID, v.ID, vk)
 		}
 		seenVersions[key] = true
-		nextMem.versions[key] = v.Clone()
+		vClone := v.Clone()
+		// Reject latest-vs-versions disagreement in snapshot (P2-2).
+		if existing, exists := nextMem.versions[key]; exists && !reflect.DeepEqual(existing, vClone) {
+			return fmt.Errorf("%w: conflicting latest and version record for (%s,%s,%s)", ErrStudioCorruptSnapshot, v.TenantID, v.ID, vk)
+		}
+		nextMem.versions[key] = vClone
 	}
 	s.mem = nextMem
 	return nil
@@ -227,6 +236,9 @@ func (s *FileCatalogStore) persistCandidateLocked(candidate *InMemoryStore) erro
 }
 
 func (s *FileCatalogStore) Get(ctx context.Context, tenantID, assetID string) (*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -234,6 +246,9 @@ func (s *FileCatalogStore) Get(ctx context.Context, tenantID, assetID string) (*
 }
 
 func (s *FileCatalogStore) List(ctx context.Context, tenantID string) ([]*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -241,6 +256,9 @@ func (s *FileCatalogStore) List(ctx context.Context, tenantID string) ([]*Asset,
 }
 
 func (s *FileCatalogStore) GetAllAssetsAcrossTenants(ctx context.Context) ([]*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -248,6 +266,9 @@ func (s *FileCatalogStore) GetAllAssetsAcrossTenants(ctx context.Context) ([]*As
 }
 
 func (s *FileCatalogStore) GetByVersion(ctx context.Context, tenantID, assetID, versionRef string) (*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -255,6 +276,9 @@ func (s *FileCatalogStore) GetByVersion(ctx context.Context, tenantID, assetID, 
 }
 
 func (s *FileCatalogStore) ListVersions(ctx context.Context, tenantID, assetID string) ([]*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -262,6 +286,9 @@ func (s *FileCatalogStore) ListVersions(ctx context.Context, tenantID, assetID s
 }
 
 func (s *FileCatalogStore) Put(ctx context.Context, asset *Asset) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -276,6 +303,9 @@ func (s *FileCatalogStore) Put(ctx context.Context, asset *Asset) error {
 }
 
 func (s *FileCatalogStore) Delete(ctx context.Context, tenantID, assetID string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -290,6 +320,9 @@ func (s *FileCatalogStore) Delete(ctx context.Context, tenantID, assetID string)
 }
 
 func (s *FileCatalogStore) Create(ctx context.Context, asset *Asset) (*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -305,6 +338,9 @@ func (s *FileCatalogStore) Create(ctx context.Context, asset *Asset) (*Asset, er
 }
 
 func (s *FileCatalogStore) Update(ctx context.Context, tenantID, assetID string, expectedRevision uint64, allowImmutableGovernance bool, mutate func(*Asset) error) (*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -320,6 +356,9 @@ func (s *FileCatalogStore) Update(ctx context.Context, tenantID, assetID string,
 }
 
 func (s *FileCatalogStore) CompareAndSwap(ctx context.Context, expectedRevision uint64, asset *Asset) (*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -335,6 +374,9 @@ func (s *FileCatalogStore) CompareAndSwap(ctx context.Context, expectedRevision 
 }
 
 func (s *FileCatalogStore) RecordSupersessionAtomic(ctx context.Context, tenantID, olderID, newerID string, validateAndMutate func(older, newer *Asset, allTenantAssets []*Asset) error) (*Asset, *Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -350,6 +392,9 @@ func (s *FileCatalogStore) RecordSupersessionAtomic(ctx context.Context, tenantI
 }
 
 func (s *FileCatalogStore) RegisterVersion(ctx context.Context, asset *Asset) (*Asset, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -454,7 +499,12 @@ func (s *FileToolStore) loadLocked() error {
 			return fmt.Errorf("%w: duplicate tool version (%s,%s,%s)", ErrStudioCorruptSnapshot, v.TenantID, v.ID, vk)
 		}
 		seenVersions[key] = true
-		nextMem.versions[key] = v.Clone()
+		vClone := v.Clone()
+		// Reject latest-vs-versions disagreement in snapshot (P2-2).
+		if existing, exists := nextMem.versions[key]; exists && !reflect.DeepEqual(existing, vClone) {
+			return fmt.Errorf("%w: conflicting latest and version tool record for (%s,%s,%s)", ErrStudioCorruptSnapshot, v.TenantID, v.ID, vk)
+		}
+		nextMem.versions[key] = vClone
 	}
 	s.mem = nextMem
 	return nil
@@ -512,7 +562,29 @@ func (s *FileToolStore) persistCandidateLocked(candidate *InMemoryToolStore) err
 	return writeStudioSnapshotAtomic(s.path, payload, s.snapshotLimit())
 }
 
+// snapshotMem returns a deep clone of internal state for atomic rollback in UnifiedStudioStore (P1-5).
+func (s *FileToolStore) snapshotMem() *InMemoryToolStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cloneMemLocked()
+}
+
+// restoreMem atomically restores a prior snapshot on downstream mirror failure (P1-5).
+func (s *FileToolStore) restoreMem(prev *InMemoryToolStore) {
+	if prev == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.persistCandidateLocked(prev); err == nil {
+		s.mem = prev
+	}
+}
+
 func (s *FileToolStore) Get(ctx context.Context, tenantID, toolID string) (*ToolDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -520,6 +592,9 @@ func (s *FileToolStore) Get(ctx context.Context, tenantID, toolID string) (*Tool
 }
 
 func (s *FileToolStore) List(ctx context.Context, tenantID string) ([]*ToolDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -527,6 +602,9 @@ func (s *FileToolStore) List(ctx context.Context, tenantID string) ([]*ToolDefin
 }
 
 func (s *FileToolStore) GetByVersion(ctx context.Context, tenantID, toolID, version string) (*ToolDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -534,6 +612,9 @@ func (s *FileToolStore) GetByVersion(ctx context.Context, tenantID, toolID, vers
 }
 
 func (s *FileToolStore) ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	mem := s.mem
 	s.mu.Unlock()
@@ -541,6 +622,9 @@ func (s *FileToolStore) ListVersions(ctx context.Context, tenantID, toolID strin
 }
 
 func (s *FileToolStore) Create(ctx context.Context, tool *ToolDefinition) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -555,6 +639,9 @@ func (s *FileToolStore) Create(ctx context.Context, tool *ToolDefinition) error 
 }
 
 func (s *FileToolStore) UpdateDraft(ctx context.Context, tenantID, toolID string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -570,6 +657,9 @@ func (s *FileToolStore) UpdateDraft(ctx context.Context, tenantID, toolID string
 }
 
 func (s *FileToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -584,6 +674,9 @@ func (s *FileToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID,
 }
 
 func (s *FileToolStore) Put(ctx context.Context, tool *ToolDefinition) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -598,6 +691,9 @@ func (s *FileToolStore) Put(ctx context.Context, tool *ToolDefinition) error {
 }
 
 func (s *FileToolStore) Delete(ctx context.Context, tenantID, toolID string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -612,6 +708,9 @@ func (s *FileToolStore) Delete(ctx context.Context, tenantID, toolID string) err
 }
 
 func (s *FileToolStore) RegisterVersion(ctx context.Context, tool *ToolDefinition) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cand := s.cloneMemLocked()
@@ -663,14 +762,26 @@ func ToolToCatalogAsset(tool *ToolDefinition) *Asset {
 	isAI := cp.ExecutionNature == ExecutionNatureAICapable
 	hasNonAI := !isAI
 
-	asset := &Asset{
+	displayName := strings.TrimSpace(cp.DisplayName)
+	if displayName == "" {
+		displayName = strings.TrimSpace(cp.Name)
+	}
+	if displayName == "" {
+		displayName = cp.ID
+	}
+	description := strings.TrimSpace(cp.Description)
+	if description == "" {
+		description = cp.Purpose
+	}
+
+	return &Asset{
 		ID:                 cp.ID,
 		TenantID:           cp.TenantID,
 		EnvironmentID:      cp.EnvironmentID,
 		Type:               AssetKindTool,
 		Name:               cp.Name,
-		DisplayName:        cp.Name,
-		Description:        cp.Purpose,
+		DisplayName:        displayName,
+		Description:        description,
 		Tags:               append([]string{"tool", string(cp.ExecutionNature)}, cp.SupportedOperations...),
 		Owner:              owner,
 		Version:            cp.Version,
@@ -689,14 +800,10 @@ func ToolToCatalogAsset(tool *ToolDefinition) *Asset {
 		CreatedAt:          cp.CreatedAt,
 		UpdatedAt:          cp.UpdatedAt,
 	}
-	if strings.TrimSpace(asset.DisplayName) == "" {
-		asset.DisplayName = asset.ID
-	}
-	return asset
 }
 
 // UnifiedStudioStore synchronizes ToolDefinition writes directly into Studio Library Catalog storage
-// so Tools authored in CAP-STD-003 immediately appear in CAP-STD-001 Browse/Search/Filter/Inspect/Open.
+// with rollback on mirror failure and preservation of immutable catalog governance/audit trails (P1-5).
 type UnifiedStudioStore struct {
 	mu      sync.Mutex
 	catalog AtomicAssetStore
@@ -724,22 +831,83 @@ func NewFileUnifiedStudioStore(catalogPath, toolPath string) (*UnifiedStudioStor
 	if err != nil {
 		return nil, err
 	}
-	u := &UnifiedStudioStore{
+	return &UnifiedStudioStore{
 		catalog: cat,
 		catVer:  cat,
 		tools:   ts,
-	}
-	return u, nil
+	}, nil
 }
 
-// CatalogStore returns the unified Studio Library AtomicAssetStore/VersionedAssetStore view.
+// CatalogStore returns a synchronized AtomicAssetStore/VersionedAssetStore view sharing the store lock.
 func (u *UnifiedStudioStore) CatalogStore() AtomicAssetStore {
-	return u.catalog
+	return &unifiedCatalogStoreView{parent: u}
 }
 
 // ToolStore returns the unified VersionedToolStore view that mirrors every Tool write to the Catalog.
 func (u *UnifiedStudioStore) ToolStore() VersionedToolStore {
 	return &unifiedToolStoreView{parent: u}
+}
+
+func (u *UnifiedStudioStore) snapshotToolsLocked() *InMemoryToolStore {
+	switch ts := u.tools.(type) {
+	case *FileToolStore:
+		return ts.snapshotMem()
+	case *InMemoryToolStore:
+		cp := NewInMemoryToolStore()
+		ts.mu.RLock()
+		for k, t := range ts.tools {
+			cp.tools[k] = t.Clone()
+		}
+		for k, v := range ts.versions {
+			cp.versions[k] = v.Clone()
+		}
+		ts.mu.RUnlock()
+		return cp
+	default:
+		return nil
+	}
+}
+
+func (u *UnifiedStudioStore) restoreToolsLocked(prev *InMemoryToolStore) {
+	if prev == nil {
+		return
+	}
+	switch ts := u.tools.(type) {
+	case *FileToolStore:
+		ts.restoreMem(prev)
+	case *InMemoryToolStore:
+		ts.mu.Lock()
+		ts.tools = prev.tools
+		ts.versions = prev.versions
+		ts.mu.Unlock()
+	}
+}
+
+func mergeAuditTrailPreservingExisting(existing, incoming []AuditRecord) []AuditRecord {
+	merged := append([]AuditRecord(nil), existing...)
+	for _, rec := range incoming {
+		dup := false
+		for _, ex := range merged {
+			if reflect.DeepEqual(ex, rec) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			merged = append(merged, rec)
+		}
+	}
+	return merged
+}
+
+func (u *UnifiedStudioStore) checkNonToolCollisionLocked(ctx context.Context, tool *ToolDefinition) error {
+	if tool == nil {
+		return nil
+	}
+	if existingCat, _ := u.catalog.Get(ctx, tool.TenantID, tool.ID); existingCat != nil && existingCat.Type != AssetKindTool {
+		return ErrAssetAlreadyExists
+	}
+	return nil
 }
 
 func (u *UnifiedStudioStore) mirrorToolLocked(ctx context.Context, tool *ToolDefinition, isNewVersion bool) error {
@@ -748,33 +916,113 @@ func (u *UnifiedStudioStore) mirrorToolLocked(ctx context.Context, tool *ToolDef
 	}
 	projected := ToolToCatalogAsset(tool)
 	if isNewVersion && u.catVer != nil {
-		if _, err := u.catVer.RegisterVersion(ctx, projected); err != nil {
-			// If version already exists in catalog, fall through to sync latest projection if mutable.
-			if !errors.Is(err, ErrImmutableAssetMutation) {
-				return err
+		if existing, getErr := u.catalog.Get(ctx, projected.TenantID, projected.ID); getErr == nil && existing != nil {
+			if existing.Type != AssetKindTool {
+				return ErrAssetAlreadyExists
 			}
+			projected.AuditTrail = mergeAuditTrailPreservingExisting(existing.AuditTrail, projected.AuditTrail)
+		}
+		if _, err := u.catVer.RegisterVersion(ctx, projected); err != nil {
+			return err
 		}
 		return nil
 	}
-	existing, _ := u.catalog.Get(ctx, projected.TenantID, projected.ID)
+	existing, err := u.catalog.Get(ctx, projected.TenantID, projected.ID)
+	if err != nil {
+		return err
+	}
 	if existing == nil {
 		_, err := u.catalog.Create(ctx, projected)
 		return err
 	}
+	if existing.Type != AssetKindTool {
+		return ErrAssetAlreadyExists
+	}
 	if !isAssetImmutable(existing) {
+		projected.AuditTrail = mergeAuditTrailPreservingExisting(existing.AuditTrail, projected.AuditTrail)
 		_, err := u.catalog.CompareAndSwap(ctx, existing.Revision, projected)
 		return err
 	}
-	// Existing catalog asset is immutable; only update mutable projection state via governance-allowed update.
-	_, err := u.catalog.Update(ctx, projected.TenantID, projected.ID, existing.Revision, true, func(cur *Asset) error {
-		cur.LifecycleState = projected.LifecycleState
-		cur.FunctionalState = projected.FunctionalState
-		cur.Consumers = append([]Consumer(nil), projected.Consumers...)
-		cur.AuditTrail = append([]AuditRecord(nil), projected.AuditTrail...)
+	// Existing catalog asset is immutable: preserve CAP-STD-002 Supersession/Superseded state, Owner, and append-only AuditTrail (P1-5).
+	_, err = u.catalog.Update(ctx, projected.TenantID, projected.ID, existing.Revision, true, func(cur *Asset) error {
+		if cur.LifecycleState != LifecycleStateSuperseded && !cur.Supersession.IsSuperseded {
+			cur.LifecycleState = projected.LifecycleState
+			cur.FunctionalState = projected.FunctionalState
+		}
+		if len(projected.Consumers) > 0 {
+			cur.Consumers = append([]Consumer(nil), projected.Consumers...)
+		}
+		cur.AuditTrail = mergeAuditTrailPreservingExisting(cur.AuditTrail, projected.AuditTrail)
 		cur.UpdatedAt = projected.UpdatedAt
 		return nil
 	})
 	return err
+}
+
+// unifiedCatalogStoreView serializes direct CatalogStore access on UnifiedStudioStore.mu (P1-5).
+type unifiedCatalogStoreView struct {
+	parent *UnifiedStudioStore
+}
+
+func (v *unifiedCatalogStoreView) Get(ctx context.Context, tenantID, assetID string) (*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.Get(ctx, tenantID, assetID)
+}
+func (v *unifiedCatalogStoreView) List(ctx context.Context, tenantID string) ([]*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.List(ctx, tenantID)
+}
+func (v *unifiedCatalogStoreView) GetAllAssetsAcrossTenants(ctx context.Context) ([]*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.GetAllAssetsAcrossTenants(ctx)
+}
+func (v *unifiedCatalogStoreView) GetByVersion(ctx context.Context, tenantID, assetID, versionRef string) (*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catVer.GetByVersion(ctx, tenantID, assetID, versionRef)
+}
+func (v *unifiedCatalogStoreView) ListVersions(ctx context.Context, tenantID, assetID string) ([]*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catVer.ListVersions(ctx, tenantID, assetID)
+}
+func (v *unifiedCatalogStoreView) Put(ctx context.Context, asset *Asset) error {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.Put(ctx, asset)
+}
+func (v *unifiedCatalogStoreView) Delete(ctx context.Context, tenantID, assetID string) error {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.Delete(ctx, tenantID, assetID)
+}
+func (v *unifiedCatalogStoreView) Create(ctx context.Context, asset *Asset) (*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.Create(ctx, asset)
+}
+func (v *unifiedCatalogStoreView) Update(ctx context.Context, tenantID, assetID string, expectedRevision uint64, allowImmutableGovernance bool, mutate func(*Asset) error) (*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.Update(ctx, tenantID, assetID, expectedRevision, allowImmutableGovernance, mutate)
+}
+func (v *unifiedCatalogStoreView) CompareAndSwap(ctx context.Context, expectedRevision uint64, asset *Asset) (*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.CompareAndSwap(ctx, expectedRevision, asset)
+}
+func (v *unifiedCatalogStoreView) RecordSupersessionAtomic(ctx context.Context, tenantID, olderID, newerID string, validateAndMutate func(older, newer *Asset, allTenantAssets []*Asset) error) (*Asset, *Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catalog.RecordSupersessionAtomic(ctx, tenantID, olderID, newerID, validateAndMutate)
+}
+func (v *unifiedCatalogStoreView) RegisterVersion(ctx context.Context, asset *Asset) (*Asset, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
+	return v.parent.catVer.RegisterVersion(ctx, asset)
 }
 
 type unifiedToolStoreView struct {
@@ -782,36 +1030,43 @@ type unifiedToolStoreView struct {
 }
 
 func (v *unifiedToolStoreView) Get(ctx context.Context, tenantID, toolID string) (*ToolDefinition, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
 	return v.parent.tools.Get(ctx, tenantID, toolID)
 }
 
 func (v *unifiedToolStoreView) List(ctx context.Context, tenantID string) ([]*ToolDefinition, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
 	return v.parent.tools.List(ctx, tenantID)
 }
 
 func (v *unifiedToolStoreView) GetByVersion(ctx context.Context, tenantID, toolID, version string) (*ToolDefinition, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
 	return v.parent.tools.GetByVersion(ctx, tenantID, toolID, version)
 }
 
 func (v *unifiedToolStoreView) ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolDefinition, error) {
+	v.parent.mu.Lock()
+	defer v.parent.mu.Unlock()
 	return v.parent.tools.ListVersions(ctx, tenantID, toolID)
 }
 
 func (v *unifiedToolStoreView) Create(ctx context.Context, tool *ToolDefinition) error {
 	v.parent.mu.Lock()
 	defer v.parent.mu.Unlock()
-	if tool != nil {
-		if existingCat, _ := v.parent.catalog.Get(ctx, tool.TenantID, tool.ID); existingCat != nil && existingCat.Type != AssetKindTool {
-			return ErrAssetAlreadyExists
-		}
+	if err := v.parent.checkNonToolCollisionLocked(ctx, tool); err != nil {
+		return err
 	}
+	prev := v.parent.snapshotToolsLocked()
 	if err := v.parent.tools.Create(ctx, tool); err != nil {
 		return err
 	}
 	stored, _ := v.parent.tools.Get(ctx, tool.TenantID, tool.ID)
 	if stored != nil {
 		if err := v.parent.mirrorToolLocked(ctx, stored, false); err != nil {
-			_ = v.parent.tools.Delete(ctx, tool.TenantID, tool.ID)
+			v.parent.restoreToolsLocked(prev)
 			return err
 		}
 	}
@@ -821,11 +1076,13 @@ func (v *unifiedToolStoreView) Create(ctx context.Context, tool *ToolDefinition)
 func (v *unifiedToolStoreView) UpdateDraft(ctx context.Context, tenantID, toolID string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
 	v.parent.mu.Lock()
 	defer v.parent.mu.Unlock()
+	prev := v.parent.snapshotToolsLocked()
 	updated, err := v.parent.tools.UpdateDraft(ctx, tenantID, toolID, mutate)
 	if err != nil {
 		return nil, err
 	}
 	if err := v.parent.mirrorToolLocked(ctx, updated, false); err != nil {
+		v.parent.restoreToolsLocked(prev)
 		return nil, err
 	}
 	return updated, nil
@@ -834,12 +1091,16 @@ func (v *unifiedToolStoreView) UpdateDraft(ctx context.Context, tenantID, toolID
 func (v *unifiedToolStoreView) UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error {
 	v.parent.mu.Lock()
 	defer v.parent.mu.Unlock()
+	prev := v.parent.snapshotToolsLocked()
 	if err := v.parent.tools.UpdateRuntimeAvailability(ctx, tenantID, toolID, status); err != nil {
 		return err
 	}
 	stored, _ := v.parent.tools.Get(ctx, tenantID, toolID)
 	if stored != nil {
-		return v.parent.mirrorToolLocked(ctx, stored, false)
+		if err := v.parent.mirrorToolLocked(ctx, stored, false); err != nil {
+			v.parent.restoreToolsLocked(prev)
+			return err
+		}
 	}
 	return nil
 }
@@ -847,12 +1108,19 @@ func (v *unifiedToolStoreView) UpdateRuntimeAvailability(ctx context.Context, te
 func (v *unifiedToolStoreView) Put(ctx context.Context, tool *ToolDefinition) error {
 	v.parent.mu.Lock()
 	defer v.parent.mu.Unlock()
+	if err := v.parent.checkNonToolCollisionLocked(ctx, tool); err != nil {
+		return err
+	}
+	prev := v.parent.snapshotToolsLocked()
 	if err := v.parent.tools.Put(ctx, tool); err != nil {
 		return err
 	}
 	stored, _ := v.parent.tools.Get(ctx, tool.TenantID, tool.ID)
 	if stored != nil {
-		return v.parent.mirrorToolLocked(ctx, stored, false)
+		if err := v.parent.mirrorToolLocked(ctx, stored, false); err != nil {
+			v.parent.restoreToolsLocked(prev)
+			return err
+		}
 	}
 	return nil
 }
@@ -860,22 +1128,33 @@ func (v *unifiedToolStoreView) Put(ctx context.Context, tool *ToolDefinition) er
 func (v *unifiedToolStoreView) Delete(ctx context.Context, tenantID, toolID string) error {
 	v.parent.mu.Lock()
 	defer v.parent.mu.Unlock()
+	prev := v.parent.snapshotToolsLocked()
 	if err := v.parent.tools.Delete(ctx, tenantID, toolID); err != nil {
 		return err
 	}
-	_ = v.parent.catalog.Delete(ctx, tenantID, toolID)
+	if err := v.parent.catalog.Delete(ctx, tenantID, toolID); err != nil && !errors.Is(err, ErrAssetNotFound) {
+		v.parent.restoreToolsLocked(prev)
+		return err
+	}
 	return nil
 }
 
 func (v *unifiedToolStoreView) RegisterVersion(ctx context.Context, tool *ToolDefinition) error {
 	v.parent.mu.Lock()
 	defer v.parent.mu.Unlock()
+	if err := v.parent.checkNonToolCollisionLocked(ctx, tool); err != nil {
+		return err
+	}
+	prev := v.parent.snapshotToolsLocked()
 	if err := v.parent.tools.RegisterVersion(ctx, tool); err != nil {
 		return err
 	}
 	stored, _ := v.parent.tools.GetByVersion(ctx, tool.TenantID, tool.ID, canonicalToolVersionKey(tool))
 	if stored != nil {
-		return v.parent.mirrorToolLocked(ctx, stored, true)
+		if err := v.parent.mirrorToolLocked(ctx, stored, true); err != nil {
+			v.parent.restoreToolsLocked(prev)
+			return err
+		}
 	}
 	return nil
 }
@@ -884,9 +1163,11 @@ func (v *unifiedToolStoreView) RegisterVersion(ctx context.Context, tool *ToolDe
 // CAP-STD-001 LibraryCatalogFacade (ready/partial/stale/permission-filtered & owner navigation)
 // -------------------------------------------------------------------------
 
+const maxCatalogFacadePages = 50
+
 // SharedSearchPort models the optional Shared Search integration consumed by CAP-STD-001.
 // When nil or returning an error, Studio Library degrades cleanly to deterministic local filtering
-// and reports CatalogStatePartial without failing closed on safe read-only discovery (CAP-STD-001 §25).
+// and reports FunctionalStatePartial without failing closed on safe read-only discovery (CAP-STD-001 §25).
 type SharedSearchPort interface {
 	SearchAssetIDs(ctx context.Context, tenantID, query string) ([]string, error)
 }
@@ -956,6 +1237,8 @@ func (f *LibraryCatalogFacade) WithClock(fn func() time.Time) *LibraryCatalogFac
 }
 
 // DiscoverLibraryAssets performs Class 0 discovery with explicit ready/partial/stale/permission-filtered states.
+// Enforces tenant scope, PermStudioLibraryRead, and query sanitization BEFORE invoking SharedSearchPort,
+// and paginates via CursorNext so >100 items are never silently truncated (P1-3).
 func (f *LibraryCatalogFacade) DiscoverLibraryAssets(
 	ctx context.Context,
 	auth AuthContext,
@@ -967,6 +1250,15 @@ func (f *LibraryCatalogFacade) DiscoverLibraryAssets(
 	}
 	if looksLikeRawSecret(corr) || hasControlRune(corr) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid correlation_id", GenerateCorrelationID(), 400, false)
+	}
+	if errEnv := ValidateTenantScope(auth, q.TenantRef, corr); errEnv != nil {
+		return nil, errEnv
+	}
+	if !auth.HasPermission(PermStudioLibraryRead) {
+		return nil, NewPermissionDeniedError(PermStudioLibraryRead, corr)
+	}
+	if len(q.Query) > 512 || hasControlRune(q.Query) || looksLikeRawSecret(q.Query) {
+		return nil, NewError(ErrorCodeInvalidInput, "query contains forbidden control characters or secret material", corr, 400, false)
 	}
 	if q.ReturnOrigin != "" {
 		if err := validateCanonicalReturnOrigin(q.ReturnOrigin); err != nil {
@@ -985,11 +1277,12 @@ func (f *LibraryCatalogFacade) DiscoverLibraryAssets(
 		return nil, NewError(ErrorCodeUnavailableRuntime, "Studio CatalogService is unavailable", corr, 503, true)
 	}
 
+	tenantID := strings.TrimSpace(q.TenantRef)
 	var matchedIDs map[string]bool
 	sharedUsed := false
 	partialReason := ""
 	if strings.TrimSpace(q.Query) != "" && f.sharedSearch != nil {
-		ids, err := f.sharedSearch.SearchAssetIDs(ctx, q.TenantRef, q.Query)
+		ids, err := f.sharedSearch.SearchAssetIDs(ctx, tenantID, strings.TrimSpace(q.Query))
 		if err != nil {
 			partialReason = "Shared Search unavailable; fell back to deterministic local Studio Library filtering"
 		} else {
@@ -1001,22 +1294,40 @@ func (f *LibraryCatalogFacade) DiscoverLibraryAssets(
 		}
 	}
 
-	resp, err := f.catalog.Browse(ctx, auth, BrowseRequest{
-		TenantRef:     q.TenantRef,
-		CorrelationID: corr,
-		Limit:         100,
-	})
-	if err != nil {
-		if env, ok := err.(*ErrorEnvelope); ok {
-			return nil, env
+	// Paginate across all pages using CursorNext (passing KindFilter directly, P1-3).
+	allItems := make([]AssetSummary, 0)
+	cursor := ""
+	for page := 0; page < maxCatalogFacadePages; page++ {
+		resp, err := f.catalog.Browse(ctx, auth, BrowseRequest{
+			TenantRef:     tenantID,
+			Kind:          q.KindFilter,
+			CorrelationID: corr,
+			Limit:         100,
+			Cursor:        cursor,
+		})
+		if err != nil {
+			if env, ok := err.(*ErrorEnvelope); ok {
+				return nil, env
+			}
+			return nil, NewError(ErrorCodeInternalError, err.Error(), corr, 500, false)
 		}
-		return nil, NewError(ErrorCodeInternalError, err.Error(), corr, 500, false)
+		allItems = append(allItems, resp.Items...)
+		if !resp.Pagination.HasMore || resp.Pagination.CursorNext == "" {
+			break
+		}
+		if page == maxCatalogFacadePages-1 {
+			if partialReason == "" {
+				partialReason = "catalog result capped at maximum facade page budget"
+			}
+			break
+		}
+		cursor = resp.Pagination.CursorNext
 	}
 
-	items := make([]AssetSummary, 0, len(resp.Items))
+	items := make([]AssetSummary, 0, len(allItems))
 	hasStale := false
 	qLower := strings.ToLower(strings.TrimSpace(q.Query))
-	for _, item := range resp.Items {
+	for _, item := range allItems {
 		if q.KindFilter != "" && item.Type != q.KindFilter {
 			continue
 		}
@@ -1056,9 +1367,7 @@ func (f *LibraryCatalogFacade) DiscoverLibraryAssets(
 
 	preserved := make(map[string]string, len(q.Filters))
 	for k, v := range q.Filters {
-		if !hasControlRune(k) && !hasControlRune(v) && !looksLikeRawSecret(k) && !looksLikeRawSecret(v) {
-			preserved[k] = v
-		}
+		preserved[k] = v
 	}
 
 	return &LibraryCatalogView{
@@ -1104,7 +1413,7 @@ func (f *LibraryCatalogFacade) OpenOwningSurface(
 		return nil, NewError(ErrorCodeUnavailableRuntime, "Studio CatalogService is unavailable", corr, 503, true)
 	}
 	openResp, err := f.catalog.Open(ctx, auth, OpenRequest{
-		TenantRef:     tenantRef,
+		TenantRef:     strings.TrimSpace(tenantRef),
 		AssetID:       assetID,
 		ReturnOrigin:  strings.TrimSpace(returnOrigin),
 		CorrelationID: corr,
@@ -1116,7 +1425,7 @@ func (f *LibraryCatalogFacade) OpenOwningSurface(
 		return nil, NewError(ErrorCodeInternalError, err.Error(), corr, 500, false)
 	}
 	inspResp, inspErr := f.catalog.Inspect(ctx, auth, InspectRequest{
-		TenantRef:     tenantRef,
+		TenantRef:     strings.TrimSpace(tenantRef),
 		AssetID:       assetID,
 		CorrelationID: corr,
 	})
@@ -1132,9 +1441,7 @@ func (f *LibraryCatalogFacade) OpenOwningSurface(
 	}
 	preserved := make(map[string]string, len(filters))
 	for k, v := range filters {
-		if !hasControlRune(k) && !hasControlRune(v) && !looksLikeRawSecret(k) && !looksLikeRawSecret(v) {
-			preserved[k] = v
-		}
+		preserved[k] = v
 	}
 	return &OwnerSurfaceNavigationLink{
 		AssetID:          inspResp.Asset.ID,
@@ -1150,20 +1457,60 @@ func (f *LibraryCatalogFacade) OpenOwningSurface(
 	}, nil
 }
 
-// validateCanonicalReturnOrigin ensures return-origin is an internal CMDR route path without
-// external URL schemes, query/fragment injection, traversal, control runes, or embedded secrets.
+var canonicalCMDRRouteRoots = map[string]bool{
+	"studio":      true,
+	"investigate": true,
+	"command":     true,
+	"govern":      true,
+	"settings":    true,
+	"endpoint":    true,
+	"respond":     true,
+	"intel":       true,
+	"collect":     true,
+}
+
+func isAllowedReturnOriginSegmentRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+		r == '.' || r == '_' || r == '~' || r == '-'
+}
+
+// validateCanonicalReturnOrigin strictly validates internal CMDR route paths in parity with
+// context-envelope/envelope.go:validReturnOrigin (rejecting percent-encoding, Unicode Cf, whitespace,
+// dot/empty segments, injection punctuation, URL schemes/hosts/queries/fragments, raw secrets,
+// and non-canonical route roots, P1-4).
 func validateCanonicalReturnOrigin(origin string) error {
-	trimmed := strings.TrimSpace(origin)
-	if trimmed == "" {
-		return fmt.Errorf("return_origin is required")
+	if origin == "" || origin != strings.TrimSpace(origin) || len(origin) > 512 || !utf8.ValidString(origin) {
+		return fmt.Errorf("return_origin is required and must be valid UTF-8 without surrounding whitespace")
 	}
-	if origin != trimmed || len(trimmed) > 512 || hasControlRune(origin) || looksLikeRawSecret(origin) {
+	if hasControlRune(origin) || looksLikeRawSecret(origin) {
 		return fmt.Errorf("return_origin contains forbidden characters or sensitive material")
 	}
-	if !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") ||
-		strings.Contains(trimmed, "://") || strings.Contains(trimmed, "?") ||
-		strings.Contains(trimmed, "#") || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "\\") {
-		return fmt.Errorf("return_origin must be a canonical internal route path")
+	for _, r := range origin {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == '%' || r == '\\' || r == '?' || r == '#' {
+			return fmt.Errorf("return_origin contains forbidden encoding, whitespace, or control character")
+		}
+	}
+	if !strings.HasPrefix(origin, "/") || strings.HasPrefix(origin, "//") {
+		return fmt.Errorf("return_origin must be a single-leading-slash canonical internal route path")
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Path != origin {
+		return fmt.Errorf("return_origin must not include URL scheme, host, query, or fragment")
+	}
+	segments := strings.Split(strings.TrimPrefix(origin, "/"), "/")
+	if len(segments) == 0 || !canonicalCMDRRouteRoots[segments[0]] {
+		return fmt.Errorf("return_origin root must belong to canonical CMDR product routes")
+	}
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return fmt.Errorf("return_origin contains empty or traversal path segment")
+		}
+		for _, r := range seg {
+			if !isAllowedReturnOriginSegmentRune(r) {
+				return fmt.Errorf("return_origin segment contains disallowed character %q", r)
+			}
+		}
 	}
 	return nil
 }

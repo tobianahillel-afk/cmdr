@@ -268,7 +268,11 @@ func TestFileCatalogToolAndUnifiedStoreFullLifecycleAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cRec := &ToolCallRecord{CallID: "c1", TenantID: "tenant-a", State: CallStateReady, Version: 1}
+	cRec := &ToolCallRecord{
+		CallID: "c1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		ToolID: "tool-1", ToolVersion: "1.0.0", RuntimeSource: "rt-1",
+		ReturnOrigin: "/investigate/cases/case-1", State: CallStateReady, Version: 1,
+	}
 	if err := fc.Create(ctx, cRec); err != nil {
 		t.Fatal(err)
 	}
@@ -425,17 +429,17 @@ func TestEligibilityAndToolCallInputValidationMatrixAndConcurrency(t *testing.T)
 	}
 	// Bad PrepareToolCall inputs rejected:
 	for _, bad := range []PrepareToolCallRequest{
-		{TenantRef: "tenant-a", ToolID: "bad/id", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a"},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "latest", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a"},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "bad/p", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a"},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "bad/o", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a"},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "password=" + "syntheticPass99", RuntimeSource: "rt", ReturnOrigin: "/a"},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "bad/rt", ReturnOrigin: "/a"},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a", Targets: []string{rawTok}},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a", RuntimeProviderRefs: []string{rawTok}},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a", TraceRef: rawTok},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a", GovernAuthorityRef: rawTok},
-		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a", CorrelationID: rawTok},
+		{TenantRef: "tenant-a", ToolID: "bad/id", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1"},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "latest", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1"},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "bad/p", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1"},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "bad/o", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1"},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "password=" + "syntheticPass99", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1"},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "bad/rt", ReturnOrigin: "/investigate/cases/case-1"},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1", Targets: []string{rawTok}},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1", RuntimeProviderRefs: []string{rawTok}},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1", TraceRef: rawTok},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1", GovernAuthorityRef: rawTok},
+		{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1", CorrelationID: rawTok},
 	} {
 		if _, errEnv := callSvc.PrepareToolCall(ctx, invoker, bad); errEnv == nil {
 			t.Fatalf("expected PrepareToolCall error for %#v", bad)
@@ -545,19 +549,27 @@ func TestEligibilityAndToolCallInputValidationMatrixAndConcurrency(t *testing.T)
 	noInputSvc := NewToolCallService(nil, tStore, nil, eligSvc).WithClock(func() time.Time { return now })
 	if _, errEnv := noInputSvc.PrepareToolCall(ctx, invoker, PrepareToolCallRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0",
+		CallerProduct: "investigate", CallerObjectRef: "case-10", Reason: "nil inputs fail closed",
+		Bindings:      []InputBinding{{ParameterName: "host", SourceType: BindingSourceLiteral, Value: "x"}},
+		RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-10",
+	}); errEnv == nil || errEnv.Code != ErrorCodeUnavailableRuntime {
+		t.Fatalf("nil ToolInputService must fail closed 503 (P0-2), got %v", errEnv)
+	}
+	if _, errEnv := callSvc.PrepareToolCall(ctx, invoker, PrepareToolCallRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0",
 		CallerProduct: "investigate", CallerObjectRef: "case-10", Reason: "bad binding",
 		Bindings:      []InputBinding{{ParameterName: "bad/p", SourceType: BindingSourceLiteral, Value: "x"}},
 		RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-10",
 	}); errEnv == nil {
-		t.Fatal("invalid parameter_name in fallback PrepareToolCall must fail")
+		t.Fatal("invalid parameter_name in PrepareToolCall must fail")
 	}
-	if _, errEnv := noInputSvc.PrepareToolCall(ctx, invoker, PrepareToolCallRequest{
+	if _, errEnv := callSvc.PrepareToolCall(ctx, invoker, PrepareToolCallRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0",
 		CallerProduct: "investigate", CallerObjectRef: "case-10", Reason: "bad secret ref",
 		Bindings:      []InputBinding{{ParameterName: "sec", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{RefID: rawTok}}},
 		RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-10",
 	}); errEnv == nil {
-		t.Fatal("raw token in secret ref id in fallback PrepareToolCall must fail")
+		t.Fatal("raw token in secret ref id in PrepareToolCall must fail")
 	}
 	// Verify nil EligibilityService fails closed on PrepareToolCall.
 	nilEligCallSvc := NewToolCallService(nil, tStore, nil, nil)
@@ -785,20 +797,26 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 		t.Fatalf("invalid call snapshot entry: %v", err)
 	}
 	fCall, _ := NewFileToolCallStore(filepath.Join(tmp, "sort-call.json"))
-	_ = fCall.Create(ctx, &ToolCallRecord{CallID: "c2", TenantID: "tenant-b", State: CallStateReady, Version: 1})
-	_ = fCall.Create(ctx, &ToolCallRecord{CallID: "c1", TenantID: "tenant-a", State: CallStateReady, Version: 1})
+	_ = fCall.Create(ctx, &ToolCallRecord{CallID: "c2", TenantID: "tenant-b", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/c2", State: CallStateReady, Version: 1})
+	_ = fCall.Create(ctx, &ToolCallRecord{CallID: "c1", TenantID: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/c1", State: CallStateReady, Version: 1})
 	fCall.maxSnapshotBytes = 32
-	if err := fCall.CompareAndSwap(ctx, 1, &ToolCallRecord{CallID: "c1", TenantID: "tenant-a", State: CallStateQueued, Version: 2}); !errors.Is(err, ErrStudioSnapshotTooLarge) {
+	if err := fCall.CompareAndSwap(ctx, 1, &ToolCallRecord{CallID: "c1", TenantID: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/c1", State: CallStateQueued, Version: 2}); !errors.Is(err, ErrStudioSnapshotTooLarge) {
 		t.Fatalf("oversized FileToolCallStore CAS: %v", err)
 	}
 
-	// PrepareToolCall across runtime-unavailable, rejected, MSSP, no-perm, bad masked_value, fallback secret ref!
+	// PrepareToolCall across runtime-unavailable, rejected, MSSP, no-perm, bad masked_value, validated bindings!
 	ts2 := NewInMemoryToolStore()
 	_ = ts2.Put(ctx, &ToolDefinition{
 		ID: "t-ok", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-ok", Purpose: "p",
 		Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
 		Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
 		ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+		InputContract: &ToolInputContract{
+			ToolID: "t-ok", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			Parameters: []InputParameterDefinition{
+				{Name: "host", FunctionalType: FunctionalTypeString, Required: true},
+			},
+		},
 		RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
 	})
 	_ = ts2.Put(ctx, &ToolDefinition{
@@ -806,6 +824,7 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 		Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
 		Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
 		ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+		InputContract:       &ToolInputContract{ToolID: "t-down", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod"},
 		RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: false, HealthStatus: "unavailable", CheckedAt: now},
 	})
 	_ = ts2.Put(ctx, &ToolDefinition{
@@ -813,19 +832,21 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 		Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
 		Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateDisabled,
 		ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+		InputContract: &ToolInputContract{ToolID: "t-dis", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod"},
 	})
 	elig2 := NewEligibilityService(ts2, nil).WithClock(func() time.Time { return now })
-	cs2 := NewToolCallService(NewInMemoryToolCallStore(), ts2, nil, elig2).WithClock(func() time.Time { return now })
+	in2 := NewDefaultToolInputService(ts2)
+	cs2 := NewToolCallService(NewInMemoryToolCallStore(), ts2, in2, elig2).WithClock(func() time.Time { return now })
 
-	if _, errEnv := cs2.PrepareToolCall(ctx, msspAuth, PrepareToolCallRequest{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a"}); errEnv == nil || errEnv.Code != ErrorCodeCrossTenantMutationForbidden {
+	if _, errEnv := cs2.PrepareToolCall(ctx, msspAuth, PrepareToolCallRequest{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1"}); errEnv == nil || errEnv.Code != ErrorCodeCrossTenantMutationForbidden {
 		t.Fatalf("MSSP PrepareToolCall must fail 403: %v", errEnv)
 	}
-	if _, errEnv := cs2.PrepareToolCall(ctx, noPerm, PrepareToolCallRequest{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a"}); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+	if _, errEnv := cs2.PrepareToolCall(ctx, noPerm, PrepareToolCallRequest{TenantRef: "tenant-a", ToolID: "t-ok", ToolVersion: "1.0.0", CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1"}); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
 		t.Fatalf("no-perm PrepareToolCall must fail 403: %v", errEnv)
 	}
 	if _, errEnv := cs2.PrepareToolCall(ctx, multiAuth, PrepareToolCallRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0",
-		CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a",
+		CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1",
 		Bindings: []InputBinding{{ParameterName: "s", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{RefID: "sec-1", MaskedValue: rawTok}}},
 	}); errEnv == nil {
 		t.Fatal("raw secret in MaskedValue must fail")
@@ -833,14 +854,14 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 	// Runtime-unavailable & Rejected calls + CAP-STD-016 HandoffStateBlocked!
 	downCall, errEnv := cs2.PrepareToolCall(ctx, multiAuth, PrepareToolCallRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-down", ToolVersion: "1.0.0",
-		CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a",
+		CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1",
 	})
 	if errEnv != nil || downCall.State != CallStateRuntimeUnavailable {
 		t.Fatalf("expected runtime-unavailable call: %#v err=%v", downCall, errEnv)
 	}
 	disCall, errEnv := cs2.PrepareToolCall(ctx, multiAuth, PrepareToolCallRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-dis", ToolVersion: "1.0.0",
-		CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a",
+		CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1",
 	})
 	if errEnv != nil || disCall.State != CallStateRejected {
 		t.Fatalf("expected rejected call: %#v err=%v", disCall, errEnv)
@@ -848,17 +869,16 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 	if blkPkg, errEnv := cs2.PrepareCrossProductHandoff(ctx, multiAuth, "tenant-a", disCall.CallID, "investigate"); errEnv != nil || blkPkg.State != HandoffStateBlocked {
 		t.Fatalf("expected HandoffStateBlocked: %#v err=%v", blkPkg, errEnv)
 	}
-	// Fallback valid bindings with SecretRef & literal!
+	// Validated literal binding call -> ready!
 	okCall, errEnv := cs2.PrepareToolCall(ctx, multiAuth, PrepareToolCallRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-ok", ToolVersion: "1.0.0",
-		CallerProduct: "inv", CallerObjectRef: "c", Reason: "r", RuntimeSource: "rt", ReturnOrigin: "/a",
+		CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1",
 		Bindings: []InputBinding{
 			{ParameterName: "host", SourceType: BindingSourceLiteral, Value: "h1"},
-			{ParameterName: "cred", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{RefID: "sec-1", MaskedValue: "***"}},
 		},
 	})
-	if errEnv != nil || okCall.State != CallStateReady || okCall.MaskedSecretDisplay != "***" {
-		t.Fatalf("fallback ready call failed: %#v err=%v", okCall, errEnv)
+	if errEnv != nil || okCall.State != CallStateReady {
+		t.Fatalf("validated ready call failed: %#v err=%v", okCall, errEnv)
 	}
 
 	// MarkCallSubmitted, ReconcileRuntimeStatus, RequestCancel, ListToolCalls, PrepareCrossProductHandoff negative guards!

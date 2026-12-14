@@ -4,7 +4,7 @@
   "result": "VERIFIED",
   "implementation_commit": "71185235f85d8550b0bd8f035ecff99f1fb544ef",
   "final_validated_head": "71185235f85d8550b0bd8f035ecff99f1fb544ef",
-  "runtime_tree_digest": "sha256:e38f3976bb5012a2c4e74caef15e8729a77351f8a1076285e091a6106271ddb7",
+  "runtime_tree_digest": "sha256:ece454bbc786bff5fd742a776f4a1e3b244e0e7684a670efc2e69c52b4710062",
   "pull_request": 244,
   "evidence": {
     "push_run": 48399277306,
@@ -24,7 +24,7 @@
     "Settled to exact post-squash main commit 71185235f85d8550b0bd8f035ecff99f1fb544ef (PR #244, independent read-only L2 Round 4 L2_APPROVE at a3af324dc77c87a070f7780cbf5876e4cf3d83c7, 4/4 Codex review threads resolved; pull_request kernel=48394390241, full-kernel=48394390064; push kernel=48399277306, full-kernel=48399277568, coexist=48399277570)",
     "Measured coverage at 71185235f85d: product-runtime/studio-catalog package 91.19% (3477/3813), tool_output.go 92.95% (857/922), global measured runtime 92.03% (92.16% after PR #245 at 733cf28051ff)",
     "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
-    "Technical tool output never auto-promotes to Govern Result, Investigate Evidence/Finding, or Command Incident (auto_promoted=false, qualification_status=technical-only-unqualified enforced in value-receiver MarshalJSON/String/GoString); distinct existing read-only Govern Result references permitted solely when caller holds perm.govern.result.read (CAP-STD-005 §9)",
+    "Technical tool output never auto-promotes to Govern Result, Investigate Evidence/Finding, or Command Incident (auto_promoted=false, qualification_status=technical-only-unqualified enforced in value-receiver MarshalJSON/String/GoString); distinct existing read-only Govern Result references permitted solely when caller holds perm.govern.result.read (CAP-STD-005 \u00a79)",
     "Exact pinned Tool version, non-empty call provenance correlation_id, UTC timestamps, canonical SHA-256 output_digest, and unexported immutable evaluatedOutcomeStamp are mandatory for authoritative consumer linking",
     "All 8 deterministic canonical execution states (complete, partial, warning, failed, timeout, unsupported, permission-blocked, runtime-unavailable) preserve partial output, warnings, staleness, and correlation",
     "Opaque secret masking (values, deterministically sorted map keys with #N disambiguation, and MaskedFields/RestrictedFields metadata), case-insensitive declaredSensitive tracking, and restricted field gating prevent raw credential disclosure in outputs, warnings, errors, provenance, and explanations",

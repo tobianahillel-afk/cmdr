@@ -116,7 +116,7 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).WithClock(func() time.Time { return now })
 
 	outContractStore := NewInMemoryToolOutputContractStore()
-	realProvenanceVerifier := NewCanonicalToolCallProvenanceVerifier(callStore)
+	realProvenanceVerifier := NewCanonicalToolCallProvenanceVerifier(callStore).WithClock(func() time.Time { return now })
 	outputSvc := NewDefaultToolOutputService(outContractStore, unified.ToolStore()).
 		WithToolCallProvenanceVerifier(realProvenanceVerifier)
 
@@ -407,6 +407,9 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
 			Version:         VersionInfo{VersionID: "v-1.0.0", SemVer: "1.0.0", CreatedAt: now},
 			FunctionalState: state, ActionClass: ac, RiskClassification: risk, Dependencies: deps,
+			InputContract: &ToolInputContract{
+				ToolID: id, ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			},
 			RuntimeAvailability: RuntimeAvailabilityStatus{
 				IsAvailable: avail, HealthStatus: func() string {
 					if avail {
@@ -431,7 +434,7 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 	putTool("tool-incompat-dep", ActionClass0Observation, RiskClassificationLow, ToolStateAvailableReference, true, []Dependency{{Kind: "provider", RefID: "prov-wf"}})
 
 	readerOnly := NewAuthContext("r1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
-	invoker := NewAuthContext("inv1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolCallCancel, PermStudioToolCallReconcile).WithEnvironment("env-prod", "env-prod")
+	invoker := NewAuthContext("inv1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolCallRead, PermStudioToolCallCancel, PermStudioToolCallReconcile).WithEnvironment("env-prod", "env-prod")
 	sensInvoker := NewAuthContext("sinv1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolSensitiveInvoke).WithEnvironment("env-prod", "env-prod")
 	devReader := NewAuthContext("dev1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioToolCallRead).WithEnvironment("env-dev", "env-dev")
 	msspAuth := NewAuthContext("mssp1", "tenant-mssp", []string{"tenant-mssp", "tenant-a"}, PermStudioLibraryRead, PermStudioToolInvoke).WithEnvironment("env-prod", "env-prod")
@@ -439,7 +442,7 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 
 	eligSvc := NewEligibilityService(unified.ToolStore(), boundarySvc).
 		WithClock(func() time.Time { return now }).
-		WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-gov-1"}}).
+		WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-gov-1", ExpiresAt: now.Add(time.Hour)}}).
 		WithOpen013Policy(stubOpen013Policy{allow: false, msg: "OPEN-013 blocks default Class 2"})
 
 	// 1. All 7 CAP-STD-007 states & negative paths:
@@ -499,11 +502,16 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 
 	// 2. CAP-STD-008/009/016 negative, cancel, staleness, out-of-order, and REQ-PROD-006 checks!
 	callStore := NewInMemoryToolCallStore()
-	callSvc := NewToolCallService(callStore, unified.ToolStore(), nil, eligSvc).WithClock(func() time.Time { return now })
+	inputSvc := NewDefaultToolInputService(unified.ToolStore())
+	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).WithClock(func() time.Time { return now })
 
-	// Blocked return-origin (external URL / query injection / raw secret) rejected!
+	// Blocked return-origin (external URL / percent-encoding / Unicode Cf / unallowlisted route / query injection / raw secret) rejected!
 	rawTok := "gh" + "p_syntheticLeak1234567890"
-	for _, badOrigin := range []string{"", "https://evil.example/cb", "/ok?leak=1", "/ok#frag", "/a/../b", "/ok/" + rawTok} {
+	for _, badOrigin := range []string{
+		"", "https://evil.example/cb", "/investigate?leak=1", "/investigate#frag", "/investigate/../b",
+		"/investigate/" + rawTok, "/%2e%2e/secret", "/%2f/evil.com", "/studio/%0d%0aSet-Cookie:x=1",
+		"/unlisted/route", "/studio//evil", "/studio/./x", "/studio/\u202ebidi", "/studio/a<script>", "/studio/@evil",
+	} {
 		if _, errEnv := callSvc.PrepareToolCall(ctx, invoker, PrepareToolCallRequest{
 			TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-ok", ToolVersion: "1.0.0",
 			CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "test", RuntimeSource: "rt-1", ReturnOrigin: badOrigin,
@@ -621,8 +629,701 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 	if r, _ := nilVer.VerifyToolCall(ctx, ToolCallVerificationRequest{}); r.Verified {
 		t.Fatal("nil verifier must fail closed")
 	}
-	ver := NewCanonicalToolCallProvenanceVerifier(callStore)
-	if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{TenantID: "tenant-a", CallID: permBlockedCall.CallID}); r.Verified {
+	ver := NewCanonicalToolCallProvenanceVerifier(callStore).WithClock(func() time.Time { return now })
+	if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: permBlockedCall.CallID,
+		ToolID: "tool-ok", ToolVersion: "1.0.0", CallerPrincipalID: "r1", RuntimeSource: "rt-1", CorrelationID: permBlockedCall.CorrelationID,
+	}); r.Verified {
 		t.Fatal("non-running/blocked call must not verify as executed")
 	}
+}
+
+type countingSharedSearch struct {
+	calls int
+	ids   []string
+	err   error
+}
+
+func (c *countingSharedSearch) SearchAssetIDs(_ context.Context, _, _ string) ([]string, error) {
+	c.calls++
+	return c.ids, c.err
+}
+
+// TestL2Round1PR255SecurityRegressions provides reproducible adversarial regression proof for
+// all 12 L2 Round 1 findings (P0-1, P0-2, P1-1..P1-6, P2-1..P2-3, P3-1) across auth.go,
+// tool.go, tool_output.go, eligibility.go, unified_store.go, and tool_call.go.
+func TestL2Round1PR255SecurityRegressions(t *testing.T) {
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	now := time.Now().UTC().Truncate(time.Second)
+	rawTok := "gh" + "p_syntheticL2Reg1234567890"
+
+	// -------------------------------------------------------------------------
+	// P3-1 (auth.go): All 5 newly added perm.cmdr-studio.tool* / tool-call.* aliases
+	// -------------------------------------------------------------------------
+	for _, pair := range [][2]string{
+		{PermStudioToolInvoke, "perm.cmdr-studio.tool.invoke"},
+		{PermStudioToolSensitiveInvoke, "perm.cmdr-studio.tool.sensitive-invoke"},
+		{PermStudioToolCallRead, "perm.cmdr-studio.tool-call.read"},
+		{PermStudioToolCallCancel, "perm.cmdr-studio.tool-call.cancel"},
+		{PermStudioToolCallReconcile, "perm.cmdr-studio.tool-call.reconcile"},
+	} {
+		aAlias := NewAuthContext("alias-u", "tenant-a", []string{"tenant-a"}, pair[1])
+		if !aAlias.HasPermission(pair[0]) {
+			t.Fatalf("alias %q must satisfy canonical %q", pair[1], pair[0])
+		}
+		aCanon := NewAuthContext("canon-u", "tenant-a", []string{"tenant-a"}, pair[0])
+		if !aCanon.HasPermission(pair[1]) {
+			t.Fatalf("canonical %q must satisfy alias %q", pair[0], pair[1])
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// P0-1 & P1-1: CanonicalToolCallProvenanceVerifier stale/in-flight/state-mismatch,
+	// timestamp spoofing, untrimmed/blank fields, and cross-env oracle elimination!
+	// -------------------------------------------------------------------------
+	t.Run("P0-1_P1-1_ProvenanceVerifierHardeningAndCrossEnvOracle", func(t *testing.T) {
+		cs := NewInMemoryToolCallStore()
+		ver := NewCanonicalToolCallProvenanceVerifier(cs).WithClock(func() time.Time { return now })
+		// Running call (not outcome-bearing) & stale partial call & failed call & completed call.
+		baseStart := now.Add(-20 * time.Second)
+		baseComp := now.Add(-5 * time.Second)
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-run", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-1", InputRefs: []string{"param:h"},
+			ReturnOrigin: "/investigate/cases/c1", State: CallStateRunning, Version: 1,
+			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart, FreshnessExpiresAt: now.Add(5 * time.Minute),
+		})
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-stale-part", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-2", InputRefs: []string{"param:h"},
+			ReturnOrigin: "/investigate/cases/c2", State: CallStatePartial, Version: 1,
+			CreatedAt: now.Add(-10 * time.Minute), StartedAt: now.Add(-9 * time.Minute), FreshnessExpiresAt: now.Add(-1 * time.Minute),
+		})
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-fresh-part", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-2b", InputRefs: []string{"param:h"},
+			ReturnOrigin: "/investigate/cases/c2b", State: CallStatePartial, Version: 1,
+			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart, FreshnessExpiresAt: now.Add(5 * time.Minute),
+		})
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-fail", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-3", InputRefs: []string{"param:h"},
+			ReturnOrigin: "/investigate/cases/c3", State: CallStateFailed, Version: 1,
+			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart, CompletedAt: baseComp,
+		})
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-to", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-4", InputRefs: []string{"param:h"},
+			ReturnOrigin: "/investigate/cases/c4", State: CallStateTimeout, Version: 1,
+			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart, CompletedAt: baseComp,
+		})
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-done", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-5", InputRefs: []string{"param:h"},
+			ReturnOrigin: "/investigate/cases/c5", State: CallStateCompleted, Version: 1,
+			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart, CompletedAt: baseComp,
+		})
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-incomplete", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-6", State: CallStateCompleted, Version: 1,
+		})
+		_ = cs.Create(ctx, &ToolCallRecord{
+			CallID: "c-no-comp", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
+			RuntimeSource: "rt-1", CorrelationID: "corr-7", InputRefs: []string{"param:h"},
+			ReturnOrigin: "/investigate/cases/c7", State: CallStateCompleted, Version: 1,
+			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart,
+		})
+
+		// P1-1: Cross-env probe on BOTH non-executed (running) & executed (completed) calls MUST match non-existent response identically!
+		missingRes, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-dev", CallID: "does-not-exist",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-1",
+		})
+		crossEnvRun, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-dev", CallID: "c-run",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-1",
+		})
+		crossEnvDone, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-dev", CallID: "c-done",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-5",
+		})
+		if crossEnvRun.CallExists || crossEnvDone.CallExists || crossEnvRun.Reason != missingRes.Reason || crossEnvDone.Reason != missingRes.Reason {
+			t.Fatalf("P1-1 cross-env oracle leak: missing=%#v run=%#v done=%#v", missingRes, crossEnvRun, crossEnvDone)
+		}
+
+		// P0-1: Untrimmed / control-rune / incomplete record rejected.
+		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: " tenant-a ", EnvironmentID: "env-prod", CallID: "c-done",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-5",
+		}); r.Verified {
+			t.Fatal("untrimmed TenantID must be rejected")
+		}
+		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: "c-incomplete",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-6",
+		}); r.Verified {
+			t.Fatal("incomplete canonical record must be rejected")
+		}
+
+		// P0-1: Running call, stale partial call, and failed/timeout/partial claiming ToolExecStateComplete MUST be rejected!
+		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: "c-run",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-1",
+			InputRefs: []string{"param:h"}, ExecutionState: ToolExecStateComplete, StartedAt: baseStart, CompletedAt: baseComp,
+		}); r.Verified {
+			t.Fatal("P0-1: still-running call MUST NOT verify as complete outcome")
+		}
+		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: "c-stale-part",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-2",
+			InputRefs: []string{"param:h"}, ExecutionState: ToolExecStatePartial, StartedAt: now.Add(-9 * time.Minute),
+		}); r.Verified {
+			t.Fatal("P0-1: stale partial call MUST NOT verify")
+		}
+		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: "c-fresh-part",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-2b",
+			InputRefs: []string{"param:h"}, ExecutionState: ToolExecStateComplete, StartedAt: baseStart,
+		}); r.Verified {
+			t.Fatal("P0-1: partial call MUST NOT verify as complete")
+		}
+		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: "c-fresh-part",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-2b",
+			InputRefs: []string{"param:h"}, ExecutionState: ToolExecStatePartial, StartedAt: baseStart, CompletedAt: baseComp,
+		}); r.Verified {
+			t.Fatal("P0-1: non-terminal partial call MUST NOT accept fabricated CompletedAt")
+		}
+		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: "c-fresh-part",
+			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-2b",
+			InputRefs: []string{"param:h"}, ExecutionState: ToolExecStatePartial, StartedAt: baseStart,
+		}); !r.Verified {
+			t.Fatalf("valid fresh partial call with zero CompletedAt should verify: %#v", r)
+		}
+		for _, tc := range []struct {
+			id, corr string
+			st       ToolExecutionState
+		}{
+			{"c-fail", "corr-3", ToolExecStateComplete},
+			{"c-to", "corr-4", ToolExecStateComplete},
+			{"c-done", "corr-5", ToolExecStateFailed},
+		} {
+			if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+				TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: tc.id,
+				ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: tc.corr,
+				InputRefs: []string{"param:h"}, ExecutionState: tc.st, StartedAt: baseStart, CompletedAt: baseComp,
+			}); r.Verified {
+				t.Fatalf("P0-1: mismatched ExecutionState %s on %s must fail", tc.st, tc.id)
+			}
+		}
+		// P0-1: Timestamp spoofing (zero StartedAt, future StartedAt, backdated StartedAt, mismatched StartedAt,
+		// zero CompletedAt on terminal, CompletedAt < StartedAt, future CompletedAt, mismatched CompletedAt, missing canonical CompletedAt).
+		for _, badTS := range []struct {
+			name string
+			id   string
+			corr string
+			s, c time.Time
+		}{
+			{"zero-start", "c-done", "corr-5", time.Time{}, baseComp},
+			{"future-start", "c-done", "corr-5", now.Add(10 * time.Minute), now.Add(11 * time.Minute)},
+			{"backdated-start", "c-done", "corr-5", now.Add(-1 * time.Hour), baseComp},
+			{"wrong-start", "c-done", "corr-5", baseStart.Add(2 * time.Second), baseComp},
+			{"zero-comp-term", "c-done", "corr-5", baseStart, time.Time{}},
+			{"comp-before-start", "c-done", "corr-5", baseStart, baseStart.Add(-1 * time.Second)},
+			{"future-comp", "c-done", "corr-5", baseStart, now.Add(10 * time.Minute)},
+			{"wrong-comp", "c-done", "corr-5", baseStart, baseComp.Add(-1 * time.Second)},
+			{"missing-rec-comp", "c-no-comp", "corr-7", baseStart, baseComp},
+		} {
+			if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
+				TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: badTS.id,
+				ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: badTS.corr,
+				InputRefs: []string{"param:h"}, ExecutionState: ToolExecStateComplete, StartedAt: badTS.s, CompletedAt: badTS.c,
+			}); r.Verified {
+				t.Fatalf("P0-1 timestamp spoof %q must be rejected", badTS.name)
+			}
+		}
+	})
+
+	// -------------------------------------------------------------------------
+	// P0-2, P1-2, P2-1, P2-3, P3-1 (ToolCallService):
+	// nil inputs 503, raw secret in value/EntityRef/QueryAssetRef, ValidationStateInvalid->rejected,
+	// InvocationReady=false->rejected, SecretAuthorityVerified=false->permission-blocked,
+	// secret env propagation to rec.EnvironmentID, RuntimeSource mismatch,
+	// MarkCallSubmitted freshness expiry + sensitive-invoke + re-eligibility,
+	// strict dedicated perms (no LibraryRead/HealthReport/ArtifactManage fallback),
+	// MSSP PrepareCrossProductHandoff blocked, CallStateUnsupported->HandoffStateBlocked,
+	// trimmed TenantRef, bounded FreshnessTTL, StartedAt on accepted->failed, idempotent RequestCancel!
+	// -------------------------------------------------------------------------
+	t.Run("P0-2_P1-2_P2-1_P2-3_P3-1_ToolCallHardening", func(t *testing.T) {
+		secretSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).WithClock(func() time.Time { return now })
+		setAdmin := platformsettings.NewAuthContext("set-adm", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage).WithEnvironment("env-prod", "env-prod")
+		_, _ = secretSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-only", Purpose: "p", SecretType: "api-token",
+			OpaqueLocator: "opaque:prod", AllowedConsumers: []string{"cmdr-studio"}, AllowedScopes: []string{"read"},
+			InitialState: platformsettings.SecretRefStateActive, ExpiresAt: now.Add(time.Hour),
+		})
+		ts := NewInMemoryToolStore()
+		// Tenant-scoped tool (EnvironmentID == "") with a secret parameter & declared rt-declared!
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-sec-ten", TenantID: "tenant-a", EnvironmentID: "", Name: "t-sec-ten", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
+			ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+			ProviderRefs: []ProviderReference{{ProviderID: "rt-declared", ProviderType: "runtime"}},
+			InputContract: &ToolInputContract{
+				ToolID: "t-sec-ten", ToolVersion: "1.0.0", TenantID: "tenant-a",
+				Parameters: []InputParameterDefinition{
+					{Name: "count", FunctionalType: FunctionalTypeInteger, Required: true},
+					{Name: "cred", FunctionalType: FunctionalTypeSecretRef, Required: true, IsSensitive: true,
+						SecretRefPolicy: &SecretRefPolicy{AllowedSecretTypes: []string{"api-token"}, RequiredScope: "read"}},
+				},
+			},
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		})
+		// Draft tool (InvocationReady == false)
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-draft-inv", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-draft-inv", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateDraft,
+			ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+			InputContract:       &ToolInputContract{ToolID: "t-draft-inv", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod"},
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		})
+
+		elig := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now })
+		inWithAuth := NewDefaultToolInputServiceWithAuthorizer(ts, NewPlatformSettingsSecretAuthorizer(secretSvc))
+		inNoAuth := NewDefaultToolInputService(ts) // SecretAuthorityVerified == false
+		callStore := NewInMemoryToolCallStore()
+		cs := NewToolCallService(callStore, ts, inWithAuth, elig).WithClock(func() time.Time { return now })
+		csNoSecAuth := NewToolCallService(NewInMemoryToolCallStore(), ts, inNoAuth, elig).WithClock(func() time.Time { return now })
+
+		multiOp := NewAuthContext("op-multi", "tenant-a", []string{"tenant-a"},
+			PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolSensitiveInvoke,
+			PermStudioToolCallRead, PermStudioToolCallCancel, PermStudioToolCallReconcile).
+			WithEnvironment("", "env-prod", "env-dev")
+		nonSensOp := NewAuthContext("op-nosens", "tenant-a", []string{"tenant-a"},
+			PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolCallRead).
+			WithEnvironment("env-prod", "env-prod")
+		devOp := NewAuthContext("op-dev", "tenant-a", []string{"tenant-a"},
+			PermStudioLibraryRead, PermStudioToolCallRead).
+			WithEnvironment("env-dev", "env-dev")
+		libOnly := NewAuthContext("lib-only", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+		healthOnly := NewAuthContext("health-only", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioRuntimeHealthReport).WithEnvironment("env-prod", "env-prod")
+		authorOnly := NewAuthContext("author-only", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
+		msspOp := NewAuthContext("mssp-op", "tenant-mssp", []string{"tenant-mssp", "tenant-a"}, PermStudioLibraryRead, PermStudioToolCallRead).WithEnvironment("env-prod", "env-prod")
+
+		// P0-2: raw secret in Value, EntityRef, QueryAssetRef rejected upfront!
+		for _, badB := range []InputBinding{
+			{ParameterName: "count", SourceType: BindingSourceLiteral, Value: rawTok},
+			{ParameterName: "ent", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: rawTok}},
+			{ParameterName: "qa", SourceType: BindingSourceAssetRef, QueryAssetRef: &QueryAssetReference{AssetID: rawTok}},
+		} {
+			if _, errEnv := cs.PrepareToolCall(ctx, multiOp, PrepareToolCallRequest{
+				TenantRef: "tenant-a", ToolID: "t-sec-ten", ToolVersion: "1.0.0",
+				CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r",
+				RuntimeSource: "rt-declared", ReturnOrigin: "/investigate/cases/case-1", Bindings: []InputBinding{badB},
+			}); errEnv == nil {
+				t.Fatalf("P0-2: raw secret binding %#v must be rejected", badB)
+			}
+		}
+
+		// P1-2: Undeclared RuntimeSource rejected!
+		if _, errEnv := cs.PrepareToolCall(ctx, multiOp, PrepareToolCallRequest{
+			TenantRef: "tenant-a", ToolID: "t-sec-ten", ToolVersion: "1.0.0",
+			CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "r",
+			RuntimeSource: "rt-rogue-unregistered", ReturnOrigin: "/investigate/cases/case-1",
+		}); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
+			t.Fatalf("P1-2: rogue RuntimeSource must fail 400, got %v", errEnv)
+		}
+
+		// P0-2: Invalid input type (string for integer) -> CallStateRejected (NOT validation-pending!).
+		invTypeCall, errEnv := cs.PrepareToolCall(ctx, multiOp, PrepareToolCallRequest{
+			TenantRef: "tenant-a", ToolID: "t-sec-ten", ToolVersion: "1.0.0",
+			CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "bad type",
+			RuntimeSource: "rt-declared", ReturnOrigin: "/investigate/cases/case-1",
+			Bindings: []InputBinding{
+				{ParameterName: "count", SourceType: BindingSourceLiteral, Value: "not-an-int"},
+				{ParameterName: "cred", SourceType: BindingSourceSecretRef, TenantID: "tenant-a", EnvironmentID: "env-prod",
+					SecretRef: &SecretReference{RefID: "sec-prod-only", Owner: "Settings", TenantID: "tenant-a", EnvironmentID: "env-prod", SecretType: "api-token", IsMasked: true, MaskedValue: "***"}},
+			},
+		})
+		if errEnv != nil || invTypeCall.State != CallStateRejected {
+			t.Fatalf("P0-2: ValidationStateInvalid must map to CallStateRejected, got %#v err=%v", invTypeCall, errEnv)
+		}
+
+		// P0-2: Draft tool (InvocationReady=false) -> CallStateRejected!
+		draftCall, errEnv := cs.PrepareToolCall(ctx, multiOp, PrepareToolCallRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-draft-inv", ToolVersion: "1.0.0",
+			CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "draft test",
+			RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1",
+		})
+		if errEnv != nil || draftCall.State != CallStateRejected {
+			t.Fatalf("P0-2: draft tool (InvocationReady=false) must map to CallStateRejected, got %#v err=%v", draftCall, errEnv)
+		}
+
+		// P0-2: Unverified secret authority -> CallStatePermissionBlocked!
+		unverSecCall, errEnv := csNoSecAuth.PrepareToolCall(ctx, multiOp, PrepareToolCallRequest{
+			TenantRef: "tenant-a", ToolID: "t-sec-ten", ToolVersion: "1.0.0",
+			CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "unverified secret",
+			RuntimeSource: "rt-declared", ReturnOrigin: "/investigate/cases/case-1",
+			Bindings: []InputBinding{
+				{ParameterName: "count", SourceType: BindingSourceLiteral, Value: 42},
+				{ParameterName: "cred", SourceType: BindingSourceSecretRef, TenantID: "tenant-a", EnvironmentID: "env-prod",
+					SecretRef: &SecretReference{RefID: "sec-prod-only", Owner: "Settings", TenantID: "tenant-a", EnvironmentID: "env-prod", SecretType: "api-token", IsMasked: true, MaskedValue: "***"}},
+			},
+		})
+		if errEnv != nil || unverSecCall.State != CallStatePermissionBlocked {
+			t.Fatalf("P0-2: unverified secret authority must block call, got %#v err=%v", unverSecCall, errEnv)
+		}
+
+		// P0-2 + P2-3: Valid secret-bound call on tenant-scoped tool with UNTRIMMED TenantRef " tenant-a "
+		// MUST propagate rec.EnvironmentID = "env-prod" so env-dev callers CANNOT inspect/list it!
+		secCall, errEnv := cs.PrepareToolCall(ctx, multiOp, PrepareToolCallRequest{
+			TenantRef: " tenant-a ", ToolID: "t-sec-ten", ToolVersion: "1.0.0",
+			CallerProduct: "investigate", CallerObjectRef: "case-1", Reason: "secret env prop",
+			RuntimeSource: "rt-declared", ReturnOrigin: "/investigate/cases/case-1",
+			Bindings: []InputBinding{
+				{ParameterName: "count", SourceType: BindingSourceLiteral, Value: 7},
+				{ParameterName: "cred", SourceType: BindingSourceSecretRef, TenantID: "tenant-a", EnvironmentID: "env-prod",
+					SecretRef: &SecretReference{RefID: "sec-prod-only", Owner: "Settings", TenantID: "tenant-a", EnvironmentID: "env-prod", SecretType: "api-token", IsMasked: true, MaskedValue: "***"}},
+			},
+		})
+		if errEnv != nil || secCall.State != CallStateReady || secCall.EnvironmentID != "env-prod" || !secCall.RequiresSensitiveInvoke {
+			t.Fatalf("P0-2: expected env-prod propagated ready call, got %#v err=%v", secCall, errEnv)
+		}
+		if _, errEnv := cs.InspectToolCall(ctx, devOp, "tenant-a", secCall.CallID); errEnv == nil || errEnv.Code != ErrorCodeAssetNotFound {
+			t.Fatalf("P0-2: env-dev caller must NOT see env-prod secret-bound call: %v", errEnv)
+		}
+		// P2-3: Untrimmed TenantRef works cleanly on InspectToolCall and ListToolCalls!
+		if v, errEnv := cs.InspectToolCall(ctx, multiOp, " tenant-a ", secCall.CallID); errEnv != nil || v.Call.CallID != secCall.CallID {
+			t.Fatalf("P2-3: trimmed TenantRef inspect failed: %#v err=%v", v, errEnv)
+		}
+		if l, errEnv := cs.ListToolCalls(ctx, multiOp, " tenant-a "); errEnv != nil || len(l) == 0 {
+			t.Fatalf("P2-3: trimmed TenantRef list failed: len=%d err=%v", len(l), errEnv)
+		}
+
+		// P1-2: Caller WITHOUT PermStudioToolSensitiveInvoke MUST NOT submit sensitive call!
+		if _, errEnv := cs.MarkCallSubmitted(ctx, nonSensOp, "tenant-a", "env-prod", secCall.CallID, ""); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P1-2: non-sensitive caller must be blocked from submitting sensitive call, got %v", errEnv)
+		}
+
+		// P2-1: Dedicated permission enforcement (no LibraryRead, HealthReport, ArtifactManage fallbacks) + MSSP handoff block!
+		if _, errEnv := cs.InspectToolCall(ctx, libOnly, "tenant-a", secCall.CallID); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P2-1: LibraryRead-only must NOT inspect tool calls: %v", errEnv)
+		}
+		if _, errEnv := cs.ListToolCalls(ctx, libOnly, "tenant-a"); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P2-1: LibraryRead-only must NOT list tool calls: %v", errEnv)
+		}
+		if _, errEnv := cs.PrepareCrossProductHandoff(ctx, libOnly, "tenant-a", secCall.CallID, "investigate"); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P2-1: LibraryRead-only must NOT prepare handoff: %v", errEnv)
+		}
+		if _, errEnv := cs.PrepareCrossProductHandoff(ctx, msspOp, "tenant-a", secCall.CallID, "investigate"); errEnv == nil || errEnv.Code != ErrorCodeCrossTenantMutationForbidden {
+			t.Fatalf("P2-1: MSSP caller must NOT prepare cross-tenant handoff: %v", errEnv)
+		}
+		if _, errEnv := cs.ReconcileRuntimeStatus(ctx, healthOnly, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: secCall.CallID,
+			EventID: "ev-h", RuntimeSource: "rt-declared", TargetState: CallStateCompleted, EventTime: now,
+		}); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P2-1: RuntimeHealthReport-only must NOT reconcile calls: %v", errEnv)
+		}
+		if _, errEnv := cs.RequestCancel(ctx, authorOnly, CancelToolCallRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: secCall.CallID, Reason: "author try",
+		}); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P2-1: ArtifactManage-only must NOT cancel calls: %v", errEnv)
+		}
+
+		// P1-2: Stale prepared call MUST fail MarkCallSubmitted with stale-reference!
+		staleSubmitSvc := NewToolCallService(callStore, ts, inWithAuth, elig).WithClock(func() time.Time { return now.Add(10 * time.Minute) })
+		if _, errEnv := staleSubmitSvc.MarkCallSubmitted(ctx, multiOp, "tenant-a", "env-prod", secCall.CallID, ""); errEnv == nil || errEnv.Code != ErrorCodeStaleReference {
+			t.Fatalf("P1-2: expired ready call must fail MarkCallSubmitted with stale-reference, got %v", errEnv)
+		}
+
+		// P1-2: Runtime going down between Prepare and Submit MUST block MarkCallSubmitted via re-eligibility!
+		_ = ts.UpdateRuntimeAvailability(ctx, "tenant-a", "t-sec-ten", RuntimeAvailabilityStatus{IsAvailable: false, HealthStatus: "unavailable", CheckedAt: now, ExpiresAt: now.Add(time.Hour)})
+		if _, errEnv := cs.MarkCallSubmitted(ctx, multiOp, "tenant-a", "env-prod", secCall.CallID, ""); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P1-2: MarkCallSubmitted must block when tool becomes unavailable, got %v", errEnv)
+		}
+		// Restore runtime availability, submit, and test P3-1 (unbounded TTL, idempotent cancel, StartedAt on accepted->failed) & P2-1 (unsupported->blocked)!
+		_ = ts.UpdateRuntimeAvailability(ctx, "tenant-a", "t-sec-ten", RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)})
+		if _, errEnv := cs.MarkCallSubmitted(ctx, multiOp, "tenant-a", "env-prod", secCall.CallID, ""); errEnv != nil {
+			t.Fatalf("submit after restore failed: %v", errEnv)
+		}
+		if _, errEnv := cs.ReconcileRuntimeStatus(ctx, multiOp, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: secCall.CallID,
+			EventID: "ev-ttl", RuntimeSource: "rt-declared", TargetState: CallStateAccepted, FreshnessTTL: 24 * time.Hour, EventTime: now,
+		}); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
+			t.Fatalf("P3-1: unbounded FreshnessTTL > 1h must be rejected: %v", errEnv)
+		}
+		if _, errEnv := cs.ReconcileRuntimeStatus(ctx, multiOp, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: secCall.CallID,
+			EventID: "ev-acc", RuntimeSource: "rt-declared", TargetState: CallStateAccepted, FreshnessTTL: 10 * time.Minute, EventTime: now,
+		}); errEnv != nil {
+			t.Fatalf("accept failed: %v", errEnv)
+		}
+		// P3-1: Repeated RequestCancel on in-flight call is idempotent (preserves version/history)!
+		c1, errEnv := cs.RequestCancel(ctx, multiOp, CancelToolCallRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: secCall.CallID, Reason: "first"})
+		if errEnv != nil || !c1.CancelRequested {
+			t.Fatalf("first cancel failed: %v", errEnv)
+		}
+		c2, errEnv := cs.RequestCancel(ctx, multiOp, CancelToolCallRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: secCall.CallID, Reason: "repeat"})
+		if errEnv != nil || c2.Version != c1.Version || len(c2.StatusHistory) != len(c1.StatusHistory) {
+			t.Fatalf("P3-1: repeated RequestCancel must be idempotent: c1=%d/%d c2=%d/%d", c1.Version, len(c1.StatusHistory), c2.Version, len(c2.StatusHistory))
+		}
+		// P3-1: accepted -> failed sets StartedAt as well as CompletedAt!
+		failRes, errEnv := cs.ReconcileRuntimeStatus(ctx, multiOp, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: secCall.CallID,
+			EventID: "ev-fail-direct", RuntimeSource: "rt-declared", TargetState: CallStateFailed, EventTime: now.Add(time.Second),
+		})
+		if errEnv != nil || failRes.Call.StartedAt.IsZero() || failRes.Call.CompletedAt.IsZero() {
+			t.Fatalf("P3-1: accepted->failed must populate StartedAt and CompletedAt: %#v err=%v", failRes, errEnv)
+		}
+		// P2-1: CallStateUnsupported maps to HandoffStateBlocked!
+		_ = callStore.Create(ctx, &ToolCallRecord{
+			CallID: "c-unsup", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ToolID: "t-sec-ten", ToolVersion: "1.0.0", RuntimeSource: "rt-declared",
+			ReturnOrigin: "/investigate/cases/c-unsup", State: CallStateUnsupported, Version: 1,
+		})
+		if pkg, errEnv := cs.PrepareCrossProductHandoff(ctx, multiOp, "tenant-a", "c-unsup", "investigate"); errEnv != nil || pkg.State != HandoffStateBlocked {
+			t.Fatalf("P2-1: CallStateUnsupported must produce HandoffStateBlocked, got %#v err=%v", pkg, errEnv)
+		}
+	})
+
+	// -------------------------------------------------------------------------
+	// P1-3, P1-4, P1-5, P2-2, P3-1 (UnifiedStudioStore, LibraryCatalogFacade, File stores)
+	// -------------------------------------------------------------------------
+	t.Run("P1-3_P1-5_P2-2_P3-1_UnifiedStoreAndLibraryFacadeHardening", func(t *testing.T) {
+		tmp := t.TempDir()
+		u, err := NewFileUnifiedStudioStore(filepath.Join(tmp, "cat.json"), filepath.Join(tmp, "tool.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// P3-1: ToolToCatalogAsset preserves explicit DisplayName & Description.
+		aProj := ToolToCatalogAsset(&ToolDefinition{
+			ID: "t-disp", TenantID: "tenant-a", Name: "raw-name", DisplayName: "Friendly Tool",
+			Purpose: "short purpose", Description: "Detailed Description", FunctionalState: ToolStateAvailableReference,
+		})
+		if aProj.DisplayName != "Friendly Tool" || aProj.Description != "Detailed Description" {
+			t.Fatalf("P3-1: ToolToCatalogAsset dropped DisplayName/Description: %#v", aProj)
+		}
+
+		// P1-5: UpdateRuntimeAvailability propagates across ALL pinned versions (v1.0.0 AND v2.0.0) in both InMemoryToolStore & FileToolStore!
+		tV1 := &ToolDefinition{
+			ID: "t-ver-rt", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-ver-rt", Purpose: "p",
+			Owner: Owner{OwnerID: "o1", OwnerName: "O1"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version:             VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+			FunctionalState:     ToolStateAvailableReference,
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+			CreatedAt:           now, UpdatedAt: now,
+		}
+		if err := u.ToolStore().RegisterVersion(ctx, tV1); err != nil {
+			t.Fatal(err)
+		}
+		tV2 := tV1.Clone()
+		tV2.Version = VersionInfo{VersionID: "v2", SemVer: "2.0.0", CreatedAt: now.Add(time.Second), IsImmutable: true}
+		if err := u.ToolStore().RegisterVersion(ctx, tV2); err != nil {
+			t.Fatal(err)
+		}
+		// Add a CAP-STD-002 audit record & superseded flag via CatalogStore and verify UpdateRuntimeAvailability does NOT clobber them!
+		catCur, _ := u.CatalogStore().Get(ctx, "tenant-a", "t-ver-rt")
+		_, err = u.CatalogStore().Update(ctx, "tenant-a", "t-ver-rt", catCur.Revision, true, func(a *Asset) error {
+			a.LifecycleState = LifecycleStateSuperseded
+			a.Supersession = Supersession{IsSuperseded: true, SupersededBy: "t-newer"}
+			a.AuditTrail = append(a.AuditTrail, AuditRecord{Action: "assign-owner", Actor: "gov-admin", Timestamp: now})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mark runtime unavailable -> BOTH v1.0.0 and v2.0.0 must become unavailable, AND catalog superseded state + audit preserved!
+		if err := u.ToolStore().UpdateRuntimeAvailability(ctx, "tenant-a", "t-ver-rt", RuntimeAvailabilityStatus{
+			IsAvailable: false, HealthStatus: "unavailable", CheckedAt: now.Add(2 * time.Second), ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gotV1, _ := u.ToolStore().GetByVersion(ctx, "tenant-a", "t-ver-rt", "1.0.0")
+		gotV2, _ := u.ToolStore().GetByVersion(ctx, "tenant-a", "t-ver-rt", "2.0.0")
+		if gotV1.RuntimeAvailability.IsAvailable || gotV2.RuntimeAvailability.IsAvailable {
+			t.Fatalf("P1-5: UpdateRuntimeAvailability failed to propagate to pinned versions: v1=%v v2=%v", gotV1.RuntimeAvailability.IsAvailable, gotV2.RuntimeAvailability.IsAvailable)
+		}
+		gotCat, _ := u.CatalogStore().Get(ctx, "tenant-a", "t-ver-rt")
+		if gotCat.LifecycleState != LifecycleStateSuperseded || !gotCat.Supersession.IsSuperseded || len(gotCat.AuditTrail) == 0 {
+			t.Fatalf("P1-5: catalog superseded state or audit trail was clobbered: %#v", gotCat)
+		}
+
+		// P1-5: Non-tool catalog collision rejected on Put & RegisterVersion, and tool rollback works when mirror fails!
+		_, _ = u.CatalogStore().Create(ctx, &Asset{
+			ID: "wf-lock", TenantID: "tenant-a", Type: AssetKindWorkflow, Name: "wf-lock",
+			LifecycleState: LifecycleStateDraft, Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now},
+			Owner: Owner{OwnerID: "o", OwnerName: "O"},
+		})
+		if err := u.ToolStore().Put(ctx, &ToolDefinition{
+			ID: "wf-lock", TenantID: "tenant-a", Name: "wf-lock", Purpose: "p",
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateDraft,
+		}); !errors.Is(err, ErrAssetAlreadyExists) {
+			t.Fatalf("P1-5: Put non-tool collision must fail ErrAssetAlreadyExists, got %v", err)
+		}
+		if err := u.ToolStore().RegisterVersion(ctx, &ToolDefinition{
+			ID: "wf-lock", TenantID: "tenant-a", Name: "wf-lock", Purpose: "p",
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true}, FunctionalState: ToolStateAvailableReference,
+		}); !errors.Is(err, ErrAssetAlreadyExists) {
+			t.Fatalf("P1-5: RegisterVersion non-tool collision must fail ErrAssetAlreadyExists, got %v", err)
+		}
+		// Force catalog snapshot limit failure during Create -> tool store MUST roll back cleanly (zero divergence)!
+		u.catalog.(*FileCatalogStore).maxSnapshotBytes = 32
+		if err := u.ToolStore().Create(ctx, &ToolDefinition{
+			ID: "t-rollback", TenantID: "tenant-a", Name: "t-rollback", Purpose: "p",
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true}, FunctionalState: ToolStateAvailableReference,
+		}); !errors.Is(err, ErrStudioSnapshotTooLarge) {
+			t.Fatalf("P1-5: expected catalog persist failure, got %v", err)
+		}
+		if leaked, _ := u.ToolStore().Get(ctx, "tenant-a", "t-rollback"); leaked != nil {
+			t.Fatalf("P1-5: failed mirror leaked zombie tool into tool store: %#v", leaked)
+		}
+		u.catalog.(*FileCatalogStore).maxSnapshotBytes = maxStudioSnapshotBytes
+
+		// P1-3: SharedSearchPort MUST NOT be called when auth/tenant/query validation fails!
+		spySearch := &countingSharedSearch{ids: []string{"t-ver-rt"}}
+		fac := NewLibraryCatalogFacade(NewCatalogService(u.CatalogStore()), spySearch).WithClock(func() time.Time { return now })
+		noPerm := NewAuthContext("np", "tenant-a", []string{"tenant-a"}).WithEnvironment("env-prod", "env-prod")
+		otherTenant := NewAuthContext("other", "tenant-b", []string{"tenant-b"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+		validReader := NewAuthContext("ok-r", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+		_, _ = fac.DiscoverLibraryAssets(ctx, noPerm, LibraryCatalogQuery{TenantRef: "tenant-a", Query: "edr"})
+		_, _ = fac.DiscoverLibraryAssets(ctx, otherTenant, LibraryCatalogQuery{TenantRef: "tenant-a", Query: "edr"})
+		_, _ = fac.DiscoverLibraryAssets(ctx, validReader, LibraryCatalogQuery{TenantRef: "tenant-a", Query: rawTok})
+		if spySearch.calls != 0 {
+			t.Fatalf("P1-3: SharedSearchPort invoked %d times before auth/query checks!", spySearch.calls)
+		}
+
+		// P2-2: Snapshot conflict (latest vs versions) & FileToolCallStore corrupt env/version/invariant/return_origin + ctx.Err()!
+		conflictCat := filepath.Join(tmp, "conflict-cat.json")
+		_ = os.WriteFile(conflictCat, []byte(`{"schema_version":1,"assets":[{"id":"a1","tenant_id":"t1","type":"skill","name":"n1","version":{"semver":"1.0.0"}}],"versions":[{"id":"a1","tenant_id":"t1","type":"skill","name":"n2-different","version":{"semver":"1.0.0"}}]}`), 0o600)
+		if _, err := NewFileCatalogStore(conflictCat); !errors.Is(err, ErrStudioCorruptSnapshot) {
+			t.Fatalf("P2-2: conflicting catalog latest vs versions must fail closed: %v", err)
+		}
+		conflictTool := filepath.Join(tmp, "conflict-tool.json")
+		_ = os.WriteFile(conflictTool, []byte(`{"schema_version":1,"tools":[{"id":"tl1","tenant_id":"t1","name":"n1","version":{"semver":"1.0.0"}}],"versions":[{"id":"tl1","tenant_id":"t1","name":"n2-diff","version":{"semver":"1.0.0"}}]}`), 0o600)
+		if _, err := NewFileToolStore(conflictTool); !errors.Is(err, ErrStudioCorruptSnapshot) {
+			t.Fatalf("P2-2: conflicting tool latest vs versions must fail closed: %v", err)
+		}
+		for name, body := range map[string]string{
+			"bad-env.json":  `{"schema_version":1,"calls":[{"call_id":"c1","tenant_id":"t1","environment_id":"*","tool_id":"tl1","tool_version":"1.0.0","runtime_source":"rt","return_origin":"/studio/x","state":"ready","version":1}]}`,
+			"bad-ver0.json": `{"schema_version":1,"calls":[{"call_id":"c1","tenant_id":"t1","tool_id":"tl1","tool_version":"1.0.0","runtime_source":"rt","return_origin":"/studio/x","state":"ready","version":0}]}`,
+			"bad-orig.json": `{"schema_version":1,"calls":[{"call_id":"c1","tenant_id":"t1","tool_id":"tl1","tool_version":"1.0.0","runtime_source":"rt","return_origin":"https://evil.test","state":"ready","version":1}]}`,
+			"bad-inv.json":  `{"schema_version":1,"calls":[{"call_id":"c1","tenant_id":"t1","tool_id":"tl1","tool_version":"1.0.0","runtime_source":"rt","return_origin":"/studio/x","state":"ready","version":1,"is_automation_run":true}]}`,
+		} {
+			p := filepath.Join(tmp, name)
+			_ = os.WriteFile(p, []byte(body), 0o600)
+			if _, err := NewFileToolCallStore(p); !errors.Is(err, ErrStudioCorruptSnapshot) {
+				t.Fatalf("P2-2: corrupt tool call snapshot %s must fail closed: %v", name, err)
+			}
+		}
+		if _, err := u.catalog.Get(canceledCtx, "tenant-a", "t-ver-rt"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P2-2: FileCatalogStore must honor canceled ctx: %v", err)
+		}
+		if _, err := u.tools.Get(canceledCtx, "tenant-a", "t-ver-rt"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("P2-2: FileToolStore must honor canceled ctx: %v", err)
+		}
+	})
+
+	// -------------------------------------------------------------------------
+	// P1-6 & P3-1 (EligibilityService): Expired Govern ExpiresAt, Govern Ref mismatch,
+	// fail-closed OPEN-013 when nil, zero/future RuntimeAvailability timestamps,
+	// ProviderRefs validation, strict dependency state allowlist, invalid FunctionalState,
+	// rejected GovernAuthorityRef logged in EligibilityAuditRecord!
+	// -------------------------------------------------------------------------
+	t.Run("P1-6_P3-1_EligibilityFailClosedAndAuditProvenance", func(t *testing.T) {
+		depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
+		secretSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).WithClock(func() time.Time { return now })
+		boundarySvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+		ts := NewInMemoryToolStore()
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-c2-unwired", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-c2", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
+			ActionClass: ActionClass2Preparation, RiskClassification: RiskClassificationMedium,
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		})
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-gov", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-gov", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
+			ActionClass: ActionClass3Effect, RiskClassification: RiskClassificationHigh,
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		})
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-zero-exp", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-zero-exp", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
+			ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now},
+		})
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-future-rt", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-future-rt", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
+			ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now.Add(10 * time.Minute), ExpiresAt: now.Add(time.Hour)},
+		})
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-bad-state", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-bad-state", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolFunctionalState("bogus-state"),
+			ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		})
+		_ = ts.Put(ctx, &ToolDefinition{
+			ID: "t-prov-unreg", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t-prov-unreg", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
+			ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+			ProviderRefs:        []ProviderReference{{ProviderID: "prov-missing", ProviderType: "provider"}},
+			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		})
+
+		op := NewAuthContext("op", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolSensitiveInvoke).WithEnvironment("env-prod", "env-prod")
+		// 1. Fail-closed OPEN-013 when s.open013 == nil!
+		eligUnwired := NewEligibilityService(ts, boundarySvc).WithClock(func() time.Time { return now })
+		if r, errEnv := eligUnwired.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: " tenant-a ", EnvironmentID: "env-prod", ToolID: "t-c2-unwired", ToolVersion: "1.0.0"}); errEnv != nil || r.State != EligibilityStateGovernanceRequired || r.RequiredExternalAuthority != "OPEN-013-Class2-Policy" {
+			t.Fatalf("P1-6: unwired OPEN-013 must fail closed governance-required: %#v err=%v", r, errEnv)
+		}
+		// 2. Expired Govern ExpiresAt & mismatched AuthorityRef -> governance-required AND rejected GovernAuthorityRef logged in audit (P3-1)!
+		eligExpGov := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+			WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-expired", ExpiresAt: now.Add(-1 * time.Second)}})
+		if r, _ := eligExpGov.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-gov", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-expired"}); r.State != EligibilityStateGovernanceRequired {
+			t.Fatalf("P1-6: expired Govern ExpiresAt must fail governance-required: %#v", r)
+		}
+		auds, _ := eligExpGov.ListEligibilityAudit(ctx, op, " tenant-a ", "t-gov")
+		if len(auds) == 0 || auds[0].GovernAuthorityRef != "dec-expired" {
+			t.Fatalf("P3-1: rejected GovernAuthorityRef must be preserved in audit: %#v", auds)
+		}
+		eligMismatchGov := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+			WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-other", ExpiresAt: now.Add(time.Hour)}})
+		if r, _ := eligMismatchGov.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-gov", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-requested"}); r.State != EligibilityStateGovernanceRequired {
+			t.Fatalf("P1-6: mismatched Govern AuthorityRef must fail governance-required: %#v", r)
+		}
+		// 3. Zero ExpiresAt, future CheckedAt, bogus FunctionalState, unregistered ProviderRefs!
+		if r, _ := eligUnwired.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-zero-exp", ToolVersion: "1.0.0"}); r.State != EligibilityStateRuntimeUnavailable {
+			t.Fatalf("P1-6: zero runtime ExpiresAt must fail runtime-unavailable: %#v", r)
+		}
+		if r, _ := eligUnwired.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-future-rt", ToolVersion: "1.0.0"}); r.State != EligibilityStateRuntimeUnavailable {
+			t.Fatalf("P1-6: future CheckedAt must fail runtime-unavailable: %#v", r)
+		}
+		if r, _ := eligUnwired.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-bad-state", ToolVersion: "1.0.0"}); r.State != EligibilityStateIncompatible {
+			t.Fatalf("P1-6: invalid FunctionalState must fail incompatible: %#v", r)
+		}
+		if r, _ := eligUnwired.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-prov-unreg", ToolVersion: "1.0.0"}); r.State != EligibilityStateRuntimeUnavailable {
+			t.Fatalf("P1-6: unregistered ProviderRef must fail runtime-unavailable: %#v", r)
+		}
+	})
 }

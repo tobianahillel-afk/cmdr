@@ -281,6 +281,7 @@ func (s *EligibilityService) EvaluateEligibility(
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
+	tenantID := strings.TrimSpace(req.TenantRef)
 	if !auth.HasPermission(PermStudioLibraryRead) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read is required to evaluate tool eligibility", corr, 403, false)
 	}
@@ -301,16 +302,16 @@ func (s *EligibilityService) EvaluateEligibility(
 		return nil, NewError(ErrorCodeInvalidInput, "invalid govern_authority_ref", corr, 400, false)
 	}
 
-	tool, err := s.resolveToolByPinnedVersion(ctx, req.TenantRef, req.ToolID, pinnedVer)
+	tool, err := s.resolveToolByPinnedVersion(ctx, tenantID, req.ToolID, pinnedVer)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "failed to load tool contract", corr, 500, true)
 	}
 	if tool == nil {
-		return nil, NewAssetNotFoundError(req.ToolID, req.TenantRef, corr)
+		return nil, NewAssetNotFoundError(req.ToolID, tenantID, corr)
 	}
 	if tool.EnvironmentID != "" {
 		if !EnvironmentVisibleToCaller(auth, tool.EnvironmentID) {
-			return nil, NewAssetNotFoundError(req.ToolID, req.TenantRef, corr)
+			return nil, NewAssetNotFoundError(req.ToolID, tenantID, corr)
 		}
 		if req.EnvironmentID != "" && strings.TrimSpace(req.EnvironmentID) != tool.EnvironmentID {
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment does not match tool environment", corr, 403, false)
@@ -361,6 +362,10 @@ func (s *EligibilityService) EvaluateEligibility(
 		if reason != "" {
 			res.BlockingReasons = append(res.BlockingReasons, reason)
 		}
+		auditGovRef := res.VerifiedGovernAuthorityRef
+		if auditGovRef == "" {
+			auditGovRef = govRef // Preserve requested (including rejected) authority ref in audit provenance (CAP-STD-007 §20, P3-1).
+		}
 		s.appendAudit(EligibilityAuditRecord{
 			EventID:            s.nextID("aud-std007"),
 			AssessmentID:       res.AssessmentID,
@@ -373,7 +378,7 @@ func (s *EligibilityService) EvaluateEligibility(
 			State:              res.State,
 			ActionClass:        res.ActionClass,
 			RiskClassification: res.RiskClassification,
-			GovernAuthorityRef: res.VerifiedGovernAuthorityRef,
+			GovernAuthorityRef: auditGovRef,
 			RuntimeFreshness:   res.RuntimeFreshnessState,
 			Reason:             reason,
 			Timestamp:          now,
@@ -398,9 +403,12 @@ func (s *EligibilityService) EvaluateEligibility(
 		return finalize(EligibilityStatePermissionBlocked, "caller lacks required tool invocation permission(s)")
 	}
 
-	// 3. Tool contract lifecycle & anti-agent compatibility checks.
+	// 3. Tool contract lifecycle & anti-agent compatibility checks (P1-6 strict state validation).
 	if issues := validateToolContractBoundary(tool.Boundary); len(issues) > 0 {
 		return finalize(EligibilityStateIncompatible, "tool violates REQ-AI-002 anti-agent structural boundary")
+	}
+	if !tool.FunctionalState.IsValid() {
+		return finalize(EligibilityStateIncompatible, fmt.Sprintf("tool functional state %q is invalid", tool.FunctionalState))
 	}
 	switch tool.FunctionalState {
 	case ToolStateDisabled, ToolStateSuperseded:
@@ -411,7 +419,7 @@ func (s *EligibilityService) EvaluateEligibility(
 		}
 	}
 
-	// 4. Governance authority checks (Class 3/4 or High/Critical -> Govern Decision/Approval; Class 2 -> OPEN-013).
+	// 4. Governance authority checks (Class 3/4 or High/Critical -> Govern Decision/Approval; Class 2 -> fail-closed OPEN-013, P1-6).
 	if needsGovern {
 		res.RequiredExternalAuthority = "Govern"
 		if govRef == "" || s.govern == nil {
@@ -427,11 +435,18 @@ func (s *EligibilityService) EvaluateEligibility(
 			RiskClass:        tool.RiskClassification,
 			ActorPrincipalID: auth.PrincipalID,
 		})
-		if govErr != nil || !govRes.Valid || govRes.Expired || govRes.Revoked {
-			return finalize(EligibilityStateGovernanceRequired, "external Govern authority reference is missing, expired, revoked, or invalid")
+		govExpiredByClock := !govRes.ExpiresAt.IsZero() && !now.Before(govRes.ExpiresAt)
+		govRefMismatch := govRes.AuthorityRef != "" && strings.TrimSpace(govRes.AuthorityRef) != govRef
+		if govErr != nil || !govRes.Valid || govRes.Expired || govRes.Revoked || govExpiredByClock || govRefMismatch {
+			return finalize(EligibilityStateGovernanceRequired, "external Govern authority reference is missing, expired, revoked, mismatched, or invalid")
 		}
 		res.VerifiedGovernAuthorityRef = govRef
-	} else if tool.ActionClass == ActionClass2Preparation && s.open013 != nil {
+	} else if tool.ActionClass == ActionClass2Preparation {
+		// Fail closed on Class 2 operational mutations when OPEN-013 policy port is unwired (P1-6).
+		if s.open013 == nil {
+			res.RequiredExternalAuthority = "OPEN-013-Class2-Policy"
+			return finalize(EligibilityStateGovernanceRequired, "OPEN-013 Class 2 authority policy port is unwired; Class 2 invocation fails closed")
+		}
 		allowed, msg, pErr := s.open013.CheckClass2Authority(ctx, Open013PolicyRequest{
 			TenantID:         tool.TenantID,
 			EnvironmentID:    effectiveEnv,
@@ -450,46 +465,77 @@ func (s *EligibilityService) EvaluateEligibility(
 		}
 	}
 
-	// 5. Real CAP-STD-015 dependency compatibility & authorization verification (when wired).
+	// 5. Real CAP-STD-015 dependency compatibility & authorization verification across BOTH Dependencies and ProviderRefs (strict allowlist, P1-6).
 	if s.boundaries != nil {
+		type depCheckTarget struct {
+			refID    string
+			kind     StudioDependencyKind
+			optional bool
+		}
+		targets := make([]depCheckTarget, 0, len(tool.Dependencies)+len(tool.ProviderRefs))
+		seen := make(map[string]bool)
 		for _, dep := range tool.Dependencies {
 			studioKind := mapToolDepKindToStudioKind(dep.Kind)
-			if studioKind == "" {
+			refID := strings.TrimSpace(dep.RefID)
+			if studioKind == "" || refID == "" {
 				continue
 			}
+			key := string(studioKind) + ":" + refID
+			if !seen[key] {
+				seen[key] = true
+				targets = append(targets, depCheckTarget{refID: refID, kind: studioKind, optional: dep.IsOptional})
+			}
+		}
+		for _, pr := range tool.ProviderRefs {
+			studioKind := mapToolDepKindToStudioKind(pr.ProviderType)
+			refID := strings.TrimSpace(pr.ProviderID)
+			if studioKind == "" || refID == "" {
+				continue
+			}
+			key := string(studioKind) + ":" + refID
+			if !seen[key] {
+				seen[key] = true
+				targets = append(targets, depCheckTarget{refID: refID, kind: studioKind, optional: false})
+			}
+		}
+		for _, tgt := range targets {
 			depRes, depErr := s.boundaries.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
 				TenantRef:       tool.TenantID,
 				EnvironmentID:   effectiveEnv,
-				RefID:           dep.RefID,
-				Kind:            studioKind,
+				RefID:           tgt.refID,
+				Kind:            tgt.kind,
 				TargetAssetKind: AssetKindTool,
 				CorrelationID:   corr,
 			})
 			if depErr != nil {
 				return finalize(EligibilityStateRuntimeUnavailable, "failed to assess Settings dependency boundary")
 			}
+			// Strict allowlist: ONLY available or degraded may proceed (P1-6).
+			if depRes.State == StudioDepStateAvailable || depRes.State == StudioDepStateDegraded {
+				continue
+			}
 			switch depRes.State {
 			case StudioDepStateUnauthorized:
-				return finalize(EligibilityStatePermissionBlocked, fmt.Sprintf("dependency %q is unauthorized for Studio consumption", dep.RefID))
+				return finalize(EligibilityStatePermissionBlocked, fmt.Sprintf("dependency %q is unauthorized for Studio consumption", tgt.refID))
 			case StudioDepStateIncompatible:
-				return finalize(EligibilityStateIncompatible, fmt.Sprintf("dependency %q is incompatible with tool %q", dep.RefID, tool.ID))
-			case StudioDepStateUnavailable, StudioDepStateStale:
-				if !dep.IsOptional {
+				return finalize(EligibilityStateIncompatible, fmt.Sprintf("dependency %q is incompatible with tool %q", tgt.refID, tool.ID))
+			default:
+				if !tgt.optional {
 					res.RuntimeFreshnessState = string(depRes.State)
-					return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("required dependency %q is %s", dep.RefID, depRes.State))
+					return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("required dependency %q is %s", tgt.refID, depRes.State))
 				}
 			}
 		}
 	}
 
-	// 6. Runtime availability & freshness check (CAP-STD-007 §8, §22, §25).
+	// 6. Runtime availability & freshness check: require non-zero CheckedAt, non-future CheckedAt, and non-zero unexpired ExpiresAt (P1-6).
 	rt := tool.RuntimeAvailability
 	if !rt.IsAvailable || strings.ToLower(strings.TrimSpace(rt.HealthStatus)) != "available" {
 		return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("tool runtime is %q (not available)", res.RuntimeFreshnessState))
 	}
-	if rt.CheckedAt.IsZero() || (!rt.ExpiresAt.IsZero() && !now.Before(rt.ExpiresAt)) {
+	if rt.CheckedAt.IsZero() || rt.CheckedAt.After(now.Add(maxRuntimeHealthFutureSkew)) || rt.ExpiresAt.IsZero() || !now.Before(rt.ExpiresAt) {
 		res.RuntimeFreshnessState = "stale"
-		return finalize(EligibilityStateRuntimeUnavailable, "tool runtime availability evidence is stale or expired")
+		return finalize(EligibilityStateRuntimeUnavailable, "tool runtime availability evidence is missing expiry, future-dated, or stale")
 	}
 
 	return finalize(EligibilityStateEligible, "")
@@ -497,9 +543,9 @@ func (s *EligibilityService) EvaluateEligibility(
 
 func mapToolDepKindToStudioKind(kind string) StudioDependencyKind {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "provider":
+	case "provider", "model-provider":
 		return StudioDepKindProvider
-	case "runtime":
+	case "runtime", "runtime-host":
 		return StudioDepKindRuntime
 	case "integration":
 		return StudioDepKindIntegration
@@ -520,6 +566,7 @@ func (s *EligibilityService) ListEligibilityAudit(
 	if errEnv := ValidateTenantScope(auth, tenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
+	tenantID := strings.TrimSpace(tenantRef)
 	if !auth.HasPermission(PermStudioLibraryRead) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read is required", corr, 403, false)
 	}
@@ -527,7 +574,7 @@ func (s *EligibilityService) ListEligibilityAudit(
 	defer s.mu.RUnlock()
 	out := make([]EligibilityAuditRecord, 0)
 	for _, rec := range s.audit {
-		if rec.TenantID != tenantRef {
+		if rec.TenantID != tenantID {
 			continue
 		}
 		if toolID != "" && rec.ToolID != toolID {
