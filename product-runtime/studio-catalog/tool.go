@@ -5,7 +5,9 @@
 package studiocatalog
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -1818,59 +1820,60 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 	return updated, nil
 }
 
-func summarizeToolParams(params []Parameter) string {
+func sanitizeParametersForAudit(params []Parameter) []Parameter {
 	if len(params) == 0 {
-		return "[]"
+		return nil
 	}
-	parts := make([]string, 0, len(params))
-	for _, p := range params {
-		parts = append(parts, fmt.Sprintf("%s:%s(req=%t)", p.Name, p.Type, p.Required))
+	san := newOutputSanitizer(nil, nil, false, nil)
+	out := make([]Parameter, len(params))
+	for i, p := range params {
+		cp := p
+		cp.Name = scrubAuditText(p.Name)
+		cp.Type = scrubAuditText(p.Type)
+		cp.Description = scrubAuditText(p.Description)
+		if p.DefaultValue != nil {
+			if looksLikeSensitiveParamName(p.Name) {
+				cp.DefaultValue = "[REDACTED]"
+			} else {
+				cp.DefaultValue = san.sanitizeAny(deepCopyValue(p.DefaultValue), 0)
+			}
+		}
+		out[i] = cp
 	}
-	return "[" + strings.Join(parts, ",") + "]"
+	return out
 }
 
-func summarizeToolOps(ops []ToolOperation) string {
+func sanitizeOperationsForAudit(ops []ToolOperation) []ToolOperation {
 	if len(ops) == 0 {
-		return "[]"
+		return nil
 	}
-	parts := make([]string, 0, len(ops))
-	for _, op := range ops {
-		parts = append(parts, fmt.Sprintf("%s:%s(idem=%t,se=%t)", op.OperationID, op.Name, op.IsIdempotent, op.SideEffectContext.HasSideEffects))
+	out := make([]ToolOperation, len(ops))
+	for i, op := range ops {
+		cp := op
+		cp.OperationID = scrubAuditText(op.OperationID)
+		cp.Name = scrubAuditText(op.Name)
+		cp.Description = scrubAuditText(op.Description)
+		cp.Parameters = sanitizeParametersForAudit(op.Parameters)
+		cp.OutputParameters = sanitizeParametersForAudit(op.OutputParameters)
+		cp.SideEffectContext.MutationScope = scrubAuditText(op.SideEffectContext.MutationScope)
+		cp.SideEffectContext.Description = scrubAuditText(op.SideEffectContext.Description)
+		out[i] = cp
 	}
-	return "[" + strings.Join(parts, ",") + "]"
+	return out
 }
 
-func summarizeToolDeps(deps []Dependency) string {
-	if len(deps) == 0 {
+func marshalAuditSlice(v any) string {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || (rv.Kind() == reflect.Slice && rv.Len() == 0) {
 		return "[]"
 	}
-	parts := make([]string, 0, len(deps))
-	for _, d := range deps {
-		parts = append(parts, fmt.Sprintf("%s:%s", d.Kind, d.RefID))
-	}
-	return "[" + strings.Join(parts, ",") + "]"
-}
-
-func summarizeToolProviders(refs []ProviderReference) string {
-	if len(refs) == 0 {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return "[]"
 	}
-	parts := make([]string, 0, len(refs))
-	for _, r := range refs {
-		parts = append(parts, fmt.Sprintf("%s:%s(%s)", r.ProviderType, r.ProviderID, r.Availability.HealthStatus))
-	}
-	return "[" + strings.Join(parts, ",") + "]"
-}
-
-func summarizeToolConsumers(consumers []Consumer) string {
-	if len(consumers) == 0 {
-		return "[]"
-	}
-	parts := make([]string, 0, len(consumers))
-	for _, c := range consumers {
-		parts = append(parts, fmt.Sprintf("%s:%s", c.ConsumerType, c.ConsumerRef))
-	}
-	return "[" + strings.Join(parts, ",") + "]"
+	return scrubAuditText(strings.TrimSpace(buf.String()))
 }
 
 func equalSliceIgnoreNil[T any](a, b []T) bool {
@@ -1880,8 +1883,9 @@ func equalSliceIgnoreNil[T any](a, b []T) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-// buildDraftToolAuditDiff computes exact pre-mutation vs post-mutation diffs across all mutable
-// ToolDefinition contract fields, recording only fields that actually changed (AUDIT-D).
+// buildDraftToolAuditDiff computes exact, lossless pre-mutation vs post-mutation diffs across all
+// mutable ToolDefinition contract fields (including nested parameter defaults/descriptions,
+// dependency constraints, and operation details), recording only fields that actually changed (AUDIT-D).
 func buildDraftToolAuditDiff(before, after *ToolDefinition) (string, string) {
 	if before == nil || after == nil {
 		return "", ""
@@ -1902,8 +1906,8 @@ func buildDraftToolAuditDiff(before, after *ToolDefinition) (string, string) {
 	addStr("description", before.Description, after.Description)
 	addStr("purpose", before.Purpose, after.Purpose)
 	if before.Owner != after.Owner {
-		oldParts = append(oldParts, fmt.Sprintf("owner=%s(%s:%s)", scrubAuditText(before.Owner.OwnerID), scrubAuditText(before.Owner.OwnerType), scrubAuditText(before.Owner.OwnerName)))
-		newParts = append(newParts, fmt.Sprintf("owner=%s(%s:%s)", scrubAuditText(after.Owner.OwnerID), scrubAuditText(after.Owner.OwnerType), scrubAuditText(after.Owner.OwnerName)))
+		oldParts = append(oldParts, fmt.Sprintf("owner=%s(%s:%s/%s)", scrubAuditText(before.Owner.OwnerID), scrubAuditText(before.Owner.OwnerType), scrubAuditText(before.Owner.OwnerName), scrubAuditText(before.Owner.DisplayName)))
+		newParts = append(newParts, fmt.Sprintf("owner=%s(%s:%s/%s)", scrubAuditText(after.Owner.OwnerID), scrubAuditText(after.Owner.OwnerType), scrubAuditText(after.Owner.OwnerName), scrubAuditText(after.Owner.DisplayName)))
 	}
 	addStr("execution_nature", string(before.ExecutionNature), string(after.ExecutionNature))
 	if before.Boundary != after.Boundary {
@@ -1924,28 +1928,28 @@ func buildDraftToolAuditDiff(before, after *ToolDefinition) (string, string) {
 		newParts = append(newParts, fmt.Sprintf("supported_operations=[%s]", scrubAuditText(strings.Join(after.SupportedOperations, ","))))
 	}
 	if !equalSliceIgnoreNil(before.Operations, after.Operations) {
-		oldParts = append(oldParts, fmt.Sprintf("operations=%s", scrubAuditText(summarizeToolOps(before.Operations))))
-		newParts = append(newParts, fmt.Sprintf("operations=%s", scrubAuditText(summarizeToolOps(after.Operations))))
+		oldParts = append(oldParts, fmt.Sprintf("operations=%s", marshalAuditSlice(sanitizeOperationsForAudit(before.Operations))))
+		newParts = append(newParts, fmt.Sprintf("operations=%s", marshalAuditSlice(sanitizeOperationsForAudit(after.Operations))))
 	}
 	if !equalSliceIgnoreNil(before.Parameters, after.Parameters) {
-		oldParts = append(oldParts, fmt.Sprintf("parameters=%s", scrubAuditText(summarizeToolParams(before.Parameters))))
-		newParts = append(newParts, fmt.Sprintf("parameters=%s", scrubAuditText(summarizeToolParams(after.Parameters))))
+		oldParts = append(oldParts, fmt.Sprintf("parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(before.Parameters))))
+		newParts = append(newParts, fmt.Sprintf("parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(after.Parameters))))
 	}
 	if !equalSliceIgnoreNil(before.OutputParameters, after.OutputParameters) {
-		oldParts = append(oldParts, fmt.Sprintf("output_parameters=%s", scrubAuditText(summarizeToolParams(before.OutputParameters))))
-		newParts = append(newParts, fmt.Sprintf("output_parameters=%s", scrubAuditText(summarizeToolParams(after.OutputParameters))))
+		oldParts = append(oldParts, fmt.Sprintf("output_parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(before.OutputParameters))))
+		newParts = append(newParts, fmt.Sprintf("output_parameters=%s", marshalAuditSlice(sanitizeParametersForAudit(after.OutputParameters))))
 	}
 	if !equalSliceIgnoreNil(before.Dependencies, after.Dependencies) {
-		oldParts = append(oldParts, fmt.Sprintf("dependencies=%s", scrubAuditText(summarizeToolDeps(before.Dependencies))))
-		newParts = append(newParts, fmt.Sprintf("dependencies=%s", scrubAuditText(summarizeToolDeps(after.Dependencies))))
+		oldParts = append(oldParts, fmt.Sprintf("dependencies=%s", marshalAuditSlice(before.Dependencies)))
+		newParts = append(newParts, fmt.Sprintf("dependencies=%s", marshalAuditSlice(after.Dependencies)))
 	}
 	if !equalSliceIgnoreNil(before.ProviderRefs, after.ProviderRefs) {
-		oldParts = append(oldParts, fmt.Sprintf("provider_refs=%s", scrubAuditText(summarizeToolProviders(before.ProviderRefs))))
-		newParts = append(newParts, fmt.Sprintf("provider_refs=%s", scrubAuditText(summarizeToolProviders(after.ProviderRefs))))
+		oldParts = append(oldParts, fmt.Sprintf("provider_refs=%s", marshalAuditSlice(before.ProviderRefs)))
+		newParts = append(newParts, fmt.Sprintf("provider_refs=%s", marshalAuditSlice(after.ProviderRefs)))
 	}
 	if !equalSliceIgnoreNil(before.Consumers, after.Consumers) {
-		oldParts = append(oldParts, fmt.Sprintf("consumers=%s", scrubAuditText(summarizeToolConsumers(before.Consumers))))
-		newParts = append(newParts, fmt.Sprintf("consumers=%s", scrubAuditText(summarizeToolConsumers(after.Consumers))))
+		oldParts = append(oldParts, fmt.Sprintf("consumers=%s", marshalAuditSlice(before.Consumers)))
+		newParts = append(newParts, fmt.Sprintf("consumers=%s", marshalAuditSlice(after.Consumers)))
 	}
 	if !equalStringSlicesIgnoreNil(before.Limitations, after.Limitations) {
 		oldParts = append(oldParts, fmt.Sprintf("limitations=[%s]", scrubAuditText(strings.Join(before.Limitations, ","))))

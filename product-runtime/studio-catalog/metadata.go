@@ -14,7 +14,7 @@ import (
 
 const auditRedactedSentinel = "__CMDR_REDACTED__"
 
-var auditSecretKVPattern = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?header|authorization))(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)`)
+var auditSecretKVPattern = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?header|authorization))(["']?\s*[:=]\s*)(\[REDACTED\]|"[^"]*"|'[^']*'|[^\s,;}\]]+)`)
 
 // scrubAuditText redacts inline secret-like tokens/credentials (auth headers, Bearer/Basic,
 // credential URLs, JWTs, known API/cloud prefixes, quoted/unquoted/prefixed KV pairs including

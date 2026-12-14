@@ -590,6 +590,9 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 			if !strings.Contains(out, "[REDACTED]") || strings.Contains(out, "[REDACTED]]") {
 				t.Errorf("scrubAuditText(%s) produced malformed redaction marker: %q", tc.name, out)
 			}
+			if again := scrubAuditText(out); again != out {
+				t.Errorf("scrubAuditText(%s) is not idempotent: first=%q second=%q", tc.name, out, again)
+			}
 		}
 
 		// Whitespace/control-injected CorrelationID and PrincipalID must be scrubbed in AuditRecords.
@@ -773,16 +776,78 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 				t.Errorf("OldMetadata missing %q: %q", wantOld, aEsc.OldMetadata)
 			}
 		}
-		for _, wantNew := range []string{"action_class=4", "execution_nature=ai-capable", "owner=owner-sec", "side_effects={has=true", "supported_operations=[read,isolate]", "operations=[op-1:isolate", "parameters=[host_id:string(req=true)]", "output_parameters=[status:string(req=true)]", "dependencies=[secret_reference:sec-1]", "provider_refs=[runtime-host:edr-host", "consumers=[workflow:wf-ir]", "limitations=[single-host-only]"} {
+		for _, wantNew := range []string{"action_class=4", "execution_nature=ai-capable", "owner=owner-sec", "side_effects={has=true", "supported_operations=[read,isolate]", `"operation_id":"op-1"`, `"name":"host_id"`, `"name":"status"`, `"ref_id":"sec-1"`, `"provider_id":"edr-host"`, `"consumer_ref":"wf-ir"`, "limitations=[single-host-only]"} {
 			if !strings.Contains(aEsc.NewMetadata, wantNew) {
 				t.Errorf("NewMetadata missing %q: %q", wantNew, aEsc.NewMetadata)
 			}
 		}
-		if strings.Contains(aEsc.NewMetadata, "secret999") {
-			t.Fatalf("UpdateDraftTool audit leaked secret in NewMetadata: %q", aEsc.NewMetadata)
+		if strings.Contains(aEsc.NewMetadata, "secret999") || strings.Contains(aEsc.NewMetadata, "[REDACTED]]") {
+			t.Fatalf("UpdateDraftTool audit leaked secret or malformed marker in NewMetadata: %q", aEsc.NewMetadata)
 		}
 		if strings.Contains(aEsc.NewMetadata, "name=") {
 			t.Fatalf("unchanged field 'name' should not appear in diff: %q", aEsc.NewMetadata)
+		}
+
+		// Codex P2: Nested-only contract edits (Parameter DefaultValue/Description, sensitive DefaultValue,
+		// Dependency VersionConstraint, Operation nested Parameters & SideEffectContext, ProviderRefs Freshness)
+		// MUST yield distinct OldMetadata != NewMetadata with exact scrubbed values (never lossy identical summaries).
+		nested1, err := svc.UpdateDraftTool(ctx, &authorAuth, &UpdateDraftToolRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-diff",
+			Parameters: []Parameter{
+				{Name: "host_id", Type: "string", Required: true, Description: "Original target host", DefaultValue: "host-a"},
+				{Name: "api_token", Type: "string", Required: false, Description: "Opaque token", DefaultValue: "opaque_tok_v1_secret"},
+			},
+			Dependencies: []Dependency{{Kind: "tool", RefID: "dep-core", VersionConstraint: ">=1.0.0"}},
+			Operations: []ToolOperation{{
+				OperationID:       "op-1",
+				Name:              "isolate",
+				Description:       "Isolate v1",
+				Parameters:        []Parameter{{Name: "timeout", Type: "int", Description: "old timeout", DefaultValue: 30}},
+				SideEffectContext: SideEffectContext{HasSideEffects: true, MutationScope: "local-session", Description: "scope v1"},
+			}},
+			ProviderRefs: []ProviderReference{{ProviderID: "edr-host", ProviderType: "runtime-host", Freshness: "5m"}},
+		})
+		if err != nil {
+			t.Fatalf("UpdateDraftTool nested1 failed: %v", err)
+		}
+		nested2, err := svc.UpdateDraftTool(ctx, &authorAuth, &UpdateDraftToolRequest{
+			TenantRef: "tenant-alpha", ToolID: "tool-diff",
+			Parameters: []Parameter{
+				{Name: "host_id", Type: "string", Required: true, Description: "Updated host desc with passwd=nestsec1", DefaultValue: "host-b"},
+				{Name: "api_token", Type: "string", Required: false, Description: "Opaque token", DefaultValue: "opaque_tok_v2_secret"},
+			},
+			Dependencies: []Dependency{{Kind: "tool", RefID: "dep-core", VersionConstraint: ">=2.0.0"}},
+			Operations: []ToolOperation{{
+				OperationID:       "op-1",
+				Name:              "isolate",
+				Description:       "Isolate v2",
+				Parameters:        []Parameter{{Name: "timeout", Type: "int", Description: "new timeout", DefaultValue: 60}},
+				SideEffectContext: SideEffectContext{HasSideEffects: true, MutationScope: "remote-target", Description: "scope v2 password=opsec2"},
+			}},
+			ProviderRefs: []ProviderReference{{ProviderID: "edr-host", ProviderType: "runtime-host", Freshness: "1m"}},
+		})
+		if err != nil {
+			t.Fatalf("UpdateDraftTool nested2 failed: %v", err)
+		}
+		_ = nested1
+		aNested := nested2.AuditTrail[len(nested2.AuditTrail)-1]
+		if aNested.OldMetadata == aNested.NewMetadata {
+			t.Fatalf("Codex P2 regression: nested contract edits produced identical OldMetadata and NewMetadata: %q", aNested.OldMetadata)
+		}
+		for _, wantOld := range []string{"Original target host", "host-a", ">=1.0.0", "old timeout", "local-session", "scope v1", `"freshness":"5m"`} {
+			if !strings.Contains(aNested.OldMetadata, wantOld) {
+				t.Errorf("nested OldMetadata missing %q: %q", wantOld, aNested.OldMetadata)
+			}
+		}
+		for _, wantNew := range []string{"Updated host desc", "host-b", ">=2.0.0", "new timeout", "remote-target", "scope v2", `"freshness":"1m"`} {
+			if !strings.Contains(aNested.NewMetadata, wantNew) {
+				t.Errorf("nested NewMetadata missing %q: %q", wantNew, aNested.NewMetadata)
+			}
+		}
+		for _, leaked := range []string{"opaque_tok_v1_secret", "opaque_tok_v2_secret", "nestsec1", "opsec2", "[REDACTED]]"} {
+			if strings.Contains(aNested.OldMetadata, leaked) || strings.Contains(aNested.NewMetadata, leaked) {
+				t.Fatalf("nested audit diff leaked %q: old=%q new=%q", leaked, aNested.OldMetadata, aNested.NewMetadata)
+			}
 		}
 	})
 }
