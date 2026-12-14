@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for Phase 2 PR #254 (CAP-SET-009 Platform Settings Secret Reference administration + CAP-STD-015 Studio Provider/Runtime/Integration/Secret Reference boundaries + real Settings port wiring across 14 implemented boundaries); anchored at main c8832958 (PR #253).",
+  "reason": "Measured runtime security evidence for Phase 2 PR #254 (CAP-SET-009 Platform Settings Secret Reference administration + CAP-STD-015 Studio Provider/Runtime/Integration/Secret Reference boundaries + real Settings port wiring + L2 Round 1 remediation across 14 implemented boundaries); anchored at main c8832958 (PR #253).",
   "source_commit": "c8832958f304d231270e8ffdab2c978a44970913",
-  "watched_tree_digest": "sha256:7a57898469d8f82cd756c5256705278b002567eae4ccaa39beb755f60e85df72",
-  "global_coverage_percent": 92.31391040754463,
+  "watched_tree_digest": "sha256:b79cb209c39ad3a68099b8cacd50dc5c44c47af9cadb27faa78101bc8c074b3e",
+  "global_coverage_percent": 92.2944525354164,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

@@ -237,11 +237,20 @@ func TestCAP_STD_015_RuntimeHealthAuthorityWiredIntoCAP_STD_003(t *testing.T) {
 	if r, _ := healthAuthority.VerifyRuntimeHealthReport(ctx, RuntimeHealthVerificationRequest{TenantID: "tenant-a", EnvironmentID: "env-dev", ToolID: "tool-bound"}); r.Authorized {
 		t.Fatal("mismatched tool environment must fail closed")
 	}
-	if mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{HealthStatus: "stale"}) != platformsettings.DependencyStateStale ||
-		mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{HealthStatus: "unavailable"}) != platformsettings.DependencyStateUnavailable ||
-		mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{IsAvailable: true}) != platformsettings.DependencyStateAvailable ||
-		mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{}) != platformsettings.DependencyStateUnavailable {
-		t.Fatal("mapStudioHealthToSettingsState mismatch")
+	if st, ok := mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{HealthStatus: "stale"}); !ok || st != platformsettings.DependencyStateStale {
+		t.Fatal("mapStudioHealthToSettingsState stale mismatch")
+	}
+	if st, ok := mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); !ok || st != platformsettings.DependencyStateUnavailable {
+		t.Fatal("mapStudioHealthToSettingsState unavailable mismatch")
+	}
+	if st, ok := mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{IsAvailable: true}); !ok || st != platformsettings.DependencyStateAvailable {
+		t.Fatal("mapStudioHealthToSettingsState available mismatch")
+	}
+	if st, ok := mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{}); !ok || st != platformsettings.DependencyStateUnavailable {
+		t.Fatal("mapStudioHealthToSettingsState default mismatch")
+	}
+	if _, ok := mapStudioHealthToSettingsState(RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "degraded"}); ok {
+		t.Fatal("P1-7: contradictory IsAvailable=true with HealthStatus=degraded must fail")
 	}
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
@@ -321,9 +330,15 @@ func TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh(t *t
 			t.Fatalf("secret reference must be masked: %#v", d)
 		}
 	}
-	// MSSP read-only discovery works across authorized tenant, while MSSP bind is forbidden (ADR-0008).
-	if msspList, errEnv := boundarySvc.DiscoverDependencies(ctx, msspAuth, DiscoverDependenciesRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod"}); errEnv != nil || len(msspList) != 6 {
+	// MSSP read-only discovery returns provider/runtime/integration projections (4 items) while
+	// excluding foreign-tenant Secret References (CAP-SET-009 §22 / P2-4); MSSP bind stays forbidden (ADR-0008).
+	if msspList, errEnv := boundarySvc.DiscoverDependencies(ctx, msspAuth, DiscoverDependenciesRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod"}); errEnv != nil || len(msspList) != 4 {
 		t.Fatalf("MSSP read-only discovery failed: len=%d err=%v", len(msspList), errEnv)
+	}
+	if msspSecVal, errEnv := boundarySvc.ValidateDependencyAvailability(ctx, msspAuth, ValidateDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference,
+	}); errEnv != nil || msspSecVal.State != StudioDepStateUnauthorized {
+		t.Fatalf("P2-4: MSSP foreign-tenant secret ref validation must fail closed as unauthorized, got %#v err=%v", msspSecVal, errEnv)
 	}
 	if _, errEnv := boundarySvc.BindDependencyReference(ctx, msspAuth, BindDependencyRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: "tool-1", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
@@ -581,5 +596,180 @@ func TestCAP_STD_015_EdgeCasesAndNilGuards(t *testing.T) {
 	}
 	if a, errEnv := svc.ListBindingAudit(ctx, designer, "tenant-a", ""); errEnv != nil || len(a) != 1 {
 		t.Fatalf("expected 1 audit record across all assets, got %d err=%v", len(a), errEnv)
+	}
+}
+
+func TestL2Round1StudioBoundarySecurityRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 22, 0, 0, 0, time.UTC)
+
+	depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
+	secretSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).WithClock(func() time.Time { return now })
+	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a",
+		platformsettings.PermPlatformSettingsDependencyManage, platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod")
+
+	_, _ = depSvc.UpsertProjection(ctx, setAdmin, platformsettings.UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-prod", Kind: platformsettings.DependencyKindProvider,
+		DisplayName: "Prod Provider", HealthState: platformsettings.DependencyStateAvailable,
+		CompatibleAssetKinds: []string{"tool"}, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "settings", EvidenceRef: "ev-prod",
+	})
+	_, _ = depSvc.UpsertProjection(ctx, setAdmin, platformsettings.UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-wf", Kind: platformsettings.DependencyKindProvider,
+		DisplayName: "Workflow Only", HealthState: platformsettings.DependencyStateAvailable,
+		CompatibleAssetKinds: []string{"workflow"}, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "settings", EvidenceRef: "ev-wf",
+	})
+	_, _ = secretSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod", Purpose: "Prod Secret",
+		SecretType: "api-token", OpaqueLocator: "opaque:prod", AllowedConsumers: []string{"cmdr-studio"},
+		InitialState: platformsettings.SecretRefStateActive, ExpiresAt: now.Add(time.Hour),
+	})
+	_, _ = secretSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-gov-revoked", Purpose: "Sensitive Govern Secret",
+		SecretType: "ssh-key", OpaqueLocator: "opaque:gov", AllowedConsumers: []string{"govern"},
+		InitialState: platformsettings.SecretRefStateActive, ExpiresAt: now.Add(time.Hour),
+	})
+	_, _ = secretSvc.TransitionSecretReference(ctx, setAdmin, platformsettings.TransitionSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-gov-revoked", ExpectedVersion: 1,
+		TargetState: platformsettings.SecretRefStateRevoked, Reason: "revoked",
+	})
+
+	svc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+	designerProd := NewAuthContext("designer-prod", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).
+		WithEnvironment("env-prod", "env-prod")
+	designerMulti := NewAuthContext("designer-multi", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).
+		WithEnvironment("", "env-prod", "env-dev")
+	devReader := NewAuthContext("dev-reader", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).
+		WithEnvironment("env-dev", "env-dev")
+	msspAuth := NewAuthContext("mssp-1", "tenant-mssp", []string{"tenant-mssp", "tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).
+		WithEnvironment("env-prod", "env-prod")
+
+	// P0-1: Single-line PEM in Purpose, raw token in CorrelationID, ExpectedSecretType, RequiredScope are all rejected!
+	rawPEM := "-----BEGIN " + "PRIVATE KEY----- MIIB"
+	rawTok := "gh" + "p_syntheticStudioTok123456"
+	if _, errEnv := svc.BindDependencyReference(ctx, designerProd, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: "tool-1", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
+		RefID: "prov-prod", Kind: StudioDepKindProvider, Purpose: rawPEM,
+	}); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
+		t.Fatalf("P0-1: single-line PEM in Purpose must be rejected, got %v", errEnv)
+	}
+	if _, errEnv := svc.BindDependencyReference(ctx, designerProd, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: "tool-1", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
+		RefID: "prov-prod", Kind: StudioDepKindProvider, Purpose: "ok", CorrelationID: rawTok,
+	}); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
+		t.Fatalf("P0-1: raw token in CorrelationID must be rejected, got %v", errEnv)
+	}
+	if _, errEnv := svc.BindDependencyReference(ctx, designerProd, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: "tool-1", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
+		RefID: "prov-prod", Kind: StudioDepKindProvider, Purpose: "ok", ExpectedSecretType: rawTok,
+	}); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
+		t.Fatalf("P0-1: raw token in ExpectedSecretType must be rejected, got %v", errEnv)
+	}
+	if _, errEnv := svc.BindDependencyReference(ctx, designerProd, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: "tool-1", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
+		RefID: "prov-prod", Kind: StudioDepKindProvider, Purpose: "ok", RequiredScope: rawTok,
+	}); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
+		t.Fatalf("P0-1: raw token in RequiredScope must be rejected, got %v", errEnv)
+	}
+
+	// P1-6: Multi-env caller binding an env-prod dependency WITHOUT req.EnvironmentID adopts env-prod (no scope stripping)!
+	bound, errEnv := svc.BindDependencyReference(ctx, designerMulti, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "", AssetID: "tool-prod", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
+		RefID: "prov-prod", Kind: StudioDepKindProvider, Purpose: "prod inference",
+	})
+	if errEnv != nil || bound.EnvironmentID != "env-prod" {
+		t.Fatalf("P1-6: binding must adopt target env-prod scope, got %#v err=%v", bound, errEnv)
+	}
+
+	// P1-2: env-dev caller MUST NOT see env-prod audit records in ListBindingAudit!
+	devAudits, errEnv := svc.ListBindingAudit(ctx, devReader, "tenant-a", "tool-prod")
+	if errEnv != nil || len(devAudits) != 0 {
+		t.Fatalf("P1-2: env-dev caller leaked env-prod binding audits: %#v err=%v", devAudits, errEnv)
+	}
+
+	// P1-5: MSSP caller MUST NOT mutate/corrupt tenant-a binding via RefreshDependencyHealth (ADR-0008),
+	// and explicit mismatched/wildcard req.EnvironmentID must fail closed!
+	if _, errEnv := svc.RefreshDependencyHealth(ctx, msspAuth, RefreshDependencyHealthRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", BindingID: bound.BindingID,
+	}); errEnv == nil || errEnv.Code != ErrorCodeCrossTenantMutationForbidden {
+		t.Fatalf("P1-5: MSSP cross-tenant RefreshDependencyHealth must be forbidden, got %v", errEnv)
+	}
+	if _, errEnv := svc.RefreshDependencyHealth(ctx, designerMulti, RefreshDependencyHealthRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-dev", BindingID: bound.BindingID,
+	}); errEnv == nil || errEnv.Code != ErrorCodeCrossScopeBlocked {
+		t.Fatalf("P1-5: mismatched req.EnvironmentID on RefreshDependencyHealth must fail closed, got %v", errEnv)
+	}
+	if _, errEnv := svc.RefreshDependencyHealth(ctx, designerProd, RefreshDependencyHealthRequest{
+		TenantRef: "tenant-a", EnvironmentID: "*", BindingID: bound.BindingID,
+	}); errEnv == nil || errEnv.Code != ErrorCodeCrossScopeBlocked {
+		t.Fatalf("P1-5: wildcard req.EnvironmentID on RefreshDependencyHealth must fail closed, got %v", errEnv)
+	}
+
+	// P2-2: Unauthorized revoked secret ref shows unauthorized (NOT unavailable) AND redacts DisplayName/SecretType/ExpiresAt in Discover!
+	unauthVal, errEnv := svc.ValidateDependencyAvailability(ctx, designerProd, ValidateDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-gov-revoked", Kind: StudioDepKindSecretReference,
+	})
+	if errEnv != nil || unauthVal.State != StudioDepStateUnauthorized {
+		t.Fatalf("P2-2: unauthorized revoked secret ref must report unauthorized without lifecycle leak, got %#v err=%v", unauthVal, errEnv)
+	}
+	discovered, errEnv := svc.DiscoverDependencies(ctx, designerProd, DiscoverDependenciesRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", Kind: StudioDepKindSecretReference,
+	})
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	for _, d := range discovered {
+		if d.RefID == "sec-gov-revoked" {
+			if d.State != StudioDepStateUnauthorized || d.DisplayName != "[RESTRICTED]" || d.SecretType != "" || !d.ExpiresAt.IsZero() {
+				t.Fatalf("P2-2: unauthorized discovered secret ref leaked protected metadata: %#v", d)
+			}
+		}
+	}
+
+	// P1-3: Unscoped PlatformSettingsSecretAuthorizer call cannot bypass env-prod isolation!
+	secAuth := NewPlatformSettingsSecretAuthorizer(secretSvc)
+	unscopedRes, err := secAuth.VerifySecretReference(ctx, SecretReferenceCheckRequest{
+		RefID: "sec-prod", Owner: "Settings", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "", CallerAuthorizedEnvironments: nil,
+	})
+	if err != nil || unscopedRes.Authorized {
+		t.Fatalf("P1-3: unscoped VerifySecretReference must fail closed for env-prod ref, got %#v err=%v", unscopedRes, err)
+	}
+
+	// P1-7: PlatformSettingsRuntimeHealthAuthority enforces strict env equality, contradictory flags, and workflow-only incompatibility!
+	toolStore := NewInMemoryToolStore()
+	toolSvc := NewDefaultToolService(toolStore)
+	_, err = toolSvc.CreateDraftTool(ctx, &designerProd, &CreateDraftToolRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ID: "tool-wf-incompat", Name: "wf-incompat",
+		Purpose: "test", Owner: Owner{OwnerID: "t", OwnerName: "T"}, ExecutionNature: ExecutionNatureDeterministic,
+		SupportedOperations: []string{"op"}, ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+		Dependencies: []Dependency{{Kind: "provider", RefID: "prov-wf"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthAuth := NewPlatformSettingsRuntimeHealthAuthority(depSvc, toolStore)
+	// Direct call omitting req.EnvironmentID against env-prod tool must fail closed!
+	if r, _ := healthAuth.VerifyRuntimeHealthReport(ctx, RuntimeHealthVerificationRequest{
+		TenantID: "tenant-a", EnvironmentID: "", ToolID: "tool-wf-incompat",
+		Status: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", EvidenceRef: "ev-wf"},
+	}); r.Authorized {
+		t.Fatalf("P1-7: omitted req.EnvironmentID on env-prod tool must fail closed: %#v", r)
+	}
+	// Workflow-only provider bound to tool must NOT authorize marking tool available!
+	if r, _ := healthAuth.VerifyRuntimeHealthReport(ctx, RuntimeHealthVerificationRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-wf-incompat",
+		Status: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", EvidenceRef: "ev-wf"},
+	}); r.Authorized {
+		t.Fatalf("P1-7: workflow-only provider must not authorize tool runtime health: %#v", r)
+	}
+	// Contradictory IsAvailable=true with HealthStatus=degraded must fail closed!
+	if r, _ := healthAuth.VerifyRuntimeHealthReport(ctx, RuntimeHealthVerificationRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-wf-incompat",
+		Status: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "degraded", EvidenceRef: "ev-wf"},
+	}); r.Authorized {
+		t.Fatalf("P1-7: contradictory runtime availability flags must fail closed: %#v", r)
 	}
 }

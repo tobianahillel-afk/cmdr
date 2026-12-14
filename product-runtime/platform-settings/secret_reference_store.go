@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,9 +15,11 @@ import (
 // SecretReferenceStore defines atomic persistence for CAP-SET-009 Secret References and audit trails.
 type SecretReferenceStore interface {
 	Create(ctx context.Context, ref *SecretReference) error
+	CreateWithAudit(ctx context.Context, ref *SecretReference, event AdministrativeAuditEvent) error
 	Get(ctx context.Context, tenantID, refID string) (*SecretReference, error)
 	List(ctx context.Context, tenantID string) ([]*SecretReference, error)
 	CompareAndSwap(ctx context.Context, expectedVersion uint64, ref *SecretReference) error
+	CompareAndSwapWithAudit(ctx context.Context, expectedVersion uint64, ref *SecretReference, event AdministrativeAuditEvent) error
 	AppendAudit(ctx context.Context, event AdministrativeAuditEvent) error
 	ListAudit(ctx context.Context, tenantID, refID string) ([]AdministrativeAuditEvent, error)
 }
@@ -54,6 +57,24 @@ func (s *InMemorySecretReferenceStore) Create(ctx context.Context, ref *SecretRe
 		return ErrAlreadyExists
 	}
 	s.refs[k] = ref.Clone()
+	return nil
+}
+
+func (s *InMemorySecretReferenceStore) CreateWithAudit(ctx context.Context, ref *SecretReference, event AdministrativeAuditEvent) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if ref == nil || !validIdentifier(ref.TenantID) || !validIdentifier(ref.RefID) {
+		return ErrInvalidIdentifier
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := tenantRefKey{tenantID: ref.TenantID, refID: ref.RefID}
+	if _, exists := s.refs[k]; exists {
+		return ErrAlreadyExists
+	}
+	s.refs[k] = ref.Clone()
+	s.audit = append(s.audit, event)
 	return nil
 }
 
@@ -104,6 +125,28 @@ func (s *InMemorySecretReferenceStore) CompareAndSwap(ctx context.Context, expec
 		return ErrVersionConflict
 	}
 	s.refs[k] = ref.Clone()
+	return nil
+}
+
+func (s *InMemorySecretReferenceStore) CompareAndSwapWithAudit(ctx context.Context, expectedVersion uint64, ref *SecretReference, event AdministrativeAuditEvent) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if ref == nil || !validIdentifier(ref.TenantID) || !validIdentifier(ref.RefID) {
+		return ErrInvalidIdentifier
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := tenantRefKey{tenantID: ref.TenantID, refID: ref.RefID}
+	cur, ok := s.refs[k]
+	if !ok {
+		return ErrNotFound
+	}
+	if cur.Version != expectedVersion {
+		return ErrVersionConflict
+	}
+	s.refs[k] = ref.Clone()
+	s.audit = append(s.audit, event)
 	return nil
 }
 
@@ -176,23 +219,32 @@ func (s *FileSecretReferenceStore) snapshotLimit() int {
 	return s.maxSnapshotBytes
 }
 
-func (s *FileSecretReferenceStore) loadLocked() error {
-	info, err := os.Stat(s.path)
+func readBoundedSnapshotFile(path string, maxBytes int) ([]byte, bool, error) {
+	f, err := os.Open(path) // #nosec G304 -- caller-configured local durable store path
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	if info.Size() > int64(s.snapshotLimit()) {
-		return fmt.Errorf("%w: size %d exceeds limit %d", ErrSnapshotTooLarge, info.Size(), s.snapshotLimit())
-	}
-	data, err := os.ReadFile(s.path) // #nosec G304 -- caller-configured local durable store path
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
 	if err != nil {
+		return nil, true, err
+	}
+	if len(data) > maxBytes {
+		return nil, true, fmt.Errorf("%w: size exceeds limit %d", ErrSnapshotTooLarge, maxBytes)
+	}
+	return data, true, nil
+}
+
+func (s *FileSecretReferenceStore) loadLocked() error {
+	data, exists, err := readBoundedSnapshotFile(s.path, s.snapshotLimit())
+	if err != nil || !exists {
 		return err
 	}
 	if len(data) == 0 {
-		return nil
+		return fmt.Errorf("%w: truncated empty secret reference snapshot", ErrCorruptSnapshot)
 	}
 	var snap secretRefSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
@@ -282,6 +334,14 @@ func (s *FileSecretReferenceStore) writeAtomicLocked(refs map[tenantRefKey]*Secr
 }
 
 func (s *FileSecretReferenceStore) Create(ctx context.Context, ref *SecretReference) error {
+	return s.createInternal(ctx, ref, nil)
+}
+
+func (s *FileSecretReferenceStore) CreateWithAudit(ctx context.Context, ref *SecretReference, event AdministrativeAuditEvent) error {
+	return s.createInternal(ctx, ref, &event)
+}
+
+func (s *FileSecretReferenceStore) createInternal(ctx context.Context, ref *SecretReference, event *AdministrativeAuditEvent) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -299,10 +359,15 @@ func (s *FileSecretReferenceStore) Create(ctx context.Context, ref *SecretRefere
 		nextRefs[ek] = ev
 	}
 	nextRefs[k] = ref.Clone()
-	if err := s.writeAtomicLocked(nextRefs, s.audit); err != nil {
+	nextAudit := s.audit
+	if event != nil {
+		nextAudit = append(append([]AdministrativeAuditEvent(nil), s.audit...), *event)
+	}
+	if err := s.writeAtomicLocked(nextRefs, nextAudit); err != nil {
 		return err
 	}
 	s.refs = nextRefs
+	s.audit = nextAudit
 	return nil
 }
 
@@ -336,6 +401,14 @@ func (s *FileSecretReferenceStore) List(ctx context.Context, tenantID string) ([
 }
 
 func (s *FileSecretReferenceStore) CompareAndSwap(ctx context.Context, expectedVersion uint64, ref *SecretReference) error {
+	return s.casInternal(ctx, expectedVersion, ref, nil)
+}
+
+func (s *FileSecretReferenceStore) CompareAndSwapWithAudit(ctx context.Context, expectedVersion uint64, ref *SecretReference, event AdministrativeAuditEvent) error {
+	return s.casInternal(ctx, expectedVersion, ref, &event)
+}
+
+func (s *FileSecretReferenceStore) casInternal(ctx context.Context, expectedVersion uint64, ref *SecretReference, event *AdministrativeAuditEvent) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -357,10 +430,15 @@ func (s *FileSecretReferenceStore) CompareAndSwap(ctx context.Context, expectedV
 		nextRefs[ek] = ev
 	}
 	nextRefs[k] = ref.Clone()
-	if err := s.writeAtomicLocked(nextRefs, s.audit); err != nil {
+	nextAudit := s.audit
+	if event != nil {
+		nextAudit = append(append([]AdministrativeAuditEvent(nil), s.audit...), *event)
+	}
+	if err := s.writeAtomicLocked(nextRefs, nextAudit); err != nil {
 		return err
 	}
 	s.refs = nextRefs
+	s.audit = nextAudit
 	return nil
 }
 

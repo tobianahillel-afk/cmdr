@@ -381,10 +381,11 @@ func (CreatorDistinctSoDPolicy) CheckSeparationOfDuties(_ context.Context, req S
 
 var (
 	rawPEMPattern        = regexp.MustCompile(`(?i)-----\s*BEGIN\s+[A-Z0-9 ]*(?:PRIVATE\s+KEY|CERTIFICATE|OPENSSH|PGP)`)
+	rawAuthHeaderPattern = regexp.MustCompile(`(?i)\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|apikey|digest)\s+[^\s,;}"']{4,}`)
 	rawBearerPattern     = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
 	rawCredURLPattern    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^/\s:@]+:[^/\s@]+@`)
 	rawTokenPrefixRegex  = regexp.MustCompile(`(^|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})`)
-	rawSecretAssignRegex = regexp.MustCompile(`(?i)\b(?:password|passphrase|secret_value|raw_secret|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|token)\s*[:=]\s*[^\s,;}\]]{4,}`)
+	rawSecretAssignRegex = regexp.MustCompile(`(?i)\b(?:password|passphrase|secret(?:_value)?|raw_secret|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|token)["']?\s*[:=]\s*["']?[^\s,;}\]"]{4,}`)
 )
 
 // containsRawSecretMaterial detects embedded raw secrets, tokens, private keys, or credential URLs.
@@ -393,6 +394,7 @@ func containsRawSecretMaterial(value string) bool {
 		return false
 	}
 	return rawPEMPattern.MatchString(value) ||
+		rawAuthHeaderPattern.MatchString(value) ||
 		rawBearerPattern.MatchString(value) ||
 		rawCredURLPattern.MatchString(value) ||
 		rawTokenPrefixRegex.MatchString(value) ||
@@ -409,7 +411,7 @@ func validIdentifier(v string) bool {
 	if v == "" || len(v) > maxIdentifierLen || !utf8.ValidString(v) {
 		return false
 	}
-	if v != strings.TrimSpace(v) || strings.Contains(v, "..") {
+	if v != strings.TrimSpace(v) || strings.Contains(v, "..") || containsRawSecretMaterial(v) {
 		return false
 	}
 	for _, r := range v {
@@ -421,6 +423,26 @@ func validIdentifier(v string) bool {
 		}
 	}
 	return true
+}
+
+func sanitizeAuditIdentifier(v string) string {
+	if v == "" {
+		return ""
+	}
+	if !validIdentifier(v) {
+		return "[REDACTED]"
+	}
+	return v
+}
+
+func sanitizeAuditReason(v string) string {
+	if v == "" {
+		return ""
+	}
+	if !validSafeText(v) {
+		return "[REDACTED]"
+	}
+	return strings.TrimSpace(v)
 }
 
 func validSafeText(v string) bool {

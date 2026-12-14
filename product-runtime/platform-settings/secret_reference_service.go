@@ -106,15 +106,16 @@ type RecordObservedExternalOutcomeRequest struct {
 // ConsumerSecretCheckRequest is sent by an authorized consumer product (Studio, Endpoint, Integration)
 // across the Settings/Security boundary to verify a Secret Reference without reading any secret value.
 type ConsumerSecretCheckRequest struct {
-	RefID               string `json:"ref_id"`
-	TenantID            string `json:"tenant_id"`
-	EnvironmentID       string `json:"environment_id,omitempty"`
-	CallerPrincipalID   string `json:"caller_principal_id"`
-	CallerTenantID      string `json:"caller_tenant_id"`
-	CallerEnvironmentID string `json:"caller_environment_id,omitempty"`
-	ConsumerProduct     string `json:"consumer_product"`
-	ExpectedSecretType  string `json:"expected_secret_type,omitempty"`
-	RequiredScope       string `json:"required_scope,omitempty"`
+	RefID                        string   `json:"ref_id"`
+	TenantID                     string   `json:"tenant_id"`
+	EnvironmentID                string   `json:"environment_id,omitempty"`
+	CallerPrincipalID            string   `json:"caller_principal_id"`
+	CallerTenantID               string   `json:"caller_tenant_id"`
+	CallerEnvironmentID          string   `json:"caller_environment_id,omitempty"`
+	CallerAuthorizedEnvironments []string `json:"caller_authorized_environments,omitempty"`
+	ConsumerProduct              string   `json:"consumer_product"`
+	ExpectedSecretType           string   `json:"expected_secret_type,omitempty"`
+	RequiredScope                string   `json:"required_scope,omitempty"`
 }
 
 // ConsumerSecretCheckResult carries the authoritative non-secret consumer verification outcome.
@@ -192,29 +193,50 @@ func (s *SecretReferenceService) normalizeCorrelation(corr string) string {
 	return s.nextID("corr-set009")
 }
 
-func (s *SecretReferenceService) emitAudit(ctx context.Context, ev AdministrativeAuditEvent) {
+func (s *SecretReferenceService) sanitizeAuditEvent(ev AdministrativeAuditEvent) AdministrativeAuditEvent {
 	ev.EventID = s.nextID("aud-set009")
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = s.now().UTC()
 	}
-	if containsRawSecretMaterial(ev.Reason) {
-		ev.Reason = "[REDACTED]"
-	}
-	_ = s.store.AppendAudit(ctx, ev)
+	ev.CorrelationID = sanitizeAuditIdentifier(ev.CorrelationID)
+	ev.ActorPrincipalID = sanitizeAuditIdentifier(ev.ActorPrincipalID)
+	ev.TenantID = sanitizeAuditIdentifier(ev.TenantID)
+	ev.EnvironmentID = sanitizeAuditIdentifier(ev.EnvironmentID)
+	ev.RefID = sanitizeAuditIdentifier(ev.RefID)
+	ev.Reason = sanitizeAuditReason(ev.Reason)
+	return ev
 }
 
-func (s *SecretReferenceService) checkMutationControls(
-	ctx context.Context,
-	auth AuthContext,
-	tenantID, envID, refID, action, createdBy, updatedBy, reason string,
-	requireStepUp bool,
-) error {
+func (s *SecretReferenceService) emitAudit(ctx context.Context, ev AdministrativeAuditEvent) {
+	_ = s.store.AppendAudit(ctx, s.sanitizeAuditEvent(ev))
+}
+
+func validateIdentifierOrSecret(v, field string) error {
+	if containsRawSecretMaterial(v) {
+		return ErrRawSecretRejected
+	}
+	if !validIdentifier(v) {
+		return fmt.Errorf("%w: %s", ErrInvalidIdentifier, field)
+	}
+	return nil
+}
+
+func (s *SecretReferenceService) checkPreLookupAuth(auth AuthContext) error {
 	if auth.Offline {
 		return ErrOfflineMutationForbidden
 	}
 	if !auth.CanManageSecretReference() {
 		return ErrPermissionDenied
 	}
+	return nil
+}
+
+func (s *SecretReferenceService) checkPolicyControls(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, envID, refID, action, createdBy, updatedBy, reason string,
+	requireStepUp bool,
+) error {
 	if s.sodPolicy != nil {
 		allowed, msg, err := s.sodPolicy.CheckSeparationOfDuties(ctx, SoDCheckRequest{
 			TenantID:         tenantID,
@@ -297,14 +319,17 @@ func (s *SecretReferenceService) RegisterSecretReference(
 	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
 		return recordDeny("scope validation failed", err)
 	}
-	if err := s.checkMutationControls(ctx, auth, req.TenantID, req.EnvironmentID, req.RefID, "register-reference", "", "", req.Reason, false); err != nil {
+	if err := s.checkPreLookupAuth(auth); err != nil {
 		return recordDeny(err.Error(), err)
 	}
-	if !validIdentifier(req.RefID) {
-		return recordDeny("invalid ref_id", fmt.Errorf("%w: ref_id", ErrInvalidIdentifier))
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return recordDeny("invalid ref_id", err)
 	}
-	if !validIdentifier(req.SecretType) {
-		return recordDeny("invalid secret_type", fmt.Errorf("%w: secret_type", ErrInvalidIdentifier))
+	if err := validateIdentifierOrSecret(req.SecretType, "secret_type"); err != nil {
+		return recordDeny("invalid secret_type", err)
+	}
+	if req.CorrelationID != "" && containsRawSecretMaterial(req.CorrelationID) {
+		return recordDeny("raw secret rejected in correlation_id", ErrRawSecretRejected)
 	}
 	if strings.TrimSpace(req.OpaqueLocator) == "" || !validSafeText(req.OpaqueLocator) {
 		if containsRawSecretMaterial(req.OpaqueLocator) {
@@ -333,25 +358,28 @@ func (s *SecretReferenceService) RegisterSecretReference(
 	consumers := make([]string, 0, len(req.AllowedConsumers))
 	seenConsumer := make(map[string]bool, len(req.AllowedConsumers))
 	for _, c := range req.AllowedConsumers {
-		if !validIdentifier(c) {
-			return recordDeny("invalid allowed_consumer", fmt.Errorf("%w: allowed_consumers", ErrInvalidIdentifier))
+		if err := validateIdentifierOrSecret(c, "allowed_consumers"); err != nil {
+			return recordDeny("invalid allowed_consumer", err)
 		}
 		if !seenConsumer[c] {
 			seenConsumer[c] = true
 			consumers = append(consumers, c)
 		}
 	}
-
 	scopes := make([]string, 0, len(req.AllowedScopes))
 	seenScope := make(map[string]bool, len(req.AllowedScopes))
 	for _, sc := range req.AllowedScopes {
-		if !validIdentifier(sc) {
-			return recordDeny("invalid allowed_scope", fmt.Errorf("%w: allowed_scopes", ErrInvalidIdentifier))
+		if err := validateIdentifierOrSecret(sc, "allowed_scopes"); err != nil {
+			return recordDeny("invalid allowed_scope", err)
 		}
 		if !seenScope[sc] {
 			seenScope[sc] = true
 			scopes = append(scopes, sc)
 		}
+	}
+
+	if err := s.checkPolicyControls(ctx, auth, req.TenantID, req.EnvironmentID, req.RefID, "register-reference", "", "", req.Reason, false); err != nil {
+		return recordDeny(err.Error(), err)
 	}
 
 	initialState := req.InitialState
@@ -391,10 +419,7 @@ func (s *SecretReferenceService) RegisterSecretReference(
 		ref.ExpiresAt = time.Time{}
 	}
 
-	if err := s.store.Create(ctx, ref); err != nil {
-		return recordDeny(err.Error(), err)
-	}
-	s.emitAudit(ctx, AdministrativeAuditEvent{
+	auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 		CorrelationID:    corr,
 		ActorPrincipalID: auth.PrincipalID,
 		TenantID:         ref.TenantID,
@@ -407,6 +432,9 @@ func (s *SecretReferenceService) RegisterSecretReference(
 		AfterVersion:     ref.Version,
 		Timestamp:        now,
 	})
+	if err := s.store.CreateWithAudit(ctx, ref, auditEv); err != nil {
+		return recordDeny(err.Error(), err)
+	}
 	return ref.Clone(), nil
 }
 
@@ -440,8 +468,8 @@ func (s *SecretReferenceService) InspectSecretReference(
 	if !auth.CanReadSecretReference() {
 		return nil, ErrPermissionDenied
 	}
-	if !validIdentifier(req.RefID) {
-		return nil, fmt.Errorf("%w: ref_id", ErrInvalidIdentifier)
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return nil, err
 	}
 	ref, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
@@ -563,13 +591,14 @@ func (s *SecretReferenceService) TransitionSecretReference(
 ) (*SecretReference, error) {
 	corr := s.normalizeCorrelation(req.CorrelationID)
 	now := s.now().UTC()
+	auditEnv := req.EnvironmentID
 
 	recordDeny := func(action string, beforeState SecretReferenceState, beforeVer uint64, reason string, err error) (*SecretReference, error) {
 		s.emitAudit(ctx, AdministrativeAuditEvent{
 			CorrelationID:    corr,
 			ActorPrincipalID: auth.PrincipalID,
 			TenantID:         req.TenantID,
-			EnvironmentID:    req.EnvironmentID,
+			EnvironmentID:    auditEnv,
 			RefID:            req.RefID,
 			Action:           action,
 			Outcome:          "denied",
@@ -584,8 +613,15 @@ func (s *SecretReferenceService) TransitionSecretReference(
 	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
 		return recordDeny("transition-reference", "", 0, "scope validation failed", err)
 	}
-	if !validIdentifier(req.RefID) {
-		return recordDeny("transition-reference", "", 0, "invalid ref_id", fmt.Errorf("%w: ref_id", ErrInvalidIdentifier))
+	// Check offline and manage permission BEFORE store lookup to prevent pre-auth existence/env oracles (P1-1).
+	if err := s.checkPreLookupAuth(auth); err != nil {
+		return recordDeny("transition-reference", "", 0, err.Error(), err)
+	}
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return recordDeny("transition-reference", "", 0, "invalid ref_id", err)
+	}
+	if req.CorrelationID != "" && containsRawSecretMaterial(req.CorrelationID) {
+		return recordDeny("transition-reference", "", 0, "raw secret rejected in correlation_id", ErrRawSecretRejected)
 	}
 	if !req.TargetState.IsValid() {
 		return recordDeny("transition-reference", "", 0, "invalid target state", ErrInvalidState)
@@ -611,6 +647,7 @@ func (s *SecretReferenceService) TransitionSecretReference(
 		return recordDeny("transition-reference", "", 0, err.Error(), err)
 	}
 	if cur.EnvironmentID != "" {
+		auditEnv = cur.EnvironmentID
 		if err := validateCallerScope(auth, cur.TenantID, cur.EnvironmentID); err != nil {
 			return recordDeny("transition-reference", cur.State, cur.Version, "cross-environment forbidden", ErrCrossEnvironment)
 		}
@@ -618,15 +655,24 @@ func (s *SecretReferenceService) TransitionSecretReference(
 			return recordDeny("transition-reference", cur.State, cur.Version, "request environment mismatch", ErrCrossEnvironment)
 		}
 	}
-	action, requireStepUp := transitionActionName(cur.State, req.TargetState)
-	if err := s.checkMutationControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, action, cur.CreatedBy, cur.UpdatedBy, req.Reason, requireStepUp); err != nil {
+	// Evaluate effective time-aware state so a time-expired pending/active ref cannot bypass expired -> active prohibition (P1-4),
+	// while a ref explicitly in SecretRefStateRotating may complete rotating -> active (with SoD, step-up, and future ExpiresAt).
+	effState, isExpired := s.effectiveStateAt(cur, now)
+	transitionFrom := effState
+	if cur.State == SecretRefStateRotating {
+		transitionFrom = SecretRefStateRotating
+	}
+	action, requireStepUp := transitionActionName(transitionFrom, req.TargetState)
+	if err := s.checkPolicyControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, action, cur.CreatedBy, cur.UpdatedBy, req.Reason, requireStepUp); err != nil {
 		return recordDeny(action, cur.State, cur.Version, err.Error(), err)
 	}
 	if cur.Version != req.ExpectedVersion {
 		return recordDeny(action, cur.State, cur.Version, "stale expected_version", ErrVersionConflict)
 	}
-	if !validReferenceTransition(cur.State, req.TargetState) {
-		return recordDeny(action, cur.State, cur.Version, fmt.Sprintf("transition %s -> %s is forbidden", cur.State, req.TargetState), ErrInvalidTransition)
+	// Allow persisting explicit expired state when stored state has not yet recorded time expiration.
+	persistingTimeExpiry := isExpired && cur.State != SecretRefStateExpired && req.TargetState == SecretRefStateExpired
+	if !persistingTimeExpiry && !validReferenceTransition(transitionFrom, req.TargetState) {
+		return recordDeny(action, cur.State, cur.Version, fmt.Sprintf("transition %s -> %s is forbidden", transitionFrom, req.TargetState), ErrInvalidTransition)
 	}
 	if !req.NewExpiresAt.IsZero() && !req.NewExpiresAt.After(now) {
 		return recordDeny(action, cur.State, cur.Version, "new_expires_at must be in the future", ErrInvalidTimestamp)
@@ -643,6 +689,11 @@ func (s *SecretReferenceService) TransitionSecretReference(
 	if !req.NewExpiresAt.IsZero() {
 		next.ExpiresAt = req.NewExpiresAt.UTC()
 	}
+	// Never persist State: active with an already-expired timestamp (P1-4).
+	if next.State == SecretRefStateActive && !next.ExpiresAt.IsZero() && !next.ExpiresAt.After(now) {
+		return recordDeny(action, cur.State, cur.Version, "cannot activate reference with expired expires_at", ErrInvalidTimestamp)
+	}
+
 	switch req.TargetState {
 	case SecretRefStateRotating:
 		// Rotating the administrative reference NEVER implies Settings replaced an external secret.
@@ -664,10 +715,7 @@ func (s *SecretReferenceService) TransitionSecretReference(
 	}
 	next.ProvenanceChain = append(next.ProvenanceChain, fmt.Sprintf("v%d:%s:%s->%s:%s:%s", next.Version, action, cur.State, next.State, auth.PrincipalID, corr))
 
-	if err := s.store.CompareAndSwap(ctx, req.ExpectedVersion, next); err != nil {
-		return recordDeny(action, cur.State, cur.Version, err.Error(), err)
-	}
-	s.emitAudit(ctx, AdministrativeAuditEvent{
+	auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 		CorrelationID:    corr,
 		ActorPrincipalID: auth.PrincipalID,
 		TenantID:         next.TenantID,
@@ -682,6 +730,9 @@ func (s *SecretReferenceService) TransitionSecretReference(
 		AfterVersion:     next.Version,
 		Timestamp:        now,
 	})
+	if err := s.store.CompareAndSwapWithAudit(ctx, req.ExpectedVersion, next, auditEv); err != nil {
+		return recordDeny(action, cur.State, cur.Version, err.Error(), err)
+	}
 	return next.Clone(), nil
 }
 
@@ -696,52 +747,86 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 ) (*ExternalOperationHandoff, error) {
 	corr := s.normalizeCorrelation(req.CorrelationID)
 	now := s.now().UTC()
-	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
+	auditEnv := req.EnvironmentID
+	action := "external-handoff"
+	if req.Operation == "rotate-underlying-secret" || req.Operation == "revoke-underlying-credential" {
+		action = "external-handoff:" + req.Operation
+	}
+	recordDeny := func(beforeState SecretReferenceState, beforeVer uint64, reason string, err error) (*ExternalOperationHandoff, error) {
+		s.emitAudit(ctx, AdministrativeAuditEvent{
+			CorrelationID:    corr,
+			ActorPrincipalID: auth.PrincipalID,
+			TenantID:         req.TenantID,
+			EnvironmentID:    auditEnv,
+			RefID:            req.RefID,
+			Action:           action,
+			Outcome:          "denied",
+			Reason:           reason,
+			BeforeState:      beforeState,
+			BeforeVersion:    beforeVer,
+			Timestamp:        now,
+		})
 		return nil, err
 	}
-	if !validIdentifier(req.RefID) {
-		return nil, fmt.Errorf("%w: ref_id", ErrInvalidIdentifier)
+
+	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
+		return recordDeny("", 0, "scope validation failed", err)
+	}
+	if err := s.checkPreLookupAuth(auth); err != nil {
+		return recordDeny("", 0, err.Error(), err)
+	}
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return recordDeny("", 0, "invalid ref_id", err)
+	}
+	if req.CorrelationID != "" && containsRawSecretMaterial(req.CorrelationID) {
+		return recordDeny("", 0, "raw secret rejected in correlation_id", ErrRawSecretRejected)
 	}
 	if req.Operation != "rotate-underlying-secret" && req.Operation != "revoke-underlying-credential" {
-		return nil, fmt.Errorf("%w: unsupported external operation", ErrInvalidIdentifier)
+		return recordDeny("", 0, "unsupported external operation", fmt.Errorf("%w: unsupported external operation", ErrInvalidIdentifier))
 	}
 	if strings.TrimSpace(req.Reason) == "" || !validSafeText(req.Reason) {
 		if containsRawSecretMaterial(req.Reason) {
-			return nil, ErrRawSecretRejected
+			return recordDeny("", 0, "raw secret rejected in reason", ErrRawSecretRejected)
 		}
-		return nil, fmt.Errorf("%w: reason", ErrInvalidIdentifier)
+		return recordDeny("", 0, "invalid reason", fmt.Errorf("%w: reason", ErrInvalidIdentifier))
 	}
 	constraints := make([]string, 0, len(req.Constraints))
 	for _, c := range req.Constraints {
 		if !validSafeText(c) {
 			if containsRawSecretMaterial(c) {
-				return nil, ErrRawSecretRejected
+				return recordDeny("", 0, "raw secret rejected in constraints", ErrRawSecretRejected)
 			}
-			return nil, fmt.Errorf("%w: constraints", ErrInvalidIdentifier)
+			return recordDeny("", 0, "invalid constraints", fmt.Errorf("%w: constraints", ErrInvalidIdentifier))
 		}
 		if trimmed := strings.TrimSpace(c); trimmed != "" {
 			constraints = append(constraints, trimmed)
 		}
 	}
-	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
-	if err != nil {
-		return nil, err
-	}
-	if cur.EnvironmentID != "" {
-		if err := validateCallerScope(auth, cur.TenantID, cur.EnvironmentID); err != nil {
-			return nil, ErrCrossEnvironment
+	if req.TargetTechnicalOwner != "" {
+		if err := validateIdentifierOrSecret(req.TargetTechnicalOwner, "target_technical_owner"); err != nil {
+			return recordDeny("", 0, "invalid target_technical_owner", err)
 		}
 	}
-	if cur.State == SecretRefStateRevoked && req.Operation == "rotate-underlying-secret" {
-		return nil, fmt.Errorf("%w: cannot prepare rotation handoff for revoked secret reference", ErrInvalidTransition)
+
+	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
+	if err != nil {
+		return recordDeny("", 0, err.Error(), err)
 	}
-	if err := s.checkMutationControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, "external-handoff:"+req.Operation, cur.CreatedBy, cur.UpdatedBy, req.Reason, true); err != nil {
-		s.emitAudit(ctx, AdministrativeAuditEvent{
-			CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: cur.TenantID, EnvironmentID: cur.EnvironmentID,
-			RefID: cur.RefID, Action: "external-handoff:" + req.Operation, Outcome: "denied", Reason: err.Error(),
-			BeforeState: cur.State, BeforeVersion: cur.Version, Timestamp: now,
-		})
-		return nil, err
+	if cur.EnvironmentID != "" {
+		auditEnv = cur.EnvironmentID
+		if err := validateCallerScope(auth, cur.TenantID, cur.EnvironmentID); err != nil {
+			return recordDeny(cur.State, cur.Version, "cross-environment forbidden", ErrCrossEnvironment)
+		}
+		if req.EnvironmentID != "" && req.EnvironmentID != cur.EnvironmentID {
+			return recordDeny(cur.State, cur.Version, "request environment mismatch", ErrCrossEnvironment)
+		}
+	}
+	// Run SoD/step-up/OPEN-013 controls BEFORE checking revoked state to avoid pre-control state oracle (P1-1).
+	if err := s.checkPolicyControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, action, cur.CreatedBy, cur.UpdatedBy, req.Reason, true); err != nil {
+		return recordDeny(cur.State, cur.Version, err.Error(), err)
+	}
+	if cur.State == SecretRefStateRevoked && req.Operation == "rotate-underlying-secret" {
+		return recordDeny(cur.State, cur.Version, "cannot rotate revoked secret reference", fmt.Errorf("%w: cannot prepare rotation handoff for revoked secret reference", ErrInvalidTransition))
 	}
 
 	handoff := &ExternalOperationHandoff{
@@ -762,19 +847,16 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 		handoff.Status = "blocked-no-canonical-owner"
 		s.emitAudit(ctx, AdministrativeAuditEvent{
 			CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: cur.TenantID, EnvironmentID: cur.EnvironmentID,
-			RefID: cur.RefID, Action: "external-handoff:" + req.Operation, Outcome: "denied",
+			RefID: cur.RefID, Action: action, Outcome: "denied",
 			Reason: "no canonical external technical owner assigned", BeforeState: cur.State, BeforeVersion: cur.Version, Timestamp: now,
 		})
 		return handoff, ErrExternalOwnerUnassigned
-	}
-	if !validIdentifier(req.TargetTechnicalOwner) {
-		return nil, fmt.Errorf("%w: target_technical_owner", ErrInvalidIdentifier)
 	}
 	handoff.TargetTechnicalOwner = req.TargetTechnicalOwner
 	handoff.Status = "handoff-prepared"
 	s.emitAudit(ctx, AdministrativeAuditEvent{
 		CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: cur.TenantID, EnvironmentID: cur.EnvironmentID,
-		RefID: cur.RefID, Action: "external-handoff:" + req.Operation, Outcome: "allowed",
+		RefID: cur.RefID, Action: action, Outcome: "allowed",
 		Reason: "handoff prepared for " + req.TargetTechnicalOwner, BeforeState: cur.State, AfterState: cur.State,
 		BeforeVersion: cur.Version, AfterVersion: cur.Version, Timestamp: now,
 	})
@@ -790,44 +872,80 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 ) (*SecretReference, error) {
 	corr := s.normalizeCorrelation(req.CorrelationID)
 	now := s.now().UTC()
-	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
+	auditEnv := req.EnvironmentID
+
+	recordDeny := func(beforeState SecretReferenceState, beforeVer uint64, reason string, err error) (*SecretReference, error) {
+		s.emitAudit(ctx, AdministrativeAuditEvent{
+			CorrelationID:    corr,
+			ActorPrincipalID: auth.PrincipalID,
+			TenantID:         req.TenantID,
+			EnvironmentID:    auditEnv,
+			RefID:            req.RefID,
+			Action:           "record-external-outcome",
+			Outcome:          "denied",
+			Reason:           reason,
+			BeforeState:      beforeState,
+			BeforeVersion:    beforeVer,
+			Timestamp:        now,
+		})
 		return nil, err
 	}
-	if !validIdentifier(req.RefID) || !validIdentifier(req.HandoffID) || !validIdentifier(req.TechnicalOwner) {
-		return nil, ErrInvalidIdentifier
+
+	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
+		return recordDeny("", 0, "scope validation failed", err)
+	}
+	if err := s.checkPreLookupAuth(auth); err != nil {
+		return recordDeny("", 0, err.Error(), err)
+	}
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return recordDeny("", 0, "invalid ref_id", err)
+	}
+	if err := validateIdentifierOrSecret(req.HandoffID, "handoff_id"); err != nil {
+		return recordDeny("", 0, "invalid handoff_id", err)
+	}
+	if err := validateIdentifierOrSecret(req.TechnicalOwner, "technical_owner"); err != nil {
+		return recordDeny("", 0, "invalid technical_owner", err)
+	}
+	if req.CorrelationID != "" && containsRawSecretMaterial(req.CorrelationID) {
+		return recordDeny("", 0, "raw secret rejected in correlation_id", ErrRawSecretRejected)
 	}
 	if req.Operation != "rotate-underlying-secret" && req.Operation != "revoke-underlying-credential" {
-		return nil, fmt.Errorf("%w: unsupported operation", ErrInvalidIdentifier)
+		return recordDeny("", 0, "unsupported operation", fmt.Errorf("%w: unsupported operation", ErrInvalidIdentifier))
 	}
 	if req.Result != "success" && req.Result != "error" {
-		return nil, fmt.Errorf("%w: outcome result must be success or error", ErrInvalidState)
+		return recordDeny("", 0, "invalid outcome result", fmt.Errorf("%w: outcome result must be success or error", ErrInvalidState))
 	}
 	if strings.TrimSpace(req.Summary) == "" || !validSafeText(req.Summary) {
 		if containsRawSecretMaterial(req.Summary) {
-			return nil, ErrRawSecretRejected
+			return recordDeny("", 0, "raw secret rejected in summary", ErrRawSecretRejected)
 		}
-		return nil, fmt.Errorf("%w: summary", ErrInvalidIdentifier)
+		return recordDeny("", 0, "invalid summary", fmt.Errorf("%w: summary", ErrInvalidIdentifier))
 	}
 	if req.ObservedAt.IsZero() || req.ObservedAt.After(now.Add(1*time.Minute)) {
-		return nil, ErrInvalidTimestamp
+		return recordDeny("", 0, "invalid observed_at timestamp", ErrInvalidTimestamp)
 	}
+
 	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return nil, err
+		return recordDeny("", 0, err.Error(), err)
 	}
 	if cur.EnvironmentID != "" {
+		auditEnv = cur.EnvironmentID
 		if err := validateCallerScope(auth, cur.TenantID, cur.EnvironmentID); err != nil {
-			return nil, ErrCrossEnvironment
+			return recordDeny(cur.State, cur.Version, "cross-environment forbidden", ErrCrossEnvironment)
+		}
+		if req.EnvironmentID != "" && req.EnvironmentID != cur.EnvironmentID {
+			return recordDeny(cur.State, cur.Version, "request environment mismatch", ErrCrossEnvironment)
 		}
 	}
-	if cur.State == SecretRefStateRevoked && req.Operation == "rotate-underlying-secret" {
-		return nil, fmt.Errorf("%w: cannot prepare rotation handoff for revoked secret reference", ErrInvalidTransition)
+	if err := s.checkPolicyControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, "record-external-outcome", cur.CreatedBy, cur.UpdatedBy, req.Summary, false); err != nil {
+		return recordDeny(cur.State, cur.Version, err.Error(), err)
 	}
-	if err := s.checkMutationControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, "record-external-outcome", cur.CreatedBy, cur.UpdatedBy, req.Summary, false); err != nil {
-		return nil, err
+	if req.Operation == "rotate-underlying-secret" && (cur.State == SecretRefStatePending || cur.State == SecretRefStateRevoked) {
+		return recordDeny(cur.State, cur.Version, "rotation outcome invalid for pending or revoked reference", fmt.Errorf("%w: cannot record rotation outcome for %s secret reference", ErrInvalidTransition, cur.State))
 	}
 	if cur.Version != req.ExpectedVersion {
-		return nil, ErrVersionConflict
+		return recordDeny(cur.State, cur.Version, "stale expected_version", ErrVersionConflict)
 	}
 
 	outcome := &ObservedExternalOutcome{
@@ -859,22 +977,22 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 	}
 	next.ProvenanceChain = append(next.ProvenanceChain, fmt.Sprintf("v%d:external-outcome:%s:%s:%s:%s", next.Version, req.Operation, req.Result, req.TechnicalOwner, corr))
 
-	if err := s.store.CompareAndSwap(ctx, req.ExpectedVersion, next); err != nil {
-		return nil, err
-	}
-	s.emitAudit(ctx, AdministrativeAuditEvent{
+	auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 		CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: next.TenantID, EnvironmentID: next.EnvironmentID,
 		RefID: next.RefID, Action: "record-external-outcome", Outcome: "allowed",
 		Reason: outcome.Summary, BeforeState: cur.State, AfterState: next.State,
 		BeforeVersion: cur.Version, AfterVersion: next.Version, Timestamp: now,
 	})
+	if err := s.store.CompareAndSwapWithAudit(ctx, req.ExpectedVersion, next, auditEv); err != nil {
+		return recordDeny(cur.State, cur.Version, err.Error(), err)
+	}
 	return next.Clone(), nil
 }
 
 // ResolveSecretReferenceForConsumer enforces the Settings/Security reference boundary for
 // authorized consumers (Studio CAP-STD-004/015, Endpoint, Integration). It never returns
-// a raw secret value and fails closed on cross-tenant, cross-environment, revoked, expired,
-// pending, secret-type-mismatched, or unauthorized consumer requests.
+// a raw secret value and fails closed on cross-tenant, cross-environment, unscoped caller,
+// revoked, expired, pending, secret-type-mismatched, or unauthorized consumer requests.
 func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	ctx context.Context,
 	req ConsumerSecretCheckRequest,
@@ -909,6 +1027,14 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	if req.CallerEnvironmentID != "" && (isWildcardScope(req.CallerEnvironmentID) || !validIdentifier(req.CallerEnvironmentID)) {
 		return failClosed("invalid caller environment scope"), nil
 	}
+	for _, ae := range req.CallerAuthorizedEnvironments {
+		if isWildcardScope(ae) || !validIdentifier(ae) {
+			return failClosed("invalid caller authorized environment scope"), nil
+		}
+	}
+	if req.CallerEnvironmentID != "" && len(req.CallerAuthorizedEnvironments) > 0 && !containsExact(req.CallerAuthorizedEnvironments, req.CallerEnvironmentID) {
+		return failClosed("caller active environment is not authorized"), nil
+	}
 	if req.EnvironmentID != "" && req.CallerEnvironmentID != "" && req.EnvironmentID != req.CallerEnvironmentID {
 		return failClosed("caller environment mismatch"), nil
 	}
@@ -920,17 +1046,34 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	if ref.TenantID != req.TenantID {
 		return failClosed("cross-tenant secret reference access denied"), nil
 	}
+	// Fail closed for environment-scoped references: caller must prove explicit environment authority (P1-3).
 	if ref.EnvironmentID != "" {
-		effectiveEnv := req.EnvironmentID
-		if effectiveEnv == "" {
-			effectiveEnv = req.CallerEnvironmentID
-		}
-		if effectiveEnv == "" || effectiveEnv != ref.EnvironmentID {
+		if req.EnvironmentID != "" && req.EnvironmentID != ref.EnvironmentID {
 			return failClosed("secret reference environment scope mismatch"), nil
 		}
-		if req.CallerEnvironmentID != "" && req.CallerEnvironmentID != ref.EnvironmentID {
-			return failClosed("caller environment scope mismatch"), nil
+		if req.CallerEnvironmentID != "" {
+			if req.CallerEnvironmentID != ref.EnvironmentID {
+				return failClosed("caller environment scope mismatch"), nil
+			}
+			if len(req.CallerAuthorizedEnvironments) > 0 && !containsExact(req.CallerAuthorizedEnvironments, ref.EnvironmentID) {
+				return failClosed("caller environment scope unauthorized"), nil
+			}
+		} else {
+			if len(req.CallerAuthorizedEnvironments) == 0 || !containsExact(req.CallerAuthorizedEnvironments, ref.EnvironmentID) {
+				return failClosed("unscoped caller cannot access environment-scoped secret reference"), nil
+			}
 		}
+	}
+
+	// Check AllowedConsumers BEFORE populating lifecycle/type/env metadata to avoid unauthorized consumer metadata leaks (P2-2).
+	if len(ref.AllowedConsumers) > 0 && !containsExact(ref.AllowedConsumers, req.ConsumerProduct) {
+		return ConsumerSecretCheckResult{
+			Exists:      true,
+			Authorized:  false,
+			Owner:       CanonicalOwnerSettings,
+			MaskedValue: MaskedSecretMarker,
+			Reason:      "consumer product is not authorized for this secret reference",
+		}, nil
 	}
 
 	effState, expired := s.effectiveStateAt(ref, s.now().UTC())
@@ -947,10 +1090,6 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 		MaskedValue:    MaskedSecretMarker,
 	}
 
-	if len(ref.AllowedConsumers) > 0 && !containsExact(ref.AllowedConsumers, req.ConsumerProduct) {
-		res.Reason = "consumer product is not authorized for this secret reference"
-		return res, nil
-	}
 	if req.ExpectedSecretType != "" && ref.SecretType != req.ExpectedSecretType {
 		res.Reason = "secret reference type mismatch"
 		return res, nil
@@ -1017,7 +1156,8 @@ func (s *SecretReferenceService) ListSecretReferences(
 	return out, nil
 }
 
-// ListAuditEvents retrieves immutable SET-AUD-001 audit events scoped strictly to the caller's tenant.
+// ListAuditEvents retrieves immutable SET-AUD-001 audit events scoped strictly to the caller's
+// tenant AND authorized environment (P1-2).
 func (s *SecretReferenceService) ListAuditEvents(
 	ctx context.Context,
 	auth AuthContext,
@@ -1029,8 +1169,28 @@ func (s *SecretReferenceService) ListAuditEvents(
 	if !auth.CanReadSecretReference() {
 		return nil, ErrPermissionDenied
 	}
-	if refID != "" && !validIdentifier(refID) {
-		return nil, fmt.Errorf("%w: ref_id", ErrInvalidIdentifier)
+	if refID != "" {
+		if err := validateIdentifierOrSecret(refID, "ref_id"); err != nil {
+			return nil, err
+		}
+		if ref, err := s.store.Get(ctx, tenantID, refID); err == nil && ref.EnvironmentID != "" {
+			if err := validateCallerScope(auth, ref.TenantID, ref.EnvironmentID); err != nil {
+				return nil, ErrCrossEnvironment
+			}
+		}
 	}
-	return s.store.ListAudit(ctx, tenantID, refID)
+	raw, err := s.store.ListAudit(ctx, tenantID, refID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AdministrativeAuditEvent, 0, len(raw))
+	for _, ev := range raw {
+		if ev.EnvironmentID != "" && ev.EnvironmentID != "[REDACTED]" {
+			if err := validateCallerScope(auth, ev.TenantID, ev.EnvironmentID); err != nil {
+				continue
+			}
+		}
+		out = append(out, ev)
+	}
+	return out, nil
 }

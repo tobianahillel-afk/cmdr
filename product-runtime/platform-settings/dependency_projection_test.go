@@ -293,3 +293,121 @@ func TestFileDependencyProjectionStoreDurabilityAndRace(t *testing.T) {
 		}
 	}
 }
+
+func TestL2Round1DependencyProjectionSecurityRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 21, 30, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	// P3-3: Truncated 0-byte snapshot file fails closed with ErrCorruptSnapshot.
+	emptyPath := filepath.Join(tmp, "empty-dep.json")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewFileDependencyProjectionStore(emptyPath); !errors.Is(err, ErrCorruptSnapshot) {
+		t.Fatalf("P3-3: truncated empty dependency snapshot must fail with ErrCorruptSnapshot, got %v", err)
+	}
+
+	// P2-1: Duplicate (TenantID, RefID) key in dependency snapshot fails closed with ErrCorruptSnapshot.
+	dupPath := filepath.Join(tmp, "dup-dep.json")
+	dupJSON := `{"schema_version":1,"projections":[{"tenant_id":"tenant-a","ref_id":"p1","kind":"provider","health_state":"available"},{"tenant_id":"tenant-a","ref_id":"p1","kind":"provider","health_state":"degraded"}]}`
+	if err := os.WriteFile(dupPath, []byte(dupJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewFileDependencyProjectionStore(dupPath); !errors.Is(err, ErrCorruptSnapshot) {
+		t.Fatalf("P2-1: duplicate dependency snapshot keys must return ErrCorruptSnapshot, got %v", err)
+	}
+
+	// P1-7: VerifyRuntimeHealthEvidence rejects incompatible asset kind, mismatched dependency kind,
+	// upgrading revoked/unavailable/unauthorized to degraded, and validates canonical multi-dep EvidenceRef!
+	svc := NewDependencyProjectionService(NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
+	admin := NewAuthContext("set-admin", "tenant-a", PermPlatformSettingsDependencyManage).WithEnvironment("env-prod", "env-prod")
+
+	_, _ = svc.UpsertProjection(ctx, admin, UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-wf-only", Kind: DependencyKindProvider,
+		DisplayName: "Workflow Provider", HealthState: DependencyStateAvailable,
+		CompatibleAssetKinds: []string{"workflow"}, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(5 * time.Minute), AuthoritativeSource: "settings", EvidenceRef: "ev-wf",
+	})
+	_, _ = svc.UpsertProjection(ctx, admin, UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "rt-revoked", Kind: DependencyKindRuntime,
+		DisplayName: "Revoked Runtime", HealthState: DependencyStateAvailable, Revoked: true,
+		CompatibleAssetKinds: []string{"tool"}, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(5 * time.Minute), AuthoritativeSource: "settings", EvidenceRef: "ev-rev",
+	})
+	_, _ = svc.UpsertProjection(ctx, admin, UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "dep-1", Kind: DependencyKindProvider,
+		DisplayName: "Dep 1", HealthState: DependencyStateAvailable,
+		CompatibleAssetKinds: []string{"tool"}, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(5 * time.Minute), AuthoritativeSource: "settings", EvidenceRef: "ev-b",
+	})
+	_, _ = svc.UpsertProjection(ctx, admin, UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "dep-2", Kind: DependencyKindRuntime,
+		DisplayName: "Dep 2", HealthState: DependencyStateAvailable,
+		CompatibleAssetKinds: []string{"tool"}, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(5 * time.Minute), AuthoritativeSource: "settings", EvidenceRef: "ev-a",
+	})
+
+	// 1. Incompatible TargetAssetKind ("tool" against workflow-only provider) must be rejected!
+	incompatRes, err := svc.VerifyRuntimeHealthEvidence(ctx, RuntimeHealthCheckRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", DependencyRefIDs: []string{"prov-wf-only"},
+		TargetAssetKind: "tool", ConsumerProduct: "cmdr-studio", RequestedState: DependencyStateAvailable, EvidenceRef: "ev-wf",
+	})
+	if err != nil || incompatRes.Authorized || incompatRes.EffectiveState != DependencyStateIncompatible {
+		t.Fatalf("P1-7: workflow-only provider must not authorize tool, got %#v err=%v", incompatRes, err)
+	}
+
+	// 2. ExpectedKindsByRef mismatch ("runtime" expected vs "provider" actual) must be rejected!
+	wrongKindRes, err := svc.VerifyRuntimeHealthEvidence(ctx, RuntimeHealthCheckRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", DependencyRefIDs: []string{"dep-1"},
+		ExpectedKindsByRef: map[string]DependencyKind{"dep-1": DependencyKindRuntime},
+		TargetAssetKind:    "tool", ConsumerProduct: "cmdr-studio", RequestedState: DependencyStateAvailable, EvidenceRef: "ev-b",
+	})
+	if err != nil || wrongKindRes.Authorized || wrongKindRes.EffectiveState != DependencyStateIncompatible {
+		t.Fatalf("P1-7: mismatched dependency kind must return incompatible, got %#v err=%v", wrongKindRes, err)
+	}
+
+	// 3. Revoked/unavailable projection MUST NOT authorize claiming "degraded"!
+	upgradeRes, err := svc.VerifyRuntimeHealthEvidence(ctx, RuntimeHealthCheckRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", DependencyRefIDs: []string{"rt-revoked"},
+		TargetAssetKind: "tool", ConsumerProduct: "cmdr-studio", RequestedState: DependencyStateDegraded, EvidenceRef: "ev-rev",
+	})
+	if err != nil || upgradeRes.Authorized || upgradeRes.EffectiveState != DependencyStateUnavailable {
+		t.Fatalf("P1-7: revoked dependency must NOT authorize degraded claim, got %#v err=%v", upgradeRes, err)
+	}
+
+	// 4. Multi-dependency canonical sorted EvidenceRef ("ev-a,ev-b") succeeds while partial single ("ev-a") fails!
+	partialEv, _ := svc.VerifyRuntimeHealthEvidence(ctx, RuntimeHealthCheckRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", DependencyRefIDs: []string{"dep-1", "dep-2"},
+		TargetAssetKind: "tool", ConsumerProduct: "cmdr-studio", RequestedState: DependencyStateAvailable, EvidenceRef: "ev-a",
+	})
+	if partialEv.Authorized {
+		t.Fatalf("P1-7: partial single evidence must fail multi-dependency verification: %#v", partialEv)
+	}
+	fullEv, err := svc.VerifyRuntimeHealthEvidence(ctx, RuntimeHealthCheckRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", DependencyRefIDs: []string{"dep-1", "dep-2"},
+		TargetAssetKind: "tool", ConsumerProduct: "cmdr-studio", RequestedState: DependencyStateAvailable, EvidenceRef: "ev-a,ev-b",
+	})
+	if err != nil || !fullEv.Authorized || fullEv.EvidenceRef != "ev-a,ev-b" {
+		t.Fatalf("P1-7: canonical multi-dependency evidence must pass, got %#v err=%v", fullEv, err)
+	}
+	// Exercise direct Put methods on InMemory & File DependencyProjectionStore and severity rank ordering.
+	memDep := NewInMemoryDependencyProjectionStore()
+	if err := memDep.Put(ctx, &DependencyProjection{TenantID: "tenant-a", RefID: "direct-1", Kind: DependencyKindProvider, HealthState: DependencyStateAvailable}); err != nil {
+		t.Fatal(err)
+	}
+	fileDep, err := NewFileDependencyProjectionStore(filepath.Join(tmp, "direct-dep.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fileDep.Put(ctx, &DependencyProjection{TenantID: "tenant-a", RefID: "direct-1", Kind: DependencyKindProvider, HealthState: DependencyStateAvailable}); err != nil {
+		t.Fatal(err)
+	}
+	if dependencySeverityRank(DependencyStateAvailable) >= dependencySeverityRank(DependencyStateDegraded) ||
+		dependencySeverityRank(DependencyStateDegraded) >= dependencySeverityRank(DependencyStateStale) ||
+		dependencySeverityRank(DependencyStateStale) >= dependencySeverityRank(DependencyStateUnavailable) ||
+		dependencySeverityRank(DependencyStateUnavailable) >= dependencySeverityRank(DependencyStateIncompatible) ||
+		dependencySeverityRank(DependencyStateIncompatible) >= dependencySeverityRank(DependencyStateUnauthorized) {
+		t.Fatal("dependencySeverityRank ordering violated")
+	}
+}

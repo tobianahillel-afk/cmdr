@@ -3,6 +3,7 @@ package studiocatalog
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -319,6 +320,23 @@ func (s *DependencyBoundaryService) nextID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, atomic.AddUint64(&s.seq, 1))
 }
 
+func (s *DependencyBoundaryService) resolveCorrelationID(raw string) (string, *ErrorEnvelope) {
+	if raw == "" {
+		return s.nextID("corr-std015"), nil
+	}
+	if hasControlRune(raw) || looksLikeRawSecret(raw) {
+		return "", NewError(ErrorCodeInvalidInput, "correlation_id contains forbidden control runes or raw secret material", s.nextID("corr-std015"), 400, false)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return s.nextID("corr-std015"), nil
+	}
+	if err := validateStoreIdentifier(trimmed, "correlation_id"); err != nil {
+		return "", NewError(ErrorCodeInvalidInput, "correlation_id is invalid", s.nextID("corr-std015"), 400, false)
+	}
+	return trimmed, nil
+}
+
 func (s *DependencyBoundaryService) toSettingsAuth(auth AuthContext, validatedTenantRef string) platformsettings.AuthContext {
 	perms := map[string]bool{}
 	if auth.HasPermission(PermStudioLibraryRead) || auth.HasPermission(PermStudioArtifactManage) || auth.HasPermission(PermStudioSkillRead) {
@@ -360,14 +378,16 @@ func mapSettingsDepState(st platformsettings.DependencyHealthState) StudioDepend
 
 // DiscoverDependencies lists Settings-owned provider/runtime/integration projections and
 // secret-safe opaque Secret Reference metadata visible in the caller's scope (Class 0).
+// Restricted/unauthorized references redact protected metadata per CAP-STD-015 §15,
+// and Secret References stay strictly single-active-tenant per CAP-SET-009 §22 (P2-2, P2-4).
 func (s *DependencyBoundaryService) DiscoverDependencies(
 	ctx context.Context,
 	auth AuthContext,
 	req DiscoverDependenciesRequest,
 ) ([]DiscoveredDependency, *ErrorEnvelope) {
-	corr := strings.TrimSpace(req.CorrelationID)
-	if corr == "" {
-		corr = s.nextID("corr-std015")
+	corr, corrErr := s.resolveCorrelationID(req.CorrelationID)
+	if corrErr != nil {
+		return nil, corrErr
 	}
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
@@ -399,27 +419,39 @@ func (s *DependencyBoundaryService) DiscoverDependencies(
 				if p.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, p.EnvironmentID) {
 					continue
 				}
-				out = append(out, DiscoveredDependency{
-					RefID:                p.RefID,
-					Kind:                 StudioDependencyKind(p.Kind),
-					SettingsOwner:        platformsettings.CanonicalOwnerSettings,
-					TenantID:             p.TenantID,
-					EnvironmentID:        p.EnvironmentID,
-					DisplayName:          p.DisplayName,
-					State:                mapSettingsDepState(p.HealthState),
-					CompatibleAssetKinds: append([]string(nil), p.CompatibleAssetKinds...),
-					ValueExposed:         false,
-					CheckedAt:            p.CheckedAt,
-					ExpiresAt:            p.ExpiresAt,
-					AuthoritativeSource:  p.AuthoritativeSource,
-					EvidenceRef:          p.EvidenceRef,
-					Message:              p.Message,
-				})
+				state := mapSettingsDepState(p.HealthState)
+				item := DiscoveredDependency{
+					RefID:               p.RefID,
+					Kind:                StudioDependencyKind(p.Kind),
+					SettingsOwner:       platformsettings.CanonicalOwnerSettings,
+					TenantID:            p.TenantID,
+					EnvironmentID:       p.EnvironmentID,
+					DisplayName:         p.DisplayName,
+					State:               state,
+					ValueExposed:        false,
+					CheckedAt:           p.CheckedAt,
+					ExpiresAt:           p.ExpiresAt,
+					AuthoritativeSource: p.AuthoritativeSource,
+					EvidenceRef:         p.EvidenceRef,
+					Message:             p.Message,
+				}
+				if state == StudioDepStateUnauthorized {
+					// CAP-STD-015 §15: restricted refs expose only authorized metadata.
+					item.DisplayName = "[RESTRICTED]"
+					item.CompatibleAssetKinds = nil
+					item.ExpiresAt = time.Time{}
+					item.EvidenceRef = ""
+					item.Message = "dependency reference is unauthorized for Studio consumer"
+				} else {
+					item.CompatibleAssetKinds = append([]string(nil), p.CompatibleAssetKinds...)
+				}
+				out = append(out, item)
 			}
 		}
 	}
 
-	if req.Kind == "" || req.Kind == StudioDepKindSecretReference {
+	// CAP-SET-009 §22: Secret References are strictly single-active-tenant (never exposed across MSSP foreign tenants).
+	if (req.Kind == "" || req.Kind == StudioDepKindSecretReference) && strings.TrimSpace(req.TenantRef) == strings.TrimSpace(auth.TenantID) {
 		if s.secrets != nil {
 			refs, err := s.secrets.ListSecretReferences(ctx, settingsAuth, req.TenantRef)
 			if err != nil {
@@ -435,21 +467,27 @@ func (s *DependencyBoundaryService) DiscoverDependencies(
 					}
 				}
 				state := mapSecretEffectiveStateToStudio(r.EffectiveState, r.Reference.AllowedConsumers)
-				out = append(out, DiscoveredDependency{
+				item := DiscoveredDependency{
 					RefID:         r.Reference.RefID,
 					Kind:          StudioDepKindSecretReference,
 					SettingsOwner: platformsettings.CanonicalOwnerSettings,
 					TenantID:      r.Reference.TenantID,
 					EnvironmentID: r.Reference.EnvironmentID,
-					DisplayName:   r.Reference.Purpose,
 					State:         state,
-					SecretType:    r.Reference.SecretType,
 					MaskedValue:   platformsettings.MaskedSecretMarker,
 					ValueExposed:  false,
 					CheckedAt:     r.InspectedAt,
-					ExpiresAt:     r.Reference.ExpiresAt,
 					Message:       "opaque Settings secret reference (raw value never exposed)",
-				})
+				}
+				if state == StudioDepStateUnauthorized {
+					// CAP-STD-015 §15 / P2-2: redact protected purpose, secret_type, and expiry for unauthorized consumer.
+					item.DisplayName = "[RESTRICTED]"
+				} else {
+					item.DisplayName = r.Reference.Purpose
+					item.SecretType = r.Reference.SecretType
+					item.ExpiresAt = r.Reference.ExpiresAt
+				}
+				out = append(out, item)
 			}
 		}
 	}
@@ -488,9 +526,9 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 	auth AuthContext,
 	req ValidateDependencyRequest,
 ) (*DependencyAvailabilityResult, *ErrorEnvelope) {
-	corr := strings.TrimSpace(req.CorrelationID)
-	if corr == "" {
-		corr = s.nextID("corr-std015")
+	corr, corrErr := s.resolveCorrelationID(req.CorrelationID)
+	if corrErr != nil {
+		return nil, corrErr
 	}
 	now := s.now().UTC()
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corr); errEnv != nil {
@@ -502,8 +540,14 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 	if !req.Kind.IsValid() {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid dependency kind", corr, 400, false)
 	}
-	if err := validateStoreIdentifier(req.RefID, "ref_id"); err != nil {
+	if err := validateStoreIdentifier(req.RefID, "ref_id"); err != nil || looksLikeRawSecret(req.RefID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid dependency ref_id", corr, 400, false)
+	}
+	if req.ExpectedSecretType != "" && (validateStoreIdentifier(req.ExpectedSecretType, "expected_secret_type") != nil || looksLikeRawSecret(req.ExpectedSecretType)) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid expected_secret_type", corr, 400, false)
+	}
+	if req.RequiredScope != "" && (validateStoreIdentifier(req.RequiredScope, "required_scope") != nil || looksLikeRawSecret(req.RequiredScope)) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid required_scope", corr, 400, false)
 	}
 	if req.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, req.EnvironmentID) {
 		return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment is outside caller scope", corr, 403, false)
@@ -526,6 +570,12 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 
 	if req.Kind == StudioDepKindSecretReference {
 		base.MaskedDisplay = platformsettings.MaskedSecretMarker
+		// CAP-SET-009 §22 / P2-4: cross-tenant secret reference validation fails closed as unauthorized.
+		if strings.TrimSpace(req.TenantRef) != strings.TrimSpace(auth.TenantID) {
+			base.State = StudioDepStateUnauthorized
+			base.Reason = "cross-tenant secret reference access is forbidden"
+			return base, nil
+		}
 		if s.secrets == nil {
 			base.State = StudioDepStateUnavailable
 			base.Reason = "Platform Settings CAP-SET-009 service unavailable"
@@ -536,15 +586,16 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 			envForCheck = auth.EnvironmentID
 		}
 		check, err := s.secrets.ResolveSecretReferenceForConsumer(ctx, platformsettings.ConsumerSecretCheckRequest{
-			RefID:               req.RefID,
-			TenantID:            req.TenantRef,
-			EnvironmentID:       envForCheck,
-			CallerPrincipalID:   auth.PrincipalID,
-			CallerTenantID:      auth.TenantID,
-			CallerEnvironmentID: auth.EnvironmentID,
-			ConsumerProduct:     studioConsumerProduct,
-			ExpectedSecretType:  req.ExpectedSecretType,
-			RequiredScope:       req.RequiredScope,
+			RefID:                        req.RefID,
+			TenantID:                     req.TenantRef,
+			EnvironmentID:                envForCheck,
+			CallerPrincipalID:            auth.PrincipalID,
+			CallerTenantID:               auth.TenantID,
+			CallerEnvironmentID:          auth.EnvironmentID,
+			CallerAuthorizedEnvironments: cloneStrings(auth.AuthorizedEnvironments),
+			ConsumerProduct:              studioConsumerProduct,
+			ExpectedSecretType:           req.ExpectedSecretType,
+			RequiredScope:                req.RequiredScope,
 		})
 		if err != nil {
 			base.State = StudioDepStateUnavailable
@@ -553,6 +604,12 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 		}
 		if !check.Exists {
 			base.State = StudioDepStateUnavailable
+			base.Reason = check.Reason
+			return base, nil
+		}
+		// Check consumer authorization BEFORE lifecycle flags so unauthorized consumers get unauthorized without lifecycle leaks (P2-2).
+		if !check.Authorized && strings.Contains(check.Reason, "consumer product is not authorized") {
+			base.State = StudioDepStateUnauthorized
 			base.Reason = check.Reason
 			return base, nil
 		}
@@ -599,6 +656,11 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 		base.Reason = "dependency projection not available in Platform Settings"
 		return base, nil
 	}
+	if proj.HealthState == platformsettings.DependencyStateUnauthorized {
+		base.State = StudioDepStateUnauthorized
+		base.Reason = "dependency reference is unauthorized for Studio consumer"
+		return base, nil
+	}
 	if StudioDependencyKind(proj.Kind) != req.Kind {
 		base.State = StudioDepStateIncompatible
 		base.Reason = fmt.Sprintf("Settings reference %q has kind %q, expected %q", proj.RefID, proj.Kind, req.Kind)
@@ -630,9 +692,9 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 	auth AuthContext,
 	req BindDependencyRequest,
 ) (*StudioDependencyBinding, *ErrorEnvelope) {
-	corr := strings.TrimSpace(req.CorrelationID)
-	if corr == "" {
-		corr = s.nextID("corr-std015")
+	corr, corrErr := s.resolveCorrelationID(req.CorrelationID)
+	if corrErr != nil {
+		return nil, corrErr
 	}
 	now := s.now().UTC()
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corr); errEnv != nil {
@@ -644,14 +706,20 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 	if !auth.CanManageAssetKind(req.AssetKind) {
 		return nil, NewError(ErrorCodePermissionDenied, "manage permission for asset kind is required to bind dependencies", corr, 403, false)
 	}
-	if err := validateStoreIdentifier(req.AssetID, "asset_id"); err != nil {
+	if err := validateStoreIdentifier(req.AssetID, "asset_id"); err != nil || looksLikeRawSecret(req.AssetID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid asset_id", corr, 400, false)
 	}
-	if err := validateStoreIdentifier(req.AssetVersion, "asset_version"); err != nil {
+	if err := validateStoreIdentifier(req.AssetVersion, "asset_version"); err != nil || looksLikeRawSecret(req.AssetVersion) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid asset_version", corr, 400, false)
 	}
-	if err := validateStoreIdentifier(req.RefID, "ref_id"); err != nil {
+	if err := validateStoreIdentifier(req.RefID, "ref_id"); err != nil || looksLikeRawSecret(req.RefID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid ref_id", corr, 400, false)
+	}
+	if req.ExpectedSecretType != "" && (validateStoreIdentifier(req.ExpectedSecretType, "expected_secret_type") != nil || looksLikeRawSecret(req.ExpectedSecretType)) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid expected_secret_type", corr, 400, false)
+	}
+	if req.RequiredScope != "" && (validateStoreIdentifier(req.RequiredScope, "required_scope") != nil || looksLikeRawSecret(req.RequiredScope)) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid required_scope", corr, 400, false)
 	}
 	if strings.TrimSpace(req.Purpose) == "" || hasControlRune(req.Purpose) {
 		return nil, NewError(ErrorCodeInvalidInput, "binding purpose is required and must be safe text", corr, 400, false)
@@ -678,37 +746,43 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 		return nil, valErr
 	}
 
-	if assessment.State == StudioDepStateUnauthorized {
-		s.store.appendAudit(DependencyBindingAuditRecord{
-			EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: auth.PrincipalID,
-			TenantID: req.TenantRef, EnvironmentID: resolvedEnv, AssetID: req.AssetID, RefID: req.RefID,
-			Kind: req.Kind, Purpose: strings.TrimSpace(req.Purpose), Action: "bind-denied",
-			HealthSnapshot: assessment.State, Outcome: "denied", Reason: assessment.Reason, Timestamp: now,
-		})
-		return nil, NewError(ErrorCodePermissionDenied, "dependency reference is unauthorized for Studio binding", corr, 403, false)
+	// Preserve Settings dependency environment scope without widening or stripping it (P1-6).
+	effectiveBindingEnv := resolvedEnv
+	if assessment.EnvironmentID != "" {
+		if effectiveBindingEnv == "" {
+			if !EnvironmentVisibleToCaller(auth, assessment.EnvironmentID) {
+				return nil, NewError(ErrorCodeCrossScopeBlocked, "target dependency environment is not authorized for caller", corr, 403, false)
+			}
+			effectiveBindingEnv = assessment.EnvironmentID
+		} else if effectiveBindingEnv != assessment.EnvironmentID {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "binding environment does not match target Settings dependency environment", corr, 403, false)
+		}
 	}
-	if assessment.State == StudioDepStateIncompatible {
+
+	// Strict allowlist: ONLY available or degraded dependencies may be bound (P3-1).
+	if assessment.State != StudioDepStateAvailable && assessment.State != StudioDepStateDegraded {
 		s.store.appendAudit(DependencyBindingAuditRecord{
-			EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: auth.PrincipalID,
-			TenantID: req.TenantRef, EnvironmentID: resolvedEnv, AssetID: req.AssetID, RefID: req.RefID,
+			EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
+			TenantID: req.TenantRef, EnvironmentID: effectiveBindingEnv, AssetID: req.AssetID, RefID: req.RefID,
 			Kind: req.Kind, Purpose: strings.TrimSpace(req.Purpose), Action: "bind-denied",
 			HealthSnapshot: assessment.State, Outcome: "denied", Reason: assessment.Reason, Timestamp: now,
 		})
-		return nil, NewError(ErrorCodeIncompatibleDependency, assessment.Reason, corr, 400, false)
-	}
-	if assessment.State == StudioDepStateUnavailable || assessment.State == StudioDepStateStale {
-		s.store.appendAudit(DependencyBindingAuditRecord{
-			EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: auth.PrincipalID,
-			TenantID: req.TenantRef, EnvironmentID: resolvedEnv, AssetID: req.AssetID, RefID: req.RefID,
-			Kind: req.Kind, Purpose: strings.TrimSpace(req.Purpose), Action: "bind-denied",
-			HealthSnapshot: assessment.State, Outcome: "denied", Reason: assessment.Reason, Timestamp: now,
-		})
-		return nil, NewError(ErrorCodeUnavailableRuntime, assessment.Reason, corr, 400, false)
+		switch assessment.State {
+		case StudioDepStateUnauthorized:
+			return nil, NewError(ErrorCodePermissionDenied, "dependency reference is unauthorized for Studio binding", corr, 403, false)
+		case StudioDepStateIncompatible:
+			return nil, NewError(ErrorCodeIncompatibleDependency, assessment.Reason, corr, 400, false)
+		default:
+			return nil, NewError(ErrorCodeUnavailableRuntime, assessment.Reason, corr, 400, false)
+		}
 	}
 
 	masked := req.RefID
+	var expectedType, reqScope string
 	if req.Kind == StudioDepKindSecretReference {
 		masked = platformsettings.MaskedSecretMarker
+		expectedType = strings.TrimSpace(req.ExpectedSecretType)
+		reqScope = strings.TrimSpace(req.RequiredScope)
 	}
 	binding := &StudioDependencyBinding{
 		BindingID:                    s.nextID("bind-std015"),
@@ -716,12 +790,12 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 		AssetKind:                    req.AssetKind,
 		AssetVersion:                 req.AssetVersion,
 		TenantID:                     req.TenantRef,
-		EnvironmentID:                resolvedEnv,
+		EnvironmentID:                effectiveBindingEnv,
 		RefID:                        req.RefID,
 		Kind:                         req.Kind,
 		Purpose:                      strings.TrimSpace(req.Purpose),
-		ExpectedSecretType:           strings.TrimSpace(req.ExpectedSecretType),
-		RequiredScope:                strings.TrimSpace(req.RequiredScope),
+		ExpectedSecretType:           expectedType,
+		RequiredScope:                reqScope,
 		SettingsOwner:                platformsettings.CanonicalOwnerSettings,
 		MaskedDisplay:                masked,
 		HealthState:                  assessment.State,
@@ -737,7 +811,7 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 	}
 	s.store.put(binding)
 	s.store.appendAudit(DependencyBindingAuditRecord{
-		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: auth.PrincipalID,
+		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
 		TenantID: binding.TenantID, EnvironmentID: binding.EnvironmentID, AssetID: binding.AssetID,
 		BindingID: binding.BindingID, RefID: binding.RefID, Kind: binding.Kind, Purpose: binding.Purpose,
 		Action: "bind-dependency", HealthSnapshot: binding.HealthState, Outcome: "allowed", Timestamp: now,
@@ -747,28 +821,42 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 
 // RefreshDependencyHealth refreshes a Studio binding's read-only health/freshness snapshot
 // directly from Platform Settings without rebinding or altering Settings lifecycle (CAP-STD-015 §17).
+// Enforces RequireActiveTenantMutation (ADR-0008: MSSP read-only) and explicit req.EnvironmentID checks (P1-5).
 func (s *DependencyBoundaryService) RefreshDependencyHealth(
 	ctx context.Context,
 	auth AuthContext,
 	req RefreshDependencyHealthRequest,
 ) (*StudioDependencyBinding, *ErrorEnvelope) {
-	corr := strings.TrimSpace(req.CorrelationID)
-	if corr == "" {
-		corr = s.nextID("corr-std015")
+	corr, corrErr := s.resolveCorrelationID(req.CorrelationID)
+	if corrErr != nil {
+		return nil, corrErr
 	}
 	now := s.now().UTC()
 	if errEnv := ValidateTenantScope(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
+	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corr); errEnv != nil {
+		return nil, errEnv
+	}
 	if !auth.HasPermission(PermStudioLibraryRead) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read is required to refresh dependency health", corr, 403, false)
+	}
+	if req.EnvironmentID != "" {
+		if hasControlRune(req.EnvironmentID) || isWildcardScopeSelector(req.EnvironmentID) || !EnvironmentVisibleToCaller(auth, req.EnvironmentID) {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "requested refresh environment is invalid or unauthorized", corr, 403, false)
+		}
 	}
 	existing, ok := s.store.get(req.TenantRef, req.BindingID)
 	if !ok {
 		return nil, NewError(ErrorCodeAssetNotFound, "dependency binding not found", corr, 404, false)
 	}
-	if existing.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, existing.EnvironmentID) {
-		return nil, NewError(ErrorCodeAssetNotFound, "dependency binding not found", corr, 404, false)
+	if existing.EnvironmentID != "" {
+		if !EnvironmentVisibleToCaller(auth, existing.EnvironmentID) {
+			return nil, NewError(ErrorCodeAssetNotFound, "dependency binding not found", corr, 404, false)
+		}
+		if req.EnvironmentID != "" && strings.TrimSpace(req.EnvironmentID) != existing.EnvironmentID {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "requested refresh environment does not match binding environment", corr, 403, false)
+		}
 	}
 
 	assessment, valErr := s.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
@@ -795,7 +883,7 @@ func (s *DependencyBoundaryService) RefreshDependencyHealth(
 	updated.HealthRefreshedAt = now
 	s.store.put(updated)
 	s.store.appendAudit(DependencyBindingAuditRecord{
-		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: auth.PrincipalID,
+		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
 		TenantID: updated.TenantID, EnvironmentID: updated.EnvironmentID, AssetID: updated.AssetID,
 		BindingID: updated.BindingID, RefID: updated.RefID, Kind: updated.Kind, Purpose: updated.Purpose,
 		Action: "refresh-health", HealthSnapshot: updated.HealthState, Outcome: "allowed", Timestamp: now,
@@ -827,7 +915,8 @@ func (s *DependencyBoundaryService) ListBindings(
 	return out, nil
 }
 
-// ListBindingAudit returns immutable CAP-STD-015 provenance records for the caller's tenant.
+// ListBindingAudit returns immutable CAP-STD-015 provenance records filtered by the caller's
+// tenant AND environment visibility (P1-2).
 func (s *DependencyBoundaryService) ListBindingAudit(
 	ctx context.Context,
 	auth AuthContext,
@@ -840,7 +929,15 @@ func (s *DependencyBoundaryService) ListBindingAudit(
 	if !auth.HasPermission(PermStudioLibraryRead) {
 		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read is required", corr, 403, false)
 	}
-	return s.store.listAudit(tenantRef, assetID), nil
+	raw := s.store.listAudit(tenantRef, assetID)
+	out := make([]DependencyBindingAuditRecord, 0, len(raw))
+	for _, rec := range raw {
+		if rec.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, rec.EnvironmentID) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, nil
 }
 
 // Permanently blocked REQ-PROD-006 execution triggers on DependencyBoundaryService.
@@ -860,8 +957,11 @@ func (s *DependencyBoundaryService) Trigger(_ context.Context, _ AuthContext, _ 
 	return NewError(ErrorCodeExecutionBlocked, "Dependency boundary cannot execute tools or providers (REQ-PROD-006)", s.nextID("corr-std015"), 400, false)
 }
 
+var studioPEMKeyPattern = regexp.MustCompile(`(?i)-----\s*BEGIN\s+[A-Z0-9 ]*(?:PRIVATE\s+KEY|CERTIFICATE|OPENSSH|PGP)`)
+
 func looksLikeRawSecret(v string) bool {
-	return inlineAuthHeaderPattern.MatchString(v) ||
+	return studioPEMKeyPattern.MatchString(v) ||
+		inlineAuthHeaderPattern.MatchString(v) ||
 		inlineBearerPattern.MatchString(v) ||
 		inlineCredURLPattern.MatchString(v) ||
 		inlineTokenPattern.MatchString(v) ||

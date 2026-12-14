@@ -43,15 +43,16 @@ func (a *PlatformSettingsSecretAuthorizer) VerifySecretReference(
 		}, nil
 	}
 	res, err := a.service.ResolveSecretReferenceForConsumer(ctx, platformsettings.ConsumerSecretCheckRequest{
-		RefID:               req.RefID,
-		TenantID:            req.TenantID,
-		EnvironmentID:       req.EnvironmentID,
-		CallerPrincipalID:   req.CallerPrincipalID,
-		CallerTenantID:      req.CallerTenantID,
-		CallerEnvironmentID: req.CallerEnvironmentID,
-		ConsumerProduct:     studioConsumerProduct,
-		ExpectedSecretType:  req.SecretType,
-		RequiredScope:       req.RequiredScope,
+		RefID:                        req.RefID,
+		TenantID:                     req.TenantID,
+		EnvironmentID:                req.EnvironmentID,
+		CallerPrincipalID:            req.CallerPrincipalID,
+		CallerTenantID:               req.CallerTenantID,
+		CallerEnvironmentID:          req.CallerEnvironmentID,
+		CallerAuthorizedEnvironments: cloneStrings(req.CallerAuthorizedEnvironments),
+		ConsumerProduct:              studioConsumerProduct,
+		ExpectedSecretType:           req.SecretType,
+		RequiredScope:                req.RequiredScope,
 	})
 	if err != nil {
 		return SecretReferenceCheckResult{
@@ -91,21 +92,26 @@ func NewPlatformSettingsRuntimeHealthAuthority(
 	}
 }
 
-func mapStudioHealthToSettingsState(status RuntimeAvailabilityStatus) platformsettings.DependencyHealthState {
-	switch strings.ToLower(strings.TrimSpace(status.HealthStatus)) {
+func mapStudioHealthToSettingsState(status RuntimeAvailabilityStatus) (platformsettings.DependencyHealthState, bool) {
+	hs := strings.ToLower(strings.TrimSpace(status.HealthStatus))
+	// Reject contradictory availability flags (e.g., IsAvailable=true paired with HealthStatus="degraded", P1-7).
+	if status.IsAvailable && hs != "" && hs != "available" {
+		return "", false
+	}
+	switch hs {
 	case "available":
-		return platformsettings.DependencyStateAvailable
+		return platformsettings.DependencyStateAvailable, true
 	case "degraded", "partial":
-		return platformsettings.DependencyStateDegraded
+		return platformsettings.DependencyStateDegraded, true
 	case "stale":
-		return platformsettings.DependencyStateStale
+		return platformsettings.DependencyStateStale, true
 	case "unavailable":
-		return platformsettings.DependencyStateUnavailable
+		return platformsettings.DependencyStateUnavailable, true
 	default:
 		if status.IsAvailable {
-			return platformsettings.DependencyStateAvailable
+			return platformsettings.DependencyStateAvailable, true
 		}
-		return platformsettings.DependencyStateUnavailable
+		return platformsettings.DependencyStateUnavailable, true
 	}
 }
 
@@ -121,38 +127,51 @@ func (a *PlatformSettingsRuntimeHealthAuthority) VerifyRuntimeHealthReport(
 			Reason:     "Platform Settings runtime health authority is unavailable",
 		}, nil
 	}
-	tool, err := a.tools.Get(ctx, req.TenantID, req.ToolID)
+	reqTenant := strings.TrimSpace(req.TenantID)
+	tool, err := a.tools.Get(ctx, reqTenant, req.ToolID)
 	if err != nil || tool == nil {
 		return RuntimeHealthVerificationResult{
 			Authorized: false,
 			Reason:     fmt.Sprintf("tool %q not found in canonical ToolStore", req.ToolID),
 		}, nil
 	}
-	refIDs := collectToolSettingsDependencyRefs(tool)
+	if strings.TrimSpace(tool.TenantID) != reqTenant {
+		return RuntimeHealthVerificationResult{
+			Authorized: false,
+			Reason:     "canonical tool tenant does not match reported runtime health tenant",
+		}, nil
+	}
+	targetEnv := strings.TrimSpace(req.EnvironmentID)
+	toolEnv := strings.TrimSpace(tool.EnvironmentID)
+	if targetEnv != toolEnv {
+		return RuntimeHealthVerificationResult{
+			Authorized: false,
+			Reason:     "reported runtime health environment must strictly match canonical tool environment",
+		}, nil
+	}
+	mappedState, ok := mapStudioHealthToSettingsState(req.Status)
+	if !ok {
+		return RuntimeHealthVerificationResult{
+			Authorized: false,
+			Reason:     "contradictory runtime availability flags: is_available=true requires health_status='available'",
+		}, nil
+	}
+	refIDs, expectedKinds := collectToolSettingsDependencyRefs(tool)
 	if len(refIDs) == 0 {
 		return RuntimeHealthVerificationResult{
 			Authorized: false,
 			Reason:     "tool declares no bound Platform Settings provider, runtime, or integration references",
 		}, nil
 	}
-	targetEnv := strings.TrimSpace(req.EnvironmentID)
-	toolEnv := strings.TrimSpace(tool.EnvironmentID)
-	if toolEnv != "" && targetEnv != "" && toolEnv != targetEnv {
-		return RuntimeHealthVerificationResult{
-			Authorized: false,
-			Reason:     "reported runtime health environment does not match canonical tool environment",
-		}, nil
-	}
-	if targetEnv == "" {
-		targetEnv = toolEnv
-	}
 	res, err := a.dependencies.VerifyRuntimeHealthEvidence(ctx, platformsettings.RuntimeHealthCheckRequest{
-		TenantID:         req.TenantID,
-		EnvironmentID:    targetEnv,
-		DependencyRefIDs: refIDs,
-		ConsumerProduct:  studioConsumerProduct,
-		RequestedState:   mapStudioHealthToSettingsState(req.Status),
-		EvidenceRef:      strings.TrimSpace(req.Status.EvidenceRef),
+		TenantID:           reqTenant,
+		EnvironmentID:      targetEnv,
+		DependencyRefIDs:   refIDs,
+		ExpectedKindsByRef: expectedKinds,
+		TargetAssetKind:    string(AssetKindTool),
+		ConsumerProduct:    studioConsumerProduct,
+		RequestedState:     mappedState,
+		EvidenceRef:        strings.TrimSpace(req.Status.EvidenceRef),
 	})
 	if err != nil {
 		return RuntimeHealthVerificationResult{
@@ -169,24 +188,44 @@ func (a *PlatformSettingsRuntimeHealthAuthority) VerifyRuntimeHealthReport(
 	}, nil
 }
 
-func collectToolSettingsDependencyRefs(tool *ToolDefinition) []string {
+func collectToolSettingsDependencyRefs(tool *ToolDefinition) ([]string, map[string]platformsettings.DependencyKind) {
 	seen := make(map[string]bool)
 	out := make([]string, 0)
-	add := func(id string) {
+	kinds := make(map[string]platformsettings.DependencyKind)
+	add := func(id string, kind platformsettings.DependencyKind) {
 		trimmed := strings.TrimSpace(id)
-		if trimmed != "" && !seen[trimmed] {
+		if trimmed == "" {
+			return
+		}
+		if !seen[trimmed] {
 			seen[trimmed] = true
 			out = append(out, trimmed)
 		}
+		if kind != "" {
+			kinds[trimmed] = kind
+		}
 	}
 	for _, pr := range tool.ProviderRefs {
-		add(pr.ProviderID)
+		var k platformsettings.DependencyKind
+		switch strings.ToLower(strings.TrimSpace(pr.ProviderType)) {
+		case "provider", "model-provider":
+			k = platformsettings.DependencyKindProvider
+		case "runtime", "runtime-host":
+			k = platformsettings.DependencyKindRuntime
+		case "integration":
+			k = platformsettings.DependencyKindIntegration
+		}
+		add(pr.ProviderID, k)
 	}
 	for _, dep := range tool.Dependencies {
 		switch strings.ToLower(strings.TrimSpace(dep.Kind)) {
-		case "provider", "runtime", "integration":
-			add(dep.RefID)
+		case "provider":
+			add(dep.RefID, platformsettings.DependencyKindProvider)
+		case "runtime":
+			add(dep.RefID, platformsettings.DependencyKindRuntime)
+		case "integration":
+			add(dep.RefID, platformsettings.DependencyKindIntegration)
 		}
 	}
-	return out
+	return out, kinds
 }

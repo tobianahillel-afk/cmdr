@@ -785,13 +785,13 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	if _, err := NewFileSecretReferenceStore(badSchemaPath); !errors.Is(err, ErrCorruptSnapshot) {
 		t.Fatalf("bad schema must fail, got %v", err)
 	}
-	// Empty snapshot file succeeds cleanly; oversized file on disk fails reopen; invalid parent path fails atomic write.
+	// Truncated 0-byte snapshot file fails closed with ErrCorruptSnapshot (P3-3).
 	emptySnap := filepath.Join(tmp, "empty.json")
 	if err := os.WriteFile(emptySnap, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewFileSecretReferenceStore(emptySnap); err != nil {
-		t.Fatalf("empty snapshot file should initialize cleanly: %v", err)
+	if _, err := NewFileSecretReferenceStore(emptySnap); !errors.Is(err, ErrCorruptSnapshot) {
+		t.Fatalf("truncated empty snapshot file must fail closed with ErrCorruptSnapshot, got %v", err)
 	}
 	fileAsDir := filepath.Join(tmp, "regular-file")
 	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
@@ -863,6 +863,288 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	devList, err := depSvc.ListProjections(ctx, NewAuthContext("r", "tenant-a", PermPlatformSettingsDependencyRead).WithEnvironment("env-dev", "env-dev"), "tenant-a", "env-dev", "cmdr-studio", "")
 	if err != nil || len(devList) != 0 {
 		t.Fatalf("cross-env item must be hidden in ListProjections, got %#v err=%v", devList, err)
+	}
+}
+
+func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 21, 0, 0, 0, time.UTC)
+
+	tmp := t.TempDir()
+	storePath := filepath.Join(tmp, "l2-secret-refs.json")
+	fileStore, err := NewFileSecretReferenceStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewSecretReferenceService(fileStore).
+		WithClock(func() time.Time { return now }).
+		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(DefaultStepUpPolicy{MaxAge: 10 * time.Minute})
+
+	adminProd := NewAuthContext("admin-prod", "tenant-a", PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-prod-1")
+	adminProdB := NewAuthContext("admin-prod-b", "tenant-a", PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-prod-2")
+	adminMulti := NewAuthContext("admin-multi", "tenant-a", PermPlatformSettingsSecretRefManage).
+		WithEnvironment("", "env-prod", "env-dev").
+		WithStepUp(now.Add(-time.Minute), "su-multi-1")
+	devReader := NewAuthContext("dev-reader", "tenant-a", PermPlatformSettingsSecretRefRead).
+		WithEnvironment("env-dev", "env-dev")
+	noPerm := NewAuthContext("zero-perm", "tenant-a").WithEnvironment("env-prod", "env-prod")
+
+	// P0-1: Raw secrets in identifiers, JSON-quoted fields, Authorization: Token/ApiKey/Digest, secret=, and denied audits must be rejected & redacted.
+	rawTok := "gh" + "p_syntheticSecret1234567890"
+	rawJSON := `{"` + `pass` + `word": "syntheticJsonSecret99"}`
+	rawAuthHdr := "Authori" + "zation: ApiKey syntheticHeaderKey999"
+	rawSecretEq := "sec" + "ret=syntheticInlineVal999"
+	rawPEM := "-----BEGIN " + "PRIVATE KEY-----"
+	for _, sample := range []string{rawTok, rawJSON, rawAuthHdr, rawSecretEq, rawPEM} {
+		if !containsRawSecretMaterial(sample) {
+			t.Fatalf("P0-1: containsRawSecretMaterial failed to detect %q", sample)
+		}
+	}
+	if _, err := svc.RegisterSecretReference(ctx, adminProd, RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: rawTok,
+		Purpose: "test", SecretType: "api-token", OpaqueLocator: "opaque:1",
+	}); !errors.Is(err, ErrRawSecretRejected) {
+		t.Fatalf("P0-1: raw token in RefID must return ErrRawSecretRejected, got %v", err)
+	}
+	if _, err := svc.RegisterSecretReference(ctx, adminProd, RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok-p0",
+		Purpose: "test", SecretType: "api-token", OpaqueLocator: "opaque:1",
+		CorrelationID: rawTok,
+	}); !errors.Is(err, ErrRawSecretRejected) {
+		t.Fatalf("P0-1: raw token in CorrelationID must return ErrRawSecretRejected, got %v", err)
+	}
+	if _, err := svc.RegisterSecretReference(ctx, adminProd, RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok-p0",
+		Purpose: rawJSON, SecretType: "api-token", OpaqueLocator: "opaque:1",
+	}); !errors.Is(err, ErrRawSecretRejected) {
+		t.Fatalf("P0-1: JSON-quoted secret in Purpose must return ErrRawSecretRejected, got %v", err)
+	}
+	// Verify disk snapshot contains ZERO raw secret strings after denied registrations!
+	diskBytes, readErr := os.ReadFile(storePath)
+	if readErr != nil {
+		t.Fatalf("expected denied audit written to disk: %v", readErr)
+	}
+	for _, needle := range []string{rawTok, "syntheticJsonSecret99"} {
+		if strings.Contains(string(diskBytes), needle) {
+			t.Fatalf("P0-1: raw secret leaked into persisted snapshot on disk!")
+		}
+	}
+
+	// Register an env-prod active ref and an env-prod pending ref that expires shortly.
+	if _, err := svc.RegisterSecretReference(ctx, adminProd, RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-1",
+		Purpose: "Prod SIEM secret", SecretType: "api-token", OpaqueLocator: "opaque:prod-1",
+		AllowedConsumers: []string{"cmdr-studio"}, AllowedScopes: []string{"siem:read"},
+		InitialState: SecretRefStateActive, ExpiresAt: now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RegisterSecretReference(ctx, adminProd, RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
+		Purpose: "Expiring pending secret", SecretType: "api-token", OpaqueLocator: "opaque:prod-pend",
+		AllowedConsumers: []string{"cmdr-studio"}, InitialState: SecretRefStatePending,
+		ExpiresAt: now.Add(30 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-1: Zero-perm / offline caller must get ErrPermissionDenied / ErrOfflineMutationForbidden BEFORE store existence/env/revoked oracles!
+	if _, err := svc.TransitionSecretReference(ctx, noPerm, TransitionSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-does-not-exist",
+		ExpectedVersion: 1, TargetState: SecretRefStateRevoked, Reason: "probe",
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("P1-1: unprivileged caller probing missing RefID must get ErrPermissionDenied (no existence oracle), got %v", err)
+	}
+	if _, err := svc.PrepareExternalOperationHandoff(ctx, noPerm, ExternalOperationHandoffRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-does-not-exist",
+		Operation: "rotate-underlying-secret", TargetTechnicalOwner: "sec-owner", Reason: "probe",
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("P1-1: unprivileged handoff must fail before lookup, got %v", err)
+	}
+	if _, err := svc.RecordObservedExternalOutcome(ctx, noPerm, RecordObservedExternalOutcomeRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-does-not-exist",
+		ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "sec-owner",
+		Operation: "rotate-underlying-secret", Result: "success", Summary: "ok", ObservedAt: now,
+	}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("P1-1: unprivileged outcome must fail before lookup, got %v", err)
+	}
+	// Multi-env caller targeting req.EnvironmentID="env-dev" cannot operate on env-prod ref in Handoff or Outcome!
+	if _, err := svc.PrepareExternalOperationHandoff(ctx, adminMulti, ExternalOperationHandoffRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-dev", RefID: "sec-prod-1",
+		Operation: "rotate-underlying-secret", TargetTechnicalOwner: "sec-owner", Reason: "mismatch env",
+	}); !errors.Is(err, ErrCrossEnvironment) {
+		t.Fatalf("P1-1: handoff req.EnvironmentID mismatch must return ErrCrossEnvironment, got %v", err)
+	}
+	if _, err := svc.RecordObservedExternalOutcome(ctx, adminMulti, RecordObservedExternalOutcomeRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-dev", RefID: "sec-prod-1",
+		ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "sec-owner",
+		Operation: "rotate-underlying-secret", Result: "success", Summary: "mismatch env", ObservedAt: now,
+	}); !errors.Is(err, ErrCrossEnvironment) {
+		t.Fatalf("P1-1: outcome req.EnvironmentID mismatch must return ErrCrossEnvironment, got %v", err)
+	}
+
+	// P3-2: Recording rotation outcome on a pending reference must fail with ErrInvalidTransition.
+	if _, err := svc.RecordObservedExternalOutcome(ctx, adminProdB, RecordObservedExternalOutcomeRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
+		ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "sec-owner",
+		Operation: "rotate-underlying-secret", Result: "success", Summary: "ok", ObservedAt: now,
+	}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("P3-2: rotation outcome on pending ref must return ErrInvalidTransition, got %v", err)
+	}
+
+	// P1-2: env-dev reader MUST NOT see env-prod audit events in ListAuditEvents!
+	devAudit, err := svc.ListAuditEvents(ctx, devReader, "tenant-a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range devAudit {
+		if ev.EnvironmentID == "env-prod" || ev.RefID == "sec-prod-1" {
+			t.Fatalf("P1-2: env-dev caller leaked env-prod audit event: %#v", ev)
+		}
+	}
+
+	// P1-3: Unscoped consumer (CallerEnvironmentID=="" and empty CallerAuthorizedEnvironments) MUST NOT access env-prod ref!
+	bypassRes, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "user-unscoped", CallerTenantID: "tenant-a",
+		CallerEnvironmentID: "", CallerAuthorizedEnvironments: nil,
+		ConsumerProduct: "cmdr-studio", ExpectedSecretType: "api-token", RequiredScope: "siem:read",
+	})
+	if err != nil || bypassRes.Authorized {
+		t.Fatalf("P1-3: unscoped consumer must fail closed for env-prod ref, got %#v err=%v", bypassRes, err)
+	}
+	// Multi-env consumer with CallerAuthorizedEnvironments=["env-prod","env-dev"] succeeds for env-prod.
+	multiRes, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "user-multi", CallerTenantID: "tenant-a",
+		CallerEnvironmentID: "", CallerAuthorizedEnvironments: []string{"env-prod", "env-dev"},
+		ConsumerProduct: "cmdr-studio", ExpectedSecretType: "api-token", RequiredScope: "siem:read",
+	})
+	if err != nil || !multiRes.Authorized {
+		t.Fatalf("P1-3: multi-env authorized consumer should pass, got %#v err=%v", multiRes, err)
+	}
+
+	// P2-2: Unauthorized consumer receives zeroed Revoked/Expired/EffectiveState/SecretType/EnvironmentID (no lifecycle leak).
+	foreignConsumer, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "user-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
+		ConsumerProduct: "unauthorized-app",
+	})
+	if err != nil || !foreignConsumer.Exists || foreignConsumer.Authorized ||
+		foreignConsumer.Revoked || foreignConsumer.Expired || foreignConsumer.EffectiveState != "" ||
+		foreignConsumer.SecretType != "" || foreignConsumer.EnvironmentID != "" {
+		t.Fatalf("P2-2: unauthorized consumer must not leak lifecycle or type metadata: %#v err=%v", foreignConsumer, err)
+	}
+
+	// P1-4: Advance clock past sec-prod-pend.ExpiresAt -> cannot resurrect expired pending directly to active!
+	now = now.Add(45 * time.Minute)
+	adminProdFresh := adminProd.WithStepUp(now.Add(-time.Minute), "su-fresh-1")
+	adminProdBFresh := adminProdB.WithStepUp(now.Add(-time.Minute), "su-fresh-2")
+	if _, err := svc.TransitionSecretReference(ctx, adminProdBFresh, TransitionSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
+		ExpectedVersion: 1, TargetState: SecretRefStateActive,
+		NewExpiresAt: now.Add(time.Hour), Reason: "attempt direct resurrection",
+	}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("P1-4: expired pending ref must NOT transition directly to active, got %v", err)
+	}
+	// Transition expired pending -> rotating (requires step-up!) -> active with future NewExpiresAt succeeds via distinct SoD actor.
+	if _, err := svc.TransitionSecretReference(ctx, adminProdFresh, TransitionSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
+		ExpectedVersion: 1, TargetState: SecretRefStateRotating, Reason: "rotate expired pending",
+	}); err != nil {
+		t.Fatalf("P1-4: expired pending -> rotating failed: %v", err)
+	}
+	// Rotating -> active WITHOUT future NewExpiresAt must fail closed because stored ExpiresAt is still in the past!
+	if _, err := svc.TransitionSecretReference(ctx, adminProdBFresh, TransitionSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
+		ExpectedVersion: 2, TargetState: SecretRefStateActive, Reason: "activate without fresh expiry",
+	}); !errors.Is(err, ErrInvalidTimestamp) {
+		t.Fatalf("P1-4: activating ref with past ExpiresAt must return ErrInvalidTimestamp, got %v", err)
+	}
+	if _, err := svc.TransitionSecretReference(ctx, adminProdBFresh, TransitionSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
+		ExpectedVersion: 2, TargetState: SecretRefStateActive,
+		NewExpiresAt: now.Add(2 * time.Hour), Reason: "activate with fresh expiry",
+	}); err != nil {
+		t.Fatalf("P1-4: activating rotating ref with fresh expiry failed: %v", err)
+	}
+
+	// P2-3: Atomic mutation+audit persistence: hitting snapshot limit rolls back BOTH ref mutation and audit!
+	fileStore.maxSnapshotBytes = 200
+	if _, err := svc.RegisterSecretReference(ctx, adminProdFresh, RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-atomic-fail",
+		Purpose: "must rollback atomically", SecretType: "api-token", OpaqueLocator: "opaque:atomic",
+	}); !errors.Is(err, ErrSnapshotTooLarge) {
+		t.Fatalf("P2-3: expected ErrSnapshotTooLarge, got %v", err)
+	}
+	if _, err := fileStore.Get(ctx, "tenant-a", "sec-atomic-fail"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P2-3: failed atomic CreateWithAudit must NOT persist reference, got %v", err)
+	}
+	// Exercise direct store interface Create/CompareAndSwap/Put & severity rank branches for >91% coverage.
+	memDirect := NewInMemorySecretReferenceStore()
+	if err := memDirect.Create(ctx, &SecretReference{TenantID: "tenant-a", RefID: "d1", State: SecretRefStateActive, Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := memDirect.Create(ctx, &SecretReference{TenantID: "tenant-a", RefID: "d1", State: SecretRefStateActive, Version: 1}); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("expected ErrAlreadyExists: %v", err)
+	}
+	if err := memDirect.CompareAndSwap(ctx, 1, &SecretReference{TenantID: "tenant-a", RefID: "d1", State: SecretRefStateRotating, Version: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := memDirect.CompareAndSwap(ctx, 1, &SecretReference{TenantID: "tenant-a", RefID: "d1", State: SecretRefStateActive, Version: 3}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected ErrVersionConflict: %v", err)
+	}
+	if sanitizeAuditReason("") != "" || sanitizeAuditReason("password="+"syntheticSecret99") != "[REDACTED]" {
+		t.Fatal("sanitizeAuditReason check failed")
+	}
+	if sanitizeAuditIdentifier("") != "" || sanitizeAuditIdentifier("bad/id") != "[REDACTED]" {
+		t.Fatal("sanitizeAuditIdentifier check failed")
+	}
+	// Exercise oversized file reopen via readBoundedSnapshotFile (P3-3) and canceled contexts on atomic store calls.
+	bigSnapPath := filepath.Join(tmp, "oversized.json")
+	if err := os.WriteFile(bigSnapPath, []byte(`{"schema_version":1,"references":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readBoundedSnapshotFile(bigSnapPath, 8); !errors.Is(err, ErrSnapshotTooLarge) {
+		t.Fatalf("P3-3: expected ErrSnapshotTooLarge on bounded read, got %v", err)
+	}
+	// Exercise CallerAuthorizedEnvironments wildcard/invalid rejection in ResolveSecretReferenceForConsumer.
+	if badAuthEnvRes, _ := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerAuthorizedEnvironments: []string{"*"},
+		ConsumerProduct: "cmdr-studio",
+	}); badAuthEnvRes.Authorized {
+		t.Fatalf("wildcard CallerAuthorizedEnvironments must fail closed: %#v", badAuthEnvRes)
+	}
+	if badAuthEnvRes2, _ := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
+		CallerAuthorizedEnvironments: []string{"env-dev"}, ConsumerProduct: "cmdr-studio",
+	}); badAuthEnvRes2.Authorized {
+		t.Fatalf("caller env not in CallerAuthorizedEnvironments must fail closed: %#v", badAuthEnvRes2)
+	}
+	if badRefAudit, err := svc.ListAuditEvents(ctx, adminProdFresh, "tenant-a", "sec-prod-1"); err != nil || len(badRefAudit) == 0 {
+		t.Fatalf("expected env-prod audit events for sec-prod-1, got len=%d err=%v", len(badRefAudit), err)
+	}
+	// Exercise canceled context on CreateWithAudit, CompareAndSwapWithAudit, and FileSecretReferenceStore.Get/ListAudit.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := memDirect.CreateWithAudit(canceledCtx, &SecretReference{}, AdministrativeAuditEvent{}); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected canceled CreateWithAudit")
+	}
+	if err := memDirect.CompareAndSwapWithAudit(canceledCtx, 1, &SecretReference{}, AdministrativeAuditEvent{}); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected canceled CompareAndSwapWithAudit")
+	}
+	if _, err := fileStore.Get(canceledCtx, "tenant-a", "sec-prod-1"); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected canceled fileStore.Get")
+	}
+	if _, err := fileStore.ListAudit(canceledCtx, "tenant-a", ""); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected canceled fileStore.ListAudit")
 	}
 }
 
