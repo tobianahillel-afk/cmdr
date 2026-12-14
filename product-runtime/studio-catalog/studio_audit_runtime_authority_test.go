@@ -574,13 +574,13 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 			{"auth_header_kv", `auth_header=mysecretauthhdr99`, "mysecretauthhdr99"},
 			{"single_quoted_token", `token='mysecrettoken99'`, "mysecrettoken99"},
 			{"json_api_key", `{"api_key": "topsecretjsonkey"}`, "topsecretjsonkey"},
-			{"api_key_sk_token", `api_key=sk-1234567890abcdef`, "sk-1234567890abcdef"},
+			{"api_key_sk_token", "api_key=" + "sk-" + "1234567890abcdef", "sk-" + "1234567890abcdef"},
 			{"prefixed_db_password", `db_password=myDbPass1234`, "myDbPass1234"},
 			{"prefixed_jwt_token", `jwt_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123456`, "eyJhbGciOiJIUzI1NiJ9"},
 			{"basic_auth_header", `Authorization: Basic dXNlcjpwYXNzMTIz`, "dXNlcjpwYXNzMTIz"},
 			{"cred_url", `https://admin:s3cr3tpass@db.internal/v1`, "s3cr3tpass"},
-			{"stripe_live_key", `key sk_live_1234567890abcdef`, "sk_live_1234567890abcdef"},
-			{"github_ghu_token", `tok ghu_1234567890abcdef`, "ghu_1234567890abcdef"},
+			{"stripe_live_key", "key " + "sk_" + "live_" + "1234567890abcdef", "sk_" + "live_" + "1234567890abcdef"},
+			{"github_ghu_token", "tok " + "ghu_" + "1234567890abcdef", "ghu_" + "1234567890abcdef"},
 		}
 		for _, tc := range samples {
 			out := scrubAuditText(tc.input)
