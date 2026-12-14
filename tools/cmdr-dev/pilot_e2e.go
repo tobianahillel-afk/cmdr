@@ -451,11 +451,11 @@ func validatePilotContextEnvelopeHardeningFollowupProof(root, oldCommit, current
 	}
 	approvedPR253 := map[string]string{
 		"product-runtime/context-envelope/cmd/perf-probe/main_test.go": "b3a155cd44dcac7246cc5096d02a20534deffd31",
-		"product-runtime/context-envelope/envelope.go":                 "0b1f08e7eff8ac254047c41fa62501d2e7afb96e",
-		"product-runtime/context-envelope/envelope_test.go":            "a8daedfe153e98447574fb359b92e35535ceb6a3",
+		"product-runtime/context-envelope/envelope.go":                 "c9f46df335c2a67a26b2fa5e1e0708d1b82a4a3d",
+		"product-runtime/context-envelope/envelope_test.go":            "d3a9952196df502f0245f1829101b1a616f98295",
 		"product-runtime/context-envelope/go.mod":                      "b5add9402cbb87b72fb3dc46c21f683eb1a4b77f",
-		"product-runtime/context-envelope/return_guard.go":             "93fa50c016c1ca7558eb4782aa6ef30d0c4b0261",
-		"product-runtime/context-envelope/return_guard_test.go":        "68028c34aced58bd06d74dca78f06639007bc71e",
+		"product-runtime/context-envelope/return_guard.go":             "a284e7e9e91a67389bce5a6d7029f80e438d3170",
+		"product-runtime/context-envelope/return_guard_test.go":        "d600f450751e733c7b2b73ffddea56317c93d77b",
 	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", pilotSecurityRuntimeRoot) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
 	out, err := diff.Output()

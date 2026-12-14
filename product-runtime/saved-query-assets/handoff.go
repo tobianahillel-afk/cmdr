@@ -25,6 +25,8 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		(len(in.AuthorizedEnvironments) > 0 && !containsValidScope(in.AuthorizedEnvironments, in.EnvironmentRef)) ||
 		in.TenantRef != projection.TenantRef || in.EnvironmentRef != projection.EnvironmentRef ||
 		projection.QueryTenantRef != projection.TenantRef ||
+		strings.TrimSpace(projection.AssetID) == "" ||
+		(projection.AssetKind != AssetSavedSearch && projection.AssetKind != AssetQueryAsset) ||
 		strings.TrimSpace(projection.QueryRef) == "" || strings.TrimSpace(projection.QueryVersion) == "" {
 		return reject(ErrorHandoffScopeMismatch)
 	}
@@ -58,6 +60,9 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		})
 	}
 
+	if len(projection.Sources) == 0 {
+		return reject(ErrorHandoffIneligible)
+	}
 	sources := make([]HandoffSourceContext, 0, len(projection.Sources))
 	for _, source := range projection.Sources {
 		if strings.TrimSpace(source.ID) == "" || source.TenantRef != projection.TenantRef {
@@ -90,7 +95,7 @@ func BuildExecutionHandoff(projected Result, in HandoffInput) HandoffResult {
 		SourceReevaluationRequired:     true,
 		PermissionReevaluationRequired: true,
 		OriginalAssetImmutable:         true,
-		Authoritative:                  projection.Authoritative,
+		Authoritative:                  false,
 	}
 	return result
 }

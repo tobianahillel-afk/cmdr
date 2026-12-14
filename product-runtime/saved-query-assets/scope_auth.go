@@ -10,6 +10,9 @@ import (
 )
 
 // ResolvedAsset is the authoritative owner view of a Saved Search / Query Asset.
+// When QueryRef, QueryVersion, or RequiredSourceIDs are populated by the canonical
+// owner, ProjectAuthorized and BuildExecutionHandoffAuthorized enforce exact binding
+// so callers cannot detach a QueryRef or strip prerequisite Data Sources.
 type ResolvedAsset struct {
 	Exists              bool
 	Allowed             bool
@@ -17,6 +20,9 @@ type ResolvedAsset struct {
 	Kind                AssetKind
 	AuthorRef           string
 	ValidationState     ValidationState
+	QueryRef            string
+	QueryVersion        string
+	RequiredSourceIDs   []string
 	ParameterNames      []string
 	LineageRef          string
 	DeprecationReason   string
@@ -105,16 +111,16 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 	if len(in.AuthorizedEnvironments) == 0 || !containsValidScope(in.AuthorizedEnvironments, in.EnvironmentRef) {
 		return reject(ErrorUnauthorizedEnvironment)
 	}
-	if strings.TrimSpace(in.AssetID) == "" {
+	if strings.TrimSpace(in.AssetID) == "" || isWildcardScope(in.AssetID) || !validScopeRef(in.AssetID) {
 		return reject(ErrorMissingAssetID)
 	}
 	if in.AssetKind != AssetSavedSearch && in.AssetKind != AssetQueryAsset {
 		return reject(ErrorInvalidAssetKind)
 	}
-	if strings.TrimSpace(in.QueryRef) == "" {
+	if strings.TrimSpace(in.QueryRef) == "" || isWildcardScope(in.QueryRef) || !validScopeRef(in.QueryRef) {
 		return reject(ErrorMissingQueryRef)
 	}
-	if strings.TrimSpace(in.QueryVersion) == "" {
+	if strings.TrimSpace(in.QueryVersion) == "" || isWildcardScope(in.QueryVersion) || !validScopeRef(in.QueryVersion) {
 		return reject(ErrorMissingQueryVersion)
 	}
 	if len(in.Sources) == 0 {
@@ -136,6 +142,23 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 	}
 	if strings.TrimSpace(asset.AuthorRef) == "" {
 		return reject(ErrorMissingAuthor)
+	}
+	if asset.QueryRef != "" && asset.QueryRef != in.QueryRef {
+		return reject(ErrorMissingQueryRef)
+	}
+	if asset.QueryVersion != "" && asset.QueryVersion != in.QueryVersion {
+		return reject(ErrorMissingQueryVersion)
+	}
+	if len(asset.RequiredSourceIDs) > 0 {
+		providedSources := make(map[string]bool, len(in.Sources))
+		for _, s := range in.Sources {
+			providedSources[s.ID] = true
+		}
+		for _, reqID := range asset.RequiredSourceIDs {
+			if strings.TrimSpace(reqID) == "" || !providedSources[reqID] {
+				return reject(ErrorMissingSourcePrerequisites)
+			}
+		}
 	}
 
 	query, err := resolver.ResolveQuery(ctx, in.TenantRef, in.QueryRef, in.QueryVersion)
@@ -206,7 +229,7 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 
 	sources := make([]ProjectedSource, 0, len(in.Sources))
 	for _, reqSource := range in.Sources {
-		if strings.TrimSpace(reqSource.ID) == "" {
+		if strings.TrimSpace(reqSource.ID) == "" || isWildcardScope(reqSource.ID) || !validScopeRef(reqSource.ID) {
 			return reject(ErrorInvalidSource)
 		}
 		fieldNames := make([]string, len(reqSource.Fields))
@@ -249,8 +272,12 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 		default:
 			return reject(ErrorInvalidSourceState)
 		}
+		resolvedFieldByName := make(map[string]ResolvedField, len(resolvedSrc.Fields))
 		for _, field := range resolvedSrc.Fields {
 			if strings.TrimSpace(field.Name) == "" {
+				return reject(ErrorInvalidField)
+			}
+			if _, dup := resolvedFieldByName[field.Name]; dup {
 				return reject(ErrorInvalidField)
 			}
 			if !field.Allowed {
@@ -267,7 +294,14 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver AssetOwnerResolve
 			default:
 				return reject(ErrorInvalidFieldState)
 			}
+			resolvedFieldByName[field.Name] = field
 			projected.Fields = append(projected.Fields, ProjectedField{Name: field.Name, State: field.State})
+		}
+		// Fail closed if the canonical owner omitted any requested prerequisite field.
+		for _, reqField := range fieldNames {
+			if _, present := resolvedFieldByName[reqField]; !present {
+				return reject(ErrorFieldAccessDenied)
+			}
 		}
 		sources = append(sources, projected)
 	}
@@ -329,48 +363,98 @@ func BuildExecutionHandoffAuthorized(ctx context.Context, projected Result, in H
 	if !base.Allowed || base.Draft == nil {
 		return base
 	}
-	p := projected.Projection
-	asset, err := resolver.ResolveAsset(ctx, p.TenantRef, p.AssetID, p.AssetKind)
+	// Read exclusively from the deep-copied base.Draft to prevent TOCTOU mutation of projected.Projection.
+	draft := base.Draft
+	if len(draft.Sources) == 0 {
+		return reject(ErrorMissingSourcePrerequisites)
+	}
+	asset, err := resolver.ResolveAsset(ctx, draft.TenantRef, draft.ReturnContext.AssetID, draft.ReturnContext.AssetKind)
 	if err != nil {
 		return reject(ErrorOwnerResolutionFailed)
 	}
-	if !asset.Exists || !asset.Allowed || asset.TenantRef != p.TenantRef || asset.ValidationState != ValidationValidated {
+	if !asset.Exists || !asset.Allowed || asset.TenantRef != draft.TenantRef || asset.ValidationState != ValidationValidated {
 		return reject(ErrorAssetAccessDenied)
 	}
-	query, err := resolver.ResolveQuery(ctx, p.TenantRef, p.QueryRef, p.QueryVersion)
+	if asset.Kind != draft.ReturnContext.AssetKind {
+		return reject(ErrorInvalidAssetKind)
+	}
+	if asset.QueryRef != "" && asset.QueryRef != draft.QueryRef {
+		return reject(ErrorMissingQueryRef)
+	}
+	if asset.QueryVersion != "" && asset.QueryVersion != draft.QueryVersion {
+		return reject(ErrorMissingQueryVersion)
+	}
+	if len(asset.RequiredSourceIDs) > 0 {
+		draftSources := make(map[string]bool, len(draft.Sources))
+		for _, s := range draft.Sources {
+			draftSources[s.ID] = true
+		}
+		for _, reqID := range asset.RequiredSourceIDs {
+			if strings.TrimSpace(reqID) == "" || !draftSources[reqID] {
+				return reject(ErrorMissingSourcePrerequisites)
+			}
+		}
+	}
+	liveParams := make(map[string]bool, len(asset.ParameterNames))
+	for _, pName := range asset.ParameterNames {
+		if strings.TrimSpace(pName) == "" {
+			return reject(ErrorInvalidParameter)
+		}
+		liveParams[pName] = true
+	}
+	for _, binding := range draft.ParameterValues {
+		if !liveParams[binding.Name] {
+			return reject(ErrorHandoffUnknownParameter)
+		}
+	}
+
+	query, err := resolver.ResolveQuery(ctx, draft.TenantRef, draft.QueryRef, draft.QueryVersion)
 	if err != nil {
 		return reject(ErrorOwnerResolutionFailed)
 	}
-	if !query.Exists || !query.Allowed || query.TenantRef != p.TenantRef || query.Version != p.QueryVersion {
+	if !query.Exists || !query.Allowed || query.TenantRef != draft.TenantRef || query.Version != draft.QueryVersion {
 		return reject(ErrorQueryAccessDenied)
 	}
-	if query.EnvironmentRef != "" && query.EnvironmentRef != in.EnvironmentRef {
+	if query.EnvironmentRef != "" && query.EnvironmentRef != draft.EnvironmentRef {
 		return reject(ErrorCrossEnvironmentQuery)
 	}
-	for _, src := range base.Draft.Sources {
-		resolvedSrc, sErr := resolver.ResolveSource(ctx, p.TenantRef, src.ID, src.RequiredFields)
+	for _, src := range draft.Sources {
+		resolvedSrc, sErr := resolver.ResolveSource(ctx, draft.TenantRef, src.ID, src.RequiredFields)
 		if sErr != nil {
 			return reject(ErrorOwnerResolutionFailed)
 		}
-		if !resolvedSrc.Exists || !resolvedSrc.Allowed || resolvedSrc.TenantRef != p.TenantRef {
+		if !resolvedSrc.Exists || !resolvedSrc.Allowed || resolvedSrc.TenantRef != draft.TenantRef {
 			return reject(ErrorSourceAccessDenied)
 		}
-		if resolvedSrc.EnvironmentRef != "" && resolvedSrc.EnvironmentRef != in.EnvironmentRef {
+		if resolvedSrc.EnvironmentRef != "" && resolvedSrc.EnvironmentRef != draft.EnvironmentRef {
 			return reject(ErrorCrossEnvironmentSource)
 		}
 		if resolvedSrc.State != SourceAvailable {
 			return reject(ErrorHandoffIneligible)
 		}
+		resolvedFieldByName := make(map[string]ResolvedField, len(resolvedSrc.Fields))
 		for _, f := range resolvedSrc.Fields {
+			if strings.TrimSpace(f.Name) == "" {
+				return reject(ErrorInvalidField)
+			}
+			if _, dup := resolvedFieldByName[f.Name]; dup {
+				return reject(ErrorInvalidField)
+			}
 			if !f.Allowed {
 				return reject(ErrorFieldAccessDenied)
 			}
 			if f.State != FieldAvailable {
 				return reject(ErrorHandoffIneligible)
 			}
+			resolvedFieldByName[f.Name] = f
+		}
+		for _, reqField := range src.RequiredFields {
+			if _, present := resolvedFieldByName[reqField]; !present {
+				return reject(ErrorFieldAccessDenied)
+			}
 		}
 	}
-	base.Draft.Authoritative = true
+	draft.Authoritative = true
 	return base
 }
 
@@ -385,7 +469,7 @@ func validScopeRef(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}

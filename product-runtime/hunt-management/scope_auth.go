@@ -108,7 +108,7 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver ReferenceOwnerRes
 	visibleQueries := map[string]bool{}
 	for _, ref := range in.References {
 		owner, ok := canonicalOwner(ref.Kind)
-		if !ok || strings.TrimSpace(ref.ID) == "" || !validScopeRef(ref.ID) {
+		if !ok || strings.TrimSpace(ref.ID) == "" || isWildcardScope(ref.ID) || !validScopeRef(ref.ID) {
 			return reject(ErrorInvalidReference)
 		}
 		resolved, err := resolver.ResolveReference(ctx, ReferenceResolutionRequest{
@@ -198,7 +198,7 @@ func validScopeRef(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}

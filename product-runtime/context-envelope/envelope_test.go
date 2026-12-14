@@ -101,6 +101,14 @@ func TestProjectRejectsUnsafeReturnOrigins(t *testing.T) {
 		"/investigate/cases/",
 		"/investigate/cases/*",
 		"/investigate/cases/case:forged",
+		"/settings/tenants#",
+		"/investigate/cases#",
+		"/settings/tenants;matrix=1",
+		"/investigate/cases/<script>",
+		"/investigate/cases/case'1",
+		"/investigate/cases/case\"1",
+		"/investigate/cases/case\u200b1",
+		"/investigate/cases/case\u202e1",
 		strings.Repeat("/settings", 120),
 	}
 	for _, origin := range bad {

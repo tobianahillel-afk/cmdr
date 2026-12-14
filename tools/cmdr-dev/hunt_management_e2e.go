@@ -346,7 +346,7 @@ func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit
 	approvedPR253 := map[string]string{
 		"product-runtime/hunt-management/go.mod":             "2ba65af0ea36b59164a608270452bca60e2ce237",
 		"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
-		"product-runtime/hunt-management/scope_auth.go":      "62c40d36cdb375c078e07720aaf13e861b1e48c9",
+		"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
 		"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
 		"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
 	}

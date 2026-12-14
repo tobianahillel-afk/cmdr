@@ -347,8 +347,12 @@ func TestAUDIT_J_SavedQueryAssetsScopeAndOwnerResolution(t *testing.T) {
 	staleR.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
 		return ResolvedAsset{Exists: true, Allowed: true, TenantRef: t, Kind: k, AuthorRef: "a", ValidationState: ValidationStale, ParameterNames: []string{"host"}}, nil
 	}
-	staleR.source = func(_ context.Context, t, _ string, _ []string) (ResolvedSource, error) {
-		return ResolvedSource{Exists: true, Allowed: true, TenantRef: t, State: SourceStale, Fields: []ResolvedField{{Name: "host.name", Allowed: true, State: FieldStale}}}, nil
+	staleR.source = func(_ context.Context, t, _ string, fieldNames []string) (ResolvedSource, error) {
+		fields := make([]ResolvedField, len(fieldNames))
+		for i, name := range fieldNames {
+			fields[i] = ResolvedField{Name: name, Allowed: true, State: FieldStale}
+		}
+		return ResolvedSource{Exists: true, Allowed: true, TenantRef: t, State: SourceStale, Fields: fields}, nil
 	}
 	if sr := ProjectAuthorized(ctx, authIn, staleR); !sr.Allowed || sr.Compatibility != "stale" || sr.HandoffEligible {
 		t.Fatalf("expected stale non-eligible authoritative projection, got %#v", sr)
@@ -359,6 +363,143 @@ func TestAUDIT_J_SavedQueryAssetsScopeAndOwnerResolution(t *testing.T) {
 	}
 	if ir := ProjectAuthorized(ctx, authIn, incompR); !ir.Allowed || ir.Compatibility != "incompatible" || ir.HandoffEligible {
 		t.Fatalf("expected incompatible non-eligible authoritative projection, got %#v", ir)
+	}
+
+	// L2 Round 1 [P1-1]: Non-authoritative BuildExecutionHandoff must NEVER stamp Draft.Authoritative=true
+	// even when given an authoritative projection (only BuildExecutionHandoffAuthorized may set Authoritative=true).
+	if nonAuthH := BuildExecutionHandoff(authRes, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod",
+	}); !nonAuthH.Allowed || nonAuthH.Draft == nil || nonAuthH.Draft.Authoritative {
+		t.Fatalf("P1-1: BuildExecutionHandoff must never return Draft.Authoritative=true without live re-evaluation: %#v", nonAuthH)
+	}
+
+	// L2 Round 1 [P1-2]: Omitted/unreturned prerequisite fields fail closed in BOTH ProjectAuthorized and BuildExecutionHandoffAuthorized,
+	// and empty Sources slice fails closed at handoff time.
+	omittedFieldR := newAllowingAssetResolver()
+	omittedFieldR.source = func(_ context.Context, t, _ string, _ []string) (ResolvedSource, error) {
+		return ResolvedSource{Exists: true, Allowed: true, TenantRef: t, State: SourceAvailable, Fields: nil}, nil
+	}
+	if pr := ProjectAuthorized(ctx, authIn, omittedFieldR); pr.Allowed || pr.ErrorCode != ErrorFieldAccessDenied {
+		t.Fatalf("P1-2: omitted required fields in ResolveSource must fail closed in ProjectAuthorized, got %#v", pr)
+	}
+	if h := BuildExecutionHandoffAuthorized(ctx, authRes, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, omittedFieldR); h.Allowed || h.ErrorCode != ErrorFieldAccessDenied {
+		t.Fatalf("P1-2: omitted required fields in ResolveSource must fail closed in BuildExecutionHandoffAuthorized, got %#v", h)
+	}
+	dupFieldR := newAllowingAssetResolver()
+	dupFieldR.source = func(_ context.Context, t, _ string, _ []string) (ResolvedSource, error) {
+		return ResolvedSource{Exists: true, Allowed: true, TenantRef: t, State: SourceAvailable, Fields: []ResolvedField{
+			{Name: "host.name", Allowed: true, State: FieldAvailable},
+			{Name: "host.name", Allowed: true, State: FieldAvailable},
+		}}, nil
+	}
+	if pr := ProjectAuthorized(ctx, authIn, dupFieldR); pr.Allowed || pr.ErrorCode != ErrorInvalidField {
+		t.Fatalf("P1-2: duplicate resolved fields must fail closed in ProjectAuthorized, got %#v", pr)
+	}
+	if h := BuildExecutionHandoffAuthorized(ctx, authRes, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, dupFieldR); h.Allowed || h.ErrorCode != ErrorInvalidField {
+		t.Fatalf("P1-2: duplicate resolved fields must fail closed in BuildExecutionHandoffAuthorized, got %#v", h)
+	}
+	emptySrcProj := authRes
+	cpEmpty := *authRes.Projection
+	cpEmpty.Sources = nil
+	emptySrcProj.Projection = &cpEmpty
+	if h := BuildExecutionHandoff(emptySrcProj, HandoffInput{TenantRef: "tenant-a", EnvironmentRef: "env-prod"}); h.Allowed || h.ErrorCode != ErrorHandoffIneligible {
+		t.Fatalf("P1-2: empty Sources slice must fail closed in BuildExecutionHandoff, got %#v", h)
+	}
+	if h := BuildExecutionHandoffAuthorized(ctx, emptySrcProj, HandoffInput{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, resolver); h.Allowed || h.ErrorCode != ErrorHandoffIneligible {
+		t.Fatalf("P1-2: empty Sources slice must fail closed in BuildExecutionHandoffAuthorized, got %#v", h)
+	}
+
+	// L2 Round 1 [P2-2]: Canonical asset bindings (QueryRef, QueryVersion, RequiredSourceIDs),
+	// AssetID/AssetKind validation in BuildExecutionHandoff, and live Kind/ParameterNames checks in BuildExecutionHandoffAuthorized.
+	badAssetIDProj := authRes
+	cpBadAsset := *authRes.Projection
+	cpBadAsset.AssetID = ""
+	badAssetIDProj.Projection = &cpBadAsset
+	if h := BuildExecutionHandoff(badAssetIDProj, HandoffInput{TenantRef: "tenant-a", EnvironmentRef: "env-prod"}); h.Allowed || h.ErrorCode != ErrorHandoffScopeMismatch {
+		t.Fatalf("P2-2: empty AssetID must fail closed in BuildExecutionHandoff, got %#v", h)
+	}
+	boundR := newAllowingAssetResolver()
+	boundR.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: t, Kind: k, AuthorRef: "a",
+			ValidationState: ValidationValidated, QueryRef: "qry-canonical-other",
+			QueryVersion: "v1", RequiredSourceIDs: []string{"source-edr"}, ParameterNames: []string{"host"},
+		}, nil
+	}
+	if pr := ProjectAuthorized(ctx, authIn, boundR); pr.Allowed || pr.ErrorCode != ErrorMissingQueryRef {
+		t.Fatalf("P2-2: detached QueryRef must fail closed against canonical ResolvedAsset.QueryRef, got %#v", pr)
+	}
+	boundVerR := newAllowingAssetResolver()
+	boundVerR.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: t, Kind: k, AuthorRef: "a",
+			ValidationState: ValidationValidated, QueryRef: authIn.QueryRef,
+			QueryVersion: "v-canonical-other", ParameterNames: []string{"host"},
+		}, nil
+	}
+	if pr := ProjectAuthorized(ctx, authIn, boundVerR); pr.Allowed || pr.ErrorCode != ErrorMissingQueryVersion {
+		t.Fatalf("P2-2: detached QueryVersion must fail closed against canonical ResolvedAsset.QueryVersion, got %#v", pr)
+	}
+	boundSrcR := newAllowingAssetResolver()
+	boundSrcR.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
+		return ResolvedAsset{
+			Exists: true, Allowed: true, TenantRef: t, Kind: k, AuthorRef: "a",
+			ValidationState: ValidationValidated, RequiredSourceIDs: []string{"source-edr", "source-siem-required"},
+			ParameterNames: []string{"host"},
+		}, nil
+	}
+	if pr := ProjectAuthorized(ctx, authIn, boundSrcR); pr.Allowed || pr.ErrorCode != ErrorMissingSourcePrerequisites {
+		t.Fatalf("P2-2: stripped required Data Source must fail closed against canonical ResolvedAsset.RequiredSourceIDs, got %#v", pr)
+	}
+	// Live handoff rejects removed parameter, mismatched Kind, mismatched canonical QueryRef/QueryVersion, and stripped RequiredSourceIDs.
+	for _, tc := range []struct {
+		name    string
+		mutateR func(*stubAssetResolver)
+		want    ErrorCode
+	}{
+		{"handoff_kind_mismatch", func(r *stubAssetResolver) {
+			r.asset = func(_ context.Context, t, _ string, _ AssetKind) (ResolvedAsset, error) {
+				return ResolvedAsset{Exists: true, Allowed: true, TenantRef: t, Kind: AssetQueryAsset, ValidationState: ValidationValidated, ParameterNames: []string{"host"}}, nil
+			}
+		}, ErrorInvalidAssetKind},
+		{"handoff_removed_param", func(r *stubAssetResolver) {
+			r.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
+				return ResolvedAsset{Exists: true, Allowed: true, TenantRef: t, Kind: k, ValidationState: ValidationValidated, ParameterNames: []string{"other_param"}}, nil
+			}
+		}, ErrorHandoffUnknownParameter},
+		{"handoff_query_ref_drift", func(r *stubAssetResolver) {
+			r.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
+				return ResolvedAsset{Exists: true, Allowed: true, TenantRef: t, Kind: k, ValidationState: ValidationValidated, QueryRef: "qry-new", ParameterNames: []string{"host"}}, nil
+			}
+		}, ErrorMissingQueryRef},
+		{"handoff_query_ver_drift", func(r *stubAssetResolver) {
+			r.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
+				return ResolvedAsset{Exists: true, Allowed: true, TenantRef: t, Kind: k, ValidationState: ValidationValidated, QueryVersion: "v-new", ParameterNames: []string{"host"}}, nil
+			}
+		}, ErrorMissingQueryVersion},
+		{"handoff_required_source_drift", func(r *stubAssetResolver) {
+			r.asset = func(_ context.Context, t, _ string, k AssetKind) (ResolvedAsset, error) {
+				return ResolvedAsset{Exists: true, Allowed: true, TenantRef: t, Kind: k, ValidationState: ValidationValidated, RequiredSourceIDs: []string{"source-added"}, ParameterNames: []string{"host"}}, nil
+			}
+		}, ErrorMissingSourcePrerequisites},
+	} {
+		t.Run("P2_2_"+tc.name, func(t *testing.T) {
+			r := newAllowingAssetResolver()
+			tc.mutateR(r)
+			h := BuildExecutionHandoffAuthorized(ctx, authRes, HandoffInput{
+				TenantRef: "tenant-a", EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+				ParameterValues: []ParameterValue{{Name: "host", OpaqueValue: []byte("web-01")}},
+			}, r)
+			if h.Allowed || h.ErrorCode != tc.want {
+				t.Fatalf("case %s: got allowed=%t err=%q, want %q", tc.name, h.Allowed, h.ErrorCode, tc.want)
+			}
+		})
 	}
 
 	// Verify handoff fails closed when asset/query/source/field drifts after projection.

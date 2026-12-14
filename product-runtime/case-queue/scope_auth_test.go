@@ -253,6 +253,9 @@ func TestAUDIT_J_CaseQueueScopeAndOwnerResolution(t *testing.T) {
 				return ResolvedFinding{Exists: true, Allowed: true, TenantRef: t, CaseID: "case-other"}, nil
 			}
 		}, ErrorFindingCaseMismatch},
+		{"empty_incident_id", func(x *Input) { x.Cases[0].Incident.ID = "" }, nil, ErrorInvalidIncidentState},
+		{"empty_finding_id", func(x *Input) { x.Cases[0].Findings[0].ID = "" }, nil, ErrorInvalidFindingState},
+		{"bidi_case_id", func(x *Input) { x.Cases[0].ID = "case\u202e1" }, nil, ErrorMissingCaseID},
 	} {
 		t.Run("auth_"+tc.name, func(t *testing.T) {
 			cp := baseInput()

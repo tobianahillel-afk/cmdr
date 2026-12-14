@@ -141,18 +141,25 @@ func EvaluateReturn(ctx context.Context, envelope Result, current ReturnScope, a
 		return scrub("return-authorizer-required", "")
 	}
 	if envelope.Error != "" || !envelope.ProtectedRefsVisible ||
-		envelope.State == StatePermissionDenied || envelope.State == StateExpired || envelope.State == StateSourceMissing ||
+		(envelope.State != StateContextValid && envelope.State != StateContextIncompatible) ||
 		envelope.ReturnOrigin == "" || !validReturnOrigin(envelope.ReturnOrigin) {
+		return scrub("return-origin-unavailable", "")
+	}
+	if envelope.State == StateContextIncompatible && scrubObjectReturnOrigin(envelope.ReturnOrigin) != envelope.ReturnOrigin {
 		return scrub("return-origin-unavailable", "")
 	}
 	if !validReference(current.TenantRef) || !containsValidReference(current.AuthorizedTenants, current.TenantRef) ||
 		envelope.TenantRef != current.TenantRef {
 		return scrub("tenant-changed", "")
 	}
-	if envelope.EnvironmentRef != "" {
+	if current.EnvironmentRef != "" {
 		if !validReference(current.EnvironmentRef) ||
-			!containsValidReference(current.AuthorizedEnvironments, current.EnvironmentRef) ||
-			envelope.EnvironmentRef != current.EnvironmentRef {
+			!containsValidReference(current.AuthorizedEnvironments, current.EnvironmentRef) {
+			return scrub("environment-changed", "")
+		}
+	}
+	if envelope.EnvironmentRef != "" {
+		if current.EnvironmentRef == "" || envelope.EnvironmentRef != current.EnvironmentRef {
 			return scrub("environment-changed", "")
 		}
 	}

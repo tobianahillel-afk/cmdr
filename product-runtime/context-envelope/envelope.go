@@ -192,7 +192,7 @@ func validReference(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if r == '*' || r == '%' || unicode.IsSpace(r) || unicode.IsControl(r) {
+		if r == '*' || r == '%' || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}
@@ -217,11 +217,11 @@ func validReturnOrigin(value string) bool {
 	}
 	if len(value) > maxReturnOriginBytes || !utf8.ValidString(value) ||
 		!strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") ||
-		strings.Contains(value, "\\") || strings.Contains(value, "%") {
+		strings.ContainsAny(value, "\\?%#") {
 		return false
 	}
 	for _, r := range value {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}
@@ -231,7 +231,7 @@ func validReturnOrigin(value string) bool {
 	}
 	if parsed.IsAbs() || parsed.Host != "" || parsed.Scheme != "" ||
 		parsed.Opaque != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
-		parsed.ForceQuery {
+		parsed.ForceQuery || parsed.Path != value {
 		return false
 	}
 	segments := strings.Split(value[1:], "/")
@@ -239,7 +239,19 @@ func validReturnOrigin(value string) bool {
 		return false
 	}
 	for _, seg := range segments {
-		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "*:") {
+		if seg == "" || seg == "." || seg == ".." || !validRouteSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func validRouteSegment(seg string) bool {
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '.' && c != '_' && c != '-' {
 			return false
 		}
 	}

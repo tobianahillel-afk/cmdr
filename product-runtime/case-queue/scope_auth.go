@@ -106,7 +106,7 @@ func resolveAuthorizedInput(ctx context.Context, in Input, resolver CaseQueueOwn
 	resolvedIn := cloneInputForSavedView(in)
 	if in.SavedView != nil {
 		view := in.SavedView
-		if strings.TrimSpace(view.ID) == "" {
+		if strings.TrimSpace(view.ID) == "" || isWildcardScope(view.ID) || !validScopeRef(view.ID) {
 			return Input{}, ErrorMissingSavedViewID
 		}
 		if strings.TrimSpace(view.Version) == "" {
@@ -148,7 +148,7 @@ func resolveAuthorizedInput(ctx context.Context, in Input, resolver CaseQueueOwn
 
 	resolvedCases := make([]CaseSnapshot, 0, len(in.Cases))
 	for _, item := range in.Cases {
-		if strings.TrimSpace(item.ID) == "" {
+		if strings.TrimSpace(item.ID) == "" || isWildcardScope(item.ID) || !validScopeRef(item.ID) {
 			return Input{}, ErrorMissingCaseID
 		}
 		rc, err := resolver.ResolveCase(ctx, in.TenantRef, item.ID)
@@ -184,6 +184,9 @@ func resolveAuthorizedInput(ctx context.Context, in Input, resolver CaseQueueOwn
 			ActivityState:  rc.ActivityState,
 		}
 		if item.Incident != nil {
+			if strings.TrimSpace(item.Incident.ID) == "" || isWildcardScope(item.Incident.ID) || !validScopeRef(item.Incident.ID) {
+				return Input{}, ErrorInvalidIncidentState
+			}
 			ri, iErr := resolver.ResolveIncident(ctx, in.TenantRef, item.Incident.ID)
 			if iErr != nil {
 				return Input{}, ErrorOwnerResolutionFailed
@@ -215,6 +218,9 @@ func resolveAuthorizedInput(ctx context.Context, in Input, resolver CaseQueueOwn
 			}
 		}
 		for _, f := range item.Findings {
+			if strings.TrimSpace(f.ID) == "" || isWildcardScope(f.ID) || !validScopeRef(f.ID) {
+				return Input{}, ErrorInvalidFindingState
+			}
 			rf, fErr := resolver.ResolveFinding(ctx, in.TenantRef, item.ID, f.ID)
 			if fErr != nil {
 				return Input{}, ErrorOwnerResolutionFailed
@@ -314,7 +320,7 @@ func validScopeRef(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}

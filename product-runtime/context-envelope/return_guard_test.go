@@ -190,4 +190,55 @@ func TestAUDIT_L_ReturnContextHardening(t *testing.T) {
 	if ev := EvaluateReturn(ctx, authRes, liveScope, errAuth); ev.Allowed || !ev.Scrubbed || ev.Reason != "return-authorization-failed" || ev.ReturnOrigin != "" {
 		t.Fatalf("authorizer error on return must fail closed with empty route: %#v", ev)
 	}
+
+	// L2 Round 1 [P1-3]: EvaluateReturn must validate current.EnvironmentRef even when
+	// envelope.EnvironmentRef is empty, enforce state allowlist, and scrub tampered
+	// StateContextIncompatible envelopes with object-bearing routes.
+	tenantOnlyEnv := Project(Input{
+		SourceProduct: "platform-settings", DestinationProduct: "govern",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		DestinationAuthorization: AuthorizationAllow, ContextFresh: true,
+		ReturnOrigin: "/settings/tenants",
+	})
+	if tenantOnlyEnv.State != StateContextValid || tenantOnlyEnv.EnvironmentRef != "" {
+		t.Fatalf("expected valid tenant-only envelope, got %#v", tenantOnlyEnv)
+	}
+	allowSettings := &stubReturnAuthorizer{fn: func(context.Context, ReturnRouteAuthRequest) (ReturnRouteAuthDecision, error) {
+		return ReturnRouteAuthDecision{Allowed: true}, nil
+	}}
+	for _, badEnv := range []string{"*", "all", "env\nprod", "env-unauth", "env\u200bprod"} {
+		scope := ReturnScope{
+			TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+			EnvironmentRef: badEnv, AuthorizedEnvironments: []string{"env-prod"},
+		}
+		if ev := EvaluateReturn(ctx, tenantOnlyEnv, scope, allowSettings); ev.Allowed || !ev.Scrubbed || ev.Reason != "environment-changed" || ev.ReturnOrigin != "" {
+			t.Fatalf("P1-3: invalid/unauthorized current.EnvironmentRef %q with empty envelope env must fail closed, got %#v", badEnv, ev)
+		}
+	}
+	// Unknown / empty envelope.State with ProtectedRefsVisible=true must fail closed.
+	forgedState := authRes
+	forgedState.State = State("")
+	if ev := EvaluateReturn(ctx, forgedState, liveScope, allowSettings); ev.Allowed || !ev.Scrubbed || ev.Reason != "return-origin-unavailable" {
+		t.Fatalf("P1-3: forged empty state must fail closed, got %#v", ev)
+	}
+	forgedState.State = State("forged-state")
+	if ev := EvaluateReturn(ctx, forgedState, liveScope, allowSettings); ev.Allowed || !ev.Scrubbed || ev.Reason != "return-origin-unavailable" {
+		t.Fatalf("P1-3: forged unknown state must fail closed, got %#v", ev)
+	}
+	// Tampered StateContextIncompatible carrying object-bearing route must fail closed.
+	tamperedIncomp := Result{
+		State: StateContextIncompatible, TenantRef: "tenant-a", EnvironmentRef: "",
+		ReturnOrigin: "/investigate/cases/case-secret-99", ProtectedRefsVisible: true,
+	}
+	if ev := EvaluateReturn(ctx, tamperedIncomp, ReturnScope{TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}}, allowSettings); ev.Allowed || !ev.Scrubbed || ev.Reason != "return-origin-unavailable" {
+		t.Fatalf("P1-3: tampered StateContextIncompatible object route must fail closed, got %#v", ev)
+	}
+	// Legitimate StateContextIncompatible with tenant-level /settings/tenants collection route succeeds when authorized.
+	validIncomp := Result{
+		State: StateContextIncompatible, TenantRef: "tenant-a", EnvironmentRef: "",
+		ReturnOrigin: "/settings/tenants", ProtectedRefsVisible: true,
+	}
+	if ev := EvaluateReturn(ctx, validIncomp, ReturnScope{TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}}, allowSettings); !ev.Allowed || ev.Scrubbed || ev.ReturnOrigin != "/settings/tenants" {
+		t.Fatalf("P1-3: valid StateContextIncompatible /settings/tenants should evaluate cleanly, got %#v", ev)
+	}
 }
