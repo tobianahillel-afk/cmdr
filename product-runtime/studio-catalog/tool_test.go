@@ -894,13 +894,15 @@ func TestTool_ToAsset_Conversion(t *testing.T) {
 		t.Errorf("asset fields mismatch with tool")
 	}
 
-	// Verify SetRuntimeAvailability
-	availAuth := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
+	// Verify SetRuntimeAvailability (requires dedicated PermStudioRuntimeHealthReport + provenance under AUDIT-E)
+	availAuth := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioRuntimeHealthReport).WithEnvironment("env-prod", "env-prod")
 	err = svc.SetRuntimeAvailability(ctx, &availAuth, "tenant-alpha", "tool-text-formatter", RuntimeAvailabilityStatus{
-		IsAvailable:  false,
-		HealthStatus: "degraded",
-		CheckedAt:    time.Now().UTC(),
-		Message:      "High latency warning",
+		IsAvailable:         false,
+		HealthStatus:        "degraded",
+		CheckedAt:           time.Now().UTC(),
+		AuthoritativeSource: "runtime-health-probe",
+		EvidenceRef:         "probe-degraded-01",
+		Message:             "High latency warning",
 	})
 	if err != nil {
 		t.Fatalf("SetRuntimeAvailability failed: %v", err)

@@ -178,6 +178,11 @@ func normalizeProviderRefs(refs []ProviderReference) ([]ProviderReference, error
 		if err != nil {
 			return nil, fmt.Errorf("provider_refs[%d].availability: %w", i, err)
 		}
+		// AUDIT-E: Draft authoring must never self-attest runtime availability; only an authoritative
+		// runtime health reporter (CAP-STD-015) may attest 'available'.
+		if norm.IsAvailable || norm.HealthStatus == "available" {
+			return nil, fmt.Errorf("provider_refs[%d].availability: draft authoring cannot self-attest 'available' runtime status without CAP-STD-015 runtime health authority", i)
+		}
 		cloned[i].Availability = norm
 	}
 	return cloned, nil
@@ -651,6 +656,7 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 }
 
 // UpdateRuntimeAvailability atomically updates only the decoupled runtime availability projection without mutating contract fields.
+// Enforces monotonic CheckedAt timestamps so stale or replayed older health reports fail closed with ErrStaleReference (AUDIT-E).
 func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID, toolID string, status RuntimeAvailabilityStatus) error {
 	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
 		return err
@@ -668,6 +674,10 @@ func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenan
 	existing, ok := s.tools[key]
 	if !ok {
 		return ErrAssetNotFound
+	}
+	if !existing.RuntimeAvailability.CheckedAt.IsZero() && !normalized.CheckedAt.IsZero() &&
+		normalized.CheckedAt.Before(existing.RuntimeAvailability.CheckedAt) {
+		return ErrStaleReference
 	}
 	existing.RuntimeAvailability = normalized
 	return nil
@@ -771,9 +781,44 @@ type ToolService interface {
 	Trigger(ctx context.Context, auth *AuthContext, toolID string, payload any) error
 }
 
+const (
+	// DefaultRuntimeHealthMaxAge defines the default freshness TTL for authoritative runtime availability reports (AUDIT-E / CAP-STD-015).
+	DefaultRuntimeHealthMaxAge = 5 * time.Minute
+	maxRuntimeHealthFutureSkew = 1 * time.Minute
+)
+
+// RuntimeHealthVerificationRequest carries the scope and reported availability payload to an
+// authoritative runtime-health owner (CAP-STD-003 §8, §19; CAP-STD-015).
+type RuntimeHealthVerificationRequest struct {
+	TenantID            string                    `json:"tenant_id"`
+	EnvironmentID       string                    `json:"environment_id,omitempty"`
+	ToolID              string                    `json:"tool_id"`
+	ReporterPrincipalID string                    `json:"reporter_principal_id"`
+	Status              RuntimeAvailabilityStatus `json:"status"`
+	ReportedAt          time.Time                 `json:"reported_at"`
+}
+
+// RuntimeHealthVerificationResult carries the authoritative verification verdict, provenance,
+// and optional freshness TTL returned by a RuntimeHealthAuthority.
+type RuntimeHealthVerificationResult struct {
+	Authorized          bool          `json:"authorized"`
+	AuthoritativeSource string        `json:"authoritative_source,omitempty"`
+	EvidenceRef         string        `json:"evidence_ref,omitempty"`
+	FreshnessTTL        time.Duration `json:"freshness_ttl,omitempty"`
+	Reason              string        `json:"reason,omitempty"`
+}
+
+// RuntimeHealthAuthority is the owner-service port for verifying runtime operational health
+// reports independently from Studio authoring permissions (AUDIT-E, preparing CAP-STD-015).
+type RuntimeHealthAuthority interface {
+	VerifyRuntimeHealthReport(ctx context.Context, req RuntimeHealthVerificationRequest) (RuntimeHealthVerificationResult, error)
+}
+
 // DefaultToolService implements ToolService.
 type DefaultToolService struct {
-	store ToolStore
+	store                  ToolStore
+	runtimeHealthAuthority RuntimeHealthAuthority
+	runtimeHealthMaxAge    time.Duration
 }
 
 // NewDefaultToolService constructs a new DefaultToolService with the provided store.
@@ -782,8 +827,43 @@ func NewDefaultToolService(store ToolStore) *DefaultToolService {
 		store = NewInMemoryToolStore()
 	}
 	return &DefaultToolService{
-		store: store,
+		store:               store,
+		runtimeHealthMaxAge: DefaultRuntimeHealthMaxAge,
 	}
+}
+
+// WithRuntimeHealthAuthority attaches an authoritative runtime health verifier (CAP-STD-015).
+func (s *DefaultToolService) WithRuntimeHealthAuthority(authority RuntimeHealthAuthority) *DefaultToolService {
+	s.runtimeHealthAuthority = authority
+	return s
+}
+
+// WithRuntimeHealthMaxAge configures the maximum freshness TTL for runtime availability projections.
+func (s *DefaultToolService) WithRuntimeHealthMaxAge(maxAge time.Duration) *DefaultToolService {
+	if maxAge > 0 {
+		s.runtimeHealthMaxAge = maxAge
+	}
+	return s
+}
+
+func (s *DefaultToolService) effectiveRuntimeHealthMaxAge() time.Duration {
+	if s.runtimeHealthMaxAge > 0 {
+		return s.runtimeHealthMaxAge
+	}
+	return DefaultRuntimeHealthMaxAge
+}
+
+// projectFreshRuntimeAvailability projects an expired 'available' runtime status as 'stale' on read
+// without mutating the immutable ToolDefinition contract (AUDIT-E).
+func (s *DefaultToolService) projectFreshRuntimeAvailability(status RuntimeAvailabilityStatus, now time.Time) RuntimeAvailabilityStatus {
+	if status.HealthStatus == "available" && !status.CheckedAt.IsZero() && now.Sub(status.CheckedAt) > s.effectiveRuntimeHealthMaxAge() {
+		status.IsAvailable = false
+		status.HealthStatus = "stale"
+		if status.Message == "" {
+			status.Message = "Runtime availability report exceeded freshness TTL and is stale"
+		}
+	}
+	return status
 }
 
 // ensureAuth safely extracts an AuthContext even if nil was passed.
@@ -855,16 +935,19 @@ func (s *DefaultToolService) InspectTool(ctx context.Context, auth *AuthContext,
 		return nil, NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
 	}
 
-	// 6. REQ-OBJ-009: Normalize owner
+	// 6. REQ-OBJ-009: Normalize owner and apply freshness TTL projection on read (AUDIT-E)
 	tool.Owner.Normalize()
+	now := time.Now().UTC()
+	projectedAvail := s.projectFreshRuntimeAvailability(tool.RuntimeAvailability, now)
+	tool.RuntimeAvailability = projectedAvail
 
 	// 7. Assemble Class 0 inspection response
 	resp := &InspectToolResponse{
 		Tool:                tool,
-		RuntimeAvailability: tool.RuntimeAvailability,
+		RuntimeAvailability: projectedAvail,
 		IsExecutable:        false, // REQ-PROD-006: definition inspection never confers execution rights
 		CorrelationID:       corrID,
-		InspectedAt:         time.Now().UTC(),
+		InspectedAt:         now,
 	}
 
 	return resp, nil
@@ -921,7 +1004,8 @@ func (s *DefaultToolService) ValidateToolContract(ctx context.Context, auth *Aut
 		return nil, NewError(ErrorCodeInvalidContract, "Either Tool object or ToolID must be provided for contract validation", corrID, 400, false)
 	}
 
-	// 4. Execute deterministic validation checklist
+	// 4. Project freshness TTL on decoupled runtime availability and execute deterministic checklist
+	target.RuntimeAvailability = s.projectFreshRuntimeAvailability(target.RuntimeAvailability, time.Now().UTC())
 	result := DeterministicValidateToolContract(target, corrID)
 	return result, nil
 }
@@ -1393,12 +1477,13 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 	}
 
 	now := time.Now().UTC()
-	actor := ac.PrincipalID
+	actor := strings.TrimSpace(ac.PrincipalID)
 	if actor == "" {
-		actor = "automation-designer"
+		// AUDIT-D: Never fabricate an authenticated role persona like "automation-designer".
+		actor = "unknown"
 	}
 
-	reason := req.Reason
+	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = "Initial draft creation"
 	}
@@ -1411,8 +1496,9 @@ func (s *DefaultToolService) CreateDraftTool(ctx context.Context, auth *AuthCont
 			Version:       "0.1.0",
 			TenantID:      tenantRef,
 			EnvironmentID: resolvedEnv,
+			CorrelationID: corrID,
 			Action:        "create_draft",
-			NewMetadata:   fmt.Sprintf("Created tool draft %s (%s)", name, toolID),
+			NewMetadata:   scrubAuditText(fmt.Sprintf("Created tool draft %s (%s)", name, toolID)),
 		},
 	}
 
@@ -1574,13 +1660,18 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 		}
 
 		now := time.Now().UTC()
-		actor := ac.PrincipalID
+		actor := strings.TrimSpace(ac.PrincipalID)
 		if actor == "" {
-			actor = "automation-designer"
+			// AUDIT-D: Never fabricate an authenticated role persona like "automation-designer".
+			actor = "unknown"
 		}
 
 		prevState := existing.FunctionalState
+		oldName := existing.Name
+		oldDisplay := existing.DisplayName
 		oldDesc := existing.Description
+		oldPurpose := existing.Purpose
+		oldRisk := existing.RiskClassification
 		var changedFields []string
 
 		if strings.TrimSpace(req.Name) != "" {
@@ -1699,7 +1790,7 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 		existing.Provenance.UpdatedBy = actor
 		existing.Provenance.UpdatedAt = now
 
-		reason := req.Reason
+		reason := scrubAuditText(strings.TrimSpace(req.Reason))
 		if reason == "" {
 			reason = "Draft tool update"
 		}
@@ -1708,11 +1799,12 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 			Timestamp:     now,
 			Actor:         actor,
 			Reason:        reason,
-			OldMetadata:   fmt.Sprintf("state=%s; description=%s", prevState, oldDesc),
-			NewMetadata:   fmt.Sprintf("state=%s; fields=%s; description=%s", existing.FunctionalState, strings.Join(changedFields, ","), existing.Description),
+			OldMetadata:   scrubAuditText(fmt.Sprintf("state=%s; name=%s; display_name=%s; purpose=%s; risk=%s; description=%s", prevState, oldName, oldDisplay, oldPurpose, oldRisk, oldDesc)),
+			NewMetadata:   scrubAuditText(fmt.Sprintf("state=%s; fields=%s; name=%s; display_name=%s; purpose=%s; risk=%s; description=%s", existing.FunctionalState, strings.Join(changedFields, ","), existing.Name, existing.DisplayName, existing.Purpose, existing.RiskClassification, existing.Description)),
 			Version:       existing.Version.SemVer,
 			TenantID:      tenantRef,
 			EnvironmentID: existing.EnvironmentID,
+			CorrelationID: corrID,
 			Action:        action,
 		})
 		return nil
@@ -1739,8 +1831,9 @@ func (s *DefaultToolService) UpdateDraftTool(ctx context.Context, auth *AuthCont
 // -------------------------------------------------------------------------
 
 // SetRuntimeAvailability atomically updates runtime availability status without modifying immutable contract definitions.
-// Enforces caller authentication, tenant scope isolation (forbidding cross-tenant writes), asset manage authorization,
-// non-blank identifiers, and consistent runtime availability projections.
+// AUDIT-E: Strictly separates runtime-health reporting authority (PermStudioRuntimeHealthReport + RuntimeHealthAuthority)
+// from Studio tool authoring permissions (PermStudioArtifactManage), enforces provenance, freshness TTL, and monotonic timestamps,
+// and fails closed on unverified 'available' claims when no CAP-STD-015 RuntimeHealthAuthority is wired.
 func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error {
 	corrID := GenerateCorrelationID()
 	ac := ensureAuth(auth)
@@ -1755,8 +1848,9 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 			fmt.Sprintf("Cross-tenant runtime availability update from %q to %q is strictly forbidden", callerTenant, trimmedTenant),
 			corrID, 403, false)
 	}
-	if !ac.CanManageAssetKind(AssetKindTool) {
-		return NewPermissionDeniedError(PermStudioArtifactManage, corrID)
+	// AUDIT-E: Authoring permission (PermStudioArtifactManage) alone MUST NOT update operational runtime health.
+	if !ac.HasPermission(PermStudioRuntimeHealthReport) {
+		return NewPermissionDeniedError(PermStudioRuntimeHealthReport, corrID)
 	}
 	trimmedToolID := strings.TrimSpace(toolID)
 	if trimmedToolID == "" {
@@ -1766,6 +1860,12 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 	if err != nil {
 		return NewInvalidMetadataError(err.Error(), corrID)
 	}
+	now := time.Now().UTC()
+	if !normalized.CheckedAt.IsZero() && normalized.CheckedAt.After(now.Add(maxRuntimeHealthFutureSkew)) {
+		return NewInvalidMetadataError("runtime availability checked_at cannot be in the future beyond allowed clock skew", corrID)
+	}
+
+	// Uniform anti-oracle environment check before verifying authority/staleness on the target tool.
 	scopedTool, scopeErr := s.getScopedTool(ctx, ac, trimmedTenant, trimmedToolID)
 	if scopeErr != nil {
 		return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to lookup tool: %v", scopeErr), corrID, 500, true)
@@ -1773,9 +1873,67 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 	if scopedTool == nil {
 		return NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
 	}
+
+	maxAge := s.effectiveRuntimeHealthMaxAge()
+	if s.runtimeHealthAuthority != nil {
+		verRes, verErr := s.runtimeHealthAuthority.VerifyRuntimeHealthReport(ctx, RuntimeHealthVerificationRequest{
+			TenantID:            trimmedTenant,
+			EnvironmentID:       scopedTool.EnvironmentID,
+			ToolID:              trimmedToolID,
+			ReporterPrincipalID: strings.TrimSpace(ac.PrincipalID),
+			Status:              normalized,
+			ReportedAt:          now,
+		})
+		if verErr != nil || !verRes.Authorized {
+			reason := "runtime health authority rejected availability report"
+			if verRes.Reason != "" {
+				reason = scrubAuditText(verRes.Reason)
+			}
+			return NewError(ErrorCodePermissionDenied, reason, corrID, 403, false)
+		}
+		if strings.TrimSpace(verRes.AuthoritativeSource) != "" {
+			normalized.AuthoritativeSource = strings.TrimSpace(verRes.AuthoritativeSource)
+		}
+		if strings.TrimSpace(verRes.EvidenceRef) != "" {
+			normalized.EvidenceRef = strings.TrimSpace(verRes.EvidenceRef)
+		}
+		if verRes.FreshnessTTL > 0 {
+			maxAge = verRes.FreshnessTTL
+		}
+	} else {
+		// Fail closed on unverified 'available' declarations when no CAP-STD-015 RuntimeHealthAuthority is wired.
+		if normalized.IsAvailable || normalized.HealthStatus == "available" {
+			return NewError(
+				ErrorCodePermissionDenied,
+				"Unverified 'available' runtime declarations are forbidden without a wired CAP-STD-015 RuntimeHealthAuthority",
+				corrID,
+				403,
+				false,
+			)
+		}
+	}
+
+	// Authoritative origin & evidence provenance required for all non-unverified/unknown operational reports.
+	if normalized.HealthStatus != "unverified" && normalized.HealthStatus != "unknown" {
+		if normalized.AuthoritativeSource == "" || normalized.EvidenceRef == "" {
+			return NewInvalidMetadataError(
+				fmt.Sprintf("runtime availability status %q requires non-empty authoritative_source and evidence_ref provenance", normalized.HealthStatus),
+				corrID,
+			)
+		}
+	}
+
+	// Enforce freshness TTL for 'available' claims.
+	if normalized.HealthStatus == "available" && now.Sub(normalized.CheckedAt) > maxAge {
+		return NewStaleReferenceError(trimmedToolID, corrID)
+	}
+
 	if err := s.store.UpdateRuntimeAvailability(ctx, trimmedTenant, trimmedToolID, normalized); err != nil {
 		if errors.Is(err, ErrAssetNotFound) {
 			return NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
+		}
+		if errors.Is(err, ErrStaleReference) {
+			return NewStaleReferenceError(trimmedToolID, corrID)
 		}
 		return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update runtime availability: %v", err), corrID, 500, true)
 	}

@@ -4,10 +4,70 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var (
+	auditSecretKVRe    = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?header|authorization)\s*[:=]\s*([^\s,;"']+)`)
+	auditBearerRe      = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`)
+	auditKnownPrefixRe = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,})\b`)
+)
+
+// scrubAuditText redacts inline secret-like tokens/credentials and control characters before
+// storing text in immutable audit trail entries (AUDIT-D).
+func scrubAuditText(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, raw)
+	cleaned = auditBearerRe.ReplaceAllString(cleaned, "Bearer [REDACTED]")
+	cleaned = auditKnownPrefixRe.ReplaceAllString(cleaned, "[REDACTED]")
+	cleaned = auditSecretKVRe.ReplaceAllString(cleaned, "${1}=[REDACTED]")
+	return strings.TrimSpace(cleaned)
+}
+
+// buildDraftMetadataAuditDiff computes exact pre-mutation vs post-mutation diffs for every
+// changed draft metadata field, eliminating placeholder values like "draft-prior" (AUDIT-D).
+func buildDraftMetadataAuditDiff(before, after *Asset) (string, string) {
+	if before == nil || after == nil {
+		return "", ""
+	}
+	var oldParts, newParts []string
+	add := func(field, oldVal, newVal string) {
+		if oldVal != newVal {
+			oldParts = append(oldParts, fmt.Sprintf("%s=%s", field, scrubAuditText(oldVal)))
+			newParts = append(newParts, fmt.Sprintf("%s=%s", field, scrubAuditText(newVal)))
+		}
+	}
+	add("display_name", before.DisplayName, after.DisplayName)
+	add("description", before.Description, after.Description)
+	if !reflect.DeepEqual(before.Tags, after.Tags) {
+		oldParts = append(oldParts, fmt.Sprintf("tags=[%s]", scrubAuditText(strings.Join(before.Tags, ","))))
+		newParts = append(newParts, fmt.Sprintf("tags=[%s]", scrubAuditText(strings.Join(after.Tags, ","))))
+	}
+	add("risk_classification", string(before.RiskClassification), string(after.RiskClassification))
+	add("delivery_mode", string(before.DeliveryMode), string(after.DeliveryMode))
+	add("execution_class", before.ExecutionClass, after.ExecutionClass)
+	if before.IsAIPowered != after.IsAIPowered {
+		oldParts = append(oldParts, fmt.Sprintf("is_ai_powered=%t", before.IsAIPowered))
+		newParts = append(newParts, fmt.Sprintf("is_ai_powered=%t", after.IsAIPowered))
+	}
+	if before.HasNonAIFallback != after.HasNonAIFallback {
+		oldParts = append(oldParts, fmt.Sprintf("has_non_ai_fallback=%t", before.HasNonAIFallback))
+		newParts = append(newParts, fmt.Sprintf("has_non_ai_fallback=%t", after.HasNonAIFallback))
+	}
+	add("functional_state", string(before.FunctionalState), string(after.FunctionalState))
+	if len(oldParts) == 0 {
+		return "no_field_change", "no_field_change"
+	}
+	return strings.Join(oldParts, "; "), strings.Join(newParts, "; ")
+}
 
 // MetadataService defines the Class 0 metadata inspection and Class 2 draft metadata management operations (CAP-STD-002).
 type MetadataService interface {
@@ -541,7 +601,7 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 	if actor == "" {
 		actor = "unknown"
 	}
-	reason := strings.TrimSpace(req.Reason)
+	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = "Asset owner reference assignment"
 	}
@@ -564,15 +624,18 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 				Timestamp:     now,
 				Actor:         actor,
 				Reason:        reason,
-				OldMetadata:   fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", prevOwner.OwnerID, prevOwner.OwnerName, prevOwner.IsUnknown),
-				NewMetadata:   fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", newOwner.OwnerID, newOwner.OwnerName, newOwner.IsUnknown),
+				OldMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", prevOwner.OwnerID, prevOwner.OwnerName, prevOwner.IsUnknown)),
+				NewMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", newOwner.OwnerID, newOwner.OwnerName, newOwner.IsUnknown)),
 				Version:       asset.Version.SemVer,
 				TenantID:      asset.TenantID,
 				EnvironmentID: asset.EnvironmentID,
+				CorrelationID: corrID,
 				Action:        "assign_owner",
 			}
 			asset.Owner = newOwner
 			asset.UpdatedAt = now
+			asset.Provenance.UpdatedBy = actor
+			asset.Provenance.UpdatedAt = now
 			asset.AuditTrail = append(asset.AuditTrail, auditEntry)
 			return nil
 		})
@@ -615,15 +678,18 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 		Timestamp:     now,
 		Actor:         actor,
 		Reason:        reason,
-		OldMetadata:   fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", prevOwner.OwnerID, prevOwner.OwnerName, prevOwner.IsUnknown),
-		NewMetadata:   fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", newOwner.OwnerID, newOwner.OwnerName, newOwner.IsUnknown),
+		OldMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", prevOwner.OwnerID, prevOwner.OwnerName, prevOwner.IsUnknown)),
+		NewMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", newOwner.OwnerID, newOwner.OwnerName, newOwner.IsUnknown)),
 		Version:       asset.Version.SemVer,
 		TenantID:      asset.TenantID,
 		EnvironmentID: asset.EnvironmentID,
+		CorrelationID: corrID,
 		Action:        "assign_owner",
 	}
 	asset.Owner = newOwner
 	asset.UpdatedAt = now
+	asset.Provenance.UpdatedBy = actor
+	asset.Provenance.UpdatedAt = now
 	asset.AuditTrail = append(asset.AuditTrail, auditEntry)
 	asset.Revision = asset.Revision + 1
 	if err := s.store.Put(ctx, asset); err != nil {
@@ -668,7 +734,7 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 	if actor == "" {
 		actor = "unknown"
 	}
-	reason := strings.TrimSpace(req.Reason)
+	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = "Draft metadata update"
 	}
@@ -684,6 +750,8 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 		if asset.LifecycleState != LifecycleStateDraft || asset.Version.IsImmutable {
 			return MetadataValidationResult{}, NewImmutableAssetMutationError(asset.ID, string(asset.LifecycleState), corrID)
 		}
+		// Capture exact pre-mutation snapshot before applying any field edits (AUDIT-D).
+		beforeSnapshot := asset.Clone()
 		if strings.TrimSpace(req.DisplayName) != "" {
 			asset.DisplayName = req.DisplayName
 		}
@@ -710,18 +778,22 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 		}
 		valResult := ValidateAssetMetadata(asset)
 		asset.FunctionalState = valResult.State
+		oldDiff, newDiff := buildDraftMetadataAuditDiff(beforeSnapshot, asset)
 		auditEntry := AuditRecord{
 			Timestamp:     now,
 			Actor:         actor,
 			Reason:        reason,
-			OldMetadata:   "draft-prior",
-			NewMetadata:   fmt.Sprintf("displayName=%s, risk=%s, delivery=%s", asset.DisplayName, asset.RiskClassification, asset.DeliveryMode),
+			OldMetadata:   oldDiff,
+			NewMetadata:   newDiff,
 			Version:       asset.Version.SemVer,
 			TenantID:      asset.TenantID,
 			EnvironmentID: asset.EnvironmentID,
+			CorrelationID: corrID,
 			Action:        "update_draft",
 		}
 		asset.UpdatedAt = now
+		asset.Provenance.UpdatedBy = actor
+		asset.Provenance.UpdatedAt = now
 		asset.AuditTrail = append(asset.AuditTrail, auditEntry)
 		return valResult, nil
 	}
@@ -1002,7 +1074,7 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 	if actor == "" {
 		actor = "unknown"
 	}
-	reason := strings.TrimSpace(req.Reason)
+	reason := scrubAuditText(strings.TrimSpace(req.Reason))
 	if reason == "" {
 		reason = fmt.Sprintf("Asset %s superseded by %s", olderID, newerID)
 	}
@@ -1099,36 +1171,49 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 			)
 		}
 
+		// Capture exact pre-mutation snapshots BEFORE mutating olderAsset and newerAsset (AUDIT-D)
+		prevOlderIsSuperseded := olderAsset.Supersession.IsSuperseded
+		prevOlderSupersededBy := olderAsset.Supersession.SupersededBy
+		prevOlderLifecycle := olderAsset.LifecycleState
+		prevOlderFunctional := olderAsset.FunctionalState
+		prevNewerSupersedes := newerAsset.Supersession.Supersedes
+
 		// Mutate both assets consistently
 		olderAsset.Supersession.IsSuperseded = true
 		olderAsset.Supersession.SupersededBy = newerID
 		olderAsset.LifecycleState = LifecycleStateSuperseded
 		olderAsset.FunctionalState = FunctionalStateSuperseded
 		olderAsset.UpdatedAt = now
+		olderAsset.Provenance.UpdatedBy = actor
+		olderAsset.Provenance.UpdatedAt = now
 		olderAsset.AuditTrail = append(olderAsset.AuditTrail, AuditRecord{
 			Timestamp:       now,
 			Actor:           actor,
 			Reason:          reason,
-			OldMetadata:     fmt.Sprintf("superseded_by=%s", olderAsset.Supersession.SupersededBy),
-			NewMetadata:     fmt.Sprintf("superseded_by=%s", newerID),
+			OldMetadata:     scrubAuditText(fmt.Sprintf("is_superseded=%t, superseded_by=%s, lifecycle=%s, functional=%s", prevOlderIsSuperseded, prevOlderSupersededBy, prevOlderLifecycle, prevOlderFunctional)),
+			NewMetadata:     scrubAuditText(fmt.Sprintf("is_superseded=true, superseded_by=%s, lifecycle=%s, functional=%s", newerID, olderAsset.LifecycleState, olderAsset.FunctionalState)),
 			Version:         olderAsset.Version.SemVer,
 			TenantID:        olderAsset.TenantID,
 			EnvironmentID:   olderAsset.EnvironmentID,
+			CorrelationID:   corrID,
 			Action:          "superseded",
 			SupersessionRef: newerID,
 		})
 
 		newerAsset.Supersession.Supersedes = olderID
 		newerAsset.UpdatedAt = now
+		newerAsset.Provenance.UpdatedBy = actor
+		newerAsset.Provenance.UpdatedAt = now
 		newerAsset.AuditTrail = append(newerAsset.AuditTrail, AuditRecord{
 			Timestamp:       now,
 			Actor:           actor,
 			Reason:          reason,
-			OldMetadata:     fmt.Sprintf("supersedes=%s", newerAsset.Supersession.Supersedes),
-			NewMetadata:     fmt.Sprintf("supersedes=%s", olderID),
+			OldMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", prevNewerSupersedes)),
+			NewMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", olderID)),
 			Version:         newerAsset.Version.SemVer,
 			TenantID:        newerAsset.TenantID,
 			EnvironmentID:   newerAsset.EnvironmentID,
+			CorrelationID:   corrID,
 			Action:          "supersedes",
 			SupersessionRef: olderID,
 		})
@@ -1202,15 +1287,18 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 			compensating := newerAsset.Clone()
 			compensating.Supersession.Supersedes = originalNewer.Supersession.Supersedes
 			compensating.UpdatedAt = time.Now().UTC()
+			compensating.Provenance.UpdatedBy = actor
+			compensating.Provenance.UpdatedAt = compensating.UpdatedAt
 			compensating.AuditTrail = append(compensating.AuditTrail, AuditRecord{
 				Timestamp:       compensating.UpdatedAt,
 				Actor:           actor,
 				Reason:          "Compensating rollback after failed older-asset supersession write",
-				OldMetadata:     fmt.Sprintf("supersedes=%s", olderID),
-				NewMetadata:     fmt.Sprintf("supersedes=%s", originalNewer.Supersession.Supersedes),
+				OldMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", olderID)),
+				NewMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", originalNewer.Supersession.Supersedes)),
 				Version:         compensating.Version.SemVer,
 				TenantID:        compensating.TenantID,
 				EnvironmentID:   compensating.EnvironmentID,
+				CorrelationID:   corrID,
 				Action:          "supersedes_rollback",
 				SupersessionRef: olderID,
 			})

@@ -234,8 +234,13 @@ func isImmutableSafeGovernancePut(existing, candidate *Asset) bool {
 	if err := assertImmutableContractFieldsUnchanged(existing, candidate); err != nil {
 		return false
 	}
-	// Freeze provenance, creation timestamps, contributors, and consumers on immutable assets.
-	if !reflect.DeepEqual(candidate.Provenance, existing.Provenance) ||
+	// Freeze immutable provenance origin, creation timestamps, contributors, and consumers on immutable assets
+	// (UpdatedBy/UpdatedAt may advance strictly alongside a valid governance audit entry).
+	if candidate.Provenance.CreatedBy != existing.Provenance.CreatedBy ||
+		!candidate.Provenance.CreatedAt.Equal(existing.Provenance.CreatedAt) ||
+		candidate.Provenance.ParentID != existing.Provenance.ParentID ||
+		candidate.Provenance.ClonedFrom != existing.Provenance.ClonedFrom ||
+		!reflect.DeepEqual(candidate.Provenance.ProvenanceChain, existing.Provenance.ProvenanceChain) ||
 		!reflect.DeepEqual(candidate.Contributors, existing.Contributors) ||
 		!reflect.DeepEqual(candidate.Consumers, existing.Consumers) ||
 		!candidate.CreatedAt.Equal(existing.CreatedAt) ||

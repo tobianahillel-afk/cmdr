@@ -89,6 +89,7 @@ type AuditRecord struct {
 	Version         string    `json:"version"`
 	TenantID        string    `json:"tenant_id"`
 	EnvironmentID   string    `json:"environment_id,omitempty"`
+	CorrelationID   string    `json:"correlation_id,omitempty"`
 	Action          string    `json:"action"`
 	SupersessionRef string    `json:"supersession_ref,omitempty"`
 }

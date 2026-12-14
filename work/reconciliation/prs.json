@@ -5061,5 +5061,34 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Go 1.26.12 stdlib security toolchain upgrade resolving GO-2026-7052 (CVE-2026-97047), forward-only pinned module blob transition allowlist, E2E F3/F6.3 alignment, refreshed runtime-security-evidence.json, and PR #246 reconciliation."
+  },
+  {
+    "pr_number": 249,
+    "title": "fix(studio-catalog): REM-02 (AUDIT-B/C) enforce composite store keys, CAS, immutability, and atomic acyclic supersession (#249)",
+    "head_branch": "fix/rem-02-studio-store-and-supersession",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Remediates AUDIT-B (P1) Studio Catalog storage integrity (composite struct key assetStoreKey, validateStoreIdentifier across InMemoryStore and InMemoryToolStore, AtomicAssetStore with Revision CAS and anti-oracle ordering, action-scoped isImmutableSafeGovernancePut and immutable contract/provenance freeze) and AUDIT-C (P1) atomic acyclic supersession (full-graph transitive cycle detection before SemVer 2.0.0 §11.4 check, single-lock atomic dual commit, predecessor/successor conflict guards, unconditional CanManageAssetKind RBAC, scrubbed GetSupersessionHistory, compensating append-only published rollback), resolves both Codex P2 review threads, adds studio_store_supersession_test.go (90.61% changed-file coverage, 91.5% package, 92.24% global), refreshes Studio HANDOFF runtime_tree_digest and runtime-security-evidence.json, and reconciles PR #247; independent read-only L2 Round 5 L2_APPROVE at 832856aa8fc6246694d3dc31a80cfad0d42f662a, PR engineering-kernel 49173056221 PASS and engineering-kernel-full 49173056210 PASS, post-merge main engineering-kernel 49175951776 PASS and engineering-kernel-full 49175951905 PASS, squash-merged without --admin at commit 07b271f7616a930db3916dde39104c42e9f24020.",
+    "commit": "07b271f7616a930db3916dde39104c42e9f24020",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/studio-catalog/adversarial_test.go",
+      "product-runtime/studio-catalog/catalog.go",
+      "product-runtime/studio-catalog/catalog_test.go",
+      "product-runtime/studio-catalog/errors.go",
+      "product-runtime/studio-catalog/metadata.go",
+      "product-runtime/studio-catalog/metadata_test.go",
+      "product-runtime/studio-catalog/model.go",
+      "product-runtime/studio-catalog/studio_store_supersession_test.go",
+      "product-runtime/studio-catalog/tool.go",
+      "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+      "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
+      "work/lots/E10-STD-005A-OUTPUT/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "REM-02 (AUDIT-B/C) composite asset store keys, Revision CAS and immutability enforcement, atomic acyclic supersession with published rollback, Codex P2 remediation, refreshed Studio evidence digests, and PR #247 reconciliation."
   }
 ]
