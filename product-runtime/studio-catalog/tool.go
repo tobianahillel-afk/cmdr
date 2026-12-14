@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -559,29 +560,102 @@ type ToolStore interface {
 	List(ctx context.Context, tenantID string) ([]*ToolDefinition, error)
 }
 
+// VersionedToolStore extends ToolStore with explicit historical version resolution and
+// non-destructive immutable version registration (AUDIT-G).
+type VersionedToolStore interface {
+	ToolStore
+	GetByVersion(ctx context.Context, tenantID, toolID, version string) (*ToolDefinition, error)
+	ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolDefinition, error)
+	RegisterVersion(ctx context.Context, tool *ToolDefinition) error
+}
+
 type toolStoreKey struct {
 	tenantID string
 	toolID   string
 }
 
-// InMemoryToolStore implements thread-safe in-memory storage for ToolDefinitions.
+type toolVersionKey struct {
+	tenantID string
+	toolID   string
+	version  string
+}
+
+func canonicalToolVersionKey(t *ToolDefinition) string {
+	if t == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(t.Version.SemVer); v != "" {
+		return v
+	}
+	return strings.TrimSpace(t.Version.VersionID)
+}
+
+func isToolImmutable(t *ToolDefinition) bool {
+	if t == nil {
+		return false
+	}
+	return t.FunctionalState != ToolStateDraft || t.Version.IsImmutable
+}
+
+// InMemoryToolStore implements thread-safe in-memory storage for ToolDefinitions with
+// historical version retention and strict retroactive-mutation protection (AUDIT-G).
 type InMemoryToolStore struct {
-	mu    sync.RWMutex
-	tools map[toolStoreKey]*ToolDefinition
+	mu       sync.RWMutex
+	tools    map[toolStoreKey]*ToolDefinition
+	versions map[toolVersionKey]*ToolDefinition
 }
 
 // NewInMemoryToolStore initializes an empty InMemoryToolStore.
 func NewInMemoryToolStore() *InMemoryToolStore {
 	return &InMemoryToolStore{
-		tools: make(map[toolStoreKey]*ToolDefinition),
+		tools:    make(map[toolStoreKey]*ToolDefinition),
+		versions: make(map[toolVersionKey]*ToolDefinition),
 	}
+}
+
+func (s *InMemoryToolStore) ensureMapsLocked() {
+	if s.tools == nil {
+		s.tools = make(map[toolStoreKey]*ToolDefinition)
+	}
+	if s.versions == nil {
+		s.versions = make(map[toolVersionKey]*ToolDefinition)
+	}
+}
+
+func (s *InMemoryToolStore) syncVersionLocked(existing, stored *ToolDefinition) {
+	s.ensureMapsLocked()
+	if existing != nil && !isToolImmutable(existing) {
+		oldVer := canonicalToolVersionKey(existing)
+		newVer := canonicalToolVersionKey(stored)
+		if oldVer != "" && oldVer != newVer {
+			delete(s.versions, toolVersionKey{tenantID: existing.TenantID, toolID: existing.ID, version: oldVer})
+		}
+	}
+	if ver := canonicalToolVersionKey(stored); ver != "" {
+		s.versions[toolVersionKey{tenantID: stored.TenantID, toolID: stored.ID, version: ver}] = stored
+	}
+}
+
+func (s *InMemoryToolStore) collidesWithOtherImmutableVersionLocked(existing, candidate *ToolDefinition) bool {
+	newVer := canonicalToolVersionKey(candidate)
+	if newVer == "" {
+		return false
+	}
+	oldVer := canonicalToolVersionKey(existing)
+	if existing != nil && newVer == oldVer {
+		return false
+	}
+	if prior, ok := s.versions[toolVersionKey{tenantID: candidate.TenantID, toolID: candidate.ID, version: newVer}]; ok && isToolImmutable(prior) {
+		return true
+	}
+	return false
 }
 
 func toolKey(tenantID, toolID string) toolStoreKey {
 	return toolStoreKey{tenantID: tenantID, toolID: toolID}
 }
 
-// Get retrieves a tool by tenant and tool ID.
+// Get retrieves the latest tool definition by tenant and tool ID.
 func (s *InMemoryToolStore) Get(ctx context.Context, tenantID, toolID string) (*ToolDefinition, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -590,6 +664,112 @@ func (s *InMemoryToolStore) Get(ctx context.Context, tenantID, toolID string) (*
 		return nil, nil
 	}
 	return t.Clone(), nil
+}
+
+// GetByVersion retrieves an exact historical or current version of a tool by SemVer or VersionID (AUDIT-G).
+func (s *InMemoryToolStore) GetByVersion(ctx context.Context, tenantID, toolID, version string) (*ToolDefinition, error) {
+	v := strings.TrimSpace(version)
+	if validateStoreIdentifier(tenantID, "tenant_id") != nil || validateStoreIdentifier(toolID, "tool_id") != nil || !isPinnedToolVersion(v) {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if t, ok := s.versions[toolVersionKey{tenantID: tenantID, toolID: toolID, version: v}]; ok && t != nil {
+		return t.Clone(), nil
+	}
+	for k, t := range s.versions {
+		if k.tenantID == tenantID && k.toolID == toolID && t != nil {
+			if strings.TrimSpace(t.Version.SemVer) == v || strings.TrimSpace(t.Version.VersionID) == v {
+				return t.Clone(), nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// ListVersions returns all stored historical and current versions for (tenantID, toolID) in deterministic order (AUDIT-G).
+func (s *InMemoryToolStore) ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolDefinition, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
+	if err := validateStoreIdentifier(toolID, "tool_id"); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var list []*ToolDefinition
+	for k, t := range s.versions {
+		if k.tenantID == tenantID && k.toolID == toolID && t != nil {
+			list = append(list, t.Clone())
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Version.SemVer != list[j].Version.SemVer {
+			return list[i].Version.SemVer < list[j].Version.SemVer
+		}
+		return list[i].Version.VersionID < list[j].Version.VersionID
+	})
+	return list, nil
+}
+
+// RegisterVersion appends a new distinct version for (tenantID, toolID) while preserving all
+// historical versions immutably and rejecting retroactive edits or environment rebinding (AUDIT-G).
+func (s *InMemoryToolStore) RegisterVersion(ctx context.Context, tool *ToolDefinition) error {
+	if tool == nil {
+		return fmt.Errorf("tool cannot be nil")
+	}
+	if err := validateStoreIdentifier(tool.TenantID, "tenant_id"); err != nil {
+		return err
+	}
+	if err := validateStoreIdentifier(tool.ID, "tool_id"); err != nil {
+		return err
+	}
+	if tool.EnvironmentID != "" {
+		if err := validateStoreIdentifier(tool.EnvironmentID, "environment_id"); err != nil {
+			return err
+		}
+	}
+	semVer := strings.TrimSpace(tool.Version.SemVer)
+	if !isPinnedToolVersion(semVer) {
+		return fmt.Errorf("%w: pinned tool_version is required", ErrInvalidIdentifier)
+	}
+	verID := strings.TrimSpace(tool.Version.VersionID)
+	if verID != "" {
+		if err := validateStoreIdentifier(verID, "version_id"); err != nil {
+			return err
+		}
+	}
+	key := toolKey(tool.TenantID, tool.ID)
+	vKey := toolVersionKey{tenantID: tool.TenantID, toolID: tool.ID, version: semVer}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	if _, exists := s.versions[vKey]; exists {
+		return ErrImmutableAssetMutation
+	}
+	for k, prior := range s.versions {
+		if k.tenantID == tool.TenantID && k.toolID == tool.ID && prior != nil {
+			if strings.TrimSpace(prior.Version.SemVer) == semVer || (verID != "" && strings.TrimSpace(prior.Version.VersionID) == verID) {
+				return ErrImmutableAssetMutation
+			}
+		}
+	}
+	if existing, exists := s.tools[key]; exists {
+		if existing.EnvironmentID != "" && tool.EnvironmentID != existing.EnvironmentID {
+			return fmt.Errorf("cannot rebind tool environment from %q to %q", existing.EnvironmentID, tool.EnvironmentID)
+		}
+	}
+	cp := tool.Clone()
+	cp.Version.SemVer = semVer
+	if verID != "" {
+		cp.Version.VersionID = verID
+	}
+	if cp.FunctionalState != ToolStateDraft {
+		cp.Version.IsImmutable = true
+	}
+	s.versions[vKey] = cp
+	s.tools[key] = cp
+	return nil
 }
 
 // Create atomically inserts a new tool definition, rejecting invalid keys or overwrites of any existing tool in the tenant.
@@ -611,6 +791,7 @@ func (s *InMemoryToolStore) Create(ctx context.Context, tool *ToolDefinition) er
 	key := toolKey(tool.TenantID, tool.ID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 	if _, exists := s.tools[key]; exists {
 		return ErrToolAlreadyExists
 	}
@@ -619,6 +800,7 @@ func (s *InMemoryToolStore) Create(ctx context.Context, tool *ToolDefinition) er
 		cp.Version.IsImmutable = true
 	}
 	s.tools[key] = cp
+	s.syncVersionLocked(nil, cp)
 	return nil
 }
 
@@ -659,11 +841,16 @@ func (s *InMemoryToolStore) UpdateDraft(ctx context.Context, tenantID, toolID st
 			return nil, err
 		}
 	}
+	if s.collidesWithOtherImmutableVersionLocked(existing, candidate) {
+		return nil, ErrImmutableAssetMutation
+	}
 	if candidate.FunctionalState != ToolStateDraft {
 		candidate.Version.IsImmutable = true
 	}
-	s.tools[key] = candidate.Clone()
-	return candidate.Clone(), nil
+	stored := candidate.Clone()
+	s.tools[key] = stored
+	s.syncVersionLocked(existing, stored)
+	return stored.Clone(), nil
 }
 
 // UpdateRuntimeAvailability atomically updates only the decoupled runtime availability projection without mutating contract fields.
@@ -692,6 +879,11 @@ func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenan
 		}
 	}
 	existing.RuntimeAvailability = normalized
+	if ver := canonicalToolVersionKey(existing); ver != "" {
+		if vRec, vok := s.versions[toolVersionKey{tenantID: tenantID, toolID: toolID, version: ver}]; vok && vRec != nil {
+			vRec.RuntimeAvailability = normalized
+		}
+	}
 	return nil
 }
 
@@ -715,8 +907,10 @@ func (s *InMemoryToolStore) Put(ctx context.Context, tool *ToolDefinition) error
 	key := toolKey(tool.TenantID, tool.ID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, exists := s.tools[key]; exists {
-		if existing.FunctionalState != ToolStateDraft || existing.Version.IsImmutable {
+	s.ensureMapsLocked()
+	existing, exists := s.tools[key]
+	if exists {
+		if isToolImmutable(existing) {
 			return ErrImmutableAssetMutation
 		}
 		if existing.EnvironmentID != "" && tool.EnvironmentID != existing.EnvironmentID {
@@ -724,10 +918,14 @@ func (s *InMemoryToolStore) Put(ctx context.Context, tool *ToolDefinition) error
 		}
 	}
 	cp := tool.Clone()
+	if s.collidesWithOtherImmutableVersionLocked(existing, cp) {
+		return ErrImmutableAssetMutation
+	}
 	if cp.FunctionalState != ToolStateDraft {
 		cp.Version.IsImmutable = true
 	}
 	s.tools[key] = cp
+	s.syncVersionLocked(existing, cp)
 	return nil
 }
 
@@ -743,10 +941,20 @@ func (s *InMemoryToolStore) Delete(ctx context.Context, tenantID, toolID string)
 	key := toolKey(tenantID, toolID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, exists := s.tools[key]; exists && (existing.FunctionalState != ToolStateDraft || existing.Version.IsImmutable) {
+	if existing, exists := s.tools[key]; exists && isToolImmutable(existing) {
 		return ErrImmutableAssetMutation
 	}
+	for vk, prior := range s.versions {
+		if vk.tenantID == tenantID && vk.toolID == toolID && isToolImmutable(prior) {
+			return ErrImmutableAssetMutation
+		}
+	}
 	delete(s.tools, key)
+	for vk := range s.versions {
+		if vk.tenantID == tenantID && vk.toolID == toolID {
+			delete(s.versions, vk)
+		}
+	}
 	return nil
 }
 
@@ -905,12 +1113,36 @@ func ensureAuth(auth *AuthContext) AuthContext {
 
 // getScopedTool resolves a tool definition strictly inside the validated tenant and caller environment scope.
 func (s *DefaultToolService) getScopedTool(ctx context.Context, ac AuthContext, tenantRef TenantRef, toolID string) (*ToolDefinition, error) {
+	return s.getScopedToolVersion(ctx, ac, tenantRef, toolID, "")
+}
+
+// getScopedToolVersion resolves either the latest tool (when version is blank) or an exact
+// historical version (when version is non-blank) strictly inside the validated tenant and
+// caller environment scope (AUDIT-G).
+func (s *DefaultToolService) getScopedToolVersion(ctx context.Context, ac AuthContext, tenantRef TenantRef, toolID, version string) (*ToolDefinition, error) {
 	tenant := strings.TrimSpace(tenantRef)
 	id := strings.TrimSpace(toolID)
+	ver := strings.TrimSpace(version)
 	if tenant == "" || id == "" {
 		return nil, nil
 	}
-	tool, err := s.store.Get(ctx, tenant, id)
+	var tool *ToolDefinition
+	var err error
+	if ver != "" {
+		if !isPinnedToolVersion(ver) {
+			return nil, nil
+		}
+		if vs, ok := s.store.(VersionedToolStore); ok {
+			tool, err = vs.GetByVersion(ctx, tenant, id, ver)
+		} else {
+			tool, err = s.store.Get(ctx, tenant, id)
+			if err == nil && tool != nil && strings.TrimSpace(tool.Version.SemVer) != ver && strings.TrimSpace(tool.Version.VersionID) != ver {
+				tool = nil
+			}
+		}
+	} else {
+		tool, err = s.store.Get(ctx, tenant, id)
+	}
 	if err != nil || tool == nil {
 		return nil, err
 	}
@@ -979,8 +1211,92 @@ func (s *DefaultToolService) InspectTool(ctx context.Context, auth *AuthContext,
 	return resp, nil
 }
 
-// -------------------------------------------------------------------------
-// Class 1: Validate Tool Contract Implementation (CAP-STD-003 §12, §13, §25)
+// InspectToolVersion performs deep Class 0 inspection of a specific pinned historical or current
+// version of a Tool contract without falling back to latest (AUDIT-G).
+func (s *DefaultToolService) InspectToolVersion(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID, version string) (*InspectToolResponse, error) {
+	corrID := GenerateCorrelationID()
+	ac := ensureAuth(auth)
+
+	if errEnv := ValidateTenantScope(ac, tenantRef, corrID); errEnv != nil {
+		return nil, errEnv
+	}
+	if !ac.CanReadAssetKind(AssetKindTool) {
+		return nil, NewPermissionDeniedError(PermStudioLibraryRead, corrID)
+	}
+	trimmedToolID := strings.TrimSpace(toolID)
+	if trimmedToolID == "" {
+		return nil, NewError(ErrorCodeMissingAssetID, "Tool ID is required for version inspection", corrID, 400, false)
+	}
+	trimmedVer := strings.TrimSpace(version)
+	if !isPinnedToolVersion(trimmedVer) {
+		return nil, NewInvalidMetadataError("Explicit pinned tool version is required", corrID)
+	}
+	trimmedTenant := strings.TrimSpace(tenantRef)
+	tool, err := s.getScopedToolVersion(ctx, ac, trimmedTenant, trimmedToolID, trimmedVer)
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to retrieve tool version: %v", err), corrID, 500, true)
+	}
+	if tool == nil {
+		return nil, NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
+	}
+	tool.Owner.Normalize()
+	now := time.Now().UTC()
+	projectedAvail := s.projectFreshRuntimeAvailability(tool.RuntimeAvailability, now)
+	tool.RuntimeAvailability = projectedAvail
+	return &InspectToolResponse{
+		Tool:                tool,
+		RuntimeAvailability: projectedAvail,
+		IsExecutable:        false, // REQ-PROD-006
+		CorrelationID:       corrID,
+		InspectedAt:         now,
+	}, nil
+}
+
+// ListToolVersions lists all authorized historical and current versions for a Tool (AUDIT-G).
+func (s *DefaultToolService) ListToolVersions(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID string) ([]*ToolDefinition, error) {
+	corrID := GenerateCorrelationID()
+	ac := ensureAuth(auth)
+
+	if errEnv := ValidateTenantScope(ac, tenantRef, corrID); errEnv != nil {
+		return nil, errEnv
+	}
+	if !ac.CanReadAssetKind(AssetKindTool) {
+		return nil, NewPermissionDeniedError(PermStudioLibraryRead, corrID)
+	}
+	trimmedToolID := strings.TrimSpace(toolID)
+	if trimmedToolID == "" {
+		return nil, NewError(ErrorCodeMissingAssetID, "Tool ID is required to list versions", corrID, 400, false)
+	}
+	trimmedTenant := strings.TrimSpace(tenantRef)
+	var raw []*ToolDefinition
+	var err error
+	if vs, ok := s.store.(VersionedToolStore); ok {
+		raw, err = vs.ListVersions(ctx, trimmedTenant, trimmedToolID)
+	} else {
+		var single *ToolDefinition
+		single, err = s.store.Get(ctx, trimmedTenant, trimmedToolID)
+		if single != nil {
+			raw = []*ToolDefinition{single}
+		}
+	}
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to list tool versions: %v", err), corrID, 500, true)
+	}
+	now := time.Now().UTC()
+	visible := make([]*ToolDefinition, 0, len(raw))
+	for _, t := range raw {
+		if t == nil || strings.TrimSpace(t.TenantID) != trimmedTenant || strings.TrimSpace(t.ID) != trimmedToolID || !EnvironmentVisibleToCaller(ac, t.EnvironmentID) {
+			continue
+		}
+		t.Owner.Normalize()
+		t.RuntimeAvailability = s.projectFreshRuntimeAvailability(t.RuntimeAvailability, now)
+		visible = append(visible, t)
+	}
+	if len(visible) == 0 {
+		return nil, NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
+	}
+	return visible, nil
+}
 // -------------------------------------------------------------------------
 
 // ValidateToolContract evaluates a Tool definition against the 100% deterministic local rule checklist.

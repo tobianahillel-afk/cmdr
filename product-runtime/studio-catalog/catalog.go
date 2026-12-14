@@ -52,9 +52,34 @@ type AtomicAssetStore interface {
 	RecordSupersessionAtomic(ctx context.Context, tenantID, olderID, newerID string, validateAndMutate func(older, newer *Asset, allTenantAssets []*Asset) error) (*Asset, *Asset, error)
 }
 
+// VersionedAssetStore extends Store with explicit historical version resolution and
+// non-destructive immutable version registration (AUDIT-G).
+type VersionedAssetStore interface {
+	Store
+	GetByVersion(ctx context.Context, tenantID, assetID, versionRef string) (*Asset, error)
+	ListVersions(ctx context.Context, tenantID, assetID string) ([]*Asset, error)
+	RegisterVersion(ctx context.Context, asset *Asset) (*Asset, error)
+}
+
 type assetStoreKey struct {
 	tenantID string
 	assetID  string
+}
+
+type assetVersionKey struct {
+	tenantID string
+	assetID  string
+	version  string
+}
+
+func canonicalAssetVersionKey(a *Asset) string {
+	if a == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(a.Version.SemVer); v != "" {
+		return v
+	}
+	return strings.TrimSpace(a.Version.VersionID)
 }
 
 const maxStoreIdentifierLen = 256
@@ -159,15 +184,153 @@ func assertImmutableContractFieldsUnchanged(existing, candidate *Asset) error {
 // InMemoryStore provides a thread-safe in-memory store for assets with composite struct keys,
 // strict identifier validation, CAS optimistic concurrency control, and version immutability.
 type InMemoryStore struct {
-	mu     sync.RWMutex
-	assets map[assetStoreKey]*Asset
+	mu       sync.RWMutex
+	assets   map[assetStoreKey]*Asset
+	versions map[assetVersionKey]*Asset
 }
 
 // NewInMemoryStore initializes an empty in-memory store.
 func NewInMemoryStore() *InMemoryStore {
 	return &InMemoryStore{
-		assets: make(map[assetStoreKey]*Asset),
+		assets:   make(map[assetStoreKey]*Asset),
+		versions: make(map[assetVersionKey]*Asset),
 	}
+}
+
+func (s *InMemoryStore) ensureMapsLocked() {
+	if s.assets == nil {
+		s.assets = make(map[assetStoreKey]*Asset)
+	}
+	if s.versions == nil {
+		s.versions = make(map[assetVersionKey]*Asset)
+	}
+}
+
+func (s *InMemoryStore) syncVersionLocked(existing, stored *Asset) {
+	s.ensureMapsLocked()
+	if existing != nil && !isAssetImmutable(existing) {
+		oldVer := canonicalAssetVersionKey(existing)
+		newVer := canonicalAssetVersionKey(stored)
+		if oldVer != "" && oldVer != newVer {
+			delete(s.versions, assetVersionKey{tenantID: existing.TenantID, assetID: existing.ID, version: oldVer})
+		}
+	}
+	if ver := canonicalAssetVersionKey(stored); ver != "" {
+		s.versions[assetVersionKey{tenantID: stored.TenantID, assetID: stored.ID, version: ver}] = stored
+	}
+}
+
+func (s *InMemoryStore) collidesWithOtherImmutableVersionLocked(existing, candidate *Asset) bool {
+	newVer := canonicalAssetVersionKey(candidate)
+	if newVer == "" {
+		return false
+	}
+	oldVer := canonicalAssetVersionKey(existing)
+	if existing != nil && newVer == oldVer {
+		return false
+	}
+	if prior, ok := s.versions[assetVersionKey{tenantID: candidate.TenantID, assetID: candidate.ID, version: newVer}]; ok && isAssetImmutable(prior) {
+		return true
+	}
+	return false
+}
+
+// GetByVersion retrieves a specific historical or current version of an asset by exact SemVer or VersionID (AUDIT-G).
+func (s *InMemoryStore) GetByVersion(ctx context.Context, tenantID, assetID, versionRef string) (*Asset, error) {
+	v := strings.TrimSpace(versionRef)
+	if validateStoreIdentifier(tenantID, "tenant_id") != nil || validateStoreIdentifier(assetID, "asset_id") != nil || v == "" || validateStoreIdentifier(v, "version_id") != nil {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if a, ok := s.versions[assetVersionKey{tenantID: tenantID, assetID: assetID, version: v}]; ok && a != nil {
+		return a.Clone(), nil
+	}
+	for k, a := range s.versions {
+		if k.tenantID == tenantID && k.assetID == assetID && a != nil {
+			if strings.TrimSpace(a.Version.VersionID) == v || strings.TrimSpace(a.Version.SemVer) == v {
+				return a.Clone(), nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// ListVersions returns all stored historical and current versions for (tenantID, assetID) in deterministic order (AUDIT-G).
+func (s *InMemoryStore) ListVersions(ctx context.Context, tenantID, assetID string) ([]*Asset, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
+	if err := validateStoreIdentifier(assetID, "asset_id"); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var versions []*Asset
+	for k, a := range s.versions {
+		if k.tenantID == tenantID && k.assetID == assetID && a != nil {
+			versions = append(versions, a.Clone())
+		}
+	}
+	sort.Slice(versions, func(i, j int) bool {
+		if versions[i].Version.SemVer != versions[j].Version.SemVer {
+			return versions[i].Version.SemVer < versions[j].Version.SemVer
+		}
+		return versions[i].Version.VersionID < versions[j].Version.VersionID
+	})
+	return versions, nil
+}
+
+// RegisterVersion appends a new distinct immutable/draft version for (tenantID, assetID) while
+// preserving all prior versions untouched and rejecting retroactive overwrites (AUDIT-G).
+func (s *InMemoryStore) RegisterVersion(ctx context.Context, asset *Asset) (*Asset, error) {
+	if err := validateAssetStoreRecord(asset); err != nil {
+		return nil, err
+	}
+	semVer := strings.TrimSpace(asset.Version.SemVer)
+	if !isPinnedToolVersion(semVer) {
+		return nil, fmt.Errorf("%w: pinned semver version is required", ErrInvalidIdentifier)
+	}
+	verID := strings.TrimSpace(asset.Version.VersionID)
+	if verID != "" {
+		if err := validateStoreIdentifier(verID, "version_id"); err != nil {
+			return nil, err
+		}
+	}
+	key := assetStoreKey{tenantID: asset.TenantID, assetID: asset.ID}
+	vKey := assetVersionKey{tenantID: asset.TenantID, assetID: asset.ID, version: semVer}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	if _, exists := s.versions[vKey]; exists {
+		return nil, ErrImmutableAssetMutation
+	}
+	for k, prior := range s.versions {
+		if k.tenantID == asset.TenantID && k.assetID == asset.ID && prior != nil {
+			if strings.TrimSpace(prior.Version.SemVer) == semVer || (verID != "" && strings.TrimSpace(prior.Version.VersionID) == verID) {
+				return nil, ErrImmutableAssetMutation
+			}
+		}
+	}
+	cp := asset.Clone()
+	cp.Version.SemVer = semVer
+	if verID != "" {
+		cp.Version.VersionID = verID
+	}
+	if existing, exists := s.assets[key]; exists {
+		if err := assertNoIdentityRebinding(existing, cp); err != nil {
+			return nil, err
+		}
+		cp.Revision = existing.Revision + 1
+	} else {
+		cp.Revision = 1
+	}
+	if cp.LifecycleState != LifecycleStateDraft {
+		cp.Version.IsImmutable = true
+	}
+	s.versions[vKey] = cp
+	s.assets[key] = cp
+	return cp.Clone(), nil
 }
 
 // Get retrieves an asset by exact composite (tenantID, assetID) key.
@@ -208,6 +371,7 @@ func (s *InMemoryStore) Create(ctx context.Context, asset *Asset) (*Asset, error
 	key := assetStoreKey{tenantID: asset.TenantID, assetID: asset.ID}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 	if _, exists := s.assets[key]; exists {
 		return nil, ErrAssetAlreadyExists
 	}
@@ -217,6 +381,7 @@ func (s *InMemoryStore) Create(ctx context.Context, asset *Asset) (*Asset, error
 	}
 	cp.Revision = 1
 	s.assets[key] = cp
+	s.syncVersionLocked(nil, cp)
 	return cp.Clone(), nil
 }
 
@@ -317,8 +482,10 @@ func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
 	key := assetStoreKey{tenantID: asset.TenantID, assetID: asset.ID}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureMapsLocked()
 	cp := asset.Clone()
-	if existing, exists := s.assets[key]; exists {
+	existing, exists := s.assets[key]
+	if exists {
 		if isAssetImmutable(existing) {
 			if !isImmutableSafeGovernancePut(existing, cp) {
 				return ErrImmutableAssetMutation
@@ -328,8 +495,14 @@ func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
 				return err
 			}
 		}
+		if s.collidesWithOtherImmutableVersionLocked(existing, cp) {
+			return ErrImmutableAssetMutation
+		}
 		cp.Revision = existing.Revision + 1
 	} else {
+		if s.collidesWithOtherImmutableVersionLocked(nil, cp) {
+			return ErrImmutableAssetMutation
+		}
 		if cp.Revision == 0 {
 			cp.Revision = 1
 		}
@@ -338,6 +511,7 @@ func (s *InMemoryStore) Put(ctx context.Context, asset *Asset) error {
 		cp.Version.IsImmutable = true
 	}
 	s.assets[key] = cp
+	s.syncVersionLocked(existing, cp)
 	return nil
 }
 
@@ -366,11 +540,15 @@ func (s *InMemoryStore) CompareAndSwap(ctx context.Context, expectedRevision uin
 	if err := assertNoIdentityRebinding(existing, cp); err != nil {
 		return nil, err
 	}
+	if s.collidesWithOtherImmutableVersionLocked(existing, cp) {
+		return nil, ErrImmutableAssetMutation
+	}
 	if cp.LifecycleState != LifecycleStateDraft {
 		cp.Version.IsImmutable = true
 	}
 	cp.Revision = existing.Revision + 1
 	s.assets[key] = cp
+	s.syncVersionLocked(existing, cp)
 	return cp.Clone(), nil
 }
 
@@ -420,9 +598,13 @@ func (s *InMemoryStore) Update(ctx context.Context, tenantID, assetID string, ex
 	} else if candidate.LifecycleState != LifecycleStateDraft {
 		candidate.Version.IsImmutable = true
 	}
+	if s.collidesWithOtherImmutableVersionLocked(existing, candidate) {
+		return nil, ErrImmutableAssetMutation
+	}
 	candidate.Revision = existing.Revision + 1
 	stored := candidate.Clone()
 	s.assets[key] = stored
+	s.syncVersionLocked(existing, stored)
 	return stored.Clone(), nil
 }
 
@@ -504,6 +686,8 @@ func (s *InMemoryStore) RecordSupersessionAtomic(
 	storedNewer := newerCand.Clone()
 	s.assets[olderKey] = storedOlder
 	s.assets[newerKey] = storedNewer
+	s.syncVersionLocked(existingOlder, storedOlder)
+	s.syncVersionLocked(existingNewer, storedNewer)
 	return storedOlder.Clone(), storedNewer.Clone(), nil
 }
 
@@ -523,7 +707,17 @@ func (s *InMemoryStore) Delete(ctx context.Context, tenantID, assetID string) er
 	if existing, exists := s.assets[key]; exists && isAssetImmutable(existing) {
 		return ErrImmutableAssetMutation
 	}
+	for vk, prior := range s.versions {
+		if vk.tenantID == tenantID && vk.assetID == assetID && isAssetImmutable(prior) {
+			return ErrImmutableAssetMutation
+		}
+	}
 	delete(s.assets, key)
+	for vk := range s.versions {
+		if vk.tenantID == tenantID && vk.assetID == assetID {
+			delete(s.versions, vk)
+		}
+	}
 	return nil
 }
 
@@ -555,12 +749,33 @@ func NewCatalogService(store Store) *DefaultCatalogService {
 // It returns (nil, nil) when the asset is absent, bound to another tenant, or outside the caller's
 // environment scope, so callers emit a uniform 404 before any kind-specific permission check (anti-oracle).
 func (s *DefaultCatalogService) getScopedAsset(ctx context.Context, auth AuthContext, tenantRef, assetID string) (*Asset, error) {
+	return s.getScopedAssetVersion(ctx, auth, tenantRef, assetID, "")
+}
+
+// getScopedAssetVersion resolves either the latest asset (when versionRef is blank) or an exact
+// historical version (when versionRef is non-blank) strictly inside the validated tenant and
+// caller environment scope, preserving uniform 404 anti-oracle behavior (AUDIT-G).
+func (s *DefaultCatalogService) getScopedAssetVersion(ctx context.Context, auth AuthContext, tenantRef, assetID, versionRef string) (*Asset, error) {
 	tenant := strings.TrimSpace(tenantRef)
 	id := strings.TrimSpace(assetID)
+	ver := strings.TrimSpace(versionRef)
 	if tenant == "" || id == "" {
 		return nil, nil
 	}
-	a, err := s.store.Get(ctx, tenant, id)
+	var a *Asset
+	var err error
+	if ver != "" {
+		if vs, ok := s.store.(VersionedAssetStore); ok {
+			a, err = vs.GetByVersion(ctx, tenant, id, ver)
+		} else {
+			a, err = s.store.Get(ctx, tenant, id)
+			if err == nil && a != nil && strings.TrimSpace(a.Version.VersionID) != ver && strings.TrimSpace(a.Version.SemVer) != ver {
+				a = nil
+			}
+		}
+	} else {
+		a, err = s.store.Get(ctx, tenant, id)
+	}
 	if err != nil || a == nil {
 		return nil, err
 	}
@@ -1197,8 +1412,8 @@ func (s *DefaultCatalogService) Open(ctx context.Context, auth AuthContext, req 
 		return nil, NewError(ErrorCodeMissingReturnOrigin, "Return origin is required to open an asset", corrID, 400, false)
 	}
 
-	// Existence Oracle Elimination: Look up in active tenant and caller environment scope
-	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
+	// Existence Oracle Elimination: Look up exact requested version (or latest) in active tenant and caller environment scope
+	asset, err := s.getScopedAssetVersion(ctx, auth, req.TenantRef, req.AssetID, req.VersionID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to inspect asset", corrID, 500, true)
 	}
@@ -1253,8 +1468,8 @@ func (s *DefaultCatalogService) Inspect(ctx context.Context, auth AuthContext, r
 		return nil, NewError(ErrorCodeMissingAssetID, "Asset ID is required to inspect an asset", corrID, 400, false)
 	}
 
-	// Retrieve asset in tenant and caller environment scope
-	asset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.AssetID)
+	// Retrieve exact requested version (or latest) in tenant and caller environment scope
+	asset, err := s.getScopedAssetVersion(ctx, auth, req.TenantRef, req.AssetID, req.VersionID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve asset", corrID, 500, true)
 	}
@@ -1294,7 +1509,7 @@ func (s *DefaultCatalogService) Compare(ctx context.Context, auth AuthContext, r
 		return nil, NewError(ErrorCodeMissingAssetID, "Both base_asset_id and target_asset_id are required for comparison", corrID, 400, false)
 	}
 
-	baseAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.BaseAssetID)
+	baseAsset, err := s.getScopedAssetVersion(ctx, auth, req.TenantRef, req.BaseAssetID, req.BaseVersionID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve base asset", corrID, 500, true)
 	}
@@ -1302,7 +1517,7 @@ func (s *DefaultCatalogService) Compare(ctx context.Context, auth AuthContext, r
 		return nil, NewAssetNotFoundError(req.BaseAssetID, req.TenantRef, corrID)
 	}
 
-	targetAsset, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.TargetAssetID)
+	targetAsset, err := s.getScopedAssetVersion(ctx, auth, req.TenantRef, req.TargetAssetID, req.TargetVersionID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve target asset", corrID, 500, true)
 	}
@@ -1412,7 +1627,7 @@ func (s *DefaultCatalogService) ClonePreparation(ctx context.Context, auth AuthC
 		return nil, errEnv
 	}
 
-	source, err := s.getScopedAsset(ctx, auth, req.TenantRef, req.SourceAssetID)
+	source, err := s.getScopedAssetVersion(ctx, auth, req.TenantRef, req.SourceAssetID, req.SourceVersionID)
 	if err != nil {
 		return nil, NewError(ErrorCodeInternalError, "Failed to retrieve source asset", corrID, 500, true)
 	}

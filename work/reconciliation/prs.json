@@ -5090,5 +5090,34 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "REM-02 (AUDIT-B/C) composite asset store keys, Revision CAS and immutability enforcement, atomic acyclic supersession with published rollback, Codex P2 remediation, refreshed Studio evidence digests, and PR #247 reconciliation."
+  },
+  {
+    "pr_number": 250,
+    "title": "fix(studio-catalog): REM-03 (AUDIT-D) exact audit diffs and REM-04 (AUDIT-E) runtime availability authority separation (#250)",
+    "head_branch": "fix/rem-03-04-studio-audit-and-runtime-authority",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Remediates AUDIT-D (P2) exact metadata and tool audit diffs (eliminates draft-prior placeholder and automation-designer fallback, captures pre-mutation snapshots in RecordSupersession and UpdateDraftTool, lossless scrubbed JSON nested contract diffs addressing Codex P2 PRRT_kwDOR7G4ec7Dtb0-, idempotent scrubAuditText, AuditRecord.CorrelationID, provenance-bound isImmutableSafeGovernancePut) and AUDIT-E (P1) runtime availability authority separation (PermStudioRuntimeHealthReport, fail-closed CAP-STD-015 RuntimeHealthAuthority port, mandatory non-zero CheckedAt and provenance on operational reports, monotonic CheckedAt watermarks blocking zero reset, persisted authority-bounded ExpiresAt, case-insensitive future/expired read projection, restricted draft normalizeProviderRefs, REQ-PROD-006 non-execution), adds studio_audit_runtime_authority_test.go (92.22% changed-file coverage, 91.9% package, 92.36% global), refreshes digests, and reconciles PR #249; independent read-only L2 Round 5 L2_APPROVE at f5dbdcb7f547b3fafe4f68817c47a627dfdfefe6, PR engineering-kernel 49256102076 PASS and engineering-kernel-full 49256102165 PASS, post-merge main engineering-kernel 49261042714 PASS, squash-merged without --admin at commit 001cc53d147a0200a866b775a2a571fd74748974.",
+    "commit": "001cc53d147a0200a866b775a2a571fd74748974",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/studio-catalog/auth.go",
+      "product-runtime/studio-catalog/catalog.go",
+      "product-runtime/studio-catalog/metadata.go",
+      "product-runtime/studio-catalog/model.go",
+      "product-runtime/studio-catalog/studio_audit_runtime_authority_test.go",
+      "product-runtime/studio-catalog/studio_env_isolation_test.go",
+      "product-runtime/studio-catalog/tool.go",
+      "product-runtime/studio-catalog/tool_conformance_regression_test.go",
+      "product-runtime/studio-catalog/tool_test.go",
+      "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+      "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
+      "work/lots/E10-STD-005A-OUTPUT/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "REM-03 (AUDIT-D) lossless scrubbed audit diffs and provenance binding, REM-04 (AUDIT-E) runtime availability authority separation and monotonic freshness TTL, Codex P2 remediation, refreshed Studio evidence digests, and PR #249 reconciliation."
   }
 ]

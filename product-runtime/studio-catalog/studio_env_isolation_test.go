@@ -43,7 +43,7 @@ func TestREM01_StudioEnvironmentIsolationMatrix(t *testing.T) {
 	toolSvc := NewDefaultToolService(toolStore)
 	inputSvc := NewDefaultToolInputService(toolStore)
 	outStore := NewInMemoryToolOutputContractStore()
-	outputSvc := NewDefaultToolOutputService(outStore, toolStore)
+	outputSvc := NewDefaultToolOutputService(outStore, toolStore).WithToolCallProvenanceVerifier(echoToolCallVerifier{})
 
 	seedTool := func(tenant, env, id string, state ToolFunctionalState) *ToolDefinition {
 		td := &ToolDefinition{
@@ -582,7 +582,7 @@ func TestREM01_L2HardeningRegressions(t *testing.T) {
 			ExecutionNature: ExecutionNatureDeterministic,
 		})
 		outStore := NewInMemoryToolOutputContractStore()
-		outSvc := NewDefaultToolOutputService(outStore, toolStore)
+		outSvc := NewDefaultToolOutputService(outStore, toolStore).WithToolCallProvenanceVerifier(echoToolCallVerifier{})
 
 		c := sampleOutputContract("tenant-alpha", "")
 		c.ToolID = "tool-global-out"
@@ -729,7 +729,7 @@ func TestREM01_L2HardeningRegressions(t *testing.T) {
 	t.Run("P2_3_InspectToolOutputContractRejectsToolContractEnvDrift", func(t *testing.T) {
 		toolStore := NewInMemoryToolStore()
 		outStore := NewInMemoryToolOutputContractStore()
-		outSvc := NewDefaultToolOutputService(outStore, toolStore)
+		outSvc := NewDefaultToolOutputService(outStore, toolStore).WithToolCallProvenanceVerifier(echoToolCallVerifier{})
 
 		_ = toolStore.Put(ctx, &ToolDefinition{
 			ID: "tool-drift", TenantID: "tenant-alpha", EnvironmentID: "env-prod",

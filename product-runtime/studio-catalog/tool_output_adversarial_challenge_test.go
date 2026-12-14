@@ -505,19 +505,39 @@ func TestCAPSTD005_Adversarial_L2Round1Regressions(t *testing.T) {
 		t.Fatalf("P1-4 regression: blank toolID accepted with inline contract: %v", e)
 	}
 
-	// P1-5 + P2-3 + P3-3: permanent A -> B -> A' version immutability on zero-value store + reject unpinned tool_version.
+	// P1-5 + P2-3 + P3-3 + AUDIT-F/G: permanent A -> B -> A' version immutability on zero-value store
+	// backed by versioned canonical ToolStore, while nil ToolStore fails closed (AUDIT-F).
 	var zeroStore InMemoryToolOutputContractStore
 	noToolSvc := NewDefaultToolOutputService(&zeroStore, nil)
 	c1 := sampleOutputContract("tenant-alpha", "env-dev")
 	c2 := sampleOutputContract("tenant-alpha", "env-dev")
 	c2.ToolVersion = "1.3.0"
-	if _, e := noToolSvc.RegisterOutputContract(ctx, &mgr, c1, "c-v1"); e != nil {
+	if _, e := noToolSvc.RegisterOutputContract(ctx, &mgr, c1, "c-no-tool"); e == nil || e.HTTPStatus != 500 || e.Code != ErrorCodeInvalidOutputContract {
+		t.Fatalf("AUDIT-F regression: expected nil ToolStore RegisterOutputContract to fail closed (500), got %v", e)
+	}
+	versionedTools := NewInMemoryToolStore()
+	if err := versionedTools.RegisterVersion(ctx, &ToolDefinition{
+		ID: "tool-dns-lookup", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		Name: "DNS Lookup", Purpose: "Resolve", FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{VersionID: "v1.2.0", SemVer: "1.2.0", IsImmutable: true},
+	}); err != nil {
+		t.Fatalf("RegisterVersion v1.2.0: %v", err)
+	}
+	if err := versionedTools.RegisterVersion(ctx, &ToolDefinition{
+		ID: "tool-dns-lookup", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+		Name: "DNS Lookup", Purpose: "Resolve", FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{VersionID: "v1.3.0", SemVer: "1.3.0", IsImmutable: true},
+	}); err != nil {
+		t.Fatalf("RegisterVersion v1.3.0: %v", err)
+	}
+	versionedSvc := NewDefaultToolOutputService(&zeroStore, versionedTools).WithToolCallProvenanceVerifier(echoToolCallVerifier{})
+	if _, e := versionedSvc.RegisterOutputContract(ctx, &mgr, c1, "c-v1"); e != nil {
 		t.Fatalf("v1 register: %v", e)
 	}
-	if _, e := noToolSvc.RegisterOutputContract(ctx, &mgr, c2, "c-v2"); e != nil {
+	if _, e := versionedSvc.RegisterOutputContract(ctx, &mgr, c2, "c-v2"); e != nil {
 		t.Fatalf("v2 register: %v", e)
 	}
-	if _, e := noToolSvc.RegisterOutputContract(ctx, &mgr, c1, "c-v1-again"); e == nil || e.HTTPStatus != 409 {
+	if _, e := versionedSvc.RegisterOutputContract(ctx, &mgr, c1, "c-v1-again"); e == nil || e.HTTPStatus != 409 {
 		t.Fatalf("P1-5 regression: A->B->A' version overwrite allowed: %v", e)
 	}
 	for _, unpinned := range []string{"latest", "^1.2.0", "~1.2.0", ">=1.0.0", "1.*", "all"} {
