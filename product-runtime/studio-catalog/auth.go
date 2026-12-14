@@ -22,6 +22,11 @@ const (
 	PermStudioBuilderRead           = "perm.studio.builder.read"
 	PermStudioControlRoomRead       = "perm.studio.control-room.read"
 	PermStudioRuntimeHealthReport   = "perm.studio.runtime-health.report"
+	PermStudioToolInvoke            = "perm.studio.tool.invoke"
+	PermStudioToolSensitiveInvoke   = "perm.studio.tool.sensitive-invoke"
+	PermStudioToolCallRead          = "perm.studio.tool-call.read"
+	PermStudioToolCallCancel        = "perm.studio.tool-call.cancel"
+	PermStudioToolCallReconcile     = "perm.studio.tool-call.reconcile"
 )
 
 // AuthContext holds caller identity, tenant/environment authorization context, and permissions.
@@ -142,6 +147,31 @@ func resolvePermissionAlias(perm string) string {
 		return "perm.cmdr-studio.runtime-health.report"
 	case "perm.cmdr-studio.runtime-health.report":
 		return PermStudioRuntimeHealthReport
+
+	case PermStudioToolInvoke:
+		return "perm.cmdr-studio.tool.invoke"
+	case "perm.cmdr-studio.tool.invoke":
+		return PermStudioToolInvoke
+
+	case PermStudioToolSensitiveInvoke:
+		return "perm.cmdr-studio.tool.sensitive-invoke"
+	case "perm.cmdr-studio.tool.sensitive-invoke":
+		return PermStudioToolSensitiveInvoke
+
+	case PermStudioToolCallRead:
+		return "perm.cmdr-studio.tool-call.read"
+	case "perm.cmdr-studio.tool-call.read":
+		return PermStudioToolCallRead
+
+	case PermStudioToolCallCancel:
+		return "perm.cmdr-studio.tool-call.cancel"
+	case "perm.cmdr-studio.tool-call.cancel":
+		return PermStudioToolCallCancel
+
+	case PermStudioToolCallReconcile:
+		return "perm.cmdr-studio.tool-call.reconcile"
+	case "perm.cmdr-studio.tool-call.reconcile":
+		return PermStudioToolCallReconcile
 
 	default:
 		return ""

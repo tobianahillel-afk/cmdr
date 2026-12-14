@@ -1,0 +1,559 @@
+package studiocatalog
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// -------------------------------------------------------------------------
+// CAP-STD-007 — Tool Permission, Risk and Execution Eligibility
+// -------------------------------------------------------------------------
+
+// ExecutionEligibilityState defines the exact 7 canonical CAP-STD-007 §14 states.
+type ExecutionEligibilityState string
+
+const (
+	EligibilityStateUnknown            ExecutionEligibilityState = "unknown"
+	EligibilityStateEvaluating         ExecutionEligibilityState = "evaluating"
+	EligibilityStateEligible           ExecutionEligibilityState = "eligible"
+	EligibilityStatePermissionBlocked  ExecutionEligibilityState = "permission-blocked"
+	EligibilityStateGovernanceRequired ExecutionEligibilityState = "governance-required"
+	EligibilityStateRuntimeUnavailable ExecutionEligibilityState = "runtime-unavailable"
+	EligibilityStateIncompatible       ExecutionEligibilityState = "incompatible"
+)
+
+// IsValid verifies that s is one of the 7 canonical CAP-STD-007 states.
+func (s ExecutionEligibilityState) IsValid() bool {
+	switch s {
+	case EligibilityStateUnknown,
+		EligibilityStateEvaluating,
+		EligibilityStateEligible,
+		EligibilityStatePermissionBlocked,
+		EligibilityStateGovernanceRequired,
+		EligibilityStateRuntimeUnavailable,
+		EligibilityStateIncompatible:
+		return true
+	default:
+		return false
+	}
+}
+
+// GovernAuthorityCheckRequest carries an external Govern Decision/Approval reference for read-only verification.
+// Studio NEVER creates a Govern Decision or Approval (CAP-STD-007 §4, §16, §25).
+type GovernAuthorityCheckRequest struct {
+	TenantID         string             `json:"tenant_id"`
+	EnvironmentID    string             `json:"environment_id,omitempty"`
+	AuthorityRef     string             `json:"authority_ref"`
+	ToolID           string             `json:"tool_id"`
+	ToolVersion      string             `json:"tool_version"`
+	ActionClass      ActionClass        `json:"action_class"`
+	RiskClass        RiskClassification `json:"risk_classification"`
+	ActorPrincipalID string             `json:"actor_principal_id"`
+}
+
+// GovernAuthorityCheckResult holds the read-only external Govern authority verification result.
+type GovernAuthorityCheckResult struct {
+	Valid         bool      `json:"valid"`
+	Expired       bool      `json:"expired"`
+	Revoked       bool      `json:"revoked"`
+	AuthorityRef  string    `json:"authority_ref,omitempty"`
+	DecisionOwner string    `json:"decision_owner,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+}
+
+// GovernAuthorityPort is the read-only external authority port to Govern (CAP-STD-007 §8, §18, §25).
+type GovernAuthorityPort interface {
+	VerifyAuthorityRef(ctx context.Context, req GovernAuthorityCheckRequest) (GovernAuthorityCheckResult, error)
+}
+
+// Open013PolicyRequest models a Class 2 operational-mutation authority check under OPEN-013.
+type Open013PolicyRequest struct {
+	TenantID         string      `json:"tenant_id"`
+	EnvironmentID    string      `json:"environment_id,omitempty"`
+	ActorPrincipalID string      `json:"actor_principal_id"`
+	ToolID           string      `json:"tool_id"`
+	ToolVersion      string      `json:"tool_version"`
+	ActionClass      ActionClass `json:"action_class"`
+}
+
+// Open013PolicyPort allows explicit fail-closed enforcement of OPEN-013 Class 2 authority rules.
+type Open013PolicyPort interface {
+	CheckClass2Authority(ctx context.Context, req Open013PolicyRequest) (bool, string, error)
+}
+
+// EvaluateEligibilityRequest defines inputs for CAP-STD-007 Class 1 eligibility assessment.
+type EvaluateEligibilityRequest struct {
+	TenantRef                 string         `json:"tenant_ref"`
+	EnvironmentID             string         `json:"environment_id,omitempty"`
+	ToolID                    string         `json:"tool_id"`
+	ToolVersion               string         `json:"tool_version"`
+	GovernAuthorityRef        string         `json:"govern_authority_ref,omitempty"`
+	Bindings                  []InputBinding `json:"bindings,omitempty"`
+	RequireAvailableReference bool           `json:"require_available_reference,omitempty"`
+	CorrelationID             string         `json:"correlation_id,omitempty"`
+}
+
+// EligibilityAssessmentResult is the deterministic CAP-STD-007 assessment output.
+// Invariant: Eligibility NEVER grants permission, execution authorization, or Govern approval.
+type EligibilityAssessmentResult struct {
+	AssessmentID                 string                    `json:"assessment_id"`
+	ToolID                       string                    `json:"tool_id"`
+	ToolVersion                  string                    `json:"tool_version"`
+	TenantID                     string                    `json:"tenant_id"`
+	EnvironmentID                string                    `json:"environment_id,omitempty"`
+	State                        ExecutionEligibilityState `json:"state"`
+	Eligible                     bool                      `json:"eligible"`
+	MetadataVisible              bool                      `json:"metadata_visible"`
+	ActionClass                  ActionClass               `json:"action_class"`
+	RiskClassification           RiskClassification        `json:"risk_classification"`
+	RequiresSensitiveInvoke      bool                      `json:"requires_sensitive_invoke"`
+	RequiresExternalGovernance   bool                      `json:"requires_external_governance"`
+	RequiredExternalAuthority    string                    `json:"required_external_authority,omitempty"`
+	VerifiedGovernAuthorityRef   string                    `json:"verified_govern_authority_ref,omitempty"`
+	MissingPermissions           []string                  `json:"missing_permissions,omitempty"`
+	BlockingReasons              []string                  `json:"blocking_reasons,omitempty"`
+	RuntimeFreshnessState        string                    `json:"runtime_freshness_state"`
+	RuntimeCheckedAt             time.Time                 `json:"runtime_checked_at,omitempty"`
+	RuntimeExpiresAt             time.Time                 `json:"runtime_expires_at,omitempty"`
+	GrantsPermission             bool                      `json:"grants_permission"`              // Always false
+	GrantsExecutionAuthorization bool                      `json:"grants_execution_authorization"` // Always false
+	GovernDecisionAutoCreated    bool                      `json:"govern_decision_auto_created"`   // Always false
+	DeterministicEvaluated       bool                      `json:"deterministic_evaluated"`        // Always true (AI-free)
+	CorrelationID                string                    `json:"correlation_id"`
+	AssessedAt                   time.Time                 `json:"assessed_at"`
+}
+
+// EligibilityAuditRecord stores immutable sanitized CAP-STD-007 §20 provenance.
+type EligibilityAuditRecord struct {
+	EventID            string                    `json:"event_id"`
+	AssessmentID       string                    `json:"assessment_id"`
+	CorrelationID      string                    `json:"correlation_id"`
+	ActorPrincipalID   string                    `json:"actor_principal_id"`
+	TenantID           string                    `json:"tenant_id"`
+	EnvironmentID      string                    `json:"environment_id,omitempty"`
+	ToolID             string                    `json:"tool_id"`
+	ToolVersion        string                    `json:"tool_version"`
+	State              ExecutionEligibilityState `json:"state"`
+	ActionClass        ActionClass               `json:"action_class"`
+	RiskClassification RiskClassification        `json:"risk_classification"`
+	GovernAuthorityRef string                    `json:"govern_authority_ref,omitempty"`
+	RuntimeFreshness   string                    `json:"runtime_freshness"`
+	Reason             string                    `json:"reason,omitempty"`
+	Timestamp          time.Time                 `json:"timestamp"`
+}
+
+// EligibilityService implements CAP-STD-007 deterministic eligibility evaluation.
+type EligibilityService struct {
+	tools      ToolStore
+	boundaries *DependencyBoundaryService
+	govern     GovernAuthorityPort
+	open013    Open013PolicyPort
+	now        func() time.Time
+	seq        uint64
+	mu         sync.RWMutex
+	audit      []EligibilityAuditRecord
+}
+
+// NewEligibilityService constructs a CAP-STD-007 EligibilityService wired to real Studio stores/boundaries.
+func NewEligibilityService(tools ToolStore, boundaries *DependencyBoundaryService) *EligibilityService {
+	return &EligibilityService{
+		tools:      tools,
+		boundaries: boundaries,
+		now:        func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// WithGovernAuthority attaches a read-only external Govern authority verifier.
+func (s *EligibilityService) WithGovernAuthority(port GovernAuthorityPort) *EligibilityService {
+	s.govern = port
+	return s
+}
+
+// WithOpen013Policy attaches an explicit OPEN-013 Class 2 governance policy check.
+func (s *EligibilityService) WithOpen013Policy(port Open013PolicyPort) *EligibilityService {
+	s.open013 = port
+	return s
+}
+
+// WithClock overrides the clock for deterministic testing.
+func (s *EligibilityService) WithClock(fn func() time.Time) *EligibilityService {
+	if fn != nil {
+		s.now = fn
+	}
+	return s
+}
+
+func (s *EligibilityService) nextID(prefix string) string {
+	n := atomic.AddUint64(&s.seq, 1)
+	return fmt.Sprintf("%s-%d", prefix, n)
+}
+
+func (s *EligibilityService) resolveCorrelation(raw string) (string, *ErrorEnvelope) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return s.nextID("corr-std007"), nil
+	}
+	if raw != trimmed || len(trimmed) > maxStoreIdentifierLen || hasControlRune(raw) || looksLikeRawSecret(raw) {
+		return "", NewError(ErrorCodeInvalidInput, "invalid correlation_id", s.nextID("corr-std007"), 400, false)
+	}
+	return trimmed, nil
+}
+
+func (s *EligibilityService) appendAudit(rec EligibilityAuditRecord) {
+	rec.ActorPrincipalID = sanitizeAuditActor(rec.ActorPrincipalID)
+	if looksLikeRawSecret(rec.Reason) || hasControlRune(rec.Reason) {
+		rec.Reason = "[REDACTED]"
+	}
+	if looksLikeRawSecret(rec.GovernAuthorityRef) || hasControlRune(rec.GovernAuthorityRef) {
+		rec.GovernAuthorityRef = "[REDACTED]"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audit = append(s.audit, rec)
+}
+
+func (s *EligibilityService) resolveToolByPinnedVersion(ctx context.Context, tenantID, toolID, version string) (*ToolDefinition, error) {
+	if s.tools == nil {
+		return nil, nil
+	}
+	if vs, ok := s.tools.(VersionedToolStore); ok && version != "" {
+		if t, err := vs.GetByVersion(ctx, tenantID, toolID, version); err != nil {
+			return nil, err
+		} else if t != nil {
+			return t, nil
+		}
+	}
+	t, err := s.tools.Get(ctx, tenantID, toolID)
+	if err != nil || t == nil {
+		return nil, err
+	}
+	if version != "" && strings.TrimSpace(t.Version.SemVer) != version && strings.TrimSpace(t.Version.VersionID) != version {
+		return nil, nil
+	}
+	return t, nil
+}
+
+func toolRequiresSensitiveInvoke(tool *ToolDefinition, bindings []InputBinding) bool {
+	if tool == nil {
+		return false
+	}
+	if tool.RiskClassification == RiskClassificationHigh || tool.RiskClassification == RiskClassificationCritical {
+		return true
+	}
+	if tool.InputContract != nil {
+		for _, p := range tool.InputContract.Parameters {
+			if p.IsSensitive || p.FunctionalType == FunctionalTypeSecretRef {
+				return true
+			}
+		}
+	}
+	for _, d := range tool.Dependencies {
+		k := strings.ToLower(strings.TrimSpace(d.Kind))
+		if k == "secret-reference" || k == "secret_reference" {
+			return true
+		}
+	}
+	for _, b := range bindings {
+		if b.SourceType == BindingSourceSecretRef || b.SecretRef != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateEligibility performs deterministic CAP-STD-007 Class 1 eligibility assessment.
+// Never grants permission, never creates Govern Approval/Decision, never executes the Tool.
+func (s *EligibilityService) EvaluateEligibility(
+	ctx context.Context,
+	auth AuthContext,
+	req EvaluateEligibilityRequest,
+) (*EligibilityAssessmentResult, *ErrorEnvelope) {
+	corr, corrErr := s.resolveCorrelation(req.CorrelationID)
+	if corrErr != nil {
+		return nil, corrErr
+	}
+	now := s.now().UTC()
+	if errEnv := ValidateTenantScope(auth, req.TenantRef, corr); errEnv != nil {
+		return nil, errEnv
+	}
+	if !auth.HasPermission(PermStudioLibraryRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read is required to evaluate tool eligibility", corr, 403, false)
+	}
+	if err := validateStoreIdentifier(req.ToolID, "tool_id"); err != nil || looksLikeRawSecret(req.ToolID) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid tool_id", corr, 400, false)
+	}
+	pinnedVer := strings.TrimSpace(req.ToolVersion)
+	if !isPinnedToolVersion(pinnedVer) || looksLikeRawSecret(pinnedVer) {
+		return nil, NewError(ErrorCodeInvalidInput, "pinned tool_version is required for eligibility evaluation", corr, 400, false)
+	}
+	if req.EnvironmentID != "" {
+		if hasControlRune(req.EnvironmentID) || isWildcardScopeSelector(req.EnvironmentID) || !EnvironmentVisibleToCaller(auth, req.EnvironmentID) {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment is invalid or unauthorized", corr, 403, false)
+		}
+	}
+	govRef := strings.TrimSpace(req.GovernAuthorityRef)
+	if govRef != "" && (validateStoreIdentifier(govRef, "govern_authority_ref") != nil || looksLikeRawSecret(govRef)) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid govern_authority_ref", corr, 400, false)
+	}
+
+	tool, err := s.resolveToolByPinnedVersion(ctx, req.TenantRef, req.ToolID, pinnedVer)
+	if err != nil {
+		return nil, NewError(ErrorCodeInternalError, "failed to load tool contract", corr, 500, true)
+	}
+	if tool == nil {
+		return nil, NewAssetNotFoundError(req.ToolID, req.TenantRef, corr)
+	}
+	if tool.EnvironmentID != "" {
+		if !EnvironmentVisibleToCaller(auth, tool.EnvironmentID) {
+			return nil, NewAssetNotFoundError(req.ToolID, req.TenantRef, corr)
+		}
+		if req.EnvironmentID != "" && strings.TrimSpace(req.EnvironmentID) != tool.EnvironmentID {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment does not match tool environment", corr, 403, false)
+		}
+	}
+
+	effectiveEnv := tool.EnvironmentID
+	if effectiveEnv == "" {
+		effectiveEnv = strings.TrimSpace(req.EnvironmentID)
+	}
+
+	assessID := s.nextID("elig-std007")
+	needsSensitive := toolRequiresSensitiveInvoke(tool, req.Bindings)
+	needsGovern := tool.ActionClass >= ActionClass3Effect ||
+		tool.RiskClassification == RiskClassificationHigh ||
+		tool.RiskClassification == RiskClassificationCritical
+
+	res := &EligibilityAssessmentResult{
+		AssessmentID:                 assessID,
+		ToolID:                       tool.ID,
+		ToolVersion:                  pinnedVer,
+		TenantID:                     tool.TenantID,
+		EnvironmentID:                effectiveEnv,
+		State:                        EligibilityStateEvaluating,
+		Eligible:                     false,
+		MetadataVisible:              auth.CanReadAssetKind(AssetKindTool),
+		ActionClass:                  tool.ActionClass,
+		RiskClassification:           tool.RiskClassification,
+		RequiresSensitiveInvoke:      needsSensitive,
+		RequiresExternalGovernance:   needsGovern,
+		RuntimeFreshnessState:        strings.ToLower(strings.TrimSpace(tool.RuntimeAvailability.HealthStatus)),
+		RuntimeCheckedAt:             tool.RuntimeAvailability.CheckedAt,
+		RuntimeExpiresAt:             tool.RuntimeAvailability.ExpiresAt,
+		GrantsPermission:             false,
+		GrantsExecutionAuthorization: false,
+		GovernDecisionAutoCreated:    false,
+		DeterministicEvaluated:       true,
+		CorrelationID:                corr,
+		AssessedAt:                   now,
+	}
+	if res.RuntimeFreshnessState == "" {
+		res.RuntimeFreshnessState = "unverified"
+	}
+
+	finalize := func(state ExecutionEligibilityState, reason string) (*EligibilityAssessmentResult, *ErrorEnvelope) {
+		res.State = state
+		res.Eligible = state == EligibilityStateEligible
+		if reason != "" {
+			res.BlockingReasons = append(res.BlockingReasons, reason)
+		}
+		s.appendAudit(EligibilityAuditRecord{
+			EventID:            s.nextID("aud-std007"),
+			AssessmentID:       res.AssessmentID,
+			CorrelationID:      corr,
+			ActorPrincipalID:   auth.PrincipalID,
+			TenantID:           res.TenantID,
+			EnvironmentID:      res.EnvironmentID,
+			ToolID:             res.ToolID,
+			ToolVersion:        res.ToolVersion,
+			State:              res.State,
+			ActionClass:        res.ActionClass,
+			RiskClassification: res.RiskClassification,
+			GovernAuthorityRef: res.VerifiedGovernAuthorityRef,
+			RuntimeFreshness:   res.RuntimeFreshnessState,
+			Reason:             reason,
+			Timestamp:          now,
+		})
+		return res, nil
+	}
+
+	// 1. Cross-tenant invocation refusal (ADR-0008: MSSP cross-tenant is read-only; visible != invocable).
+	if strings.TrimSpace(auth.TenantID) != strings.TrimSpace(tool.TenantID) {
+		res.MissingPermissions = append(res.MissingPermissions, "active-tenant-invocation-scope")
+		return finalize(EligibilityStatePermissionBlocked, "cross-tenant tool invocation is forbidden (ADR-0008 read-only MSSP)")
+	}
+
+	// 2. Permission needs: Library visibility NEVER implies invoke permission (CAP-STD-007 §2, §25).
+	if !auth.HasPermission(PermStudioToolInvoke) {
+		res.MissingPermissions = append(res.MissingPermissions, PermStudioToolInvoke)
+	}
+	if needsSensitive && !auth.HasPermission(PermStudioToolSensitiveInvoke) {
+		res.MissingPermissions = append(res.MissingPermissions, PermStudioToolSensitiveInvoke)
+	}
+	if len(res.MissingPermissions) > 0 {
+		return finalize(EligibilityStatePermissionBlocked, "caller lacks required tool invocation permission(s)")
+	}
+
+	// 3. Tool contract lifecycle & anti-agent compatibility checks.
+	if issues := validateToolContractBoundary(tool.Boundary); len(issues) > 0 {
+		return finalize(EligibilityStateIncompatible, "tool violates REQ-AI-002 anti-agent structural boundary")
+	}
+	switch tool.FunctionalState {
+	case ToolStateDisabled, ToolStateSuperseded:
+		return finalize(EligibilityStateIncompatible, fmt.Sprintf("tool functional state %q is not eligible for invocation", tool.FunctionalState))
+	case ToolStateDraft, ToolStateReviewReady:
+		if req.RequireAvailableReference {
+			return finalize(EligibilityStateIncompatible, fmt.Sprintf("tool functional state %q is not yet available-reference", tool.FunctionalState))
+		}
+	}
+
+	// 4. Governance authority checks (Class 3/4 or High/Critical -> Govern Decision/Approval; Class 2 -> OPEN-013).
+	if needsGovern {
+		res.RequiredExternalAuthority = "Govern"
+		if govRef == "" || s.govern == nil {
+			return finalize(EligibilityStateGovernanceRequired, "external Govern Decision/Approval authority reference is required (Studio never auto-creates Decisions)")
+		}
+		govRes, govErr := s.govern.VerifyAuthorityRef(ctx, GovernAuthorityCheckRequest{
+			TenantID:         tool.TenantID,
+			EnvironmentID:    effectiveEnv,
+			AuthorityRef:     govRef,
+			ToolID:           tool.ID,
+			ToolVersion:      pinnedVer,
+			ActionClass:      tool.ActionClass,
+			RiskClass:        tool.RiskClassification,
+			ActorPrincipalID: auth.PrincipalID,
+		})
+		if govErr != nil || !govRes.Valid || govRes.Expired || govRes.Revoked {
+			return finalize(EligibilityStateGovernanceRequired, "external Govern authority reference is missing, expired, revoked, or invalid")
+		}
+		res.VerifiedGovernAuthorityRef = govRef
+	} else if tool.ActionClass == ActionClass2Preparation && s.open013 != nil {
+		allowed, msg, pErr := s.open013.CheckClass2Authority(ctx, Open013PolicyRequest{
+			TenantID:         tool.TenantID,
+			EnvironmentID:    effectiveEnv,
+			ActorPrincipalID: auth.PrincipalID,
+			ToolID:           tool.ID,
+			ToolVersion:      pinnedVer,
+			ActionClass:      tool.ActionClass,
+		})
+		if pErr != nil || !allowed {
+			res.RequiredExternalAuthority = "OPEN-013-Class2-Policy"
+			reason := "OPEN-013 Class 2 authority policy denied eligibility"
+			if msg != "" && !looksLikeRawSecret(msg) && !hasControlRune(msg) {
+				reason = msg
+			}
+			return finalize(EligibilityStateGovernanceRequired, reason)
+		}
+	}
+
+	// 5. Real CAP-STD-015 dependency compatibility & authorization verification (when wired).
+	if s.boundaries != nil {
+		for _, dep := range tool.Dependencies {
+			studioKind := mapToolDepKindToStudioKind(dep.Kind)
+			if studioKind == "" {
+				continue
+			}
+			depRes, depErr := s.boundaries.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
+				TenantRef:       tool.TenantID,
+				EnvironmentID:   effectiveEnv,
+				RefID:           dep.RefID,
+				Kind:            studioKind,
+				TargetAssetKind: AssetKindTool,
+				CorrelationID:   corr,
+			})
+			if depErr != nil {
+				return finalize(EligibilityStateRuntimeUnavailable, "failed to assess Settings dependency boundary")
+			}
+			switch depRes.State {
+			case StudioDepStateUnauthorized:
+				return finalize(EligibilityStatePermissionBlocked, fmt.Sprintf("dependency %q is unauthorized for Studio consumption", dep.RefID))
+			case StudioDepStateIncompatible:
+				return finalize(EligibilityStateIncompatible, fmt.Sprintf("dependency %q is incompatible with tool %q", dep.RefID, tool.ID))
+			case StudioDepStateUnavailable, StudioDepStateStale:
+				if !dep.IsOptional {
+					res.RuntimeFreshnessState = string(depRes.State)
+					return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("required dependency %q is %s", dep.RefID, depRes.State))
+				}
+			}
+		}
+	}
+
+	// 6. Runtime availability & freshness check (CAP-STD-007 §8, §22, §25).
+	rt := tool.RuntimeAvailability
+	if !rt.IsAvailable || strings.ToLower(strings.TrimSpace(rt.HealthStatus)) != "available" {
+		return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("tool runtime is %q (not available)", res.RuntimeFreshnessState))
+	}
+	if rt.CheckedAt.IsZero() || (!rt.ExpiresAt.IsZero() && !now.Before(rt.ExpiresAt)) {
+		res.RuntimeFreshnessState = "stale"
+		return finalize(EligibilityStateRuntimeUnavailable, "tool runtime availability evidence is stale or expired")
+	}
+
+	return finalize(EligibilityStateEligible, "")
+}
+
+func mapToolDepKindToStudioKind(kind string) StudioDependencyKind {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "provider":
+		return StudioDepKindProvider
+	case "runtime":
+		return StudioDepKindRuntime
+	case "integration":
+		return StudioDepKindIntegration
+	case "secret-reference", "secret_reference":
+		return StudioDepKindSecretReference
+	default:
+		return ""
+	}
+}
+
+// ListEligibilityAudit returns tenant- and environment-filtered immutable CAP-STD-007 audit provenance.
+func (s *EligibilityService) ListEligibilityAudit(
+	ctx context.Context,
+	auth AuthContext,
+	tenantRef, toolID string,
+) ([]EligibilityAuditRecord, *ErrorEnvelope) {
+	corr := s.nextID("corr-std007")
+	if errEnv := ValidateTenantScope(auth, tenantRef, corr); errEnv != nil {
+		return nil, errEnv
+	}
+	if !auth.HasPermission(PermStudioLibraryRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read is required", corr, 403, false)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]EligibilityAuditRecord, 0)
+	for _, rec := range s.audit {
+		if rec.TenantID != tenantRef {
+			continue
+		}
+		if toolID != "" && rec.ToolID != toolID {
+			continue
+		}
+		if rec.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, rec.EnvironmentID) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// Permanently blocked REQ-PROD-006 execution verbs on EligibilityService.
+func (s *EligibilityService) Invoke(_ context.Context, _ AuthContext, _ any) error {
+	return NewError(ErrorCodeExecutionBlocked, "Eligibility assessment cannot execute tools (REQ-PROD-006)", s.nextID("corr-std007"), 400, false)
+}
+func (s *EligibilityService) Execute(_ context.Context, _ AuthContext, _ any) error {
+	return NewError(ErrorCodeExecutionBlocked, "Eligibility assessment cannot execute tools (REQ-PROD-006)", s.nextID("corr-std007"), 400, false)
+}
+func (s *EligibilityService) Run(_ context.Context, _ AuthContext, _ any) error {
+	return NewError(ErrorCodeExecutionBlocked, "Eligibility assessment cannot execute tools (REQ-PROD-006)", s.nextID("corr-std007"), 400, false)
+}
+func (s *EligibilityService) Call(_ context.Context, _ AuthContext, _ any) error {
+	return NewError(ErrorCodeExecutionBlocked, "Eligibility assessment cannot execute tools (REQ-PROD-006)", s.nextID("corr-std007"), 400, false)
+}
+func (s *EligibilityService) Trigger(_ context.Context, _ AuthContext, _ any) error {
+	return NewError(ErrorCodeExecutionBlocked, "Eligibility assessment cannot execute tools (REQ-PROD-006)", s.nextID("corr-std007"), 400, false)
+}
