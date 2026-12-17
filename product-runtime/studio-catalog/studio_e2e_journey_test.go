@@ -366,6 +366,36 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	if gotCall, err := reopenedCalls.Get(ctx, "tenant-a", preparedCall.CallID); err != nil || gotCall.State != CallStateCompleted || len(gotCall.StatusHistory) < 5 {
 		t.Fatalf("reopened tool call store mismatch: %#v err=%v", gotCall, err)
 	}
+	// Codex P1 regression: recreating ToolCallService over a reopened FileToolCallStore AND sharing a store
+	// across multiple service instances MUST generate unique CallIDs without ErrToolCallAlreadyExists collisions!
+	reopenedInputSvc := NewDefaultToolInputServiceWithAuthorizer(reopenedUnified.ToolStore(), secretAuthorizer)
+	reopenedEligSvc := NewEligibilityService(reopenedUnified.ToolStore(), boundarySvc).WithClock(func() time.Time { return now })
+	restartedCallSvcA := NewToolCallService(reopenedCalls, reopenedUnified.ToolStore(), reopenedInputSvc, reopenedEligSvc).WithClock(func() time.Time { return now })
+	restartedCallSvcB := NewToolCallService(reopenedCalls, reopenedUnified.ToolStore(), reopenedInputSvc, reopenedEligSvc).WithClock(func() time.Time { return now })
+	secondCall, errEnv := restartedCallSvcA.PrepareToolCall(ctx, operator, PrepareToolCallRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ToolID: "tool-edr-lookup", ToolVersion: "1.0.0",
+		CallerProduct: "investigate", CallerObjectRef: "case-42",
+		Reason: "Post-restart follow-up lookup", Targets: []string{"host:wkst-prod-01"},
+		Bindings: bindings, RuntimeSource: "rt-det-worker", RuntimeProviderRefs: []string{"rt-det-worker"},
+		ReturnOrigin: "/investigate/cases/case-42", CorrelationID: "corr-e2e-studio-restart-1",
+		RequireAvailableReference: true,
+	})
+	if errEnv != nil || secondCall.CallID == preparedCall.CallID || secondCall.State != CallStateReady {
+		t.Fatalf("post-restart PrepareToolCall collided or failed: first=%q second=%#v err=%v", preparedCall.CallID, secondCall, errEnv)
+	}
+	thirdCall, errEnv := restartedCallSvcB.PrepareToolCall(ctx, operator, PrepareToolCallRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ToolID: "tool-edr-lookup", ToolVersion: "1.0.0",
+		CallerProduct: "investigate", CallerObjectRef: "case-42",
+		Reason: "Second service instance sharing store", Targets: []string{"host:wkst-prod-01"},
+		Bindings: bindings, RuntimeSource: "rt-det-worker", RuntimeProviderRefs: []string{"rt-det-worker"},
+		ReturnOrigin: "/investigate/cases/case-42", CorrelationID: "corr-e2e-studio-restart-2",
+		RequireAvailableReference: true,
+	})
+	if errEnv != nil || thirdCall.CallID == preparedCall.CallID || thirdCall.CallID == secondCall.CallID || thirdCall.State != CallStateReady {
+		t.Fatalf("shared-store second ToolCallService collided or failed: third=%#v err=%v", thirdCall, errEnv)
+	}
 }
 
 func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {

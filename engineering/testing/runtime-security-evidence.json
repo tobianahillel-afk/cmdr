@@ -3,8 +3,8 @@
   "status": "measured",
   "reason": "Measured runtime security evidence for Phase 2 PR #255 (Unified Studio Store + CAP-STD-007 Eligibility + CAP-STD-008/009 Tool Call Request/Lifecycle/Provenance + CAP-STD-016 Cross-Product Handoff + real CanonicalToolCallProvenanceVerifier + AI-free Studio E2E journey across 14 implemented boundaries); anchored at main 4744eecd (PR #254).",
   "source_commit": "4744eecd1883e1f7e3b6235de0cdce894b448258",
-  "watched_tree_digest": "sha256:2334b29ae142a12f49628bde400f04d4e4cd8f31147fb5bf21ff605afacb7027",
-  "global_coverage_percent": 92.01760647156793,
+  "watched_tree_digest": "sha256:2252d64546eb76d490d0ea6acc6c445283cebab5f858a7bd18a6d2942622faf3",
+  "global_coverage_percent": 92.0130835563485,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

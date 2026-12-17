@@ -2,6 +2,8 @@ package studiocatalog
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -600,9 +602,17 @@ func (s *ToolCallService) WithClock(fn func() time.Time) *ToolCallService {
 	return s
 }
 
+func generateUniqueStudioID(prefix string, seq *uint64) string {
+	n := atomic.AddUint64(seq, 1)
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s-%x-%d", prefix, time.Now().UTC().UnixNano(), n)
+	}
+	return fmt.Sprintf("%s-%s-%d", prefix, hex.EncodeToString(b[:]), n)
+}
+
 func (s *ToolCallService) nextID(prefix string) string {
-	n := atomic.AddUint64(&s.seq, 1)
-	return fmt.Sprintf("%s-%d", prefix, n)
+	return generateUniqueStudioID(prefix, &s.seq)
 }
 
 func (s *ToolCallService) resolveCorrelation(raw string) (string, *ErrorEnvelope) {

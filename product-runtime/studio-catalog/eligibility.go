@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -189,8 +188,7 @@ func (s *EligibilityService) WithClock(fn func() time.Time) *EligibilityService 
 }
 
 func (s *EligibilityService) nextID(prefix string) string {
-	n := atomic.AddUint64(&s.seq, 1)
-	return fmt.Sprintf("%s-%d", prefix, n)
+	return generateUniqueStudioID(prefix, &s.seq)
 }
 
 func (s *EligibilityService) resolveCorrelation(raw string) (string, *ErrorEnvelope) {
