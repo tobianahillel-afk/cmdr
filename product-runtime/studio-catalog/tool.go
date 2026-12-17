@@ -885,8 +885,10 @@ func (s *InMemoryToolStore) UpdateRuntimeAvailability(ctx context.Context, tenan
 		}
 	}
 	existing.RuntimeAvailability = normalized
-	if ver := canonicalToolVersionKey(existing); ver != "" {
-		if vRec, vok := s.versions[toolVersionKey{tenantID: tenantID, toolID: toolID, version: ver}]; vok && vRec != nil {
+	// Propagate decoupled runtime availability across all stored pinned versions of (tenantID, toolID)
+	// without modifying any immutable contract fields (P1-5).
+	for vk, vRec := range s.versions {
+		if vk.tenantID == tenantID && vk.toolID == toolID && vRec != nil {
 			vRec.RuntimeAvailability = normalized
 		}
 	}
@@ -1306,6 +1308,7 @@ func (s *DefaultToolService) ListToolVersions(ctx context.Context, auth *AuthCon
 	}
 	return visible, nil
 }
+
 // -------------------------------------------------------------------------
 
 // ValidateToolContract evaluates a Tool definition against the 100% deterministic local rule checklist.
