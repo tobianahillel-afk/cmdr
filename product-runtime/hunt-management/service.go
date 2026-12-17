@@ -213,6 +213,7 @@ func validateHuntRecord(h *HuntRecord) error {
 	if !validScopeRef(h.TenantRef) || isWildcardScope(h.TenantRef) ||
 		!validScopeRef(h.EnvironmentRef) || isWildcardScope(h.EnvironmentRef) ||
 		!validScopeRef(h.HuntID) || isWildcardScope(h.HuntID) ||
+		!validScopeRef(h.OwnerRef) || isWildcardScope(h.OwnerRef) ||
 		strings.TrimSpace(h.Question) == "" || strings.TrimSpace(h.Scope) == "" ||
 		!h.State.IsValid() || h.Revision == 0 || h.CreatedAt.IsZero() || h.UpdatedAt.IsZero() {
 		return ErrHuntStoreInvalid
@@ -337,6 +338,9 @@ func (s *InMemoryHuntStore) CompareAndSwap(ctx context.Context, expectedRevision
 	}
 	if cur.State == HuntStateArchived {
 		return ErrHuntStoreConflict
+	}
+	if rec.EnvironmentRef != cur.EnvironmentRef || !rec.CreatedAt.Equal(cur.CreatedAt) || len(rec.AuditTrail) < len(cur.AuditTrail) {
+		return ErrHuntStoreInvalid
 	}
 	prev := cur.Clone()
 	s.hunts[k] = rec.Clone()
@@ -483,6 +487,7 @@ type HuntService struct {
 	resolver    ReferenceOwnerResolver
 	coordinator *eventsearch.SearchJobCoordinator
 	jobStore    eventsearch.SearchJobStore
+	execStore   eventsearch.QueryExecutionStore
 	queryAssets *savedqueryassets.SavedQueryAssetService
 	now         func() time.Time
 	seq         uint64
@@ -513,6 +518,15 @@ func NewHuntService(
 func (s *HuntService) WithClock(fn func() time.Time) *HuntService {
 	if fn != nil {
 		s.now = fn
+	}
+	return s
+}
+
+// WithExecutionStore attaches the Event Search QueryExecutionStore so HuntService
+// propagates per-source staleness from executed SearchJobs into Hunt reference state (P1-8).
+func (s *HuntService) WithExecutionStore(es eventsearch.QueryExecutionStore) *HuntService {
+	if s != nil {
+		s.execStore = es
 	}
 	return s
 }
@@ -727,25 +741,60 @@ func (s *HuntService) TransitionState(ctx context.Context, caller CallerContext,
 		hasHealthySearchRun := false
 		hasDegradedEvidence := false
 		for _, ref := range cur.References {
-			if ref.Kind == ReferenceSearchJob && ref.State == ReferenceAvailable {
+			effState := ref.State
+			if !isNilInterface(s.resolver) {
+				resolved, rErr := s.resolver.ResolveReference(ctx, ReferenceResolutionRequest{
+					TenantRef:      req.TenantRef,
+					EnvironmentRef: req.EnvironmentRef,
+					Kind:           ref.Kind,
+					ID:             ref.ID,
+				})
+				if rErr != nil {
+					return nil, ErrorOwnerResolutionFailed
+				}
+				if !resolved.Exists || !resolved.Allowed || resolved.TenantRef != req.TenantRef ||
+					(resolved.EnvironmentRef != "" && resolved.EnvironmentRef != req.EnvironmentRef) {
+					hasDegradedEvidence = true
+					effState = ReferenceUnavailable
+				} else if resolved.State != "" {
+					effState = resolved.State
+				}
+			}
+			if ref.Kind == ReferenceSearchJob && effState == ReferenceAvailable {
 				hasHealthySearchRun = true
 			}
-			if ref.State == ReferencePartial || ref.State == ReferenceStale || ref.State == ReferenceUnavailable {
+			if effState == ReferencePartial || effState == ReferenceStale || effState == ReferenceUnavailable {
 				hasDegradedEvidence = true
 			}
 		}
-		if req.TargetState == HuntStateCompleted && (!hasHealthySearchRun || hasDegradedEvidence) {
-			// CAP-INV-005 §32: insufficient/partial/stale/unavailable sources forbid claiming completed;
-			// analyst must close explicitly as inconclusive without confirming any Finding.
+		if req.TargetState == HuntStateCompleted && (!hasHealthySearchRun || hasDegradedEvidence || len(cur.Limitations) > 0 || len(req.Limitations) > 0) {
+			// CAP-INV-005 §32: insufficient/partial/stale/unavailable sources or declared limitations
+			// forbid claiming completed; analyst must close explicitly as inconclusive without confirming any Finding (P1-8).
 			return nil, ErrorInconclusiveRequired
 		}
-		if req.TargetState == HuntStateInconclusive && len(req.Limitations) == 0 && len(cur.Limitations) == 0 {
+		// Merge and deduplicate existing system limitations with analyst-supplied limitations
+		// so system-recorded partial/stale/unavailable diagnostics are never erased (P1-8).
+		mergedLimitations := make([]string, 0, len(cur.Limitations)+len(req.Limitations))
+		seenLim := make(map[string]bool, len(cur.Limitations)+len(req.Limitations))
+		for _, lim := range cur.Limitations {
+			trimmed := strings.TrimSpace(lim)
+			if trimmed != "" && !seenLim[trimmed] {
+				seenLim[trimmed] = true
+				mergedLimitations = append(mergedLimitations, trimmed)
+			}
+		}
+		for _, lim := range req.Limitations {
+			trimmed := strings.TrimSpace(lim)
+			if trimmed != "" && !seenLim[trimmed] {
+				seenLim[trimmed] = true
+				mergedLimitations = append(mergedLimitations, trimmed)
+			}
+		}
+		if req.TargetState == HuntStateInconclusive && len(mergedLimitations) == 0 {
 			return nil, ErrorMissingLimitations
 		}
 		next.Conclusion = strings.TrimSpace(req.Conclusion)
-		if len(req.Limitations) > 0 {
-			next.Limitations = append([]string(nil), req.Limitations...)
-		}
+		next.Limitations = mergedLimitations
 		next.ClosedAt = now
 	case HuntStateArchived:
 		next.ArchivedAt = now
@@ -975,8 +1024,7 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 			Teams:                  caller.Teams,
 			Permissions:            caller.Permissions,
 		}
-		assetRec, aCode := s.queryAssets.Get(ctx, sqaCaller, req.TenantRef, req.SavedAssetID)
-		if aCode != savedqueryassets.ErrorNone {
+		if _, aCode := s.queryAssets.Get(ctx, sqaCaller, req.TenantRef, req.SavedAssetID); aCode != savedqueryassets.ErrorNone {
 			return nil, eventsearch.SearchJob{}, ErrorReferenceAccessDenied
 		}
 		execResp, eCode := s.queryAssets.ExecuteViaEventSearch(ctx, sqaCaller, savedqueryassets.ExecuteAssetRequest{
@@ -990,12 +1038,13 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 			Rationale:         req.Rationale,
 			CorrelationID:     corr,
 		})
-		if eCode != savedqueryassets.ErrorNone {
+		if eCode != savedqueryassets.ErrorNone || execResp.Handoff.Draft == nil {
 			return nil, eventsearch.SearchJob{}, ErrorOwnerResolutionFailed
 		}
 		doneJob = execResp.Job
-		queryRef = assetRec.QueryRef
-		queryVer = assetRec.QueryVersion
+		// Stamp exact executed QueryRef and QueryVersion from execution provenance (eliminates TOCTOU, P2-4).
+		queryRef = execResp.Handoff.Draft.QueryRef
+		queryVer = doneJob.Provenance.QueryVersion
 	} else {
 		if s.coordinator == nil {
 			return nil, eventsearch.SearchJob{}, ErrorOwnerResolverRequired
@@ -1030,8 +1079,12 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 		}
 		var eErr error
 		doneJob, eErr = s.coordinator.Execute(ctx, req.TenantRef, job.ID, audit)
-		if eErr != nil && doneJob.ID == "" {
-			return nil, eventsearch.SearchJob{}, ErrorOwnerResolutionFailed
+		if eErr != nil {
+			isTerminalBackendOutcome := (errors.Is(eErr, eventsearch.ErrBackendExecution) || errors.Is(eErr, eventsearch.ErrBackendResultInvalid)) &&
+				doneJob.ID != "" && (doneJob.State == eventsearch.JobFailed || doneJob.State == eventsearch.JobPartial)
+			if !isTerminalBackendOutcome {
+				return nil, eventsearch.SearchJob{}, ErrorOwnerResolutionFailed
+			}
 		}
 	}
 
@@ -1039,6 +1092,16 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 	switch doneJob.State {
 	case eventsearch.JobCompleted:
 		jobRefState = ReferenceAvailable
+		if !isNilInterface(s.execStore) && validScopeRef(doneJob.RunID) {
+			if execRec, gErr := s.execStore.GetExecution(ctx, req.TenantRef, doneJob.RunID); gErr == nil {
+				for _, fr := range execRec.SourceFreshness {
+					if fr.Stale || !fr.Available {
+						jobRefState = ReferenceStale
+						break
+					}
+				}
+			}
+		}
 	case eventsearch.JobPartial:
 		jobRefState = ReferencePartial
 	default:
@@ -1080,6 +1143,12 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 	return next.Clone(), doneJob, ErrorNone
 }
 
+// ReferenceSelector disambiguates a Hunt reference by exact (Kind, ID) pair (P1-7).
+type ReferenceSelector struct {
+	Kind ReferenceKind
+	ID   string
+}
+
 // PrepareCasePromotionRequest selects an explicit subset of Hunt references and matched events
 // for promotion to an Investigate Case (CAP-INV-102).
 type PrepareCasePromotionRequest struct {
@@ -1087,7 +1156,9 @@ type PrepareCasePromotionRequest struct {
 	EnvironmentRef    string
 	HuntID            string
 	SelectedRefIDs    []string
+	SelectedRefs      []ReferenceSelector
 	SelectedEventRefs []string
+	AuthorizedSources []string
 	Summary           string
 	CorrelationID     string
 }
@@ -1097,6 +1168,9 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 	if code := s.authorizeClass2(ctx, caller, req.TenantRef, req.EnvironmentRef, PermissionCaseCreate, "hunt.promote-to-case", req.HuntID, corr); code != ErrorNone {
 		return nil, code
 	}
+	if isNilInterface(s.resolver) {
+		return nil, ErrorOwnerResolverRequired
+	}
 	cur, err := s.store.Get(ctx, req.TenantRef, req.HuntID)
 	if err != nil || cur.EnvironmentRef != req.EnvironmentRef {
 		return nil, ErrorHuntNotFound
@@ -1104,49 +1178,109 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 	if cur.State != HuntStateActive && cur.State != HuntStateCompleted && cur.State != HuntStateInconclusive {
 		return nil, ErrorIllegalHuntTransition
 	}
-	if !validSafeText(req.Summary) || len(req.SelectedRefIDs) == 0 {
+	if !validSafeText(req.Summary) || (len(req.SelectedRefIDs) == 0 && len(req.SelectedRefs) == 0) {
 		return nil, ErrorInvalidPromotionSelect
 	}
-	refByID := make(map[string]Reference, len(cur.References))
-	for _, r := range cur.References {
-		refByID[r.ID] = r
+	type refPairKey struct {
+		kind ReferenceKind
+		id   string
 	}
-	selectedRefs := make([]Reference, 0, len(req.SelectedRefIDs))
+	refsByPair := make(map[refPairKey]Reference, len(cur.References))
+	refsByID := make(map[string][]Reference, len(cur.References))
+	for _, r := range cur.References {
+		refsByPair[refPairKey{kind: r.Kind, id: r.ID}] = r
+		refsByID[r.ID] = append(refsByID[r.ID], r)
+	}
+	selectedRefs := make([]Reference, 0, len(req.SelectedRefs)+len(req.SelectedRefIDs))
 	selectedJobIDs := make([]string, 0)
-	seen := make(map[string]bool)
-	for _, id := range req.SelectedRefIDs {
-		if seen[id] {
-			continue
+	seenPairs := make(map[refPairKey]bool)
+	addCandidate := func(ref Reference) ErrorCode {
+		pk := refPairKey{kind: ref.Kind, id: ref.ID}
+		if seenPairs[pk] {
+			return ErrorNone
 		}
-		ref, ok := refByID[id]
-		if !ok {
-			return nil, ErrorInvalidPromotionSelect
+		// Live server-side re-authorization via ReferenceOwnerResolver at promotion time (P1-7).
+		resolved, rErr := s.resolver.ResolveReference(ctx, ReferenceResolutionRequest{
+			TenantRef:      req.TenantRef,
+			EnvironmentRef: req.EnvironmentRef,
+			Kind:           ref.Kind,
+			ID:             ref.ID,
+		})
+		if rErr != nil {
+			return ErrorOwnerResolutionFailed
 		}
-		seen[id] = true
+		if !resolved.Exists || !resolved.Allowed || resolved.TenantRef != req.TenantRef ||
+			(resolved.EnvironmentRef != "" && resolved.EnvironmentRef != req.EnvironmentRef) {
+			return ErrorReferenceAccessDenied
+		}
+		seenPairs[pk] = true
 		selectedRefs = append(selectedRefs, ref)
 		if ref.Kind == ReferenceSearchJob {
 			selectedJobIDs = append(selectedJobIDs, ref.ID)
 		}
+		return ErrorNone
 	}
-	// If selected event refs are included, verify every event belongs to a selected SearchJob!
+	if len(req.SelectedRefs) > 0 {
+		for _, sel := range req.SelectedRefs {
+			ref, ok := refsByPair[refPairKey{kind: sel.Kind, id: sel.ID}]
+			if !ok {
+				return nil, ErrorInvalidPromotionSelect
+			}
+			if code := addCandidate(ref); code != ErrorNone {
+				return nil, code
+			}
+		}
+	} else {
+		for _, id := range req.SelectedRefIDs {
+			matches := refsByID[id]
+			if len(matches) != 1 {
+				// 0 matches = unattached; >1 matches = ambiguous Kind collision requiring SelectedRefs (P1-7).
+				return nil, ErrorInvalidPromotionSelect
+			}
+			if code := addCandidate(matches[0]); code != ErrorNone {
+				return nil, code
+			}
+		}
+	}
+	// Promoting SearchJobs or matched events requires explicit SearchJob + Telemetry read permissions
+	// and live AuthorizedSources verification (P1-7).
+	if len(selectedJobIDs) > 0 || len(req.SelectedEventRefs) > 0 {
+		if !caller.hasPerm(PermissionSearchJobRead) || !caller.hasPerm(eventsearch.PermissionTelemetryRead) {
+			return nil, ErrorHuntPermissionDenied
+		}
+	}
+	// If selected event refs are included, verify every event belongs to a completed/partial selected SearchJob
+	// under an explicitly authorized source with zero duplicate event refs (P1-7).
 	if len(req.SelectedEventRefs) > 0 {
-		if isNilInterface(s.jobStore) || len(selectedJobIDs) == 0 {
+		if isNilInterface(s.jobStore) || len(selectedJobIDs) == 0 || len(req.AuthorizedSources) == 0 {
 			return nil, ErrorInvalidPromotionSelect
+		}
+		authSources := make(map[string]bool, len(req.AuthorizedSources))
+		for _, src := range req.AuthorizedSources {
+			if !validScopeRef(src) || isWildcardScope(src) {
+				return nil, ErrorInvalidPromotionSelect
+			}
+			authSources[src] = true
 		}
 		validEvents := make(map[string]bool)
 		for _, jid := range selectedJobIDs {
 			job, jErr := s.jobStore.Get(ctx, req.TenantRef, jid)
-			if jErr != nil || job.Provenance.EnvironmentRef != req.EnvironmentRef {
+			if jErr != nil || job.Provenance.EnvironmentRef != req.EnvironmentRef ||
+				(job.State != eventsearch.JobCompleted && job.State != eventsearch.JobPartial) {
 				return nil, ErrorInvalidPromotionSelect
 			}
 			for _, rr := range job.ResultRefs {
-				validEvents[rr.Ref] = true
+				if authSources[rr.Source] {
+					validEvents[rr.Ref] = true
+				}
 			}
 		}
+		seenEv := make(map[string]bool, len(req.SelectedEventRefs))
 		for _, evRef := range req.SelectedEventRefs {
-			if !validScopeRef(evRef) || !validEvents[evRef] {
+			if !validScopeRef(evRef) || isWildcardScope(evRef) || seenEv[evRef] || !validEvents[evRef] {
 				return nil, ErrorInvalidPromotionSelect
 			}
+			seenEv[evRef] = true
 		}
 	}
 	return &CasePromotionPackage{

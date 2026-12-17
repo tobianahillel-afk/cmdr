@@ -87,6 +87,7 @@ type TelemetryAccessPolicy interface {
 type TelemetryStoreOwner struct {
 	events eventsearch.TelemetryEventStore
 	policy TelemetryAccessPolicy
+	now    func() time.Time
 }
 
 // NewTelemetryStoreOwner constructs a fail-closed TelemetryOwner backed by eventsearch.TelemetryEventStore.
@@ -94,7 +95,19 @@ func NewTelemetryStoreOwner(events eventsearch.TelemetryEventStore, policy Telem
 	if nilAuthority(events) || nilAuthority(policy) {
 		return nil, errors.New("telemetry store owner requires non-nil event store and access policy")
 	}
-	return &TelemetryStoreOwner{events: events, policy: policy}, nil
+	return &TelemetryStoreOwner{
+		events: events,
+		policy: policy,
+		now:    func() time.Time { return time.Now().UTC() },
+	}, nil
+}
+
+// WithClock overrides the clock used for freshness TTL evaluation.
+func (o *TelemetryStoreOwner) WithClock(fn func() time.Time) *TelemetryStoreOwner {
+	if o != nil && fn != nil {
+		o.now = fn
+	}
+	return o
 }
 
 // ReadAuthorizedInspectionEvent loads the exact immutable TelemetryRecord scoped by
@@ -125,10 +138,19 @@ func (o *TelemetryStoreOwner) ReadAuthorizedInspectionEvent(ctx context.Context,
 	}
 
 	evState := inspection.StateAvailable
-	if fr, ok, fErr := o.events.GetSourceFreshness(ctx, session.Tenant, session.Environment, query.SourceHint); fErr == nil && ok {
+	fr, ok, fErr := o.events.GetSourceFreshness(ctx, session.Tenant, session.Environment, query.SourceHint)
+	if fErr != nil {
+		return AuthorizedEvent{}, fErr
+	}
+	if ok {
+		nowFn := o.now
+		if nowFn == nil {
+			nowFn = func() time.Time { return time.Now().UTC() }
+		}
+		stale := fr.Stale || (!fr.ExpiresAt.IsZero() && !nowFn().UTC().Before(fr.ExpiresAt))
 		if !fr.Available {
 			evState = inspection.StateSourceUnavailable
-		} else if fr.Stale {
+		} else if stale {
 			evState = inspection.StatePartial
 		}
 	}

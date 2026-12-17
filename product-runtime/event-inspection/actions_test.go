@@ -162,4 +162,16 @@ func TestPhase3EventInspectionActionsAndOpen013Open014(t *testing.T) {
 	if !ec.Allowed || ec.Draft == nil || ec.Draft.Qualified || ec.Draft.AutoPromotedToEvidence || !ec.Draft.RequiresCAPINV107 || ec.Draft.EventMutated || ec.Draft.CorrelationID != p.CorrelationID || len(ec.Draft.ProvenanceChecklist) < 5 {
 		t.Fatalf("PrepareEvidenceCandidate mismatch: %#v", ec)
 	}
+
+	// L2 Round 1 Regression P2-5: invalid or empty Projection.State must fail closed on PrepareFieldCopy and all Class-2 proposals!
+	for _, badState := range []EventState{"", EventState("bogus")} {
+		badProj := *p
+		badProj.State = badState
+		if cp := PrepareFieldCopy(&badProj, FieldCopyRequest{Field: "host", ActorRef: "a1", RawAccessDecision: AccessDeny}); cp.Allowed || cp.ErrorCode != ErrorInvalidEventState {
+			t.Fatalf("P2-5 PrepareFieldCopy bad state %q must fail ErrorInvalidEventState: %#v", badState, cp)
+		}
+		if clBad := PrepareCaseLink(ctx, &badProj, req, okPolicy); clBad.Allowed || clBad.ErrorCode != ErrorInvalidEventState {
+			t.Fatalf("P2-5 PrepareCaseLink bad state %q must fail ErrorInvalidEventState: %#v", badState, clBad)
+		}
+	}
 }

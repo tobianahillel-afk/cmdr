@@ -256,6 +256,10 @@ func (r *SavedQueryAssetRecord) visibleTo(caller CallerContext) bool {
 	}
 }
 
+func (r *SavedQueryAssetRecord) canMutate(caller CallerContext) bool {
+	return r != nil && r.visibleTo(caller) && validScopeRef(caller.PrincipalID) && r.AuthorRef == caller.PrincipalID
+}
+
 // SourceSchemaCatalog resolves live Platform Settings (CAP-SET-012) Data Source & field schemas.
 type SourceSchemaCatalog interface {
 	ResolveSourceSchema(ctx context.Context, tenantRef, sourceID string, fieldNames []string) (ResolvedSource, error)
@@ -289,12 +293,36 @@ type assetVerKey struct {
 	queryVersion string
 }
 
+var (
+	errAssetArchived       = errors.New("saved query asset is archived and read-only")
+	errAssetMutationDenied = errors.New("saved query asset mutation denied")
+	errReplacementDenied   = errors.New("replacement asset access denied")
+)
+
+type persistedAssetRuns struct {
+	TenantRef string             `json:"tenant_ref"`
+	AssetID   string             `json:"asset_id"`
+	Links     []ExecutionRunLink `json:"links"`
+}
+
+func validateExecutionRunLink(link ExecutionRunLink) error {
+	if !validScopeRef(link.JobID) || isWildcardScope(link.JobID) ||
+		!validScopeRef(link.RunID) || isWildcardScope(link.RunID) ||
+		!validScopeRef(link.EnvironmentRef) || isWildcardScope(link.EnvironmentRef) ||
+		!validScopeRef(link.QueryVersion) || isWildcardScope(link.QueryVersion) ||
+		!validScopeRef(link.ActorRef) || isWildcardScope(link.ActorRef) ||
+		eventsearch.ContainsRawSecret(link.CorrelationID) {
+		return ErrAssetStoreInvalid
+	}
+	return nil
+}
+
 type InMemorySavedQueryAssetStore struct {
 	mu       sync.RWMutex
 	latest   map[assetKey]*SavedQueryAssetRecord
 	versions map[assetVerKey]*SavedQueryAssetRecord
 	runs     map[assetKey][]ExecutionRunLink
-	onCommit func([]*SavedQueryAssetRecord, []*SavedQueryAssetRecord, map[string][]ExecutionRunLink) error
+	onCommit func([]*SavedQueryAssetRecord, []*SavedQueryAssetRecord, []persistedAssetRuns) error
 }
 
 func NewInMemorySavedQueryAssetStore() *InMemorySavedQueryAssetStore {
@@ -339,7 +367,7 @@ func validateAssetRecord(rec *SavedQueryAssetRecord) error {
 	return nil
 }
 
-func (s *InMemorySavedQueryAssetStore) snapshotLocked() ([]*SavedQueryAssetRecord, []*SavedQueryAssetRecord, map[string][]ExecutionRunLink) {
+func (s *InMemorySavedQueryAssetStore) snapshotLocked() ([]*SavedQueryAssetRecord, []*SavedQueryAssetRecord, []persistedAssetRuns) {
 	lat := make([]*SavedQueryAssetRecord, 0, len(s.latest))
 	for _, r := range s.latest {
 		lat = append(lat, r.Clone())
@@ -363,10 +391,23 @@ func (s *InMemorySavedQueryAssetStore) snapshotLocked() ([]*SavedQueryAssetRecor
 		}
 		return vers[i].QueryVersion < vers[j].QueryVersion
 	})
-	runCopy := make(map[string][]ExecutionRunLink, len(s.runs))
+	runCopy := make([]persistedAssetRuns, 0, len(s.runs))
 	for k, list := range s.runs {
-		runCopy[k.tenantRef+"/"+k.assetID] = append([]ExecutionRunLink(nil), list...)
+		if len(list) == 0 {
+			continue
+		}
+		runCopy = append(runCopy, persistedAssetRuns{
+			TenantRef: k.tenantRef,
+			AssetID:   k.assetID,
+			Links:     append([]ExecutionRunLink(nil), list...),
+		})
 	}
+	sort.Slice(runCopy, func(i, j int) bool {
+		if runCopy[i].TenantRef != runCopy[j].TenantRef {
+			return runCopy[i].TenantRef < runCopy[j].TenantRef
+		}
+		return runCopy[i].AssetID < runCopy[j].AssetID
+	})
 	return lat, vers, runCopy
 }
 
@@ -389,6 +430,12 @@ func (s *InMemorySavedQueryAssetStore) Create(ctx context.Context, rec *SavedQue
 	defer s.mu.Unlock()
 	if _, exists := s.latest[k]; exists {
 		return ErrAssetStoreExists
+	}
+	// Enforce unique (TenantRef, QueryRef) so no user can shadow another user's QueryRef (P1-3).
+	for _, existing := range s.latest {
+		if existing.TenantRef == rec.TenantRef && existing.QueryRef == rec.QueryRef {
+			return ErrAssetStoreExists
+		}
 	}
 	if _, vExists := s.versions[vk]; vExists {
 		return ErrAssetStoreVersion
@@ -509,11 +556,16 @@ func (s *InMemorySavedQueryAssetStore) CompareAndSwap(ctx context.Context, expec
 	if !ok {
 		return ErrAssetStoreNotFound
 	}
+	if cur.LifecycleState == LifecycleArchived {
+		return errAssetArchived
+	}
 	if cur.Revision != expectedRevision || rec.Revision != expectedRevision+1 {
 		return ErrAssetStoreConflict
 	}
-	// Historical query version text & query_ref remain immutable on metadata/lifecycle CAS updates.
-	if rec.QueryVersion != cur.QueryVersion || rec.QueryText != cur.QueryText || rec.QueryRef != cur.QueryRef {
+	// Historical query version text, query_ref, ownership, scope & append-only audit remain immutable (P2-4).
+	if rec.QueryVersion != cur.QueryVersion || rec.QueryText != cur.QueryText || rec.QueryRef != cur.QueryRef ||
+		rec.EnvironmentRef != cur.EnvironmentRef || rec.AuthorRef != cur.AuthorRef || !rec.CreatedAt.Equal(cur.CreatedAt) ||
+		len(rec.AuditTrail) < len(cur.AuditTrail) {
 		return ErrAssetStoreVersion
 	}
 	prev := cur.Clone()
@@ -555,8 +607,15 @@ func (s *InMemorySavedQueryAssetStore) RegisterNewVersion(ctx context.Context, e
 	if !ok {
 		return ErrAssetStoreNotFound
 	}
+	if cur.LifecycleState == LifecycleArchived || cur.LifecycleState == LifecycleSuperseded {
+		return errAssetArchived
+	}
 	if cur.Revision != expectedRevision || rec.Revision != expectedRevision+1 {
 		return ErrAssetStoreConflict
+	}
+	if rec.QueryRef != cur.QueryRef || rec.EnvironmentRef != cur.EnvironmentRef || rec.AuthorRef != cur.AuthorRef ||
+		!rec.CreatedAt.Equal(cur.CreatedAt) || len(rec.AuditTrail) < len(cur.AuditTrail) {
+		return ErrAssetStoreVersion
 	}
 	if _, dupVer := s.versions[vk]; dupVer {
 		return ErrAssetStoreVersion
@@ -602,6 +661,12 @@ func (s *InMemorySavedQueryAssetStore) RecordSupersessionAtomic(
 	if !ok1 || !ok2 {
 		return nil, nil, ErrAssetStoreNotFound
 	}
+	if olderCur.LifecycleState == LifecycleArchived || newerCur.LifecycleState == LifecycleArchived {
+		return nil, nil, errAssetArchived
+	}
+	if olderCur.LifecycleState == LifecycleSuperseded || olderCur.SupersededByAssetRef != "" || newerCur.SupersedesAssetRef != "" {
+		return nil, nil, ErrAssetStoreConflict
+	}
 	// Detect transitive cycle: walking newer -> SupersededBy chain must never reach older,
 	// and walking older -> Supersedes chain must never reach newer.
 	visited := make(map[string]bool)
@@ -646,12 +711,31 @@ func (s *InMemorySavedQueryAssetStore) RecordSupersessionAtomic(
 	if err := validateAssetRecord(newerNext); err != nil {
 		return nil, nil, err
 	}
+	// Enforce immutable identity/query/scope/audit invariants on both sides of atomic supersession (P1-5).
+	if olderNext.TenantRef != olderCur.TenantRef || olderNext.AssetID != olderCur.AssetID ||
+		olderNext.EnvironmentRef != olderCur.EnvironmentRef || olderNext.AuthorRef != olderCur.AuthorRef ||
+		olderNext.QueryRef != olderCur.QueryRef || olderNext.QueryVersion != olderCur.QueryVersion ||
+		olderNext.QueryText != olderCur.QueryText || !olderNext.CreatedAt.Equal(olderCur.CreatedAt) ||
+		len(olderNext.AuditTrail) < len(olderCur.AuditTrail) ||
+		newerNext.TenantRef != newerCur.TenantRef || newerNext.AssetID != newerCur.AssetID ||
+		newerNext.EnvironmentRef != newerCur.EnvironmentRef || newerNext.AuthorRef != newerCur.AuthorRef ||
+		newerNext.QueryRef != newerCur.QueryRef || newerNext.QueryVersion != newerCur.QueryVersion ||
+		newerNext.QueryText != newerCur.QueryText || !newerNext.CreatedAt.Equal(newerCur.CreatedAt) ||
+		len(newerNext.AuditTrail) < len(newerCur.AuditTrail) {
+		return nil, nil, ErrAssetStoreVersion
+	}
 	prevOlder := olderCur.Clone()
 	prevNewer := newerCur.Clone()
 	ovk := assetVerKey{tenantRef: tenantRef, assetID: olderID, queryVersion: olderNext.QueryVersion}
 	nvk := assetVerKey{tenantRef: tenantRef, assetID: newerID, queryVersion: newerNext.QueryVersion}
-	prevOlderVer := s.versions[ovk].Clone()
-	prevNewerVer := s.versions[nvk].Clone()
+	prevOlderVer, hadOlderVer := s.versions[ovk]
+	if hadOlderVer {
+		prevOlderVer = prevOlderVer.Clone()
+	}
+	prevNewerVer, hadNewerVer := s.versions[nvk]
+	if hadNewerVer {
+		prevNewerVer = prevNewerVer.Clone()
+	}
 
 	s.latest[okKey] = olderNext.Clone()
 	s.latest[nkKey] = newerNext.Clone()
@@ -663,8 +747,16 @@ func (s *InMemorySavedQueryAssetStore) RecordSupersessionAtomic(
 		if err := s.onCommit(lat, vers, runs); err != nil {
 			s.latest[okKey] = prevOlder
 			s.latest[nkKey] = prevNewer
-			s.versions[ovk] = prevOlderVer
-			s.versions[nvk] = prevNewerVer
+			if hadOlderVer {
+				s.versions[ovk] = prevOlderVer
+			} else {
+				delete(s.versions, ovk)
+			}
+			if hadNewerVer {
+				s.versions[nvk] = prevNewerVer
+			} else {
+				delete(s.versions, nvk)
+			}
 			return nil, nil, fmt.Errorf("%w: persist supersession: %v", ErrAssetStoreInvalid, err)
 		}
 	}
@@ -680,6 +772,9 @@ func (s *InMemorySavedQueryAssetStore) AppendExecutionLink(ctx context.Context, 
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err := validateExecutionRunLink(link); err != nil {
+		return err
 	}
 	k := assetKey{tenantRef: tenantRef, assetID: assetID}
 	s.mu.Lock()
@@ -722,10 +817,10 @@ type FileSavedQueryAssetStore struct {
 }
 
 type savedAssetSnapshot struct {
-	SchemaVersion int                           `json:"schema_version"`
-	Assets        []*SavedQueryAssetRecord      `json:"assets"`
-	Versions      []*SavedQueryAssetRecord      `json:"versions"`
-	Runs          map[string][]ExecutionRunLink `json:"runs,omitempty"`
+	SchemaVersion int                      `json:"schema_version"`
+	Assets        []*SavedQueryAssetRecord `json:"assets"`
+	Versions      []*SavedQueryAssetRecord `json:"versions"`
+	Runs          []persistedAssetRuns     `json:"runs,omitempty"`
 }
 
 func NewFileSavedQueryAssetStore(path string) (*FileSavedQueryAssetStore, error) {
@@ -779,6 +874,7 @@ func NewFileSavedQueryAssetStore(path string) (*FileSavedQueryAssetStore, error)
 	if snap.SchemaVersion != 1 {
 		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrAssetStoreInvalid, snap.SchemaVersion)
 	}
+	seenQueries := make(map[string]bool, len(snap.Assets))
 	for _, a := range snap.Assets {
 		if err := validateAssetRecord(a); err != nil {
 			return nil, fmt.Errorf("%w: invalid persisted asset: %v", ErrAssetStoreInvalid, err)
@@ -787,6 +883,11 @@ func NewFileSavedQueryAssetStore(path string) (*FileSavedQueryAssetStore, error)
 		if _, dup := mem.latest[k]; dup {
 			return nil, fmt.Errorf("%w: duplicate persisted asset %s", ErrAssetStoreInvalid, a.AssetID)
 		}
+		qKey := a.TenantRef + "\x00" + a.QueryRef
+		if seenQueries[qKey] {
+			return nil, fmt.Errorf("%w: duplicate persisted query_ref %s", ErrAssetStoreInvalid, a.QueryRef)
+		}
+		seenQueries[qKey] = true
 		mem.latest[k] = a.Clone()
 		vk := assetVerKey{tenantRef: a.TenantRef, assetID: a.AssetID, queryVersion: a.QueryVersion}
 		mem.versions[vk] = a.Clone()
@@ -806,17 +907,31 @@ func NewFileSavedQueryAssetStore(path string) (*FileSavedQueryAssetStore, error)
 		}
 		mem.versions[vk] = v.Clone()
 	}
-	for rawKey, links := range snap.Runs {
-		parts := strings.SplitN(rawKey, "/", 2)
-		if len(parts) != 2 || !validScopeRef(parts[0]) || !validScopeRef(parts[1]) {
-			return nil, fmt.Errorf("%w: invalid persisted run key", ErrAssetStoreInvalid)
+	seenRuns := make(map[assetKey]bool, len(snap.Runs))
+	for _, pr := range snap.Runs {
+		if !validScopeRef(pr.TenantRef) || isWildcardScope(pr.TenantRef) ||
+			!validScopeRef(pr.AssetID) || isWildcardScope(pr.AssetID) {
+			return nil, fmt.Errorf("%w: invalid persisted run scope", ErrAssetStoreInvalid)
 		}
-		mem.runs[assetKey{tenantRef: parts[0], assetID: parts[1]}] = append([]ExecutionRunLink(nil), links...)
+		ak := assetKey{tenantRef: pr.TenantRef, assetID: pr.AssetID}
+		if seenRuns[ak] {
+			return nil, fmt.Errorf("%w: duplicate persisted run bucket", ErrAssetStoreInvalid)
+		}
+		if _, exists := mem.latest[ak]; !exists {
+			return nil, fmt.Errorf("%w: persisted run bucket references unknown asset", ErrAssetStoreInvalid)
+		}
+		for _, link := range pr.Links {
+			if err := validateExecutionRunLink(link); err != nil {
+				return nil, fmt.Errorf("%w: invalid persisted execution link", ErrAssetStoreInvalid)
+			}
+		}
+		seenRuns[ak] = true
+		mem.runs[ak] = append([]ExecutionRunLink(nil), pr.Links...)
 	}
 	return store, nil
 }
 
-func (s *FileSavedQueryAssetStore) writeSnapshotAtomic(assets, versions []*SavedQueryAssetRecord, runs map[string][]ExecutionRunLink) error {
+func (s *FileSavedQueryAssetStore) writeSnapshotAtomic(assets, versions []*SavedQueryAssetRecord, runs []persistedAssetRuns) error {
 	if info, err := os.Lstat(s.path); err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("snapshot target is not regular file")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -932,7 +1047,8 @@ func (r *CanonicalAssetOwnerResolver) ResolveQuery(ctx context.Context, tenantRe
 		if gErr != nil {
 			continue
 		}
-		allowed := r.caller.hasPerm(PermissionQueryRead) && verRec.visibleTo(r.caller)
+		// Authorize against current latest ACL so revoking sharing revokes historical versions too (P1-3).
+		allowed := r.caller.hasPerm(PermissionQueryRead) && latest.visibleTo(r.caller)
 		return ResolvedQuery{
 			Exists:                 true,
 			Allowed:                allowed,
@@ -1111,7 +1227,8 @@ func (s *SavedQueryAssetService) CreateDraft(ctx context.Context, caller CallerC
 	if scope == "" {
 		scope = SharePersonal
 	}
-	if !scope.IsValid() {
+	// CreateDraft only creates personal drafts; sharing beyond personal requires explicit Share (P1-2).
+	if scope != SharePersonal {
 		return nil, ErrorInvalidParameter
 	}
 	now := s.now().UTC()
@@ -1187,7 +1304,7 @@ func (s *SavedQueryAssetService) SaveNewVersion(ctx context.Context, caller Call
 	if err != nil {
 		return nil, ErrorAssetNotFound
 	}
-	if !cur.visibleTo(caller) {
+	if !cur.canMutate(caller) {
 		return nil, ErrorAssetAccessDenied
 	}
 	if cur.LifecycleState == LifecycleArchived || cur.LifecycleState == LifecycleSuperseded {
@@ -1256,7 +1373,7 @@ func (s *SavedQueryAssetService) ValidateCompatibility(ctx context.Context, call
 	if err != nil {
 		return nil, ErrorAssetNotFound
 	}
-	if !cur.visibleTo(caller) {
+	if !cur.canMutate(caller) {
 		return nil, ErrorAssetAccessDenied
 	}
 	if cur.LifecycleState == LifecycleArchived {
@@ -1271,18 +1388,24 @@ func (s *SavedQueryAssetService) ValidateCompatibility(ctx context.Context, call
 		if sErr != nil {
 			return nil, ErrorOwnerResolutionFailed
 		}
-		if !resSrc.Exists || !resSrc.Allowed || resSrc.TenantRef != tenantRef {
+		if !resSrc.Exists || !resSrc.Allowed || resSrc.TenantRef != tenantRef ||
+			(resSrc.EnvironmentRef != "" && cur.EnvironmentRef != "" && resSrc.EnvironmentRef != cur.EnvironmentRef) {
 			incompatible = true
 			diagnostics = append(diagnostics, "source:"+srcID+":unauthorized-or-missing")
 			continue
 		}
 		switch resSrc.State {
-		case SourceMissing:
-			incompatible = true
-			diagnostics = append(diagnostics, "source:"+srcID+":missing")
+		case SourceAvailable:
+			// valid
 		case SourceStale:
 			stale = true
 			diagnostics = append(diagnostics, "source:"+srcID+":stale")
+		case SourceMissing:
+			incompatible = true
+			diagnostics = append(diagnostics, "source:"+srcID+":missing")
+		default:
+			incompatible = true
+			diagnostics = append(diagnostics, "source:"+srcID+":invalid-state")
 		}
 		fieldMap := make(map[string]ResolvedField, len(resSrc.Fields))
 		for _, f := range resSrc.Fields {
@@ -1290,12 +1413,20 @@ func (s *SavedQueryAssetService) ValidateCompatibility(ctx context.Context, call
 		}
 		for _, reqField := range fields {
 			rf, ok := fieldMap[reqField]
-			if !ok || !rf.Allowed || rf.State == FieldMissing || rf.State == FieldRemoved {
+			if !ok || !rf.Allowed {
 				incompatible = true
 				diagnostics = append(diagnostics, "field:"+srcID+"/"+reqField+":incompatible")
-			} else if rf.State == FieldStale {
+				continue
+			}
+			switch rf.State {
+			case FieldAvailable:
+				// valid
+			case FieldStale:
 				stale = true
 				diagnostics = append(diagnostics, "field:"+srcID+"/"+reqField+":stale")
+			default:
+				incompatible = true
+				diagnostics = append(diagnostics, "field:"+srcID+"/"+reqField+":incompatible")
 			}
 		}
 	}
@@ -1352,6 +1483,9 @@ func (s *SavedQueryAssetService) Share(ctx context.Context, caller CallerContext
 	if !req.SharingScope.IsValid() {
 		return nil, ErrorInvalidParameter
 	}
+	if req.SharingScope == ShareTeam && len(req.AllowedTeams) == 0 && len(req.AllowedPrincipals) == 0 {
+		return nil, ErrorInvalidParameter
+	}
 	for _, t := range req.AllowedTeams {
 		if !validScopeRef(t) || isWildcardScope(t) {
 			return nil, ErrorInvalidParameter
@@ -1366,7 +1500,7 @@ func (s *SavedQueryAssetService) Share(ctx context.Context, caller CallerContext
 	if err != nil {
 		return nil, ErrorAssetNotFound
 	}
-	if !cur.visibleTo(caller) {
+	if !cur.canMutate(caller) {
 		return nil, ErrorAssetAccessDenied
 	}
 	if cur.LifecycleState == LifecycleArchived {
@@ -1375,10 +1509,22 @@ func (s *SavedQueryAssetService) Share(ctx context.Context, caller CallerContext
 	now := s.now().UTC()
 	next := cur.Clone()
 	next.SharingScope = req.SharingScope
-	next.AllowedTeams = append([]string(nil), req.AllowedTeams...)
-	next.AllowedPrincipals = append([]string(nil), req.AllowedPrincipals...)
-	if req.SharingScope != SharePersonal && next.ValidationState == ValidationValidated && next.LifecycleState == LifecycleValidated {
-		next.LifecycleState = LifecycleShared
+	if req.SharingScope == SharePersonal {
+		next.AllowedTeams = nil
+		next.AllowedPrincipals = nil
+		if next.LifecycleState == LifecycleShared {
+			if next.ValidationState == ValidationValidated {
+				next.LifecycleState = LifecycleValidated
+			} else {
+				next.LifecycleState = LifecycleDraft
+			}
+		}
+	} else {
+		next.AllowedTeams = append([]string(nil), req.AllowedTeams...)
+		next.AllowedPrincipals = append([]string(nil), req.AllowedPrincipals...)
+		if next.ValidationState == ValidationValidated && next.LifecycleState == LifecycleValidated {
+			next.LifecycleState = LifecycleShared
+		}
 	}
 	next.Revision = req.ExpectedRevision + 1
 	next.UpdatedAt = now
@@ -1437,6 +1583,8 @@ func (s *SavedQueryAssetService) Duplicate(ctx context.Context, caller CallerCon
 	dup.ReplacementAssetRef = ""
 	dup.SupersedesAssetRef = ""
 	dup.SupersededByAssetRef = ""
+	dup.LinkedHuntRefs = nil
+	dup.LinkedCaseRefs = nil
 	dup.Revision = 1
 	dup.CreatedAt = now
 	dup.UpdatedAt = now
@@ -1467,7 +1615,7 @@ func (s *SavedQueryAssetService) Deprecate(ctx context.Context, caller CallerCon
 	if err != nil {
 		return nil, ErrorAssetNotFound
 	}
-	if !cur.visibleTo(caller) {
+	if !cur.canMutate(caller) {
 		return nil, ErrorAssetAccessDenied
 	}
 	if cur.LifecycleState == LifecycleArchived {
@@ -1510,16 +1658,26 @@ func (s *SavedQueryAssetService) Supersede(ctx context.Context, caller CallerCon
 		return nil, nil, ErrorInvalidParameter
 	}
 	older, err := s.store.Get(ctx, tenantRef, olderID)
-	if err != nil || !older.visibleTo(caller) {
+	if err != nil || !older.canMutate(caller) {
 		return nil, nil, ErrorAssetAccessDenied
 	}
 	newer, err := s.store.Get(ctx, tenantRef, newerID)
-	if err != nil || !newer.visibleTo(caller) {
+	if err != nil || !newer.canMutate(caller) {
 		return nil, nil, ErrorReplacementAccessDenied
 	}
 	now := s.now().UTC()
 	outOld, outNew, sErr := s.store.RecordSupersessionAtomic(ctx, tenantRef, olderID, newerID, func(o, n *SavedQueryAssetRecord) error {
-		if o.LifecycleState == LifecycleArchived {
+		// Re-verify ownership & archived invariants under store lock to prevent TOCTOU (P1-2, P1-5).
+		if !o.canMutate(caller) {
+			return errAssetMutationDenied
+		}
+		if !n.canMutate(caller) {
+			return errReplacementDenied
+		}
+		if o.LifecycleState == LifecycleArchived || n.LifecycleState == LifecycleArchived {
+			return errAssetArchived
+		}
+		if o.LifecycleState == LifecycleSuperseded || o.SupersededByAssetRef != "" || n.SupersedesAssetRef != "" {
 			return ErrAssetStoreConflict
 		}
 		o.LifecycleState = LifecycleSuperseded
@@ -1544,10 +1702,18 @@ func (s *SavedQueryAssetService) Supersede(ctx context.Context, caller CallerCon
 		return nil
 	})
 	if sErr != nil {
-		if errors.Is(sErr, ErrAssetStoreCycle) {
+		switch {
+		case errors.Is(sErr, ErrAssetStoreCycle):
 			return nil, nil, ErrorSupersessionCycle
+		case errors.Is(sErr, errAssetArchived):
+			return nil, nil, ErrorArchivedAssetReadOnly
+		case errors.Is(sErr, errAssetMutationDenied):
+			return nil, nil, ErrorAssetAccessDenied
+		case errors.Is(sErr, errReplacementDenied):
+			return nil, nil, ErrorReplacementAccessDenied
+		default:
+			return nil, nil, ErrorConcurrencyConflict
 		}
-		return nil, nil, ErrorConcurrencyConflict
 	}
 	return outOld, outNew, ErrorNone
 }
@@ -1561,7 +1727,7 @@ func (s *SavedQueryAssetService) Archive(ctx context.Context, caller CallerConte
 	if err != nil {
 		return nil, ErrorAssetNotFound
 	}
-	if !cur.visibleTo(caller) {
+	if !cur.canMutate(caller) {
 		return nil, ErrorAssetAccessDenied
 	}
 	if cur.LifecycleState == LifecycleArchived {
@@ -1616,12 +1782,16 @@ func (s *SavedQueryAssetService) GetVersion(ctx context.Context, caller CallerCo
 	if !caller.hasPerm(PermissionQueryRead) {
 		return nil, ErrorAssetAccessDenied
 	}
+	latest, lErr := s.store.Get(ctx, tenantRef, assetID)
+	if lErr != nil {
+		return nil, ErrorAssetNotFound
+	}
+	if !latest.visibleTo(caller) {
+		return nil, ErrorAssetAccessDenied
+	}
 	rec, err := s.store.GetVersion(ctx, tenantRef, assetID, queryVersion)
 	if err != nil {
 		return nil, ErrorAssetNotFound
-	}
-	if !rec.visibleTo(caller) {
-		return nil, ErrorAssetAccessDenied
 	}
 	return rec, ErrorNone
 }
@@ -1754,10 +1924,16 @@ func (s *SavedQueryAssetService) ExecuteViaEventSearch(ctx context.Context, call
 		return ExecuteAssetResponse{Handoff: handoff}, ErrorOwnerResolutionFailed
 	}
 	doneJob, execErr := s.coordinator.Execute(ctx, req.TenantRef, job.ID, audit)
-	if execErr != nil && doneJob.ID == "" {
-		return ExecuteAssetResponse{Handoff: handoff}, ErrorOwnerResolutionFailed
+	if execErr != nil {
+		// Only terminal backend execution/result failures are reportable job outcomes;
+		// coordinator conflicts, duplicate execution, auth, or store errors fail closed (P2-4).
+		isTerminalBackendOutcome := (errors.Is(execErr, eventsearch.ErrBackendExecution) || errors.Is(execErr, eventsearch.ErrBackendResultInvalid)) &&
+			doneJob.ID != "" && (doneJob.State == eventsearch.JobFailed || doneJob.State == eventsearch.JobPartial)
+		if !isTerminalBackendOutcome {
+			return ExecuteAssetResponse{Handoff: handoff}, ErrorOwnerResolutionFailed
+		}
 	}
-	_ = s.store.AppendExecutionLink(ctx, req.TenantRef, rec.AssetID, ExecutionRunLink{
+	if err := s.store.AppendExecutionLink(ctx, req.TenantRef, rec.AssetID, ExecutionRunLink{
 		JobID:          doneJob.ID,
 		RunID:          doneJob.RunID,
 		EnvironmentRef: req.EnvironmentRef,
@@ -1766,7 +1942,9 @@ func (s *SavedQueryAssetService) ExecuteViaEventSearch(ctx context.Context, call
 		ExecutedAt:     s.now().UTC(),
 		State:          doneJob.State,
 		CorrelationID:  corr,
-	})
+	}); err != nil {
+		return ExecuteAssetResponse{Handoff: handoff}, ErrorOwnerResolutionFailed
+	}
 	return ExecuteAssetResponse{Handoff: handoff, Job: doneJob}, ErrorNone
 }
 
@@ -1781,6 +1959,25 @@ func (s *SavedQueryAssetService) ListExecutionHistory(ctx context.Context, calle
 	return links, ErrorNone
 }
 
+// validParameterLiteral enforces safe, single-token literal parameter values (P1-1),
+// rejecting boolean/operator injection (whitespace, =, !=, ~), placeholder chaining ({, }),
+// quoting/escapes, control chars, and raw secrets.
+func validParameterLiteral(v string) bool {
+	if len(v) == 0 || len(v) > 256 || !utf8.ValidString(v) || hasForbiddenControl(v) || eventsearch.ContainsRawSecret(v) {
+		return false
+	}
+	for _, r := range v {
+		if unicode.IsSpace(r) {
+			return false
+		}
+		switch r {
+		case '"', '\'', '(', ')', '\\', ';', '=', '!', '~', '{', '}':
+			return false
+		}
+	}
+	return true
+}
+
 func bindQueryParameters(template string, specs []ParameterSpec, provided []ParameterValue) (string, ErrorCode) {
 	valMap := make(map[string]string, len(provided))
 	for _, pv := range provided {
@@ -1788,23 +1985,33 @@ func bindQueryParameters(template string, specs []ParameterSpec, provided []Para
 			return "", ErrorInvalidParameter
 		}
 		strVal := string(pv.OpaqueValue)
-		if hasForbiddenControl(strVal) || eventsearch.ContainsRawSecret(strVal) || strings.ContainsAny(strVal, "\"'()\\;\r\n") {
+		if eventsearch.ContainsRawSecret(strVal) {
+			return "", ErrorSecretForbidden
+		}
+		if strVal != "" && !validParameterLiteral(strVal) {
 			return "", ErrorSecretForbidden
 		}
 		valMap[pv.Name] = strVal
 	}
-	out := template
+	replacerPairs := make([]string, 0, len(specs)*2)
 	for _, sp := range specs {
 		v, ok := valMap[sp.Name]
-		if !ok {
+		if !ok || v == "" {
 			if sp.DefaultValue != "" {
+				if !validParameterLiteral(sp.DefaultValue) {
+					return "", ErrorInvalidParameter
+				}
 				v = sp.DefaultValue
 			} else if sp.Required {
 				return "", ErrorInvalidParameter
+			} else {
+				v = ""
 			}
 		}
-		out = strings.ReplaceAll(out, "{{"+sp.Name+"}}", v)
+		replacerPairs = append(replacerPairs, "{{"+sp.Name+"}}", v)
 	}
+	// Single-pass substitution prevents parameter A from expanding {{B}} placeholders (P1-1).
+	out := strings.NewReplacer(replacerPairs...).Replace(template)
 	if !eventsearch.ValidateQueryStructure(out) {
 		return "", ErrorInvalidQueryText
 	}
@@ -1814,7 +2021,8 @@ func bindQueryParameters(template string, specs []ParameterSpec, provided []Para
 func validateParamsAndSources(params []ParameterSpec, sources []string, fieldsBySource map[string][]string) ErrorCode {
 	seenP := make(map[string]bool, len(params))
 	for _, p := range params {
-		if !validScopeRef(p.Name) || isWildcardScope(p.Name) || seenP[p.Name] || eventsearch.ContainsRawSecret(p.DefaultValue) || hasForbiddenControl(p.DefaultValue) {
+		if !validScopeRef(p.Name) || isWildcardScope(p.Name) || seenP[p.Name] ||
+			(p.DefaultValue != "" && !validParameterLiteral(p.DefaultValue)) {
 			return ErrorInvalidParameter
 		}
 		seenP[p.Name] = true

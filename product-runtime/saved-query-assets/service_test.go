@@ -857,8 +857,11 @@ func TestPhase3SavedQueryAssetsNegativeAndStoreCoverage(t *testing.T) {
 	if _, err := NewFileSavedQueryAssetStore(dirSnap); err == nil {
 		t.Fatal("directory FileSavedQueryAssetStore path must fail")
 	}
-	if err := fs.AppendExecutionLink(ctx, "tenant-a", "missing-asset", ExecutionRunLink{JobID: "j1"}); !errors.Is(err, ErrAssetStoreNotFound) {
-		t.Fatal("AppendExecutionLink missing asset must fail")
+	if err := fs.AppendExecutionLink(ctx, "tenant-a", "missing-asset", ExecutionRunLink{JobID: "j1", RunID: "r1", EnvironmentRef: "env-prod", QueryVersion: "v1", ActorRef: "u1"}); !errors.Is(err, ErrAssetStoreNotFound) {
+		t.Fatalf("AppendExecutionLink missing asset must fail not found, got %v", err)
+	}
+	if err := fs.AppendExecutionLink(ctx, "tenant-a", "a1", ExecutionRunLink{JobID: "j1"}); !errors.Is(err, ErrAssetStoreInvalid) {
+		t.Fatalf("AppendExecutionLink invalid link must fail invalid, got %v", err)
 	}
 	if _, err := fs.ListExecutionLinks(canceledCtx, "tenant-a", "a1"); !errors.Is(err, context.Canceled) {
 		t.Fatal("canceled ListExecutionLinks must fail context.Canceled")
@@ -887,5 +890,207 @@ func TestPhase3SavedQueryAssetsNegativeAndStoreCoverage(t *testing.T) {
 	}
 	if r, err := res.ResolveQuery(ctx, "tenant-a", aExec.QueryRef, aExec.QueryVersion); err != nil || !r.Exists || !r.Allowed {
 		t.Fatalf("valid ResolveQuery failed: %#v err=%v", r, err)
+	}
+
+	// L2 Round 1 Regressions: P1-1 (boolean injection, DefaultValue validation, chained substitution, empty required),
+	// P1-2 (BOLA non-author viewer cannot mutate shared asset; CreateDraft restricted to SharePersonal),
+	// P1-3 (revoking sharing revokes historical v1 on GetVersion & ResolveQuery; unique QueryRef prevents DoS),
+	// P1-4 (TenantRef containing "/" preserves execution history across restart without cross-tenant corruption),
+	// P1-5 (Supersede rejects archived newer & re-supersession DAG corruption),
+	// P2-4 (Duplicate clears LinkedHuntRefs/LinkedCaseRefs, SharePersonal reverts LifecycleShared, ValidateCompatibility checks env & unknown states)!
+	if _, c := bindQueryParameters("host={{h}} AND action=login", []ParameterSpec{{Name: "h", Required: true}}, []ParameterValue{{Name: "h", OpaqueValue: []byte("wkst-01 OR event_ref!=none")}}); c != ErrorSecretForbidden {
+		t.Fatalf("P1-1 boolean injection must fail, got %s", c)
+	}
+	if _, c := bindQueryParameters("host={{h}}", []ParameterSpec{{Name: "h", Required: true}}, []ParameterValue{{Name: "h", OpaqueValue: []byte("")}}); c != ErrorInvalidParameter {
+		t.Fatalf("P1-1 empty required OpaqueValue must fail, got %s", c)
+	}
+	if _, c := bindQueryParameters("a={{x}} AND b={{y}}", []ParameterSpec{{Name: "x", Required: true}, {Name: "y", Required: true}}, []ParameterValue{{Name: "x", OpaqueValue: []byte("{{y}}")}, {Name: "y", OpaqueValue: []byte("safe")}}); c != ErrorSecretForbidden {
+		t.Fatalf("P1-1 placeholder chaining in parameter value must fail, got %s", c)
+	}
+	if code := validateParamsAndSources([]ParameterSpec{{Name: "h", DefaultValue: "wkst-01 OR 1=1"}}, []string{"s1"}, nil); code != ErrorInvalidParameter {
+		t.Fatalf("P1-1 unsafe DefaultValue must fail, got %s", code)
+	}
+	if _, c := execSvc.CreateDraft(ctx, caller, CreateAssetRequest{TenantRef: "tenant-a", AssetKind: AssetSavedSearch, QueryText: "f1=x", RequiredSourceIDs: []string{"s1"}, SharingScope: ShareTenant}); c != ErrorInvalidParameter {
+		t.Fatalf("P1-2 CreateDraft with ShareTenant must fail, got %s", c)
+	}
+	if _, c := execSvc.Share(ctx, caller, ShareAssetRequest{TenantRef: "tenant-a", AssetID: aExec.AssetID, ExpectedRevision: 2, SharingScope: ShareTeam}); c != ErrorInvalidParameter {
+		t.Fatalf("P1-2 ShareTeam without teams/principals must fail, got %s", c)
+	}
+	// Share aExec to ShareTenant -> non-author with PermissionQueryManage can Read/Duplicate, CANNOT SaveNewVersion/Share/Deprecate/Supersede/Archive!
+	aExecCur, _ := execSvc.Get(ctx, caller, "tenant-a", aExec.AssetID)
+	aExecCur, c = execSvc.Share(ctx, caller, ShareAssetRequest{TenantRef: "tenant-a", AssetID: aExec.AssetID, ExpectedRevision: aExecCur.Revision, SharingScope: ShareTenant})
+	if c != ErrorNone || aExecCur.LifecycleState != LifecycleShared {
+		t.Fatalf("share tenant failed: %#v code=%s", aExecCur, c)
+	}
+	if _, c := execSvc.SaveNewVersion(ctx, otherCaller, SaveNewVersionRequest{TenantRef: "tenant-a", AssetID: aExec.AssetID, ExpectedRevision: aExecCur.Revision, NewQueryVersion: "v2", QueryText: "f1=y", RequiredSourceIDs: []string{"s1"}}); c != ErrorAssetAccessDenied {
+		t.Fatalf("P1-2 non-author viewer must NOT SaveNewVersion on shared asset, got %s", c)
+	}
+	if _, c := execSvc.Share(ctx, otherCaller, ShareAssetRequest{TenantRef: "tenant-a", AssetID: aExec.AssetID, ExpectedRevision: aExecCur.Revision, SharingScope: SharePersonal}); c != ErrorAssetAccessDenied {
+		t.Fatalf("P1-2 non-author viewer must NOT re-share shared asset, got %s", c)
+	}
+	if _, c := execSvc.Deprecate(ctx, otherCaller, "tenant-a", aExec.AssetID, aExecCur.Revision, "hijack", "", ""); c != ErrorAssetAccessDenied {
+		t.Fatalf("P1-2 non-author viewer must NOT deprecate shared asset, got %s", c)
+	}
+	if _, c := execSvc.Archive(ctx, otherCaller, "tenant-a", aExec.AssetID, aExecCur.Revision, "hijack", ""); c != ErrorAssetAccessDenied {
+		t.Fatalf("P1-2 non-author viewer must NOT archive shared asset, got %s", c)
+	}
+	// P1-3: author creates v2, revokes sharing back to SharePersonal -> LifecycleShared reverts to validated/draft (P2-4)
+	// AND otherCaller loses GetVersion(v1) & ResolveQuery(v1) access immediately!
+	aExecV2, c := execSvc.SaveNewVersion(ctx, caller, SaveNewVersionRequest{TenantRef: "tenant-a", AssetID: aExec.AssetID, ExpectedRevision: aExecCur.Revision, NewQueryVersion: "v2", QueryText: "f1=y", RequiredSourceIDs: []string{"s1"}})
+	if c != ErrorNone {
+		t.Fatalf("SaveNewVersion v2 failed: %s", c)
+	}
+	aExecV2, _ = execSvc.ValidateCompatibility(ctx, caller, "tenant-a", aExec.AssetID, "")
+	aExecV2, c = execSvc.Share(ctx, caller, ShareAssetRequest{TenantRef: "tenant-a", AssetID: aExec.AssetID, ExpectedRevision: aExecV2.Revision, SharingScope: SharePersonal})
+	if c != ErrorNone || aExecV2.LifecycleState != LifecycleValidated {
+		t.Fatalf("P2-4 SharePersonal must revert LifecycleShared to LifecycleValidated, got %#v code=%s", aExecV2, c)
+	}
+	if _, c := execSvc.GetVersion(ctx, otherCaller, "tenant-a", aExec.AssetID, "v1"); c != ErrorAssetAccessDenied {
+		t.Fatalf("P1-3 revoked viewer must NOT read historical v1 via GetVersion, got %s", c)
+	}
+	otherRes := NewCanonicalAssetOwnerResolver(fs, stubSchemaCatalog{}, otherCaller)
+	if rq, err := otherRes.ResolveQuery(ctx, "tenant-a", aExec.QueryRef, "v1"); err != nil || rq.Allowed {
+		t.Fatalf("P1-3 revoked viewer must NOT resolve historical v1 via ResolveQuery: %#v err=%v", rq, err)
+	}
+	// P1-3 unique QueryRef prevents QueryRef collision DoS!
+	if _, c := execSvc.CreateDraft(ctx, otherCaller, CreateAssetRequest{TenantRef: "tenant-a", AssetID: "000-attacker", QueryRef: aExec.QueryRef, AssetKind: AssetSavedSearch, QueryText: "f1=x", RequiredSourceIDs: []string{"s1"}}); c != ErrorAssetAlreadyExists {
+		t.Fatalf("P1-3 duplicate QueryRef in same tenant must fail ErrorAssetAlreadyExists, got %s", c)
+	}
+	// P1-4: TenantRef containing "/" survives FileSavedQueryAssetStore restart with execution history intact!
+	slashPath := filepath.Join(tmp, "slash-tenant-assets.json")
+	slashStore, err := NewFileSavedQueryAssetStore(slashPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slashRec := baseRec.Clone()
+	slashRec.TenantRef = "org/tenant-a"
+	slashRec.AssetID = "sqa-slash"
+	slashRec.QueryRef = "qry-slash"
+	if err := slashStore.Create(ctx, slashRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := slashStore.AppendExecutionLink(ctx, "org/tenant-a", "sqa-slash", ExecutionRunLink{
+		JobID: "job-s1", RunID: "run-s1", EnvironmentRef: "env-prod", QueryVersion: "v1", ActorRef: "u1", ExecutedAt: now, State: eventsearch.JobCompleted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reopenedSlash, err := NewFileSavedQueryAssetStore(slashPath)
+	if err != nil {
+		t.Fatalf("P1-4 reload slash tenant store failed: %v", err)
+	}
+	linksSlash, err := reopenedSlash.ListExecutionLinks(ctx, "org/tenant-a", "sqa-slash")
+	if err != nil || len(linksSlash) != 1 || linksSlash[0].JobID != "job-s1" {
+		t.Fatalf("P1-4 slash tenant execution history corrupted on reload: %#v err=%v", linksSlash, err)
+	}
+	if leaked, _ := reopenedSlash.ListExecutionLinks(ctx, "org", "tenant-a/sqa-slash"); len(leaked) != 0 {
+		t.Fatalf("P1-4 slash tenant leaked into org tenant: %#v", leaked)
+	}
+	// P1-5: Supersede rejects archived newer asset and rejects re-superseding an already-superseded asset!
+	aSup1, _ := execSvc.CreateDraft(ctx, caller, CreateAssetRequest{TenantRef: "tenant-a", AssetID: "a-sup-1", AssetKind: AssetSavedSearch, QueryText: "f1=1", RequiredSourceIDs: []string{"s1"}})
+	aSup2, _ := execSvc.CreateDraft(ctx, caller, CreateAssetRequest{TenantRef: "tenant-a", AssetID: "a-sup-2", AssetKind: AssetSavedSearch, QueryText: "f1=2", RequiredSourceIDs: []string{"s1"}})
+	aSup3, _ := execSvc.CreateDraft(ctx, caller, CreateAssetRequest{TenantRef: "tenant-a", AssetID: "a-sup-3", AssetKind: AssetSavedSearch, QueryText: "f1=3", RequiredSourceIDs: []string{"s1"}})
+	if _, _, c := execSvc.Supersede(ctx, caller, "tenant-a", aSup1.AssetID, aStale.AssetID, "cannot supersede with archived", ""); c != ErrorArchivedAssetReadOnly {
+		t.Fatalf("P1-5 Supersede into archived newer must fail ErrorArchivedAssetReadOnly, got %s", c)
+	}
+	if _, _, c := execSvc.Supersede(ctx, caller, "tenant-a", aSup1.AssetID, aSup2.AssetID, "v2 replaces v1", ""); c != ErrorNone {
+		t.Fatalf("first Supersede failed: %s", c)
+	}
+	if _, _, c := execSvc.Supersede(ctx, caller, "tenant-a", aSup1.AssetID, aSup3.AssetID, "double supersede older", ""); c != ErrorConcurrencyConflict {
+		t.Fatalf("P1-5 re-superseding already-superseded older must fail conflict, got %s", c)
+	}
+	// P2-4: Duplicate clears LinkedHuntRefs/LinkedCaseRefs; ValidateCompatibility rejects cross-env source & unknown field state!
+	badEnvCatSvc := NewSavedQueryAssetService(fs, stubSchemaCatalog{sources: map[string]ResolvedSource{
+		"tenant-a/s1": {Exists: true, Allowed: true, TenantRef: "tenant-a", EnvironmentRef: "env-other", State: SourceAvailable, Fields: []ResolvedField{{Name: "f1", Allowed: true, State: FieldState("unknown")}}},
+	}}, stubSQAPolicy{allow: true}, nil).WithClock(func() time.Time { return now })
+	if vBadEnv, c := badEnvCatSvc.ValidateCompatibility(ctx, caller, "tenant-a", aExec.AssetID, ""); c != ErrorNone || vBadEnv.ValidationState != ValidationIncompatible {
+		t.Fatalf("P2-4 cross-env source must mark ValidationIncompatible: %#v code=%s", vBadEnv, c)
+	}
+	aLinked := baseRec.Clone()
+	aLinked.AssetID = "a-linked-dup"
+	aLinked.QueryRef = "qry-linked-dup"
+	aLinked.LinkedHuntRefs = []string{"hunt-1"}
+	aLinked.LinkedCaseRefs = []string{"case-1"}
+	_ = fs.Create(ctx, aLinked)
+	dupClean, c := execSvc.Duplicate(ctx, caller, "tenant-a", aLinked.AssetID, "a-linked-copy", "", "")
+	if c != ErrorNone || len(dupClean.LinkedHuntRefs) != 0 || len(dupClean.LinkedCaseRefs) != 0 {
+		t.Fatalf("P2-4 Duplicate must clear LinkedHuntRefs/LinkedCaseRefs: %#v code=%s", dupClean, c)
+	}
+
+	// Additional targeted coverage for new L2 defensive invariants across store reload, CAS, supersession, validation & parameter binding!
+	// 1. Multi-bucket snapshotLocked run sorting across tenants & assets + reload validation failures!
+	slashRec2 := slashRec.Clone()
+	slashRec2.AssetID = "sqa-slash-2"
+	slashRec2.QueryRef = "qry-slash-2"
+	_ = slashStore.Create(ctx, slashRec2)
+	_ = slashStore.AppendExecutionLink(ctx, "org/tenant-a", "sqa-slash-2", ExecutionRunLink{JobID: "j2", RunID: "r2", EnvironmentRef: "env-prod", QueryVersion: "v1", ActorRef: "u1"})
+	slashRecB := slashRec.Clone()
+	slashRecB.TenantRef = "org/tenant-b"
+	slashRecB.AssetID = "sqa-slash-b"
+	slashRecB.QueryRef = "qry-slash-b"
+	_ = slashStore.Create(ctx, slashRecB)
+	_ = slashStore.AppendExecutionLink(ctx, "org/tenant-b", "sqa-slash-b", ExecutionRunLink{JobID: "jb", RunID: "rb", EnvironmentRef: "env-prod", QueryVersion: "v1", ActorRef: "u1"})
+
+	for name, body := range map[string]string{
+		"dup-qref.json":      `{"schema_version":1,"assets":[{"asset_id":"a1","tenant_ref":"t","asset_kind":"saved-search","query_ref":"same-q","query_version":"v1","query_text":"h=1","author_ref":"u","lifecycle_state":"draft","sharing_scope":"personal","required_source_ids":["s1"],"revision":1,"created_at":"2026-12-17T10:00:00Z","updated_at":"2026-12-17T10:00:00Z"},{"asset_id":"a2","tenant_ref":"t","asset_kind":"saved-search","query_ref":"same-q","query_version":"v1","query_text":"h=1","author_ref":"u","lifecycle_state":"draft","sharing_scope":"personal","required_source_ids":["s1"],"revision":1,"created_at":"2026-12-17T10:00:00Z","updated_at":"2026-12-17T10:00:00Z"}],"versions":[]}`,
+		"bad-run-scope.json": `{"schema_version":1,"assets":[],"versions":[],"runs":[{"tenant_ref":"*","asset_id":"a1","links":[]}]}`,
+		"orphan-run.json":    `{"schema_version":1,"assets":[],"versions":[],"runs":[{"tenant_ref":"t","asset_id":"missing","links":[]}]}`,
+		"dup-run.json":       `{"schema_version":1,"assets":[{"asset_id":"a1","tenant_ref":"t","asset_kind":"saved-search","query_ref":"q1","query_version":"v1","query_text":"h=1","author_ref":"u","lifecycle_state":"draft","sharing_scope":"personal","required_source_ids":["s1"],"revision":1,"created_at":"2026-12-17T10:00:00Z","updated_at":"2026-12-17T10:00:00Z"}],"versions":[],"runs":[{"tenant_ref":"t","asset_id":"a1","links":[]},{"tenant_ref":"t","asset_id":"a1","links":[]}]}`,
+		"bad-run-link.json":  `{"schema_version":1,"assets":[{"asset_id":"a1","tenant_ref":"t","asset_kind":"saved-search","query_ref":"q1","query_version":"v1","query_text":"h=1","author_ref":"u","lifecycle_state":"draft","sharing_scope":"personal","required_source_ids":["s1"],"revision":1,"created_at":"2026-12-17T10:00:00Z","updated_at":"2026-12-17T10:00:00Z"}],"versions":[],"runs":[{"tenant_ref":"t","asset_id":"a1","links":[{"job_id":"*"}]}]}`,
+	} {
+		p := filepath.Join(tmp, name)
+		_ = os.WriteFile(p, []byte(body), 0o600)
+		if _, err := NewFileSavedQueryAssetStore(p); err == nil {
+			t.Fatalf("corrupt persisted snapshot %s must fail", name)
+		}
+	}
+	// 2. Store-level CAS, RegisterNewVersion & RecordSupersessionAtomic archived/immutability guards!
+	archCopy := aArch.Clone()
+	archCopy.Revision++
+	if err := fs.CompareAndSwap(ctx, aArch.Revision, archCopy); !errors.Is(err, errAssetArchived) {
+		t.Fatalf("CAS archived asset must fail errAssetArchived, got %v", err)
+	}
+	archNewVer := aArch.Clone()
+	archNewVer.Revision++
+	archNewVer.QueryVersion = "v99"
+	if err := fs.RegisterNewVersion(ctx, aArch.Revision, archNewVer); !errors.Is(err, errAssetArchived) {
+		t.Fatalf("RegisterNewVersion archived asset must fail errAssetArchived, got %v", err)
+	}
+	tamperV := aSup3.Clone()
+	tamperV.Revision++
+	tamperV.QueryVersion = "v2"
+	tamperV.AuthorRef = "attacker"
+	if err := fs.RegisterNewVersion(ctx, aSup3.Revision, tamperV); !errors.Is(err, ErrAssetStoreVersion) {
+		t.Fatalf("RegisterNewVersion changing AuthorRef must fail ErrAssetStoreVersion, got %v", err)
+	}
+	aSup4, _ := execSvc.CreateDraft(ctx, caller, CreateAssetRequest{TenantRef: "tenant-a", AssetID: "a-sup-4", AssetKind: AssetSavedSearch, QueryText: "f1=4", RequiredSourceIDs: []string{"s1"}})
+	if _, _, err := fs.RecordSupersessionAtomic(ctx, "tenant-a", aSup3.AssetID, aSup4.AssetID, func(o, n *SavedQueryAssetRecord) error {
+		o.QueryText = "tampered=1"
+		return nil
+	}); !errors.Is(err, ErrAssetStoreVersion) {
+		t.Fatalf("RecordSupersessionAtomic tampering QueryText must fail ErrAssetStoreVersion, got %v", err)
+	}
+	// 3. ValidateCompatibility unknown source & field states fail closed; Supersede rejects non-author newer; bindQueryParameters bad default & optional empty!
+	unkStateSvc := NewSavedQueryAssetService(fs, stubSchemaCatalog{sources: map[string]ResolvedSource{
+		"tenant-a/s1": {Exists: true, Allowed: true, TenantRef: "tenant-a", State: SourceState("bogus-state"), Fields: []ResolvedField{{Name: "f1", Allowed: true, State: FieldState("bogus-field")}}},
+	}}, stubSQAPolicy{allow: true}, nil).WithClock(func() time.Time { return now })
+	aUnk, _ := unkStateSvc.CreateDraft(ctx, caller, CreateAssetRequest{
+		TenantRef: "tenant-a", AssetID: "a-unk-state", AssetKind: AssetSavedSearch, QueryText: "f1=1",
+		RequiredSourceIDs: []string{"s1"}, RequiredFieldsBySource: map[string][]string{"s1": {"f1"}},
+	})
+	if vUnk, c := unkStateSvc.ValidateCompatibility(ctx, caller, "tenant-a", aUnk.AssetID, ""); c != ErrorNone || vUnk.ValidationState != ValidationIncompatible {
+		t.Fatalf("unknown source/field states must mark ValidationIncompatible: %#v code=%s", vUnk, c)
+	}
+	aOther, _ := execSvc.CreateDraft(ctx, otherCaller, CreateAssetRequest{TenantRef: "tenant-a", AssetID: "a-other-owned", AssetKind: AssetSavedSearch, QueryText: "f1=1", RequiredSourceIDs: []string{"s1"}})
+	if _, _, c := execSvc.Supersede(ctx, caller, "tenant-a", aSup3.AssetID, aOther.AssetID, "cross-author supersede", ""); c != ErrorReplacementAccessDenied {
+		t.Fatalf("Supersede into another author's asset must fail ErrorReplacementAccessDenied, got %s", c)
+	}
+	if _, c := bindQueryParameters("host={{h}}", []ParameterSpec{{Name: "h", DefaultValue: "a OR b"}}, nil); c != ErrorInvalidParameter {
+		t.Fatalf("unsafe DefaultValue in bindQueryParameters must fail, got %s", c)
+	}
+	if qOpt, c := bindQueryParameters("host=wkst-1 {{opt}}", []ParameterSpec{{Name: "opt", Required: false}}, nil); c != ErrorNone || qOpt != "host=wkst-1 " {
+		t.Fatalf("optional empty parameter binding failed: %q code=%s", qOpt, c)
+	}
+	if validParameterLiteral("") || validParameterLiteral("password="+"syntheticPass123") {
+		t.Fatal("validParameterLiteral must reject empty and secrets")
 	}
 }

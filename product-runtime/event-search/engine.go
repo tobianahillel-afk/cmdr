@@ -824,17 +824,28 @@ func (b *DeterministicQueryBackend) Execute(ctx context.Context, req BackendRequ
 	if ContainsRawSecret(req.QueryText) {
 		return BackendResult{}, ErrSecretMaterialDetected
 	}
-	predicates, err := parseDialectNeutralClauses(req.QueryText)
+	predExpr, err := parseDialectNeutralExpr(req.QueryText)
 	if err != nil {
 		return BackendResult{}, err
 	}
 
-	now := b.now().UTC()
-	completedSources := make([]string, 0, len(req.Sources))
-	failedSources := make([]SourceFailure, 0)
-	freshnessList := make([]SourceFreshness, 0, len(req.Sources))
-
+	// Deduplicate requested sources deterministically (P2-1) so repeated input sources
+	// never produce duplicate CompletedSources/SourceFreshness entries.
+	uniqueSources := make([]string, 0, len(req.Sources))
+	seenSources := make(map[string]bool, len(req.Sources))
 	for _, src := range req.Sources {
+		if !seenSources[src] {
+			seenSources[src] = true
+			uniqueSources = append(uniqueSources, src)
+		}
+	}
+
+	now := b.now().UTC()
+	completedSources := make([]string, 0, len(uniqueSources))
+	failedSources := make([]SourceFailure, 0)
+	freshnessList := make([]SourceFreshness, 0, len(uniqueSources))
+
+	for _, src := range uniqueSources {
 		if ctx.Err() != nil {
 			return BackendResult{}, ctx.Err()
 		}
@@ -876,7 +887,7 @@ func (b *DeterministicQueryBackend) Execute(ctx context.Context, req BackendRequ
 			if ctx.Err() != nil {
 				return BackendResult{}, ctx.Err()
 			}
-			if matchDialectNeutralClauses(rec, predicates) {
+			if matchDialectNeutralExpr(rec, predExpr) {
 				refs = append(refs, ResultReference{Source: rec.Source, Ref: rec.EventRef})
 			}
 		}
@@ -905,7 +916,7 @@ func (b *DeterministicQueryBackend) Execute(ctx context.Context, req BackendRequ
 			CorrelationID:    req.CorrelationID,
 			TimeStart:        req.TimeStart.UTC(),
 			TimeEnd:          req.TimeEnd.UTC(),
-			RequestedSources: append([]string(nil), req.Sources...),
+			RequestedSources: append([]string(nil), uniqueSources...),
 			CompletedSources: append([]string(nil), completedSources...),
 			FailedSources:    append([]SourceFailure(nil), failedSources...),
 			SourceFreshness:  freshnessList,
@@ -1247,25 +1258,37 @@ func PrepareCaseResultLink(
 	if job.State != JobCompleted && job.State != JobPartial {
 		return CaseResultLinkDraft{}, ErrIllegalTransition
 	}
-	refByID := make(map[string]ResultReference, len(job.ResultRefs))
+	refsByID := make(map[string][]ResultReference, len(job.ResultRefs))
 	for _, r := range job.ResultRefs {
-		refByID[r.Ref] = r
+		refsByID[r.Ref] = append(refsByID[r.Ref], r)
 	}
 	selected := make([]ResultReference, 0, len(req.SelectedEventRefs))
 	seen := make(map[string]bool, len(req.SelectedEventRefs))
+	seenPairs := make(map[string]bool, len(req.SelectedEventRefs))
 	for _, evID := range req.SelectedEventRefs {
 		if !validOpaqueReference(evID) || seen[evID] {
 			return CaseResultLinkDraft{}, ErrInvalidIdentity
 		}
-		ref, ok := refByID[evID]
-		if !ok {
+		candidates, ok := refsByID[evID]
+		if !ok || len(candidates) == 0 {
 			return CaseResultLinkDraft{}, ErrTelemetryEventNotFound
 		}
-		if !authSources[ref.Source] {
+		matchedAuthorized := false
+		for _, ref := range candidates {
+			if !authSources[ref.Source] {
+				continue
+			}
+			pairKey := ref.Source + "\x00" + ref.Ref
+			if !seenPairs[pairKey] {
+				seenPairs[pairKey] = true
+				selected = append(selected, ref)
+			}
+			matchedAuthorized = true
+		}
+		if !matchedAuthorized {
 			return CaseResultLinkDraft{}, ErrOperationUnauthorized
 		}
 		seen[evID] = true
-		selected = append(selected, ref)
 	}
 	sort.Slice(selected, func(i, j int) bool {
 		if selected[i].Source != selected[j].Source {
@@ -1307,30 +1330,63 @@ type simplePredicate struct {
 }
 
 // parseDialectNeutralClauses parses simple AND/OR separated predicates (e.g. "host=wkst-1 AND action=login")
-// strictly after ValidateQueryStructure passes.
-func parseDialectNeutralClauses(query string) ([][]simplePredicate, error) {
+type queryExprKind int
+
+const (
+	exprKindPred queryExprKind = iota
+	exprKindAnd
+	exprKindOr
+)
+
+type queryExpr struct {
+	kind     queryExprKind
+	children []queryExpr
+	pred     simplePredicate
+}
+
+// parseDialectNeutralExpr parses dialect-neutral boolean expressions recursively (P1-6):
+// OR -> AND -> parenthesized subexpression -> single predicate, strictly after ValidateQueryStructure passes.
+func parseDialectNeutralExpr(query string) (queryExpr, error) {
 	trimmed := strings.TrimSpace(query)
 	if !ValidateQueryStructure(trimmed) {
-		return nil, ErrInvalidPredicate
+		return queryExpr{}, ErrInvalidPredicate
 	}
-	orGroups := splitTopLevelKeyword(trimmed, "OR")
-	result := make([][]simplePredicate, 0, len(orGroups))
-	for _, og := range orGroups {
-		andParts := splitTopLevelKeyword(stripOuterParens(strings.TrimSpace(og)), "AND")
-		group := make([]simplePredicate, 0, len(andParts))
-		for _, rawTerm := range andParts {
-			term := stripOuterParens(strings.TrimSpace(rawTerm))
-			if term == "" {
-				return nil, ErrInvalidPredicate
+	return parseDialectNeutralExprInner(trimmed, 0)
+}
+
+func parseDialectNeutralExprInner(expr string, depth int) (queryExpr, error) {
+	if depth > 32 {
+		return queryExpr{}, ErrInvalidPredicate
+	}
+	s := stripOuterParens(strings.TrimSpace(expr))
+	if s == "" {
+		return queryExpr{}, ErrInvalidPredicate
+	}
+	orParts := splitTopLevelKeyword(s, "OR")
+	if len(orParts) > 1 {
+		children := make([]queryExpr, 0, len(orParts))
+		for _, part := range orParts {
+			child, err := parseDialectNeutralExprInner(part, depth+1)
+			if err != nil {
+				return queryExpr{}, err
 			}
-			group = append(group, parseSinglePredicate(term))
+			children = append(children, child)
 		}
-		if len(group) == 0 {
-			return nil, ErrInvalidPredicate
-		}
-		result = append(result, group)
+		return queryExpr{kind: exprKindOr, children: children}, nil
 	}
-	return result, nil
+	andParts := splitTopLevelKeyword(s, "AND")
+	if len(andParts) > 1 {
+		children := make([]queryExpr, 0, len(andParts))
+		for _, part := range andParts {
+			child, err := parseDialectNeutralExprInner(part, depth+1)
+			if err != nil {
+				return queryExpr{}, err
+			}
+			children = append(children, child)
+		}
+		return queryExpr{kind: exprKindAnd, children: children}, nil
+	}
+	return queryExpr{kind: exprKindPred, pred: parseSinglePredicate(s)}, nil
 }
 
 func parseSinglePredicate(term string) simplePredicate {
@@ -1346,20 +1402,25 @@ func parseSinglePredicate(term string) simplePredicate {
 	return simplePredicate{op: "text", value: unquoteSimple(term)}
 }
 
-func matchDialectNeutralClauses(rec TelemetryRecord, orGroups [][]simplePredicate) bool {
-	for _, group := range orGroups {
-		allMatch := true
-		for _, p := range group {
-			if !matchSinglePredicate(rec, p) {
-				allMatch = false
-				break
+func matchDialectNeutralExpr(rec TelemetryRecord, expr queryExpr) bool {
+	switch expr.kind {
+	case exprKindOr:
+		for _, child := range expr.children {
+			if matchDialectNeutralExpr(rec, child) {
+				return true
 			}
 		}
-		if allMatch {
-			return true
+		return false
+	case exprKindAnd:
+		for _, child := range expr.children {
+			if !matchDialectNeutralExpr(rec, child) {
+				return false
+			}
 		}
+		return len(expr.children) > 0
+	default:
+		return matchSinglePredicate(rec, expr.pred)
 	}
-	return false
 }
 
 func matchSinglePredicate(rec TelemetryRecord, p simplePredicate) bool {
@@ -1472,10 +1533,27 @@ func stripOuterParens(s string) string {
 	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
 		depth := 0
 		wraps := true
+		var quote byte
+		escaped := false
 		for i := 0; i < len(s)-1; i++ {
-			if s[i] == '(' {
+			c := s[i]
+			if quote != 0 {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '\'' || c == '"' {
+				quote = c
+				continue
+			}
+			if c == '(' {
 				depth++
-			} else if s[i] == ')' {
+			} else if c == ')' {
 				depth--
 				if depth == 0 {
 					wraps = false
@@ -1483,7 +1561,7 @@ func stripOuterParens(s string) string {
 				}
 			}
 		}
-		if !wraps {
+		if !wraps || quote != 0 {
 			break
 		}
 		s = strings.TrimSpace(s[1 : len(s)-1])
@@ -1519,7 +1597,19 @@ func indexOutsideQuotes(s, sub string) int {
 
 func unquoteSimple(s string) string {
 	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-		return s[1 : len(s)-1]
+		quote := s[0]
+		inner := s[1 : len(s)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) && (inner[i+1] == quote || inner[i+1] == '\\') {
+				i++
+				b.WriteByte(inner[i])
+				continue
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
 	}
 	return s
 }

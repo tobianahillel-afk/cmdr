@@ -150,7 +150,7 @@ func PrepareFieldCopy(p *Projection, req FieldCopyRequest) FieldCopyResult {
 	if p == nil || !validPivotProjectionIdentity(p) || !validOpaqueReference(req.Field) || !validOpaqueReference(req.ActorRef) || isWildcardScope(req.ActorRef) {
 		return reject(ErrorInvalidProposalRequest)
 	}
-	if p.State == StateSourceUnavailable || p.State == StateTombstone {
+	if !validEventState(p.State) || p.State == StateSourceUnavailable || p.State == StateTombstone {
 		return reject(ErrorInvalidEventState)
 	}
 	if !validAccessDecision(req.RawAccessDecision) {
@@ -393,7 +393,7 @@ func validateProposalPreconditions(
 	if p == nil || !validPivotProjectionIdentity(p) {
 		return ErrorInvalidProposalRequest
 	}
-	if p.State == StateSourceUnavailable || p.State == StateTombstone {
+	if !validEventState(p.State) || p.State == StateSourceUnavailable || p.State == StateTombstone {
 		return ErrorInvalidEventState
 	}
 	if !validOpaqueReference(req.ActorRef) || isWildcardScope(req.ActorRef) || !validOpaqueReference(req.CaseRef) || isWildcardScope(req.CaseRef) {

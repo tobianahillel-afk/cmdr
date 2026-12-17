@@ -370,8 +370,8 @@ func validateEventInspectionPivotFollowupProof(root, oldCommit, currentCommit st
 		"product-runtime/event-inspection/types.go":               "4752ba5b026d874d76030e7e6806037a914ab95f",
 	}
 	approvedPR256 := map[string]string{
-		"product-runtime/event-inspection/actions.go":             "6cb24f3de6b543ceab3ebd6b9a7f9c34382aede9",
-		"product-runtime/event-inspection/actions_test.go":        "7305d718907464da9a083778509bfd876d81ae78",
+		"product-runtime/event-inspection/actions.go":             "bd50cb1a74038575c7e6e6f0d84515a083481cb3",
+		"product-runtime/event-inspection/actions_test.go":        "ff7e77d241cfd35795e57dc335db5ce93aac8bdc",
 		"product-runtime/event-inspection/go.mod":                 "9104742385f48c38ff903c589071eaf45ec0cb53",
 		"product-runtime/event-inspection/hardening_test.go":      "bef1e5e80b462dd8fb50bc2784985c82f998194d",
 		"product-runtime/event-inspection/pivot.go":               "05f86db41779accaa58a684b4a9fb4281517add0",

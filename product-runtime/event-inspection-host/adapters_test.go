@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -240,4 +241,36 @@ func TestPhase3InspectionHostRealOwnerAdaptersAndEndToEndHTTP(t *testing.T) {
 	if redactFieldMap(nil, nil) != nil {
 		t.Fatal("nil redactFieldMap must return nil")
 	}
+
+	// L2 Round 1 Regression P2-3: expired SourceFreshness.ExpiresAt must report StatePartial,
+	// and GetSourceFreshness store errors must fail closed instead of defaulting to StateAvailable!
+	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
+		Available: true, Stale: false, CheckedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Minute),
+	})
+	telClocked := telRawAllow.WithClock(func() time.Time { return now })
+	gotExpired, err := telClocked.ReadAuthorizedInspectionEvent(ctx, sess, Request{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", EventRef: "ev-host-1", SourceHint: "src-edr",
+	})
+	if err != nil || !gotExpired.Allowed || gotExpired.Event.State != inspection.StatePartial {
+		t.Fatalf("P2-3 expired freshness must produce StatePartial: %#v err=%v", gotExpired, err)
+	}
+	errStore := &errFreshnessTelemetryStore{TelemetryEventStore: telStore, freshnessErr: errors.New("freshness backend down")}
+	telErrOwner, _ := NewTelemetryStoreOwner(errStore, stubTelemetryPolicy{
+		dec: TelemetryAccessDecision{Allowed: true, RawDecision: inspection.AccessAllow, RenderDecision: inspection.AccessAllow},
+	})
+	if gotFail, fErr := telErrOwner.ReadAuthorizedInspectionEvent(ctx, sess, Request{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", EventRef: "ev-host-1", SourceHint: "src-edr",
+	}); fErr == nil || gotFail.Allowed {
+		t.Fatalf("P2-3 GetSourceFreshness error must fail closed: %#v err=%v", gotFail, fErr)
+	}
+}
+
+type errFreshnessTelemetryStore struct {
+	eventsearch.TelemetryEventStore
+	freshnessErr error
+}
+
+func (s *errFreshnessTelemetryStore) GetSourceFreshness(context.Context, string, string, string) (eventsearch.SourceFreshness, bool, error) {
+	return eventsearch.SourceFreshness{}, false, s.freshnessErr
 }

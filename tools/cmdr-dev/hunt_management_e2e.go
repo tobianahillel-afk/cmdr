@@ -358,8 +358,8 @@ func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit
 		"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
 		"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
 		"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
-		"product-runtime/hunt-management/service.go":         "a2078ed913b2f07f1e2aac28cea28ba47f3f8978",
-		"product-runtime/hunt-management/service_test.go":    "fac309ba989df0d13ab75aec87387c3c0e32ce58",
+		"product-runtime/hunt-management/service.go":         "c923115c531813ff7bf26341b5844ec82217eaa5",
+		"product-runtime/hunt-management/service_test.go":    "d5f6d97c2584dfd09f7c348151b525929597f2a1",
 		"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
 	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", huntManagementRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.

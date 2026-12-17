@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -696,8 +697,64 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	if extractSafeFieldValue(TelemetryRecord{}, "missing_field") != "" {
 		t.Fatal("extractSafeFieldValue missing field should return empty")
 	}
-	if _, err := parseDialectNeutralClauses("a=1 AND ()"); !errors.Is(err, ErrInvalidPredicate) {
+	if _, err := parseDialectNeutralExpr("a=1 AND ()"); !errors.Is(err, ErrInvalidPredicate) {
 		t.Fatalf("empty parenthesized AND clause should fail ErrInvalidPredicate, got %v", err)
+	}
+
+	// L2 Round 1 Regressions: P1-6 (recursive parenthesized OR, quoted parens, unescaped quotes),
+	// P2-1 (duplicate req.Sources dedup), P2-2 (cross-source EventRef non-shadowing in PrepareCaseResultLink)!
+	_ = ft.PutEvent(ctx, TelemetryRecord{
+		EventRef: "ev-l2-or", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "s1",
+		OccurredAt: now.Add(-4 * time.Minute), IngestedAt: now,
+		SourceFields: map[string]string{"host": "wkst-02", "action": "login", "note": `a)b`, "quoted": `x"y`},
+	})
+	_ = ft.PutEvent(ctx, TelemetryRecord{
+		EventRef: "ev-l2-or2", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "s1",
+		OccurredAt: now.Add(-3 * time.Minute), IngestedAt: now,
+		SourceFields: map[string]string{"host": "wkst-03", "action": "logout"},
+	})
+	resNestedOr, err := bDef.Execute(ctx, BackendRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod",
+		Sources:   []string{"s1", "s1"}, // P2-1 duplicate source dedup!
+		TimeStart: now.Add(-time.Hour), TimeEnd: now.Add(time.Minute),
+		QueryText: `action=login AND (host=wkst-01 OR host=wkst-02)`,
+		RunID:     "run-l2-p1-6", QueryVersion: "v1", CorrelationID: "corr-l2-p1-6",
+	})
+	if err != nil || len(resNestedOr.CompletedSources) != 1 || len(resNestedOr.ResultRefs) != 1 || resNestedOr.ResultRefs[0].Ref != "ev-l2-or" {
+		t.Fatalf("P1-6/P2-1 nested parenthesized OR + source dedup failed: %#v err=%v", resNestedOr, err)
+	}
+	resQuotedParen, err := bDef.Execute(ctx, BackendRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Sources: []string{"s1"},
+		TimeStart: now.Add(-time.Hour), TimeEnd: now.Add(time.Minute),
+		QueryText: `(note="a)b") AND (quoted="x\"y")`,
+		RunID:     "run-l2-p1-6b", QueryVersion: "v1", CorrelationID: "corr-l2-p1-6b",
+	})
+	if err != nil || len(resQuotedParen.ResultRefs) != 1 || resQuotedParen.ResultRefs[0].Ref != "ev-l2-or" {
+		t.Fatalf("P1-6 quoted paren & escaped quote matching failed: %#v err=%v", resQuotedParen, err)
+	}
+	if _, err := parseDialectNeutralExpr(strings.Repeat("(b=1 OR ", 35) + "a=1" + strings.Repeat(")", 35)); !errors.Is(err, ErrInvalidPredicate) {
+		t.Fatalf("excessive paren depth should fail ErrInvalidPredicate, got %v", err)
+	}
+	// P2-2: same EventRef emitted by authorized s1 and unauthorized s2 must link s1 without unauthorized overwrite!
+	dupEvJob := SearchJob{
+		ID: "job-p2-2", RunID: "run-p2-2", State: JobQueued, Version: 1, CreatedAt: now, UpdatedAt: now,
+		Provenance: JobProvenance{TenantRef: "tenant-a", EnvironmentRef: "env-prod", TimeStart: now.Add(-time.Hour), TimeEnd: now, Sources: []string{"s1", "s2"}, QueryText: "k=v", CorrelationID: "c1", QueryVersion: "v1"},
+	}
+	_ = js.Create(ctx, dupEvJob)
+	dupEvJob.State = JobRunning
+	dupEvJob.Version = 2
+	_, _ = js.CompareAndSwap(ctx, 1, dupEvJob)
+	dupEvJob.State = JobCompleted
+	dupEvJob.Version = 3
+	dupEvJob.ResultRefs = []ResultReference{{Source: "s1", Ref: "ev-shared-id"}, {Source: "s2", Ref: "ev-shared-id"}}
+	_, _ = js.CompareAndSwap(ctx, 2, dupEvJob)
+	linkP22, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1",
+		Rationale: "P2-2 authorized source not shadowed by unauthorized source", SelectedEventRefs: []string{"ev-shared-id"}, JobID: "job-p2-2",
+	})
+	if err != nil || len(linkP22.SelectedResults) != 1 || linkP22.SelectedResults[0].Source != "s1" {
+		t.Fatalf("P2-2 cross-source EventRef collision failed: %#v err=%v", linkP22, err)
 	}
 	// QueryAuthorizedResults: job env mismatch, missing execution record, and oversized Limit / negative Offset clamping!
 	compJob := SearchJob{

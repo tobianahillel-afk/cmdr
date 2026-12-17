@@ -133,13 +133,15 @@ func TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion(t *testing.T
 	}
 	resolver := stubHuntRefResolver{
 		refs: map[string]ResolvedReference{
-			"hypothesis:hyp-1": {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1", ProvenanceRef: "prov-h1"},
-			"query:qry-1":      {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1", ProvenanceRef: "prov-q1"},
-			"case:case-99":     {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1"},
-			"hypothesis:hyp-b": {Exists: true, Allowed: true, TenantRef: "tenant-b", State: ReferenceAvailable},
+			"hypothesis:hyp-1":      {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1", ProvenanceRef: "prov-h1"},
+			"query:qry-1":           {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1", ProvenanceRef: "prov-q1"},
+			"query:qry-partial":     {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1"},
+			"query:qry-sqa-lateral": {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1"},
+			"case:case-99":          {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable, Version: "v1"},
+			"hypothesis:hyp-b":      {Exists: true, Allowed: true, TenantRef: "tenant-b", State: ReferenceAvailable},
 		},
 	}
-	svc := NewHuntService(huntStore, stubHuntPolicy{allow: true}, resolver, coord, jobStore, sqaSvc).WithClock(func() time.Time { return now })
+	svc := NewHuntService(huntStore, stubHuntPolicy{allow: true}, resolver, coord, jobStore, sqaSvc).WithClock(func() time.Time { return now }).WithExecutionStore(backend.ExecutionStore())
 	unwiredSvc := NewHuntService(huntStore, nil, resolver, coord, jobStore, sqaSvc)
 
 	tStart := now.Add(-1 * time.Hour).Format(time.RFC3339)
@@ -203,6 +205,7 @@ func TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion(t *testing.T
 	if code != ErrorNone || partJob.State != eventsearch.JobPartial {
 		t.Fatalf("LaunchSearch partial failed: job=%#v code=%s", partJob, code)
 	}
+	resolver.refs["search-job:"+partJob.ID] = ResolvedReference{Exists: true, Allowed: true, TenantRef: "tenant-a", EnvironmentRef: "env-prod", QueryRef: "qry-partial", State: ReferencePartial}
 
 	// 5. CAP-INV-005 §32 CRITICAL RULE: attempting HuntStateCompleted when partial/degraded sources exist MUST FAIL with ErrorInconclusiveRequired!
 	if _, cCode := svc.TransitionState(ctx, hunter, TransitionHuntRequest{
@@ -211,33 +214,49 @@ func TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion(t *testing.T
 	}); cCode != ErrorInconclusiveRequired {
 		t.Fatalf("completed closure with partial sources MUST fail ErrorInconclusiveRequired, got %s", cCode)
 	}
-	// Closing as HuntStateInconclusive succeeds explicitly with Limitations & AutoConfirmedFinding=false!
+	// Closing as HuntStateInconclusive succeeds explicitly, preserving BOTH system & analyst Limitations (P1-8)!
 	h1, code = svc.TransitionState(ctx, hunter, TransitionHuntRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: h1.HuntID, ExpectedRevision: h1.Revision,
 		TargetState: HuntStateInconclusive, Conclusion: "EDR hit observed but cloud telemetry unavailable",
 		Limitations: []string{"src-cloud offline during hunt window"},
 	})
-	if code != ErrorNone || h1.State != HuntStateInconclusive || h1.AutoConfirmedFinding || h1.ClosedAt.IsZero() {
-		t.Fatalf("inconclusive closure failed: %#v code=%s", h1, code)
+	if code != ErrorNone || h1.State != HuntStateInconclusive || h1.AutoConfirmedFinding || h1.ClosedAt.IsZero() || len(h1.Limitations) != 2 {
+		t.Fatalf("inconclusive closure must preserve system + analyst limitations: %#v code=%s", h1, code)
 	}
 
-	// 6. Selective Case Promotion Package (verifies selected events belong to selected SearchJob; never mutates Hunt into Case)!
+	// 6. Selective Case Promotion Package (live owner re-auth + AuthorizedSources check, P1-7; never mutates Hunt into Case)!
 	promo, code := svc.PrepareCasePromotion(ctx, hunter, PrepareCasePromotionRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: h1.HuntID,
 		SelectedRefIDs:    []string{partJob.ID, "hyp-1"},
 		SelectedEventRefs: []string{"ev-hunt-1"},
+		AuthorizedSources: []string{"src-edr"},
 		Summary:           "Promote confirmed lateral EDR hit and hypothesis for Case triage",
 	})
 	if code != ErrorNone || promo.SourceHuntID != h1.HuntID || promo.ReturnContext != "/investigate/hunts/"+h1.HuntID ||
 		promo.HuntMutatedIntoCase || promo.AutoConfirmedFinding || len(promo.SelectedEventRefs) != 1 {
 		t.Fatalf("PrepareCasePromotion failed: %#v code=%s", promo, code)
 	}
-	// Unlinked event promotion rejected!
+	// Unlinked event promotion & unauthorized source promotion rejected (P1-7)!
 	if _, badCode := svc.PrepareCasePromotion(ctx, hunter, PrepareCasePromotionRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: h1.HuntID,
-		SelectedRefIDs: []string{partJob.ID}, SelectedEventRefs: []string{"ev-forged-999"}, Summary: "bad",
+		SelectedRefIDs: []string{partJob.ID}, SelectedEventRefs: []string{"ev-forged-999"}, AuthorizedSources: []string{"src-edr"}, Summary: "bad",
 	}); badCode != ErrorInvalidPromotionSelect {
 		t.Fatalf("forged event promotion must fail ErrorInvalidPromotionSelect, got %s", badCode)
+	}
+	if _, unauthSrcCode := svc.PrepareCasePromotion(ctx, hunter, PrepareCasePromotionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: h1.HuntID,
+		SelectedRefIDs: []string{partJob.ID}, SelectedEventRefs: []string{"ev-hunt-1"}, AuthorizedSources: []string{"src-other"}, Summary: "bad",
+	}); unauthSrcCode != ErrorInvalidPromotionSelect {
+		t.Fatalf("P1-7 unauthorized source event promotion must fail, got %s", unauthSrcCode)
+	}
+	// Caller with only CaseCreate (no SearchJobRead/TelemetryRead) cannot promote SearchJob/events (P1-7)!
+	caseOnlyCaller := hunter
+	caseOnlyCaller.Permissions = []string{PermissionCaseCreate}
+	if _, permCode := svc.PrepareCasePromotion(ctx, caseOnlyCaller, PrepareCasePromotionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: h1.HuntID,
+		SelectedRefIDs: []string{partJob.ID}, SelectedEventRefs: []string{"ev-hunt-1"}, AuthorizedSources: []string{"src-edr"}, Summary: "no-read",
+	}); permCode != ErrorHuntPermissionDenied {
+		t.Fatalf("P1-7 promoting SearchJob without read perms must fail ErrorHuntPermissionDenied, got %s", permCode)
 	}
 
 	// 7. Archive -> strictly read-only -> ReuseFromArchive creates new draft with DerivedFromHuntID while archive stays immutable!
@@ -271,6 +290,7 @@ func TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion(t *testing.T
 	if code != ErrorNone || fullJob.State != eventsearch.JobCompleted {
 		t.Fatalf("LaunchSearch via SavedQueryAsset failed: job=%#v code=%s", fullJob, code)
 	}
+	resolver.refs["search-job:"+fullJob.ID] = ResolvedReference{Exists: true, Allowed: true, TenantRef: "tenant-a", EnvironmentRef: "env-prod", QueryRef: "qry-sqa-lateral", State: ReferenceAvailable}
 	reused, code = svc.TransitionState(ctx, hunter, TransitionHuntRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: reused.HuntID, ExpectedRevision: reused.Revision,
 		TargetState: HuntStateCompleted, Conclusion: "All scoped EDR sources verified cleanly",
@@ -283,9 +303,10 @@ func TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion(t *testing.T
 	if _, code := svc.Get(ctx, devHunter, "tenant-a", "env-prod", h1.HuntID); code != ErrorUnauthorizedEnvironment {
 		t.Fatalf("env-dev caller must not access env-prod hunt: %s", code)
 	}
+	delete(resolver.refs, "search-job:"+partJob.ID)
 	proj := svc.ProjectAuthoritative(ctx, hunter, "tenant-a", "env-prod", h1.HuntID, "corr-proj")
 	if proj.Allowed {
-		// Expected fail-closed because partJob is not registered in stubRefResolver (proving live owner check runs!).
+		// Expected fail-closed once partJob is unregistered in stubRefResolver (proving live owner check runs!).
 		t.Fatalf("expected live owner check to fail for unregistered ref: %#v", proj)
 	}
 	reopened, err := NewFileHuntStore(huntPath)
@@ -739,5 +760,80 @@ func TestPhase3HuntManagementNegativeAndStoreCoverage(t *testing.T) {
 	}
 	if err := fs.CompareAndSwap(ctx, 1, nil); !errors.Is(err, ErrHuntStoreInvalid) {
 		t.Fatal("CAS nil record must fail invalid")
+	}
+
+	// L2 Round 1 Regressions: P1-7 (live revocation blocks PrepareCasePromotion, Kind/ID collision disambiguation via SelectedRefs),
+	// P1-8 (stale source downgrades JobCompleted to ReferenceStale & forces ErrorInconclusiveRequired; declared req.Limitations blocks Completed),
+	// P2-4 (validateHuntRecord requires valid OwnerRef, CAS rejects env/CreatedAt/AuditTrail tampering)!
+	staleTelStore := eventsearch.NewInMemoryTelemetryEventStore()
+	_ = staleTelStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-stale",
+		Available: true, Stale: true, CheckedAt: now,
+	})
+	staleExecStore := eventsearch.NewInMemoryQueryExecutionStore()
+	staleBackend, _ := eventsearch.NewDeterministicQueryBackend(staleTelStore, staleExecStore)
+	staleBackend.WithClock(func() time.Time { return now })
+	staleOrch, _ := eventsearch.NewAuthorizedOrchestrator(staleBackend, stubHuntOpAuth{})
+	staleJobStore := eventsearch.NewInMemorySearchJobStore()
+	staleCoord, _ := eventsearch.NewSearchJobCoordinator(staleOrch, staleJobStore)
+	dynResolver := stubHuntRefResolver{refs: map[string]ResolvedReference{
+		"query:shared-id":      {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable},
+		"hypothesis:shared-id": {Exists: true, Allowed: true, TenantRef: "tenant-a", State: ReferenceAvailable},
+	}}
+	l2Svc := NewHuntService(NewInMemoryHuntStore(), stubHuntPolicy{allow: true}, dynResolver, staleCoord, staleJobStore, nil).
+		WithClock(func() time.Time { return now }).
+		WithExecutionStore(staleExecStore)
+	hStale, _ := l2Svc.CreateDraft(ctx, searchCaller, CreateHuntRequest{TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: "h-stale-l2", Question: "Q", Scope: "S", TimeStart: tStart, TimeEnd: tEnd})
+	hStale, _ = l2Svc.TransitionState(ctx, searchCaller, TransitionHuntRequest{TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: hStale.HuntID, ExpectedRevision: hStale.Revision, TargetState: HuntStateActive})
+	hStale, staleJob, c := l2Svc.LaunchSearch(ctx, searchCaller, LaunchHuntSearchRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: hStale.HuntID, ExpectedRevision: hStale.Revision,
+		QueryRef: "shared-id", QueryVersion: "v1", QueryText: "host=wkst-1", Sources: []string{"src-stale"}, AuthorizedSources: []string{"src-stale"},
+	})
+	if c != ErrorNone || staleJob.State != eventsearch.JobCompleted || len(hStale.Limitations) == 0 {
+		t.Fatalf("P1-8 stale source must record stale limitation even on JobCompleted: %#v job=%#v code=%s", hStale, staleJob, c)
+	}
+	dynResolver.refs["search-job:"+staleJob.ID] = ResolvedReference{Exists: true, Allowed: true, TenantRef: "tenant-a", EnvironmentRef: "env-prod", QueryRef: "shared-id", State: ReferenceStale}
+	if _, c := l2Svc.TransitionState(ctx, searchCaller, TransitionHuntRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: hStale.HuntID, ExpectedRevision: hStale.Revision,
+		TargetState: HuntStateCompleted, Conclusion: "claiming complete on stale source",
+	}); c != ErrorInconclusiveRequired {
+		t.Fatalf("P1-8 Completed on stale source must fail ErrorInconclusiveRequired, got %s", c)
+	}
+	// P1-7: attach Hypothesis with same ID "shared-id" -> SelectedRefIDs must fail closed on ambiguity; SelectedRefs disambiguates!
+	hStale, c = l2Svc.LinkReference(ctx, searchCaller, "tenant-a", "env-prod", hStale.HuntID, hStale.Revision, Reference{Kind: ReferenceHypothesis, ID: "shared-id"}, "")
+	if c != ErrorNone {
+		t.Fatalf("link hypothesis shared-id failed: %s", c)
+	}
+	if _, c := l2Svc.PrepareCasePromotion(ctx, searchCaller, PrepareCasePromotionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: hStale.HuntID,
+		SelectedRefIDs: []string{"shared-id"}, Summary: "ambiguous",
+	}); c != ErrorInvalidPromotionSelect {
+		t.Fatalf("P1-7 ambiguous SelectedRefIDs across kinds must fail closed, got %s", c)
+	}
+	if pkg, c := l2Svc.PrepareCasePromotion(ctx, searchCaller, PrepareCasePromotionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: hStale.HuntID,
+		SelectedRefs: []ReferenceSelector{{Kind: ReferenceHypothesis, ID: "shared-id"}}, Summary: "disambiguated",
+	}); c != ErrorNone || len(pkg.SelectedReferences) != 1 || pkg.SelectedReferences[0].Kind != ReferenceHypothesis {
+		t.Fatalf("P1-7 SelectedRefs disambiguation failed: %#v code=%s", pkg, c)
+	}
+	// P1-7: revoking hypothesis access blocks PrepareCasePromotion!
+	dynResolver.refs["hypothesis:shared-id"] = ResolvedReference{Exists: true, Allowed: false, TenantRef: "tenant-a", State: ReferenceAvailable}
+	if _, c := l2Svc.PrepareCasePromotion(ctx, searchCaller, PrepareCasePromotionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", HuntID: hStale.HuntID,
+		SelectedRefs: []ReferenceSelector{{Kind: ReferenceHypothesis, ID: "shared-id"}}, Summary: "revoked",
+	}); c != ErrorReferenceAccessDenied {
+		t.Fatalf("P1-7 revoked ref must block PrepareCasePromotion, got %s", c)
+	}
+	// P2-4: validateHuntRecord rejects missing OwnerRef & CAS rejects EnvironmentRef/AuditTrail tampering!
+	noOwnerH := validH.Clone()
+	noOwnerH.OwnerRef = ""
+	if err := validateHuntRecord(noOwnerH); err == nil {
+		t.Fatal("P2-4 empty OwnerRef must fail validateHuntRecord")
+	}
+	tamperH := validH.Clone()
+	tamperH.Revision = 2
+	tamperH.EnvironmentRef = "env-other"
+	if err := fs.CompareAndSwap(ctx, 1, tamperH); !errors.Is(err, ErrHuntStoreInvalid) {
+		t.Fatalf("P2-4 CAS env mutation must fail invalid, got %v", err)
 	}
 }

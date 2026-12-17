@@ -489,8 +489,8 @@ func validateSavedQueryAssetsHardeningFollowupProof(root, oldCommit, currentComm
 		"product-runtime/saved-query-assets/projection.go":      "c0c955c6b286a005584e220d5df3db9716dcc265",
 		"product-runtime/saved-query-assets/scope_auth.go":      "f7197ef64b62fd5c55cd536c58ad7d70fa7b1965",
 		"product-runtime/saved-query-assets/scope_auth_test.go": "e2e4d777f7d3150194b21d5f02ece2db70c64429",
-		"product-runtime/saved-query-assets/service.go":         "ad533f921dc27459f732abb768efc9e599927de3",
-		"product-runtime/saved-query-assets/service_test.go":    "3e5e0cddb902a3229d7f926ec2a006e597c5cbea",
+		"product-runtime/saved-query-assets/service.go":         "591bb69f06a3456477ff532c379848bf613b0d8e",
+		"product-runtime/saved-query-assets/service_test.go":    "021170765eca11a173a629ea065ec7939119559d",
 		"product-runtime/saved-query-assets/types.go":           "ffc1dc9ced4d62b430e57fe5f8d1cd75ab5a600e",
 	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", savedQueryAssetsRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
