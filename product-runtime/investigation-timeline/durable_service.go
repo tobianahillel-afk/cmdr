@@ -1,6 +1,7 @@
 package investigationtimeline
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -163,23 +165,36 @@ func NewFileTimelineEntryStore(path string) (*FileTimelineEntryStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !exists || len(strings.TrimSpace(string(raw))) == 0 {
+	if !exists {
 		return s, nil
 	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, fmt.Errorf("%w: empty or truncated snapshot file", ErrTimelineStoreInvalid)
+	}
 	var snap timelineStoreSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
 		return nil, fmt.Errorf("%w: decode: %v", ErrTimelineStoreInvalid, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: trailing snapshot data", ErrTimelineStoreInvalid)
 	}
 	if snap.SchemaVersion != 1 {
 		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrTimelineStoreInvalid, snap.SchemaVersion)
 	}
 	for _, rec := range snap.Entries {
-		if invalidScope(rec.Entry.Tenant) || invalidScope(rec.Entry.ID) || invalidScope(rec.CaseID) ||
-			invalidScope(rec.EnvironmentRef) || !validTimelineEntryBeforeSourceLookup(rec.Entry) ||
+		k := timelineStoreKey{rec.Entry.Tenant, rec.Entry.ID}
+		if !tlValidStrictID(rec.Entry.Tenant) || !tlValidStrictID(rec.Entry.ID) || !tlValidStrictID(rec.CaseID) ||
+			!tlValidStrictID(rec.EnvironmentRef) || !validTimelineEntryBeforeSourceLookup(rec.Entry) ||
 			rec.Revision == 0 || rec.AutoPromotedToEvidence {
 			return nil, fmt.Errorf("%w: invalid persisted timeline entry", ErrTimelineStoreInvalid)
 		}
-		s.entries[timelineStoreKey{rec.Entry.Tenant, rec.Entry.ID}] = cloneStoredEntry(rec)
+		if _, dup := s.entries[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate timeline entry id", ErrTimelineStoreInvalid)
+		}
+		s.entries[k] = cloneStoredEntry(rec)
 	}
 	return s, nil
 }
@@ -269,37 +284,43 @@ type CreateTimelineEntryRequest struct {
 	Rationale          string
 }
 
+func (s *TimelineMutationService) authorizeLinkedSource(ctx context.Context, principal PrincipalIdentity, caseID, sourceRef string) error {
+	caseDec, err := s.cases.AuthorizeCaseRead(ctx, principal, caseID)
+	if err != nil || caseDec != "allow" {
+		return ErrTimelineUnauthorized
+	}
+	srcIdent, err := s.sources.ResolveSourceIdentity(ctx, principal.TenantRef, principal.EnvironmentRef, caseID, sourceRef)
+	if err != nil || srcIdent.Reference != sourceRef || srcIdent.Tenant != principal.TenantRef ||
+		srcIdent.Environment != principal.EnvironmentRef || srcIdent.CaseID != caseID {
+		return ErrTimelineUnauthorized
+	}
+	srcPerm, supported := canonicalSourceReadPermission(srcIdent.Kind)
+	if !supported {
+		return ErrTimelineInvalidInput
+	}
+	srcDec, err := s.sources.AuthorizeSourceRead(ctx, principal, srcIdent, srcPerm)
+	if err != nil || srcDec != "allow" {
+		return ErrTimelineUnauthorized
+	}
+	return nil
+}
+
 func (s *TimelineMutationService) CreateEntry(ctx context.Context, principal PrincipalIdentity, req CreateTimelineEntryRequest) (StoredTimelineEntry, error) {
 	if req.Kind == "decision" || req.Kind == "response" {
 		return StoredTimelineEntry{}, fmt.Errorf("%w: decision/response entries are owned by Govern/Command, not Investigate Timeline", ErrTimelineInvariant)
 	}
 	if (req.Kind != "observed" && req.Kind != "inferred" && req.Kind != "user-action") ||
-		invalidScope(req.CaseID) || invalidScope(req.SourceRef) ||
+		!tlValidStrictID(req.CaseID) || !tlValidStrictID(req.SourceRef) ||
 		!tlValidText(req.Provenance, 300) || !tlValidOptionalText(req.Description, 1000) ||
 		!tlValidText(req.Rationale, 500) || req.ClockUncertaintyMS < 0 ||
-		!utf8.ValidString(req.SourceTime) || !utf8.ValidString(req.Timezone) ||
-		tlContainsSecret(req.SourceTime) || tlContainsSecret(req.Timezone) {
+		!tlValidTimeField(req.SourceTime) || !tlValidTimeField(req.Timezone) {
 		return StoredTimelineEntry{}, ErrTimelineInvalidInput
 	}
 	if err := authorizeTimelineMutation(ctx, s.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.create", req.CaseID); err != nil {
 		return StoredTimelineEntry{}, err
 	}
-	caseDec, err := s.cases.AuthorizeCaseRead(ctx, principal, req.CaseID)
-	if err != nil || caseDec != "allow" {
-		return StoredTimelineEntry{}, ErrTimelineUnauthorized
-	}
-	srcIdent, err := s.sources.ResolveSourceIdentity(ctx, principal.TenantRef, principal.EnvironmentRef, req.CaseID, req.SourceRef)
-	if err != nil || srcIdent.Reference != req.SourceRef || srcIdent.Tenant != principal.TenantRef ||
-		srcIdent.Environment != principal.EnvironmentRef || srcIdent.CaseID != req.CaseID {
-		return StoredTimelineEntry{}, ErrTimelineUnauthorized
-	}
-	srcPerm, supported := canonicalSourceReadPermission(srcIdent.Kind)
-	if !supported {
-		return StoredTimelineEntry{}, ErrTimelineInvalidInput
-	}
-	srcDec, err := s.sources.AuthorizeSourceRead(ctx, principal, srcIdent, srcPerm)
-	if err != nil || srcDec != "allow" {
-		return StoredTimelineEntry{}, ErrTimelineUnauthorized
+	if err := s.authorizeLinkedSource(ctx, principal, req.CaseID, req.SourceRef); err != nil {
+		return StoredTimelineEntry{}, err
 	}
 	now := s.now()
 	id := newTimelineID("tle")
@@ -357,15 +378,23 @@ type CorrectTimelineEntryRequest struct {
 	Reason             string
 }
 
-// CorrectEntry creates a non-destructive superseding version with monotonic Version, retaining the predecessor intact
-// and forbidding silent promotion of "inferred" -> "observed".
+// CorrectEntry creates a non-destructive superseding version with monotonic Version, retaining the predecessor intact,
+// re-authorizing Case & linked source outside the store lock, and forbidding silent promotion to "observed" (P1-2).
 func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal PrincipalIdentity, req CorrectTimelineEntryRequest) (StoredTimelineEntry, error) {
-	if invalidScope(req.PredecessorID) || !tlValidText(req.Reason, 500) ||
+	if !tlValidStrictID(req.PredecessorID) || !tlValidText(req.Reason, 500) ||
 		!tlValidText(req.Provenance, 300) || !tlValidOptionalText(req.Description, 1000) ||
+		!tlValidTimeField(req.SourceTime) || !tlValidTimeField(req.Timezone) ||
 		req.ClockUncertaintyMS < 0 {
 		return StoredTimelineEntry{}, ErrTimelineInvalidInput
 	}
 	if err := authorizeTimelineMutation(ctx, s.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.correct", req.PredecessorID); err != nil {
+		return StoredTimelineEntry{}, err
+	}
+	snap, ok := s.store.Get(principal.TenantRef, req.PredecessorID)
+	if !ok || snap.EnvironmentRef != principal.EnvironmentRef {
+		return StoredTimelineEntry{}, ErrTimelineNotFound
+	}
+	if err := s.authorizeLinkedSource(ctx, principal, snap.CaseID, snap.Entry.SourceRef); err != nil {
 		return StoredTimelineEntry{}, err
 	}
 	oldKey := timelineStoreKey{principal.TenantRef, req.PredecessorID}
@@ -375,19 +404,15 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 	if !ok || orig.EnvironmentRef != principal.EnvironmentRef {
 		return StoredTimelineEntry{}, ErrTimelineNotFound
 	}
-	if orig.SupersededByID != "" {
+	if orig.SupersededByID != "" || orig.Revision != snap.Revision {
 		return StoredTimelineEntry{}, ErrTimelineConflict
-	}
-	caseDec, err := s.cases.AuthorizeCaseRead(ctx, principal, orig.CaseID)
-	if err != nil || caseDec != "allow" {
-		return StoredTimelineEntry{}, ErrTimelineUnauthorized
 	}
 	kind := req.Kind
 	if kind == "" {
 		kind = orig.Entry.Kind
 	}
-	if kind == "decision" || kind == "response" || (orig.Entry.Kind == "inferred" && kind == "observed") {
-		return StoredTimelineEntry{}, fmt.Errorf("%w: cannot promote inferred entry to observed or forge decision/response", ErrTimelineInvariant)
+	if kind == "decision" || kind == "response" || (orig.Entry.Kind != "observed" && kind == "observed") {
+		return StoredTimelineEntry{}, fmt.Errorf("%w: cannot promote non-observed entry to observed or forge decision/response", ErrTimelineInvariant)
 	}
 	if kind != "observed" && kind != "inferred" && kind != "user-action" {
 		return StoredTimelineEntry{}, ErrTimelineInvalidInput
@@ -448,12 +473,20 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 	return cloneStoredEntry(newer), nil
 }
 
-// DisputeEntry attaches a non-destructive dispute record while preserving the original entry unchanged.
+// DisputeEntry attaches a non-destructive dispute record while preserving the original entry unchanged
+// and re-authorizing Case & linked source outside the store lock (P1-2).
 func (s *TimelineMutationService) DisputeEntry(ctx context.Context, principal PrincipalIdentity, entryID, reason string) (StoredTimelineEntry, error) {
-	if invalidScope(entryID) || !tlValidText(reason, 500) {
+	if !tlValidStrictID(entryID) || !tlValidText(reason, 500) {
 		return StoredTimelineEntry{}, ErrTimelineInvalidInput
 	}
 	if err := authorizeTimelineMutation(ctx, s.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.dispute", entryID); err != nil {
+		return StoredTimelineEntry{}, err
+	}
+	snap, ok := s.store.Get(principal.TenantRef, entryID)
+	if !ok || snap.EnvironmentRef != principal.EnvironmentRef {
+		return StoredTimelineEntry{}, ErrTimelineNotFound
+	}
+	if err := s.authorizeLinkedSource(ctx, principal, snap.CaseID, snap.Entry.SourceRef); err != nil {
 		return StoredTimelineEntry{}, err
 	}
 	k := timelineStoreKey{principal.TenantRef, entryID}
@@ -463,9 +496,8 @@ func (s *TimelineMutationService) DisputeEntry(ctx context.Context, principal Pr
 	if !ok || orig.EnvironmentRef != principal.EnvironmentRef {
 		return StoredTimelineEntry{}, ErrTimelineNotFound
 	}
-	caseDec, err := s.cases.AuthorizeCaseRead(ctx, principal, orig.CaseID)
-	if err != nil || caseDec != "allow" {
-		return StoredTimelineEntry{}, ErrTimelineUnauthorized
+	if orig.Revision != snap.Revision {
+		return StoredTimelineEntry{}, ErrTimelineConflict
 	}
 	now := s.now()
 	updated := cloneStoredEntry(orig)
@@ -664,7 +696,7 @@ func (s *TimelineMutationService) projectAuthorizedForPrincipal(ctx context.Cont
 	if err := validateTimelinePrincipal(ctx, principal, timelineReadPermission); err != nil {
 		return Result{}, err
 	}
-	if invalidScope(caseID) {
+	if !tlValidStrictID(caseID) {
 		return Result{}, ErrTimelineInvalidInput
 	}
 	prov, err := NewCanonicalTimelineProvider(func(*http.Request) (PrincipalIdentity, error) {
@@ -735,7 +767,7 @@ func (p *CanonicalTimelineProvider) CheckAccess(ctx context.Context, req AccessR
 	}
 	switch req.Resource {
 	case "case":
-		if req.Permission != caseReadPermission {
+		if req.Permission != caseReadPermission || req.ObjectID != req.CaseID {
 			return "deny", nil
 		}
 		return p.cases.AuthorizeCaseRead(ctx, principal, req.CaseID)
@@ -763,7 +795,7 @@ func (p *CanonicalTimelineProvider) CheckAccess(ctx context.Context, req AccessR
 
 func (p *CanonicalTimelineProvider) ListCandidateCaseIDs(ctx context.Context, scope Scope) ([]string, error) {
 	principal, ok := ctx.Value(canonicalPrincipalCtxKey{}).(PrincipalIdentity)
-	if !ok || scope.Tenant != principal.TenantRef || scope.Environment != principal.EnvironmentRef {
+	if !ok || validateTimelinePrincipal(ctx, principal, "") != nil || scope.Tenant != principal.TenantRef || scope.Environment != principal.EnvironmentRef {
 		return nil, ErrTimelineUnauthorized
 	}
 	return p.cases.ListCasesForScope(ctx, scope.Tenant, scope.Environment)
@@ -771,7 +803,10 @@ func (p *CanonicalTimelineProvider) ListCandidateCaseIDs(ctx context.Context, sc
 
 func (p *CanonicalTimelineProvider) ListCaseEntryIDs(ctx context.Context, req AccessRequest) ([]string, error) {
 	principal, ok := ctx.Value(canonicalPrincipalCtxKey{}).(PrincipalIdentity)
-	if !ok || req.Tenant != principal.TenantRef || req.Environment != principal.EnvironmentRef {
+	if !ok || validateTimelinePrincipal(ctx, principal, timelineReadPermission) != nil || req.Tenant != principal.TenantRef || req.Environment != principal.EnvironmentRef {
+		return nil, ErrTimelineUnauthorized
+	}
+	if dec, err := p.cases.AuthorizeCaseRead(ctx, principal, req.CaseID); err != nil || dec != "allow" {
 		return nil, ErrTimelineUnauthorized
 	}
 	entries := p.store.ListCaseEntries(req.Tenant, req.Environment, req.CaseID)
@@ -784,7 +819,10 @@ func (p *CanonicalTimelineProvider) ListCaseEntryIDs(ctx context.Context, req Ac
 
 func (p *CanonicalTimelineProvider) ResolveEntry(ctx context.Context, req AccessRequest) (Entry, error) {
 	principal, ok := ctx.Value(canonicalPrincipalCtxKey{}).(PrincipalIdentity)
-	if !ok || req.Tenant != principal.TenantRef || req.Environment != principal.EnvironmentRef {
+	if !ok || validateTimelinePrincipal(ctx, principal, timelineReadPermission) != nil || req.Tenant != principal.TenantRef || req.Environment != principal.EnvironmentRef {
+		return Entry{}, ErrTimelineUnauthorized
+	}
+	if dec, err := p.cases.AuthorizeCaseRead(ctx, principal, req.CaseID); err != nil || dec != "allow" {
 		return Entry{}, ErrTimelineUnauthorized
 	}
 	rec, exists := p.store.Get(req.Tenant, req.ObjectID)
@@ -796,10 +834,43 @@ func (p *CanonicalTimelineProvider) ResolveEntry(ctx context.Context, req Access
 
 func (p *CanonicalTimelineProvider) ResolveSource(ctx context.Context, req AccessRequest) (SourceOwnerIdentity, error) {
 	principal, ok := ctx.Value(canonicalPrincipalCtxKey{}).(PrincipalIdentity)
-	if !ok || req.Tenant != principal.TenantRef || req.Environment != principal.EnvironmentRef {
+	if !ok || validateTimelinePrincipal(ctx, principal, timelineReadPermission) != nil || req.Tenant != principal.TenantRef || req.Environment != principal.EnvironmentRef {
+		return SourceOwnerIdentity{}, ErrTimelineUnauthorized
+	}
+	if dec, err := p.cases.AuthorizeCaseRead(ctx, principal, req.CaseID); err != nil || dec != "allow" {
 		return SourceOwnerIdentity{}, ErrTimelineUnauthorized
 	}
 	return p.sources.ResolveSourceIdentity(ctx, req.Tenant, req.Environment, req.CaseID, req.ObjectID)
+}
+
+func tlValidStrictID(v string) bool {
+	if len(v) == 0 || len(v) > 128 || invalidScope(v) {
+		return false
+	}
+	trimmed := strings.TrimSpace(v)
+	if trimmed != v || trimmed == "%" || strings.EqualFold(trimmed, "all") ||
+		strings.ContainsAny(v, "*%") {
+		return false
+	}
+	for _, r := range v {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func tlHasUnsafeRunes(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) || (unicode.IsControl(r) && r != '\n' && r != '\t') {
+			return true
+		}
+	}
+	return false
+}
+
+func tlValidTimeField(s string) bool {
+	return len(s) > 0 && len(s) <= 64 && utf8.ValidString(s) && !tlHasUnsafeRunes(s) && !tlContainsSecret(s)
 }
 
 func validateTimelinePrincipal(ctx context.Context, p PrincipalIdentity, requiredPerm string) error {
@@ -809,8 +880,11 @@ func validateTimelinePrincipal(ctx context.Context, p PrincipalIdentity, require
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if invalidScope(p.ActorRef) || invalidScope(p.TenantRef) || invalidScope(p.EnvironmentRef) {
+	if !tlValidStrictID(p.ActorRef) || !tlValidStrictID(p.TenantRef) || !tlValidStrictID(p.EnvironmentRef) {
 		return ErrTimelineUnauthorized
+	}
+	if p.CorrelationID != "" && (!tlValidStrictID(p.CorrelationID) || tlContainsSecret(p.CorrelationID)) {
+		return ErrTimelineInvalidInput
 	}
 	if !tlContainsScope(p.AuthorizedTenants, p.TenantRef) || !tlContainsScope(p.AuthorizedEnvironments, p.EnvironmentRef) {
 		return ErrTimelineUnauthorized
@@ -843,8 +917,11 @@ func authorizeTimelineMutation(ctx context.Context, policy TimelineClass2PolicyP
 }
 
 func tlContainsScope(list []string, want string) bool {
+	if !tlValidStrictID(want) {
+		return false
+	}
 	for _, v := range list {
-		if v == want && !invalidScope(v) {
+		if v == want && tlValidStrictID(v) {
 			return true
 		}
 	}
@@ -861,11 +938,11 @@ func tlHasPerm(perms []string, want string) bool {
 }
 
 func tlValidText(s string, maxLen int) bool {
-	return strings.TrimSpace(s) != "" && len(s) <= maxLen && utf8.ValidString(s) && !tlContainsSecret(s)
+	return strings.TrimSpace(s) != "" && len(s) <= maxLen && utf8.ValidString(s) && !tlHasUnsafeRunes(s) && !tlContainsSecret(s)
 }
 
 func tlValidOptionalText(s string, maxLen int) bool {
-	return len(s) <= maxLen && utf8.ValidString(s) && !tlContainsSecret(s)
+	return len(s) <= maxLen && utf8.ValidString(s) && !tlHasUnsafeRunes(s) && !tlContainsSecret(s)
 }
 
 func readBoundedTimelineFile(path string, maxBytes int) ([]byte, bool, error) {

@@ -291,7 +291,7 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 	}
 	// Artifact -> Evidence -> 4-dim Qualification -> Hypothesis -> Finding (SoD bob approves alice's finding).
 	artB, err := ws.Artifacts.RegisterArtifact(ctx, aliceCase, casequeue.RegisterArtifactRequest{
-		CaseID: caseB.CaseID, ArtifactType: "dns-capture", Origin: "event:ev-dns-1@src-dns", AcquisitionMethod: "sensor-export",
+		CaseID: caseB.CaseID, ArtifactType: "dns-capture", Origin: "event:src-dns@ev-dns-1", AcquisitionMethod: "sensor-export",
 	})
 	if err != nil {
 		t.Fatalf("Parcours B RegisterArtifact: %v", err)
@@ -522,27 +522,83 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 	//              Incompatible Environment + Durable Disk Restart Reload
 	// =========================================================================
 	// 1. Revoke source object between Timeline read and Source navigation -> 404!
-	ws.SourceAuthority.RevokeObject("ev-dns-1")
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "telemetry-event", "ev-dns-1")
 	recRevNav := httptest.NewRecorder()
 	tlHTTP.Navigate.ServeHTTP(recRevNav, httptest.NewRequest(http.MethodGet, "/case-source?case_id="+caseB.CaseID+"&entry_id="+tlCorr.Entry.ID, nil))
 	if recRevNav.Code != http.StatusNotFound {
 		t.Fatalf("Adversarial: expected 404 after live source revocation, got %d", recRevNav.Code)
 	}
 	// 2. Revoke Case between discovery and timeline read -> 404!
-	ws.CaseAuthority.RevokeCaseForAll(caseB.CaseID)
+	ws.CaseAuthority.RevokeCaseForScope("tenant-a", "prod", caseB.CaseID)
 	recRevTL := httptest.NewRecorder()
 	tlHTTP.Timeline.ServeHTTP(recRevTL, httptest.NewRequest(http.MethodGet, "/case-timeline?case_id="+caseB.CaseID, nil))
 	if recRevTL.Code != http.StatusNotFound {
 		t.Fatalf("Adversarial: expected 404 after live case revocation, got %d", recRevTL.Code)
 	}
 	// 3. Revoke Hunt search-job reference before promotion -> promotion denied!
-	ws.RefResolver.RevokeReference(huntJob.ID)
+	ws.RefResolver.RevokeReference("tenant-a", "prod", hunt.ReferenceSearchJob, huntJob.ID)
 	if _, pDenied := ws.Hunts.PrepareCasePromotion(ctx, huntCaller, hunt.PrepareCasePromotionRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: hRec.HuntID,
 		SelectedRefs:      []hunt.ReferenceSelector{{Kind: hunt.ReferenceSearchJob, ID: huntJob.ID}},
 		AuthorizedSources: []string{"src-dns"}, Summary: "revoked ref",
 	}); pDenied == hunt.ErrorNone {
 		t.Fatalf("Adversarial: expected promotion blocked when reference revoked")
+	}
+	// 3b. Incompatible Environment rejection across Case Queue & Timeline (P2-2)!
+	stagingCase := aliceCase
+	stagingCase.EnvironmentRef = "staging"
+	stagingCase.AuthorizedEnvironments = []string{"staging"}
+	if _, err := ws.Cases.UpdateMetadata(ctx, stagingCase, casequeue.UpdateCaseMetadataRequest{
+		CaseID: caseB.CaseID, Objective: "Cross-env", Scope: "Cross-env", Rationale: "cross env",
+	}); !errors.Is(err, casequeue.ErrNotFound) {
+		t.Fatalf("Adversarial: cross-env Case mutation must fail, got %v", err)
+	}
+	// 3c. Cross-Case Source BOLA check on StoreSourceAuthority (P1-1)!
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
+		Kind: "finding", ObjectID: fndB.FindingID, Tenant: "tenant-a", Environment: "prod", CaseID: caseC.CaseID,
+	}, casequeue.PermFindingRead); dec != "deny" {
+		t.Fatal("P1-1: cross-Case finding AuthorizeSourceRead must deny")
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
+		Kind: "artifact", ObjectID: artB.ArtifactID, Tenant: "tenant-a", Environment: "prod", CaseID: caseC.CaseID,
+	}, casequeue.PermArtifactRead); dec != "deny" {
+		t.Fatal("P1-1: cross-Case artifact AuthorizeSourceRead must deny")
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
+		Kind: "evidence", ObjectID: evB.EvidenceID, Tenant: "tenant-a", Environment: "prod", CaseID: caseC.CaseID,
+	}, casequeue.PermEvidenceRead); dec != "deny" {
+		t.Fatal("P1-1: cross-Case evidence AuthorizeSourceRead must deny")
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
+		Kind: "hypothesis", ObjectID: hypB.HypothesisID, Tenant: "tenant-a", Environment: "prod", CaseID: caseC.CaseID,
+	}, casequeue.PermHypothesisRead); dec != "deny" {
+		t.Fatal("P1-1: cross-Case hypothesis AuthorizeSourceRead must deny")
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
+		Kind: "telemetry-event", ObjectID: "ev-dns-1", Tenant: "tenant-a", Environment: "prod", CaseID: caseC.CaseID,
+	}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatal("P1-1: unlinked telemetry-event on caseC must deny")
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
+		Kind: "finding", ObjectID: fndB.FindingID, Tenant: "tenant-b", Environment: "prod", CaseID: caseB.CaseID,
+	}, casequeue.PermFindingRead); dec != "deny" {
+		t.Fatal("P1-1: cross-tenant AuthorizeSourceRead must deny")
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
+		Kind: "finding", ObjectID: fndB.FindingID, Tenant: "tenant-a", Environment: "prod", CaseID: caseB.CaseID,
+	}, casequeue.PermArtifactRead); dec != "deny" {
+		t.Fatal("P1-1: wrong permission for finding kind must deny")
+	}
+	// 3d. Unified canonical Origin event:<source>@<eventRef> from AcceptArtifactProposal resolves via StoreSourceAuthority (P1-10)!
+	artFromProp, err := ws.Artifacts.AcceptArtifactProposal(ctx, aliceCase, &inspection.ArtifactProposalDraft{
+		DraftID: "ap-e2e", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: caseB.CaseID,
+		EventRef: "ev-dns-1", SourceRef: "src-dns", Rationale: "dns capture", Open014ReferenceOnly: true,
+	}, "dns-cap", "edr-pull")
+	if err != nil {
+		t.Fatalf("AcceptArtifactProposal: %v", err)
+	}
+	if ident, err := ws.SourceAuthority.ResolveSourceIdentity(ctx, "tenant-a", "prod", caseB.CaseID, artFromProp.Origin); err != nil || ident.ObjectID != "ev-dns-1" {
+		t.Fatalf("P1-10: unified event Origin %q must resolve via StoreSourceAuthority: %+v err=%v", artFromProp.Origin, ident, err)
 	}
 	// 4. OPEN-013 policy denied blocks Class-2 mutation across all adapters!
 	ws.Policy.SetDenied(true)
@@ -582,10 +638,47 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 			t.Fatalf("expected ResolveSourceIdentity error for %q", badRef)
 		}
 	}
-	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", Kind: hunt.ReferenceHypothesis, ID: hypB.HypothesisID}); !r.Allowed {
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceHypothesis, ID: hypB.HypothesisID}); !r.Allowed {
 		t.Fatalf("expected hypothesis ref resolved: %+v", r)
 	}
-	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", Kind: hunt.ReferenceHypothesis, ID: "missing"}); r.Allowed {
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceCase, ID: caseB.CaseID}); !r.Allowed {
+		t.Fatalf("P1-10: expected case ref resolved: %+v", r)
+	}
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceCase, ID: "missing"}); r.Allowed {
+		t.Fatal("missing case ref must deny")
+	}
+	// P1-10: Failed/Expired SearchJob & Deprecated/Archived SavedQueryAsset map to Unavailable/Stale!
+	jobDraftOnly, _ := wsReloaded.SearchCoordinator.Create(ctx, search.Input{
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		TimeStart: fromStr, TimeEnd: toStr,
+		Sources: []string{"src-edr"}, AuthorizedSources: []string{"src-edr"},
+		Permissions: allPerms, QueryPresent: true, QueryValid: true,
+		QueryText: `host="ws-01"`, RequireQueryText: true,
+		CorrelationID: "corr-p110", QueryVersion: "v1",
+	}, audit)
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceSearchJob, ID: jobDraftOnly.ID}); !r.Allowed || r.State != hunt.ReferenceUnavailable {
+		t.Fatalf("P1-10: draft/uncompleted job must map to ReferenceUnavailable, got %+v", r)
+	}
+	wsReloaded.RefResolver.now = func() time.Time { return now.Add(365 * 24 * time.Hour) }
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceSearchJob, ID: jobA.ID}); !r.Allowed || r.State != hunt.ReferenceStale {
+		t.Fatalf("P1-10: expired job must map to ReferenceStale, got %+v", r)
+	}
+	wsReloaded.RefResolver.now = func() time.Time { return time.Now().UTC() }
+	depRec, codeDep := wsReloaded.QueryAssets.Deprecate(ctx, sqaCaller, "tenant-a", asset.AssetID, asset.Revision, "superseded soon", "", "corr-dep")
+	if codeDep != savedquery.ErrorNone {
+		t.Fatalf("Deprecate asset: %s", codeDep)
+	}
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceQuery, ID: asset.QueryRef}); !r.Allowed || r.State != hunt.ReferenceStale {
+		t.Fatalf("P1-10: deprecated query must map to ReferenceStale, got %+v", r)
+	}
+	if _, codeArc := wsReloaded.QueryAssets.Archive(ctx, sqaCaller, "tenant-a", asset.AssetID, depRec.Revision, "archived", "corr-arc"); codeArc != savedquery.ErrorNone {
+		t.Fatalf("Archive asset: %s", codeArc)
+	}
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceQuery, ID: asset.QueryRef}); !r.Allowed || r.State != hunt.ReferenceUnavailable {
+		t.Fatalf("P1-10: archived query must map to ReferenceUnavailable, got %+v", r)
+	}
+	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceHypothesis, ID: "missing"}); r.Allowed {
 		t.Fatal("missing hypothesis ref must deny")
 	}
 	if r, _ := wsReloaded.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{TenantRef: "tenant-a", Kind: hunt.ReferenceSearchJob, ID: "missing"}); r.Allowed {

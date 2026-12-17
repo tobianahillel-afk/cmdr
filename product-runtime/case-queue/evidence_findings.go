@@ -37,9 +37,9 @@ type RegisterArtifactRequest struct {
 }
 
 func (s *ArtifactService) RegisterArtifact(ctx context.Context, caller CallerContext, req RegisterArtifactRequest) (ArtifactRecord, error) {
-	if !validScopeRef(req.CaseID) || !validScopeRef(req.ArtifactType) ||
+	if !validStrictID(req.CaseID) || !validStrictID(req.ArtifactType) ||
 		!validOptionalText(req.Origin, 500) || !validOptionalText(req.AcquisitionMethod, 500) ||
-		!validOptionalText(req.DigestRef, 200) || (req.SourceRef != "" && !validScopeRef(req.SourceRef)) {
+		!validOptionalText(req.DigestRef, 200) || (req.SourceRef != "" && !validStrictID(req.SourceRef)) {
 		return ArtifactRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.register", req.CaseID); err != nil {
@@ -68,9 +68,9 @@ func (s *ArtifactService) RegisterArtifact(ctx context.Context, caller CallerCon
 // AcceptArtifactProposal materializes an Artifact from a CAP-INV-004 ArtifactProposalDraft without mutating the source Event.
 func (s *ArtifactService) AcceptArtifactProposal(ctx context.Context, caller CallerContext, draft *inspection.ArtifactProposalDraft, artifactType, acquisitionMethod string) (ArtifactRecord, error) {
 	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
-		!validScopeRef(draft.CaseRef) || !validScopeRef(draft.EventRef) || !validScopeRef(draft.SourceRef) ||
+		!validStrictID(draft.CaseRef) || !validStrictID(draft.EventRef) || !validStrictID(draft.SourceRef) ||
 		draft.ArtifactAutoCreated || draft.EventMutated || !draft.Open014ReferenceOnly ||
-		!validScopeRef(artifactType) || !validFreeText(acquisitionMethod, 500) {
+		!validStrictID(artifactType) || !validFreeText(acquisitionMethod, 500) || !validOptionalText(draft.Rationale, 500) {
 		return ArtifactRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.accept-proposal", draft.CaseRef); err != nil {
@@ -79,7 +79,7 @@ func (s *ArtifactService) AcceptArtifactProposal(ctx context.Context, caller Cal
 	return s.createArtifact(caller, ArtifactRecord{
 		CaseID:            draft.CaseRef,
 		ArtifactType:      artifactType,
-		Origin:            "event:" + draft.EventRef + "@" + draft.SourceRef,
+		Origin:            "event:" + draft.SourceRef + "@" + draft.EventRef,
 		AcquisitionMethod: strings.TrimSpace(acquisitionMethod),
 		SourceRef:         draft.EventRef,
 		Version:           1,
@@ -91,8 +91,8 @@ func (s *ArtifactService) AcceptArtifactProposal(ctx context.Context, caller Cal
 
 // PromoteAttachmentToArtifact performs an explicit OPEN-014 Attachment -> Artifact promotion preserving Note/Comment provenance.
 func (s *ArtifactService) PromoteAttachmentToArtifact(ctx context.Context, caller CallerContext, caseID, attachmentID, originNoteRef, artifactType, acquisitionMethod, rationale string) (ArtifactRecord, error) {
-	if !validScopeRef(caseID) || !validScopeRef(attachmentID) || !validScopeRef(originNoteRef) ||
-		!validScopeRef(artifactType) || !validFreeText(acquisitionMethod, 500) || !validFreeText(rationale, 500) {
+	if !validStrictID(caseID) || !validStrictID(attachmentID) || !validStrictID(originNoteRef) ||
+		!validStrictID(artifactType) || !validFreeText(acquisitionMethod, 500) || !validFreeText(rationale, 500) {
 		return ArtifactRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.promote-attachment", caseID); err != nil {
@@ -112,24 +112,34 @@ func (s *ArtifactService) PromoteAttachmentToArtifact(ctx context.Context, calle
 	}, "artifact.promote-attachment", rationale)
 }
 
-// CreateDerivative produces a derived Artifact preserving parent lineage without mutating the parent Artifact.
+// CreateDerivative atomically produces a derived Artifact preserving parent lineage without mutating the parent Artifact (P1-7 TOCTOU-free).
 func (s *ArtifactService) CreateDerivative(ctx context.Context, caller CallerContext, parentID, artifactType, transformation, producer, rationale string) (ArtifactRecord, error) {
-	if !validScopeRef(parentID) || !validScopeRef(artifactType) ||
-		!validFreeText(transformation, 500) || !validScopeRef(producer) || !validFreeText(rationale, 500) {
+	if !validStrictID(parentID) || !validStrictID(artifactType) ||
+		!validFreeText(transformation, 500) || !validStrictID(producer) || !validFreeText(rationale, 500) {
 		return ArtifactRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.create-derivative", parentID); err != nil {
 		return ArtifactRecord{}, err
 	}
-	parent, ok := s.store.GetArtifact(caller.TenantRef, parentID)
+	now := s.now()
+	id := newOpaqueID("art")
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	parent, ok := s.store.artifacts[scopedKey{caller.TenantRef, parentID}]
 	if !ok || parent.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
 	}
-	if parent.State == ArtifactRetired || parent.State == ArtifactUnavailable {
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, parent.CaseID); err != nil {
+		return ArtifactRecord{}, err
+	}
+	if parent.State == ArtifactRetired || parent.State == ArtifactUnavailable || parent.State == ArtifactSuperseded || parent.State == ArtifactMetadataPending {
 		return ArtifactRecord{}, ErrForbiddenInvariant
 	}
-	return s.createArtifact(caller, ArtifactRecord{
+	rec := ArtifactRecord{
+		ArtifactID:        id,
 		CaseID:            parent.CaseID,
+		TenantRef:         caller.TenantRef,
+		EnvironmentRef:    caller.EnvironmentRef,
 		ArtifactType:      artifactType,
 		Origin:            parent.Origin,
 		AcquisitionMethod: parent.AcquisitionMethod,
@@ -141,12 +151,28 @@ func (s *ArtifactService) CreateDerivative(ctx context.Context, caller CallerCon
 		State:             ArtifactDerivative,
 		IsEvidence:        false,
 		IsAttachment:      false,
-	}, "artifact.create-derivative", rationale)
+		OwnerRef:          caller.ActorRef,
+		Revision:          1,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		AuditTrail: []AuditEntry{{
+			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "artifact.create-derivative", Capability: "CAP-INV-105", TargetKind: "artifact", TargetID: id,
+			Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+		}},
+	}
+	k := scopedKey{caller.TenantRef, id}
+	s.store.artifacts[k] = cloneArtifactRecord(rec)
+	if err := s.store.persistLocked(); err != nil {
+		delete(s.store.artifacts, k)
+		return ArtifactRecord{}, err
+	}
+	return cloneArtifactRecord(rec), nil
 }
 
 // MarkCandidateEvidence marks an Artifact as candidate-evidence; missing origin/acquisition blocks promotion.
 func (s *ArtifactService) MarkCandidateEvidence(ctx context.Context, caller CallerContext, artifactID, rationale string) (ArtifactRecord, error) {
-	if !validScopeRef(artifactID) || !validFreeText(rationale, 500) {
+	if !validStrictID(artifactID) || !validFreeText(rationale, 500) {
 		return ArtifactRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.mark-candidate-evidence", artifactID); err != nil {
@@ -159,8 +185,11 @@ func (s *ArtifactService) MarkCandidateEvidence(ctx context.Context, caller Call
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
 	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return ArtifactRecord{}, err
+	}
 	if strings.TrimSpace(orig.Origin) == "" || strings.TrimSpace(orig.AcquisitionMethod) == "" ||
-		orig.State == ArtifactMetadataPending || orig.State == ArtifactRetired || orig.State == ArtifactUnavailable {
+		orig.State == ArtifactMetadataPending || orig.State == ArtifactRetired || orig.State == ArtifactUnavailable || orig.State == ArtifactSuperseded {
 		return ArtifactRecord{}, fmt.Errorf("%w: artifact missing origin/acquisition or retired cannot become candidate evidence", ErrForbiddenInvariant)
 	}
 	now := s.now()
@@ -183,7 +212,7 @@ func (s *ArtifactService) MarkCandidateEvidence(ctx context.Context, caller Call
 }
 
 func (s *ArtifactService) RetireArtifact(ctx context.Context, caller CallerContext, artifactID, rationale string) (ArtifactRecord, error) {
-	if !validScopeRef(artifactID) || !validFreeText(rationale, 500) {
+	if !validStrictID(artifactID) || !validFreeText(rationale, 500) {
 		return ArtifactRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.retire", artifactID); err != nil {
@@ -195,6 +224,12 @@ func (s *ArtifactService) RetireArtifact(ctx context.Context, caller CallerConte
 	orig, ok := s.store.artifacts[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
+	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return ArtifactRecord{}, err
+	}
+	if orig.State == ArtifactRetired {
+		return ArtifactRecord{}, ErrConflict
 	}
 	now := s.now()
 	updated := cloneArtifactRecord(orig)
@@ -220,9 +255,8 @@ func (s *ArtifactService) createArtifact(caller CallerContext, rec ArtifactRecor
 	id := newOpaqueID("art")
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	c, ok := s.store.cases[scopedKey{caller.TenantRef, rec.CaseID}]
-	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
-		return ArtifactRecord{}, ErrNotFound
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, rec.CaseID); err != nil {
+		return ArtifactRecord{}, err
 	}
 	rec.ArtifactID = id
 	rec.TenantRef = caller.TenantRef
@@ -272,10 +306,13 @@ type CreateEvidenceRequest struct {
 }
 
 func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerContext, req CreateEvidenceRequest) (EvidenceRecord, error) {
-	if !validScopeRef(req.CaseID) || !validScopeRef(req.SourceID) ||
+	if !validStrictID(req.CaseID) || !validStrictID(req.SourceID) ||
 		!validFreeText(req.Origin, 500) || !validFreeText(req.AcquisitionMethod, 500) ||
 		!validFreeText(req.QualificationNote, 1000) || !validEvidenceSourceKind(req.SourceKind) {
 		return EvidenceRecord{}, ErrInvalidInput
+	}
+	if req.SourceKind == "artifact" && !hasPermission(caller.Permissions, PermArtifactRead) {
+		return EvidenceRecord{}, ErrUnauthorized
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermEvidenceManage, "CAP-INV-107", "evidence.create", req.CaseID); err != nil {
 		return EvidenceRecord{}, err
@@ -284,16 +321,16 @@ func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerConte
 	id := newOpaqueID("evd")
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	c, ok := s.store.cases[scopedKey{caller.TenantRef, req.CaseID}]
-	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
-		return EvidenceRecord{}, ErrNotFound
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
+		return EvidenceRecord{}, err
 	}
 	if req.SourceKind == "artifact" {
 		art, ok := s.store.artifacts[scopedKey{caller.TenantRef, req.SourceID}]
 		if !ok || art.EnvironmentRef != caller.EnvironmentRef || art.CaseID != req.CaseID {
 			return EvidenceRecord{}, ErrNotFound
 		}
-		if strings.TrimSpace(art.Origin) == "" || art.State == ArtifactRetired || art.State == ArtifactUnavailable {
+		if strings.TrimSpace(art.Origin) == "" || strings.TrimSpace(art.AcquisitionMethod) == "" ||
+			art.State == ArtifactMetadataPending || art.State == ArtifactRetired || art.State == ArtifactUnavailable || art.State == ArtifactSuperseded {
 			return EvidenceRecord{}, ErrForbiddenInvariant
 		}
 	}
@@ -332,6 +369,7 @@ func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerConte
 // AcceptEvidenceCandidate creates a draft unreviewed Evidence record from a CAP-INV-004 EvidenceCandidateDraft.
 func (s *EvidenceService) AcceptEvidenceCandidate(ctx context.Context, caller CallerContext, draft *inspection.EvidenceCandidateDraft, acquisitionMethod string) (EvidenceRecord, error) {
 	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
+		!validStrictID(draft.SourceRef) || !validStrictID(draft.EventRef) ||
 		draft.Qualified || draft.AutoPromotedToEvidence || !draft.RequiresCAPINV107 || draft.EventMutated {
 		return EvidenceRecord{}, ErrInvalidInput
 	}
@@ -339,7 +377,7 @@ func (s *EvidenceService) AcceptEvidenceCandidate(ctx context.Context, caller Ca
 		CaseID:            draft.CaseRef,
 		SourceKind:        "telemetry-event",
 		SourceID:          draft.EventRef,
-		Origin:            "event:" + draft.EventRef + "@" + draft.SourceRef,
+		Origin:            "event:" + draft.SourceRef + "@" + draft.EventRef,
 		AcquisitionMethod: acquisitionMethod,
 		QualificationNote: draft.Rationale,
 	})
@@ -376,7 +414,8 @@ type QualifyEvidenceResult struct {
 // ReviewAndQualify executes CAP-INV-108 four-dimension Evidence qualification keeping integrity, relevance,
 // reliability, and confidence strictly separate with independent rationales.
 func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerContext, req QualifyEvidenceRequest) (QualifyEvidenceResult, error) {
-	if !validScopeRef(req.EvidenceID) || !req.TargetQualification.IsValid() ||
+	if !validStrictID(req.EvidenceID) || !req.TargetQualification.IsValid() ||
+		req.TargetQualification == QualUnreviewed || req.TargetQualification == QualSupersededAssessment ||
 		!validDimension(req.Integrity) || !validDimension(req.Relevance) ||
 		!validDimension(req.Reliability) || !validDimension(req.Confidence) ||
 		(req.TargetQualification == QualNeedsCollection && !validFreeText(req.CollectionRationale, 500)) {
@@ -395,7 +434,10 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return QualifyEvidenceResult{}, ErrNotFound
 	}
-	if orig.State == EvidenceWithdrawn || orig.State == EvidenceSuperseded {
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return QualifyEvidenceResult{}, err
+	}
+	if orig.State == EvidenceWithdrawn || orig.State == EvidenceSuperseded || orig.State == EvidenceUnavailable {
 		return QualifyEvidenceResult{}, ErrForbiddenInvariant
 	}
 	now := s.now()
@@ -433,6 +475,9 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 		updated.State = EvidenceQualified
 	case QualContested:
 		updated.State = EvidenceContested
+	default:
+		// Downgrading previously qualified Evidence to insufficient/needs-collection/reviewing revokes EvidenceQualified (P1-3).
+		updated.State = EvidenceDraft
 	}
 	updated.Revision++
 	updated.UpdatedAt = now
@@ -444,8 +489,9 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	notified := 0
 	var rollbackFindings map[scopedKey]FindingRecord
 	origNotifLen := len(s.store.notifications)
-	if req.TargetQualification == QualInsufficient || req.TargetQualification == QualContested {
-		notified, rollbackFindings = s.notifyAffectedFindingsLocked(caller.TenantRef, req.EvidenceID, "qualification:"+string(req.TargetQualification), now)
+	if req.TargetQualification == QualInsufficient || req.TargetQualification == QualContested ||
+		req.TargetQualification == QualNeedsCollection || (orig.State == EvidenceQualified && updated.State != EvidenceQualified) {
+		notified, rollbackFindings = s.notifyAffectedFindingsLocked(caller, req.EvidenceID, "qualification:"+string(req.TargetQualification), now)
 	}
 	s.store.evidence[k] = cloneEvidenceRecord(updated)
 	if err := s.store.persistLocked(); err != nil {
@@ -465,7 +511,7 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 
 // ContestEvidence records a non-destructive contest and notifies all affected Findings.
 func (s *EvidenceService) ContestEvidence(ctx context.Context, caller CallerContext, evidenceID, reason string) (EvidenceRecord, int, error) {
-	if !validScopeRef(evidenceID) || !validFreeText(reason, 500) {
+	if !validStrictID(evidenceID) || !validFreeText(reason, 500) {
 		return EvidenceRecord{}, 0, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermEvidenceManage, "CAP-INV-108", "evidence.contest", evidenceID); err != nil {
@@ -478,7 +524,10 @@ func (s *EvidenceService) ContestEvidence(ctx context.Context, caller CallerCont
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EvidenceRecord{}, 0, ErrNotFound
 	}
-	if orig.State == EvidenceWithdrawn || orig.State == EvidenceSuperseded {
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return EvidenceRecord{}, 0, err
+	}
+	if orig.State == EvidenceWithdrawn || orig.State == EvidenceSuperseded || orig.State == EvidenceUnavailable {
 		return EvidenceRecord{}, 0, ErrForbiddenInvariant
 	}
 	now := s.now()
@@ -497,7 +546,7 @@ func (s *EvidenceService) ContestEvidence(ctx context.Context, caller CallerCont
 		Rationale: strings.TrimSpace(reason), CorrelationID: caller.CorrelationID,
 	})
 	origNotifLen := len(s.store.notifications)
-	notified, rollbackFindings := s.notifyAffectedFindingsLocked(caller.TenantRef, evidenceID, "evidence-contested", now)
+	notified, rollbackFindings := s.notifyAffectedFindingsLocked(caller, evidenceID, "evidence-contested", now)
 	s.store.evidence[k] = cloneEvidenceRecord(updated)
 	if err := s.store.persistLocked(); err != nil {
 		s.store.evidence[k] = orig
@@ -512,7 +561,7 @@ func (s *EvidenceService) ContestEvidence(ctx context.Context, caller CallerCont
 
 // WithdrawEvidence non-destructively withdraws Evidence, preserving history and notifying affected Findings.
 func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerContext, evidenceID, reason string) (EvidenceRecord, int, error) {
-	if !validScopeRef(evidenceID) || !validFreeText(reason, 500) {
+	if !validStrictID(evidenceID) || !validFreeText(reason, 500) {
 		return EvidenceRecord{}, 0, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermEvidenceManage, "CAP-INV-107", "evidence.withdraw", evidenceID); err != nil {
@@ -524,6 +573,12 @@ func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerCon
 	orig, ok := s.store.evidence[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EvidenceRecord{}, 0, ErrNotFound
+	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return EvidenceRecord{}, 0, err
+	}
+	if orig.State == EvidenceWithdrawn || orig.State == EvidenceSuperseded {
+		return EvidenceRecord{}, 0, ErrConflict
 	}
 	now := s.now()
 	updated := cloneEvidenceRecord(orig)
@@ -537,7 +592,7 @@ func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerCon
 		Rationale: strings.TrimSpace(reason), CorrelationID: caller.CorrelationID,
 	})
 	origNotifLen := len(s.store.notifications)
-	notified, rollbackFindings := s.notifyAffectedFindingsLocked(caller.TenantRef, evidenceID, "evidence-withdrawn", now)
+	notified, rollbackFindings := s.notifyAffectedFindingsLocked(caller, evidenceID, "evidence-withdrawn", now)
 	s.store.evidence[k] = cloneEvidenceRecord(updated)
 	if err := s.store.persistLocked(); err != nil {
 		s.store.evidence[k] = orig
@@ -550,11 +605,12 @@ func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerCon
 	return cloneEvidenceRecord(updated), notified, nil
 }
 
-func (s *EvidenceService) notifyAffectedFindingsLocked(tenantRef, evidenceID, reason string, now time.Time) (int, map[scopedKey]FindingRecord) {
+func (s *EvidenceService) notifyAffectedFindingsLocked(caller CallerContext, evidenceID, reason string, now time.Time) (int, map[scopedKey]FindingRecord) {
 	rollback := make(map[scopedKey]FindingRecord)
 	count := 0
 	for fk, f := range s.store.findings {
-		if fk.tenant != tenantRef {
+		if fk.tenant != caller.TenantRef || f.EnvironmentRef != caller.EnvironmentRef ||
+			f.State == FindingWithdrawn || f.State == FindingSuperseded {
 			continue
 		}
 		affected := false
@@ -568,12 +624,21 @@ func (s *EvidenceService) notifyAffectedFindingsLocked(tenantRef, evidenceID, re
 			continue
 		}
 		rollback[fk] = cloneFindingRecord(f)
-		f.NeedsReReview = true
-		f.Revision++
-		f.UpdatedAt = now
-		s.store.findings[fk] = f
+		updated := cloneFindingRecord(f)
+		updated.NeedsReReview = true
+		updated.Revision++
+		updated.UpdatedAt = now
+		updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
+			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "finding.needs-re-review:" + reason, Capability: "CAP-INV-108",
+			TargetKind: "finding", TargetID: f.FindingID, Rationale: "evidence " + evidenceID + " " + reason,
+			CorrelationID: caller.CorrelationID,
+		})
+		s.store.findings[fk] = updated
 		s.store.notifications = append(s.store.notifications, FindingNotification{
 			NotificationID: newOpaqueID("fntf"),
+			TenantRef:      caller.TenantRef,
+			EnvironmentRef: caller.EnvironmentRef,
 			FindingID:      f.FindingID,
 			EvidenceID:     evidenceID,
 			Reason:         reason,
@@ -594,7 +659,7 @@ func validEvidenceSourceKind(k string) bool {
 }
 
 func validDimension(d DimensionAssessment) bool {
-	return validScopeRef(d.Rating) && validFreeText(d.Rationale, 500)
+	return validStrictID(d.Rating) && validFreeText(d.Rationale, 500)
 }
 
 // -------------------------------------------------------------------------
@@ -626,28 +691,62 @@ type AuthorFindingRequest struct {
 	AgentVersion          string
 }
 
+func dedupeStrictIDs(in []string) ([]string, error) {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, id := range in {
+		if !validStrictID(id) {
+			return nil, ErrInvalidInput
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
 func (s *FindingService) AuthorFinding(ctx context.Context, caller CallerContext, req AuthorFindingRequest) (FindingRecord, error) {
-	if !validScopeRef(req.CaseID) || !validFreeText(req.Title, 200) || !validFreeText(req.Summary, 2000) ||
-		len(req.SupportingEvidenceIDs) == 0 || (req.AIProposed && (!validScopeRef(req.AgentRef) || !validScopeRef(req.AgentVersion))) {
+	supportIDs, err1 := dedupeStrictIDs(req.SupportingEvidenceIDs)
+	contraIDs, err2 := dedupeStrictIDs(req.ContradictingIDs)
+	hypIDs, err3 := dedupeStrictIDs(req.HypothesisIDs)
+	if !validStrictID(req.CaseID) || !validFreeText(req.Title, 200) || !validFreeText(req.Summary, 2000) ||
+		err1 != nil || err2 != nil || err3 != nil || len(supportIDs) == 0 ||
+		(req.AIProposed && (!validStrictID(req.AgentRef) || !validStrictID(req.AgentVersion))) {
 		return FindingRecord{}, ErrInvalidInput
+	}
+	// Reject overlap between supporting and contradicting evidence (P1-3).
+	supSet := make(map[string]bool, len(supportIDs))
+	for _, id := range supportIDs {
+		supSet[id] = true
+	}
+	for _, id := range contraIDs {
+		if supSet[id] {
+			return FindingRecord{}, ErrInvalidInput
+		}
+	}
+	if !hasPermission(caller.Permissions, PermEvidenceRead) {
+		return FindingRecord{}, ErrUnauthorized
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermFindingAuthor, "CAP-INV-109", "finding.author", req.CaseID); err != nil {
 		return FindingRecord{}, err
 	}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	c, ok := s.store.cases[scopedKey{caller.TenantRef, req.CaseID}]
-	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
-		return FindingRecord{}, ErrNotFound
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
+		return FindingRecord{}, err
 	}
-	if err := s.validateFindingReferencesLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID, req.SupportingEvidenceIDs, req.ContradictingIDs, req.HypothesisIDs); err != nil {
+	if err := s.validateFindingReferencesLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID, supportIDs, contraIDs, hypIDs); err != nil {
 		return FindingRecord{}, err
 	}
 	now := s.now()
 	id := newOpaqueID("fnd")
 	initialState := FindingDraft
+	agentRef, agentVer := "", ""
 	if req.AIProposed {
 		initialState = FindingProposed
+		agentRef = req.AgentRef
+		agentVer = req.AgentVersion
 	}
 	rec := FindingRecord{
 		FindingID:             id,
@@ -657,13 +756,13 @@ func (s *FindingService) AuthorFinding(ctx context.Context, caller CallerContext
 		Title:                 strings.TrimSpace(req.Title),
 		Summary:               strings.TrimSpace(req.Summary),
 		State:                 initialState,
-		SupportingEvidenceIDs: append([]string(nil), req.SupportingEvidenceIDs...),
-		ContradictingIDs:      append([]string(nil), req.ContradictingIDs...),
-		HypothesisIDs:         append([]string(nil), req.HypothesisIDs...),
+		SupportingEvidenceIDs: supportIDs,
+		ContradictingIDs:      contraIDs,
+		HypothesisIDs:         hypIDs,
 		AuthorRef:             caller.ActorRef,
 		AIProposed:            req.AIProposed,
-		AgentRef:              req.AgentRef,
-		AgentVersion:          req.AgentVersion,
+		AgentRef:              agentRef,
+		AgentVersion:          agentVer,
 		Version:               1,
 		CreatedDecision:       false,
 		CreatedResult:         false,
@@ -686,7 +785,7 @@ func (s *FindingService) AuthorFinding(ctx context.Context, caller CallerContext
 }
 
 func (s *FindingService) SubmitForReview(ctx context.Context, caller CallerContext, findingID, rationale string) (FindingRecord, error) {
-	if !validScopeRef(findingID) || !validFreeText(rationale, 500) {
+	if !validStrictID(findingID) || !validFreeText(rationale, 500) {
 		return FindingRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermFindingAuthor, "CAP-INV-109", "finding.submit-review", findingID); err != nil {
@@ -698,6 +797,9 @@ func (s *FindingService) SubmitForReview(ctx context.Context, caller CallerConte
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
+	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return FindingRecord{}, err
 	}
 	if orig.State != FindingDraft && orig.State != FindingProposed && orig.State != FindingDisputed {
 		return FindingRecord{}, ErrForbiddenInvariant
@@ -727,10 +829,11 @@ type ConfirmFindingRequest struct {
 	AcknowledgedContradictions bool
 }
 
-// ConfirmFinding enforces CAP-INV-109 Separation of Duties (author != reviewer), perm.investigate.finding.approve,
-// >=1 qualified supporting Evidence, explicit contradictory-Evidence review, and NEVER creates Decision/Result.
+// ConfirmFinding enforces CAP-INV-109 Separation of Duties (author != reviewer, AI agent != reviewer),
+// perm.investigate.finding.approve, >=1 live qualified supporting Evidence, explicit contradictory-Evidence review,
+// and NEVER creates Decision/Result.
 func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContext, req ConfirmFindingRequest) (FindingRecord, error) {
-	if !validScopeRef(req.FindingID) || !validFreeText(req.ReviewMethod, 200) || !validFreeText(req.Rationale, 500) {
+	if !validStrictID(req.FindingID) || !validFreeText(req.ReviewMethod, 200) || !validFreeText(req.Rationale, 500) {
 		return FindingRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermFindingApprove, "CAP-INV-109", "finding.confirm", req.FindingID); err != nil {
@@ -743,11 +846,14 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
 	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return FindingRecord{}, err
+	}
 	if orig.State != FindingUnderReview {
 		return FindingRecord{}, fmt.Errorf("%w: finding must be under-review before confirmation", ErrForbiddenInvariant)
 	}
-	if caller.ActorRef == orig.AuthorRef {
-		return FindingRecord{}, fmt.Errorf("%w: separation of duties requires distinct reviewer from author", ErrUnauthorized)
+	if caller.ActorRef == orig.AuthorRef || (orig.AIProposed && caller.ActorRef == orig.AgentRef) {
+		return FindingRecord{}, fmt.Errorf("%w: separation of duties requires distinct reviewer from author/agent", ErrUnauthorized)
 	}
 	if len(orig.ContradictingIDs) > 0 && !req.AcknowledgedContradictions {
 		return FindingRecord{}, fmt.Errorf("%w: contradicting evidence must be explicitly acknowledged", ErrForbiddenInvariant)
@@ -758,15 +864,15 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 		if !exists || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID {
 			return FindingRecord{}, ErrForbiddenInvariant
 		}
-		if ev.State == EvidenceWithdrawn || ev.State == EvidenceContested || ev.State == EvidenceUnavailable {
+		if ev.State == EvidenceWithdrawn || ev.State == EvidenceContested || ev.State == EvidenceUnavailable || ev.State == EvidenceSuperseded {
 			return FindingRecord{}, fmt.Errorf("%w: supporting evidence %s is %s", ErrForbiddenInvariant, evID, ev.State)
 		}
-		if ev.State == EvidenceQualified {
+		if ev.State == EvidenceQualified && (ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
 			qualifiedSupport++
 		}
 	}
 	if qualifiedSupport == 0 {
-		return FindingRecord{}, fmt.Errorf("%w: at least one qualified supporting evidence is required", ErrForbiddenInvariant)
+		return FindingRecord{}, fmt.Errorf("%w: at least one live qualified supporting evidence is required", ErrForbiddenInvariant)
 	}
 	now := s.now()
 	updated := cloneFindingRecord(orig)
@@ -793,7 +899,7 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 }
 
 func (s *FindingService) DisputeFinding(ctx context.Context, caller CallerContext, findingID, reason string) (FindingRecord, error) {
-	if !validScopeRef(findingID) || !validFreeText(reason, 500) {
+	if !validStrictID(findingID) || !validFreeText(reason, 500) {
 		return FindingRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermFindingManage, "CAP-INV-109", "finding.dispute", findingID); err != nil {
@@ -805,6 +911,9 @@ func (s *FindingService) DisputeFinding(ctx context.Context, caller CallerContex
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
+	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return FindingRecord{}, err
 	}
 	if orig.State == FindingWithdrawn || orig.State == FindingSuperseded {
 		return FindingRecord{}, ErrForbiddenInvariant
@@ -829,7 +938,8 @@ func (s *FindingService) DisputeFinding(ctx context.Context, caller CallerContex
 }
 
 func (s *FindingService) SupersedeFinding(ctx context.Context, caller CallerContext, olderID, newTitle, newSummary, rationale string, newSupportIDs []string) (FindingRecord, error) {
-	if !validScopeRef(olderID) || !validFreeText(newTitle, 200) || !validFreeText(newSummary, 2000) || !validFreeText(rationale, 500) || len(newSupportIDs) == 0 {
+	dedupSupport, err := dedupeStrictIDs(newSupportIDs)
+	if !validStrictID(olderID) || !validFreeText(newTitle, 200) || !validFreeText(newSummary, 2000) || !validFreeText(rationale, 500) || err != nil || len(dedupSupport) == 0 {
 		return FindingRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermFindingAuthor, "CAP-INV-109", "finding.supersede", olderID); err != nil {
@@ -842,10 +952,13 @@ func (s *FindingService) SupersedeFinding(ctx context.Context, caller CallerCont
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
 	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return FindingRecord{}, err
+	}
 	if orig.State == FindingSuperseded || orig.SupersededByID != "" {
 		return FindingRecord{}, ErrConflict
 	}
-	if err := s.validateFindingReferencesLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID, newSupportIDs, nil, nil); err != nil {
+	if err := s.validateFindingReferencesLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID, dedupSupport, nil, nil); err != nil {
 		return FindingRecord{}, err
 	}
 	now := s.now()
@@ -858,7 +971,7 @@ func (s *FindingService) SupersedeFinding(ctx context.Context, caller CallerCont
 		Title:                 strings.TrimSpace(newTitle),
 		Summary:               strings.TrimSpace(newSummary),
 		State:                 FindingDraft,
-		SupportingEvidenceIDs: append([]string(nil), newSupportIDs...),
+		SupportingEvidenceIDs: dedupSupport,
 		AuthorRef:             caller.ActorRef,
 		Version:               orig.Version + 1,
 		SupersedesID:          olderID,
@@ -912,7 +1025,7 @@ type ActionRequestInputDraft struct {
 // PrepareActionRequestInput prepares a Govern Action Request input draft from a confirmed Finding
 // without ever creating a Decision or Result inside Investigate.
 func (s *FindingService) PrepareActionRequestInput(ctx context.Context, caller CallerContext, findingID, proposedAction, rationale string) (ActionRequestInputDraft, error) {
-	if !validScopeRef(findingID) || !validFreeText(proposedAction, 200) || !validFreeText(rationale, 500) {
+	if !validStrictID(findingID) || !validFreeText(proposedAction, 200) || !validFreeText(rationale, 500) {
 		return ActionRequestInputDraft{}, ErrInvalidInput
 	}
 	if !hasPermission(caller.Permissions, PermFindingRead) {
@@ -924,6 +1037,10 @@ func (s *FindingService) PrepareActionRequestInput(ctx context.Context, caller C
 	f, ok := s.store.GetFinding(caller.TenantRef, findingID)
 	if !ok || f.EnvironmentRef != caller.EnvironmentRef {
 		return ActionRequestInputDraft{}, ErrNotFound
+	}
+	c, ok := s.store.GetCase(caller.TenantRef, f.CaseID)
+	if !ok || c.EnvironmentRef != caller.EnvironmentRef || c.State == CaseClosed {
+		return ActionRequestInputDraft{}, ErrForbiddenInvariant
 	}
 	if f.State != FindingConfirmed || f.NeedsReReview {
 		return ActionRequestInputDraft{}, fmt.Errorf("%w: action request requires confirmed finding not needing re-review", ErrForbiddenInvariant)

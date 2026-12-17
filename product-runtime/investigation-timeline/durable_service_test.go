@@ -348,10 +348,10 @@ func TestDurableTimelineStoreErrorsAndGuards(t *testing.T) {
 	if _, err := okSvc.CorrectEntry(ctx, alice, CorrectTimelineEntryRequest{}); !errors.Is(err, ErrTimelineInvalidInput) {
 		t.Fatalf("expected invalid CorrectEntry, got %v", err)
 	}
-	if _, err := okSvc.CorrectEntry(ctx, noPerm, CorrectTimelineEntryRequest{PredecessorID: "e1", Provenance: "p", Reason: "r"}); !errors.Is(err, ErrTimelineUnauthorized) {
+	if _, err := okSvc.CorrectEntry(ctx, noPerm, CorrectTimelineEntryRequest{PredecessorID: "e1", SourceTime: "2026-12-10T10:00:00Z", Timezone: "UTC", Provenance: "p", Reason: "r"}); !errors.Is(err, ErrTimelineUnauthorized) {
 		t.Fatalf("expected unauth CorrectEntry, got %v", err)
 	}
-	if _, err := okSvc.CorrectEntry(ctx, alice, CorrectTimelineEntryRequest{PredecessorID: "missing", Provenance: "p", Reason: "r"}); !errors.Is(err, ErrTimelineNotFound) {
+	if _, err := okSvc.CorrectEntry(ctx, alice, CorrectTimelineEntryRequest{PredecessorID: "missing", SourceTime: "2026-12-10T10:00:00Z", Timezone: "UTC", Provenance: "p", Reason: "r"}); !errors.Is(err, ErrTimelineNotFound) {
 		t.Fatalf("expected missing CorrectEntry, got %v", err)
 	}
 	if _, err := okSvc.DisputeEntry(ctx, alice, "", ""); !errors.Is(err, ErrTimelineInvalidInput) {
@@ -495,11 +495,73 @@ func TestDurableTimelineStoreErrorsAndGuards(t *testing.T) {
 	if _, err := okSvc.DisputeEntry(ctx, alice, unc.Entry.ID, "rollback dispute"); err == nil {
 		t.Fatal("expected DisputeEntry rollback error")
 	}
-	// Empty file opens cleanly.
+	// Truncated empty file and unknown JSON fields fail closed (P1-9).
 	emptyFile := filepath.Join(t.TempDir(), "empty.json")
 	_ = os.WriteFile(emptyFile, []byte("  "), 0o600)
-	if _, err := NewFileTimelineEntryStore(emptyFile); err != nil {
-		t.Fatalf("empty file should open cleanly: %v", err)
+	if _, err := NewFileTimelineEntryStore(emptyFile); !errors.Is(err, ErrTimelineStoreInvalid) {
+		t.Fatalf("P1-9: truncated empty file must fail closed, got %v", err)
+	}
+	unkFile := filepath.Join(t.TempDir(), "unk.json")
+	_ = os.WriteFile(unkFile, []byte(`{"schema_version":1,"unknown_field":1}`), 0o600)
+	if _, err := NewFileTimelineEntryStore(unkFile); !errors.Is(err, ErrTimelineStoreInvalid) {
+		t.Fatalf("P1-9: unknown JSON field must fail closed, got %v", err)
+	}
+	// P1-2: CorrectEntry & DisputeEntry fail closed when linked source read permission is revoked,
+	// secret in CorrectEntry.SourceTime rejected, and user-action -> observed promotion blocked!
+	store.path = ""
+	ua, err := okSvc.CreateEntry(ctx, alice, CreateTimelineEntryRequest{
+		CaseID: "case-1", Kind: "user-action", SourceTime: "2026-12-10T10:00:00Z", Timezone: "Z",
+		SourceRef: "src:ok", Provenance: "analyst", Rationale: "action",
+	})
+	if err != nil {
+		t.Fatalf("CreateEntry user-action: %v", err)
+	}
+	if _, err := okSvc.CorrectEntry(ctx, alice, CorrectTimelineEntryRequest{
+		PredecessorID: ua.Entry.ID, Kind: "observed", SourceTime: "2026-12-10T10:01:00Z", Timezone: "Z",
+		Provenance: "analyst", Reason: "illegal promotion",
+	}); !errors.Is(err, ErrTimelineInvariant) {
+		t.Fatalf("P1-2: user-action -> observed must be blocked, got %v", err)
+	}
+	if _, err := okSvc.CorrectEntry(ctx, alice, CorrectTimelineEntryRequest{
+		PredecessorID: ua.Entry.ID, SourceTime: "pass" + "word=leaked123", Timezone: "Z",
+		Provenance: "analyst", Reason: "secret in time",
+	}); !errors.Is(err, ErrTimelineInvalidInput) {
+		t.Fatalf("P1-2: secret in CorrectEntry.SourceTime must fail, got %v", err)
+	}
+	srcPort.denied["ev-ok"] = true
+	if _, err := okSvc.CorrectEntry(ctx, alice, CorrectTimelineEntryRequest{
+		PredecessorID: ua.Entry.ID, SourceTime: "2026-12-10T10:01:00Z", Timezone: "Z",
+		Provenance: "analyst", Reason: "revoked source",
+	}); !errors.Is(err, ErrTimelineUnauthorized) {
+		t.Fatalf("P1-2: CorrectEntry with revoked source must fail, got %v", err)
+	}
+	if _, err := okSvc.DisputeEntry(ctx, alice, ua.Entry.ID, "revoked source"); !errors.Is(err, ErrTimelineUnauthorized) {
+		t.Fatalf("P1-2: DisputeEntry with revoked source must fail, got %v", err)
+	}
+	delete(srcPort.denied, "ev-ok")
+
+	// P1-1 & P1-8: CanonicalTimelineProvider CheckAccess ObjectID!=CaseID denied, direct ListCaseEntryIDs/ResolveEntry/ResolveSource require CaseRead, wildcard/space/bidi IDs rejected!
+	if dec, _ := prov.CheckAccess(pCtx, AccessRequest{Tenant: "tenant-a", Environment: "prod", CaseID: "case-1", Resource: "case", ObjectID: "case-2", Permission: caseReadPermission}); dec != "deny" {
+		t.Fatal("P1-1: mismatched case ObjectID!=CaseID must deny")
+	}
+	casePort.denyPrincip["alice"] = true
+	if _, err := prov.ListCaseEntryIDs(pCtx, AccessRequest{Tenant: "tenant-a", Environment: "prod", CaseID: "case-1"}); !errors.Is(err, ErrTimelineUnauthorized) {
+		t.Fatalf("P1-1: unauthorized ListCaseEntryIDs must fail, got %v", err)
+	}
+	if _, err := prov.ResolveEntry(pCtx, AccessRequest{Tenant: "tenant-a", Environment: "prod", CaseID: "case-1", ObjectID: ua.Entry.ID}); !errors.Is(err, ErrTimelineUnauthorized) {
+		t.Fatalf("P1-1: unauthorized ResolveEntry must fail, got %v", err)
+	}
+	if _, err := prov.ResolveSource(pCtx, AccessRequest{Tenant: "tenant-a", Environment: "prod", CaseID: "case-1", ObjectID: "src:ok"}); !errors.Is(err, ErrTimelineUnauthorized) {
+		t.Fatalf("P1-1: unauthorized ResolveSource must fail, got %v", err)
+	}
+	delete(casePort.denyPrincip, "alice")
+	if tlValidStrictID("all") || tlValidStrictID("tenant-*") || tlValidStrictID(" case-1 ") || tlValidStrictID("a b") {
+		t.Fatal("P1-8: wildcard/space strict IDs must be rejected")
+	}
+	badCorrP := alice
+	badCorrP.CorrelationID = "corr-*"
+	if err := validateTimelinePrincipal(ctx, badCorrP, ""); !errors.Is(err, ErrTimelineInvalidInput) {
+		t.Fatalf("P1-8: wildcard CorrelationID must fail, got %v", err)
 	}
 	// Additional negative checks for ComparePeriods, DetectTemporalGaps, PrepareReplayContext, and invalid source/entry checks.
 	if _, err := okSvc.ComparePeriods(ctx, noPerm, "case-1", now.Add(-time.Hour), now, now, now.Add(time.Hour)); !errors.Is(err, ErrTimelineUnauthorized) {

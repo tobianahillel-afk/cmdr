@@ -51,7 +51,8 @@ func (s *CaseService) CreateCase(ctx context.Context, caller CallerContext, req 
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.create", "new-case"); err != nil {
 		return CaseRecord{}, err
 	}
-	if !validFreeText(req.Title, 200) || !validFreeText(req.Objective, 1000) || !validFreeText(req.Scope, 1000) || !validOptionalText(req.NextAction, 300) {
+	if !validFreeText(req.Title, 200) || !validFreeText(req.Objective, 1000) || !validFreeText(req.Scope, 1000) ||
+		!validOptionalText(req.NextAction, 300) || !validOptionalText(req.Rationale, 500) {
 		return CaseRecord{}, ErrInvalidInput
 	}
 	ownerRef := strings.TrimSpace(req.OwnerRef)
@@ -63,7 +64,7 @@ func (s *CaseService) CreateCase(ctx context.Context, caller CallerContext, req 
 	if state == "" {
 		state = CaseOpen
 	}
-	if !validScopeRef(ownerRef) || isWildcardScope(ownerRef) || err != nil ||
+	if !validStrictID(ownerRef) || err != nil ||
 		(state != CaseRequested && state != CaseOpen && state != CaseActive) {
 		return CaseRecord{}, ErrInvalidInput
 	}
@@ -73,7 +74,7 @@ func (s *CaseService) CreateCase(ctx context.Context, caller CallerContext, req 
 	if humanID == "" {
 		humanID = strings.ToUpper(id)
 	}
-	if !validScopeRef(humanID) {
+	if !validStrictID(humanID) {
 		return CaseRecord{}, ErrInvalidInput
 	}
 	rec := CaseRecord{
@@ -127,13 +128,13 @@ type UpdateCaseMetadataRequest struct {
 }
 
 func (s *CaseService) UpdateMetadata(ctx context.Context, caller CallerContext, req UpdateCaseMetadataRequest) (CaseRecord, error) {
-	if !validScopeRef(req.CaseID) || !validFreeText(req.Objective, 1000) || !validFreeText(req.Scope, 1000) || !validOptionalText(req.NextAction, 300) || !validFreeText(req.Rationale, 500) {
+	if !validStrictID(req.CaseID) || !validFreeText(req.Objective, 1000) || !validFreeText(req.Scope, 1000) || !validOptionalText(req.NextAction, 300) || !validFreeText(req.Rationale, 500) {
 		return CaseRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.update-metadata", req.CaseID); err != nil {
 		return CaseRecord{}, err
 	}
-	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, "case.update-metadata", "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, false, "case.update-metadata", "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
 		c.Objective = strings.TrimSpace(req.Objective)
 		c.Scope = strings.TrimSpace(req.Scope)
 		c.NextAction = strings.TrimSpace(req.NextAction)
@@ -154,7 +155,7 @@ type AssignCaseRequest struct {
 // AssignCase handles CAP-INV-102 Case ownership/contributor assignment (and CAP-INV-101 delegation).
 func (s *CaseService) AssignCase(ctx context.Context, caller CallerContext, req AssignCaseRequest) (CaseRecord, error) {
 	contribs, err := sanitizeActorList(req.ContributorRefs, req.OwnerRef)
-	if !validScopeRef(req.CaseID) || !validScopeRef(req.OwnerRef) || isWildcardScope(req.OwnerRef) || !validFreeText(req.Rationale, 500) || err != nil {
+	if !validStrictID(req.CaseID) || !validStrictID(req.OwnerRef) || !validFreeText(req.Rationale, 500) || err != nil {
 		return CaseRecord{}, ErrInvalidInput
 	}
 	action := "case.assign"
@@ -164,7 +165,7 @@ func (s *CaseService) AssignCase(ctx context.Context, caller CallerContext, req 
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", action, req.CaseID); err != nil {
 		return CaseRecord{}, err
 	}
-	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, action, "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, false, action, "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
 		c.OwnerRef = req.OwnerRef
 		c.ContributorRefs = contribs
 		return nil
@@ -179,13 +180,13 @@ type TransitionCaseRequest struct {
 }
 
 func (s *CaseService) TransitionState(ctx context.Context, caller CallerContext, req TransitionCaseRequest) (CaseRecord, error) {
-	if !validScopeRef(req.CaseID) || !req.TargetState.IsValid() || !validFreeText(req.Rationale, 500) {
+	if !validStrictID(req.CaseID) || !req.TargetState.IsValid() || !validFreeText(req.Rationale, 500) {
 		return CaseRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.transition", req.CaseID); err != nil {
 		return CaseRecord{}, err
 	}
-	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, "case.transition:"+string(req.TargetState), "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, true, "case.transition:"+string(req.TargetState), "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
 		if c.State == CaseClosed && req.TargetState != CaseReopened {
 			return fmt.Errorf("%w: closed Case must transition to reopened first", ErrForbiddenInvariant)
 		}
@@ -211,7 +212,7 @@ type LinkIncidentResult struct {
 
 // LinkIncident links one or more Command Incidents to a Case read-only without mutating Command ownership.
 func (s *CaseService) LinkIncident(ctx context.Context, caller CallerContext, caseID string, expectedRev uint64, incidentID, rationale string) (LinkIncidentResult, error) {
-	if !validScopeRef(caseID) || !validScopeRef(incidentID) || isWildcardScope(incidentID) || !validFreeText(rationale, 500) {
+	if !validStrictID(caseID) || !validStrictID(incidentID) || !validFreeText(rationale, 500) {
 		return LinkIncidentResult{}, ErrInvalidInput
 	}
 	if !hasPermission(caller.Permissions, PermIncidentRead) || isNilInterface(s.incidents) {
@@ -224,7 +225,7 @@ func (s *CaseService) LinkIncident(ctx context.Context, caller CallerContext, ca
 	if err != nil || !ri.Exists || !ri.Allowed || ri.TenantRef != caller.TenantRef || (ri.EnvironmentRef != "" && ri.EnvironmentRef != caller.EnvironmentRef) {
 		return LinkIncidentResult{}, ErrUnauthorized
 	}
-	updated, err := s.mutateCase(caller, caseID, expectedRev, "case.link-incident", "CAP-INV-102", rationale, func(c *CaseRecord) error {
+	updated, err := s.mutateCase(caller, caseID, expectedRev, false, "case.link-incident", "CAP-INV-102", rationale, func(c *CaseRecord) error {
 		for _, id := range c.LinkedIncidentIDs {
 			if id == incidentID {
 				return nil
@@ -244,24 +245,39 @@ func (s *CaseService) LinkIncident(ctx context.Context, caller CallerContext, ca
 // preserving Hunt provenance without mutating the Hunt or auto-confirming Findings.
 func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerContext, pkg *hunt.CasePromotionPackage, title string) (CaseRecord, error) {
 	if pkg == nil || pkg.TenantRef != caller.TenantRef || pkg.EnvironmentRef != caller.EnvironmentRef ||
-		!validScopeRef(pkg.SourceHuntID) || !validScopeRef(pkg.PromotionID) || len(pkg.SelectedReferences) == 0 ||
-		pkg.HuntMutatedIntoCase || pkg.AutoConfirmedFinding || !validFreeText(title, 200) || !validFreeText(pkg.Summary, 1000) {
+		!validStrictID(pkg.SourceHuntID) || !validStrictID(pkg.PromotionID) || !pkg.SourceHuntState.IsValid() ||
+		len(pkg.SelectedReferences) == 0 || pkg.HuntMutatedIntoCase || pkg.AutoConfirmedFinding ||
+		!validFreeText(title, 200) || !validFreeText(pkg.Summary, 1000) ||
+		!validFreeText(pkg.Question, 1000) || !validFreeText(pkg.Scope, 1000) {
 		return CaseRecord{}, ErrInvalidInput
+	}
+	for _, lim := range pkg.Limitations {
+		if !validFreeText(lim, 500) {
+			return CaseRecord{}, ErrInvalidInput
+		}
+	}
+	contribs, err := sanitizeActorList(pkg.ContributorRefs, caller.ActorRef)
+	if err != nil {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	for _, evRef := range pkg.SelectedEventRefs {
+		if !validStrictID(evRef) {
+			return CaseRecord{}, ErrInvalidInput
+		}
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.accept-hunt-promotion", pkg.SourceHuntID); err != nil {
 		return CaseRecord{}, err
 	}
 	now := s.now()
 	id := newOpaqueID("case")
-	contribs, _ := sanitizeActorList(pkg.ContributorRefs, caller.ActorRef)
 	rec := CaseRecord{
 		CaseID:          id,
 		HumanID:         strings.ToUpper(id),
 		TenantRef:       caller.TenantRef,
 		EnvironmentRef:  caller.EnvironmentRef,
 		Title:           strings.TrimSpace(title),
-		Objective:       pkg.Question,
-		Scope:           pkg.Scope,
+		Objective:       strings.TrimSpace(pkg.Question),
+		Scope:           strings.TrimSpace(pkg.Scope),
 		NextAction:      "review-promoted-hunt-references",
 		State:           CaseOpen,
 		OwnerRef:        caller.ActorRef,
@@ -270,7 +286,7 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 			PromotionID: pkg.PromotionID,
 			HuntID:      pkg.SourceHuntID,
 			HuntState:   string(pkg.SourceHuntState),
-			Summary:     pkg.Summary,
+			Summary:     strings.TrimSpace(pkg.Summary),
 			Limitations: append([]string(nil), pkg.Limitations...),
 			LinkedAt:    now,
 		}},
@@ -293,16 +309,14 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 		}},
 	}
 	for _, evRef := range pkg.SelectedEventRefs {
-		if validScopeRef(evRef) {
-			rec.EventLinks = append(rec.EventLinks, CaseEventLink{
-				LinkID:    newOpaqueID("clnk"),
-				EventRef:  evRef,
-				SourceRef: pkg.SourceHuntID,
-				LinkedBy:  caller.ActorRef,
-				Rationale: "hunt-promotion:" + pkg.PromotionID,
-				LinkedAt:  now,
-			})
-		}
+		rec.EventLinks = append(rec.EventLinks, CaseEventLink{
+			LinkID:    newOpaqueID("clnk"),
+			EventRef:  evRef,
+			SourceRef: pkg.SourceHuntID,
+			LinkedBy:  caller.ActorRef,
+			Rationale: "hunt-promotion:" + pkg.PromotionID,
+			LinkedAt:  now,
+		})
 	}
 	k := scopedKey{caller.TenantRef, id}
 	s.store.mu.Lock()
@@ -318,19 +332,21 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 // AcceptEventSearchLink attaches selected Event Search results to a Case without mutating source Events or auto-creating Evidence (OPEN-014).
 func (s *CaseService) AcceptEventSearchLink(ctx context.Context, caller CallerContext, expectedRev uint64, draft *search.CaseResultLinkDraft) (CaseRecord, error) {
 	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
-		!validScopeRef(draft.CaseRef) || len(draft.SelectedResults) == 0 ||
+		!validStrictID(draft.CaseRef) || len(draft.SelectedResults) == 0 ||
 		draft.EventMutated || draft.AutoCreatedArtifact || draft.AutoCreatedEvidence || !validFreeText(draft.Rationale, 500) {
 		return CaseRecord{}, ErrInvalidInput
+	}
+	for _, res := range draft.SelectedResults {
+		if !validStrictID(res.Ref) || !validStrictID(res.Source) {
+			return CaseRecord{}, ErrInvalidInput
+		}
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.accept-search-link", draft.CaseRef); err != nil {
 		return CaseRecord{}, err
 	}
 	now := s.now()
-	return s.mutateCase(caller, draft.CaseRef, expectedRev, "case.accept-search-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(caller, draft.CaseRef, expectedRev, false, "case.accept-search-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
 		for _, res := range draft.SelectedResults {
-			if !validScopeRef(res.Ref) || !validScopeRef(res.Source) {
-				return ErrInvalidInput
-			}
 			c.EventLinks = append(c.EventLinks, CaseEventLink{
 				LinkID:       newOpaqueID("clnk"),
 				EventRef:     res.Ref,
@@ -350,7 +366,7 @@ func (s *CaseService) AcceptEventSearchLink(ctx context.Context, caller CallerCo
 // AcceptEventInspectionLink attaches a CAP-INV-004 CaseEventLinkDraft to a Case (OPEN-014 reference-only).
 func (s *CaseService) AcceptEventInspectionLink(ctx context.Context, caller CallerContext, expectedRev uint64, draft *inspection.CaseEventLinkDraft) (CaseRecord, error) {
 	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
-		!validScopeRef(draft.CaseRef) || !validScopeRef(draft.EventRef) || !validScopeRef(draft.SourceRef) ||
+		!validStrictID(draft.CaseRef) || !validStrictID(draft.EventRef) || !validStrictID(draft.SourceRef) ||
 		draft.EventMutated || draft.AutoPromoted || !draft.Open014RefOnly || !validFreeText(draft.Rationale, 500) {
 		return CaseRecord{}, ErrInvalidInput
 	}
@@ -358,7 +374,7 @@ func (s *CaseService) AcceptEventInspectionLink(ctx context.Context, caller Call
 		return CaseRecord{}, err
 	}
 	now := s.now()
-	return s.mutateCase(caller, draft.CaseRef, expectedRev, "case.accept-inspection-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(caller, draft.CaseRef, expectedRev, false, "case.accept-inspection-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
 		c.EventLinks = append(c.EventLinks, CaseEventLink{
 			LinkID:        newOpaqueID("clnk"),
 			EventRef:      draft.EventRef,
@@ -428,13 +444,16 @@ func (s *CaseService) PrepareExport(ctx context.Context, caller CallerContext, i
 	}, nil
 }
 
-func (s *CaseService) mutateCase(caller CallerContext, caseID string, expectedRev uint64, action, capID, rationale string, fn func(*CaseRecord) error) (CaseRecord, error) {
+func (s *CaseService) mutateCase(caller CallerContext, caseID string, expectedRev uint64, allowClosed bool, action, capID, rationale string, fn func(*CaseRecord) error) (CaseRecord, error) {
 	k := scopedKey{caller.TenantRef, caseID}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	orig, ok := s.store.cases[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return CaseRecord{}, ErrNotFound
+	}
+	if !allowClosed && orig.State == CaseClosed {
+		return CaseRecord{}, fmt.Errorf("%w: closed Case cannot be mutated without reopening", ErrForbiddenInvariant)
 	}
 	if expectedRev != 0 && orig.Revision != expectedRev {
 		return CaseRecord{}, ErrConflict
@@ -483,13 +502,14 @@ func NewSavedViewService(store *InvestigateCaseStore, policy Class2PolicyPort) (
 }
 
 type SaveViewRequest struct {
-	ViewID     string
-	Name       string
-	Version    string
-	SharedWith []string
-	Fields     []SavedViewField
-	Filters    []SavedViewFilter
-	Sort       []SavedViewSort
+	ViewID           string
+	ExpectedRevision uint64
+	Name             string
+	Version          string
+	SharedWith       []string
+	Fields           []SavedViewField
+	Filters          []SavedViewFilter
+	Sort             []SavedViewSort
 }
 
 func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, req SaveViewRequest) (SavedViewRecord, error) {
@@ -498,8 +518,29 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 		viewID = newOpaqueID("view")
 	}
 	sharedWith, err := sanitizeActorList(req.SharedWith, "")
-	if !validFreeText(req.Name, 120) || !validScopeRef(req.Version) || !validScopeRef(viewID) || isWildcardScope(viewID) || err != nil {
+	if !validFreeText(req.Name, 120) || !validStrictID(req.Version) || !validStrictID(viewID) || err != nil {
 		return SavedViewRecord{}, ErrInvalidInput
+	}
+	// Reject "deny" or secret-bearing elements on save so unsanitized payloads cannot smuggle data (P1-6).
+	for _, f := range req.Fields {
+		if f.AccessDecision != "allow" || !validFreeText(f.Name, 128) {
+			return SavedViewRecord{}, ErrInvalidInput
+		}
+	}
+	for _, flt := range req.Filters {
+		if flt.AccessDecision != "allow" || !validFreeText(flt.Field, 128) {
+			return SavedViewRecord{}, ErrInvalidInput
+		}
+		for _, v := range flt.Values {
+			if !validFreeText(v, 256) {
+				return SavedViewRecord{}, ErrInvalidInput
+			}
+		}
+	}
+	for _, srt := range req.Sort {
+		if srt.AccessDecision != "allow" || !validFreeText(srt.Field, 128) {
+			return SavedViewRecord{}, ErrInvalidInput
+		}
 	}
 	// Validate via canonical ApplySavedView contract before persisting.
 	check := ApplySavedView(caller.TenantRef, &SavedView{
@@ -507,7 +548,7 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 		Version: req.Version, AccessDecision: "allow",
 		Fields: req.Fields, Filters: req.Filters, Sort: req.Sort,
 	})
-	if !check.Allowed {
+	if !check.Allowed || check.Sanitized == nil {
 		return SavedViewRecord{}, fmt.Errorf("%w: %s", ErrInvalidInput, check.ErrorCode)
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermSavedViewManage, "CAP-INV-101", "saved-view.save", viewID); err != nil {
@@ -522,6 +563,12 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 		if prev.EnvironmentRef != caller.EnvironmentRef || prev.OwnerRef != caller.ActorRef {
 			return SavedViewRecord{}, ErrUnauthorized
 		}
+		if prev.Revoked {
+			return SavedViewRecord{}, fmt.Errorf("%w: revoked saved view cannot be resurrected", ErrForbiddenInvariant)
+		}
+		if req.ExpectedRevision != 0 && prev.Revision != req.ExpectedRevision {
+			return SavedViewRecord{}, ErrConflict
+		}
 	}
 	rec := SavedViewRecord{
 		ViewID:         viewID,
@@ -531,9 +578,9 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 		OwnerRef:       caller.ActorRef,
 		SharedWith:     sharedWith,
 		Version:        req.Version,
-		Fields:         append([]SavedViewField(nil), req.Fields...),
-		Filters:        cloneSavedViewFilters(req.Filters),
-		Sort:           append([]SavedViewSort(nil), req.Sort...),
+		Fields:         append([]SavedViewField(nil), check.Sanitized.Fields...),
+		Filters:        cloneSavedViewFilters(check.Sanitized.Filters),
+		Sort:           append([]SavedViewSort(nil), check.Sanitized.Sort...),
 		Revision:       prev.Revision + 1,
 		CreatedAt:      now,
 		UpdatedAt:      now,
@@ -612,8 +659,11 @@ func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenan
 	r.Store.mu.RLock()
 	v, ok := r.Store.savedViews[scopedKey{tenantRef, viewID}]
 	r.Store.mu.RUnlock()
-	if !ok || v.Revoked || v.EnvironmentRef != r.Caller.EnvironmentRef || v.Version != version {
-		return ResolvedSavedView{Exists: ok, Allowed: false}, nil
+	if !ok || v.EnvironmentRef != r.Caller.EnvironmentRef {
+		return ResolvedSavedView{Exists: false, Allowed: false}, nil
+	}
+	if v.Revoked || v.Version != version {
+		return ResolvedSavedView{Exists: true, Allowed: false}, nil
 	}
 	visible := v.OwnerRef == r.Caller.ActorRef
 	if !visible {
@@ -648,7 +698,7 @@ func (r *CanonicalCaseQueueResolver) ResolveCase(ctx context.Context, tenantRef,
 	}
 	c, ok := r.Store.GetCase(tenantRef, caseID)
 	if !ok || c.EnvironmentRef != r.Caller.EnvironmentRef {
-		return ResolvedCase{Exists: ok, Allowed: false}, nil
+		return ResolvedCase{Exists: false, Allowed: false}, nil
 	}
 	return ResolvedCase{
 		Exists:         true,
@@ -685,7 +735,7 @@ func (r *CanonicalCaseQueueResolver) ResolveFinding(ctx context.Context, tenantR
 	}
 	f, ok := r.Store.GetFinding(tenantRef, findingID)
 	if !ok || f.EnvironmentRef != r.Caller.EnvironmentRef || f.CaseID != caseID {
-		return ResolvedFinding{Exists: ok, Allowed: false}, nil
+		return ResolvedFinding{Exists: false, Allowed: false}, nil
 	}
 	return ResolvedFinding{
 		Exists:         true,
@@ -728,10 +778,15 @@ type ProposeHypothesisRequest struct {
 }
 
 func (s *HypothesisService) ProposeHypothesis(ctx context.Context, caller CallerContext, req ProposeHypothesisRequest) (HypothesisRecord, error) {
-	if !validScopeRef(req.CaseID) || !validFreeText(req.Statement, 1000) ||
+	if !validStrictID(req.CaseID) || !validFreeText(req.Statement, 1000) ||
 		!validFreeText(req.ConfirmationCriteria, 1000) || !validFreeText(req.RefutationCriteria, 1000) ||
-		(req.AIProposed && (!validScopeRef(req.AgentRef) || !validScopeRef(req.AgentVersion))) {
+		(req.AIProposed && (!validStrictID(req.AgentRef) || !validStrictID(req.AgentVersion))) {
 		return HypothesisRecord{}, ErrInvalidInput
+	}
+	for _, tc := range req.ToolCallRefs {
+		if !validStrictID(tc) || containsRawSecret(tc) {
+			return HypothesisRecord{}, ErrInvalidInput
+		}
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.propose", req.CaseID); err != nil {
 		return HypothesisRecord{}, err
@@ -740,9 +795,15 @@ func (s *HypothesisService) ProposeHypothesis(ctx context.Context, caller Caller
 	id := newOpaqueID("hyp")
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	c, ok := s.store.cases[scopedKey{caller.TenantRef, req.CaseID}]
-	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
-		return HypothesisRecord{}, ErrNotFound
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
+		return HypothesisRecord{}, err
+	}
+	agentRef, agentVer := "", ""
+	var tcRefs []string
+	if req.AIProposed {
+		agentRef = req.AgentRef
+		agentVer = req.AgentVersion
+		tcRefs = append([]string(nil), req.ToolCallRefs...)
 	}
 	rec := HypothesisRecord{
 		HypothesisID:         id,
@@ -756,9 +817,9 @@ func (s *HypothesisService) ProposeHypothesis(ctx context.Context, caller Caller
 		Version:              1,
 		AuthorRef:            caller.ActorRef,
 		AIProposed:           req.AIProposed,
-		AgentRef:             req.AgentRef,
-		AgentVersion:         req.AgentVersion,
-		ToolCallRefs:         append([]string(nil), req.ToolCallRefs...),
+		AgentRef:             agentRef,
+		AgentVersion:         agentVer,
+		ToolCallRefs:         tcRefs,
 		AutoConfirmedFinding: false,
 		CreatedDecision:      false,
 		Revision:             1,
@@ -781,9 +842,12 @@ func (s *HypothesisService) ProposeHypothesis(ctx context.Context, caller Caller
 
 // LinkEvidence attaches a support/contradiction/insufficient Evidence link without auto-changing Hypothesis state.
 func (s *HypothesisService) LinkEvidence(ctx context.Context, caller CallerContext, hypID, evidenceID, relation, rationale string) (HypothesisRecord, error) {
-	if !validScopeRef(hypID) || !validScopeRef(evidenceID) || !validFreeText(rationale, 500) ||
+	if !validStrictID(hypID) || !validStrictID(evidenceID) || !validFreeText(rationale, 500) ||
 		(relation != "support" && relation != "contradiction" && relation != "insufficient") {
 		return HypothesisRecord{}, ErrInvalidInput
+	}
+	if !hasPermission(caller.Permissions, PermEvidenceRead) {
+		return HypothesisRecord{}, ErrUnauthorized
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.link-evidence", hypID); err != nil {
 		return HypothesisRecord{}, err
@@ -795,12 +859,18 @@ func (s *HypothesisService) LinkEvidence(ctx context.Context, caller CallerConte
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return HypothesisRecord{}, ErrNotFound
 	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return HypothesisRecord{}, err
+	}
 	if orig.State == HypothesisSuperseded {
 		return HypothesisRecord{}, ErrForbiddenInvariant
 	}
 	ev, ok := s.store.evidence[scopedKey{caller.TenantRef, evidenceID}]
 	if !ok || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID {
 		return HypothesisRecord{}, ErrNotFound
+	}
+	if relation == "support" && (ev.State == EvidenceWithdrawn || ev.State == EvidenceUnavailable || ev.State == EvidenceSuperseded) {
+		return HypothesisRecord{}, fmt.Errorf("%w: withdrawn/unavailable/superseded evidence cannot support hypothesis", ErrForbiddenInvariant)
 	}
 	now := s.now()
 	updated := cloneHypothesisRecord(orig)
@@ -825,7 +895,7 @@ func (s *HypothesisService) LinkEvidence(ctx context.Context, caller CallerConte
 }
 
 func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerContext, hypID string, target HypothesisState, rationale string) (HypothesisRecord, error) {
-	if !validScopeRef(hypID) || !target.IsValid() || target == HypothesisSuperseded || !validFreeText(rationale, 500) {
+	if !validStrictID(hypID) || !target.IsValid() || target == HypothesisSuperseded || !validFreeText(rationale, 500) {
 		return HypothesisRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.transition", hypID); err != nil {
@@ -838,19 +908,27 @@ func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerCo
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return HypothesisRecord{}, ErrNotFound
 	}
-	if orig.State == HypothesisSuperseded {
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return HypothesisRecord{}, err
+	}
+	if orig.State == HypothesisSuperseded || (orig.State == HypothesisRejected && target == HypothesisSupported) {
 		return HypothesisRecord{}, ErrForbiddenInvariant
 	}
 	if target == HypothesisSupported {
-		hasSupport := false
+		hasLiveQualifiedSupport := false
 		for _, lnk := range orig.EvidenceLinks {
-			if lnk.Relation == "support" {
-				hasSupport = true
+			if lnk.Relation != "support" {
+				continue
+			}
+			ev, exists := s.store.evidence[scopedKey{caller.TenantRef, lnk.EvidenceID}]
+			if exists && ev.EnvironmentRef == caller.EnvironmentRef && ev.CaseID == orig.CaseID &&
+				ev.State == EvidenceQualified && (ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
+				hasLiveQualifiedSupport = true
 				break
 			}
 		}
-		if strings.TrimSpace(orig.ConfirmationCriteria) == "" || !hasSupport {
-			return HypothesisRecord{}, fmt.Errorf("%w: supported hypothesis requires confirmation criteria and supporting evidence", ErrForbiddenInvariant)
+		if strings.TrimSpace(orig.ConfirmationCriteria) == "" || !hasLiveQualifiedSupport {
+			return HypothesisRecord{}, fmt.Errorf("%w: supported hypothesis requires confirmation criteria and live qualified supporting evidence", ErrForbiddenInvariant)
 		}
 	}
 	now := s.now()
@@ -874,7 +952,7 @@ func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerCo
 
 // SupersedeHypothesis atomically creates a successor Hypothesis and marks the predecessor superseded.
 func (s *HypothesisService) SupersedeHypothesis(ctx context.Context, caller CallerContext, olderID, newStatement, newConfirm, newRefute, rationale string) (HypothesisRecord, error) {
-	if !validScopeRef(olderID) || !validFreeText(newStatement, 1000) ||
+	if !validStrictID(olderID) || !validFreeText(newStatement, 1000) ||
 		!validFreeText(newConfirm, 1000) || !validFreeText(newRefute, 1000) || !validFreeText(rationale, 500) {
 		return HypothesisRecord{}, ErrInvalidInput
 	}
@@ -887,6 +965,9 @@ func (s *HypothesisService) SupersedeHypothesis(ctx context.Context, caller Call
 	orig, ok := s.store.hypotheses[oldKey]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return HypothesisRecord{}, ErrNotFound
+	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return HypothesisRecord{}, err
 	}
 	if orig.State == HypothesisSuperseded || orig.SupersededByID != "" {
 		return HypothesisRecord{}, ErrConflict
@@ -958,7 +1039,7 @@ func (s *ObjectLinkService) RegisterEntity(ctx context.Context, caller CallerCon
 	if state == "" {
 		state = EntityCandidate
 	}
-	if !validScopeRef(caseID) || !validScopeRef(entityType) || !validFreeText(value, 256) ||
+	if !validStrictID(caseID) || !validStrictID(entityType) || !validFreeText(value, 256) ||
 		(state != EntityResolved && state != EntityCandidate && state != EntityStale) {
 		return EntityRefRecord{}, ErrInvalidInput
 	}
@@ -967,9 +1048,8 @@ func (s *ObjectLinkService) RegisterEntity(ctx context.Context, caller CallerCon
 	}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	c, ok := s.store.cases[scopedKey{caller.TenantRef, caseID}]
-	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
-		return EntityRefRecord{}, ErrNotFound
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, caseID); err != nil {
+		return EntityRefRecord{}, err
 	}
 	now := s.now()
 	id := newOpaqueID("ent")
@@ -1003,10 +1083,55 @@ type LinkObjectsRequest struct {
 	ObservedAt   time.Time
 }
 
+func validCanonicalObjectKind(k string) bool {
+	switch k {
+	case "case", "entity", "artifact", "evidence", "hypothesis", "finding", "telemetry-event", "hunt", "incident":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *ObjectLinkService) verifyOwnedObjectLocked(tenantRef, envRef, caseID, kind, id string) error {
+	switch kind {
+	case "case":
+		if id != caseID {
+			return ErrNotFound
+		}
+		return nil
+	case "entity":
+		e, ok := s.store.entities[scopedKey{tenantRef, id}]
+		if !ok || e.EnvironmentRef != envRef || e.CaseID != caseID {
+			return ErrNotFound
+		}
+	case "artifact":
+		a, ok := s.store.artifacts[scopedKey{tenantRef, id}]
+		if !ok || a.EnvironmentRef != envRef || a.CaseID != caseID {
+			return ErrNotFound
+		}
+	case "evidence":
+		ev, ok := s.store.evidence[scopedKey{tenantRef, id}]
+		if !ok || ev.EnvironmentRef != envRef || ev.CaseID != caseID {
+			return ErrNotFound
+		}
+	case "hypothesis":
+		h, ok := s.store.hypotheses[scopedKey{tenantRef, id}]
+		if !ok || h.EnvironmentRef != envRef || h.CaseID != caseID {
+			return ErrNotFound
+		}
+	case "finding":
+		f, ok := s.store.findings[scopedKey{tenantRef, id}]
+		if !ok || f.EnvironmentRef != envRef || f.CaseID != caseID {
+			return ErrNotFound
+		}
+	}
+	return nil
+}
+
 func (s *ObjectLinkService) LinkObjects(ctx context.Context, caller CallerContext, req LinkObjectsRequest) (ObjectLinkRecord, error) {
-	if !validScopeRef(req.CaseID) || !validScopeRef(req.FromKind) || !validScopeRef(req.FromID) ||
-		!validScopeRef(req.ToKind) || !validScopeRef(req.ToID) || !validScopeRef(req.RelationType) ||
-		!validScopeRef(req.SourceRef) || req.ObservedAt.IsZero() || (req.FromKind == req.ToKind && req.FromID == req.ToID) {
+	if !validStrictID(req.CaseID) || !validCanonicalObjectKind(req.FromKind) || !validStrictID(req.FromID) ||
+		!validCanonicalObjectKind(req.ToKind) || !validStrictID(req.ToID) || !validStrictID(req.RelationType) ||
+		!validStrictID(req.SourceRef) || req.ObservedAt.IsZero() || (req.FromKind == req.ToKind && req.FromID == req.ToID) {
 		return ObjectLinkRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "object.link", req.CaseID); err != nil {
@@ -1014,9 +1139,14 @@ func (s *ObjectLinkService) LinkObjects(ctx context.Context, caller CallerContex
 	}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	c, ok := s.store.cases[scopedKey{caller.TenantRef, req.CaseID}]
-	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
-		return ObjectLinkRecord{}, ErrNotFound
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
+		return ObjectLinkRecord{}, err
+	}
+	if err := s.verifyOwnedObjectLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID, req.FromKind, req.FromID); err != nil {
+		return ObjectLinkRecord{}, err
+	}
+	if err := s.verifyOwnedObjectLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID, req.ToKind, req.ToID); err != nil {
+		return ObjectLinkRecord{}, err
 	}
 	now := s.now()
 	id := newOpaqueID("olnk")
@@ -1036,7 +1166,7 @@ func (s *ObjectLinkService) LinkObjects(ctx context.Context, caller CallerContex
 }
 
 func (s *ObjectLinkService) FlagConflict(ctx context.Context, caller CallerContext, entityID, note string) (EntityRefRecord, error) {
-	if !validScopeRef(entityID) || !validFreeText(note, 500) {
+	if !validStrictID(entityID) || !validFreeText(note, 500) {
 		return EntityRefRecord{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "entity.flag-conflict", entityID); err != nil {
@@ -1048,6 +1178,12 @@ func (s *ObjectLinkService) FlagConflict(ctx context.Context, caller CallerConte
 	orig, ok := s.store.entities[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EntityRefRecord{}, ErrNotFound
+	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
+		return EntityRefRecord{}, err
+	}
+	if orig.State == EntityMerged || orig.State == EntitySuperseded {
+		return EntityRefRecord{}, ErrForbiddenInvariant
 	}
 	now := s.now()
 	updated := cloneEntityRecord(orig)
@@ -1070,7 +1206,7 @@ func (s *ObjectLinkService) FlagConflict(ctx context.Context, caller CallerConte
 
 // ProposeMerge records an explicit merge proposal while keeping both Entities distinct (ZERO silent merges).
 func (s *ObjectLinkService) ProposeMerge(ctx context.Context, caller CallerContext, sourceID, targetID, rationale string) (EntityMergeProposal, error) {
-	if !validScopeRef(sourceID) || !validScopeRef(targetID) || sourceID == targetID || !validFreeText(rationale, 500) {
+	if !validStrictID(sourceID) || !validStrictID(targetID) || sourceID == targetID || !validFreeText(rationale, 500) {
 		return EntityMergeProposal{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "entity.propose-merge", sourceID); err != nil {
@@ -1085,7 +1221,11 @@ func (s *ObjectLinkService) ProposeMerge(ctx context.Context, caller CallerConte
 	if !ok1 || !ok2 || src.EnvironmentRef != caller.EnvironmentRef || tgt.EnvironmentRef != caller.EnvironmentRef || src.CaseID != tgt.CaseID {
 		return EntityMergeProposal{}, ErrNotFound
 	}
-	if src.State == EntityMerged || tgt.State == EntityMerged {
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, src.CaseID); err != nil {
+		return EntityMergeProposal{}, err
+	}
+	if src.State == EntityMerged || src.State == EntitySuperseded || src.State == EntityMergeProposed ||
+		tgt.State == EntityMerged || tgt.State == EntitySuperseded {
 		return EntityMergeProposal{}, ErrConflict
 	}
 	now := s.now()
@@ -1105,6 +1245,11 @@ func (s *ObjectLinkService) ProposeMerge(ctx context.Context, caller CallerConte
 	updatedSrc.State = EntityMergeProposed
 	updatedSrc.Revision++
 	updatedSrc.UpdatedAt = now
+	updatedSrc.AuditTrail = append(updatedSrc.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "entity.merge-proposed:" + pid, Capability: "CAP-INV-104", TargetKind: "entity", TargetID: sourceID,
+		Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+	})
 	pk := scopedKey{caller.TenantRef, pid}
 	s.store.entities[sk] = cloneEntityRecord(updatedSrc)
 	s.store.mergeProps[pk] = cloneMergeProposal(prop)
@@ -1118,7 +1263,7 @@ func (s *ObjectLinkService) ProposeMerge(ctx context.Context, caller CallerConte
 
 // ApproveMergeBySharedOwner completes a merge proposal ONLY when authorized by the Shared Entity owner (perm.shared-capabilities.entity.manage).
 func (s *ObjectLinkService) ApproveMergeBySharedOwner(ctx context.Context, caller CallerContext, proposalID, rationale string) (EntityMergeProposal, error) {
-	if !validScopeRef(proposalID) || !validFreeText(rationale, 500) {
+	if !validStrictID(proposalID) || !validFreeText(rationale, 500) {
 		return EntityMergeProposal{}, ErrInvalidInput
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermSharedEntityManage, "CAP-INV-104", "entity.approve-merge", proposalID); err != nil {
@@ -1131,13 +1276,22 @@ func (s *ObjectLinkService) ApproveMergeBySharedOwner(ctx context.Context, calle
 	if !ok || origProp.EnvironmentRef != caller.EnvironmentRef {
 		return EntityMergeProposal{}, ErrNotFound
 	}
+	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, origProp.CaseID); err != nil {
+		return EntityMergeProposal{}, err
+	}
 	if origProp.Status != "proposed" {
 		return EntityMergeProposal{}, ErrConflict
 	}
 	sk := scopedKey{caller.TenantRef, origProp.SourceEntityID}
-	origSrc, ok := s.store.entities[sk]
-	if !ok {
+	tk := scopedKey{caller.TenantRef, origProp.TargetEntityID}
+	origSrc, ok1 := s.store.entities[sk]
+	origTgt, ok2 := s.store.entities[tk]
+	if !ok1 || !ok2 || origSrc.EnvironmentRef != caller.EnvironmentRef || origTgt.EnvironmentRef != caller.EnvironmentRef ||
+		origSrc.CaseID != origProp.CaseID || origTgt.CaseID != origProp.CaseID {
 		return EntityMergeProposal{}, ErrNotFound
+	}
+	if origSrc.State != EntityMergeProposed || origTgt.State == EntityMerged || origTgt.State == EntitySuperseded || origTgt.MergedIntoID == origSrc.EntityID {
+		return EntityMergeProposal{}, ErrConflict
 	}
 	now := s.now()
 	updatedSrc := cloneEntityRecord(origSrc)
@@ -1145,6 +1299,11 @@ func (s *ObjectLinkService) ApproveMergeBySharedOwner(ctx context.Context, calle
 	updatedSrc.MergedIntoID = origProp.TargetEntityID
 	updatedSrc.Revision++
 	updatedSrc.UpdatedAt = now
+	updatedSrc.AuditTrail = append(updatedSrc.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "entity.merged-into:" + origProp.TargetEntityID, Capability: "CAP-INV-104", TargetKind: "entity", TargetID: origSrc.EntityID,
+		Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+	})
 	updatedProp := cloneMergeProposal(origProp)
 	updatedProp.Status = "approved"
 	updatedProp.ReviewedBy = caller.ActorRef

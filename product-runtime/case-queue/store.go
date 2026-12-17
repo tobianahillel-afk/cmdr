@@ -1,6 +1,7 @@
 package casequeue
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -286,6 +288,10 @@ type AuditEntry struct {
 	CorrelationID string    `json:"correlation_id,omitempty"`
 }
 
+func validStrictID(v string) bool {
+	return validScopeRef(v) && !isWildcardScope(v)
+}
+
 func validateCaller(ctx context.Context, caller CallerContext, requiredPerm string) error {
 	if ctx == nil {
 		return context.Canceled
@@ -293,10 +299,11 @@ func validateCaller(ctx context.Context, caller CallerContext, requiredPerm stri
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !validScopeRef(caller.ActorRef) || isWildcardScope(caller.ActorRef) ||
-		!validScopeRef(caller.TenantRef) || isWildcardScope(caller.TenantRef) ||
-		!validScopeRef(caller.EnvironmentRef) || isWildcardScope(caller.EnvironmentRef) {
+	if !validStrictID(caller.ActorRef) || !validStrictID(caller.TenantRef) || !validStrictID(caller.EnvironmentRef) {
 		return ErrUnauthorized
+	}
+	if caller.CorrelationID != "" && (!validStrictID(caller.CorrelationID) || containsRawSecret(caller.CorrelationID)) {
+		return ErrInvalidInput
 	}
 	if !containsValidScope(caller.AuthorizedTenants, caller.TenantRef) ||
 		!containsValidScope(caller.AuthorizedEnvironments, caller.EnvironmentRef) {
@@ -343,13 +350,22 @@ func hasPermission(perms []string, want string) bool {
 	return false
 }
 
+func hasUnsafeRunes(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) || (unicode.IsControl(r) && r != '\n' && r != '\t') {
+			return true
+		}
+	}
+	return false
+}
+
 func validFreeText(s string, maxLen int) bool {
 	trimmed := strings.TrimSpace(s)
-	return trimmed != "" && len(s) <= maxLen && utf8.ValidString(s) && !containsRawSecret(s)
+	return trimmed != "" && len(s) <= maxLen && utf8.ValidString(s) && !hasUnsafeRunes(s) && !containsRawSecret(s)
 }
 
 func validOptionalText(s string, maxLen int) bool {
-	return len(s) <= maxLen && utf8.ValidString(s) && !containsRawSecret(s)
+	return len(s) <= maxLen && utf8.ValidString(s) && !hasUnsafeRunes(s) && !containsRawSecret(s)
 }
 
 // -------------------------------------------------------------------------
@@ -562,6 +578,8 @@ type EvidenceContest struct {
 
 type FindingNotification struct {
 	NotificationID string    `json:"notification_id"`
+	TenantRef      string    `json:"tenant_ref"`
+	EnvironmentRef string    `json:"environment_ref"`
 	FindingID      string    `json:"finding_id"`
 	EvidenceID     string    `json:"evidence_id"`
 	Reason         string    `json:"reason"`
@@ -691,71 +709,121 @@ func NewFileInvestigateCaseStore(path string) (*InvestigateCaseStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !exists || len(strings.TrimSpace(string(raw))) == 0 {
+	if !exists {
 		return s, nil
 	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, fmt.Errorf("%w: empty or truncated snapshot file", ErrStoreInvalid)
+	}
 	var snap investigateStoreSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
 		return nil, fmt.Errorf("%w: decode snapshot: %v", ErrStoreInvalid, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: trailing snapshot data", ErrStoreInvalid)
 	}
 	if snap.SchemaVersion != 1 {
 		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrStoreInvalid, snap.SchemaVersion)
 	}
 	for _, c := range snap.Cases {
-		if !validScopeRef(c.TenantRef) || !validScopeRef(c.CaseID) || !c.State.IsValid() || c.Revision == 0 {
+		k := scopedKey{c.TenantRef, c.CaseID}
+		if !validStrictID(c.TenantRef) || !validStrictID(c.EnvironmentRef) || !validStrictID(c.CaseID) || !c.State.IsValid() || c.Revision == 0 {
 			return nil, fmt.Errorf("%w: invalid case record", ErrStoreInvalid)
 		}
-		s.cases[scopedKey{c.TenantRef, c.CaseID}] = cloneCaseRecord(c)
+		if _, dup := s.cases[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate case record", ErrStoreInvalid)
+		}
+		s.cases[k] = cloneCaseRecord(c)
 	}
 	for _, v := range snap.SavedViews {
-		if !validScopeRef(v.TenantRef) || !validScopeRef(v.ViewID) || v.Revision == 0 {
+		k := scopedKey{v.TenantRef, v.ViewID}
+		if !validStrictID(v.TenantRef) || !validStrictID(v.EnvironmentRef) || !validStrictID(v.ViewID) || !validStrictID(v.Version) || v.Revision == 0 {
 			return nil, fmt.Errorf("%w: invalid saved view record", ErrStoreInvalid)
 		}
-		s.savedViews[scopedKey{v.TenantRef, v.ViewID}] = cloneSavedViewRecord(v)
+		if _, dup := s.savedViews[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate saved view record", ErrStoreInvalid)
+		}
+		s.savedViews[k] = cloneSavedViewRecord(v)
 	}
 	for _, h := range snap.Hypotheses {
-		if !validScopeRef(h.TenantRef) || !validScopeRef(h.HypothesisID) || !h.State.IsValid() || h.Revision == 0 || h.AutoConfirmedFinding || h.CreatedDecision {
+		k := scopedKey{h.TenantRef, h.HypothesisID}
+		if !validStrictID(h.TenantRef) || !validStrictID(h.EnvironmentRef) || !validStrictID(h.CaseID) || !validStrictID(h.HypothesisID) || !h.State.IsValid() || h.Revision == 0 || h.AutoConfirmedFinding || h.CreatedDecision {
 			return nil, fmt.Errorf("%w: invalid hypothesis record", ErrStoreInvalid)
 		}
-		s.hypotheses[scopedKey{h.TenantRef, h.HypothesisID}] = cloneHypothesisRecord(h)
+		if _, dup := s.hypotheses[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate hypothesis record", ErrStoreInvalid)
+		}
+		s.hypotheses[k] = cloneHypothesisRecord(h)
 	}
 	for _, e := range snap.Entities {
-		if !validScopeRef(e.TenantRef) || !validScopeRef(e.EntityID) || !e.State.IsValid() || e.Revision == 0 {
+		k := scopedKey{e.TenantRef, e.EntityID}
+		if !validStrictID(e.TenantRef) || !validStrictID(e.EnvironmentRef) || !validStrictID(e.CaseID) || !validStrictID(e.EntityID) || !e.State.IsValid() || e.Revision == 0 {
 			return nil, fmt.Errorf("%w: invalid entity record", ErrStoreInvalid)
 		}
-		s.entities[scopedKey{e.TenantRef, e.EntityID}] = cloneEntityRecord(e)
+		if _, dup := s.entities[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate entity record", ErrStoreInvalid)
+		}
+		s.entities[k] = cloneEntityRecord(e)
 	}
 	for _, l := range snap.ObjectLinks {
-		if !validScopeRef(l.TenantRef) || !validScopeRef(l.LinkID) {
+		k := scopedKey{l.TenantRef, l.LinkID}
+		if !validStrictID(l.TenantRef) || !validStrictID(l.EnvironmentRef) || !validStrictID(l.CaseID) || !validStrictID(l.LinkID) {
 			return nil, fmt.Errorf("%w: invalid object link record", ErrStoreInvalid)
 		}
-		s.objectLinks[scopedKey{l.TenantRef, l.LinkID}] = l
+		if _, dup := s.objectLinks[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate object link record", ErrStoreInvalid)
+		}
+		s.objectLinks[k] = l
 	}
 	for _, m := range snap.MergeProps {
-		if !validScopeRef(m.TenantRef) || !validScopeRef(m.ProposalID) {
+		k := scopedKey{m.TenantRef, m.ProposalID}
+		if !validStrictID(m.TenantRef) || !validStrictID(m.EnvironmentRef) || !validStrictID(m.CaseID) || !validStrictID(m.ProposalID) || !m.SilentMergeDenied {
 			return nil, fmt.Errorf("%w: invalid merge proposal", ErrStoreInvalid)
 		}
-		s.mergeProps[scopedKey{m.TenantRef, m.ProposalID}] = cloneMergeProposal(m)
+		if _, dup := s.mergeProps[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate merge proposal", ErrStoreInvalid)
+		}
+		s.mergeProps[k] = cloneMergeProposal(m)
 	}
 	for _, a := range snap.Artifacts {
-		if !validScopeRef(a.TenantRef) || !validScopeRef(a.ArtifactID) || !a.State.IsValid() || a.Revision == 0 || a.IsEvidence {
+		k := scopedKey{a.TenantRef, a.ArtifactID}
+		if !validStrictID(a.TenantRef) || !validStrictID(a.EnvironmentRef) || !validStrictID(a.CaseID) || !validStrictID(a.ArtifactID) || !a.State.IsValid() || a.Revision == 0 || a.IsEvidence || a.IsAttachment {
 			return nil, fmt.Errorf("%w: invalid artifact record", ErrStoreInvalid)
 		}
-		s.artifacts[scopedKey{a.TenantRef, a.ArtifactID}] = cloneArtifactRecord(a)
+		if _, dup := s.artifacts[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate artifact record", ErrStoreInvalid)
+		}
+		s.artifacts[k] = cloneArtifactRecord(a)
 	}
 	for _, ev := range snap.Evidence {
-		if !validScopeRef(ev.TenantRef) || !validScopeRef(ev.EvidenceID) || !ev.State.IsValid() || !ev.QualificationState.IsValid() || ev.Revision == 0 {
+		k := scopedKey{ev.TenantRef, ev.EvidenceID}
+		if !validStrictID(ev.TenantRef) || !validStrictID(ev.EnvironmentRef) || !validStrictID(ev.CaseID) || !validStrictID(ev.EvidenceID) || !ev.State.IsValid() || !ev.QualificationState.IsValid() || ev.Revision == 0 {
 			return nil, fmt.Errorf("%w: invalid evidence record", ErrStoreInvalid)
 		}
-		s.evidence[scopedKey{ev.TenantRef, ev.EvidenceID}] = cloneEvidenceRecord(ev)
+		if _, dup := s.evidence[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate evidence record", ErrStoreInvalid)
+		}
+		s.evidence[k] = cloneEvidenceRecord(ev)
 	}
 	for _, f := range snap.Findings {
-		if !validScopeRef(f.TenantRef) || !validScopeRef(f.FindingID) || !f.State.IsValid() || f.Revision == 0 || f.CreatedDecision || f.CreatedResult {
+		k := scopedKey{f.TenantRef, f.FindingID}
+		if !validStrictID(f.TenantRef) || !validStrictID(f.EnvironmentRef) || !validStrictID(f.CaseID) || !validStrictID(f.FindingID) || !f.State.IsValid() || f.Revision == 0 || f.CreatedDecision || f.CreatedResult {
 			return nil, fmt.Errorf("%w: invalid finding record", ErrStoreInvalid)
 		}
-		s.findings[scopedKey{f.TenantRef, f.FindingID}] = cloneFindingRecord(f)
+		if _, dup := s.findings[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate finding record", ErrStoreInvalid)
+		}
+		s.findings[k] = cloneFindingRecord(f)
 	}
-	s.notifications = append([]FindingNotification(nil), snap.Notifications...)
+	for _, n := range snap.Notifications {
+		if !validStrictID(n.TenantRef) || !validStrictID(n.EnvironmentRef) || !validStrictID(n.FindingID) || !validStrictID(n.NotificationID) {
+			return nil, fmt.Errorf("%w: invalid finding notification", ErrStoreInvalid)
+		}
+		s.notifications = append(s.notifications, n)
+	}
 	return s, nil
 }
 
@@ -892,12 +960,23 @@ func (s *InvestigateCaseStore) GetFinding(tenantRef, findingID string) (FindingR
 	return cloneFindingRecord(f), true
 }
 
-func (s *InvestigateCaseStore) NotificationsForFinding(findingID string) []FindingNotification {
+func (s *InvestigateCaseStore) requireOpenCaseLocked(tenantRef, envRef, caseID string) (CaseRecord, error) {
+	c, ok := s.cases[scopedKey{tenantRef, caseID}]
+	if !ok || c.EnvironmentRef != envRef {
+		return CaseRecord{}, ErrNotFound
+	}
+	if c.State == CaseClosed {
+		return CaseRecord{}, fmt.Errorf("%w: closed Case cannot be mutated without reopening", ErrForbiddenInvariant)
+	}
+	return c, nil
+}
+
+func (s *InvestigateCaseStore) NotificationsForFinding(tenantRef, envRef, findingID string) []FindingNotification {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]FindingNotification, 0)
 	for _, n := range s.notifications {
-		if n.FindingID == findingID {
+		if n.TenantRef == tenantRef && n.EnvironmentRef == envRef && n.FindingID == findingID {
 			out = append(out, n)
 		}
 	}

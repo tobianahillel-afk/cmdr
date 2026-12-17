@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	casequeue "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
 	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
@@ -16,6 +17,13 @@ import (
 	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
 	savedquery "github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets"
 )
+
+type scopedRevocationKey struct {
+	tenant string
+	env    string
+	kind   string
+	id     string
+}
 
 // UnifiedClass2Policy enforces OPEN-013 across all seven Investigate runtime modules
 // with live revocable toggle and zero silent bypasses.
@@ -71,27 +79,28 @@ func (a timelinePolicyAdapter) CheckClass2Authority(ctx context.Context, req tim
 
 // StoreCaseAuthority wires investigation-timeline CaseAuthorityPort directly to durable InvestigateCaseStore.
 type StoreCaseAuthority struct {
-	store       *casequeue.InvestigateCaseStore
-	mu          sync.RWMutex
-	revokedUser map[string]bool
-	revokedCase map[string]bool
+	store   *casequeue.InvestigateCaseStore
+	mu      sync.RWMutex
+	revoked map[scopedRevocationKey]bool
 }
 
 func NewStoreCaseAuthority(store *casequeue.InvestigateCaseStore) *StoreCaseAuthority {
 	return &StoreCaseAuthority{
-		store:       store,
-		revokedUser: make(map[string]bool),
-		revokedCase: make(map[string]bool),
+		store:   store,
+		revoked: make(map[scopedRevocationKey]bool),
 	}
 }
 
-func (a *StoreCaseAuthority) RevokeCaseForAll(caseID string) {
+func (a *StoreCaseAuthority) RevokeCaseForScope(tenantRef, envRef, caseID string) {
 	a.mu.Lock()
-	a.revokedCase[caseID] = true
+	a.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: "case", id: caseID}] = true
 	a.mu.Unlock()
 }
 
-func (a *StoreCaseAuthority) ListCasesForScope(_ context.Context, tenantRef, environmentRef string) ([]string, error) {
+func (a *StoreCaseAuthority) ListCasesForScope(ctx context.Context, tenantRef, environmentRef string) ([]string, error) {
+	if a == nil || a.store == nil || ctx == nil || ctx.Err() != nil {
+		return nil, errors.New("case authority unavailable")
+	}
 	list := a.store.ListCases(tenantRef, environmentRef)
 	ids := make([]string, 0, len(list))
 	for _, c := range list {
@@ -100,9 +109,12 @@ func (a *StoreCaseAuthority) ListCasesForScope(_ context.Context, tenantRef, env
 	return ids, nil
 }
 
-func (a *StoreCaseAuthority) AuthorizeCaseRead(_ context.Context, principal timeline.PrincipalIdentity, caseID string) (string, error) {
+func (a *StoreCaseAuthority) AuthorizeCaseRead(ctx context.Context, principal timeline.PrincipalIdentity, caseID string) (string, error) {
+	if a == nil || a.store == nil || ctx == nil || ctx.Err() != nil {
+		return "deny", nil
+	}
 	a.mu.RLock()
-	revoked := a.revokedUser[principal.ActorRef] || a.revokedCase[caseID]
+	revoked := a.revoked[scopedRevocationKey{tenant: principal.TenantRef, env: principal.EnvironmentRef, kind: "case", id: caseID}]
 	a.mu.RUnlock()
 	if revoked || !principalHasPerm(principal.Permissions, casequeue.PermCaseRead) {
 		return "deny", nil
@@ -115,39 +127,72 @@ func (a *StoreCaseAuthority) AuthorizeCaseRead(_ context.Context, principal time
 }
 
 // StoreSourceAuthority wires investigation-timeline SourceAuthorityPort directly to FileTelemetryEventStore
-// and InvestigateCaseStore for telemetry-event, artifact, evidence, hypothesis, and finding sources.
+// and InvestigateCaseStore, strictly enforcing Case/tenant/environment ownership on both resolution and authorization (P1-1).
 type StoreSourceAuthority struct {
-	events       search.TelemetryEventStore
-	cases        *casequeue.InvestigateCaseStore
-	mu           sync.RWMutex
-	revokedObjID map[string]bool
+	events  search.TelemetryEventStore
+	cases   *casequeue.InvestigateCaseStore
+	mu      sync.RWMutex
+	revoked map[scopedRevocationKey]bool
 }
 
 func NewStoreSourceAuthority(events search.TelemetryEventStore, cases *casequeue.InvestigateCaseStore) *StoreSourceAuthority {
 	return &StoreSourceAuthority{
-		events:       events,
-		cases:        cases,
-		revokedObjID: make(map[string]bool),
+		events:  events,
+		cases:   cases,
+		revoked: make(map[scopedRevocationKey]bool),
 	}
 }
 
-func (a *StoreSourceAuthority) RevokeObject(objectID string) {
+func (a *StoreSourceAuthority) RevokeObject(tenantRef, envRef, kind, objectID string) {
 	a.mu.Lock()
-	a.revokedObjID[objectID] = true
+	a.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: kind, id: objectID}] = true
 	a.mu.Unlock()
 }
 
+func caseHasLinkedEvent(c casequeue.CaseRecord, source, eventRef string) bool {
+	for _, lnk := range c.EventLinks {
+		if lnk.EventRef == eventRef && (source == "" || lnk.SourceRef == source) {
+			return true
+		}
+	}
+	return false
+}
+
+func expectedSourcePermission(kind string) (string, bool) {
+	switch kind {
+	case "telemetry-event":
+		return search.PermissionTelemetryRead, true
+	case "artifact":
+		return casequeue.PermArtifactRead, true
+	case "evidence":
+		return casequeue.PermEvidenceRead, true
+	case "hypothesis":
+		return casequeue.PermHypothesisRead, true
+	case "finding":
+		return casequeue.PermFindingRead, true
+	default:
+		return "", false
+	}
+}
+
 func (a *StoreSourceAuthority) ResolveSourceIdentity(ctx context.Context, tenantRef, environmentRef, caseID, sourceRef string) (timeline.SourceOwnerIdentity, error) {
+	if a == nil || a.cases == nil || a.events == nil || ctx == nil || ctx.Err() != nil {
+		return timeline.SourceOwnerIdentity{}, errors.New("source authority unavailable")
+	}
 	parts := strings.SplitN(sourceRef, ":", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return timeline.SourceOwnerIdentity{}, errors.New("invalid canonical source reference")
+	}
+	c, caseOK := a.cases.GetCase(tenantRef, caseID)
+	if !caseOK || c.EnvironmentRef != environmentRef {
+		return timeline.SourceOwnerIdentity{}, errors.New("case unavailable")
 	}
 	prefix, id := parts[0], parts[1]
 	switch prefix {
 	case "event":
 		sub := strings.SplitN(id, "@", 2)
-		if len(sub) != 2 {
-			return timeline.SourceOwnerIdentity{}, errors.New("invalid event source reference")
+		if len(sub) != 2 || !caseHasLinkedEvent(c, sub[0], sub[1]) {
+			return timeline.SourceOwnerIdentity{}, errors.New("event not linked to case")
 		}
 		rec, err := a.events.GetEvent(ctx, tenantRef, environmentRef, sub[0], sub[1])
 		if err != nil {
@@ -198,39 +243,104 @@ func (a *StoreSourceAuthority) ResolveSourceIdentity(ctx context.Context, tenant
 	}
 }
 
-func (a *StoreSourceAuthority) AuthorizeSourceRead(_ context.Context, principal timeline.PrincipalIdentity, ident timeline.SourceOwnerIdentity, permission string) (string, error) {
-	a.mu.RLock()
-	revoked := a.revokedObjID[ident.ObjectID]
-	a.mu.RUnlock()
-	if revoked || !principalHasPerm(principal.Permissions, permission) {
+// AuthorizeSourceRead re-verifies tenant/env binding, canonical kind->permission mapping,
+// scoped revocation, AND live object ownership/Case membership (P1-1).
+func (a *StoreSourceAuthority) AuthorizeSourceRead(ctx context.Context, principal timeline.PrincipalIdentity, ident timeline.SourceOwnerIdentity, permission string) (string, error) {
+	if a == nil || a.cases == nil || a.events == nil || ctx == nil || ctx.Err() != nil {
 		return "deny", nil
+	}
+	if ident.Tenant != principal.TenantRef || ident.Environment != principal.EnvironmentRef {
+		return "deny", nil
+	}
+	wantPerm, supported := expectedSourcePermission(ident.Kind)
+	if !supported || permission != wantPerm || !principalHasPerm(principal.Permissions, wantPerm) {
+		return "deny", nil
+	}
+	a.mu.RLock()
+	revoked := a.revoked[scopedRevocationKey{tenant: ident.Tenant, env: ident.Environment, kind: ident.Kind, id: ident.ObjectID}]
+	a.mu.RUnlock()
+	if revoked {
+		return "deny", nil
+	}
+	c, caseOK := a.cases.GetCase(ident.Tenant, ident.CaseID)
+	if !caseOK || c.EnvironmentRef != ident.Environment {
+		return "deny", nil
+	}
+	switch ident.Kind {
+	case "telemetry-event":
+		for _, lnk := range c.EventLinks {
+			if lnk.EventRef == ident.ObjectID {
+				if _, err := a.events.GetEvent(ctx, ident.Tenant, ident.Environment, lnk.SourceRef, ident.ObjectID); err == nil {
+					return "allow", nil
+				}
+			}
+		}
+		return "deny", nil
+	case "artifact":
+		art, ok := a.cases.GetArtifact(ident.Tenant, ident.ObjectID)
+		if !ok || art.EnvironmentRef != ident.Environment || art.CaseID != ident.CaseID {
+			return "deny", nil
+		}
+	case "evidence":
+		ev, ok := a.cases.GetEvidence(ident.Tenant, ident.ObjectID)
+		if !ok || ev.EnvironmentRef != ident.Environment || ev.CaseID != ident.CaseID {
+			return "deny", nil
+		}
+	case "hypothesis":
+		h, ok := a.cases.GetHypothesis(ident.Tenant, ident.ObjectID)
+		if !ok || h.EnvironmentRef != ident.Environment || h.CaseID != ident.CaseID {
+			return "deny", nil
+		}
+	case "finding":
+		f, ok := a.cases.GetFinding(ident.Tenant, ident.ObjectID)
+		if !ok || f.EnvironmentRef != ident.Environment || f.CaseID != ident.CaseID {
+			return "deny", nil
+		}
 	}
 	return "allow", nil
 }
 
 // WorkspaceReferenceResolver wires Hunt Management ReferenceOwnerResolver to live SearchJobStore,
-// SavedQueryAssetStore, and InvestigateCaseStore.
+// SavedQueryAssetStore, and InvestigateCaseStore with accurate degraded/stale/unavailable state mapping (P1-10).
 type WorkspaceReferenceResolver struct {
-	jobs      search.SearchJobStore
-	assets    savedquery.SavedQueryAssetStore
-	cases     *casequeue.InvestigateCaseStore
-	mu        sync.RWMutex
-	revokedID map[string]bool
+	jobs    search.SearchJobStore
+	execs   search.QueryExecutionStore
+	assets  savedquery.SavedQueryAssetStore
+	cases   *casequeue.InvestigateCaseStore
+	now     func() time.Time
+	mu      sync.RWMutex
+	revoked map[scopedRevocationKey]bool
 }
 
 func NewWorkspaceReferenceResolver(jobs search.SearchJobStore, assets savedquery.SavedQueryAssetStore, cases *casequeue.InvestigateCaseStore) *WorkspaceReferenceResolver {
-	return &WorkspaceReferenceResolver{jobs: jobs, assets: assets, cases: cases, revokedID: make(map[string]bool)}
+	return &WorkspaceReferenceResolver{
+		jobs:    jobs,
+		assets:  assets,
+		cases:   cases,
+		now:     func() time.Time { return time.Now().UTC() },
+		revoked: make(map[scopedRevocationKey]bool),
+	}
 }
 
-func (r *WorkspaceReferenceResolver) RevokeReference(id string) {
+func (r *WorkspaceReferenceResolver) WithExecutionStore(execs search.QueryExecutionStore) *WorkspaceReferenceResolver {
+	if r != nil {
+		r.execs = execs
+	}
+	return r
+}
+
+func (r *WorkspaceReferenceResolver) RevokeReference(tenantRef, envRef string, kind hunt.ReferenceKind, id string) {
 	r.mu.Lock()
-	r.revokedID[id] = true
+	r.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: string(kind), id: id}] = true
 	r.mu.Unlock()
 }
 
 func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req hunt.ReferenceResolutionRequest) (hunt.ResolvedReference, error) {
+	if r == nil || ctx == nil || ctx.Err() != nil {
+		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
+	}
 	r.mu.RLock()
-	revoked := r.revokedID[req.ID]
+	revoked := r.revoked[scopedRevocationKey{tenant: req.TenantRef, env: req.EnvironmentRef, kind: string(req.Kind), id: req.ID}]
 	r.mu.RUnlock()
 	if revoked {
 		return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
@@ -241,9 +351,17 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 		if err != nil {
 			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
 		}
-		state := hunt.ReferenceAvailable
-		if job.State == search.JobPartial {
+		state := hunt.ReferenceUnavailable
+		switch job.State {
+		case search.JobCompleted:
+			state = hunt.ReferenceAvailable
+		case search.JobPartial:
 			state = hunt.ReferencePartial
+		}
+		if (state == hunt.ReferenceAvailable || state == hunt.ReferencePartial) && r.execs != nil && job.RunID != "" {
+			if execRec, execErr := r.execs.GetExecution(ctx, req.TenantRef, job.RunID); execErr == nil && !execRec.ExpiresAt.IsZero() && !r.now().Before(execRec.ExpiresAt.UTC()) {
+				state = hunt.ReferenceStale
+			}
 		}
 		return hunt.ResolvedReference{
 			Exists: true, Allowed: true, TenantRef: job.Provenance.TenantRef,
@@ -255,12 +373,20 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
 		}
 		for _, a := range all {
-			if a.QueryRef == req.ID {
-				return hunt.ResolvedReference{
-					Exists: true, Allowed: true, TenantRef: a.TenantRef,
-					EnvironmentRef: a.EnvironmentRef, State: hunt.ReferenceAvailable,
-				}, nil
+			if a.QueryRef != req.ID {
+				continue
 			}
+			state := hunt.ReferenceAvailable
+			switch a.LifecycleState {
+			case savedquery.LifecycleIncompatible, savedquery.LifecycleArchived:
+				state = hunt.ReferenceUnavailable
+			case savedquery.LifecycleDeprecated, savedquery.LifecycleSuperseded:
+				state = hunt.ReferenceStale
+			}
+			return hunt.ResolvedReference{
+				Exists: true, Allowed: true, TenantRef: a.TenantRef,
+				EnvironmentRef: a.EnvironmentRef, State: state,
+			}, nil
 		}
 		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
 	case hunt.ReferenceHypothesis:
@@ -271,6 +397,15 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 		return hunt.ResolvedReference{
 			Exists: true, Allowed: true, TenantRef: h.TenantRef,
 			EnvironmentRef: h.EnvironmentRef, State: hunt.ReferenceAvailable,
+		}, nil
+	case hunt.ReferenceCase:
+		c, ok := r.cases.GetCase(req.TenantRef, req.ID)
+		if !ok {
+			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
+		}
+		return hunt.ResolvedReference{
+			Exists: true, Allowed: true, TenantRef: c.TenantRef,
+			EnvironmentRef: c.EnvironmentRef, State: hunt.ReferenceAvailable,
 		}, nil
 	default:
 		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
@@ -337,25 +472,39 @@ func NewInvestigateWorkspace(
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	backend, _ := search.NewDeterministicQueryBackend(telStore, execStore)
-	orch, _ := search.NewAuthorizedOrchestrator(backend, opAuth)
-	coord, _ := search.NewSearchJobCoordinator(orch, jobStore)
+	backend, err := search.NewDeterministicQueryBackend(telStore, execStore)
+	capture(err)
+	orch, err := search.NewAuthorizedOrchestrator(backend, opAuth)
+	capture(err)
+	coord, err := search.NewSearchJobCoordinator(orch, jobStore)
+	capture(err)
 	policy := NewUnifiedClass2Policy()
 	assetSvc := savedquery.NewSavedQueryAssetService(assetStore, schemaCatalog, policy, coord)
-	refResolver := NewWorkspaceReferenceResolver(jobStore, assetStore, caseStore)
+	refResolver := NewWorkspaceReferenceResolver(jobStore, assetStore, caseStore).WithExecutionStore(execStore)
 	huntSvc := hunt.NewHuntService(huntStore, policy, refResolver, coord, jobStore, assetSvc).WithExecutionStore(execStore)
 
 	cPol := casePolicyAdapter{base: policy}
-	caseSvc, _ := casequeue.NewCaseService(caseStore, cPol, incidents)
-	viewSvc, _ := casequeue.NewSavedViewService(caseStore, cPol)
-	hypSvc, _ := casequeue.NewHypothesisService(caseStore, cPol)
-	linkSvc, _ := casequeue.NewObjectLinkService(caseStore, cPol)
-	artSvc, _ := casequeue.NewArtifactService(caseStore, cPol)
-	evSvc, _ := casequeue.NewEvidenceService(caseStore, cPol)
-	fndSvc, _ := casequeue.NewFindingService(caseStore, cPol)
+	caseSvc, err := casequeue.NewCaseService(caseStore, cPol, incidents)
+	capture(err)
+	viewSvc, err := casequeue.NewSavedViewService(caseStore, cPol)
+	capture(err)
+	hypSvc, err := casequeue.NewHypothesisService(caseStore, cPol)
+	capture(err)
+	linkSvc, err := casequeue.NewObjectLinkService(caseStore, cPol)
+	capture(err)
+	artSvc, err := casequeue.NewArtifactService(caseStore, cPol)
+	capture(err)
+	evSvc, err := casequeue.NewEvidenceService(caseStore, cPol)
+	capture(err)
+	fndSvc, err := casequeue.NewFindingService(caseStore, cPol)
+	capture(err)
 	caseAuth := NewStoreCaseAuthority(caseStore)
 	srcAuth := NewStoreSourceAuthority(telStore, caseStore)
-	tlSvc, _ := timeline.NewTimelineMutationService(tlStore, timelinePolicyAdapter{base: policy}, caseAuth, srcAuth)
+	tlSvc, err := timeline.NewTimelineMutationService(tlStore, timelinePolicyAdapter{base: policy}, caseAuth, srcAuth)
+	capture(err)
+	if firstErr != nil {
+		return nil, firstErr
+	}
 
 	return &InvestigateWorkspace{
 		Dir:               dir,
