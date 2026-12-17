@@ -36,8 +36,12 @@ func prepareHuntManagementProbeContext(ctx context.Context, root string) (huntMa
 	}
 
 	goMod := []byte("module cmdr.local/hunt-management-perf\n\ngo " + engineeringGoVersion +
-		"\n\nrequire " + huntManagementRuntimeModule + " v0.0.0\n\nreplace " +
-		huntManagementRuntimeModule + " => ../product-runtime/hunt-management\n")
+		"\n\nrequire (\n\t" + huntManagementRuntimeModule + " v0.0.0\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/event-search v0.0.0 // indirect\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets v0.0.0 // indirect\n)\n\nreplace (\n\t" +
+		huntManagementRuntimeModule + " => ../product-runtime/hunt-management\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/event-search => ../product-runtime/event-search\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets => ../product-runtime/saved-query-assets\n)\n")
 	if _, err := writeRepoFile(root, filepath.Join(tempDir, "go.mod"), goMod); err != nil {
 		cleanup()
 		return huntManagementProbe{}, func() {}, fmt.Errorf("write Hunt Management probe go.mod: %w", err)

@@ -30,6 +30,8 @@ var savedQueryAssetsAdversarialTests = []string{
 	"TestBuildExecutionHandoffRejectsUnknownAndDuplicateParameterBindings",
 	"TestExecutionHandoffDraftContainsNoSearchJobIdentityOrState",
 	"TestAUDIT_J_SavedQueryAssetsScopeAndOwnerResolution",
+	"TestPhase3SavedQueryAssetsLifecycleVersioningAndEventSearchExecution",
+	"TestPhase3SavedQueryAssetsNegativeAndStoreCoverage",
 }
 
 var savedQueryAssetsRequiredLimitations = []string{
@@ -458,8 +460,9 @@ func validateSavedQueryAssetsRuntimeUnchangedOrReverified(root, evidenceHead, cu
 }
 
 // validateSavedQueryAssetsHardeningFollowupProof accepts only the exact L2-approved
-// PR #253 REM-08 (AUDIT-J) 6-file CAP-INV-006 hardening delta (pinned by Git blob SHA-1)
-// anchored to the verified historical Go module blob, paired with fresh go test and go vet.
+// PR #253 REM-08 (AUDIT-J) 6-file or PR #256 Phase 3 8-file CAP-INV-006 delta
+// (pinned by Git blob SHA-1) anchored to the verified historical Go module blob,
+// paired with fresh go test and go vet.
 func validateSavedQueryAssetsHardeningFollowupProof(root, oldCommit, currentCommit string) error {
 	oldCommit, err := validateFullCommitID(oldCommit)
 	if err != nil {
@@ -480,24 +483,40 @@ func validateSavedQueryAssetsHardeningFollowupProof(root, oldCommit, currentComm
 		"product-runtime/saved-query-assets/scope_auth_test.go": "e2e4d777f7d3150194b21d5f02ece2db70c64429",
 		"product-runtime/saved-query-assets/types.go":           "ffc1dc9ced4d62b430e57fe5f8d1cd75ab5a600e",
 	}
+	approvedPR256 := map[string]string{
+		"product-runtime/saved-query-assets/go.mod":             "d11d5ac2c14a18433ba3c0045835dfa0e16502e5",
+		"product-runtime/saved-query-assets/handoff.go":         "e773f6b31be8cb1af6f3fa3373dae5341b26f3c0",
+		"product-runtime/saved-query-assets/projection.go":      "c0c955c6b286a005584e220d5df3db9716dcc265",
+		"product-runtime/saved-query-assets/scope_auth.go":      "f7197ef64b62fd5c55cd536c58ad7d70fa7b1965",
+		"product-runtime/saved-query-assets/scope_auth_test.go": "e2e4d777f7d3150194b21d5f02ece2db70c64429",
+		"product-runtime/saved-query-assets/service.go":         "ad533f921dc27459f732abb768efc9e599927de3",
+		"product-runtime/saved-query-assets/service_test.go":    "3e5e0cddb902a3229d7f926ec2a006e597c5cbea",
+		"product-runtime/saved-query-assets/types.go":           "ffc1dc9ced4d62b430e57fe5f8d1cd75ab5a600e",
+	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", savedQueryAssetsRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
 	out, err := diff.Output()
 	if err != nil {
 		return fmt.Errorf("inspect saved-query-assets source delta: %w", err)
 	}
 	paths := strings.Fields(strings.TrimSpace(string(out)))
-	if len(paths) != len(approvedPR253) {
-		return fmt.Errorf("expected exactly %d independently approved saved-query-assets hardening files, got %v", len(approvedPR253), paths)
+	var approved map[string]string
+	switch len(paths) {
+	case len(approvedPR253):
+		approved = approvedPR253
+	case len(approvedPR256):
+		approved = approvedPR256
+	default:
+		return fmt.Errorf("expected exactly %d or %d independently approved saved-query-assets files, got %v", len(approvedPR253), len(approvedPR256), paths)
 	}
 	for _, path := range paths {
-		want, ok := approvedPR253[path]
+		want, ok := approved[path]
 		if !ok {
 			return fmt.Errorf("unverified saved-query-assets runtime delta path %s", path)
 		}
 		blob := exec.Command("git", "-C", root, "rev-parse", "--verify", currentCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and allowlisted path.
 		got, err := blob.Output()
 		if err != nil || strings.TrimSpace(string(got)) != want {
-			return fmt.Errorf("saved-query-assets blob differs from reviewed PR #253 hardening for %s", path)
+			return fmt.Errorf("saved-query-assets blob differs from reviewed PR #253/#256 hardening for %s", path)
 		}
 		if path == "product-runtime/saved-query-assets/go.mod" {
 			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.

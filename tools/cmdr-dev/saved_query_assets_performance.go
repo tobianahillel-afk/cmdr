@@ -36,8 +36,10 @@ func prepareSavedQueryAssetsProbeContext(ctx context.Context, root string) (save
 	}
 
 	goMod := []byte("module cmdr.local/saved-query-assets-perf\n\ngo " + engineeringGoVersion +
-		"\n\nrequire " + savedQueryAssetsRuntimeModule + " v0.0.0\n\nreplace " +
-		savedQueryAssetsRuntimeModule + " => ../product-runtime/saved-query-assets\n")
+		"\n\nrequire (\n\t" + savedQueryAssetsRuntimeModule + " v0.0.0\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/event-search v0.0.0 // indirect\n)\n\nreplace (\n\t" +
+		savedQueryAssetsRuntimeModule + " => ../product-runtime/saved-query-assets\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/event-search => ../product-runtime/event-search\n)\n")
 	if _, err := writeRepoFile(root, filepath.Join(tempDir, "go.mod"), goMod); err != nil {
 		cleanup()
 		return savedQueryAssetsProbe{}, func() {}, fmt.Errorf("write Saved Query Assets probe go.mod: %w", err)

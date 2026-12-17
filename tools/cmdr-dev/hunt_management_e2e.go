@@ -24,6 +24,8 @@ var huntManagementAdversarialTests = []string{
 	"TestProjectRejectsAdditionalInvalidInputs",
 	"TestProjectionDoesNotSynthesizeOptionalCorrelationOrProvenance",
 	"TestAUDIT_J_HuntScopeAndOwnerResolution",
+	"TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion",
+	"TestPhase3HuntManagementNegativeAndStoreCoverage",
 }
 
 var huntManagementRequiredLimitations = []string{
@@ -329,8 +331,9 @@ func validateHuntManagementRuntimeUnchangedOrReverified(root, evidenceHead, curr
 }
 
 // validateHuntManagementHardeningFollowupProof accepts only the exact L2-approved
-// PR #253 REM-08 (AUDIT-J) 5-file CAP-INV-005 hardening delta (pinned by Git blob SHA-1)
-// anchored to the verified historical Go module blob, paired with fresh go test and go vet.
+// PR #253 REM-08 (AUDIT-J) 5-file or PR #256 Phase 3 7-file CAP-INV-005 delta
+// (pinned by Git blob SHA-1) anchored to the verified historical Go module blob,
+// paired with fresh go test and go vet.
 func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit string) error {
 	oldCommit, err := validateFullCommitID(oldCommit)
 	if err != nil {
@@ -350,24 +353,39 @@ func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit
 		"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
 		"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
 	}
+	approvedPR256 := map[string]string{
+		"product-runtime/hunt-management/go.mod":             "02cc6f420251a9cc83180982e70aa6bca2b447d1",
+		"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
+		"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
+		"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
+		"product-runtime/hunt-management/service.go":         "a2078ed913b2f07f1e2aac28cea28ba47f3f8978",
+		"product-runtime/hunt-management/service_test.go":    "fac309ba989df0d13ab75aec87387c3c0e32ce58",
+		"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
+	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", huntManagementRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
 	out, err := diff.Output()
 	if err != nil {
 		return fmt.Errorf("inspect hunt-management source delta: %w", err)
 	}
 	paths := strings.Fields(strings.TrimSpace(string(out)))
-	if len(paths) != len(approvedPR253) {
-		return fmt.Errorf("expected exactly %d independently approved hunt-management hardening files, got %v", len(approvedPR253), paths)
+	var approved map[string]string
+	switch len(paths) {
+	case len(approvedPR253):
+		approved = approvedPR253
+	case len(approvedPR256):
+		approved = approvedPR256
+	default:
+		return fmt.Errorf("expected exactly %d or %d independently approved hunt-management files, got %v", len(approvedPR253), len(approvedPR256), paths)
 	}
 	for _, path := range paths {
-		want, ok := approvedPR253[path]
+		want, ok := approved[path]
 		if !ok {
 			return fmt.Errorf("unverified hunt-management runtime delta path %s", path)
 		}
 		blob := exec.Command("git", "-C", root, "rev-parse", "--verify", currentCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and allowlisted path.
 		got, err := blob.Output()
 		if err != nil || strings.TrimSpace(string(got)) != want {
-			return fmt.Errorf("hunt-management blob differs from reviewed PR #253 hardening for %s", path)
+			return fmt.Errorf("hunt-management blob differs from reviewed PR #253/#256 hardening for %s", path)
 		}
 		if path == "product-runtime/hunt-management/go.mod" {
 			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.

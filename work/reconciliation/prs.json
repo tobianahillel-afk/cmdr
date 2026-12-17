@@ -5270,5 +5270,33 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "CAP-SET-009 Platform Settings Secret Reference runtime & projections (14th stdlib-only boundary), CAP-STD-015 Studio dependency boundaries, real Settings port wiring into CAP-STD-003/004, L2 Round 1+2 remediation, and PR #253 reconciliation."
+  },
+  {
+    "pr_number": 255,
+    "title": "feat(studio): complete CAP-STD-001/002/007/008/009/016 chain, unified store & AI-free E2E journey",
+    "head_branch": "feat/cap-std-001-002-007-008-009-studio-chain",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Phase 2 Studio Chain Completion: adds UnifiedStudioStore (FileCatalogStore + FileToolStore + ToolToCatalogAsset + LibraryCatalogFacade for CAP-STD-001/002), EligibilityService (CAP-STD-007 7 canonical states, Govern read-only boundary, OPEN-013 hook), ToolCallService + durable FileToolCallStore + CAP-STD-016 cross-product handoff + real CanonicalToolCallProvenanceVerifier wired into CAP-STD-005 (CAP-STD-008/009/016, REQ-PROD-006 5 verbs permanently blocked, 96-bit crypto/rand + atomic seq generateUniqueStudioID addressing Codex P1 PRRT_kwDOR7G4ec7ECWRd), and full AI-free Studio E2E journey certification (studio_e2e_journey_test.go + studio_chain_coverage_test.go); reconciles PR #254; independent read-only L2 Round 3 L2_APPROVE at 523c6979 (all 12 Round 1 findings + Codex P1 closed, 0 P0/P1/P2), PR kernel 50093072048 + full-kernel 50093072118 + coexist 50093072141 PASS, post-merge main engineering-kernel 50097310211 + engineering-kernel-full 50097310224 + coexist 50097309737 PASS, squash-merged without --admin at commit 5fc2c8e179fc67757543cb7236768033a76a1453.",
+    "commit": "5fc2c8e179fc67757543cb7236768033a76a1453",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/studio-catalog/auth.go",
+      "product-runtime/studio-catalog/eligibility.go",
+      "product-runtime/studio-catalog/studio_chain_coverage_test.go",
+      "product-runtime/studio-catalog/studio_e2e_journey_test.go",
+      "product-runtime/studio-catalog/tool.go",
+      "product-runtime/studio-catalog/tool_call.go",
+      "product-runtime/studio-catalog/tool_output.go",
+      "product-runtime/studio-catalog/unified_store.go",
+      "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+      "work/lots/E10-STD-004A-INPUT/HANDOFF.json",
+      "work/lots/E10-STD-005A-OUTPUT/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "UnifiedStudioStore/LibraryCatalogFacade (CAP-STD-001/002), CAP-STD-007 EligibilityService, CAP-STD-008/009/016 ToolCallService & FileToolCallStore, real CanonicalToolCallProvenanceVerifier wired into CAP-STD-005, full AI-free Studio E2E journey, Codex P1 unique-ID remediation, and PR #254 reconciliation."
   }
 ]
