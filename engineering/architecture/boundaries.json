@@ -93,7 +93,10 @@
         "product-runtime/hunt-management/**"
       ],
       "mutable_by_implementation": true,
-      "may_depend_on": []
+      "may_depend_on": [
+        "event-search-runtime",
+        "saved-query-assets-runtime"
+      ]
     },
     {
       "id": "saved-query-assets-runtime",
@@ -102,7 +105,9 @@
         "product-runtime/saved-query-assets/**"
       ],
       "mutable_by_implementation": true,
-      "may_depend_on": []
+      "may_depend_on": [
+        "event-search-runtime"
+      ]
     },
     {
       "id": "case-queue-runtime",
@@ -151,7 +156,8 @@
       ],
       "mutable_by_implementation": true,
       "may_depend_on": [
-        "event-inspection-runtime"
+        "event-inspection-runtime",
+        "event-search-runtime"
       ]
     },
     {

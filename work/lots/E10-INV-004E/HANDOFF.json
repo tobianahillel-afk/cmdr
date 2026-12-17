@@ -4,6 +4,7 @@
   "result": "VERIFIED",
   "implementation_commit": "dfa2fe9786b375fc625dbf0a86f0913bf8569a54",
   "final_validated_head": "733cf28051ff6ca431de778bf30b4755d6aab4bd",
+  "runtime_tree_digest": "sha256:bdf8c5ba9d73dca3a7efae19bf68b67ec9d0fe4dbd681d0bb6c42072bb735687",
   "pull_request": 245,
   "evidence": {
     "push_run": 48407961039,
