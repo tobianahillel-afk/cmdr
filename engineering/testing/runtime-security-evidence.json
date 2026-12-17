@@ -3,8 +3,8 @@
   "status": "measured",
   "reason": "Measured runtime security evidence for Phase 3 Part 1 PR #256 (CAP-INV-002 Event Search durable engine/results/case-link + CAP-INV-004 Event Inspection actions & live HTTP host adapters + CAP-INV-006 Saved Query Assets 7-state versioned durable service & Event Search execution + CAP-INV-005 Hunt Management 7-state durable service, inconclusive enforcement & selective Case promotion across 14 implemented boundaries); anchored at main 5fc2c8e1 (PR #255).",
   "source_commit": "5fc2c8e179fc67757543cb7236768033a76a1453",
-  "watched_tree_digest": "sha256:9fe360b277e24136f10e6d2999569f3e2e6a5e56390941ba34c59ccefb3168f1",
-  "global_coverage_percent": 91.97388040516222,
+  "watched_tree_digest": "sha256:cca78179afd313eea9816e3ac47917a28f4845cf1e0a6224ff800cce1a3e52fb",
+  "global_coverage_percent": 91.976355692624,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

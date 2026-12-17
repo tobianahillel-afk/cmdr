@@ -154,7 +154,8 @@ func (o *TelemetryStoreOwner) ReadAuthorizedInspectionEvent(ctx context.Context,
 			evState = inspection.StatePartial
 		}
 	}
-	if decision.RawDecision == inspection.AccessDeny && decision.RenderDecision == inspection.AccessAllow && evState == inspection.StateAvailable {
+	redactionsActive := hasActiveRedactions(decision.RedactedFields)
+	if (redactionsActive || (decision.RawDecision == inspection.AccessDeny && decision.RenderDecision == inspection.AccessAllow)) && evState == inspection.StateAvailable {
 		evState = inspection.StateRestricted
 	}
 
@@ -164,10 +165,14 @@ func (o *TelemetryStoreOwner) ReadAuthorizedInspectionEvent(ctx context.Context,
 	var rawPayload []byte
 	if decision.RawDecision == inspection.AccessAllow {
 		rawSensitive = redactFieldMap(rec.RawDerivedSensitive, decision.RedactedFields)
-		rawPayload = append([]byte(nil), rec.RawPayload...)
+		// Fail closed on opaque payload bytes whenever classified-field redactions are active:
+		// raw/rendered bytes may contain unparsed, encoded, or partial copies of redacted fields.
+		if !redactionsActive {
+			rawPayload = append([]byte(nil), rec.RawPayload...)
+		}
 	}
 	var renderedPayload []byte
-	if decision.RenderDecision == inspection.AccessAllow {
+	if decision.RenderDecision == inspection.AccessAllow && !redactionsActive {
 		renderedPayload = append([]byte(nil), rec.RenderedPayload...)
 	}
 
@@ -216,6 +221,15 @@ func (o *TelemetryStoreOwner) ReadAuthorizedInspectionEvent(ctx context.Context,
 			Enrichments:         enrichments,
 		},
 	}, nil
+}
+
+func hasActiveRedactions(redacted map[string]bool) bool {
+	for _, on := range redacted {
+		if on {
+			return true
+		}
+	}
+	return false
 }
 
 func redactFieldMap(in map[string]string, redacted map[string]bool) map[string]string {

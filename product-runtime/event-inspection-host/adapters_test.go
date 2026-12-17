@@ -70,10 +70,10 @@ func TestPhase3InspectionHostRealOwnerAdaptersAndEndToEndHTTP(t *testing.T) {
 		EventRef: "ev-host-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
 		DataSourceRef: "ds-edr", SourceKind: "edr", ParserRef: "p-edr", ParserVersion: "1.0", ParserStatus: "ok",
 		OccurredAt: now.Add(-5 * time.Minute), IngestedAt: now.Add(-4 * time.Minute),
-		SourceFields:        map[string]string{"host": "wkst-01", "secret_col": "hidden"},
+		SourceFields:        map[string]string{"host": "wkst-01", "secret_col": "private-value"},
 		NormalizedFields:    map[string]string{"event.action": "login"},
-		RawPayload:          []byte(`{"raw":"line"}`),
-		RenderedPayload:     []byte(`login on wkst-01`),
+		RawPayload:          []byte(`{"raw":"line","secret_col":"private-value"}`),
+		RenderedPayload:     []byte(`login on wkst-01 secret_col=private-value`),
 		RawDerivedSensitive: map[string]string{"raw_cmd": "whoami"},
 		Enrichments:         []eventsearch.TelemetryEnrichment{{Producer: "geo", Version: "v1", Freshness: "fresh", Values: map[string]string{"country": "FR"}}},
 	})
@@ -154,6 +154,9 @@ func TestPhase3InspectionHostRealOwnerAdaptersAndEndToEndHTTP(t *testing.T) {
 	sf := out["sourceFields"].(map[string]any)
 	if _, leaked := sf["secret_col"]; leaked {
 		t.Fatal("redacted secret_col leaked in HTTP inspection response!")
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte("private-value")) {
+		t.Fatalf("Codex P1 regression: redacted field value leaked via payload in HTTP response: %s", rec.Body.String())
 	}
 
 	// 2. Wrong RunID or unlinked EventRef fails closed 404!
@@ -263,6 +266,43 @@ func TestPhase3InspectionHostRealOwnerAdaptersAndEndToEndHTTP(t *testing.T) {
 		TenantRef: "tenant-a", EnvironmentRef: "env-prod", EventRef: "ev-host-1", SourceHint: "src-edr",
 	}); fErr == nil || gotFail.Allowed {
 		t.Fatalf("P2-3 GetSourceFreshness error must fail closed: %#v err=%v", gotFail, fErr)
+	}
+
+	// Codex P1 Regression (PRRT_kwDOR7G4ec7Fs_gY): when RedactedFields marks any classified field active,
+	// BOTH RawPayload and RenderedPayload MUST be withheld fail-closed even when RawDecision/RenderDecision == AccessAllow,
+	// and evState transitions to StateRestricted; inactive redactions (false/empty) preserve payloads normally.
+	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
+		Available: true, Stale: false, CheckedAt: now,
+	})
+	telBothAllowRedacted, _ := NewTelemetryStoreOwner(telStore, stubTelemetryPolicy{
+		dec: TelemetryAccessDecision{
+			Allowed: true, RawDecision: inspection.AccessAllow, RenderDecision: inspection.AccessAllow,
+			RedactedFields: map[string]bool{"secret_col": true},
+		},
+	})
+	gotRedacted, err := telBothAllowRedacted.ReadAuthorizedInspectionEvent(ctx, sess, Request{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", EventRef: "ev-host-1", SourceHint: "src-edr",
+	})
+	if err != nil || !gotRedacted.Allowed || gotRedacted.Event.State != inspection.StateRestricted ||
+		len(gotRedacted.Event.RawPayload) != 0 || len(gotRedacted.Event.RenderedPayload) != 0 {
+		t.Fatalf("Codex P1: active redaction must withhold raw & rendered payloads and set StateRestricted: %#v err=%v", gotRedacted, err)
+	}
+	if _, leaked := gotRedacted.Event.SourceFields["secret_col"]; leaked {
+		t.Fatal("Codex P1: secret_col leaked in SourceFields")
+	}
+	telNoRedaction, _ := NewTelemetryStoreOwner(telStore, stubTelemetryPolicy{
+		dec: TelemetryAccessDecision{
+			Allowed: true, RawDecision: inspection.AccessAllow, RenderDecision: inspection.AccessAllow,
+			RedactedFields: map[string]bool{"secret_col": false},
+		},
+	})
+	gotUnredacted, err := telNoRedaction.ReadAuthorizedInspectionEvent(ctx, sess, Request{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", EventRef: "ev-host-1", SourceHint: "src-edr",
+	})
+	if err != nil || !gotUnredacted.Allowed || gotUnredacted.Event.State != inspection.StateAvailable ||
+		len(gotUnredacted.Event.RawPayload) == 0 || len(gotUnredacted.Event.RenderedPayload) == 0 {
+		t.Fatalf("inactive redaction map must preserve raw & rendered payloads and StateAvailable: %#v err=%v", gotUnredacted, err)
 	}
 }
 
