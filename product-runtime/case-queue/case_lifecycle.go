@@ -1,0 +1,1183 @@
+package casequeue
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
+	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
+	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
+)
+
+// -------------------------------------------------------------------------
+// CAP-INV-101 & CAP-INV-102: CaseService (Lifecycle, Assignment, Links, Export)
+// -------------------------------------------------------------------------
+
+type CaseService struct {
+	store     *InvestigateCaseStore
+	policy    Class2PolicyPort
+	incidents IncidentReadPort
+	now       func() time.Time
+}
+
+func NewCaseService(store *InvestigateCaseStore, policy Class2PolicyPort, incidents IncidentReadPort) (*CaseService, error) {
+	if store == nil {
+		return nil, ErrStoreInvalid
+	}
+	return &CaseService{
+		store:     store,
+		policy:    policy,
+		incidents: incidents,
+		now:       func() time.Time { return time.Now().UTC() },
+	}, nil
+}
+
+type CreateCaseRequest struct {
+	HumanID         string
+	Title           string
+	Objective       string
+	Scope           string
+	NextAction      string
+	OwnerRef        string
+	ContributorRefs []string
+	InitialState    CaseState
+	Rationale       string
+}
+
+func (s *CaseService) CreateCase(ctx context.Context, caller CallerContext, req CreateCaseRequest) (CaseRecord, error) {
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.create", "new-case"); err != nil {
+		return CaseRecord{}, err
+	}
+	if !validFreeText(req.Title, 200) || !validFreeText(req.Objective, 1000) || !validFreeText(req.Scope, 1000) || !validOptionalText(req.NextAction, 300) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	ownerRef := strings.TrimSpace(req.OwnerRef)
+	if ownerRef == "" {
+		ownerRef = caller.ActorRef
+	}
+	contribs, err := sanitizeActorList(req.ContributorRefs, ownerRef)
+	state := req.InitialState
+	if state == "" {
+		state = CaseOpen
+	}
+	if !validScopeRef(ownerRef) || isWildcardScope(ownerRef) || err != nil ||
+		(state != CaseRequested && state != CaseOpen && state != CaseActive) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	now := s.now()
+	id := newOpaqueID("case")
+	humanID := strings.TrimSpace(req.HumanID)
+	if humanID == "" {
+		humanID = strings.ToUpper(id)
+	}
+	if !validScopeRef(humanID) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	rec := CaseRecord{
+		CaseID:          id,
+		HumanID:         humanID,
+		TenantRef:       caller.TenantRef,
+		EnvironmentRef:  caller.EnvironmentRef,
+		Title:           strings.TrimSpace(req.Title),
+		Objective:       strings.TrimSpace(req.Objective),
+		Scope:           strings.TrimSpace(req.Scope),
+		NextAction:      strings.TrimSpace(req.NextAction),
+		State:           state,
+		OwnerRef:        ownerRef,
+		ContributorRefs: contribs,
+		Freshness:       "available",
+		ActivityState:   "available",
+		MetadataVersion: 1,
+		Revision:        1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		AuditTrail: []AuditEntry{{
+			AuditID:       newOpaqueID("aud"),
+			Timestamp:     now,
+			ActorRef:      caller.ActorRef,
+			Action:        "case.create",
+			Capability:    "CAP-INV-102",
+			TargetKind:    "case",
+			TargetID:      id,
+			Rationale:     strings.TrimSpace(req.Rationale),
+			CorrelationID: caller.CorrelationID,
+		}},
+	}
+	k := scopedKey{caller.TenantRef, id}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	s.store.cases[k] = cloneCaseRecord(rec)
+	if err := s.store.persistLocked(); err != nil {
+		delete(s.store.cases, k)
+		return CaseRecord{}, err
+	}
+	return cloneCaseRecord(rec), nil
+}
+
+type UpdateCaseMetadataRequest struct {
+	CaseID           string
+	ExpectedRevision uint64
+	Objective        string
+	Scope            string
+	NextAction       string
+	Rationale        string
+}
+
+func (s *CaseService) UpdateMetadata(ctx context.Context, caller CallerContext, req UpdateCaseMetadataRequest) (CaseRecord, error) {
+	if !validScopeRef(req.CaseID) || !validFreeText(req.Objective, 1000) || !validFreeText(req.Scope, 1000) || !validOptionalText(req.NextAction, 300) || !validFreeText(req.Rationale, 500) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.update-metadata", req.CaseID); err != nil {
+		return CaseRecord{}, err
+	}
+	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, "case.update-metadata", "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+		c.Objective = strings.TrimSpace(req.Objective)
+		c.Scope = strings.TrimSpace(req.Scope)
+		c.NextAction = strings.TrimSpace(req.NextAction)
+		c.MetadataVersion++
+		return nil
+	})
+}
+
+type AssignCaseRequest struct {
+	CaseID           string
+	ExpectedRevision uint64
+	OwnerRef         string
+	ContributorRefs  []string
+	Rationale        string
+	FromCaseQueue    bool
+}
+
+// AssignCase handles CAP-INV-102 Case ownership/contributor assignment (and CAP-INV-101 delegation).
+func (s *CaseService) AssignCase(ctx context.Context, caller CallerContext, req AssignCaseRequest) (CaseRecord, error) {
+	contribs, err := sanitizeActorList(req.ContributorRefs, req.OwnerRef)
+	if !validScopeRef(req.CaseID) || !validScopeRef(req.OwnerRef) || isWildcardScope(req.OwnerRef) || !validFreeText(req.Rationale, 500) || err != nil {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	action := "case.assign"
+	if req.FromCaseQueue {
+		action = "case-queue.delegate-assign"
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", action, req.CaseID); err != nil {
+		return CaseRecord{}, err
+	}
+	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, action, "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+		c.OwnerRef = req.OwnerRef
+		c.ContributorRefs = contribs
+		return nil
+	})
+}
+
+type TransitionCaseRequest struct {
+	CaseID           string
+	ExpectedRevision uint64
+	TargetState      CaseState
+	Rationale        string
+}
+
+func (s *CaseService) TransitionState(ctx context.Context, caller CallerContext, req TransitionCaseRequest) (CaseRecord, error) {
+	if !validScopeRef(req.CaseID) || !req.TargetState.IsValid() || !validFreeText(req.Rationale, 500) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.transition", req.CaseID); err != nil {
+		return CaseRecord{}, err
+	}
+	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, "case.transition:"+string(req.TargetState), "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+		if c.State == CaseClosed && req.TargetState != CaseReopened {
+			return fmt.Errorf("%w: closed Case must transition to reopened first", ErrForbiddenInvariant)
+		}
+		if req.TargetState == CaseReopened && c.State != CaseClosed {
+			return fmt.Errorf("%w: only a closed Case may be reopened", ErrForbiddenInvariant)
+		}
+		c.PriorState = c.State
+		c.State = req.TargetState
+		if req.TargetState == CaseClosed {
+			c.CloseReason = strings.TrimSpace(req.Rationale)
+		} else if req.TargetState == CaseReopened {
+			c.ReopenReason = strings.TrimSpace(req.Rationale)
+		}
+		return nil
+	})
+}
+
+type LinkIncidentResult struct {
+	Case            CaseRecord `json:"case"`
+	IncidentID      string     `json:"incident_id"`
+	IncidentMutated bool       `json:"incident_mutated"`
+}
+
+// LinkIncident links one or more Command Incidents to a Case read-only without mutating Command ownership.
+func (s *CaseService) LinkIncident(ctx context.Context, caller CallerContext, caseID string, expectedRev uint64, incidentID, rationale string) (LinkIncidentResult, error) {
+	if !validScopeRef(caseID) || !validScopeRef(incidentID) || isWildcardScope(incidentID) || !validFreeText(rationale, 500) {
+		return LinkIncidentResult{}, ErrInvalidInput
+	}
+	if !hasPermission(caller.Permissions, PermIncidentRead) || isNilInterface(s.incidents) {
+		return LinkIncidentResult{}, ErrUnauthorized
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.link-incident", caseID); err != nil {
+		return LinkIncidentResult{}, err
+	}
+	ri, err := s.incidents.ResolveIncidentReadOnly(ctx, caller.TenantRef, caller.EnvironmentRef, incidentID)
+	if err != nil || !ri.Exists || !ri.Allowed || ri.TenantRef != caller.TenantRef || (ri.EnvironmentRef != "" && ri.EnvironmentRef != caller.EnvironmentRef) {
+		return LinkIncidentResult{}, ErrUnauthorized
+	}
+	updated, err := s.mutateCase(caller, caseID, expectedRev, "case.link-incident", "CAP-INV-102", rationale, func(c *CaseRecord) error {
+		for _, id := range c.LinkedIncidentIDs {
+			if id == incidentID {
+				return nil
+			}
+		}
+		c.LinkedIncidentIDs = append(c.LinkedIncidentIDs, incidentID)
+		sort.Strings(c.LinkedIncidentIDs)
+		return nil
+	})
+	if err != nil {
+		return LinkIncidentResult{}, err
+	}
+	return LinkIncidentResult{Case: updated, IncidentID: incidentID, IncidentMutated: false}, nil
+}
+
+// AcceptHuntPromotion creates a new Case from a selective Hunt CasePromotionPackage (CAP-INV-005 -> CAP-INV-102)
+// preserving Hunt provenance without mutating the Hunt or auto-confirming Findings.
+func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerContext, pkg *hunt.CasePromotionPackage, title string) (CaseRecord, error) {
+	if pkg == nil || pkg.TenantRef != caller.TenantRef || pkg.EnvironmentRef != caller.EnvironmentRef ||
+		!validScopeRef(pkg.SourceHuntID) || !validScopeRef(pkg.PromotionID) || len(pkg.SelectedReferences) == 0 ||
+		pkg.HuntMutatedIntoCase || pkg.AutoConfirmedFinding || !validFreeText(title, 200) || !validFreeText(pkg.Summary, 1000) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.accept-hunt-promotion", pkg.SourceHuntID); err != nil {
+		return CaseRecord{}, err
+	}
+	now := s.now()
+	id := newOpaqueID("case")
+	contribs, _ := sanitizeActorList(pkg.ContributorRefs, caller.ActorRef)
+	rec := CaseRecord{
+		CaseID:          id,
+		HumanID:         strings.ToUpper(id),
+		TenantRef:       caller.TenantRef,
+		EnvironmentRef:  caller.EnvironmentRef,
+		Title:           strings.TrimSpace(title),
+		Objective:       pkg.Question,
+		Scope:           pkg.Scope,
+		NextAction:      "review-promoted-hunt-references",
+		State:           CaseOpen,
+		OwnerRef:        caller.ActorRef,
+		ContributorRefs: contribs,
+		HuntLinks: []HuntProvenanceLink{{
+			PromotionID: pkg.PromotionID,
+			HuntID:      pkg.SourceHuntID,
+			HuntState:   string(pkg.SourceHuntState),
+			Summary:     pkg.Summary,
+			Limitations: append([]string(nil), pkg.Limitations...),
+			LinkedAt:    now,
+		}},
+		Freshness:       "available",
+		ActivityState:   "available",
+		MetadataVersion: 1,
+		Revision:        1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		AuditTrail: []AuditEntry{{
+			AuditID:       newOpaqueID("aud"),
+			Timestamp:     now,
+			ActorRef:      caller.ActorRef,
+			Action:        "case.accept-hunt-promotion",
+			Capability:    "CAP-INV-102",
+			TargetKind:    "case",
+			TargetID:      id,
+			Rationale:     "promoted from hunt " + pkg.SourceHuntID,
+			CorrelationID: caller.CorrelationID,
+		}},
+	}
+	for _, evRef := range pkg.SelectedEventRefs {
+		if validScopeRef(evRef) {
+			rec.EventLinks = append(rec.EventLinks, CaseEventLink{
+				LinkID:    newOpaqueID("clnk"),
+				EventRef:  evRef,
+				SourceRef: pkg.SourceHuntID,
+				LinkedBy:  caller.ActorRef,
+				Rationale: "hunt-promotion:" + pkg.PromotionID,
+				LinkedAt:  now,
+			})
+		}
+	}
+	k := scopedKey{caller.TenantRef, id}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	s.store.cases[k] = cloneCaseRecord(rec)
+	if err := s.store.persistLocked(); err != nil {
+		delete(s.store.cases, k)
+		return CaseRecord{}, err
+	}
+	return cloneCaseRecord(rec), nil
+}
+
+// AcceptEventSearchLink attaches selected Event Search results to a Case without mutating source Events or auto-creating Evidence (OPEN-014).
+func (s *CaseService) AcceptEventSearchLink(ctx context.Context, caller CallerContext, expectedRev uint64, draft *search.CaseResultLinkDraft) (CaseRecord, error) {
+	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
+		!validScopeRef(draft.CaseRef) || len(draft.SelectedResults) == 0 ||
+		draft.EventMutated || draft.AutoCreatedArtifact || draft.AutoCreatedEvidence || !validFreeText(draft.Rationale, 500) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.accept-search-link", draft.CaseRef); err != nil {
+		return CaseRecord{}, err
+	}
+	now := s.now()
+	return s.mutateCase(caller, draft.CaseRef, expectedRev, "case.accept-search-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+		for _, res := range draft.SelectedResults {
+			if !validScopeRef(res.Ref) || !validScopeRef(res.Source) {
+				return ErrInvalidInput
+			}
+			c.EventLinks = append(c.EventLinks, CaseEventLink{
+				LinkID:       newOpaqueID("clnk"),
+				EventRef:     res.Ref,
+				SourceRef:    res.Source,
+				JobID:        draft.JobID,
+				RunID:        draft.RunID,
+				QueryVersion: draft.QueryVersion,
+				LinkedBy:     caller.ActorRef,
+				Rationale:    draft.Rationale,
+				LinkedAt:     now,
+			})
+		}
+		return nil
+	})
+}
+
+// AcceptEventInspectionLink attaches a CAP-INV-004 CaseEventLinkDraft to a Case (OPEN-014 reference-only).
+func (s *CaseService) AcceptEventInspectionLink(ctx context.Context, caller CallerContext, expectedRev uint64, draft *inspection.CaseEventLinkDraft) (CaseRecord, error) {
+	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
+		!validScopeRef(draft.CaseRef) || !validScopeRef(draft.EventRef) || !validScopeRef(draft.SourceRef) ||
+		draft.EventMutated || draft.AutoPromoted || !draft.Open014RefOnly || !validFreeText(draft.Rationale, 500) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.accept-inspection-link", draft.CaseRef); err != nil {
+		return CaseRecord{}, err
+	}
+	now := s.now()
+	return s.mutateCase(caller, draft.CaseRef, expectedRev, "case.accept-inspection-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+		c.EventLinks = append(c.EventLinks, CaseEventLink{
+			LinkID:        newOpaqueID("clnk"),
+			EventRef:      draft.EventRef,
+			SourceRef:     draft.SourceRef,
+			DataSourceRef: draft.DataSourceRef,
+			JobID:         draft.JobID,
+			RunID:         draft.RunID,
+			QueryVersion:  draft.QueryVersion,
+			LinkedBy:      caller.ActorRef,
+			Rationale:     draft.Rationale,
+			LinkedAt:      now,
+		})
+		return nil
+	})
+}
+
+type ExportManifest struct {
+	ExportID                string     `json:"export_id"`
+	TenantRef               string     `json:"tenant_ref"`
+	EnvironmentRef          string     `json:"environment_ref"`
+	ActorRef                string     `json:"actor_ref"`
+	Rows                    []Row      `json:"rows"`
+	PermissionFilteredCount int        `json:"permission_filtered_count"`
+	ExportEngineOwned       bool       `json:"export_engine_owned"`
+	PreparedAt              time.Time  `json:"prepared_at"`
+	Audit                   AuditEntry `json:"audit"`
+}
+
+// PrepareExport produces an audited, permission-filtered CAP-INV-101 export manifest without owning an export engine.
+func (s *CaseService) PrepareExport(ctx context.Context, caller CallerContext, in Input, resolver CaseQueueOwnerResolver, rationale string) (ExportManifest, error) {
+	if !validFreeText(rationale, 500) {
+		return ExportManifest{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseRead, "CAP-INV-101", "case-queue.prepare-export", caller.TenantRef); err != nil {
+		return ExportManifest{}, err
+	}
+	if in.TenantRef != caller.TenantRef || in.EnvironmentRef != caller.EnvironmentRef {
+		return ExportManifest{}, ErrUnauthorized
+	}
+	in.ExportRequested = false
+	res := ProjectAuthorized(ctx, in, resolver)
+	if !res.Allowed || res.Projection == nil {
+		return ExportManifest{}, fmt.Errorf("%w: %s", ErrUnauthorized, res.ErrorCode)
+	}
+	now := s.now()
+	expID := newOpaqueID("exp")
+	return ExportManifest{
+		ExportID:                expID,
+		TenantRef:               caller.TenantRef,
+		EnvironmentRef:          caller.EnvironmentRef,
+		ActorRef:                caller.ActorRef,
+		Rows:                    append([]Row(nil), res.Projection.Rows...),
+		PermissionFilteredCount: res.Projection.PermissionFilteredCases + res.Projection.PermissionFilteredElements,
+		ExportEngineOwned:       false,
+		PreparedAt:              now,
+		Audit: AuditEntry{
+			AuditID:       newOpaqueID("aud"),
+			Timestamp:     now,
+			ActorRef:      caller.ActorRef,
+			Action:        "case-queue.prepare-export",
+			Capability:    "CAP-INV-101",
+			TargetKind:    "case-queue",
+			TargetID:      expID,
+			Rationale:     strings.TrimSpace(rationale),
+			CorrelationID: caller.CorrelationID,
+		},
+	}, nil
+}
+
+func (s *CaseService) mutateCase(caller CallerContext, caseID string, expectedRev uint64, action, capID, rationale string, fn func(*CaseRecord) error) (CaseRecord, error) {
+	k := scopedKey{caller.TenantRef, caseID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	orig, ok := s.store.cases[k]
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return CaseRecord{}, ErrNotFound
+	}
+	if expectedRev != 0 && orig.Revision != expectedRev {
+		return CaseRecord{}, ErrConflict
+	}
+	updated := cloneCaseRecord(orig)
+	if err := fn(&updated); err != nil {
+		return CaseRecord{}, err
+	}
+	now := s.now()
+	updated.Revision++
+	updated.UpdatedAt = now
+	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
+		AuditID:       newOpaqueID("aud"),
+		Timestamp:     now,
+		ActorRef:      caller.ActorRef,
+		Action:        action,
+		Capability:    capID,
+		TargetKind:    "case",
+		TargetID:      caseID,
+		Rationale:     strings.TrimSpace(rationale),
+		CorrelationID: caller.CorrelationID,
+	})
+	s.store.cases[k] = cloneCaseRecord(updated)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.cases[k] = orig
+		return CaseRecord{}, err
+	}
+	return cloneCaseRecord(updated), nil
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-101: Persistent SavedViewService & CanonicalCaseQueueResolver
+// -------------------------------------------------------------------------
+
+type SavedViewService struct {
+	store  *InvestigateCaseStore
+	policy Class2PolicyPort
+	now    func() time.Time
+}
+
+func NewSavedViewService(store *InvestigateCaseStore, policy Class2PolicyPort) (*SavedViewService, error) {
+	if store == nil {
+		return nil, ErrStoreInvalid
+	}
+	return &SavedViewService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+type SaveViewRequest struct {
+	ViewID     string
+	Name       string
+	Version    string
+	SharedWith []string
+	Fields     []SavedViewField
+	Filters    []SavedViewFilter
+	Sort       []SavedViewSort
+}
+
+func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, req SaveViewRequest) (SavedViewRecord, error) {
+	viewID := strings.TrimSpace(req.ViewID)
+	if viewID == "" {
+		viewID = newOpaqueID("view")
+	}
+	sharedWith, err := sanitizeActorList(req.SharedWith, "")
+	if !validFreeText(req.Name, 120) || !validScopeRef(req.Version) || !validScopeRef(viewID) || isWildcardScope(viewID) || err != nil {
+		return SavedViewRecord{}, ErrInvalidInput
+	}
+	// Validate via canonical ApplySavedView contract before persisting.
+	check := ApplySavedView(caller.TenantRef, &SavedView{
+		ID: viewID, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+		Version: req.Version, AccessDecision: "allow",
+		Fields: req.Fields, Filters: req.Filters, Sort: req.Sort,
+	})
+	if !check.Allowed {
+		return SavedViewRecord{}, fmt.Errorf("%w: %s", ErrInvalidInput, check.ErrorCode)
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermSavedViewManage, "CAP-INV-101", "saved-view.save", viewID); err != nil {
+		return SavedViewRecord{}, err
+	}
+	now := s.now()
+	k := scopedKey{caller.TenantRef, viewID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	prev, exists := s.store.savedViews[k]
+	if exists {
+		if prev.EnvironmentRef != caller.EnvironmentRef || prev.OwnerRef != caller.ActorRef {
+			return SavedViewRecord{}, ErrUnauthorized
+		}
+	}
+	rec := SavedViewRecord{
+		ViewID:         viewID,
+		TenantRef:      caller.TenantRef,
+		EnvironmentRef: caller.EnvironmentRef,
+		Name:           strings.TrimSpace(req.Name),
+		OwnerRef:       caller.ActorRef,
+		SharedWith:     sharedWith,
+		Version:        req.Version,
+		Fields:         append([]SavedViewField(nil), req.Fields...),
+		Filters:        cloneSavedViewFilters(req.Filters),
+		Sort:           append([]SavedViewSort(nil), req.Sort...),
+		Revision:       prev.Revision + 1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if exists {
+		rec.CreatedAt = prev.CreatedAt
+		rec.AuditTrail = append([]AuditEntry(nil), prev.AuditTrail...)
+	}
+	rec.AuditTrail = append(rec.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "saved-view.save", Capability: "CAP-INV-101", TargetKind: "saved-view", TargetID: viewID,
+		CorrelationID: caller.CorrelationID,
+	})
+	s.store.savedViews[k] = cloneSavedViewRecord(rec)
+	if err := s.store.persistLocked(); err != nil {
+		if exists {
+			s.store.savedViews[k] = prev
+		} else {
+			delete(s.store.savedViews, k)
+		}
+		return SavedViewRecord{}, err
+	}
+	return cloneSavedViewRecord(rec), nil
+}
+
+func (s *SavedViewService) RevokeView(ctx context.Context, caller CallerContext, viewID, rationale string) (SavedViewRecord, error) {
+	if !validScopeRef(viewID) || !validFreeText(rationale, 500) {
+		return SavedViewRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermSavedViewManage, "CAP-INV-101", "saved-view.revoke", viewID); err != nil {
+		return SavedViewRecord{}, err
+	}
+	k := scopedKey{caller.TenantRef, viewID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	orig, ok := s.store.savedViews[k]
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return SavedViewRecord{}, ErrNotFound
+	}
+	if orig.OwnerRef != caller.ActorRef {
+		return SavedViewRecord{}, ErrUnauthorized
+	}
+	updated := cloneSavedViewRecord(orig)
+	now := s.now()
+	updated.Revoked = true
+	updated.Revision++
+	updated.UpdatedAt = now
+	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "saved-view.revoke", Capability: "CAP-INV-101", TargetKind: "saved-view", TargetID: viewID,
+		Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+	})
+	s.store.savedViews[k] = cloneSavedViewRecord(updated)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.savedViews[k] = orig
+		return SavedViewRecord{}, err
+	}
+	return cloneSavedViewRecord(updated), nil
+}
+
+// CanonicalCaseQueueResolver implements CaseQueueOwnerResolver against real durable InvestigateCaseStore
+// and read-only IncidentReadPort using live caller authorization.
+type CanonicalCaseQueueResolver struct {
+	Store     *InvestigateCaseStore
+	Incidents IncidentReadPort
+	Caller    CallerContext
+}
+
+func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenantRef, viewID, version string) (ResolvedSavedView, error) {
+	if err := validateCaller(ctx, r.Caller, ""); err != nil || r.Store == nil {
+		return ResolvedSavedView{}, ErrUnauthorized
+	}
+	if tenantRef != r.Caller.TenantRef || !hasPermission(r.Caller.Permissions, PermSavedViewRead) {
+		return ResolvedSavedView{Exists: true, Allowed: false}, nil
+	}
+	r.Store.mu.RLock()
+	v, ok := r.Store.savedViews[scopedKey{tenantRef, viewID}]
+	r.Store.mu.RUnlock()
+	if !ok || v.Revoked || v.EnvironmentRef != r.Caller.EnvironmentRef || v.Version != version {
+		return ResolvedSavedView{Exists: ok, Allowed: false}, nil
+	}
+	visible := v.OwnerRef == r.Caller.ActorRef
+	if !visible {
+		for _, u := range v.SharedWith {
+			if u == r.Caller.ActorRef {
+				visible = true
+				break
+			}
+		}
+	}
+	if !visible {
+		return ResolvedSavedView{Exists: true, Allowed: false}, nil
+	}
+	return ResolvedSavedView{
+		Exists:         true,
+		Allowed:        true,
+		TenantRef:      v.TenantRef,
+		EnvironmentRef: v.EnvironmentRef,
+		Version:        v.Version,
+		Fields:         append([]SavedViewField(nil), v.Fields...),
+		Filters:        cloneSavedViewFilters(v.Filters),
+		Sort:           append([]SavedViewSort(nil), v.Sort...),
+	}, nil
+}
+
+func (r *CanonicalCaseQueueResolver) ResolveCase(ctx context.Context, tenantRef, caseID string) (ResolvedCase, error) {
+	if err := validateCaller(ctx, r.Caller, ""); err != nil || r.Store == nil {
+		return ResolvedCase{}, ErrUnauthorized
+	}
+	if tenantRef != r.Caller.TenantRef || !hasPermission(r.Caller.Permissions, PermCaseRead) {
+		return ResolvedCase{Exists: true, Allowed: false}, nil
+	}
+	c, ok := r.Store.GetCase(tenantRef, caseID)
+	if !ok || c.EnvironmentRef != r.Caller.EnvironmentRef {
+		return ResolvedCase{Exists: ok, Allowed: false}, nil
+	}
+	return ResolvedCase{
+		Exists:         true,
+		Allowed:        true,
+		TenantRef:      c.TenantRef,
+		EnvironmentRef: c.EnvironmentRef,
+		HumanID:        c.HumanID,
+		Title:          c.Title,
+		Status:         string(c.State),
+		Owner:          c.OwnerRef,
+		NextAction:     c.NextAction,
+		UpdatedAt:      c.UpdatedAt.UTC().Format(time.RFC3339),
+		Freshness:      c.Freshness,
+		ActivityState:  c.ActivityState,
+	}, nil
+}
+
+func (r *CanonicalCaseQueueResolver) ResolveIncident(ctx context.Context, tenantRef, incidentID string) (ResolvedIncident, error) {
+	if err := validateCaller(ctx, r.Caller, ""); err != nil {
+		return ResolvedIncident{}, ErrUnauthorized
+	}
+	if tenantRef != r.Caller.TenantRef || !hasPermission(r.Caller.Permissions, PermIncidentRead) || isNilInterface(r.Incidents) {
+		return ResolvedIncident{Exists: false, Allowed: false}, nil
+	}
+	return r.Incidents.ResolveIncidentReadOnly(ctx, tenantRef, r.Caller.EnvironmentRef, incidentID)
+}
+
+func (r *CanonicalCaseQueueResolver) ResolveFinding(ctx context.Context, tenantRef, caseID, findingID string) (ResolvedFinding, error) {
+	if err := validateCaller(ctx, r.Caller, ""); err != nil || r.Store == nil {
+		return ResolvedFinding{}, ErrUnauthorized
+	}
+	if tenantRef != r.Caller.TenantRef || !hasPermission(r.Caller.Permissions, PermFindingRead) {
+		return ResolvedFinding{Exists: true, Allowed: false}, nil
+	}
+	f, ok := r.Store.GetFinding(tenantRef, findingID)
+	if !ok || f.EnvironmentRef != r.Caller.EnvironmentRef || f.CaseID != caseID {
+		return ResolvedFinding{Exists: ok, Allowed: false}, nil
+	}
+	return ResolvedFinding{
+		Exists:         true,
+		Allowed:        true,
+		TenantRef:      f.TenantRef,
+		EnvironmentRef: f.EnvironmentRef,
+		CaseID:         f.CaseID,
+		State:          "available",
+		Status:         string(f.State),
+		UpdatedAt:      f.UpdatedAt.UTC().Format(time.RFC3339),
+	}, nil
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-103: HypothesisService
+// -------------------------------------------------------------------------
+
+type HypothesisService struct {
+	store  *InvestigateCaseStore
+	policy Class2PolicyPort
+	now    func() time.Time
+}
+
+func NewHypothesisService(store *InvestigateCaseStore, policy Class2PolicyPort) (*HypothesisService, error) {
+	if store == nil {
+		return nil, ErrStoreInvalid
+	}
+	return &HypothesisService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+type ProposeHypothesisRequest struct {
+	CaseID               string
+	Statement            string
+	ConfirmationCriteria string
+	RefutationCriteria   string
+	AIProposed           bool
+	AgentRef             string
+	AgentVersion         string
+	ToolCallRefs         []string
+}
+
+func (s *HypothesisService) ProposeHypothesis(ctx context.Context, caller CallerContext, req ProposeHypothesisRequest) (HypothesisRecord, error) {
+	if !validScopeRef(req.CaseID) || !validFreeText(req.Statement, 1000) ||
+		!validFreeText(req.ConfirmationCriteria, 1000) || !validFreeText(req.RefutationCriteria, 1000) ||
+		(req.AIProposed && (!validScopeRef(req.AgentRef) || !validScopeRef(req.AgentVersion))) {
+		return HypothesisRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.propose", req.CaseID); err != nil {
+		return HypothesisRecord{}, err
+	}
+	now := s.now()
+	id := newOpaqueID("hyp")
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	c, ok := s.store.cases[scopedKey{caller.TenantRef, req.CaseID}]
+	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
+		return HypothesisRecord{}, ErrNotFound
+	}
+	rec := HypothesisRecord{
+		HypothesisID:         id,
+		CaseID:               req.CaseID,
+		TenantRef:            caller.TenantRef,
+		EnvironmentRef:       caller.EnvironmentRef,
+		Statement:            strings.TrimSpace(req.Statement),
+		ConfirmationCriteria: strings.TrimSpace(req.ConfirmationCriteria),
+		RefutationCriteria:   strings.TrimSpace(req.RefutationCriteria),
+		State:                HypothesisProposed,
+		Version:              1,
+		AuthorRef:            caller.ActorRef,
+		AIProposed:           req.AIProposed,
+		AgentRef:             req.AgentRef,
+		AgentVersion:         req.AgentVersion,
+		ToolCallRefs:         append([]string(nil), req.ToolCallRefs...),
+		AutoConfirmedFinding: false,
+		CreatedDecision:      false,
+		Revision:             1,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+		AuditTrail: []AuditEntry{{
+			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "hypothesis.propose", Capability: "CAP-INV-103", TargetKind: "hypothesis", TargetID: id,
+			CorrelationID: caller.CorrelationID,
+		}},
+	}
+	k := scopedKey{caller.TenantRef, id}
+	s.store.hypotheses[k] = cloneHypothesisRecord(rec)
+	if err := s.store.persistLocked(); err != nil {
+		delete(s.store.hypotheses, k)
+		return HypothesisRecord{}, err
+	}
+	return cloneHypothesisRecord(rec), nil
+}
+
+// LinkEvidence attaches a support/contradiction/insufficient Evidence link without auto-changing Hypothesis state.
+func (s *HypothesisService) LinkEvidence(ctx context.Context, caller CallerContext, hypID, evidenceID, relation, rationale string) (HypothesisRecord, error) {
+	if !validScopeRef(hypID) || !validScopeRef(evidenceID) || !validFreeText(rationale, 500) ||
+		(relation != "support" && relation != "contradiction" && relation != "insufficient") {
+		return HypothesisRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.link-evidence", hypID); err != nil {
+		return HypothesisRecord{}, err
+	}
+	k := scopedKey{caller.TenantRef, hypID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	orig, ok := s.store.hypotheses[k]
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return HypothesisRecord{}, ErrNotFound
+	}
+	if orig.State == HypothesisSuperseded {
+		return HypothesisRecord{}, ErrForbiddenInvariant
+	}
+	ev, ok := s.store.evidence[scopedKey{caller.TenantRef, evidenceID}]
+	if !ok || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID {
+		return HypothesisRecord{}, ErrNotFound
+	}
+	now := s.now()
+	updated := cloneHypothesisRecord(orig)
+	updated.EvidenceLinks = append(updated.EvidenceLinks, HypothesisEvidenceLink{
+		EvidenceID: evidenceID, Relation: relation, Rationale: strings.TrimSpace(rationale),
+		LinkedBy: caller.ActorRef, LinkedAt: now,
+	})
+	updated.Revision++
+	updated.UpdatedAt = now
+	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "hypothesis.link-evidence:" + relation, Capability: "CAP-INV-103",
+		TargetKind: "hypothesis", TargetID: hypID, Rationale: strings.TrimSpace(rationale),
+		CorrelationID: caller.CorrelationID,
+	})
+	s.store.hypotheses[k] = cloneHypothesisRecord(updated)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.hypotheses[k] = orig
+		return HypothesisRecord{}, err
+	}
+	return cloneHypothesisRecord(updated), nil
+}
+
+func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerContext, hypID string, target HypothesisState, rationale string) (HypothesisRecord, error) {
+	if !validScopeRef(hypID) || !target.IsValid() || target == HypothesisSuperseded || !validFreeText(rationale, 500) {
+		return HypothesisRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.transition", hypID); err != nil {
+		return HypothesisRecord{}, err
+	}
+	k := scopedKey{caller.TenantRef, hypID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	orig, ok := s.store.hypotheses[k]
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return HypothesisRecord{}, ErrNotFound
+	}
+	if orig.State == HypothesisSuperseded {
+		return HypothesisRecord{}, ErrForbiddenInvariant
+	}
+	if target == HypothesisSupported {
+		hasSupport := false
+		for _, lnk := range orig.EvidenceLinks {
+			if lnk.Relation == "support" {
+				hasSupport = true
+				break
+			}
+		}
+		if strings.TrimSpace(orig.ConfirmationCriteria) == "" || !hasSupport {
+			return HypothesisRecord{}, fmt.Errorf("%w: supported hypothesis requires confirmation criteria and supporting evidence", ErrForbiddenInvariant)
+		}
+	}
+	now := s.now()
+	updated := cloneHypothesisRecord(orig)
+	updated.State = target
+	updated.Revision++
+	updated.UpdatedAt = now
+	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "hypothesis.transition:" + string(target), Capability: "CAP-INV-103",
+		TargetKind: "hypothesis", TargetID: hypID, Rationale: strings.TrimSpace(rationale),
+		CorrelationID: caller.CorrelationID,
+	})
+	s.store.hypotheses[k] = cloneHypothesisRecord(updated)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.hypotheses[k] = orig
+		return HypothesisRecord{}, err
+	}
+	return cloneHypothesisRecord(updated), nil
+}
+
+// SupersedeHypothesis atomically creates a successor Hypothesis and marks the predecessor superseded.
+func (s *HypothesisService) SupersedeHypothesis(ctx context.Context, caller CallerContext, olderID, newStatement, newConfirm, newRefute, rationale string) (HypothesisRecord, error) {
+	if !validScopeRef(olderID) || !validFreeText(newStatement, 1000) ||
+		!validFreeText(newConfirm, 1000) || !validFreeText(newRefute, 1000) || !validFreeText(rationale, 500) {
+		return HypothesisRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.supersede", olderID); err != nil {
+		return HypothesisRecord{}, err
+	}
+	oldKey := scopedKey{caller.TenantRef, olderID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	orig, ok := s.store.hypotheses[oldKey]
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return HypothesisRecord{}, ErrNotFound
+	}
+	if orig.State == HypothesisSuperseded || orig.SupersededByID != "" {
+		return HypothesisRecord{}, ErrConflict
+	}
+	now := s.now()
+	newID := newOpaqueID("hyp")
+	newer := HypothesisRecord{
+		HypothesisID:         newID,
+		CaseID:               orig.CaseID,
+		TenantRef:            caller.TenantRef,
+		EnvironmentRef:       caller.EnvironmentRef,
+		Statement:            strings.TrimSpace(newStatement),
+		ConfirmationCriteria: strings.TrimSpace(newConfirm),
+		RefutationCriteria:   strings.TrimSpace(newRefute),
+		State:                HypothesisProposed,
+		Version:              orig.Version + 1,
+		SupersedesID:         olderID,
+		AuthorRef:            caller.ActorRef,
+		Revision:             1,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+		AuditTrail: []AuditEntry{{
+			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "hypothesis.supersede-create", Capability: "CAP-INV-103",
+			TargetKind: "hypothesis", TargetID: newID, Rationale: strings.TrimSpace(rationale),
+			CorrelationID: caller.CorrelationID,
+		}},
+	}
+	updatedOld := cloneHypothesisRecord(orig)
+	updatedOld.State = HypothesisSuperseded
+	updatedOld.SupersededByID = newID
+	updatedOld.Revision++
+	updatedOld.UpdatedAt = now
+	updatedOld.AuditTrail = append(updatedOld.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "hypothesis.superseded", Capability: "CAP-INV-103",
+		TargetKind: "hypothesis", TargetID: olderID, Rationale: strings.TrimSpace(rationale),
+		CorrelationID: caller.CorrelationID,
+	})
+	newKey := scopedKey{caller.TenantRef, newID}
+	s.store.hypotheses[oldKey] = cloneHypothesisRecord(updatedOld)
+	s.store.hypotheses[newKey] = cloneHypothesisRecord(newer)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.hypotheses[oldKey] = orig
+		delete(s.store.hypotheses, newKey)
+		return HypothesisRecord{}, err
+	}
+	return cloneHypothesisRecord(newer), nil
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-104: ObjectLinkService (Entities, Sourced Links, Zero Silent Merges)
+// -------------------------------------------------------------------------
+
+type ObjectLinkService struct {
+	store  *InvestigateCaseStore
+	policy Class2PolicyPort
+	now    func() time.Time
+}
+
+func NewObjectLinkService(store *InvestigateCaseStore, policy Class2PolicyPort) (*ObjectLinkService, error) {
+	if store == nil {
+		return nil, ErrStoreInvalid
+	}
+	return &ObjectLinkService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+func (s *ObjectLinkService) RegisterEntity(ctx context.Context, caller CallerContext, caseID, entityType, value string, state EntityState) (EntityRefRecord, error) {
+	if state == "" {
+		state = EntityCandidate
+	}
+	if !validScopeRef(caseID) || !validScopeRef(entityType) || !validFreeText(value, 256) ||
+		(state != EntityResolved && state != EntityCandidate && state != EntityStale) {
+		return EntityRefRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "entity.register", caseID); err != nil {
+		return EntityRefRecord{}, err
+	}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	c, ok := s.store.cases[scopedKey{caller.TenantRef, caseID}]
+	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
+		return EntityRefRecord{}, ErrNotFound
+	}
+	now := s.now()
+	id := newOpaqueID("ent")
+	rec := EntityRefRecord{
+		EntityID: id, CaseID: caseID, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+		EntityType: entityType, Value: strings.TrimSpace(value), State: state,
+		Revision: 1, CreatedAt: now, UpdatedAt: now,
+		AuditTrail: []AuditEntry{{
+			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "entity.register", Capability: "CAP-INV-104", TargetKind: "entity", TargetID: id,
+			CorrelationID: caller.CorrelationID,
+		}},
+	}
+	k := scopedKey{caller.TenantRef, id}
+	s.store.entities[k] = cloneEntityRecord(rec)
+	if err := s.store.persistLocked(); err != nil {
+		delete(s.store.entities, k)
+		return EntityRefRecord{}, err
+	}
+	return cloneEntityRecord(rec), nil
+}
+
+type LinkObjectsRequest struct {
+	CaseID       string
+	FromKind     string
+	FromID       string
+	ToKind       string
+	ToID         string
+	RelationType string
+	SourceRef    string
+	ObservedAt   time.Time
+}
+
+func (s *ObjectLinkService) LinkObjects(ctx context.Context, caller CallerContext, req LinkObjectsRequest) (ObjectLinkRecord, error) {
+	if !validScopeRef(req.CaseID) || !validScopeRef(req.FromKind) || !validScopeRef(req.FromID) ||
+		!validScopeRef(req.ToKind) || !validScopeRef(req.ToID) || !validScopeRef(req.RelationType) ||
+		!validScopeRef(req.SourceRef) || req.ObservedAt.IsZero() || (req.FromKind == req.ToKind && req.FromID == req.ToID) {
+		return ObjectLinkRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "object.link", req.CaseID); err != nil {
+		return ObjectLinkRecord{}, err
+	}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	c, ok := s.store.cases[scopedKey{caller.TenantRef, req.CaseID}]
+	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
+		return ObjectLinkRecord{}, ErrNotFound
+	}
+	now := s.now()
+	id := newOpaqueID("olnk")
+	rec := ObjectLinkRecord{
+		LinkID: id, CaseID: req.CaseID, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+		FromKind: req.FromKind, FromID: req.FromID, ToKind: req.ToKind, ToID: req.ToID,
+		RelationType: req.RelationType, SourceRef: req.SourceRef, ObservedAt: req.ObservedAt.UTC(),
+		CreatedBy: caller.ActorRef, CreatedAt: now,
+	}
+	k := scopedKey{caller.TenantRef, id}
+	s.store.objectLinks[k] = rec
+	if err := s.store.persistLocked(); err != nil {
+		delete(s.store.objectLinks, k)
+		return ObjectLinkRecord{}, err
+	}
+	return rec, nil
+}
+
+func (s *ObjectLinkService) FlagConflict(ctx context.Context, caller CallerContext, entityID, note string) (EntityRefRecord, error) {
+	if !validScopeRef(entityID) || !validFreeText(note, 500) {
+		return EntityRefRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "entity.flag-conflict", entityID); err != nil {
+		return EntityRefRecord{}, err
+	}
+	k := scopedKey{caller.TenantRef, entityID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	orig, ok := s.store.entities[k]
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return EntityRefRecord{}, ErrNotFound
+	}
+	now := s.now()
+	updated := cloneEntityRecord(orig)
+	updated.State = EntityConflicted
+	updated.ConflictNote = strings.TrimSpace(note)
+	updated.Revision++
+	updated.UpdatedAt = now
+	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "entity.flag-conflict", Capability: "CAP-INV-104", TargetKind: "entity", TargetID: entityID,
+		Rationale: strings.TrimSpace(note), CorrelationID: caller.CorrelationID,
+	})
+	s.store.entities[k] = cloneEntityRecord(updated)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.entities[k] = orig
+		return EntityRefRecord{}, err
+	}
+	return cloneEntityRecord(updated), nil
+}
+
+// ProposeMerge records an explicit merge proposal while keeping both Entities distinct (ZERO silent merges).
+func (s *ObjectLinkService) ProposeMerge(ctx context.Context, caller CallerContext, sourceID, targetID, rationale string) (EntityMergeProposal, error) {
+	if !validScopeRef(sourceID) || !validScopeRef(targetID) || sourceID == targetID || !validFreeText(rationale, 500) {
+		return EntityMergeProposal{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "entity.propose-merge", sourceID); err != nil {
+		return EntityMergeProposal{}, err
+	}
+	sk := scopedKey{caller.TenantRef, sourceID}
+	tk := scopedKey{caller.TenantRef, targetID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	src, ok1 := s.store.entities[sk]
+	tgt, ok2 := s.store.entities[tk]
+	if !ok1 || !ok2 || src.EnvironmentRef != caller.EnvironmentRef || tgt.EnvironmentRef != caller.EnvironmentRef || src.CaseID != tgt.CaseID {
+		return EntityMergeProposal{}, ErrNotFound
+	}
+	if src.State == EntityMerged || tgt.State == EntityMerged {
+		return EntityMergeProposal{}, ErrConflict
+	}
+	now := s.now()
+	pid := newOpaqueID("mrg")
+	prop := EntityMergeProposal{
+		ProposalID: pid, CaseID: src.CaseID, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+		SourceEntityID: sourceID, TargetEntityID: targetID, Rationale: strings.TrimSpace(rationale),
+		Status: "proposed", ProposedBy: caller.ActorRef, SilentMergeDenied: true,
+		CreatedAt: now, UpdatedAt: now,
+		AuditTrail: []AuditEntry{{
+			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "entity.propose-merge", Capability: "CAP-INV-104", TargetKind: "merge-proposal", TargetID: pid,
+			Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+		}},
+	}
+	updatedSrc := cloneEntityRecord(src)
+	updatedSrc.State = EntityMergeProposed
+	updatedSrc.Revision++
+	updatedSrc.UpdatedAt = now
+	pk := scopedKey{caller.TenantRef, pid}
+	s.store.entities[sk] = cloneEntityRecord(updatedSrc)
+	s.store.mergeProps[pk] = cloneMergeProposal(prop)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.entities[sk] = src
+		delete(s.store.mergeProps, pk)
+		return EntityMergeProposal{}, err
+	}
+	return cloneMergeProposal(prop), nil
+}
+
+// ApproveMergeBySharedOwner completes a merge proposal ONLY when authorized by the Shared Entity owner (perm.shared-capabilities.entity.manage).
+func (s *ObjectLinkService) ApproveMergeBySharedOwner(ctx context.Context, caller CallerContext, proposalID, rationale string) (EntityMergeProposal, error) {
+	if !validScopeRef(proposalID) || !validFreeText(rationale, 500) {
+		return EntityMergeProposal{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermSharedEntityManage, "CAP-INV-104", "entity.approve-merge", proposalID); err != nil {
+		return EntityMergeProposal{}, err
+	}
+	pk := scopedKey{caller.TenantRef, proposalID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	origProp, ok := s.store.mergeProps[pk]
+	if !ok || origProp.EnvironmentRef != caller.EnvironmentRef {
+		return EntityMergeProposal{}, ErrNotFound
+	}
+	if origProp.Status != "proposed" {
+		return EntityMergeProposal{}, ErrConflict
+	}
+	sk := scopedKey{caller.TenantRef, origProp.SourceEntityID}
+	origSrc, ok := s.store.entities[sk]
+	if !ok {
+		return EntityMergeProposal{}, ErrNotFound
+	}
+	now := s.now()
+	updatedSrc := cloneEntityRecord(origSrc)
+	updatedSrc.State = EntityMerged
+	updatedSrc.MergedIntoID = origProp.TargetEntityID
+	updatedSrc.Revision++
+	updatedSrc.UpdatedAt = now
+	updatedProp := cloneMergeProposal(origProp)
+	updatedProp.Status = "approved"
+	updatedProp.ReviewedBy = caller.ActorRef
+	updatedProp.UpdatedAt = now
+	updatedProp.AuditTrail = append(updatedProp.AuditTrail, AuditEntry{
+		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "entity.approve-merge", Capability: "CAP-INV-104", TargetKind: "merge-proposal", TargetID: proposalID,
+		Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+	})
+	s.store.entities[sk] = cloneEntityRecord(updatedSrc)
+	s.store.mergeProps[pk] = cloneMergeProposal(updatedProp)
+	if err := s.store.persistLocked(); err != nil {
+		s.store.entities[sk] = origSrc
+		s.store.mergeProps[pk] = origProp
+		return EntityMergeProposal{}, err
+	}
+	return cloneMergeProposal(updatedProp), nil
+}
+
+func sanitizeActorList(actors []string, exclude string) ([]string, error) {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(actors))
+	for _, a := range actors {
+		trimmed := strings.TrimSpace(a)
+		if !validScopeRef(trimmed) || isWildcardScope(trimmed) {
+			return nil, ErrInvalidInput
+		}
+		if trimmed == exclude || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	sort.Strings(out)
+	return out, nil
+}

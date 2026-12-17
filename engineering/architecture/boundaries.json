@@ -116,7 +116,12 @@
         "product-runtime/case-queue/**"
       ],
       "mutable_by_implementation": true,
-      "may_depend_on": []
+      "may_depend_on": [
+        "event-search-runtime",
+        "event-inspection-runtime",
+        "saved-query-assets-runtime",
+        "hunt-management-runtime"
+      ]
     },
     {
       "id": "investigation-timeline-runtime",
@@ -189,6 +194,11 @@
       "mutable_by_implementation": true,
       "may_depend_on": [
         "event-search-runtime",
+        "event-inspection-runtime",
+        "event-inspection-http-host-runtime",
+        "saved-query-assets-runtime",
+        "hunt-management-runtime",
+        "case-queue-runtime",
         "investigation-timeline-runtime"
       ]
     }

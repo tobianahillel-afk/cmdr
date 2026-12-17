@@ -1,0 +1,1108 @@
+package casequeue
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
+	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
+	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
+)
+
+type allowAllClass2 struct{ deny bool }
+
+func (a allowAllClass2) CheckClass2Authority(_ context.Context, _ Class2PolicyRequest) (bool, string, error) {
+	if a.deny {
+		return false, "policy-denied", nil
+	}
+	return true, "ok", nil
+}
+
+type stubIncidentPort struct {
+	incidents map[string]ResolvedIncident
+	mutated   bool
+}
+
+func (s *stubIncidentPort) ResolveIncidentReadOnly(_ context.Context, tenantRef, envRef, incidentID string) (ResolvedIncident, error) {
+	inc, ok := s.incidents[incidentID]
+	if !ok || inc.TenantRef != tenantRef || (inc.EnvironmentRef != "" && inc.EnvironmentRef != envRef) {
+		return ResolvedIncident{Exists: false, Allowed: false}, nil
+	}
+	return inc, nil
+}
+
+func fullCaller(actor string) CallerContext {
+	return CallerContext{
+		ActorRef:               actor,
+		TenantRef:              "tenant-a",
+		AuthorizedTenants:      []string{"tenant-a"},
+		EnvironmentRef:         "prod",
+		AuthorizedEnvironments: []string{"prod"},
+		Permissions: []string{
+			PermCaseRead, PermCaseCreate, PermCaseManage,
+			PermHypothesisRead, PermHypothesisManage,
+			PermEntityRead, PermInvestigateEntityManage,
+			PermArtifactRead, PermArtifactManage,
+			PermEvidenceRead, PermEvidenceManage, PermEvidenceVerify, PermCollectionRequestManage,
+			PermFindingRead, PermFindingAuthor, PermFindingApprove, PermFindingManage,
+			PermSavedViewRead, PermSavedViewManage,
+			PermIncidentRead, PermActionRequestCreate,
+		},
+		CorrelationID: "corr-1",
+	}
+}
+
+func TestInvestigateCaseLifecycleSavedViewsResolverAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	storePath := filepath.Join(t.TempDir(), "investigate-store.json")
+	store, err := NewFileInvestigateCaseStore(storePath)
+	if err != nil {
+		t.Fatalf("NewFileInvestigateCaseStore: %v", err)
+	}
+	incPort := &stubIncidentPort{
+		incidents: map[string]ResolvedIncident{
+			"inc-1": {Exists: true, Allowed: true, TenantRef: "tenant-a", EnvironmentRef: "prod", State: "available", Priority: "high", Impact: "medium", Owner: "cmd-lead", UpdatedAt: "2026-12-10T10:00:00Z"},
+			"inc-2": {Exists: true, Allowed: true, TenantRef: "tenant-a", EnvironmentRef: "prod", State: "available", Priority: "critical", Impact: "high", Owner: "cmd-lead", UpdatedAt: "2026-12-10T10:05:00Z"},
+		},
+	}
+	caseSvc, err := NewCaseService(store, allowAllClass2{}, incPort)
+	if err != nil {
+		t.Fatalf("NewCaseService: %v", err)
+	}
+	viewSvc, err := NewSavedViewService(store, allowAllClass2{})
+	if err != nil {
+		t.Fatalf("NewSavedViewService: %v", err)
+	}
+	alice := fullCaller("alice")
+	bob := fullCaller("bob")
+
+	// OPEN-013 nil policy fails closed.
+	noPolicySvc, _ := NewCaseService(store, nil, incPort)
+	if _, err := noPolicySvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "T", Objective: "O", Scope: "S"}); !errors.Is(err, ErrPolicyRequired) {
+		t.Fatalf("expected ErrPolicyRequired, got %v", err)
+	}
+
+	// Create Case.
+	c, err := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{
+		HumanID: "CASE-100", Title: "Suspicious lateral movement", Objective: "Determine scope", Scope: "workstations",
+		NextAction: "triage", ContributorRefs: []string{"bob", "alice", "bob"}, Rationale: "initial intake",
+	})
+	if err != nil {
+		t.Fatalf("CreateCase: %v", err)
+	}
+	if c.State != CaseOpen || c.OwnerRef != "alice" || len(c.ContributorRefs) != 1 || c.ContributorRefs[0] != "bob" {
+		t.Fatalf("unexpected case record: %+v", c)
+	}
+
+	// Update metadata + CAS conflict check.
+	if _, err := caseSvc.UpdateMetadata(ctx, alice, UpdateCaseMetadataRequest{
+		CaseID: c.CaseID, ExpectedRevision: 99, Objective: "New", Scope: "New", Rationale: "conflict",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+	c, err = caseSvc.UpdateMetadata(ctx, alice, UpdateCaseMetadataRequest{
+		CaseID: c.CaseID, ExpectedRevision: c.Revision, Objective: "Updated objective", Scope: "workstations+dc", NextAction: "collect", Rationale: "expanded scope",
+	})
+	if err != nil || c.MetadataVersion != 2 {
+		t.Fatalf("UpdateMetadata: %v rev=%d", err, c.MetadataVersion)
+	}
+
+	// Assign via Case Queue delegation.
+	c, err = caseSvc.AssignCase(ctx, alice, AssignCaseRequest{
+		CaseID: c.CaseID, ExpectedRevision: c.Revision, OwnerRef: "bob", ContributorRefs: []string{"alice"}, Rationale: "handoff", FromCaseQueue: true,
+	})
+	if err != nil || c.OwnerRef != "bob" {
+		t.Fatalf("AssignCase: %v", err)
+	}
+
+	// Link multiple Command Incidents read-only (Command Incident never mutated).
+	lr1, err := caseSvc.LinkIncident(ctx, alice, c.CaseID, c.Revision, "inc-1", "primary incident")
+	if err != nil || lr1.IncidentMutated || incPort.mutated {
+		t.Fatalf("LinkIncident 1: %v", err)
+	}
+	lr2, err := caseSvc.LinkIncident(ctx, alice, c.CaseID, lr1.Case.Revision, "inc-2", "related incident")
+	if err != nil || len(lr2.Case.LinkedIncidentIDs) != 2 {
+		t.Fatalf("LinkIncident 2: %v links=%v", err, lr2.Case.LinkedIncidentIDs)
+	}
+	// Idempotent duplicate link.
+	lrDup, err := caseSvc.LinkIncident(ctx, alice, c.CaseID, lr2.Case.Revision, "inc-1", "duplicate")
+	if err != nil || len(lrDup.Case.LinkedIncidentIDs) != 2 {
+		t.Fatalf("LinkIncident dup: %v", err)
+	}
+	c = lrDup.Case
+
+	// Unauthorized incident fails closed.
+	if _, err := caseSvc.LinkIncident(ctx, alice, c.CaseID, c.Revision, "inc-missing", "bad"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for missing incident, got %v", err)
+	}
+
+	// Transition close -> reject direct active -> reopen -> active.
+	if _, err := caseSvc.TransitionState(ctx, alice, TransitionCaseRequest{CaseID: c.CaseID, TargetState: CaseReopened, Rationale: "not closed"}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected ErrForbiddenInvariant reopening open case, got %v", err)
+	}
+	c, err = caseSvc.TransitionState(ctx, alice, TransitionCaseRequest{CaseID: c.CaseID, ExpectedRevision: c.Revision, TargetState: CaseClosed, Rationale: "done"})
+	if err != nil || c.PriorState != CaseOpen || c.CloseReason != "done" {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := caseSvc.TransitionState(ctx, alice, TransitionCaseRequest{CaseID: c.CaseID, ExpectedRevision: c.Revision, TargetState: CaseActive, Rationale: "skip reopen"}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected ErrForbiddenInvariant skipping reopen, got %v", err)
+	}
+	c, err = caseSvc.TransitionState(ctx, alice, TransitionCaseRequest{CaseID: c.CaseID, ExpectedRevision: c.Revision, TargetState: CaseReopened, Rationale: "new telemetry"})
+	if err != nil || c.PriorState != CaseClosed || c.ReopenReason != "new telemetry" {
+		t.Fatalf("Reopen: %v", err)
+	}
+
+	// Accept Event Search link + Event Inspection link.
+	c, err = caseSvc.AcceptEventSearchLink(ctx, alice, c.Revision, &search.CaseResultLinkDraft{
+		DraftID: "d1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: c.CaseID,
+		JobID: "job-1", RunID: "run-1", QueryVersion: "v1", Rationale: "matching dns query",
+		SelectedResults: []search.ResultReference{{Source: "src-dns", Ref: "ev-1"}},
+	})
+	if err != nil || len(c.EventLinks) != 1 {
+		t.Fatalf("AcceptEventSearchLink: %v", err)
+	}
+	c, err = caseSvc.AcceptEventInspectionLink(ctx, alice, c.Revision, &inspection.CaseEventLinkDraft{
+		DraftID: "d2", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: c.CaseID,
+		EventRef: "ev-2", SourceRef: "src-auth", DataSourceRef: "ds-1", Rationale: "inspected login",
+		Open014RefOnly: true,
+	})
+	if err != nil || len(c.EventLinks) != 2 {
+		t.Fatalf("AcceptEventInspectionLink: %v", err)
+	}
+
+	// Accept selective Hunt promotion without mutating Hunt or confirming Findings.
+	promotedCase, err := caseSvc.AcceptHuntPromotion(ctx, alice, &hunt.CasePromotionPackage{
+		PromotionID: "prom-1", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		SourceHuntID: "hunt-1", SourceHuntState: hunt.HuntStateCompleted,
+		Question: "Did host beacon?", Scope: "egress", Summary: "2 anomalous beacons observed",
+		SelectedReferences: []hunt.Reference{{Kind: "search-job", ID: "job-1"}},
+		SelectedEventRefs:  []string{"ev-99"}, Limitations: []string{"proxy logs partial"},
+	}, "Promoted Beaconing Case")
+	if err != nil || len(promotedCase.HuntLinks) != 1 || len(promotedCase.EventLinks) != 1 {
+		t.Fatalf("AcceptHuntPromotion: %v", err)
+	}
+
+	// Persistent Saved Views + author ownership + CanonicalCaseQueueResolver + Export prep.
+	sv, err := viewSvc.SaveView(ctx, alice, SaveViewRequest{
+		ViewID: "view-active", Name: "Active Cases", Version: "v1", SharedWith: []string{"bob"},
+		Fields:  []SavedViewField{{Name: "title", AccessDecision: "allow"}, {Name: "status", AccessDecision: "allow"}},
+		Filters: []SavedViewFilter{{Field: "status", Values: []string{"reopened", "open"}, AccessDecision: "allow"}},
+		Sort:    []SavedViewSort{{Field: "updated_at", Direction: "desc", AccessDecision: "allow"}},
+	})
+	if err != nil || sv.Revision != 1 {
+		t.Fatalf("SaveView: %v", err)
+	}
+	// Non-author cannot overwrite or revoke Alice's view.
+	if _, err := viewSvc.SaveView(ctx, bob, SaveViewRequest{
+		ViewID: "view-active", Name: "Hijack", Version: "v2",
+		Fields: []SavedViewField{{Name: "title", AccessDecision: "allow"}},
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected non-author SaveView ErrUnauthorized, got %v", err)
+	}
+	if _, err := viewSvc.RevokeView(ctx, bob, "view-active", "hijack"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected non-author RevokeView ErrUnauthorized, got %v", err)
+	}
+	// Update own view.
+	sv, err = viewSvc.SaveView(ctx, alice, SaveViewRequest{
+		ViewID: "view-active", Name: "Active Cases v2", Version: "v2", SharedWith: []string{"bob"},
+		Fields:  []SavedViewField{{Name: "title", AccessDecision: "allow"}},
+		Filters: []SavedViewFilter{{Field: "status", Values: []string{"reopened", "open"}, AccessDecision: "allow"}},
+		Sort:    []SavedViewSort{{Field: "updated_at", Direction: "desc", AccessDecision: "allow"}},
+	})
+	if err != nil || sv.Revision != 2 {
+		t.Fatalf("SaveView update: %v", err)
+	}
+
+	resolver := &CanonicalCaseQueueResolver{Store: store, Incidents: incPort, Caller: bob}
+	queueIn := Input{
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		SavedView: &SavedView{ID: sv.ViewID, TenantRef: "tenant-a", Version: "v2"},
+		Cases: []CaseSnapshot{
+			{ID: c.CaseID, TenantRef: "tenant-a", Incident: &IncidentContext{ID: "inc-1"}},
+			{ID: promotedCase.CaseID, TenantRef: "tenant-a"},
+		},
+	}
+	proj := ProjectAuthorized(ctx, queueIn, resolver)
+	if !proj.Allowed || !proj.Projection.Authoritative || len(proj.Projection.Rows) != 2 {
+		t.Fatalf("ProjectAuthorized failed: %+v", proj)
+	}
+	// Export preparation succeeds with real resolver and does not own an export engine.
+	exp, err := caseSvc.PrepareExport(ctx, bob, queueIn, resolver, "weekly case review")
+	if err != nil || exp.ExportEngineOwned || len(exp.Rows) != 2 {
+		t.Fatalf("PrepareExport: %v rows=%d", err, len(exp.Rows))
+	}
+
+	// Revoke saved view -> resolver denies it (fallback on next projection).
+	if _, err := viewSvc.RevokeView(ctx, alice, sv.ViewID, "retired view"); err != nil {
+		t.Fatalf("RevokeView: %v", err)
+	}
+	rvRevoked, err := resolver.ResolveSavedView(ctx, "tenant-a", sv.ViewID, "v2")
+	if err != nil || rvRevoked.Allowed {
+		t.Fatalf("expected revoked saved view denied, got %+v err=%v", rvRevoked, err)
+	}
+
+	// Reopen from disk to prove durable persistence.
+	reloaded, err := NewFileInvestigateCaseStore(storePath)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	if len(reloaded.ListCases("tenant-a", "prod")) != 2 {
+		t.Fatalf("expected 2 cases after reload")
+	}
+}
+
+func TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD(t *testing.T) {
+	ctx := context.Background()
+	storePath := filepath.Join(t.TempDir(), "full-chain.json")
+	store, err := NewFileInvestigateCaseStore(storePath)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	policy := allowAllClass2{}
+	caseSvc, _ := NewCaseService(store, policy, nil)
+	hypSvc, _ := NewHypothesisService(store, policy)
+	linkSvc, _ := NewObjectLinkService(store, policy)
+	artSvc, _ := NewArtifactService(store, policy)
+	evSvc, _ := NewEvidenceService(store, policy)
+	fndSvc, _ := NewFindingService(store, policy)
+
+	alice := fullCaller("alice")
+	bob := fullCaller("bob")
+	sharedOwner := fullCaller("shared-admin")
+	sharedOwner.Permissions = append(sharedOwner.Permissions, PermSharedEntityManage)
+
+	c, err := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{
+		Title: "Credential theft investigation", Objective: "Verify exfiltration", Scope: "corp-ad",
+	})
+	if err != nil {
+		t.Fatalf("CreateCase: %v", err)
+	}
+
+	// --- CAP-INV-105 Artifacts (OPEN-014 Attachment != Artifact != Evidence) ---
+	artMissing, err := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{CaseID: c.CaseID, ArtifactType: "pcap"})
+	if err != nil || artMissing.State != ArtifactMetadataPending || artMissing.IsEvidence {
+		t.Fatalf("RegisterArtifact missing origin: %+v err=%v", artMissing, err)
+	}
+	if _, err := artSvc.MarkCandidateEvidence(ctx, alice, artMissing.ArtifactID, "try promote"); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected missing-origin artifact blocked from candidate-evidence, got %v", err)
+	}
+	artProp, err := artSvc.AcceptArtifactProposal(ctx, alice, &inspection.ArtifactProposalDraft{
+		DraftID: "ap-1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: c.CaseID,
+		EventRef: "ev-42", SourceRef: "src-edr", Rationale: "process dump event", Open014ReferenceOnly: true,
+	}, "process-dump", "edr-collection")
+	if err != nil || artProp.State != ArtifactAvailable || artProp.IsEvidence {
+		t.Fatalf("AcceptArtifactProposal: %+v err=%v", artProp, err)
+	}
+	artAtt, err := artSvc.PromoteAttachmentToArtifact(ctx, alice, c.CaseID, "att-1", "note-7", "email-eml", "manual-upload", "explicit OPEN-014 promotion")
+	if err != nil || artAtt.PromotedAttachment != "att-1" || artAtt.OriginNoteRef != "note-7" || artAtt.IsAttachment || artAtt.IsEvidence {
+		t.Fatalf("PromoteAttachmentToArtifact: %+v err=%v", artAtt, err)
+	}
+	deriv, err := artSvc.CreateDerivative(ctx, alice, artProp.ArtifactID, "parsed-strings", "strings-extract", "parser-v1", "extract iocs")
+	if err != nil || deriv.ParentArtifactID != artProp.ArtifactID || deriv.State != ArtifactDerivative {
+		t.Fatalf("CreateDerivative: %+v err=%v", deriv, err)
+	}
+	artCand, err := artSvc.MarkCandidateEvidence(ctx, alice, artProp.ArtifactID, "ready for CAP-INV-107")
+	if err != nil || artCand.State != ArtifactCandidateEvidence {
+		t.Fatalf("MarkCandidateEvidence: %+v err=%v", artCand, err)
+	}
+	if _, err := artSvc.RetireArtifact(ctx, alice, artMissing.ArtifactID, "incomplete dump"); err != nil {
+		t.Fatalf("RetireArtifact: %v", err)
+	}
+
+	// --- CAP-INV-107 & CAP-INV-108 Evidence (4 separate dimensions + contests + notifications) ---
+	ev1, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c.CaseID, SourceKind: "artifact", SourceID: artCand.ArtifactID,
+		Origin: artCand.Origin, AcquisitionMethod: artCand.AcquisitionMethod, QualificationNote: "hash verified",
+	})
+	if err != nil || ev1.State != EvidenceDraft || ev1.QualificationState != QualUnreviewed {
+		t.Fatalf("CreateEvidence: %+v err=%v", ev1, err)
+	}
+	ev2, err := evSvc.AcceptEvidenceCandidate(ctx, alice, &inspection.EvidenceCandidateDraft{
+		DraftID: "ec-1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: c.CaseID,
+		EventRef: "ev-99", SourceRef: "src-auth", Rationale: "contradicting kerberos ticket", RequiresCAPINV107: true,
+	}, "telemetry-snapshot")
+	if err != nil || ev2.State != EvidenceDraft {
+		t.Fatalf("AcceptEvidenceCandidate: %+v err=%v", ev2, err)
+	}
+	// 4 separate dimensions: intact integrity + low relevance preserved distinctly, plus needs-collection draft (not executed).
+	qColl, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: ev1.EvidenceID, TargetQualification: QualNeedsCollection,
+		Integrity:           DimensionAssessment{Rating: "intact", Rationale: "sha256 matches acquisition log"},
+		Relevance:           DimensionAssessment{Rating: "low", Rationale: "partial window only"},
+		Reliability:         DimensionAssessment{Rating: "high", Rationale: "signed sensor"},
+		Confidence:          DimensionAssessment{Rating: "medium", Rationale: "needs full pcap"},
+		CollectionRationale: "collect full segment",
+	})
+	if err != nil || qColl.CollectionDraft == nil || qColl.CollectionDraft.Executed {
+		t.Fatalf("ReviewAndQualify needs-collection: %+v err=%v", qColl, err)
+	}
+	qPass, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: ev1.EvidenceID, TargetQualification: QualQualified,
+		Integrity:   DimensionAssessment{Rating: "intact", Rationale: "sha256 verified"},
+		Relevance:   DimensionAssessment{Rating: "high", Rationale: "direct lsass access"},
+		Reliability: DimensionAssessment{Rating: "high", Rationale: "signed edr sensor"},
+		Confidence:  DimensionAssessment{Rating: "high", Rationale: "corroborated"},
+	})
+	if err != nil || qPass.Evidence.State != EvidenceQualified || len(qPass.Evidence.Assessments) != 2 || qPass.Evidence.Assessments[0].State != QualSupersededAssessment {
+		t.Fatalf("ReviewAndQualify qualified: %+v err=%v", qPass, err)
+	}
+
+	// --- CAP-INV-103 Hypotheses (AI stays proposed, contradiction doesn't auto-mutate, acyclic supersession) ---
+	h1, err := hypSvc.ProposeHypothesis(ctx, alice, ProposeHypothesisRequest{
+		CaseID: c.CaseID, Statement: "Initial access via phishing",
+		ConfirmationCriteria: "signed email + macro exec", RefutationCriteria: "no email delivery",
+		AIProposed: true, AgentRef: "agent-triage", AgentVersion: "v1", ToolCallRefs: []string{"tc-1"},
+	})
+	if err != nil || h1.State != HypothesisProposed || h1.AutoConfirmedFinding || h1.CreatedDecision {
+		t.Fatalf("ProposeHypothesis: %+v err=%v", h1, err)
+	}
+	// Cannot jump to supported without supporting evidence.
+	if _, err := hypSvc.TransitionState(ctx, alice, h1.HypothesisID, HypothesisSupported, "no evidence yet"); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected ErrForbiddenInvariant without supporting evidence, got %v", err)
+	}
+	// Adding contradicting evidence does NOT auto-change state.
+	h1, err = hypSvc.LinkEvidence(ctx, alice, h1.HypothesisID, ev2.EvidenceID, "contradiction", "log disagrees")
+	if err != nil || h1.State != HypothesisProposed {
+		t.Fatalf("LinkEvidence contradiction altered state: %+v err=%v", h1, err)
+	}
+	h1, err = hypSvc.LinkEvidence(ctx, alice, h1.HypothesisID, ev1.EvidenceID, "support", "process dump matches")
+	if err != nil {
+		t.Fatalf("LinkEvidence support: %v", err)
+	}
+	h1, err = hypSvc.TransitionState(ctx, alice, h1.HypothesisID, HypothesisSupported, "criteria satisfied")
+	if err != nil || h1.State != HypothesisSupported {
+		t.Fatalf("TransitionState supported: %+v err=%v", h1, err)
+	}
+	h2, err := hypSvc.SupersedeHypothesis(ctx, alice, h1.HypothesisID, "Refined: spearphishing + OAuth", "OAuth grant + email", "no grant", "refined scope")
+	if err != nil || h2.Version != 2 || h2.SupersedesID != h1.HypothesisID {
+		t.Fatalf("SupersedeHypothesis: %+v err=%v", h2, err)
+	}
+	if _, err := hypSvc.SupersedeHypothesis(ctx, alice, h1.HypothesisID, "double", "c", "r", "dup"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected double supersession ErrConflict, got %v", err)
+	}
+
+	// --- CAP-INV-104 Entities & Object Linking (Zero silent merges) ---
+	e1, err := linkSvc.RegisterEntity(ctx, alice, c.CaseID, "host", "ws-01.corp", EntityResolved)
+	if err != nil {
+		t.Fatalf("RegisterEntity 1: %v", err)
+	}
+	e2, err := linkSvc.RegisterEntity(ctx, alice, c.CaseID, "host", "WS-01", EntityCandidate)
+	if err != nil {
+		t.Fatalf("RegisterEntity 2: %v", err)
+	}
+	if _, err := linkSvc.LinkObjects(ctx, alice, LinkObjectsRequest{
+		CaseID: c.CaseID, FromKind: "entity", FromID: e1.EntityID, ToKind: "evidence", ToID: ev1.EvidenceID,
+		RelationType: "observed-on", SourceRef: "src-edr", ObservedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("LinkObjects: %v", err)
+	}
+	if _, err := linkSvc.FlagConflict(ctx, alice, e2.EntityID, "ambiguous netbios name"); err != nil {
+		t.Fatalf("FlagConflict: %v", err)
+	}
+	prop, err := linkSvc.ProposeMerge(ctx, alice, e2.EntityID, e1.EntityID, "same endpoint MAC")
+	if err != nil || !prop.SilentMergeDenied || prop.Status != "proposed" {
+		t.Fatalf("ProposeMerge: %+v err=%v", prop, err)
+	}
+	// Investigate analyst CANNOT approve merge without Shared entity manage permission.
+	if _, err := linkSvc.ApproveMergeBySharedOwner(ctx, alice, prop.ProposalID, "self-merge"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-shared merge approval, got %v", err)
+	}
+	approvedMerge, err := linkSvc.ApproveMergeBySharedOwner(ctx, sharedOwner, prop.ProposalID, "verified by shared owner")
+	if err != nil || approvedMerge.Status != "approved" {
+		t.Fatalf("ApproveMergeBySharedOwner: %+v err=%v", approvedMerge, err)
+	}
+
+	// --- CAP-INV-109 Findings (SoD author != reviewer, contradictions acknowledged, zero Decision/Result) ---
+	f1, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
+		CaseID: c.CaseID, Title: "LSASS credential dump confirmed on ws-01",
+		Summary:               "EDR capture shows unsigned process reading LSASS memory.",
+		SupportingEvidenceIDs: []string{ev1.EvidenceID}, ContradictingIDs: []string{ev2.EvidenceID},
+		HypothesisIDs: []string{h2.HypothesisID},
+	})
+	if err != nil || f1.State != FindingDraft || f1.CreatedDecision || f1.CreatedResult {
+		t.Fatalf("AuthorFinding: %+v err=%v", f1, err)
+	}
+	f1, err = fndSvc.SubmitForReview(ctx, alice, f1.FindingID, "ready for peer review")
+	if err != nil || f1.State != FindingUnderReview {
+		t.Fatalf("SubmitForReview: %+v err=%v", f1, err)
+	}
+	// SoD: author alice CANNOT self-confirm!
+	if _, err := fndSvc.ConfirmFinding(ctx, alice, ConfirmFindingRequest{
+		FindingID: f1.FindingID, ReviewMethod: "peer-review", Rationale: "self", AcknowledgedContradictions: true,
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected SoD ErrUnauthorized for author self-approval, got %v", err)
+	}
+	// Contradictions must be explicitly acknowledged.
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{
+		FindingID: f1.FindingID, ReviewMethod: "peer-review", Rationale: "forgot contradiction", AcknowledgedContradictions: false,
+	}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected ErrForbiddenInvariant without contradiction acknowledgement, got %v", err)
+	}
+	f1, err = fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{
+		FindingID: f1.FindingID, ReviewMethod: "independent-peer-review", Rationale: "evidence verified", AcknowledgedContradictions: true,
+	})
+	if err != nil || f1.State != FindingConfirmed || f1.ReviewerRef != "bob" || f1.CreatedDecision || f1.CreatedResult {
+		t.Fatalf("ConfirmFinding: %+v err=%v", f1, err)
+	}
+	// Action Request preparation works on confirmed finding without creating Decision/Result.
+	actDraft, err := fndSvc.PrepareActionRequestInput(ctx, bob, f1.FindingID, "isolate-host", "contain ws-01")
+	if err != nil || actDraft.CreatedDecision || actDraft.CreatedResult {
+		t.Fatalf("PrepareActionRequestInput: %+v err=%v", actDraft, err)
+	}
+
+	// Contesting supporting Evidence notifies affected Finding & blocks new Action Request until re-reviewed!
+	_, notified, err := evSvc.ContestEvidence(ctx, alice, ev1.EvidenceID, "clock skew discovered")
+	if err != nil || notified != 1 {
+		t.Fatalf("ContestEvidence: notified=%d err=%v", notified, err)
+	}
+	if len(store.NotificationsForFinding(f1.FindingID)) != 1 {
+		t.Fatalf("expected 1 finding notification")
+	}
+	if _, err := fndSvc.PrepareActionRequestInput(ctx, bob, f1.FindingID, "isolate-host", "stale finding"); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected action request blocked when finding NeedsReReview, got %v", err)
+	}
+
+	// Dispute + Supersede Finding + Withdraw Evidence.
+	if _, err := fndSvc.DisputeFinding(ctx, bob, f1.FindingID, "contested evidence"); err != nil {
+		t.Fatalf("DisputeFinding: %v", err)
+	}
+	if _, err := fndSvc.SupersedeFinding(ctx, alice, f1.FindingID, "Updated Finding", "Adjusted timestamps", "re-analyzed", []string{ev1.EvidenceID}); err != nil {
+		t.Fatalf("SupersedeFinding: %v", err)
+	}
+	if _, _, err := evSvc.WithdrawEvidence(ctx, alice, ev2.EvidenceID, "duplicate record"); err != nil {
+		t.Fatalf("WithdrawEvidence: %v", err)
+	}
+
+	// Verify CanonicalCaseQueueResolver resolves Finding & survives disk reload.
+	reloaded, err := NewFileInvestigateCaseStore(storePath)
+	if err != nil {
+		t.Fatalf("reload full chain: %v", err)
+	}
+	if len(reloaded.ListFindingsForCase("tenant-a", c.CaseID)) != 2 {
+		t.Fatalf("expected 2 findings after reload")
+	}
+	res := &CanonicalCaseQueueResolver{Store: reloaded, Caller: bob}
+	rf, err := res.ResolveFinding(ctx, "tenant-a", c.CaseID, f1.FindingID)
+	if err != nil || !rf.Allowed || rf.Status != string(FindingSuperseded) {
+		t.Fatalf("ResolveFinding: %+v err=%v", rf, err)
+	}
+}
+
+func TestStoreValidationAndNegativeGuards(t *testing.T) {
+	ctx := context.Background()
+	if _, err := NewFileInvestigateCaseStore("relative/path.json"); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected relative path rejected, got %v", err)
+	}
+	badFile := filepath.Join(t.TempDir(), "bad.json")
+	_ = os.WriteFile(badFile, []byte(`{"schema_version":99}`), 0o600)
+	if _, err := NewFileInvestigateCaseStore(badFile); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected bad schema rejected, got %v", err)
+	}
+	if _, err := NewCaseService(nil, allowAllClass2{}, nil); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected nil store rejected")
+	}
+	if _, err := NewSavedViewService(nil, allowAllClass2{}); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected nil store rejected")
+	}
+	if _, err := NewHypothesisService(nil, allowAllClass2{}); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected nil store rejected")
+	}
+	if _, err := NewObjectLinkService(nil, allowAllClass2{}); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected nil store rejected")
+	}
+	if _, err := NewArtifactService(nil, allowAllClass2{}); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected nil store rejected")
+	}
+	if _, err := NewEvidenceService(nil, allowAllClass2{}); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected nil store rejected")
+	}
+	if _, err := NewFindingService(nil, allowAllClass2{}); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected nil store rejected")
+	}
+
+	store := NewInMemoryInvestigateCaseStore()
+	deniedSvc, _ := NewCaseService(store, allowAllClass2{deny: true}, nil)
+	alice := fullCaller("alice")
+	// Secret leak guard blocks raw secret in Case objective.
+	rawSecret := "api_" + "key=" + "supersecretvalue1234"
+	if _, err := deniedSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "T", Objective: rawSecret, Scope: "S"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected denied policy ErrUnauthorized, got %v", err)
+	}
+	okSvc, _ := NewCaseService(store, allowAllClass2{}, nil)
+	if _, err := okSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "T", Objective: rawSecret, Scope: "S"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected secret leak ErrInvalidInput, got %v", err)
+	}
+	// Missing permission / wrong env / canceled ctx.
+	unauth := alice
+	unauth.AuthorizedEnvironments = []string{"staging"}
+	if _, err := okSvc.CreateCase(ctx, unauth, CreateCaseRequest{Title: "T", Objective: "O", Scope: "S"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauthorized env rejected, got %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := okSvc.CreateCase(cctx, alice, CreateCaseRequest{Title: "T", Objective: "O", Scope: "S"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled ctx rejected, got %v", err)
+	}
+	if !CaseOpen.IsValid() || CaseState("bad").IsValid() ||
+		!HypothesisProposed.IsValid() || HypothesisState("bad").IsValid() ||
+		!EntityResolved.IsValid() || EntityState("bad").IsValid() ||
+		!ArtifactAvailable.IsValid() || ArtifactState("bad").IsValid() ||
+		!EvidenceQualified.IsValid() || EvidenceState("bad").IsValid() ||
+		!QualQualified.IsValid() || QualificationState("bad").IsValid() ||
+		!FindingConfirmed.IsValid() || FindingState("bad").IsValid() {
+		t.Fatalf("enum validation sanity check failed")
+	}
+}
+
+func TestExhaustiveNegativePathsAndCorruptSnapshots(t *testing.T) {
+	ctx := context.Background()
+	alice := fullCaller("alice")
+	bob := fullCaller("bob")
+	noPerm := alice
+	noPerm.Permissions = nil
+
+	// Corrupt snapshot variants on FileInvestigateCaseStore.
+	dir := t.TempDir()
+	for i, badJSON := range []string{
+		`{not-json`,
+		`{"schema_version":1,"cases":[{"case_id":"","tenant_ref":"t","state":"open","revision":1}]}`,
+		`{"schema_version":1,"saved_views":[{"view_id":"","tenant_ref":"t","revision":1}]}`,
+		`{"schema_version":1,"hypotheses":[{"hypothesis_id":"h1","tenant_ref":"t","state":"proposed","revision":1,"auto_confirmed_finding":true}]}`,
+		`{"schema_version":1,"entities":[{"entity_id":"","tenant_ref":"t","state":"resolved","revision":1}]}`,
+		`{"schema_version":1,"object_links":[{"link_id":"","tenant_ref":"t"}]}`,
+		`{"schema_version":1,"merge_proposals":[{"proposal_id":"","tenant_ref":"t"}]}`,
+		`{"schema_version":1,"artifacts":[{"artifact_id":"a1","tenant_ref":"t","state":"available","revision":1,"is_evidence":true}]}`,
+		`{"schema_version":1,"evidence":[{"evidence_id":"e1","tenant_ref":"t","state":"bad","qualification_state":"unreviewed","revision":1}]}`,
+		`{"schema_version":1,"findings":[{"finding_id":"f1","tenant_ref":"t","state":"draft","revision":1,"created_decision":true}]}`,
+	} {
+		p := filepath.Join(dir, "bad-"+string(rune('a'+i))+".json")
+		_ = os.WriteFile(p, []byte(badJSON), 0o600)
+		if _, err := NewFileInvestigateCaseStore(p); !errors.Is(err, ErrStoreInvalid) {
+			t.Fatalf("case %d: expected ErrStoreInvalid, got %v", i, err)
+		}
+	}
+	// Directory as snapshot path fails non-regular file check.
+	if _, err := NewFileInvestigateCaseStore(dir); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("expected dir path rejected, got %v", err)
+	}
+
+	store := NewInMemoryInvestigateCaseStore()
+	if _, ok := store.GetCase("tenant-a", "missing"); ok {
+		t.Fatal("missing case must return false")
+	}
+	if _, ok := store.GetArtifact("tenant-a", "missing"); ok {
+		t.Fatal("missing artifact must return false")
+	}
+	if _, ok := store.GetEvidence("tenant-a", "missing"); ok {
+		t.Fatal("missing evidence must return false")
+	}
+	if _, ok := store.GetHypothesis("tenant-a", "missing"); ok {
+		t.Fatal("missing hypothesis must return false")
+	}
+	if _, ok := store.GetFinding("tenant-a", "missing"); ok {
+		t.Fatal("missing finding must return false")
+	}
+
+	caseSvc, _ := NewCaseService(store, allowAllClass2{}, nil)
+	viewSvc, _ := NewSavedViewService(store, allowAllClass2{})
+	hypSvc, _ := NewHypothesisService(store, allowAllClass2{})
+	linkSvc, _ := NewObjectLinkService(store, allowAllClass2{})
+	artSvc, _ := NewArtifactService(store, allowAllClass2{})
+	evSvc, _ := NewEvidenceService(store, allowAllClass2{})
+	fndSvc, _ := NewFindingService(store, allowAllClass2{})
+
+	// Invalid input & unauthorized checks across every service method.
+	if _, err := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "T", Objective: "O", Scope: "S", InitialState: CaseClosed}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid initial state rejected, got %v", err)
+	}
+	if _, err := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "T", Objective: "O", Scope: "S", HumanID: "bad id"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid humanID rejected, got %v", err)
+	}
+	if _, err := caseSvc.UpdateMetadata(ctx, alice, UpdateCaseMetadataRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid UpdateMetadata rejected, got %v", err)
+	}
+	if _, err := caseSvc.UpdateMetadata(ctx, noPerm, UpdateCaseMetadataRequest{CaseID: "c1", Objective: "O", Scope: "S", Rationale: "R"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth UpdateMetadata rejected, got %v", err)
+	}
+	if _, err := caseSvc.UpdateMetadata(ctx, alice, UpdateCaseMetadataRequest{CaseID: "missing", Objective: "O", Scope: "S", Rationale: "R"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing UpdateMetadata rejected, got %v", err)
+	}
+	if _, err := caseSvc.AssignCase(ctx, alice, AssignCaseRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid AssignCase rejected, got %v", err)
+	}
+	if _, err := caseSvc.AssignCase(ctx, noPerm, AssignCaseRequest{CaseID: "c1", OwnerRef: "bob", Rationale: "r"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth AssignCase rejected, got %v", err)
+	}
+	if _, err := caseSvc.TransitionState(ctx, alice, TransitionCaseRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid TransitionState rejected, got %v", err)
+	}
+	if _, err := caseSvc.TransitionState(ctx, noPerm, TransitionCaseRequest{CaseID: "c1", TargetState: CaseActive, Rationale: "r"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth TransitionState rejected, got %v", err)
+	}
+	if _, err := caseSvc.LinkIncident(ctx, alice, "", 0, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid LinkIncident rejected, got %v", err)
+	}
+	if _, err := caseSvc.LinkIncident(ctx, alice, "c1", 0, "inc-1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected nil incident port rejected, got %v", err)
+	}
+	if _, err := caseSvc.AcceptHuntPromotion(ctx, alice, nil, "T"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected nil hunt pkg rejected, got %v", err)
+	}
+	if _, err := caseSvc.AcceptHuntPromotion(ctx, noPerm, &hunt.CasePromotionPackage{
+		PromotionID: "p", TenantRef: "tenant-a", EnvironmentRef: "prod", SourceHuntID: "h1", Summary: "s",
+		SelectedReferences: []hunt.Reference{{Kind: hunt.ReferenceQuery, ID: "q1"}},
+	}, "T"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth hunt promotion rejected, got %v", err)
+	}
+	if _, err := caseSvc.AcceptEventSearchLink(ctx, alice, 0, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected nil search link rejected, got %v", err)
+	}
+	if _, err := caseSvc.AcceptEventSearchLink(ctx, noPerm, 0, &search.CaseResultLinkDraft{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", Rationale: "r",
+		SelectedResults: []search.ResultReference{{Source: "s1", Ref: "e1"}},
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth search link rejected, got %v", err)
+	}
+	if _, err := caseSvc.AcceptEventInspectionLink(ctx, alice, 0, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected nil inspection link rejected, got %v", err)
+	}
+	if _, err := caseSvc.AcceptEventInspectionLink(ctx, noPerm, 0, &inspection.CaseEventLinkDraft{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", EventRef: "e1", SourceRef: "s1",
+		Rationale: "r", Open014RefOnly: true,
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth inspection link rejected, got %v", err)
+	}
+	if _, err := caseSvc.PrepareExport(ctx, alice, Input{}, nil, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid PrepareExport rejected, got %v", err)
+	}
+	if _, err := caseSvc.PrepareExport(ctx, noPerm, Input{TenantRef: "tenant-a", EnvironmentRef: "prod"}, nil, "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth PrepareExport rejected, got %v", err)
+	}
+	if _, err := caseSvc.PrepareExport(ctx, alice, Input{TenantRef: "other", EnvironmentRef: "prod"}, nil, "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected cross-tenant PrepareExport rejected, got %v", err)
+	}
+	if _, err := caseSvc.PrepareExport(ctx, alice, Input{TenantRef: "tenant-a", EnvironmentRef: "prod"}, nil, "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected nil resolver PrepareExport rejected, got %v", err)
+	}
+
+	// SavedView negative + resolver negative checks.
+	if _, err := viewSvc.SaveView(ctx, alice, SaveViewRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid SaveView rejected, got %v", err)
+	}
+	if _, err := viewSvc.SaveView(ctx, alice, SaveViewRequest{Name: "Bad", Version: "v1", Fields: []SavedViewField{{Name: "", AccessDecision: "allow"}}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid field SaveView rejected, got %v", err)
+	}
+	if _, err := viewSvc.SaveView(ctx, noPerm, SaveViewRequest{Name: "NoPerm", Version: "v1", Fields: []SavedViewField{{Name: "title", AccessDecision: "allow"}}}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth SaveView rejected, got %v", err)
+	}
+	if _, err := viewSvc.RevokeView(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid RevokeView rejected, got %v", err)
+	}
+	if _, err := viewSvc.RevokeView(ctx, noPerm, "v1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth RevokeView rejected, got %v", err)
+	}
+	if _, err := viewSvc.RevokeView(ctx, alice, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing RevokeView rejected, got %v", err)
+	}
+	// Resolver unauthorized / missing / nil checks.
+	nilRes := &CanonicalCaseQueueResolver{Caller: noPerm}
+	if _, err := nilRes.ResolveSavedView(ctx, "tenant-a", "v1", "v1"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected nil store ResolveSavedView ErrUnauthorized, got %v", err)
+	}
+	if _, err := nilRes.ResolveCase(ctx, "tenant-a", "c1"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected nil store ResolveCase ErrUnauthorized, got %v", err)
+	}
+	if _, err := nilRes.ResolveFinding(ctx, "tenant-a", "c1", "f1"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected nil store ResolveFinding ErrUnauthorized, got %v", err)
+	}
+	noPermRes := &CanonicalCaseQueueResolver{Store: store, Caller: noPerm}
+	if rv, _ := noPermRes.ResolveSavedView(ctx, "tenant-a", "v1", "v1"); rv.Allowed {
+		t.Fatal("no-perm saved view must deny")
+	}
+	if rc, _ := noPermRes.ResolveCase(ctx, "tenant-a", "c1"); rc.Allowed {
+		t.Fatal("no-perm case must deny")
+	}
+	if ri, _ := noPermRes.ResolveIncident(ctx, "tenant-a", "i1"); ri.Allowed {
+		t.Fatal("no-perm incident must deny")
+	}
+	if rf, _ := noPermRes.ResolveFinding(ctx, "tenant-a", "c1", "f1"); rf.Allowed {
+		t.Fatal("no-perm finding must deny")
+	}
+	// Shared view visibility check (non-shared user denied).
+	svPriv, _ := viewSvc.SaveView(ctx, alice, SaveViewRequest{
+		ViewID: "priv-view", Name: "Private", Version: "v1", Fields: []SavedViewField{{Name: "title", AccessDecision: "allow"}},
+	})
+	bobRes := &CanonicalCaseQueueResolver{Store: store, Caller: bob}
+	if rv, _ := bobRes.ResolveSavedView(ctx, "tenant-a", svPriv.ViewID, "v1"); rv.Allowed {
+		t.Fatal("private saved view must deny non-owner")
+	}
+	if rc, _ := bobRes.ResolveCase(ctx, "tenant-a", "missing"); rc.Allowed {
+		t.Fatal("missing case must deny")
+	}
+	if rf, _ := bobRes.ResolveFinding(ctx, "tenant-a", "c1", "missing"); rf.Allowed {
+		t.Fatal("missing finding must deny")
+	}
+
+	// Hypothesis, Entity, Artifact, Evidence, Finding invalid/unauth/not-found checks.
+	if _, err := hypSvc.ProposeHypothesis(ctx, alice, ProposeHypothesisRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid ProposeHypothesis, got %v", err)
+	}
+	if _, err := hypSvc.ProposeHypothesis(ctx, noPerm, ProposeHypothesisRequest{CaseID: "c1", Statement: "s", ConfirmationCriteria: "c", RefutationCriteria: "r"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth ProposeHypothesis, got %v", err)
+	}
+	if _, err := hypSvc.ProposeHypothesis(ctx, alice, ProposeHypothesisRequest{CaseID: "missing", Statement: "s", ConfirmationCriteria: "c", RefutationCriteria: "r"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing case ProposeHypothesis, got %v", err)
+	}
+	if _, err := hypSvc.LinkEvidence(ctx, alice, "", "", "bad", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid LinkEvidence, got %v", err)
+	}
+	if _, err := hypSvc.LinkEvidence(ctx, noPerm, "h1", "e1", "support", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth LinkEvidence, got %v", err)
+	}
+	if _, err := hypSvc.LinkEvidence(ctx, alice, "missing", "e1", "support", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing hyp LinkEvidence, got %v", err)
+	}
+	if _, err := hypSvc.TransitionState(ctx, alice, "", HypothesisSuperseded, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid hyp transition, got %v", err)
+	}
+	if _, err := hypSvc.TransitionState(ctx, noPerm, "h1", HypothesisTesting, "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth hyp transition, got %v", err)
+	}
+	if _, err := hypSvc.TransitionState(ctx, alice, "missing", HypothesisTesting, "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing hyp transition, got %v", err)
+	}
+	if _, err := hypSvc.SupersedeHypothesis(ctx, alice, "", "", "", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid hyp supersede, got %v", err)
+	}
+	if _, err := hypSvc.SupersedeHypothesis(ctx, noPerm, "h1", "s", "c", "r", "why"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth hyp supersede, got %v", err)
+	}
+	if _, err := hypSvc.SupersedeHypothesis(ctx, alice, "missing", "s", "c", "r", "why"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing hyp supersede, got %v", err)
+	}
+
+	if _, err := linkSvc.RegisterEntity(ctx, alice, "", "", "", EntityMerged); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid RegisterEntity, got %v", err)
+	}
+	if _, err := linkSvc.RegisterEntity(ctx, noPerm, "c1", "host", "h", ""); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth RegisterEntity, got %v", err)
+	}
+	if _, err := linkSvc.RegisterEntity(ctx, alice, "missing", "host", "h", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing RegisterEntity, got %v", err)
+	}
+	if _, err := linkSvc.LinkObjects(ctx, alice, LinkObjectsRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid LinkObjects, got %v", err)
+	}
+	if _, err := linkSvc.LinkObjects(ctx, noPerm, LinkObjectsRequest{CaseID: "c1", FromKind: "a", FromID: "1", ToKind: "b", ToID: "2", RelationType: "r", SourceRef: "s", ObservedAt: time.Now()}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth LinkObjects, got %v", err)
+	}
+	if _, err := linkSvc.LinkObjects(ctx, alice, LinkObjectsRequest{CaseID: "missing", FromKind: "a", FromID: "1", ToKind: "b", ToID: "2", RelationType: "r", SourceRef: "s", ObservedAt: time.Now()}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing LinkObjects, got %v", err)
+	}
+	if _, err := linkSvc.FlagConflict(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid FlagConflict, got %v", err)
+	}
+	if _, err := linkSvc.FlagConflict(ctx, noPerm, "e1", "n"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth FlagConflict, got %v", err)
+	}
+	if _, err := linkSvc.FlagConflict(ctx, alice, "missing", "n"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing FlagConflict, got %v", err)
+	}
+	if _, err := linkSvc.ProposeMerge(ctx, alice, "e1", "e1", "r"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected self merge rejected, got %v", err)
+	}
+	if _, err := linkSvc.ProposeMerge(ctx, noPerm, "e1", "e2", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth ProposeMerge, got %v", err)
+	}
+	if _, err := linkSvc.ProposeMerge(ctx, alice, "e1", "e2", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing ProposeMerge, got %v", err)
+	}
+	if _, err := linkSvc.ApproveMergeBySharedOwner(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid ApproveMerge, got %v", err)
+	}
+	shared := fullCaller("shared")
+	shared.Permissions = append(shared.Permissions, PermSharedEntityManage)
+	if _, err := linkSvc.ApproveMergeBySharedOwner(ctx, shared, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing ApproveMerge, got %v", err)
+	}
+
+	// Artifact, Evidence, Finding negative paths.
+	if _, err := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid RegisterArtifact, got %v", err)
+	}
+	if _, err := artSvc.RegisterArtifact(ctx, noPerm, RegisterArtifactRequest{CaseID: "c1", ArtifactType: "log", Origin: "o", AcquisitionMethod: "m", Restricted: true}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth RegisterArtifact, got %v", err)
+	}
+	if _, err := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{CaseID: "missing", ArtifactType: "log", Origin: "o", AcquisitionMethod: "m", Restricted: true}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing case RegisterArtifact, got %v", err)
+	}
+	if _, err := artSvc.AcceptArtifactProposal(ctx, alice, nil, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid AcceptArtifactProposal, got %v", err)
+	}
+	if _, err := artSvc.AcceptArtifactProposal(ctx, noPerm, &inspection.ArtifactProposalDraft{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", EventRef: "e1", SourceRef: "s1", Open014ReferenceOnly: true,
+	}, "dump", "edr"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth AcceptArtifactProposal, got %v", err)
+	}
+	if _, err := artSvc.PromoteAttachmentToArtifact(ctx, alice, "", "", "", "", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid PromoteAttachment, got %v", err)
+	}
+	if _, err := artSvc.PromoteAttachmentToArtifact(ctx, noPerm, "c1", "a1", "n1", "eml", "up", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth PromoteAttachment, got %v", err)
+	}
+	if _, err := artSvc.CreateDerivative(ctx, alice, "", "", "", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid CreateDerivative, got %v", err)
+	}
+	if _, err := artSvc.CreateDerivative(ctx, noPerm, "a1", "t", "x", "p", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth CreateDerivative, got %v", err)
+	}
+	if _, err := artSvc.CreateDerivative(ctx, alice, "missing", "t", "x", "p", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing CreateDerivative, got %v", err)
+	}
+	if _, err := artSvc.MarkCandidateEvidence(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid MarkCandidateEvidence, got %v", err)
+	}
+	if _, err := artSvc.MarkCandidateEvidence(ctx, noPerm, "a1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth MarkCandidateEvidence, got %v", err)
+	}
+	if _, err := artSvc.MarkCandidateEvidence(ctx, alice, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing MarkCandidateEvidence, got %v", err)
+	}
+	if _, err := artSvc.RetireArtifact(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid RetireArtifact, got %v", err)
+	}
+	if _, err := artSvc.RetireArtifact(ctx, noPerm, "a1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth RetireArtifact, got %v", err)
+	}
+	if _, err := artSvc.RetireArtifact(ctx, alice, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing RetireArtifact, got %v", err)
+	}
+
+	dim := DimensionAssessment{Rating: "high", Rationale: "ok"}
+	if _, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid CreateEvidence, got %v", err)
+	}
+	if _, err := evSvc.CreateEvidence(ctx, noPerm, CreateEvidenceRequest{CaseID: "c1", SourceKind: "document", SourceID: "d1", Origin: "o", AcquisitionMethod: "m", QualificationNote: "q"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth CreateEvidence, got %v", err)
+	}
+	if _, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{CaseID: "missing", SourceKind: "document", SourceID: "d1", Origin: "o", AcquisitionMethod: "m", QualificationNote: "q"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing case CreateEvidence, got %v", err)
+	}
+	if _, err := evSvc.AcceptEvidenceCandidate(ctx, alice, nil, "m"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected nil evidence candidate rejected, got %v", err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, alice, QualifyEvidenceRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid ReviewAndQualify, got %v", err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, noPerm, QualifyEvidenceRequest{EvidenceID: "e1", TargetQualification: QualNeedsCollection, Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim, CollectionRationale: "r"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth needs-collection ReviewAndQualify, got %v", err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, noPerm, QualifyEvidenceRequest{EvidenceID: "e1", TargetQualification: QualQualified, Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth ReviewAndQualify, got %v", err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, alice, QualifyEvidenceRequest{EvidenceID: "missing", TargetQualification: QualQualified, Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing ReviewAndQualify, got %v", err)
+	}
+	if _, _, err := evSvc.ContestEvidence(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid ContestEvidence, got %v", err)
+	}
+	if _, _, err := evSvc.ContestEvidence(ctx, noPerm, "e1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth ContestEvidence, got %v", err)
+	}
+	if _, _, err := evSvc.ContestEvidence(ctx, alice, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing ContestEvidence, got %v", err)
+	}
+	if _, _, err := evSvc.WithdrawEvidence(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid WithdrawEvidence, got %v", err)
+	}
+	if _, _, err := evSvc.WithdrawEvidence(ctx, noPerm, "e1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth WithdrawEvidence, got %v", err)
+	}
+	if _, _, err := evSvc.WithdrawEvidence(ctx, alice, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing WithdrawEvidence, got %v", err)
+	}
+
+	if _, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid AuthorFinding, got %v", err)
+	}
+	if _, err := fndSvc.AuthorFinding(ctx, noPerm, AuthorFindingRequest{CaseID: "c1", Title: "T", Summary: "S", SupportingEvidenceIDs: []string{"e1"}}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth AuthorFinding, got %v", err)
+	}
+	if _, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{CaseID: "missing", Title: "T", Summary: "S", SupportingEvidenceIDs: []string{"e1"}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing AuthorFinding, got %v", err)
+	}
+	if _, err := fndSvc.SubmitForReview(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid SubmitForReview, got %v", err)
+	}
+	if _, err := fndSvc.SubmitForReview(ctx, noPerm, "f1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth SubmitForReview, got %v", err)
+	}
+	if _, err := fndSvc.SubmitForReview(ctx, alice, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing SubmitForReview, got %v", err)
+	}
+	if _, err := fndSvc.ConfirmFinding(ctx, alice, ConfirmFindingRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid ConfirmFinding, got %v", err)
+	}
+	if _, err := fndSvc.ConfirmFinding(ctx, noPerm, ConfirmFindingRequest{FindingID: "f1", ReviewMethod: "m", Rationale: "r"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth ConfirmFinding, got %v", err)
+	}
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: "missing", ReviewMethod: "m", Rationale: "r"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing ConfirmFinding, got %v", err)
+	}
+	if _, err := fndSvc.DisputeFinding(ctx, alice, "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid DisputeFinding, got %v", err)
+	}
+	if _, err := fndSvc.DisputeFinding(ctx, noPerm, "f1", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth DisputeFinding, got %v", err)
+	}
+	if _, err := fndSvc.DisputeFinding(ctx, alice, "missing", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing DisputeFinding, got %v", err)
+	}
+	if _, err := fndSvc.SupersedeFinding(ctx, alice, "", "", "", "", nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid SupersedeFinding, got %v", err)
+	}
+	if _, err := fndSvc.SupersedeFinding(ctx, noPerm, "f1", "T", "S", "R", []string{"e1"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth SupersedeFinding, got %v", err)
+	}
+	if _, err := fndSvc.SupersedeFinding(ctx, alice, "missing", "T", "S", "R", []string{"e1"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing SupersedeFinding, got %v", err)
+	}
+	if _, err := fndSvc.PrepareActionRequestInput(ctx, alice, "", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected invalid PrepareActionRequestInput, got %v", err)
+	}
+	if _, err := fndSvc.PrepareActionRequestInput(ctx, noPerm, "f1", "act", "r"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected unauth PrepareActionRequestInput, got %v", err)
+	}
+	if _, err := fndSvc.PrepareActionRequestInput(ctx, alice, "missing", "act", "r"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing PrepareActionRequestInput, got %v", err)
+	}
+}
+
+func TestEvidenceFindingInvariantsAndPersistenceRollback(t *testing.T) {
+	ctx := context.Background()
+	alice := fullCaller("alice")
+	bob := fullCaller("bob")
+	store := NewInMemoryInvestigateCaseStore()
+	pol := allowAllClass2{}
+	caseSvc, _ := NewCaseService(store, pol, nil)
+	artSvc, _ := NewArtifactService(store, pol)
+	evSvc, _ := NewEvidenceService(store, pol)
+	fndSvc, _ := NewFindingService(store, pol)
+
+	c, _ := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "Inv Test", Objective: "Obj", Scope: "Scope"})
+	art, _ := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{CaseID: c.CaseID, ArtifactType: "log", Origin: "edr", AcquisitionMethod: "pull", Restricted: true})
+	if art.State != ArtifactRestricted {
+		t.Fatalf("expected restricted artifact, got %s", art.State)
+	}
+	_, _ = artSvc.RetireArtifact(ctx, alice, art.ArtifactID, "retired")
+	// Derivative and Evidence from retired/missing artifact fail closed.
+	if _, err := artSvc.CreateDerivative(ctx, alice, art.ArtifactID, "parsed", "tr", "p", "r"); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected retired parent derivative blocked, got %v", err)
+	}
+	if _, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c.CaseID, SourceKind: "artifact", SourceID: "missing-art", Origin: "o", AcquisitionMethod: "m", QualificationNote: "q",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing artifact evidence ErrNotFound, got %v", err)
+	}
+	if _, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c.CaseID, SourceKind: "artifact", SourceID: art.ArtifactID, Origin: "o", AcquisitionMethod: "m", QualificationNote: "q",
+	}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected retired artifact evidence blocked, got %v", err)
+	}
+
+	evDraft, _ := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c.CaseID, SourceKind: "document", SourceID: "doc-1", Origin: "o", AcquisitionMethod: "m", QualificationNote: "q",
+	})
+	// AuthorFinding with AIProposed + bad refs.
+	if _, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
+		CaseID: c.CaseID, Title: "BadRef", Summary: "S", SupportingEvidenceIDs: []string{"missing"},
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing evidence ref rejected, got %v", err)
+	}
+	if _, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
+		CaseID: c.CaseID, Title: "BadHyp", Summary: "S", SupportingEvidenceIDs: []string{evDraft.EvidenceID}, HypothesisIDs: []string{"missing"},
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing hyp ref rejected, got %v", err)
+	}
+	aiFnd, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
+		CaseID: c.CaseID, Title: "AI Proposal", Summary: "S", SupportingEvidenceIDs: []string{evDraft.EvidenceID},
+		AIProposed: true, AgentRef: "agent-1", AgentVersion: "v1",
+	})
+	if err != nil || aiFnd.State != FindingProposed {
+		t.Fatalf("expected AI finding proposed, got %+v err=%v", aiFnd, err)
+	}
+	// ConfirmFinding blocked when not under-review.
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: aiFnd.FindingID, ReviewMethod: "peer", Rationale: "r"}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected confirm before review blocked, got %v", err)
+	}
+	_, _ = fndSvc.SubmitForReview(ctx, alice, aiFnd.FindingID, "submit")
+	// ConfirmFinding blocked when supporting evidence is still draft (not qualified).
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: aiFnd.FindingID, ReviewMethod: "peer", Rationale: "r"}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected unreviewed evidence confirm blocked, got %v", err)
+	}
+	// ReviewAndQualify with QualInsufficient triggers affected-Finding notification!
+	dim := DimensionAssessment{Rating: "low", Rationale: "weak signal"}
+	qInsuf, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: evDraft.EvidenceID, TargetQualification: QualInsufficient,
+		Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim,
+	})
+	if err != nil || qInsuf.NotifiedCount != 1 {
+		t.Fatalf("expected QualInsufficient notify 1 finding, got %+v err=%v", qInsuf, err)
+	}
+	// ReviewAndQualify with QualContested sets EvidenceContested.
+	if _, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: evDraft.EvidenceID, TargetQualification: QualContested,
+		Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim,
+	}); err != nil {
+		t.Fatalf("QualContested: %v", err)
+	}
+	// ConfirmFinding blocked on contested evidence.
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: aiFnd.FindingID, ReviewMethod: "peer", Rationale: "r"}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected contested evidence confirm blocked, got %v", err)
+	}
+	// Withdraw evidence -> subsequent Qualify/Contest blocked!
+	_, _, _ = evSvc.WithdrawEvidence(ctx, alice, evDraft.EvidenceID, "retracted")
+	if _, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: evDraft.EvidenceID, TargetQualification: QualQualified,
+		Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim,
+	}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected qualify on withdrawn evidence blocked, got %v", err)
+	}
+	if _, _, err := evSvc.ContestEvidence(ctx, alice, evDraft.EvidenceID, "too late"); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected contest on withdrawn evidence blocked, got %v", err)
+	}
+	// Supersede finding -> double supersede, SubmitForReview, Dispute blocked!
+	if _, err := fndSvc.SupersedeFinding(ctx, alice, aiFnd.FindingID, "T2", "S2", "R2", []string{"missing"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected supersede missing ref ErrNotFound, got %v", err)
+	}
+	_, _ = fndSvc.SupersedeFinding(ctx, alice, aiFnd.FindingID, "T2", "S2", "R2", []string{evDraft.EvidenceID})
+	if _, err := fndSvc.SupersedeFinding(ctx, alice, aiFnd.FindingID, "T3", "S3", "R3", []string{evDraft.EvidenceID}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected double supersede ErrConflict, got %v", err)
+	}
+	if _, err := fndSvc.SubmitForReview(ctx, alice, aiFnd.FindingID, "r"); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected submit on superseded finding blocked, got %v", err)
+	}
+	if _, err := fndSvc.DisputeFinding(ctx, bob, aiFnd.FindingID, "r"); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("expected dispute on superseded finding blocked, got %v", err)
+	}
+
+	// Disk persistence rollback when store.path points to a directory!
+	store.path = t.TempDir()
+	if _, err := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{CaseID: c.CaseID, ArtifactType: "log", Origin: "o", AcquisitionMethod: "m"}); err == nil {
+		t.Fatal("expected artifact persist rollback error")
+	}
+	if _, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{CaseID: c.CaseID, SourceKind: "document", SourceID: "d2", Origin: "o", AcquisitionMethod: "m", QualificationNote: "q"}); err == nil {
+		t.Fatal("expected evidence persist rollback error")
+	}
+	if _, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{CaseID: c.CaseID, Title: "T", Summary: "S", SupportingEvidenceIDs: []string{evDraft.EvidenceID}}); err == nil {
+		t.Fatal("expected finding persist rollback error")
+	}
+	if _, err := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "T", Objective: "O", Scope: "S"}); err == nil {
+		t.Fatal("expected case persist rollback error")
+	}
+}

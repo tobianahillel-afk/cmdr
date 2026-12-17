@@ -33,6 +33,14 @@ func canonicalSourceReadPermission(kind string) (string, bool) {
 		return "perm.govern.decision.read", true
 	case "incident":
 		return "perm.command.incident.read", true
+	case "finding":
+		return "perm.investigate.finding.read", true
+	case "hypothesis":
+		return "perm.investigate.hypothesis.read", true
+	case "artifact":
+		return "perm.investigate.artifact.read", true
+	case "result":
+		return "perm.govern.result.read", true
 	default:
 		return "", false
 	}
