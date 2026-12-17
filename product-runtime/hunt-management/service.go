@@ -155,29 +155,40 @@ func (h *HuntRecord) Clone() *HuntRecord {
 	return &cp
 }
 
+// PromotedEventRef preserves the verified telemetry source and Search Job provenance
+// for an event selectively promoted from a Hunt into an Investigate Case (CAP-INV-005 -> CAP-INV-102).
+type PromotedEventRef struct {
+	EventRef     string `json:"event_ref"`
+	SourceRef    string `json:"source_ref"`
+	JobID        string `json:"job_id,omitempty"`
+	RunID        string `json:"run_id,omitempty"`
+	QueryVersion string `json:"query_version,omitempty"`
+}
+
 // CasePromotionPackage carries a selective, provenance-attributed handoff from Hunt Management
 // to Investigate Case Lifecycle (CAP-INV-102) without mutating the Hunt into a Case or confirming Findings.
 type CasePromotionPackage struct {
-	PromotionID          string      `json:"promotion_id"`
-	TenantRef            string      `json:"tenant_ref"`
-	EnvironmentRef       string      `json:"environment_ref"`
-	SourceHuntID         string      `json:"source_hunt_id"`
-	SourceHuntState      HuntState   `json:"source_hunt_state"`
-	Question             string      `json:"question"`
-	Scope                string      `json:"scope"`
-	TimeRange            TimeRange   `json:"time_range"`
-	HuntOwnerRef         string      `json:"hunt_owner_ref"`
-	ContributorRefs      []string    `json:"contributor_refs,omitempty"`
-	SelectedReferences   []Reference `json:"selected_references"`
-	SelectedEventRefs    []string    `json:"selected_event_refs,omitempty"`
-	Summary              string      `json:"summary"`
-	Limitations          []string    `json:"limitations,omitempty"`
-	ReturnContext        string      `json:"return_context"`
-	InitiatedBy          string      `json:"initiated_by"`
-	CorrelationID        string      `json:"correlation_id"`
-	PreparedAt           time.Time   `json:"prepared_at"`
-	HuntMutatedIntoCase  bool        `json:"hunt_mutated_into_case"`
-	AutoConfirmedFinding bool        `json:"auto_confirmed_finding"`
+	PromotionID          string             `json:"promotion_id"`
+	TenantRef            string             `json:"tenant_ref"`
+	EnvironmentRef       string             `json:"environment_ref"`
+	SourceHuntID         string             `json:"source_hunt_id"`
+	SourceHuntState      HuntState          `json:"source_hunt_state"`
+	Question             string             `json:"question"`
+	Scope                string             `json:"scope"`
+	TimeRange            TimeRange          `json:"time_range"`
+	HuntOwnerRef         string             `json:"hunt_owner_ref"`
+	ContributorRefs      []string           `json:"contributor_refs,omitempty"`
+	SelectedReferences   []Reference        `json:"selected_references"`
+	SelectedEventRefs    []string           `json:"selected_event_refs,omitempty"`
+	SelectedEvents       []PromotedEventRef `json:"selected_events,omitempty"`
+	Summary              string             `json:"summary"`
+	Limitations          []string           `json:"limitations,omitempty"`
+	ReturnContext        string             `json:"return_context"`
+	InitiatedBy          string             `json:"initiated_by"`
+	CorrelationID        string             `json:"correlation_id"`
+	PreparedAt           time.Time          `json:"prepared_at"`
+	HuntMutatedIntoCase  bool               `json:"hunt_mutated_into_case"`
+	AutoConfirmedFinding bool               `json:"auto_confirmed_finding"`
 }
 
 // -------------------------------------------------------------------------
@@ -1250,7 +1261,8 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 		}
 	}
 	// If selected event refs are included, verify every event belongs to a completed/partial selected SearchJob
-	// under an explicitly authorized source with zero duplicate event refs (P1-7).
+	// under an explicitly authorized source with zero duplicate event refs, preserving verified source/job provenance.
+	var selectedEvents []PromotedEventRef
 	if len(req.SelectedEventRefs) > 0 {
 		if isNilInterface(s.jobStore) || len(selectedJobIDs) == 0 || len(req.AuthorizedSources) == 0 {
 			return nil, ErrorInvalidPromotionSelect
@@ -1262,7 +1274,7 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 			}
 			authSources[src] = true
 		}
-		validEvents := make(map[string]bool)
+		validEvents := make(map[string]PromotedEventRef)
 		for _, jid := range selectedJobIDs {
 			job, jErr := s.jobStore.Get(ctx, req.TenantRef, jid)
 			if jErr != nil || job.Provenance.EnvironmentRef != req.EnvironmentRef ||
@@ -1271,16 +1283,27 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 			}
 			for _, rr := range job.ResultRefs {
 				if authSources[rr.Source] {
-					validEvents[rr.Ref] = true
+					if _, exists := validEvents[rr.Ref]; !exists {
+						validEvents[rr.Ref] = PromotedEventRef{
+							EventRef:     rr.Ref,
+							SourceRef:    rr.Source,
+							JobID:        job.ID,
+							RunID:        job.RunID,
+							QueryVersion: job.Provenance.QueryVersion,
+						}
+					}
 				}
 			}
 		}
 		seenEv := make(map[string]bool, len(req.SelectedEventRefs))
+		selectedEvents = make([]PromotedEventRef, 0, len(req.SelectedEventRefs))
 		for _, evRef := range req.SelectedEventRefs {
-			if !validScopeRef(evRef) || isWildcardScope(evRef) || seenEv[evRef] || !validEvents[evRef] {
+			evMeta, ok := validEvents[evRef]
+			if !validScopeRef(evRef) || isWildcardScope(evRef) || seenEv[evRef] || !ok {
 				return nil, ErrorInvalidPromotionSelect
 			}
 			seenEv[evRef] = true
+			selectedEvents = append(selectedEvents, evMeta)
 		}
 	}
 	return &CasePromotionPackage{
@@ -1296,6 +1319,7 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 		ContributorRefs:      append([]string(nil), cur.ContributorRefs...),
 		SelectedReferences:   selectedRefs,
 		SelectedEventRefs:    append([]string(nil), req.SelectedEventRefs...),
+		SelectedEvents:       selectedEvents,
 		Summary:              strings.TrimSpace(req.Summary),
 		Limitations:          append([]string(nil), cur.Limitations...),
 		ReturnContext:        "/investigate/hunts/" + cur.HuntID,

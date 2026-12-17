@@ -23,6 +23,24 @@ func (a allowAllClass2) CheckClass2Authority(_ context.Context, _ Class2PolicyRe
 	return true, "ok", nil
 }
 
+type stubEvidenceSourceResolver struct {
+	sources map[string]ResolvedEvidenceSource
+}
+
+func (r *stubEvidenceSourceResolver) ResolveEvidenceSource(_ context.Context, caller CallerContext, caseID, sourceKind, sourceID, _ string) (ResolvedEvidenceSource, error) {
+	if r == nil {
+		return ResolvedEvidenceSource{}, nil
+	}
+	res, ok := r.sources[caller.TenantRef+"|"+caller.EnvironmentRef+"|"+sourceKind+"|"+sourceID]
+	if !ok {
+		return ResolvedEvidenceSource{}, nil
+	}
+	if res.CaseID == "" {
+		res.CaseID = caseID
+	}
+	return res, nil
+}
+
 type stubIncidentPort struct {
 	incidents map[string]ResolvedIncident
 	mutated   bool
@@ -175,26 +193,49 @@ func TestInvestigateCaseLifecycleSavedViewsResolverAndPersistence(t *testing.T) 
 		t.Fatalf("AcceptEventInspectionLink: %v", err)
 	}
 
-	// Accept selective Hunt promotion without mutating Hunt or confirming Findings.
+	// Accept selective Hunt promotion without mutating Hunt or confirming Findings,
+	// preserving typed SelectedReferences and real telemetry SourceRef/Job provenance (Codex P2-1 & P2-2).
 	promotedCase, err := caseSvc.AcceptHuntPromotion(ctx, alice, &hunt.CasePromotionPackage{
 		PromotionID: "prom-1", TenantRef: "tenant-a", EnvironmentRef: "prod",
 		SourceHuntID: "hunt-1", SourceHuntState: hunt.HuntStateCompleted,
 		Question: "Did host beacon?", Scope: "egress", Summary: "2 anomalous beacons observed",
-		SelectedReferences: []hunt.Reference{{Kind: "search-job", ID: "job-1"}},
-		SelectedEventRefs:  []string{"ev-99"}, Limitations: []string{"proxy logs partial"},
+		SelectedReferences: []hunt.Reference{{
+			Kind: hunt.ReferenceSearchJob, ID: "job-1", QueryRef: "q-beacon",
+			State: hunt.ReferenceAvailable, Version: "v2", ProvenanceRef: "run-1",
+		}},
+		SelectedEventRefs: []string{"ev-99"},
+		SelectedEvents: []hunt.PromotedEventRef{{
+			EventRef: "ev-99", SourceRef: "src-dns", JobID: "job-1", RunID: "run-1", QueryVersion: "v2",
+		}},
+		Limitations: []string{"proxy logs partial"},
 	}, "Promoted Beaconing Case")
-	if err != nil || len(promotedCase.HuntLinks) != 1 || len(promotedCase.EventLinks) != 1 {
-		t.Fatalf("AcceptHuntPromotion: %v", err)
+	if err != nil || len(promotedCase.HuntLinks) != 1 || len(promotedCase.HuntLinks[0].SelectedReferences) != 1 ||
+		promotedCase.HuntLinks[0].SelectedReferences[0].ID != "job-1" ||
+		promotedCase.HuntLinks[0].SelectedReferences[0].Version != "v2" ||
+		len(promotedCase.EventLinks) != 1 || promotedCase.EventLinks[0].SourceRef != "src-dns" ||
+		promotedCase.EventLinks[0].JobID != "job-1" || promotedCase.EventLinks[0].QueryVersion != "v2" {
+		t.Fatalf("AcceptHuntPromotion: %+v err=%v", promotedCase, err)
 	}
-	// Reject secret/wildcard in AcceptHuntPromotion (P1-8).
+	// Reject bare unattributed SelectedEventRefs & secret/wildcard in AcceptHuntPromotion (P1-8 & Codex P2-1).
 	if _, err := caseSvc.AcceptHuntPromotion(ctx, alice, &hunt.CasePromotionPackage{
 		PromotionID: "prom-2", TenantRef: "tenant-a", EnvironmentRef: "prod",
 		SourceHuntID: "hunt-1", SourceHuntState: hunt.HuntStateCompleted,
 		Question: "Valid?", Scope: "egress", Summary: "summary",
 		SelectedReferences: []hunt.Reference{{Kind: "search-job", ID: "job-1"}},
-		SelectedEventRefs:  []string{"ev-*"},
+		SelectedEventRefs:  []string{"ev-unattributed"},
 	}, "Bad Event"); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected wildcard event in hunt promotion rejected, got %v", err)
+		t.Fatalf("expected unattributed event in hunt promotion rejected, got %v", err)
+	}
+	// Canonical "event:<source>@<ref>" fallback preserves real telemetry source without substituting SourceHuntID.
+	canonProm, err := caseSvc.AcceptHuntPromotion(ctx, alice, &hunt.CasePromotionPackage{
+		PromotionID: "prom-3", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		SourceHuntID: "hunt-1", SourceHuntState: hunt.HuntStateCompleted,
+		Question: "Canonical?", Scope: "egress", Summary: "summary",
+		SelectedReferences: []hunt.Reference{{Kind: hunt.ReferenceQuery, ID: "q-1", Version: "v1"}},
+		SelectedEventRefs:  []string{"event:src-edr@ev-101"},
+	}, "Canonical Fallback Case")
+	if err != nil || len(canonProm.EventLinks) != 1 || canonProm.EventLinks[0].SourceRef != "src-edr" || canonProm.EventLinks[0].EventRef != "ev-101" {
+		t.Fatalf("canonical fallback AcceptHuntPromotion: %+v err=%v", canonProm, err)
 	}
 
 	// Persistent Saved Views + author ownership + CanonicalCaseQueueResolver + Export prep.
@@ -262,8 +303,8 @@ func TestInvestigateCaseLifecycleSavedViewsResolverAndPersistence(t *testing.T) 
 	if err != nil {
 		t.Fatalf("reload store: %v", err)
 	}
-	if len(reloaded.ListCases("tenant-a", "prod")) != 2 {
-		t.Fatalf("expected 2 cases after reload")
+	if len(reloaded.ListCases("tenant-a", "prod")) != 3 {
+		t.Fatalf("expected 3 cases after reload")
 	}
 }
 
@@ -279,8 +320,13 @@ func TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD(t *testing.T) {
 	hypSvc, _ := NewHypothesisService(store, policy)
 	linkSvc, _ := NewObjectLinkService(store, policy)
 	artSvc, _ := NewArtifactService(store, policy)
+	evSrcRes := &stubEvidenceSourceResolver{sources: map[string]ResolvedEvidenceSource{
+		"tenant-a|prod|telemetry-event|ev-99": {Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
+	}}
 	evSvc, _ := NewEvidenceService(store, policy)
+	evSvc.WithSourceResolver(evSrcRes)
 	fndSvc, _ := NewFindingService(store, policy)
+	fndSvc.WithSourceResolver(evSrcRes)
 
 	alice := fullCaller("alice")
 	bob := fullCaller("bob")
@@ -1006,8 +1052,13 @@ func TestEvidenceFindingInvariantsAndPersistenceRollback(t *testing.T) {
 	pol := allowAllClass2{}
 	caseSvc, _ := NewCaseService(store, pol, nil)
 	artSvc, _ := NewArtifactService(store, pol)
+	evSrc := &stubEvidenceSourceResolver{sources: map[string]ResolvedEvidenceSource{
+		"tenant-a|prod|document|doc-1": {Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
+	}}
 	evSvc, _ := NewEvidenceService(store, pol)
+	evSvc.WithSourceResolver(evSrc)
 	fndSvc, _ := NewFindingService(store, pol)
+	fndSvc.WithSourceResolver(evSrc)
 
 	c, _ := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "Inv Test", Objective: "Obj", Scope: "Scope"})
 	art, _ := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{CaseID: c.CaseID, ArtifactType: "log", Origin: "edr", AcquisitionMethod: "pull", Restricted: true})
@@ -1135,8 +1186,14 @@ func TestL2Round1AdversarialRegressionsP1P2(t *testing.T) {
 	hypSvc, _ := NewHypothesisService(store, pol)
 	linkSvc, _ := NewObjectLinkService(store, pol)
 	artSvc, _ := NewArtifactService(store, pol)
+	evSrc := &stubEvidenceSourceResolver{sources: map[string]ResolvedEvidenceSource{
+		"tenant-a|prod|document|doc-1": {Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
+		"tenant-a|prod|document|doc-u": {Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
+	}}
 	evSvc, _ := NewEvidenceService(store, pol)
+	evSvc.WithSourceResolver(evSrc)
 	fndSvc, _ := NewFindingService(store, pol)
+	fndSvc.WithSourceResolver(evSrc)
 
 	c1, _ := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "Case One", Objective: "O1", Scope: "S1"})
 	c2, _ := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "Case Two", Objective: "O2", Scope: "S2"})
@@ -1490,5 +1547,162 @@ func TestL2Round1SnapshotIntegrityAndLinkKinds(t *testing.T) {
 	// Verify NotificationForFinding tenant/env isolation.
 	if len(store.NotificationsForFinding("tenant-b", "prod", fnd.FindingID)) != 0 {
 		t.Fatal("cross-tenant notifications must be empty")
+	}
+}
+
+func TestCodexPR257Regressions_EvidenceSourceAndHuntPromotion(t *testing.T) {
+	ctx := context.Background()
+	pol := allowAllClass2{}
+	alice := fullCaller("alice")
+	bob := fullCaller("bob")
+	dim := DimensionAssessment{Rating: "high", Rationale: "verified"}
+
+	storePath := filepath.Join(t.TempDir(), "codex-reg.json")
+	store, err := NewFileInvestigateCaseStore(storePath)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	caseSvc, _ := NewCaseService(store, pol, nil)
+	artSvc, _ := NewArtifactService(store, pol)
+	evSvcNoRes, _ := NewEvidenceService(store, pol)
+	srcRes := &stubEvidenceSourceResolver{sources: map[string]ResolvedEvidenceSource{
+		"tenant-a|prod|document|doc-avail":   {Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
+		"tenant-a|prod|document|doc-unavail": {Exists: true, Allowed: true, Available: false, TenantRef: "tenant-a", EnvironmentRef: "prod"},
+		"tenant-a|prod|result|res-denied":    {Exists: true, Allowed: false, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
+	}}
+	evSvc, _ := NewEvidenceService(store, pol)
+	evSvc.WithSourceResolver(srcRes)
+	fndSvc, _ := NewFindingService(store, pol)
+	fndSvc.WithSourceResolver(srcRes)
+
+	c1, err := caseSvc.CreateCase(ctx, alice, CreateCaseRequest{Title: "C1", Objective: "O", Scope: "S"})
+	if err != nil {
+		t.Fatalf("CreateCase: %v", err)
+	}
+
+	// Codex P1: Nil resolver fails closed for non-artifact Evidence.
+	if _, err := evSvcNoRes.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c1.CaseID, SourceKind: "document", SourceID: "doc-avail", Origin: "doc:doc-avail", AcquisitionMethod: "upload", QualificationNote: "n",
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Codex P1: nil source resolver must reject non-artifact CreateEvidence, got %v", err)
+	}
+	// Codex P1: Nonexistent or unauthorized non-artifact source fails closed on CreateEvidence.
+	if _, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c1.CaseID, SourceKind: "telemetry-event", SourceID: "ev-fabricated", Origin: "event:src-edr@ev-fabricated", AcquisitionMethod: "pull", QualificationNote: "n",
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Codex P1: nonexistent non-artifact source must fail closed, got %v", err)
+	}
+	if _, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c1.CaseID, SourceKind: "result", SourceID: "res-denied", Origin: "result:res-denied", AcquisitionMethod: "pull", QualificationNote: "n",
+	}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Codex P1: unauthorized non-artifact source must fail closed, got %v", err)
+	}
+	// Codex P1: Unavailable source may ONLY remain candidate/draft and CANNOT be qualified!
+	evUnavail, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c1.CaseID, SourceKind: "document", SourceID: "doc-unavail", Origin: "doc:doc-unavail", AcquisitionMethod: "ref", QualificationNote: "pending source",
+	})
+	if err != nil || evUnavail.State != EvidenceDraft || evUnavail.QualificationState != QualUnreviewed {
+		t.Fatalf("Codex P1: authorized unavailable source should create draft candidate: %+v err=%v", evUnavail, err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: evUnavail.EvidenceID, TargetQualification: QualQualified, Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim,
+	}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("Codex P1: unavailable source must be blocked from QualQualified, got %v", err)
+	}
+	// Codex P1: Non-artifact source that becomes unavailable OR revoked AFTER qualification blocks ConfirmFinding!
+	evDoc, err := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c1.CaseID, SourceKind: "document", SourceID: "doc-avail", Origin: "doc:doc-avail", AcquisitionMethod: "ref", QualificationNote: "ok",
+	})
+	if err != nil {
+		t.Fatalf("CreateEvidence doc-avail: %v", err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: evDoc.EvidenceID, TargetQualification: QualQualified, Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim,
+	}); err != nil {
+		t.Fatalf("ReviewAndQualify doc-avail: %v", err)
+	}
+	fDoc, err := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
+		CaseID: c1.CaseID, Title: "Doc Finding", Summary: "S", SupportingEvidenceIDs: []string{evDoc.EvidenceID},
+	})
+	if err != nil {
+		t.Fatalf("AuthorFinding: %v", err)
+	}
+	fDoc, _ = fndSvc.SubmitForReview(ctx, alice, fDoc.FindingID, "review")
+	// Mark source unavailable -> ConfirmFinding must fail!
+	srcRes.sources["tenant-a|prod|document|doc-avail"] = ResolvedEvidenceSource{Exists: true, Allowed: true, Available: false, TenantRef: "tenant-a", EnvironmentRef: "prod"}
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: fDoc.FindingID, ReviewMethod: "peer", Rationale: "check"}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("Codex P1: unavailable supporting source must block ConfirmFinding, got %v", err)
+	}
+	// Mark source unauthorized -> ConfirmFinding must fail with ErrUnauthorized!
+	srcRes.sources["tenant-a|prod|document|doc-avail"] = ResolvedEvidenceSource{Exists: true, Allowed: false, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"}
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: fDoc.FindingID, ReviewMethod: "peer", Rationale: "check"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Codex P1: revoked supporting source must block ConfirmFinding, got %v", err)
+	}
+	// Restore source availability -> ConfirmFinding succeeds!
+	srcRes.sources["tenant-a|prod|document|doc-avail"] = ResolvedEvidenceSource{Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"}
+	if fConf, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: fDoc.FindingID, ReviewMethod: "peer", Rationale: "verified"}); err != nil || fConf.State != FindingConfirmed {
+		t.Fatalf("ConfirmFinding after restore: %+v err=%v", fConf, err)
+	}
+	// Artifact retired AFTER qualification also blocks ConfirmFinding & re-qualification!
+	art, _ := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{CaseID: c1.CaseID, ArtifactType: "log", Origin: "edr", AcquisitionMethod: "pull", Restricted: true})
+	evArt, _ := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{CaseID: c1.CaseID, SourceKind: "artifact", SourceID: art.ArtifactID, Origin: "edr", AcquisitionMethod: "pull", QualificationNote: "ok"})
+	_, _ = evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{EvidenceID: evArt.EvidenceID, TargetQualification: QualQualified, Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim})
+	fArt, _ := fndSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{CaseID: c1.CaseID, Title: "Art Finding", Summary: "S", SupportingEvidenceIDs: []string{evArt.EvidenceID}})
+	fArt, _ = fndSvc.SubmitForReview(ctx, alice, fArt.FindingID, "review")
+	_, _ = artSvc.RetireArtifact(ctx, alice, art.ArtifactID, "retired")
+	if _, err := fndSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{FindingID: fArt.FindingID, ReviewMethod: "peer", Rationale: "retired art"}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("retired backing artifact must block ConfirmFinding, got %v", err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{EvidenceID: evArt.EvidenceID, TargetQualification: QualReviewComplete, Integrity: dim, Relevance: dim, Reliability: dim, Confidence: dim}); !errors.Is(err, ErrForbiddenInvariant) {
+		t.Fatalf("retired backing artifact must block ReviewAndQualify, got %v", err)
+	}
+
+	// Codex P2-1 & P2-2: Hunt promotion persists SelectedReferences & verified telemetry SourceRef across disk reload!
+	promCase, err := caseSvc.AcceptHuntPromotion(ctx, alice, &hunt.CasePromotionPackage{
+		PromotionID: "prom-persist", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		SourceHuntID: "hunt-9", SourceHuntState: hunt.HuntStateCompleted,
+		Question: "Lateral?", Scope: "net", Summary: "confirmed dns+query",
+		SelectedReferences: []hunt.Reference{
+			{Kind: hunt.ReferenceQuery, ID: "q-dns", QueryRef: "q-dns", State: hunt.ReferenceAvailable, Version: "v3", ProvenanceRef: "ast-1"},
+			{Kind: hunt.ReferenceSearchJob, ID: "job-dns", State: hunt.ReferenceAvailable, Version: "v3"},
+		},
+		SelectedEventRefs: []string{"ev-dns-9"},
+		SelectedEvents:    []hunt.PromotedEventRef{{EventRef: "ev-dns-9", SourceRef: "src-dns", JobID: "job-dns", RunID: "run-9", QueryVersion: "v3"}},
+	}, "Persisted Hunt Case")
+	if err != nil {
+		t.Fatalf("AcceptHuntPromotion persist: %v", err)
+	}
+	reloaded, err := NewFileInvestigateCaseStore(storePath)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	got, ok := reloaded.GetCase("tenant-a", promCase.CaseID)
+	if !ok || len(got.HuntLinks) != 1 || len(got.HuntLinks[0].SelectedReferences) != 2 ||
+		got.HuntLinks[0].SelectedReferences[0].Kind != string(hunt.ReferenceQuery) ||
+		got.HuntLinks[0].SelectedReferences[0].Version != "v3" ||
+		len(got.EventLinks) != 1 || got.EventLinks[0].SourceRef != "src-dns" || got.EventLinks[0].RunID != "run-9" {
+		t.Fatalf("Codex P2-1/P2-2 reload lost hunt promotion provenance: %+v", got)
+	}
+	// Reject mismatched SelectedEvents vs SelectedEventRefs and invalid SelectedReferences.
+	if _, err := caseSvc.AcceptHuntPromotion(ctx, alice, &hunt.CasePromotionPackage{
+		PromotionID: "prom-mismatch", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		SourceHuntID: "hunt-9", SourceHuntState: hunt.HuntStateCompleted, Question: "Q", Scope: "S", Summary: "s",
+		SelectedReferences: []hunt.Reference{{Kind: hunt.ReferenceQuery, ID: "q-1"}},
+		SelectedEventRefs:  []string{"ev-a"}, SelectedEvents: []hunt.PromotedEventRef{{EventRef: "ev-b", SourceRef: "src-dns"}},
+	}, "Mismatch"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("mismatched SelectedEvents must fail, got %v", err)
+	}
+	if _, err := caseSvc.AcceptHuntPromotion(ctx, alice, &hunt.CasePromotionPackage{
+		PromotionID: "prom-badref", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		SourceHuntID: "hunt-9", SourceHuntState: hunt.HuntStateCompleted, Question: "Q", Scope: "S", Summary: "s",
+		SelectedReferences: []hunt.Reference{{Kind: hunt.ReferenceQuery, ID: "q-*"}},
+	}, "BadRef"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("wildcard SelectedReference ID must fail, got %v", err)
+	}
+	// Corrupt promoted hunt reference on snapshot fails closed on load.
+	badSnap := filepath.Join(t.TempDir(), "bad-huntref.json")
+	_ = os.WriteFile(badSnap, []byte(`{"schema_version":1,"cases":[{"case_id":"c1","tenant_ref":"t","environment_ref":"prod","state":"open","revision":1,"hunt_links":[{"promotion_id":"p1","hunt_id":"h1","selected_references":[{"kind":"query","id":"bad*id"}]}]}]}`), 0o600)
+	if _, err := NewFileInvestigateCaseStore(badSnap); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("corrupt promoted hunt ref must fail closed, got %v", err)
 	}
 }

@@ -417,8 +417,21 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 		t.Fatalf("Parcours C PrepareCasePromotion: code=%s", pCode)
 	}
 	caseC, err := ws.Cases.AcceptHuntPromotion(ctx, aliceCase, promPkg, "Hunt Promoted Case")
-	if err != nil || len(caseC.HuntLinks) != 1 {
-		t.Fatalf("Parcours C AcceptHuntPromotion: %v", err)
+	if err != nil || len(caseC.HuntLinks) != 1 || len(caseC.HuntLinks[0].SelectedReferences) != 1 ||
+		caseC.HuntLinks[0].SelectedReferences[0].ID != huntJob.ID || caseC.HuntLinks[0].SelectedReferences[0].Version != "v1" ||
+		caseC.HuntLinks[0].SelectedReferences[0].ProvenanceRef != huntJob.RunID ||
+		len(caseC.EventLinks) != 1 || caseC.EventLinks[0].SourceRef != "src-dns" || caseC.EventLinks[0].EventRef != "ev-dns-1" {
+		t.Fatalf("Parcours C AcceptHuntPromotion: %+v err=%v", caseC, err)
+	}
+	// Codex P2-1: promoted Hunt event carries real telemetry source "src-dns" so it resolves & appends to Case C Timeline!
+	if identC, err := ws.SourceAuthority.ResolveSourceIdentity(ctx, "tenant-a", "prod", caseC.CaseID, "event:src-dns@ev-dns-1"); err != nil || identC.ObjectID != "ev-dns-1" {
+		t.Fatalf("Parcours C promoted event must resolve under real telemetry source: %+v err=%v", identC, err)
+	}
+	if _, err := ws.TimelineMutations.CreateEntry(ctx, aliceTL, timeline.CreateTimelineEntryRequest{
+		CaseID: caseC.CaseID, Kind: "observed", SourceTime: now.Format(time.RFC3339Nano), Timezone: "UTC",
+		SourceRef: "event:src-dns@ev-dns-1", Provenance: "hunt-promoted-dns", Rationale: "promoted event on caseC timeline",
+	}); err != nil {
+		t.Fatalf("Parcours C timeline entry on promoted Hunt event failed: %v", err)
 	}
 
 	// =========================================================================
@@ -517,6 +530,36 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 		t.Fatalf("Parcours E retry exec: state=%s refs=%d err=%v", jobE.State, len(jobE.ResultRefs), err)
 	}
 
+	// Codex P1 E2E (pre-revocation): unavailable telemetry source allows candidate draft ONLY, blocks qualification until recovered!
+	if err := ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-dns", Available: false, CheckedAt: now, FailureCode: "offline",
+	}); err != nil {
+		t.Fatalf("SetSourceFreshness offline: %v", err)
+	}
+	evTelC, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
+		CaseID: caseC.CaseID, SourceKind: "telemetry-event", SourceID: "ev-dns-1",
+		Origin: "event:src-dns@ev-dns-1", AcquisitionMethod: "hunt-promotion", QualificationNote: "dns hit",
+	})
+	if err != nil {
+		t.Fatalf("Codex P1 E2E: linked telemetry-event candidate create failed: %v", err)
+	}
+	dimPre := casequeue.DimensionAssessment{Rating: "high", Rationale: "verified"}
+	if _, err := ws.Evidence.ReviewAndQualify(ctx, bobCase, casequeue.QualifyEvidenceRequest{
+		EvidenceID: evTelC.EvidenceID, TargetQualification: casequeue.QualQualified,
+		Integrity: dimPre, Relevance: dimPre, Reliability: dimPre, Confidence: dimPre,
+	}); !errors.Is(err, casequeue.ErrForbiddenInvariant) {
+		t.Fatalf("Codex P1 E2E: unavailable telemetry source must block qualification, got %v", err)
+	}
+	_ = ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-dns", Available: true, CheckedAt: now,
+	})
+	if _, err := ws.Evidence.ReviewAndQualify(ctx, bobCase, casequeue.QualifyEvidenceRequest{
+		EvidenceID: evTelC.EvidenceID, TargetQualification: casequeue.QualQualified,
+		Integrity: dimPre, Relevance: dimPre, Reliability: dimPre, Confidence: dimPre,
+	}); err != nil {
+		t.Fatalf("Codex P1 E2E: recovered telemetry source must qualify: %v", err)
+	}
+
 	// =========================================================================
 	// ADVERSARIAL: Live Revocation Between Actions + OPEN-013 Policy Denial +
 	//              Incompatible Environment + Durable Disk Restart Reload
@@ -575,7 +618,7 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 		t.Fatal("P1-1: cross-Case hypothesis AuthorizeSourceRead must deny")
 	}
 	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{
-		Kind: "telemetry-event", ObjectID: "ev-dns-1", Tenant: "tenant-a", Environment: "prod", CaseID: caseC.CaseID,
+		Kind: "telemetry-event", ObjectID: "ev-edr-1", Tenant: "tenant-a", Environment: "prod", CaseID: caseC.CaseID,
 	}, search.PermissionTelemetryRead); dec != "deny" {
 		t.Fatal("P1-1: unlinked telemetry-event on caseC must deny")
 	}
@@ -600,6 +643,77 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 	if ident, err := ws.SourceAuthority.ResolveSourceIdentity(ctx, "tenant-a", "prod", caseB.CaseID, artFromProp.Origin); err != nil || ident.ObjectID != "ev-dns-1" {
 		t.Fatalf("P1-10: unified event Origin %q must resolve via StoreSourceAuthority: %+v err=%v", artFromProp.Origin, ident, err)
 	}
+	// 3e. Codex P1 E2E: non-artifact Evidence source validation in WorkspaceEvidenceSourceResolver!
+	if _, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
+		CaseID: caseB.CaseID, SourceKind: "telemetry-event", SourceID: "ev-nonexistent",
+		Origin: "event:src-dns@ev-nonexistent", AcquisitionMethod: "pull", QualificationNote: "forged",
+	}); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("Codex P1 E2E: fabricated telemetry-event must fail closed, got %v", err)
+	}
+	if _, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
+		CaseID: caseB.CaseID, SourceKind: "document", SourceID: "doc-unregistered",
+		Origin: "doc:doc-unregistered", AcquisitionMethod: "ref", QualificationNote: "unregistered",
+	}); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("Codex P1 E2E: unregistered document source must fail closed, got %v", err)
+	}
+	// Register an unavailable document -> draft candidate allowed, qualification BLOCKED!
+	ws.EvidenceSources.RegisterExternalSource(RegisteredExternalSource{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: caseB.CaseID, Kind: "document", ID: "doc-1", Available: false,
+	})
+	evDocC, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
+		CaseID: caseB.CaseID, SourceKind: "document", SourceID: "doc-1",
+		Origin: "doc:doc-1", AcquisitionMethod: "ref", QualificationNote: "external memo",
+	})
+	if err != nil || evDocC.State != casequeue.EvidenceDraft {
+		t.Fatalf("Codex P1 E2E: unavailable document should create candidate draft: %+v err=%v", evDocC, err)
+	}
+	dimE2E := casequeue.DimensionAssessment{Rating: "high", Rationale: "verified"}
+	if _, err := ws.Evidence.ReviewAndQualify(ctx, bobCase, casequeue.QualifyEvidenceRequest{
+		EvidenceID: evDocC.EvidenceID, TargetQualification: casequeue.QualQualified,
+		Integrity: dimE2E, Relevance: dimE2E, Reliability: dimE2E, Confidence: dimE2E,
+	}); !errors.Is(err, casequeue.ErrForbiddenInvariant) {
+		t.Fatalf("Codex P1 E2E: unavailable document must not qualify, got %v", err)
+	}
+	// Mark document available -> qualify -> author Finding -> revoke before Confirm -> Confirm BLOCKED!
+	ws.EvidenceSources.RegisterExternalSource(RegisteredExternalSource{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: caseB.CaseID, Kind: "document", ID: "doc-1", Available: true,
+	})
+	if _, err := ws.Evidence.ReviewAndQualify(ctx, bobCase, casequeue.QualifyEvidenceRequest{
+		EvidenceID: evDocC.EvidenceID, TargetQualification: casequeue.QualQualified,
+		Integrity: dimE2E, Relevance: dimE2E, Reliability: dimE2E, Confidence: dimE2E,
+	}); err != nil {
+		t.Fatalf("Codex P1 E2E: available document should qualify: %v", err)
+	}
+	fDocC, err := ws.Findings.AuthorFinding(ctx, aliceCase, casequeue.AuthorFindingRequest{
+		CaseID: caseB.CaseID, Title: "Doc Finding", Summary: "Backed by doc-1", SupportingEvidenceIDs: []string{evDocC.EvidenceID},
+	})
+	if err != nil {
+		t.Fatalf("AuthorFinding doc-1: %v", err)
+	}
+	fDocC, _ = ws.Findings.SubmitForReview(ctx, aliceCase, fDocC.FindingID, "review")
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "document", "doc-1")
+	if _, err := ws.Findings.ConfirmFinding(ctx, bobCase, casequeue.ConfirmFindingRequest{
+		FindingID: fDocC.FindingID, ReviewMethod: "peer", Rationale: "revoked doc",
+	}); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("Codex P1 E2E: revoked document must block ConfirmFinding, got %v", err)
+	}
+	// Result source permission check + telemetry-event unavailable source check on caseC.
+	ws.EvidenceSources.RegisterExternalSource(RegisteredExternalSource{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: caseC.CaseID, Kind: "result", ID: "res-1", Available: true,
+	})
+	if _, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
+		CaseID: caseC.CaseID, SourceKind: "result", SourceID: "res-1",
+		Origin: "result:res-1", AcquisitionMethod: "govern-ref", QualificationNote: "missing result.read perm",
+	}); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("Codex P1 E2E: missing perm.govern.result.read must deny result source, got %v", err)
+	}
+	// Revoked telemetry-event ev-dns-1 must also fail closed on CreateEvidence!
+	if _, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
+		CaseID: caseC.CaseID, SourceKind: "telemetry-event", SourceID: "ev-dns-1",
+		Origin: "event:src-dns@ev-dns-1", AcquisitionMethod: "hunt-promotion", QualificationNote: "revoked event",
+	}); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("Codex P1 E2E: revoked telemetry-event must fail closed, got %v", err)
+	}
 	// 4. OPEN-013 policy denied blocks Class-2 mutation across all adapters!
 	ws.Policy.SetDenied(true)
 	if _, err := ws.Cases.CreateCase(ctx, aliceCase, casequeue.CreateCaseRequest{Title: "T", Objective: "O", Scope: "S"}); !errors.Is(err, casequeue.ErrUnauthorized) {
@@ -620,6 +734,14 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 	}
 	if len(wsReloaded.CaseStore.ListCases("tenant-a", "prod")) != 2 {
 		t.Fatalf("expected 2 cases persisted across restart")
+	}
+	// Codex P2-1 & P2-2: promoted Hunt SelectedReferences & real telemetry SourceRef survived reload!
+	reloadedC, okC := wsReloaded.CaseStore.GetCase("tenant-a", caseC.CaseID)
+	if !okC || len(reloadedC.HuntLinks) != 1 || len(reloadedC.HuntLinks[0].SelectedReferences) != 1 ||
+		reloadedC.HuntLinks[0].SelectedReferences[0].ID != huntJob.ID ||
+		reloadedC.HuntLinks[0].SelectedReferences[0].Version != "v1" ||
+		len(reloadedC.EventLinks) != 1 || reloadedC.EventLinks[0].SourceRef != "src-dns" {
+		t.Fatalf("Codex P2-1/P2-2: reloaded caseC lost promoted Hunt refs/source: %+v", reloadedC)
 	}
 	if len(wsReloaded.TimelineStore.ListCaseEntries("tenant-a", "prod", caseB.CaseID)) != 6 {
 		t.Fatalf("expected 6 timeline entries persisted across restart")

@@ -283,10 +283,40 @@ func (s *ArtifactService) createArtifact(caller CallerContext, rec ArtifactRecor
 // CAP-INV-107 & CAP-INV-108: EvidenceService (4-Dim Qualification & Contests)
 // -------------------------------------------------------------------------
 
+// ResolvedEvidenceSource describes the live owner-verified status of a non-artifact Evidence source (CAP-INV-107).
+type ResolvedEvidenceSource struct {
+	Exists         bool
+	Allowed        bool
+	Available      bool
+	TenantRef      string
+	EnvironmentRef string
+	CaseID         string
+}
+
+// EvidenceSourceResolverPort resolves and authorizes non-artifact Evidence sources ("telemetry-event", "result", "document")
+// outside the store mutex so nonexistent, unauthorized, or unavailable sources cannot be qualified or confirm Findings.
+type EvidenceSourceResolverPort interface {
+	ResolveEvidenceSource(ctx context.Context, caller CallerContext, caseID, sourceKind, sourceID, origin string) (ResolvedEvidenceSource, error)
+}
+
+func verifyNonArtifactSource(ctx context.Context, resolver EvidenceSourceResolverPort, caller CallerContext, caseID, sourceKind, sourceID, origin string) (bool, error) {
+	if resolver == nil {
+		return false, ErrUnauthorized
+	}
+	res, err := resolver.ResolveEvidenceSource(ctx, caller, caseID, sourceKind, sourceID, origin)
+	if err != nil || !res.Exists || !res.Allowed || res.TenantRef != caller.TenantRef ||
+		(res.EnvironmentRef != "" && res.EnvironmentRef != caller.EnvironmentRef) ||
+		(res.CaseID != "" && res.CaseID != caseID) {
+		return false, ErrUnauthorized
+	}
+	return res.Available, nil
+}
+
 type EvidenceService struct {
-	store  *InvestigateCaseStore
-	policy Class2PolicyPort
-	now    func() time.Time
+	store          *InvestigateCaseStore
+	policy         Class2PolicyPort
+	sourceResolver EvidenceSourceResolverPort
+	now            func() time.Time
 }
 
 func NewEvidenceService(store *InvestigateCaseStore, policy Class2PolicyPort) (*EvidenceService, error) {
@@ -294,6 +324,14 @@ func NewEvidenceService(store *InvestigateCaseStore, policy Class2PolicyPort) (*
 		return nil, ErrStoreInvalid
 	}
 	return &EvidenceService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+// WithSourceResolver attaches the authoritative non-artifact source resolver required by CAP-INV-107.
+func (s *EvidenceService) WithSourceResolver(resolver EvidenceSourceResolverPort) *EvidenceService {
+	if s != nil {
+		s.sourceResolver = resolver
+	}
+	return s
 }
 
 type CreateEvidenceRequest struct {
@@ -316,6 +354,20 @@ func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerConte
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermEvidenceManage, "CAP-INV-107", "evidence.create", req.CaseID); err != nil {
 		return EvidenceRecord{}, err
+	}
+	if req.SourceKind != "artifact" {
+		cSnap, ok := s.store.GetCase(caller.TenantRef, req.CaseID)
+		if !ok || cSnap.EnvironmentRef != caller.EnvironmentRef {
+			return EvidenceRecord{}, ErrNotFound
+		}
+		if cSnap.State == CaseClosed {
+			return EvidenceRecord{}, fmt.Errorf("%w: closed Case cannot be mutated without reopening", ErrForbiddenInvariant)
+		}
+		// Resolve and authorize non-artifact source outside the store lock (CAP-INV-107).
+		// An authorized but currently unavailable source may only remain in draft/candidate state.
+		if _, err := verifyNonArtifactSource(ctx, s.sourceResolver, caller, req.CaseID, req.SourceKind, req.SourceID, strings.TrimSpace(req.Origin)); err != nil {
+			return EvidenceRecord{}, err
+		}
 	}
 	now := s.now()
 	id := newOpaqueID("evd")
@@ -427,6 +479,26 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	if err := authorizeMutation(ctx, s.policy, caller, PermEvidenceVerify, "CAP-INV-108", "evidence.qualify", req.EvidenceID); err != nil {
 		return QualifyEvidenceResult{}, err
 	}
+	snap, ok := s.store.GetEvidence(caller.TenantRef, req.EvidenceID)
+	if !ok || snap.EnvironmentRef != caller.EnvironmentRef {
+		return QualifyEvidenceResult{}, ErrNotFound
+	}
+	qualifyingTarget := req.TargetQualification == QualQualified || req.TargetQualification == QualReviewComplete
+	if qualifyingTarget {
+		if snap.SourceKind == "artifact" {
+			if !hasPermission(caller.Permissions, PermArtifactRead) {
+				return QualifyEvidenceResult{}, ErrUnauthorized
+			}
+		} else {
+			available, err := verifyNonArtifactSource(ctx, s.sourceResolver, caller, snap.CaseID, snap.SourceKind, snap.SourceID, snap.Origin)
+			if err != nil {
+				return QualifyEvidenceResult{}, err
+			}
+			if !available {
+				return QualifyEvidenceResult{}, fmt.Errorf("%w: unavailable source is limited to candidate/draft status", ErrForbiddenInvariant)
+			}
+		}
+	}
 	k := scopedKey{caller.TenantRef, req.EvidenceID}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
@@ -434,11 +506,21 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return QualifyEvidenceResult{}, ErrNotFound
 	}
+	if orig.Revision != snap.Revision {
+		return QualifyEvidenceResult{}, ErrConflict
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return QualifyEvidenceResult{}, err
 	}
 	if orig.State == EvidenceWithdrawn || orig.State == EvidenceSuperseded || orig.State == EvidenceUnavailable {
 		return QualifyEvidenceResult{}, ErrForbiddenInvariant
+	}
+	if qualifyingTarget && orig.SourceKind == "artifact" {
+		art, ok := s.store.artifacts[scopedKey{caller.TenantRef, orig.SourceID}]
+		if !ok || art.EnvironmentRef != caller.EnvironmentRef || art.CaseID != orig.CaseID ||
+			art.State == ArtifactMetadataPending || art.State == ArtifactRetired || art.State == ArtifactUnavailable || art.State == ArtifactSuperseded {
+			return QualifyEvidenceResult{}, fmt.Errorf("%w: backing artifact is unavailable for qualification", ErrForbiddenInvariant)
+		}
 	}
 	now := s.now()
 	updated := cloneEvidenceRecord(orig)
@@ -667,9 +749,10 @@ func validDimension(d DimensionAssessment) bool {
 // -------------------------------------------------------------------------
 
 type FindingService struct {
-	store  *InvestigateCaseStore
-	policy Class2PolicyPort
-	now    func() time.Time
+	store          *InvestigateCaseStore
+	policy         Class2PolicyPort
+	sourceResolver EvidenceSourceResolverPort
+	now            func() time.Time
 }
 
 func NewFindingService(store *InvestigateCaseStore, policy Class2PolicyPort) (*FindingService, error) {
@@ -677,6 +760,14 @@ func NewFindingService(store *InvestigateCaseStore, policy Class2PolicyPort) (*F
 		return nil, ErrStoreInvalid
 	}
 	return &FindingService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+// WithSourceResolver attaches the authoritative non-artifact source resolver verified on ConfirmFinding (CAP-INV-107/109).
+func (s *FindingService) WithSourceResolver(resolver EvidenceSourceResolverPort) *FindingService {
+	if s != nil {
+		s.sourceResolver = resolver
+	}
+	return s
 }
 
 type AuthorFindingRequest struct {
@@ -839,12 +930,44 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 	if err := authorizeMutation(ctx, s.policy, caller, PermFindingApprove, "CAP-INV-109", "finding.confirm", req.FindingID); err != nil {
 		return FindingRecord{}, err
 	}
+	snap, ok := s.store.GetFinding(caller.TenantRef, req.FindingID)
+	if !ok || snap.EnvironmentRef != caller.EnvironmentRef {
+		return FindingRecord{}, ErrNotFound
+	}
+	if snap.State != FindingUnderReview {
+		return FindingRecord{}, fmt.Errorf("%w: finding must be under-review before confirmation", ErrForbiddenInvariant)
+	}
+	if caller.ActorRef == snap.AuthorRef || (snap.AIProposed && caller.ActorRef == snap.AgentRef) {
+		return FindingRecord{}, fmt.Errorf("%w: separation of duties requires distinct reviewer from author/agent", ErrUnauthorized)
+	}
+	// Verify every non-artifact supporting Evidence source live outside the store lock (CAP-INV-107/109).
+	nonArtifactRevs := make(map[string]uint64)
+	for _, evID := range snap.SupportingEvidenceIDs {
+		evSnap, exists := s.store.GetEvidence(caller.TenantRef, evID)
+		if !exists || evSnap.EnvironmentRef != caller.EnvironmentRef || evSnap.CaseID != snap.CaseID {
+			continue
+		}
+		if evSnap.SourceKind != "artifact" && evSnap.State == EvidenceQualified &&
+			(evSnap.QualificationState == QualQualified || evSnap.QualificationState == QualReviewComplete) {
+			available, err := verifyNonArtifactSource(ctx, s.sourceResolver, caller, evSnap.CaseID, evSnap.SourceKind, evSnap.SourceID, evSnap.Origin)
+			if err != nil {
+				return FindingRecord{}, err
+			}
+			if !available {
+				return FindingRecord{}, fmt.Errorf("%w: supporting evidence %s source is unavailable", ErrForbiddenInvariant, evID)
+			}
+			nonArtifactRevs[evID] = evSnap.Revision
+		}
+	}
 	k := scopedKey{caller.TenantRef, req.FindingID}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
+	}
+	if orig.Revision != snap.Revision {
+		return FindingRecord{}, ErrConflict
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return FindingRecord{}, err
@@ -868,6 +991,15 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 			return FindingRecord{}, fmt.Errorf("%w: supporting evidence %s is %s", ErrForbiddenInvariant, evID, ev.State)
 		}
 		if ev.State == EvidenceQualified && (ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
+			if ev.SourceKind == "artifact" {
+				art, aOK := s.store.artifacts[scopedKey{caller.TenantRef, ev.SourceID}]
+				if !aOK || art.EnvironmentRef != caller.EnvironmentRef || art.CaseID != orig.CaseID ||
+					art.State == ArtifactMetadataPending || art.State == ArtifactRetired || art.State == ArtifactUnavailable || art.State == ArtifactSuperseded {
+					return FindingRecord{}, fmt.Errorf("%w: supporting evidence %s artifact is unavailable", ErrForbiddenInvariant, evID)
+				}
+			} else if rev, verified := nonArtifactRevs[evID]; !verified || rev != ev.Revision {
+				return FindingRecord{}, ErrConflict
+			}
 			qualifiedSupport++
 		}
 	}

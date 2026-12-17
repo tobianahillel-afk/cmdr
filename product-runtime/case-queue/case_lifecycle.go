@@ -260,9 +260,52 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 	if err != nil {
 		return CaseRecord{}, ErrInvalidInput
 	}
-	for _, evRef := range pkg.SelectedEventRefs {
-		if !validStrictID(evRef) {
+	promotedRefs := make([]PromotedHuntReference, 0, len(pkg.SelectedReferences))
+	for _, ref := range pkg.SelectedReferences {
+		if !validStrictID(string(ref.Kind)) || !validStrictID(ref.ID) ||
+			(ref.QueryRef != "" && !validStrictID(ref.QueryRef)) ||
+			(ref.State != "" && !validStrictID(string(ref.State))) ||
+			(ref.Version != "" && !validStrictID(ref.Version)) ||
+			(ref.ProvenanceRef != "" && !validStrictID(ref.ProvenanceRef)) {
 			return CaseRecord{}, ErrInvalidInput
+		}
+		promotedRefs = append(promotedRefs, PromotedHuntReference{
+			Kind:          string(ref.Kind),
+			ID:            ref.ID,
+			QueryRef:      ref.QueryRef,
+			State:         string(ref.State),
+			Version:       ref.Version,
+			ProvenanceRef: ref.ProvenanceRef,
+		})
+	}
+	// Preserve real telemetry SourceRef & Search Job provenance on promoted events; never substitute SourceHuntID.
+	promotedEvents := make([]hunt.PromotedEventRef, 0, len(pkg.SelectedEvents))
+	if len(pkg.SelectedEvents) > 0 {
+		if len(pkg.SelectedEventRefs) > 0 && len(pkg.SelectedEventRefs) != len(pkg.SelectedEvents) {
+			return CaseRecord{}, ErrInvalidInput
+		}
+		for i, ev := range pkg.SelectedEvents {
+			if !validStrictID(ev.EventRef) || !validStrictID(ev.SourceRef) ||
+				(ev.JobID != "" && !validStrictID(ev.JobID)) ||
+				(ev.RunID != "" && !validStrictID(ev.RunID)) ||
+				(ev.QueryVersion != "" && !validStrictID(ev.QueryVersion)) {
+				return CaseRecord{}, ErrInvalidInput
+			}
+			if len(pkg.SelectedEventRefs) > 0 && pkg.SelectedEventRefs[i] != ev.EventRef {
+				return CaseRecord{}, ErrInvalidInput
+			}
+			promotedEvents = append(promotedEvents, ev)
+		}
+	} else if len(pkg.SelectedEventRefs) > 0 {
+		// Unattributed bare event refs cannot fabricate a telemetry source from SourceHuntID;
+		// only canonical "event:<source>@<eventRef>" pairs are accepted when SelectedEvents is omitted.
+		for _, raw := range pkg.SelectedEventRefs {
+			rest, ok := strings.CutPrefix(raw, "event:")
+			src, evID, sep := strings.Cut(rest, "@")
+			if !ok || !sep || !validStrictID(src) || !validStrictID(evID) {
+				return CaseRecord{}, ErrInvalidInput
+			}
+			promotedEvents = append(promotedEvents, hunt.PromotedEventRef{EventRef: evID, SourceRef: src})
 		}
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.accept-hunt-promotion", pkg.SourceHuntID); err != nil {
@@ -283,12 +326,13 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 		OwnerRef:        caller.ActorRef,
 		ContributorRefs: contribs,
 		HuntLinks: []HuntProvenanceLink{{
-			PromotionID: pkg.PromotionID,
-			HuntID:      pkg.SourceHuntID,
-			HuntState:   string(pkg.SourceHuntState),
-			Summary:     strings.TrimSpace(pkg.Summary),
-			Limitations: append([]string(nil), pkg.Limitations...),
-			LinkedAt:    now,
+			PromotionID:        pkg.PromotionID,
+			HuntID:             pkg.SourceHuntID,
+			HuntState:          string(pkg.SourceHuntState),
+			Summary:            strings.TrimSpace(pkg.Summary),
+			SelectedReferences: promotedRefs,
+			Limitations:        append([]string(nil), pkg.Limitations...),
+			LinkedAt:           now,
 		}},
 		Freshness:       "available",
 		ActivityState:   "available",
@@ -308,14 +352,17 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 			CorrelationID: caller.CorrelationID,
 		}},
 	}
-	for _, evRef := range pkg.SelectedEventRefs {
+	for _, ev := range promotedEvents {
 		rec.EventLinks = append(rec.EventLinks, CaseEventLink{
-			LinkID:    newOpaqueID("clnk"),
-			EventRef:  evRef,
-			SourceRef: pkg.SourceHuntID,
-			LinkedBy:  caller.ActorRef,
-			Rationale: "hunt-promotion:" + pkg.PromotionID,
-			LinkedAt:  now,
+			LinkID:       newOpaqueID("clnk"),
+			EventRef:     ev.EventRef,
+			SourceRef:    ev.SourceRef,
+			JobID:        ev.JobID,
+			RunID:        ev.RunID,
+			QueryVersion: ev.QueryVersion,
+			LinkedBy:     caller.ActorRef,
+			Rationale:    "hunt-promotion:" + pkg.PromotionID,
+			LinkedAt:     now,
 		})
 	}
 	k := scopedKey{caller.TenantRef, id}

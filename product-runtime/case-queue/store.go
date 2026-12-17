@@ -385,13 +385,23 @@ type CaseEventLink struct {
 	LinkedAt      time.Time `json:"linked_at"`
 }
 
+type PromotedHuntReference struct {
+	Kind          string `json:"kind"`
+	ID            string `json:"id"`
+	QueryRef      string `json:"query_ref,omitempty"`
+	State         string `json:"state,omitempty"`
+	Version       string `json:"version,omitempty"`
+	ProvenanceRef string `json:"provenance_ref,omitempty"`
+}
+
 type HuntProvenanceLink struct {
-	PromotionID string    `json:"promotion_id"`
-	HuntID      string    `json:"hunt_id"`
-	HuntState   string    `json:"hunt_state"`
-	Summary     string    `json:"summary"`
-	Limitations []string  `json:"limitations,omitempty"`
-	LinkedAt    time.Time `json:"linked_at"`
+	PromotionID        string                  `json:"promotion_id"`
+	HuntID             string                  `json:"hunt_id"`
+	HuntState          string                  `json:"hunt_state"`
+	Summary            string                  `json:"summary"`
+	SelectedReferences []PromotedHuntReference `json:"selected_references,omitempty"`
+	Limitations        []string                `json:"limitations,omitempty"`
+	LinkedAt           time.Time               `json:"linked_at"`
 }
 
 type CaseRecord struct {
@@ -733,6 +743,13 @@ func NewFileInvestigateCaseStore(path string) (*InvestigateCaseStore, error) {
 		if !validStrictID(c.TenantRef) || !validStrictID(c.EnvironmentRef) || !validStrictID(c.CaseID) || !c.State.IsValid() || c.Revision == 0 {
 			return nil, fmt.Errorf("%w: invalid case record", ErrStoreInvalid)
 		}
+		for _, hl := range c.HuntLinks {
+			for _, ref := range hl.SelectedReferences {
+				if !validStrictID(ref.Kind) || !validStrictID(ref.ID) {
+					return nil, fmt.Errorf("%w: invalid promoted hunt reference", ErrStoreInvalid)
+				}
+			}
+		}
 		if _, dup := s.cases[k]; dup {
 			return nil, fmt.Errorf("%w: duplicate case record", ErrStoreInvalid)
 		}
@@ -990,6 +1007,7 @@ func cloneCaseRecord(c CaseRecord) CaseRecord {
 	cp.EventLinks = append([]CaseEventLink(nil), c.EventLinks...)
 	cp.HuntLinks = make([]HuntProvenanceLink, len(c.HuntLinks))
 	for i, hl := range c.HuntLinks {
+		hl.SelectedReferences = append([]PromotedHuntReference(nil), hl.SelectedReferences...)
 		hl.Limitations = append([]string(nil), hl.Limitations...)
 		cp.HuntLinks[i] = hl
 	}

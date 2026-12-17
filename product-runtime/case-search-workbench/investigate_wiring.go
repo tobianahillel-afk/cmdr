@@ -300,6 +300,119 @@ func (a *StoreSourceAuthority) AuthorizeSourceRead(ctx context.Context, principa
 	return "allow", nil
 }
 
+func (a *StoreSourceAuthority) isRevoked(tenantRef, envRef, kind, id string) bool {
+	if a == nil {
+		return true
+	}
+	a.mu.RLock()
+	rev := a.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: kind, id: id}]
+	a.mu.RUnlock()
+	return rev
+}
+
+// RegisteredExternalSource represents an owner-verified external "result" or "document" source
+// registered in the workspace for CAP-INV-107 Evidence creation and qualification.
+type RegisteredExternalSource struct {
+	TenantRef      string
+	EnvironmentRef string
+	CaseID         string
+	Kind           string // "result" or "document"
+	ID             string
+	Available      bool
+}
+
+// WorkspaceEvidenceSourceResolver resolves and authorizes non-artifact Evidence sources
+// ("telemetry-event", "result", "document") live against TelemetryStore, CaseStore, and explicit registries (CAP-INV-107).
+type WorkspaceEvidenceSourceResolver struct {
+	events   search.TelemetryEventStore
+	cases    *casequeue.InvestigateCaseStore
+	srcAuth  *StoreSourceAuthority
+	mu       sync.RWMutex
+	external map[scopedRevocationKey]RegisteredExternalSource
+}
+
+func NewWorkspaceEvidenceSourceResolver(events search.TelemetryEventStore, cases *casequeue.InvestigateCaseStore, srcAuth *StoreSourceAuthority) *WorkspaceEvidenceSourceResolver {
+	return &WorkspaceEvidenceSourceResolver{
+		events:   events,
+		cases:    cases,
+		srcAuth:  srcAuth,
+		external: make(map[scopedRevocationKey]RegisteredExternalSource),
+	}
+}
+
+func (r *WorkspaceEvidenceSourceResolver) RegisterExternalSource(src RegisteredExternalSource) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.external[scopedRevocationKey{tenant: src.TenantRef, env: src.EnvironmentRef, kind: src.Kind, id: src.ID}] = src
+	r.mu.Unlock()
+}
+
+func hasCallerPerm(perms []string, want string) bool {
+	for _, p := range perms {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *WorkspaceEvidenceSourceResolver) ResolveEvidenceSource(ctx context.Context, caller casequeue.CallerContext, caseID, sourceKind, sourceID, origin string) (casequeue.ResolvedEvidenceSource, error) {
+	if r == nil || r.cases == nil || r.events == nil || ctx == nil || ctx.Err() != nil {
+		return casequeue.ResolvedEvidenceSource{}, nil
+	}
+	if r.srcAuth != nil && r.srcAuth.isRevoked(caller.TenantRef, caller.EnvironmentRef, sourceKind, sourceID) {
+		return casequeue.ResolvedEvidenceSource{Exists: true, Allowed: false, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID}, nil
+	}
+	switch sourceKind {
+	case "telemetry-event":
+		if !hasCallerPerm(caller.Permissions, search.PermissionTelemetryRead) {
+			return casequeue.ResolvedEvidenceSource{Exists: true, Allowed: false, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID}, nil
+		}
+		rest, ok := strings.CutPrefix(origin, "event:")
+		srcRef, evID, sep := strings.Cut(rest, "@")
+		if !ok || !sep || evID != sourceID || srcRef == "" {
+			return casequeue.ResolvedEvidenceSource{}, nil
+		}
+		c, cOK := r.cases.GetCase(caller.TenantRef, caseID)
+		if !cOK || c.EnvironmentRef != caller.EnvironmentRef || !caseHasLinkedEvent(c, srcRef, sourceID) {
+			return casequeue.ResolvedEvidenceSource{}, nil
+		}
+		if _, err := r.events.GetEvent(ctx, caller.TenantRef, caller.EnvironmentRef, srcRef, sourceID); err != nil {
+			return casequeue.ResolvedEvidenceSource{}, nil
+		}
+		available := true
+		if fresh, found, err := r.events.GetSourceFreshness(ctx, caller.TenantRef, caller.EnvironmentRef, srcRef); err == nil && found && !fresh.Available {
+			available = false
+		}
+		return casequeue.ResolvedEvidenceSource{
+			Exists: true, Allowed: true, Available: available,
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID,
+		}, nil
+	case "result", "document":
+		wantPerm := casequeue.PermEvidenceRead
+		if sourceKind == "result" {
+			wantPerm = "perm.govern.result.read"
+		}
+		if !hasCallerPerm(caller.Permissions, wantPerm) {
+			return casequeue.ResolvedEvidenceSource{Exists: true, Allowed: false, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID}, nil
+		}
+		r.mu.RLock()
+		ext, ok := r.external[scopedRevocationKey{tenant: caller.TenantRef, env: caller.EnvironmentRef, kind: sourceKind, id: sourceID}]
+		r.mu.RUnlock()
+		if !ok || (ext.CaseID != "" && ext.CaseID != caseID) {
+			return casequeue.ResolvedEvidenceSource{}, nil
+		}
+		return casequeue.ResolvedEvidenceSource{
+			Exists: true, Allowed: true, Available: ext.Available,
+			TenantRef: ext.TenantRef, EnvironmentRef: ext.EnvironmentRef, CaseID: ext.CaseID,
+		}, nil
+	default:
+		return casequeue.ResolvedEvidenceSource{}, nil
+	}
+}
+
 // WorkspaceReferenceResolver wires Hunt Management ReferenceOwnerResolver to live SearchJobStore,
 // SavedQueryAssetStore, and InvestigateCaseStore with accurate degraded/stale/unavailable state mapping (P1-10).
 type WorkspaceReferenceResolver struct {
@@ -432,6 +545,7 @@ type InvestigateWorkspace struct {
 	Hypotheses        *casequeue.HypothesisService
 	ObjectLinks       *casequeue.ObjectLinkService
 	Artifacts         *casequeue.ArtifactService
+	EvidenceSources   *WorkspaceEvidenceSourceResolver
 	Evidence          *casequeue.EvidenceService
 	Findings          *casequeue.FindingService
 	CaseAuthority     *StoreCaseAuthority
@@ -494,12 +608,15 @@ func NewInvestigateWorkspace(
 	capture(err)
 	artSvc, err := casequeue.NewArtifactService(caseStore, cPol)
 	capture(err)
-	evSvc, err := casequeue.NewEvidenceService(caseStore, cPol)
-	capture(err)
-	fndSvc, err := casequeue.NewFindingService(caseStore, cPol)
-	capture(err)
 	caseAuth := NewStoreCaseAuthority(caseStore)
 	srcAuth := NewStoreSourceAuthority(telStore, caseStore)
+	evSrcResolver := NewWorkspaceEvidenceSourceResolver(telStore, caseStore, srcAuth)
+	evSvc, err := casequeue.NewEvidenceService(caseStore, cPol)
+	capture(err)
+	evSvc.WithSourceResolver(evSrcResolver)
+	fndSvc, err := casequeue.NewFindingService(caseStore, cPol)
+	capture(err)
+	fndSvc.WithSourceResolver(evSrcResolver)
 	tlSvc, err := timeline.NewTimelineMutationService(tlStore, timelinePolicyAdapter{base: policy}, caseAuth, srcAuth)
 	capture(err)
 	if firstErr != nil {
@@ -525,6 +642,7 @@ func NewInvestigateWorkspace(
 		Hypotheses:        hypSvc,
 		ObjectLinks:       linkSvc,
 		Artifacts:         artSvc,
+		EvidenceSources:   evSrcResolver,
 		Evidence:          evSvc,
 		Findings:          fndSvc,
 		CaseAuthority:     caseAuth,

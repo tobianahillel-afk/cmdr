@@ -233,7 +233,9 @@ func TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion(t *testing.T
 		Summary:           "Promote confirmed lateral EDR hit and hypothesis for Case triage",
 	})
 	if code != ErrorNone || promo.SourceHuntID != h1.HuntID || promo.ReturnContext != "/investigate/hunts/"+h1.HuntID ||
-		promo.HuntMutatedIntoCase || promo.AutoConfirmedFinding || len(promo.SelectedEventRefs) != 1 {
+		promo.HuntMutatedIntoCase || promo.AutoConfirmedFinding || len(promo.SelectedEventRefs) != 1 ||
+		len(promo.SelectedEvents) != 1 || promo.SelectedEvents[0].EventRef != "ev-hunt-1" ||
+		promo.SelectedEvents[0].SourceRef != "src-edr" || promo.SelectedEvents[0].JobID != partJob.ID {
 		t.Fatalf("PrepareCasePromotion failed: %#v code=%s", promo, code)
 	}
 	// Unlinked event promotion & unauthorized source promotion rejected (P1-7)!
