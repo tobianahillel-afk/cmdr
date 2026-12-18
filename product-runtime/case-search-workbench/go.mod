@@ -3,10 +3,25 @@ module github.com/tobianahillel-afk/cmdr/product-runtime/case-search-workbench
 go 1.26.12
 
 require (
+	github.com/tobianahillel-afk/cmdr/product-runtime/case-queue v0.0.0
+	github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection v0.0.0
+	github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host v0.0.0
 	github.com/tobianahillel-afk/cmdr/product-runtime/event-search v0.0.0
+	github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management v0.0.0
 	github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline v0.0.0
+	github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets v0.0.0
 )
+
+replace github.com/tobianahillel-afk/cmdr/product-runtime/case-queue => ../case-queue
+
+replace github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection => ../event-inspection
+
+replace github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host => ../event-inspection-host
 
 replace github.com/tobianahillel-afk/cmdr/product-runtime/event-search => ../event-search
 
+replace github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management => ../hunt-management
+
 replace github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline => ../investigation-timeline
+
+replace github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets => ../saved-query-assets

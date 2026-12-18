@@ -331,9 +331,9 @@ func validateHuntManagementRuntimeUnchangedOrReverified(root, evidenceHead, curr
 }
 
 // validateHuntManagementHardeningFollowupProof accepts only the exact L2-approved
-// PR #253 REM-08 (AUDIT-J) 5-file or PR #256 Phase 3 7-file CAP-INV-005 delta
-// (pinned by Git blob SHA-1) anchored to the verified historical Go module blob,
-// paired with fresh go test and go vet.
+// PR #253 REM-08 (AUDIT-J) 5-file, PR #256 Phase 3 7-file, or PR #257 Codex P2-1
+// 7-file CAP-INV-005 delta (pinned by Git blob SHA-1) anchored to the verified
+// historical Go module blob, paired with fresh go test and go vet.
 func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit string) error {
 	oldCommit, err := validateFullCommitID(oldCommit)
 	if err != nil {
@@ -346,21 +346,32 @@ func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit
 	if err := ensureGitAncestor(root, oldCommit, currentCommit); err != nil {
 		return fmt.Errorf("hunt-management evidence ancestry: %w", err)
 	}
-	approvedPR253 := map[string]string{
-		"product-runtime/hunt-management/go.mod":             "2ba65af0ea36b59164a608270452bca60e2ce237",
-		"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
-		"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
-		"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
-		"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
-	}
-	approvedPR256 := map[string]string{
-		"product-runtime/hunt-management/go.mod":             "02cc6f420251a9cc83180982e70aa6bca2b447d1",
-		"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
-		"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
-		"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
-		"product-runtime/hunt-management/service.go":         "c923115c531813ff7bf26341b5844ec82217eaa5",
-		"product-runtime/hunt-management/service_test.go":    "d5f6d97c2584dfd09f7c348151b525929597f2a1",
-		"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
+	approvedSets := []map[string]string{
+		{
+			"product-runtime/hunt-management/go.mod":             "2ba65af0ea36b59164a608270452bca60e2ce237",
+			"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
+			"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
+			"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
+			"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
+		},
+		{
+			"product-runtime/hunt-management/go.mod":             "02cc6f420251a9cc83180982e70aa6bca2b447d1",
+			"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
+			"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
+			"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
+			"product-runtime/hunt-management/service.go":         "c923115c531813ff7bf26341b5844ec82217eaa5",
+			"product-runtime/hunt-management/service_test.go":    "d5f6d97c2584dfd09f7c348151b525929597f2a1",
+			"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
+		},
+		{
+			"product-runtime/hunt-management/go.mod":             "02cc6f420251a9cc83180982e70aa6bca2b447d1",
+			"product-runtime/hunt-management/projection.go":      "6b35a6afdcc3789583aeff918afc41b7a5fd428b",
+			"product-runtime/hunt-management/scope_auth.go":      "a884483b68a30543ea5e16411a7fda7ea516eacc",
+			"product-runtime/hunt-management/scope_auth_test.go": "e50d3465eb2d9bbd96ba04fe0d965a6c07150cf7",
+			"product-runtime/hunt-management/service.go":         "3b6b8fa6c91a77f8adc94f1ea279225540505ffe",
+			"product-runtime/hunt-management/service_test.go":    "fa880ec377527a4b82ee6c59b9551e5e807b6534",
+			"product-runtime/hunt-management/types.go":           "0eed744b62edcea05dd946e6505a3175aa04c5b8",
+		},
 	}
 	diff := exec.Command("git", "-C", root, "diff", "--name-only", oldCommit, currentCommit, "--", huntManagementRuntimeDirectory) // #nosec G204,G702 -- validated full commit SHAs and fixed runtime path.
 	out, err := diff.Output()
@@ -368,32 +379,39 @@ func validateHuntManagementHardeningFollowupProof(root, oldCommit, currentCommit
 		return fmt.Errorf("inspect hunt-management source delta: %w", err)
 	}
 	paths := strings.Fields(strings.TrimSpace(string(out)))
-	var approved map[string]string
-	switch len(paths) {
-	case len(approvedPR253):
-		approved = approvedPR253
-	case len(approvedPR256):
-		approved = approvedPR256
-	default:
-		return fmt.Errorf("expected exactly %d or %d independently approved hunt-management files, got %v", len(approvedPR253), len(approvedPR256), paths)
-	}
+	gotBlobs := make(map[string]string, len(paths))
 	for _, path := range paths {
-		want, ok := approved[path]
-		if !ok {
-			return fmt.Errorf("unverified hunt-management runtime delta path %s", path)
-		}
 		blob := exec.Command("git", "-C", root, "rev-parse", "--verify", currentCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and allowlisted path.
 		got, err := blob.Output()
-		if err != nil || strings.TrimSpace(string(got)) != want {
-			return fmt.Errorf("hunt-management blob differs from reviewed PR #253/#256 hardening for %s", path)
+		if err != nil {
+			return fmt.Errorf("read hunt-management blob for %s: %w", path, err)
 		}
-		if path == "product-runtime/hunt-management/go.mod" {
-			orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":"+path) // #nosec G204,G702 -- validated full commit SHA and static path.
-			origBlob, err := orig.Output()
-			if err != nil || strings.TrimSpace(string(origBlob)) != "e05aba665edb6051273695bae4f5464f40f93559" {
-				return fmt.Errorf("historical hunt-management go.mod blob mismatch")
+		gotBlobs[path] = strings.TrimSpace(string(got))
+	}
+	matched := false
+	for _, approved := range approvedSets {
+		if len(paths) != len(approved) {
+			continue
+		}
+		allMatch := true
+		for path, want := range approved {
+			if gotBlobs[path] != want {
+				allMatch = false
+				break
 			}
 		}
+		if allMatch {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return fmt.Errorf("hunt-management delta differs from reviewed PR #253/#256/#257 hardening (%v)", paths)
+	}
+	orig := exec.Command("git", "-C", root, "rev-parse", "--verify", oldCommit+":product-runtime/hunt-management/go.mod") // #nosec G204,G702 -- validated full commit SHA and static path.
+	origBlob, err := orig.Output()
+	if err != nil || strings.TrimSpace(string(origBlob)) != "e05aba665edb6051273695bae4f5464f40f93559" {
+		return fmt.Errorf("historical hunt-management go.mod blob mismatch")
 	}
 	dir, err := resolveRepoPath(root, huntManagementRuntimeDirectory, false)
 	if err != nil {
