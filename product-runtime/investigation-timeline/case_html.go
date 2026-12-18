@@ -2,6 +2,7 @@ package investigationtimeline
 
 import (
 	"bytes"
+	"errors"
 	"html/template"
 	"io"
 	"mime"
@@ -23,10 +24,13 @@ var timelineHTMLTemplate = template.Must(template.New("case-timeline-html").Func
 <title>Investigate — Chronologie du Case</title>
 </head>
 <body>
+<header role="region" aria-label="Barre de contexte">
+<p>Investigate — Chronologie du Case · Case : {{.CaseID}}{{if .Tenant}} · Tenant : {{.Tenant}}{{end}}{{if .Environment}} · Environnement : {{.Environment}}{{end}}</p>
+</header>
 <main>
 <h1>Chronologie du Case</h1>
 <p>Case : {{.CaseID}}</p>
-<p role="status">État autorisé : {{.Result.Status}}. Les sources peuvent être partielles ou manquantes. Les périodes à horloge incertaine ne prouvent aucun ordre causal.</p>
+<p role="status" aria-live="polite">État autorisé : {{.Result.Status}}. Les sources peuvent être partielles ou manquantes. Les périodes à horloge incertaine ne prouvent aucun ordre causal.</p>
 <p>Éléments autorisés après filtres : {{.Result.Page.TotalVisible}}. Affichage : {{.Result.Page.Limit}} lignes maximum. La chronologie est réévaluée avec les permissions serveur à chaque requête ; la pagination n'est pas un instantané transactionnel.</p>
 <form method="get" action="/case-timeline" aria-label="Filtrer les entrées autorisées">
 <input type="hidden" name="case_id" value="{{.CaseID}}">
@@ -86,6 +90,8 @@ var timelineHTMLTemplate = template.Must(template.New("case-timeline-html").Func
 
 type timelineHTMLView struct {
 	CaseID            string
+	Tenant            string
+	Environment       string
 	Kind              string
 	Query             string
 	From              string
@@ -149,13 +155,20 @@ func timelineHTMLPageURL(values url.Values, limit, offset int) string {
 }
 
 func renderTimelineHTML(w io.Writer, values url.Values, caseID string, selection timelineReadSelection, authorized Result, sourceLinks ...bool) error {
+	return renderTimelineHTMLWithScope(w, values, Scope{}, caseID, selection, authorized, sourceLinks...)
+}
+
+func renderTimelineHTMLWithScope(w io.Writer, values url.Values, scope Scope, caseID string, selection timelineReadSelection, authorized Result, sourceLinks ...bool) error {
 	if !selection.paged {
 		selection.paged = true
 		selection.limit = 50
 	}
 	page := paginateAuthorizedTimeline(authorized, selection)
 	view := timelineHTMLView{
-		CaseID: caseID, Result: page,
+		CaseID:      caseID,
+		Tenant:      scope.Tenant,
+		Environment: scope.Environment,
+		Result:      page,
 		SourceLinks: len(sourceLinks) != 0 && sourceLinks[0],
 		Kind:        values.Get("kind"), Query: values.Get("q"),
 		From: values.Get("from"), To: values.Get("to"),
@@ -188,4 +201,39 @@ func renderTimelineHTML(w io.Writer, values url.Values, caseID string, selection
 	}
 	_, err := io.Copy(w, &encoded)
 	return err
+}
+
+var timelineUIStateBannerTemplate = template.Must(template.New("timeline-ui-state").Parse(
+	`<section role="{{.Role}}" aria-live="{{.Live}}"{{if .Busy}} aria-busy="true"{{end}} data-ui-state="{{.State}}"><h2>{{.Label}}</h2>{{if .Detail}}<p>{{.Detail}}</p>{{end}}</section>`))
+
+// RenderTimelineUIStateBanner renders a WCAG 2.2 AA escaped banner for all 7 mandatory CMDR UI states (§50).
+func RenderTimelineUIStateBanner(state, detail string) (string, error) {
+	type banner struct {
+		State, Role, Live, Label, Detail string
+		Busy                             bool
+	}
+	var b banner
+	switch state {
+	case "loading":
+		b = banner{State: state, Role: "status", Live: "polite", Busy: true, Label: "Chargement de la chronologie", Detail: detail}
+	case "empty":
+		b = banner{State: state, Role: "status", Live: "polite", Label: "Aucune entrée visible", Detail: detail}
+	case "partial":
+		b = banner{State: state, Role: "status", Live: "polite", Label: "Chronologie partielle", Detail: detail}
+	case "stale":
+		b = banner{State: state, Role: "status", Live: "polite", Label: "Chronologie périmée (stale)", Detail: detail}
+	case "error":
+		b = banner{State: state, Role: "alert", Live: "assertive", Label: "Erreur de lecture", Detail: detail}
+	case "offline":
+		b = banner{State: state, Role: "status", Live: "polite", Label: "Mode hors ligne (lecture seule)", Detail: detail}
+	case "permission-denied":
+		b = banner{State: state, Role: "alert", Live: "assertive", Label: "Accès refusé", Detail: detail}
+	default:
+		return "", errors.New("unsupported timeline ui state")
+	}
+	var out bytes.Buffer
+	if err := timelineUIStateBannerTemplate.Execute(&out, b); err != nil {
+		return "", err
+	}
+	return out.String(), nil
 }

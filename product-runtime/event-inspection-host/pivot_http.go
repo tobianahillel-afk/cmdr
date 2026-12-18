@@ -6,6 +6,7 @@ import (
 	"mime"
 	"net/http"
 
+	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
 	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
 )
 
@@ -36,22 +37,23 @@ type browserPivotReturn struct {
 }
 
 type browserPivotDraft struct {
-	Kind             string             `json:"kind"`
-	TargetCapability string             `json:"targetCapability"`
-	TenantRef        string             `json:"tenantRef"`
-	EnvironmentRef   string             `json:"environmentRef"`
-	EventRef         string             `json:"eventRef"`
-	JobID            string             `json:"jobId"`
-	RunID            string             `json:"runId"`
-	CorrelationID    string             `json:"correlationId"`
-	Field            string             `json:"field"`
-	Value            string             `json:"value"`
-	FieldOrigin      string             `json:"fieldOrigin"`
-	SourceRef        string             `json:"sourceRef"`
-	DataSourceRef    string             `json:"dataSourceRef"`
-	TimeRange        browserPivotTime   `json:"timeRange"`
-	ReturnContext    browserPivotReturn `json:"returnContext"`
-	AuditRequired    bool               `json:"auditRequired"`
+	Kind             string                  `json:"kind"`
+	TargetCapability string                  `json:"targetCapability"`
+	TenantRef        string                  `json:"tenantRef"`
+	EnvironmentRef   string                  `json:"environmentRef"`
+	EventRef         string                  `json:"eventRef"`
+	JobID            string                  `json:"jobId"`
+	RunID            string                  `json:"runId"`
+	CorrelationID    string                  `json:"correlationId"`
+	Field            string                  `json:"field"`
+	Value            string                  `json:"value"`
+	FieldOrigin      string                  `json:"fieldOrigin"`
+	SourceRef        string                  `json:"sourceRef"`
+	DataSourceRef    string                  `json:"dataSourceRef"`
+	TimeRange        browserPivotTime        `json:"timeRange"`
+	ReturnContext    browserPivotReturn      `json:"returnContext"`
+	ContextEnvelope  *contextenvelope.Result `json:"contextEnvelope,omitempty"`
+	AuditRequired    bool                    `json:"auditRequired"`
 }
 
 func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +133,23 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := result.Draft
+	envProj := contextenvelope.ProjectAuthorized(ctx, contextenvelope.Input{
+		SourceProduct:                  "Investigate",
+		DestinationProduct:             "Investigate",
+		SourceTenantRef:                session.Tenant,
+		DestinationTenantRef:           session.Tenant,
+		EnvironmentRef:                 session.Environment,
+		EnvironmentTenantRef:           session.Tenant,
+		DestinationRequiresEnvironment: true,
+		EnvironmentCompatible:          true,
+		DestinationAuthorization:       contextenvelope.AuthorizationAllow,
+		ContextFresh:                   true,
+		ReturnOrigin:                   "/investigate/event-search",
+	}, pivotReturnAuthorizer{session: session})
+	if envProj.Error != "" || envProj.State != contextenvelope.StateContextValid || !envProj.ProtectedRefsVisible {
+		unavailable(w, http.StatusNotFound)
+		return
+	}
 	response := browserPivotDraft{
 		Kind: "pivot-draft", TargetCapability: d.TargetCapability,
 		TenantRef: d.TenantRef, EnvironmentRef: d.EnvironmentRef,
@@ -146,7 +165,8 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 			CorrelationID:  d.ReturnContext.CorrelationID,
 			Origin:         d.ReturnContext.Origin,
 		},
-		AuditRequired: result.AuditRequired,
+		ContextEnvelope: &envProj,
+		AuditRequired:   result.AuditRequired,
 	}
 	data, err := json.Marshal(response)
 	if err != nil || ctx.Err() != nil || r.Context().Err() != nil {

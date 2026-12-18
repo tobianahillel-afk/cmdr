@@ -67,6 +67,19 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     });
     return freezeDeep({ kind, correlationId, shellState });
   }
+  if (kind === "offline") {
+    rejectUnknown(input, new Set(["kind", "correlationId", "lastSync", "message"]));
+    const correlationId = opaqueRef("offline correlation id", input.correlationId);
+    if (correlationId !== request.correlationId) {
+      throw invalid("correlation-mismatch", "offline correlation does not match request");
+    }
+    const shellState = normalizeShellState({
+      kind: "offline",
+      lastSync: input.lastSync,
+      ...(input.message === undefined ? {} : { message: input.message }),
+    });
+    return freezeDeep({ kind, correlationId, shellState });
+  }
   if (kind !== "job") {
     throw invalid("unknown-transport-outcome", `unknown transport outcome: ${kind}`);
   }
@@ -89,6 +102,8 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     "projections",
     "freshness",
     "consequence",
+    "stale",
+    "staleSince",
   ]);
   rejectUnknown(input, allowed);
 
@@ -131,6 +146,9 @@ export function normalizeTransportOutcome(input, request, options = {}) {
 
   let shellState = null;
   if (job.state === "partial") {
+    if (input.stale !== undefined || input.staleSince !== undefined) {
+      throw invalid("unexpected-stale-metadata", "stale metadata is only valid for completed stale jobs");
+    }
     const freshness = normalizeFreshness(input.freshness);
     const requested = new Set(request.sources);
     for (const item of freshness) {
@@ -144,9 +162,23 @@ export function normalizeTransportOutcome(input, request, options = {}) {
       freshness,
       consequence: requiredText("partial consequence", input.consequence, 1024),
     });
+  } else if (job.state === "completed" && input.stale === true) {
+    const freshness = normalizeFreshness(input.freshness);
+    const requested = new Set(request.sources);
+    for (const item of freshness) {
+      if (!requested.has(item.source)) {
+        throw invalid("unexpected-freshness-source", "freshness names a source outside the request");
+      }
+    }
+    shellState = normalizeShellState({
+      kind: "stale",
+      freshness,
+      consequence: requiredText("stale consequence", input.consequence, 1024),
+      ...(input.staleSince === undefined ? {} : { staleSince: input.staleSince }),
+    });
   } else {
-    if (input.freshness !== undefined || input.consequence !== undefined) {
-      throw invalid("unexpected-partial-metadata", "freshness/consequence are only valid for partial jobs");
+    if (input.freshness !== undefined || input.consequence !== undefined || input.stale !== undefined || input.staleSince !== undefined) {
+      throw invalid("unexpected-partial-metadata", "freshness/consequence are only valid for partial or stale jobs");
     }
     if (job.state === "failed") {
       shellState = normalizeShellState({
@@ -222,7 +254,8 @@ export function createEventSearchController(options) {
     const token = ++generation;
     const controller = new AbortController();
     activeAbort = controller;
-    publish(normalizeShellState({ kind: "loading" }), preservedWindow, lastJob?.job);
+    const preservedJob = preservedWindow !== undefined ? lastJob?.job : undefined;
+    publish(normalizeShellState({ kind: "loading" }), preservedWindow, preservedJob);
 
     try {
       const raw = mode === "execute"
@@ -246,6 +279,10 @@ export function createEventSearchController(options) {
         lastRequest = request;
         resultWindow = undefined;
         publish(outcome.shellState, undefined, undefined);
+        return outcome;
+      }
+      if (outcome.kind === "offline") {
+        publish(outcome.shellState, preservedWindow, preservedJob);
         return outcome;
       }
 
@@ -283,7 +320,7 @@ export function createEventSearchController(options) {
         correlationId: request.correlationId,
         retryable: true,
       });
-      publish(safe, preservedWindow, lastJob?.job);
+      publish(safe, preservedWindow, preservedJob);
       return freezeDeep({ kind: "error", code: "transport-or-response-rejected" });
     } finally {
       if (token === generation) {
