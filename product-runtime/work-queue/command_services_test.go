@@ -2050,6 +2050,68 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	if _, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escC.EscalationID, EscalationExpired, "already cancelled"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("expire cancelled escalation must conflict, got %v", err)
 	}
+
+	// [Codex P1 PRRT_kwDOR7G4ec7GHebH] Source-kind-specific Alert vs Signal read authorization!
+	_, err = incSvc.IngestAlertOrSignal(ctx, aliceProd, IngestAlertRequest{
+		AlertID: "sig-codex-1", Kind: "signal", DedupKey: "k-sig", Severity: "critical", Confidence: "high",
+		Status: "open", Disposition: "signal-hit", SourceRef: "ndr", SourceVersion: "v1", ObservedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("ingest signal: %v", err)
+	}
+	_, err = incSvc.CreateOrDeduplicateIncident(ctx, aliceProd, CreateIncidentRequest{
+		IncidentID: "inc-sig-only", Title: "Signal Incident", AlertIDs: []string{"sig-codex-1"}, SourceRef: "cmd", SourceVersion: "v1",
+	})
+	if err != nil {
+		t.Fatalf("create signal-only incident: %v", err)
+	}
+	_, err = incSvc.CreateOrDeduplicateIncident(ctx, aliceProd, CreateIncidentRequest{
+		IncidentID: "inc-mixed", Title: "Mixed Incident", AlertIDs: []string{"same-al", "sig-codex-1"}, SourceRef: "cmd", SourceVersion: "v1",
+	})
+	if err != nil {
+		t.Fatalf("create mixed incident: %v", err)
+	}
+	auth.Grant("alert-only", "tenant-a", "prod", PermCommandRead, PermIncidentRead, PermAlertRead)
+	auth.Grant("signal-only", "tenant-a", "prod", PermCommandRead, PermIncidentRead, PermSignalRead)
+
+	// alert-only MUST NOT read Signal record, Signal-only Incident severity/confidence, or Mixed Incident severity/confidence!
+	if got, err := owner.ReadAuthorizedIncidentAlert(ctx, "alert-only", "tenant-a", "prod", "sig-codex-1"); err != nil || got != nil {
+		t.Fatalf("Codex P1: alert-only must not read signal record, got %+v err=%v", got, err)
+	}
+	if f, err := owner.ReadAuthorizedFactors(ctx, "alert-only", "tenant-a", "prod", Incident, "inc-sig-only"); err != nil || f.Severity != nil || f.Confidence != nil {
+		t.Fatalf("Codex P1: alert-only must not read signal-derived factors, got %+v err=%v", f, err)
+	}
+	if ov, err := owner.ReadAuthorizedIncidentOverview(ctx, "alert-only", "tenant-a", "prod", "inc-sig-only"); err != nil || ov == nil || ov.Severity != "" {
+		t.Fatalf("Codex P1: alert-only must not read signal-derived overview severity, got %+v err=%v", ov, err)
+	}
+	if f, err := owner.ReadAuthorizedFactors(ctx, "alert-only", "tenant-a", "prod", Incident, "inc-mixed"); err != nil || f.Severity != nil || f.Confidence != nil {
+		t.Fatalf("Codex P1: alert-only must not read mixed alert+signal factors without PermSignalRead, got %+v err=%v", f, err)
+	}
+
+	// signal-only CAN read Signal record & Signal-only Incident factors/overview, but MUST NOT read Alert record or Mixed factors!
+	if got, err := owner.ReadAuthorizedIncidentAlert(ctx, "signal-only", "tenant-a", "prod", "sig-codex-1"); err != nil || got == nil || got.Severity != "critical" {
+		t.Fatalf("Codex P1: signal-only should read signal record, got %+v err=%v", got, err)
+	}
+	if f, err := owner.ReadAuthorizedFactors(ctx, "signal-only", "tenant-a", "prod", Incident, "inc-sig-only"); err != nil || f.Severity == nil || f.Severity.Value != "critical" || f.Confidence == nil || f.Confidence.Value != "high" {
+		t.Fatalf("Codex P1: signal-only should read signal-derived factors, got %+v err=%v", f, err)
+	}
+	if ov, err := owner.ReadAuthorizedIncidentOverview(ctx, "signal-only", "tenant-a", "prod", "inc-sig-only"); err != nil || ov == nil || ov.Severity != "critical" {
+		t.Fatalf("Codex P1: signal-only should read signal-derived overview severity, got %+v err=%v", ov, err)
+	}
+	if got, err := owner.ReadAuthorizedIncidentAlert(ctx, "signal-only", "tenant-a", "prod", "same-al"); err != nil || got != nil {
+		t.Fatalf("Codex P1: signal-only must not read alert record, got %+v err=%v", got, err)
+	}
+	if f, err := owner.ReadAuthorizedFactors(ctx, "signal-only", "tenant-a", "prod", Incident, "inc-mixed"); err != nil || f.Severity != nil || f.Confidence != nil {
+		t.Fatalf("Codex P1: signal-only must not read mixed factors without PermAlertRead, got %+v err=%v", f, err)
+	}
+	// Missing source ID & signal revocation checks!
+	if got, err := owner.ReadAuthorizedIncidentAlert(ctx, "signal-only", "tenant-a", "prod", "missing-src"); err != nil || got != nil {
+		t.Fatalf("missing source must return nil, got %+v err=%v", got, err)
+	}
+	owner.RevokeObject("tenant-a", "prod", "signal", "sig-codex-1")
+	if got, err := owner.ReadAuthorizedIncidentAlert(ctx, "signal-only", "tenant-a", "prod", "sig-codex-1"); err != nil || got != nil {
+		t.Fatalf("revoked signal must return nil, got %+v err=%v", got, err)
+	}
 }
 
 func TestCommandConcurrentRaceHardening(t *testing.T) {

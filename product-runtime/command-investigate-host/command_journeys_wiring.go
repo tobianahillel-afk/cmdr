@@ -1,18 +1,26 @@
 package commandinvestigatehost
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
 	queue "github.com/tobianahillel-afk/cmdr/product-runtime/work-queue"
 )
+
+const maxCaseBridgeSnapshotBytes = 1 << 20
 
 // UnifiedCommandPolicy enforces OPEN-013 across all Command and Timeline mutation services.
 type UnifiedCommandPolicy struct {
@@ -139,42 +147,221 @@ func (a *WorkspaceCommandAuthorizer) CanReadObject(ctx context.Context, principa
 }
 
 // WorkspaceInvestigateCaseBridge bridges Command Incident->Case handoffs and Investigate Case Timeline authorization
-// without transferring Command Incident.read into Investigate Case.read.
+// without transferring Command Incident.read into Investigate Case.read, persisting Case authority & sequence durably.
 type WorkspaceInvestigateCaseBridge struct {
 	auth  *WorkspaceCommandAuthorizer
+	path  string
 	mu    sync.RWMutex
 	cases map[wsScopedIDKey]bridgedCase
 	seq   int
 }
 
 type bridgedCase struct {
-	CaseID      string
-	Tenant      string
-	Environment string
-	Status      string
-	Revoked     bool
+	CaseID      string `json:"case_id"`
+	Tenant      string `json:"tenant"`
+	Environment string `json:"environment"`
+	Status      string `json:"status"`
+	Revoked     bool   `json:"revoked,omitempty"`
+}
+
+type caseBridgeSnapshot struct {
+	SchemaVersion int           `json:"schema_version"`
+	NextSeq       int           `json:"next_seq"`
+	Cases         []bridgedCase `json:"cases,omitempty"`
 }
 
 func NewWorkspaceInvestigateCaseBridge(auth *WorkspaceCommandAuthorizer) *WorkspaceInvestigateCaseBridge {
 	return &WorkspaceInvestigateCaseBridge{auth: auth, cases: make(map[wsScopedIDKey]bridgedCase)}
 }
 
-func (b *WorkspaceInvestigateCaseBridge) SeedCase(tenant, env, caseID, status string) {
-	b.mu.Lock()
-	b.cases[wsScopedIDKey{tenant: tenant, env: env, id: caseID}] = bridgedCase{
-		CaseID: caseID, Tenant: tenant, Environment: env, Status: status,
+// NewFileWorkspaceInvestigateCaseBridge loads or initializes durable Case authority state and identity allocation.
+func NewFileWorkspaceInvestigateCaseBridge(path string, auth *WorkspaceCommandAuthorizer) (*WorkspaceInvestigateCaseBridge, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("case bridge path must be absolute")
 	}
-	b.mu.Unlock()
+	b := &WorkspaceInvestigateCaseBridge{
+		auth:  auth,
+		path:  filepath.Clean(path),
+		cases: make(map[wsScopedIDKey]bridgedCase),
+	}
+	raw, exists, err := readBoundedCaseSnapshot(b.path, maxCaseBridgeSnapshotBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return b, nil
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, errors.New("case bridge snapshot is empty")
+	}
+	var snap caseBridgeSnapshot
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return nil, fmt.Errorf("decode case bridge snapshot: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing data in case bridge snapshot")
+	}
+	if snap.SchemaVersion != 1 || snap.NextSeq < 0 {
+		return nil, errors.New("invalid case bridge snapshot schema or sequence")
+	}
+	maxSeq := snap.NextSeq
+	for _, c := range snap.Cases {
+		if strings.TrimSpace(c.Tenant) == "" || strings.TrimSpace(c.Environment) == "" || strings.TrimSpace(c.CaseID) == "" || strings.TrimSpace(c.Status) == "" {
+			return nil, errors.New("invalid case bridge record")
+		}
+		k := wsScopedIDKey{tenant: c.Tenant, env: c.Environment, id: c.CaseID}
+		if _, dup := b.cases[k]; dup {
+			return nil, errors.New("duplicate case bridge record")
+		}
+		if strings.HasPrefix(c.CaseID, "case-cmd-") {
+			if n, convErr := strconv.Atoi(strings.TrimPrefix(c.CaseID, "case-cmd-")); convErr == nil && n > maxSeq {
+				maxSeq = n
+			}
+		}
+		b.cases[k] = c
+	}
+	b.seq = maxSeq
+	return b, nil
 }
 
-func (b *WorkspaceInvestigateCaseBridge) RevokeCase(tenant, env, caseID string) {
+func (b *WorkspaceInvestigateCaseBridge) persistLocked() error {
+	if b.path == "" {
+		return nil
+	}
+	snap := caseBridgeSnapshot{SchemaVersion: 1, NextSeq: b.seq}
+	for _, c := range b.cases {
+		snap.Cases = append(snap.Cases, c)
+	}
+	sort.Slice(snap.Cases, func(i, j int) bool {
+		if snap.Cases[i].Tenant != snap.Cases[j].Tenant {
+			return snap.Cases[i].Tenant < snap.Cases[j].Tenant
+		}
+		if snap.Cases[i].Environment != snap.Cases[j].Environment {
+			return snap.Cases[i].Environment < snap.Cases[j].Environment
+		}
+		return snap.Cases[i].CaseID < snap.Cases[j].CaseID
+	})
+	return writeBoundedCaseSnapshot(b.path, snap, maxCaseBridgeSnapshotBytes)
+}
+
+func readBoundedCaseSnapshot(path string, maxBytes int) ([]byte, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, errors.New("case bridge snapshot must be regular file")
+	}
+	f, err := os.Open(path) // #nosec G304 -- validated absolute regular file checked via Lstat + SameFile.
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, false, errors.New("case bridge snapshot identity mismatch")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(raw) > maxBytes {
+		return nil, false, errors.New("case bridge snapshot exceeds limit")
+	}
+	return raw, true, nil
+}
+
+func writeBoundedCaseSnapshot(path string, v any, maxBytes int) error {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return errors.New("case bridge target is not a regular file")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload := append(raw, '\n')
+	if len(payload) > maxBytes {
+		return errors.New("case bridge snapshot exceeds limit")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".cmdr-cases-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
+func (b *WorkspaceInvestigateCaseBridge) SeedCase(tenant, env, caseID, status string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	k := wsScopedIDKey{tenant: tenant, env: env, id: caseID}
-	if c, ok := b.cases[k]; ok {
-		c.Revoked = true
-		b.cases[k] = c
+	prev, had := b.cases[k]
+	prevSeq := b.seq
+	b.cases[k] = bridgedCase{CaseID: caseID, Tenant: tenant, Environment: env, Status: status}
+	if strings.HasPrefix(caseID, "case-cmd-") {
+		if n, err := strconv.Atoi(strings.TrimPrefix(caseID, "case-cmd-")); err == nil && n > b.seq {
+			b.seq = n
+		}
 	}
+	if err := b.persistLocked(); err != nil {
+		if had {
+			b.cases[k] = prev
+		} else {
+			delete(b.cases, k)
+		}
+		b.seq = prevSeq
+		return err
+	}
+	return nil
+}
+
+func (b *WorkspaceInvestigateCaseBridge) RevokeCase(tenant, env, caseID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := wsScopedIDKey{tenant: tenant, env: env, id: caseID}
+	orig, ok := b.cases[k]
+	if !ok {
+		return nil
+	}
+	upd := orig
+	upd.Revoked = true
+	b.cases[k] = upd
+	if err := b.persistLocked(); err != nil {
+		b.cases[k] = orig
+		return err
+	}
+	return nil
 }
 
 func (b *WorkspaceInvestigateCaseBridge) ReadAuthorizedCaseSummary(ctx context.Context, principal, tenant, env, caseID string) (*queue.LinkedCaseSummary, error) {
@@ -213,11 +400,17 @@ func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.C
 	cid := req.ExistingCaseID
 	created := false
 	if cid == "" {
+		prevSeq := b.seq
 		b.seq++
 		cid = fmt.Sprintf("case-cmd-%d", b.seq)
 		created = true
 		k := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: cid}
 		b.cases[k] = bridgedCase{CaseID: cid, Tenant: req.TenantRef, Environment: req.EnvironmentRef, Status: "investigating"}
+		if err := b.persistLocked(); err != nil {
+			delete(b.cases, k)
+			b.seq = prevSeq
+			return queue.CommandCaseHandoffResult{}, err
+		}
 	} else {
 		k := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: cid}
 		existing, exists := b.cases[k]
@@ -413,7 +606,10 @@ func NewCommandInvestigateWorkspace(dir string) (*CommandInvestigateWorkspace, e
 	}
 	pol := NewUnifiedCommandPolicy()
 	auth := NewWorkspaceCommandAuthorizer()
-	caseBridge := NewWorkspaceInvestigateCaseBridge(auth)
+	caseBridge, err := NewFileWorkspaceInvestigateCaseBridge(filepath.Join(dir, "cases.json"), auth)
+	if err != nil {
+		return nil, err
+	}
 	gov := NewGovernBoundaryAdapter(auth)
 	exp := &WorkspaceSharedExportAdapter{auth: auth}
 

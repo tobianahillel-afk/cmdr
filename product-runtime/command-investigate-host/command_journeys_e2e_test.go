@@ -302,7 +302,9 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 		t.Fatalf("Adversarial: cmd-only without Case.read must get 404 on /case-timeline, got %d", recCmdTL.Code)
 	}
 	// Live Case revocation -> Alice gets 404 on /case-timeline!
-	ws.CaseBridge.RevokeCase("tenant-a", "prod", caseHandoff.CaseID)
+	if err := ws.CaseBridge.RevokeCase("tenant-a", "prod", caseHandoff.CaseID); err != nil {
+		t.Fatalf("RevokeCase: %v", err)
+	}
 	recRevTL := httptest.NewRecorder()
 	router.ServeHTTP(recRevTL, reqTL)
 	if recRevTL.Code != http.StatusNotFound {
@@ -383,14 +385,18 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 		t.Fatalf("P1-6 CommandOwner.RevokeObject must also block BulkSvc, got %+v err=%v", bPrev, err)
 	}
 	// Seed a real active case so OpenOrLinkCaseFromCommand links it and ListCasesForScope returns it!
-	ws.CaseBridge.SeedCase("tenant-a", "prod", "case-active-2", "investigating")
+	if err := ws.CaseBridge.SeedCase("tenant-a", "prod", "case-active-2", "investigating"); err != nil {
+		t.Fatalf("SeedCase active-2: %v", err)
+	}
 	if _, err := ws.CaseBridge.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-j1", ExistingCaseID: "case-active-2",
 	}); err != nil {
 		t.Fatalf("OpenOrLinkCaseFromCommand active-2: %v", err)
 	}
 	// [P2-5] Pipe characters in IDs cannot collide across typed struct keys!
-	ws.CaseBridge.SeedCase("tenant-a", "prod|x", "case-pipe", "investigating")
+	if err := ws.CaseBridge.SeedCase("tenant-a", "prod|x", "case-pipe", "investigating"); err != nil {
+		t.Fatalf("SeedCase pipe: %v", err)
+	}
 	if sum, err := ws.CaseBridge.ReadAuthorizedCaseSummary(ctx, "alice", "tenant-a", "prod", "x|case-pipe"); err != nil || sum != nil {
 		t.Fatalf("P2-5 pipe delimiter key collision detected: %+v err=%v", sum, err)
 	}
@@ -413,7 +419,7 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	if dec, _ := srcBridge.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod"}, "perm.unheld"); dec != "deny" {
 		t.Fatal("missing perm timeline source must deny")
 	}
-	// Corrupt command.json & timeline.json fail workspace init cleanly.
+	// Corrupt command.json, timeline.json & cases.json fail workspace init cleanly.
 	badDir1 := t.TempDir()
 	_ = writeBadSnapshot(badDir1 + "/command.json")
 	if _, err := NewCommandInvestigateWorkspace(badDir1); err == nil {
@@ -424,16 +430,109 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	if _, err := NewCommandInvestigateWorkspace(badDir2); err == nil {
 		t.Fatal("corrupt timeline.json must fail workspace init")
 	}
-	// Durable disk restart reload across both Command & Timeline stores!
+	badDir3 := t.TempDir()
+	_ = writeBadSnapshot(badDir3 + "/cases.json")
+	if _, err := NewCommandInvestigateWorkspace(badDir3); err == nil {
+		t.Fatal("corrupt cases.json must fail workspace init")
+	}
+	// Case bridge snapshot validation negative cases (relative, empty, trailing, bad schema, duplicate, directory).
+	if _, err := NewFileWorkspaceInvestigateCaseBridge("relative-cases.json", ws.Auth); err == nil {
+		t.Fatal("relative cases path must fail")
+	}
+	if _, err := NewFileWorkspaceInvestigateCaseBridge(t.TempDir(), ws.Auth); err == nil {
+		t.Fatal("directory cases path must fail")
+	}
+	for i, badCaseJSON := range []string{
+		"   ",
+		`{"schema_version":1,"next_seq":0}{"extra":1}`,
+		`{"schema_version":99,"next_seq":0}`,
+		`{"schema_version":1,"next_seq":1,"cases":[{"case_id":"","tenant":"t","environment":"prod","status":"open"}]}`,
+		`{"schema_version":1,"next_seq":1,"cases":[{"case_id":"c1","tenant":"t","environment":"prod","status":"open"},{"case_id":"c1","tenant":"t","environment":"prod","status":"open"}]}`,
+	} {
+		bp := t.TempDir() + "/bad.json"
+		_ = os.WriteFile(bp, []byte(badCaseJSON), 0o600)
+		if _, err := NewFileWorkspaceInvestigateCaseBridge(bp, ws.Auth); err == nil {
+			t.Fatalf("bad case bridge snapshot %d must fail", i)
+		}
+	}
+	// Durable disk restart reload across Command, Timeline AND Case authority stores (Codex P1 PRRT_kwDOR7G4ec7GHebN)!
 	reloaded, err := NewCommandInvestigateWorkspace(dir)
 	if err != nil {
 		t.Fatalf("reload NewCommandInvestigateWorkspace: %v", err)
 	}
+	reloaded.Auth.Grant("alice", "tenant-a", "prod", perms...)
 	if _, ok := reloaded.CommandStore.GetIncident("tenant-a", "prod", "inc-j1"); !ok {
 		t.Fatal("expected inc-j1 persisted across restart")
 	}
 	if len(reloaded.TimelineStore.ListCaseEntries("tenant-a", "prod", caseHandoff.CaseID)) != 1 {
 		t.Fatal("expected timeline entry persisted across restart")
+	}
+	// Previously active case-active-2 remains authorized after restart; previously revoked caseHandoff.CaseID stays denied!
+	if dec, err := reloaded.CaseBridge.AuthorizeCaseRead(ctx, aliceTL, "case-active-2"); err != nil || dec != "allow" {
+		t.Fatalf("Codex P1: active case-active-2 must remain authorized after restart, got dec=%q err=%v", dec, err)
+	}
+	if dec, err := reloaded.CaseBridge.AuthorizeCaseRead(ctx, aliceTL, caseHandoff.CaseID); err != nil || dec != "deny" {
+		t.Fatalf("Codex P1: revoked case %s must remain denied after restart, got dec=%q err=%v", caseHandoff.CaseID, dec, err)
+	}
+	// Creating a new Case after restart MUST allocate case-cmd-2 and NEVER reuse case-cmd-1!
+	newAfterRestart, err := reloaded.CaseBridge.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-j1", Title: "Post-restart Case", Objective: "Verify monotonic seq",
+	})
+	if err != nil || !newAfterRestart.CreatedNew || newAfterRestart.CaseID == caseHandoff.CaseID || newAfterRestart.CaseID != "case-cmd-2" {
+		t.Fatalf("Codex P1: post-restart case allocation must be case-cmd-2 (never %s), got %+v err=%v", caseHandoff.CaseID, newAfterRestart, err)
+	}
+	// In-memory constructor & persist rollback / edge-case checks on CaseBridge, Auth, Govern & Export.
+	if _, err := reloaded.Auth.HasPermission(cctx, "alice", "tenant-a", "prod", queue.PermIncidentRead); err == nil {
+		t.Fatal("cancelled HasPermission must fail")
+	}
+	if _, err := reloaded.Auth.CanReadObject(cctx, "alice", "tenant-a", "prod", queue.Incident, "inc-j1"); err == nil {
+		t.Fatal("cancelled CanReadObject must fail")
+	}
+	if _, err := reloaded.CaseBridge.OpenOrLinkCaseFromCommand(cctx, alice, queue.CommandCaseHandoffRequest{TenantRef: "tenant-a", EnvironmentRef: "prod"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatal("cancelled OpenOrLinkCaseFromCommand must fail")
+	}
+	if _, err := reloaded.Govern.SubmitActionRequest(cctx, alice, queue.CommandActionRequestInput{TenantRef: "tenant-a", EnvironmentRef: "prod"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatal("cancelled SubmitActionRequest must fail")
+	}
+	if _, err := reloaded.Export.PrepareExportJob(cctx, alice, queue.CommandExportRequest{TenantRef: "tenant-a", EnvironmentRef: "prod"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatal("cancelled PrepareExportJob must fail")
+	}
+	// Oversized snapshot (>1 MiB) and NextSeq monotonic recovery from case-cmd-9 across tenants.
+	overPath := t.TempDir() + "/over-cases.json"
+	_ = os.WriteFile(overPath, make([]byte, maxCaseBridgeSnapshotBytes+32), 0o600)
+	if _, err := NewFileWorkspaceInvestigateCaseBridge(overPath, reloaded.Auth); err == nil {
+		t.Fatal("oversized cases.json must fail")
+	}
+	seqPath := t.TempDir() + "/seq-cases.json"
+	_ = os.WriteFile(seqPath, []byte(`{"schema_version":1,"next_seq":1,"cases":[{"case_id":"case-cmd-9","tenant":"tenant-z","environment":"prod","status":"open"},{"case_id":"case-cmd-2","tenant":"tenant-a","environment":"prod","status":"open"}]}`), 0o600)
+	seqBridge, err := NewFileWorkspaceInvestigateCaseBridge(seqPath, reloaded.Auth)
+	if err != nil {
+		t.Fatalf("load seq-cases.json: %v", err)
+	}
+	if err := seqBridge.RevokeCase("tenant-a", "prod", "missing-case"); err != nil {
+		t.Fatalf("RevokeCase missing must be no-op: %v", err)
+	}
+	if err := seqBridge.SeedCase("tenant-b", "prod", "case-b-1", "open"); err != nil {
+		t.Fatalf("multi-tenant SeedCase persist: %v", err)
+	}
+	memBridge := NewWorkspaceInvestigateCaseBridge(reloaded.Auth)
+	if err := memBridge.SeedCase("tenant-a", "prod", "case-cmd-5", "open"); err != nil {
+		t.Fatalf("in-memory SeedCase: %v", err)
+	}
+	reloaded.CaseBridge.path = t.TempDir()
+	if err := reloaded.CaseBridge.SeedCase("tenant-a", "prod", "case-fail", "open"); err == nil {
+		t.Fatal("expected SeedCase new persist failure")
+	}
+	if err := reloaded.CaseBridge.SeedCase("tenant-a", "prod", "case-active-2", "closed"); err == nil {
+		t.Fatal("expected SeedCase overwrite persist failure")
+	}
+	if err := reloaded.CaseBridge.RevokeCase("tenant-a", "prod", "case-active-2"); err == nil {
+		t.Fatal("expected RevokeCase persist failure")
+	}
+	if _, err := reloaded.CaseBridge.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-j1", Title: "Fail", Objective: "Fail",
+	}); err == nil {
+		t.Fatal("expected OpenOrLinkCaseFromCommand persist failure")
 	}
 }
 

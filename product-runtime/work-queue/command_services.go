@@ -179,6 +179,37 @@ func (o *CanonicalCommandOwner) CanRead(ctx context.Context, principal, tenant, 
 	return o.auth.CanReadObject(ctx, principal, tenant, environment, kind, id)
 }
 
+// canReadSourceFactors resolves the independent Alert/Signal read permission(s) required
+// to disclose source-derived Severity/Confidence for the given Incident source IDs.
+func (o *CanonicalCommandOwner) canReadSourceFactors(ctx context.Context, principal, tenant, environment string, alertIDs []string) (bool, error) {
+	hasAlert, hasSignal := false, false
+	for _, aid := range alertIDs {
+		if al, ok := o.store.GetAlert(tenant, environment, aid); ok {
+			if al.Kind == "signal" {
+				hasSignal = true
+			} else {
+				hasAlert = true
+			}
+		}
+	}
+	if !hasAlert && !hasSignal {
+		hasAlert = true
+	}
+	if hasAlert {
+		ok, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermAlertRead)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	if hasSignal {
+		ok, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSignalRead)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // ReadAuthorizedFactors implements FactorsOwner (CAP-CMD-104), independently checking per-dimension source permissions.
 func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, principal, tenant, environment string, kind Kind, id string) (AuthorizedFactors, error) {
 	allowed, err := o.CanRead(ctx, principal, tenant, environment, kind, id)
@@ -192,6 +223,7 @@ func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, princ
 	var slaPolicyID string
 	var createdAt time.Time
 	var pauses []SLAPauseInterval
+	var alertIDs []string
 	if kind == Incident {
 		inc, ok := o.store.GetIncident(tenant, environment, id)
 		if !ok {
@@ -201,6 +233,7 @@ func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, princ
 		slaPolicyID = inc.SLAPolicyID
 		createdAt = inc.CreatedAt
 		pauses = inc.SLAPauses
+		alertIDs = inc.AlertIDs
 	} else {
 		tsk, ok := o.store.GetTask(tenant, environment, id)
 		if !ok {
@@ -216,12 +249,12 @@ func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, princ
 		Urgency:  cloneDimension(raw.Urgency),
 		Impact:   cloneDimension(raw.Impact),
 	}
-	// Severity and Confidence require independent Alert/Detection/Signal source read permission.
-	canReadAlert, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermAlertRead)
+	// Severity and Confidence require independent source-kind-specific Alert/Signal read permission.
+	canReadSource, err := o.canReadSourceFactors(ctx, principal, tenant, environment, alertIDs)
 	if err != nil {
 		return AuthorizedFactors{}, err
 	}
-	if canReadAlert {
+	if canReadSource {
 		out.Severity = cloneDimension(raw.Severity)
 		out.Confidence = cloneDimension(raw.Confidence)
 	}
@@ -356,11 +389,11 @@ func (o *CanonicalCommandOwner) ReadAuthorizedIncidentOverview(ctx context.Conte
 		prio = inc.Factors.Priority.Value
 	}
 	sev := ""
-	canAlert, aErr := o.auth.HasPermission(ctx, principal, tenant, environment, PermAlertRead)
+	canSource, aErr := o.canReadSourceFactors(ctx, principal, tenant, environment, inc.AlertIDs)
 	if aErr != nil {
 		return nil, aErr
 	}
-	if canAlert && inc.Factors.Severity != nil {
+	if canSource && inc.Factors.Severity != nil {
 		sev = inc.Factors.Severity.Value
 	}
 	return &AuthorizedIncidentOverview{
@@ -399,21 +432,29 @@ func (o *CanonicalCommandOwner) ReadAuthorizedIncidentAlertReferences(ctx contex
 	return refs, nil
 }
 
-// ReadAuthorizedIncidentAlert implements IncidentAlertOwner with independent PermAlertRead check.
+// ReadAuthorizedIncidentAlert implements IncidentAlertOwner with independent source-kind-specific
+// PermAlertRead ("alert") or PermSignalRead ("signal") authorization.
 func (o *CanonicalCommandOwner) ReadAuthorizedIncidentAlert(ctx context.Context, principal, tenant, environment, alertID string) (*AuthorizedIncidentAlert, error) {
 	if o == nil || o.auth == nil || o.store == nil || ctx == nil || ctx.Err() != nil {
 		return nil, ErrOwner
 	}
-	if o.isRevoked(tenant, environment, "alert", alertID) {
-		return nil, nil
-	}
-	hasPerm, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermAlertRead)
-	if err != nil || !hasPerm {
-		return nil, err
-	}
 	al, ok := o.store.GetAlert(tenant, environment, alertID)
 	if !ok {
+		if _, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermAlertRead); err != nil {
+			return nil, err
+		}
 		return nil, nil
+	}
+	if o.isRevoked(tenant, environment, al.Kind, alertID) || o.isRevoked(tenant, environment, "alert", alertID) {
+		return nil, nil
+	}
+	reqPerm := PermAlertRead
+	if al.Kind == "signal" {
+		reqPerm = PermSignalRead
+	}
+	hasPerm, err := o.auth.HasPermission(ctx, principal, tenant, environment, reqPerm)
+	if err != nil || !hasPerm {
+		return nil, err
 	}
 	return &AuthorizedIncidentAlert{
 		ID:            al.AlertID,
