@@ -325,7 +325,7 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	}
 	// OPEN-013 Policy deny blocks Command & Timeline mutations!
 	ws.Policy.SetDenied(true)
-	if _, err := ws.IncidentSvc.TransitionIncident(ctx, alice, queue.TransitionIncidentRequest{IncidentID: "inc-j1", TargetState: queue.IncidentMitigating, Rationale: "denied"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+	if _, err := ws.IncidentSvc.TransitionIncident(ctx, alice, queue.TransitionIncidentRequest{IncidentID: "inc-j1", TargetState: queue.IncidentInProgress, Rationale: "denied"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
 		t.Fatalf("OPEN-013 denied policy must block TransitionIncident, got %v", err)
 	}
 	cctx, cancel := context.WithCancel(ctx)
@@ -350,11 +350,49 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	if ids, err := ws.CaseBridge.ListCasesForScope(ctx, "tenant-a", "prod"); err != nil || len(ids) != 0 {
 		t.Fatalf("expected 0 active cases after revocation, got %v err=%v", ids, err)
 	}
-	// Restore a second active case so ListCasesForScope covers active branch too.
+	// [P1-6] Linking a nonexistent or revoked ExistingCaseID MUST fail closed (never silently fabricate)!
+	if _, err := ws.CaseBridge.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-j1", ExistingCaseID: "case-nonexistent",
+	}); !errors.Is(err, queue.ErrCommandNotFound) {
+		t.Fatalf("P1-6 nonexistent ExistingCaseID must fail ErrCommandNotFound, got %v", err)
+	}
+	if _, err := ws.CaseBridge.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-j1", ExistingCaseID: caseHandoff.CaseID,
+	}); !errors.Is(err, queue.ErrCommandNotFound) {
+		t.Fatalf("P1-6 revoked ExistingCaseID must fail ErrCommandNotFound, got %v", err)
+	}
+	// Live PermInvestigateCaseCreate revocation blocks OpenOrLinkCaseFromCommand!
+	ws.Auth.RevokePermission("alice", "tenant-a", "prod", queue.PermInvestigateCaseCreate)
+	if _, err := ws.CaseBridge.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-j1", Title: "Denied", Objective: "Denied",
+	}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatalf("P1-6 live revoked PermInvestigateCaseCreate must fail, got %v", err)
+	}
+	ws.Auth.Grant("alice", "tenant-a", "prod", queue.PermInvestigateCaseCreate)
+	// Live PermSharedExportCreate revocation blocks WorkspaceSharedExportAdapter!
+	ws.Auth.RevokePermission("alice", "tenant-a", "prod", queue.PermSharedExportCreate)
+	if _, err := ws.Export.PrepareExportJob(ctx, alice, queue.CommandExportRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Format: "json", ItemRefs: []string{"Incident:inc-j1"},
+	}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatalf("P1-6 live revoked PermSharedExportCreate must fail WorkspaceSharedExportAdapter, got %v", err)
+	}
+	ws.Auth.Grant("alice", "tenant-a", "prod", queue.PermSharedExportCreate)
+	// Unified revocation: revoking on CommandOwner immediately excludes item in BulkSvc too!
+	ws.CommandOwner.RevokeObject("tenant-a", "prod", string(queue.Task), "tsk-j1")
+	if bPrev, err := ws.BulkSvc.PreviewBulkAction(ctx, alice, queue.BulkUpdatePriority, "p2", []queue.BulkTarget{{Kind: queue.Task, ID: "tsk-j1"}}); err != nil || len(bPrev.Included) != 0 {
+		t.Fatalf("P1-6 CommandOwner.RevokeObject must also block BulkSvc, got %+v err=%v", bPrev, err)
+	}
+	// Seed a real active case so OpenOrLinkCaseFromCommand links it and ListCasesForScope returns it!
+	ws.CaseBridge.SeedCase("tenant-a", "prod", "case-active-2", "investigating")
 	if _, err := ws.CaseBridge.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-j1", ExistingCaseID: "case-active-2",
 	}); err != nil {
 		t.Fatalf("OpenOrLinkCaseFromCommand active-2: %v", err)
+	}
+	// [P2-5] Pipe characters in IDs cannot collide across typed struct keys!
+	ws.CaseBridge.SeedCase("tenant-a", "prod|x", "case-pipe", "investigating")
+	if sum, err := ws.CaseBridge.ReadAuthorizedCaseSummary(ctx, "alice", "tenant-a", "prod", "x|case-pipe"); err != nil || sum != nil {
+		t.Fatalf("P2-5 pipe delimiter key collision detected: %+v err=%v", sum, err)
 	}
 	if ids, err := ws.CaseBridge.ListCasesForScope(ctx, "tenant-a", "prod"); err != nil || len(ids) != 1 || ids[0] != "case-active-2" {
 		t.Fatalf("expected active case-active-2, got %v err=%v", ids, err)

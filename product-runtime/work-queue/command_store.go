@@ -99,9 +99,13 @@ func cmdValidStrictID(v string) bool {
 	return true
 }
 
+func cmdValidBoundedID(v string, maxBytes int) bool {
+	return len(v) <= maxBytes && cmdValidStrictID(v)
+}
+
 func cmdValidFreeText(v string, maxBytes int) bool {
 	tr := strings.TrimSpace(v)
-	if len(tr) == 0 || len(v) > maxBytes || !utf8.ValidString(v) {
+	if len(tr) == 0 || tr == "*" || len(v) > maxBytes || !utf8.ValidString(v) {
 		return false
 	}
 	if cmdHasUnsafeRunes(v) || cmdContainsRawSecret(v) {
@@ -149,25 +153,26 @@ func (m DeploymentMode) IsValid() bool {
 
 type IncidentState string
 
+// Canonical 11 CAP-CMD-106 §14 Incident functional states.
 const (
-	IncidentNew                IncidentState = "new"
-	IncidentTriaging           IncidentState = "triaging"
-	IncidentAssigned           IncidentState = "assigned"
-	IncidentInvestigating      IncidentState = "investigating"
-	IncidentContainmentPending IncidentState = "containment-pending"
-	IncidentMitigating         IncidentState = "mitigating"
-	IncidentMonitoring         IncidentState = "monitoring"
-	IncidentResolved           IncidentState = "resolved"
-	IncidentClosed             IncidentState = "closed"
-	IncidentReopened           IncidentState = "reopened"
-	IncidentDuplicate          IncidentState = "duplicate"
+	IncidentNew             IncidentState = "new"
+	IncidentTriaged         IncidentState = "triaged"
+	IncidentAssigned        IncidentState = "assigned"
+	IncidentInProgress      IncidentState = "in-progress"
+	IncidentBlocked         IncidentState = "blocked"
+	IncidentPendingExternal IncidentState = "pending-external"
+	IncidentPendingDecision IncidentState = "pending-decision"
+	IncidentMonitoring      IncidentState = "monitoring"
+	IncidentResolved        IncidentState = "resolved"
+	IncidentClosed          IncidentState = "closed"
+	IncidentReopened        IncidentState = "reopened"
 )
 
 func (s IncidentState) IsValid() bool {
 	switch s {
-	case IncidentNew, IncidentTriaging, IncidentAssigned, IncidentInvestigating,
-		IncidentContainmentPending, IncidentMitigating, IncidentMonitoring,
-		IncidentResolved, IncidentClosed, IncidentReopened, IncidentDuplicate:
+	case IncidentNew, IncidentTriaged, IncidentAssigned, IncidentInProgress,
+		IncidentBlocked, IncidentPendingExternal, IncidentPendingDecision,
+		IncidentMonitoring, IncidentResolved, IncidentClosed, IncidentReopened:
 		return true
 	default:
 		return false
@@ -176,21 +181,33 @@ func (s IncidentState) IsValid() bool {
 
 type TaskState string
 
+// Canonical 10 CAP-CMD-107 §14 Task functional states.
 const (
-	TaskOpen       TaskState = "open"
-	TaskInProgress TaskState = "in-progress"
-	TaskBlocked    TaskState = "blocked"
-	TaskCompleted  TaskState = "completed"
-	TaskCancelled  TaskState = "cancelled"
+	TaskOpen            TaskState = "open"
+	TaskAssigned        TaskState = "assigned"
+	TaskInProgress      TaskState = "in-progress"
+	TaskBlocked         TaskState = "blocked"
+	TaskPendingExternal TaskState = "pending-external"
+	TaskPendingDecision TaskState = "pending-decision"
+	TaskVerification    TaskState = "verification"
+	TaskDone            TaskState = "done"
+	TaskCancelled       TaskState = "cancelled"
+	TaskReopened        TaskState = "reopened"
 )
 
 func (s TaskState) IsValid() bool {
 	switch s {
-	case TaskOpen, TaskInProgress, TaskBlocked, TaskCompleted, TaskCancelled:
+	case TaskOpen, TaskAssigned, TaskInProgress, TaskBlocked,
+		TaskPendingExternal, TaskPendingDecision, TaskVerification,
+		TaskDone, TaskCancelled, TaskReopened:
 		return true
 	default:
 		return false
 	}
+}
+
+func (s TaskState) IsTerminal() bool {
+	return s == TaskDone || s == TaskCancelled
 }
 
 type EscalationType string
@@ -214,21 +231,50 @@ func (t EscalationType) IsValid() bool {
 
 type EscalationState string
 
+// Canonical 7 CAP-CMD-110 §14 Escalation functional states.
 const (
-	EscalationRequested EscalationState = "requested"
-	EscalationAccepted  EscalationState = "accepted"
-	EscalationDeclined  EscalationState = "declined"
-	EscalationReturned  EscalationState = "returned"
-	EscalationCompleted EscalationState = "completed"
+	EscalationDrafted         EscalationState = "drafted"
+	EscalationSent            EscalationState = "sent"
+	EscalationAccepted        EscalationState = "accepted"
+	EscalationDeclined        EscalationState = "declined"
+	EscalationReturnedForInfo EscalationState = "returned-for-information"
+	EscalationExpired         EscalationState = "expired"
+	EscalationCancelled       EscalationState = "cancelled"
 )
 
 func (s EscalationState) IsValid() bool {
 	switch s {
-	case EscalationRequested, EscalationAccepted, EscalationDeclined, EscalationReturned, EscalationCompleted:
+	case EscalationDrafted, EscalationSent, EscalationAccepted, EscalationDeclined,
+		EscalationReturnedForInfo, EscalationExpired, EscalationCancelled:
 		return true
 	default:
 		return false
 	}
+}
+
+func isValidCanonicalBulkJobState(s string) bool {
+	switch s {
+	case "prepared", "validated", "executing", "partial-success", "completed", "cancelled", "conflicted":
+		return true
+	default:
+		return false
+	}
+}
+
+// checkFreshnessForMutation enforces CAP-CMD-109 fail-closed freshness before unsafe mutations.
+// Malformed metadata, "stale", or "source-unavailable" ALWAYS block with ErrCommandStaleMutation.
+func checkFreshnessForMutation(sf *SourceFreshness, now time.Time) (*FreshnessProjection, error) {
+	if sf == nil {
+		return &FreshnessProjection{State: "unknown", Source: "unreported"}, nil
+	}
+	fp, err := sourceFreshness(sf, now)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid source freshness metadata", ErrCommandStaleMutation)
+	}
+	if fp.State == "stale" || fp.State == "source-unavailable" {
+		return fp, fmt.Errorf("%w: state=%s source=%s", ErrCommandStaleMutation, fp.State, fp.Source)
+	}
+	return fp, nil
 }
 
 // -------------------------------------------------------------------------
@@ -282,7 +328,8 @@ func cmdHasScope(scopes []string, want string) bool {
 }
 
 func cmdValidateCaller(c CommandCallerContext) (DeploymentMode, error) {
-	if !cmdValidStrictID(c.ActorRef) || !cmdValidStrictID(c.TenantRef) || !cmdValidStrictID(c.EnvironmentRef) {
+	// ActorRef <= 120 ensures "command:" + ActorRef stays <= 128 bytes for FactorsOwner validators.
+	if !cmdValidBoundedID(c.ActorRef, 120) || !cmdValidStrictID(c.TenantRef) || !cmdValidStrictID(c.EnvironmentRef) {
 		return "", ErrCommandInvalidInput
 	}
 	if c.CorrelationID != "" && !cmdValidStrictID(c.CorrelationID) {
@@ -535,6 +582,7 @@ type CommandTaskRecord struct {
 	BlockerReason     string               `json:"blocker_reason,omitempty"`
 	Outcome           string               `json:"outcome,omitempty"`
 	CloseReason       string               `json:"close_reason,omitempty"`
+	ReopenReason      string               `json:"reopen_reason,omitempty"`
 	SourceMutated     bool                 `json:"source_mutated"` // Always false (CAP-CMD-107).
 	Revision          uint64               `json:"revision"`
 	CreatedAt         time.Time            `json:"created_at"`
@@ -649,7 +697,7 @@ type BulkJobRecord struct {
 	ActorRef       string              `json:"actor_ref"`
 	Action         string              `json:"action"`
 	Rationale      string              `json:"rationale"`
-	State          string              `json:"state"` // "completed", "partial", "failed"
+	State          string              `json:"state"` // Canonical CAP-CMD-108 §14 states
 	Results        []BulkItemResult    `json:"results"`
 	RetryOfJobID   string              `json:"retry_of_job_id,omitempty"`
 	ExecutedAt     time.Time           `json:"executed_at"`
@@ -662,11 +710,13 @@ type BulkJobRecord struct {
 
 type cmdScopedKey struct {
 	tenant string
+	env    string
 	id     string
 }
 
 type cmdTypedKey struct {
 	tenant string
+	env    string
 	kind   Kind
 	id     string
 }
@@ -742,10 +792,37 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 	if snap.SchemaVersion != 1 {
 		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrCommandStoreInvalid, snap.SchemaVersion)
 	}
+	nowCheck := time.Now().UTC()
 	for _, inc := range snap.Incidents {
-		k := cmdScopedKey{inc.TenantRef, inc.IncidentID}
-		if !cmdValidStrictID(inc.TenantRef) || !cmdValidStrictID(inc.EnvironmentRef) || !cmdValidStrictID(inc.IncidentID) || !inc.State.IsValid() || inc.Revision == 0 {
+		k := cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, inc.IncidentID}
+		if !cmdValidStrictID(inc.TenantRef) || !cmdValidStrictID(inc.EnvironmentRef) || !cmdValidStrictID(inc.IncidentID) ||
+			!inc.State.IsValid() || !inc.DeploymentMode.IsValid() || !cmdValidFreeText(inc.Title, 256) || inc.Revision == 0 {
 			return nil, fmt.Errorf("%w: invalid incident record", ErrCommandStoreInvalid)
+		}
+		if inc.SourceFreshness != nil {
+			if _, fErr := sourceFreshness(inc.SourceFreshness, nowCheck); fErr != nil {
+				return nil, fmt.Errorf("%w: invalid incident source freshness", ErrCommandStoreInvalid)
+			}
+		}
+		for _, p := range inc.Proposals {
+			if p.Effective {
+				return nil, fmt.Errorf("%w: incident proposal invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, fs := range inc.FactorSuggestions {
+			if fs.AutoApplied {
+				return nil, fmt.Errorf("%w: incident factor suggestion invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, sc := range inc.SourceContests {
+			if sc.SourceMutated {
+				return nil, fmt.Errorf("%w: incident source contest invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, ack := range inc.StalenessAcks {
+			if ack.MarkedCurrent {
+				return nil, fmt.Errorf("%w: incident staleness ack invariant violation", ErrCommandStoreInvalid)
+			}
 		}
 		if _, dup := s.incidents[k]; dup {
 			return nil, fmt.Errorf("%w: duplicate incident record", ErrCommandStoreInvalid)
@@ -753,7 +830,7 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 		s.incidents[k] = cloneIncidentRecord(inc)
 	}
 	for _, al := range snap.Alerts {
-		k := cmdScopedKey{al.TenantRef, al.AlertID}
+		k := cmdScopedKey{al.TenantRef, al.EnvironmentRef, al.AlertID}
 		if !cmdValidStrictID(al.TenantRef) || !cmdValidStrictID(al.EnvironmentRef) || !cmdValidStrictID(al.AlertID) || (al.Kind != "alert" && al.Kind != "signal") {
 			return nil, fmt.Errorf("%w: invalid alert record", ErrCommandStoreInvalid)
 		}
@@ -763,9 +840,25 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 		s.alerts[k] = al
 	}
 	for _, tsk := range snap.Tasks {
-		k := cmdScopedKey{tsk.TenantRef, tsk.TaskID}
-		if !cmdValidStrictID(tsk.TenantRef) || !cmdValidStrictID(tsk.EnvironmentRef) || !cmdValidStrictID(tsk.TaskID) || !tsk.State.IsValid() || tsk.Revision == 0 || tsk.SourceMutated {
+		k := cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.TaskID}
+		if !cmdValidStrictID(tsk.TenantRef) || !cmdValidStrictID(tsk.EnvironmentRef) || !cmdValidStrictID(tsk.TaskID) ||
+			!tsk.State.IsValid() || !tsk.DeploymentMode.IsValid() || !cmdValidFreeText(tsk.ExpectedResult, 1000) || tsk.Revision == 0 || tsk.SourceMutated {
 			return nil, fmt.Errorf("%w: invalid task record", ErrCommandStoreInvalid)
+		}
+		if tsk.SourceFreshness != nil {
+			if _, fErr := sourceFreshness(tsk.SourceFreshness, nowCheck); fErr != nil {
+				return nil, fmt.Errorf("%w: invalid task source freshness", ErrCommandStoreInvalid)
+			}
+		}
+		for _, p := range tsk.Proposals {
+			if p.Effective {
+				return nil, fmt.Errorf("%w: task proposal invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, ack := range tsk.StalenessAcks {
+			if ack.MarkedCurrent {
+				return nil, fmt.Errorf("%w: task staleness ack invariant violation", ErrCommandStoreInvalid)
+			}
 		}
 		if _, dup := s.tasks[k]; dup {
 			return nil, fmt.Errorf("%w: duplicate task record", ErrCommandStoreInvalid)
@@ -773,9 +866,15 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 		s.tasks[k] = cloneTaskRecord(tsk)
 	}
 	for _, pol := range snap.SLAPolicies {
-		k := cmdScopedKey{pol.TenantRef, pol.PolicyID}
-		if !cmdValidStrictID(pol.TenantRef) || !cmdValidStrictID(pol.EnvironmentRef) || !cmdValidStrictID(pol.PolicyID) || !pol.DeploymentMode.IsValid() {
+		k := cmdScopedKey{pol.TenantRef, pol.EnvironmentRef, pol.PolicyID}
+		if !cmdValidStrictID(pol.TenantRef) || !cmdValidStrictID(pol.EnvironmentRef) || !cmdValidStrictID(pol.PolicyID) ||
+			!cmdValidBoundedID(pol.Version, 96) || !cmdValidStrictID(pol.PolicySource) || !cmdValidStrictID(pol.CalendarSource) ||
+			!pol.DeploymentMode.IsValid() || pol.TargetSeconds <= 0 || pol.AtRiskThresholdSeconds < 0 ||
+			pol.ApproachingSeconds < pol.AtRiskThresholdSeconds || pol.ApproachingSeconds > pol.TargetSeconds {
 			return nil, fmt.Errorf("%w: invalid sla policy", ErrCommandStoreInvalid)
+		}
+		if _, tzErr := time.LoadLocation(pol.Timezone); pol.Timezone == "" || tzErr != nil {
+			return nil, fmt.Errorf("%w: invalid sla policy timezone", ErrCommandStoreInvalid)
 		}
 		if _, dup := s.slaPolicies[k]; dup {
 			return nil, fmt.Errorf("%w: duplicate sla policy", ErrCommandStoreInvalid)
@@ -783,8 +882,12 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 		s.slaPolicies[k] = pol
 	}
 	for _, co := range snap.CanonicalOwnership {
-		k := cmdTypedKey{co.TenantRef, co.Kind, co.ObjectID}
-		if !cmdValidStrictID(co.TenantRef) || !cmdValidStrictID(co.EnvironmentRef) || !cmdValidStrictID(co.ObjectID) || (co.Kind != Incident && co.Kind != Task) {
+		k := cmdTypedKey{co.TenantRef, co.EnvironmentRef, co.Kind, co.ObjectID}
+		if !cmdValidStrictID(co.TenantRef) || !cmdValidStrictID(co.EnvironmentRef) || !cmdValidStrictID(co.ObjectID) ||
+			(co.Kind != Incident && co.Kind != Task) ||
+			!cmdValidStrictID(co.RegisterSource) || !cmdValidBoundedID(co.RegisterVersion, 96) ||
+			(co.IdentityStatus != "resolved" && co.IdentityStatus != "identity-unresolved" && co.IdentityStatus != "unknown") ||
+			(co.IdentityStatus == "resolved" && !cmdValidStrictID(co.ProductOwner)) {
 			return nil, fmt.Errorf("%w: invalid canonical ownership", ErrCommandStoreInvalid)
 		}
 		if _, dup := s.canonicalOwnership[k]; dup {
@@ -793,9 +896,15 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 		s.canonicalOwnership[k] = co
 	}
 	for _, sv := range snap.SavedViews {
-		k := cmdScopedKey{sv.TenantRef, sv.ViewID}
-		if !cmdValidStrictID(sv.TenantRef) || !cmdValidStrictID(sv.EnvironmentRef) || !cmdValidStrictID(sv.ViewID) || !cmdValidStrictID(sv.Version) || sv.Revision == 0 {
+		k := cmdScopedKey{sv.TenantRef, sv.EnvironmentRef, sv.ViewID}
+		if !cmdValidStrictID(sv.TenantRef) || !cmdValidStrictID(sv.EnvironmentRef) || !cmdValidStrictID(sv.ViewID) ||
+			!cmdValidStrictID(sv.OwnerRef) || !isCanonicalCommandView(sv.BaseView) || !cmdValidStrictID(sv.Version) || sv.Revision == 0 {
 			return nil, fmt.Errorf("%w: invalid saved view", ErrCommandStoreInvalid)
+		}
+		for _, col := range sv.Columns {
+			if col.AccessDecision != "allow" || !cmdValidStrictID(col.Name) || (col.RequiredPerm != "" && !cmdValidStrictID(col.RequiredPerm)) {
+				return nil, fmt.Errorf("%w: invalid saved view column", ErrCommandStoreInvalid)
+			}
 		}
 		if _, dup := s.savedViews[k]; dup {
 			return nil, fmt.Errorf("%w: duplicate saved view", ErrCommandStoreInvalid)
@@ -803,7 +912,7 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 		s.savedViews[k] = cloneCommandSavedView(sv)
 	}
 	for _, esc := range snap.Escalations {
-		k := cmdScopedKey{esc.TenantRef, esc.EscalationID}
+		k := cmdScopedKey{esc.TenantRef, esc.EnvironmentRef, esc.EscalationID}
 		if !cmdValidStrictID(esc.TenantRef) || !cmdValidStrictID(esc.EnvironmentRef) || !cmdValidStrictID(esc.EscalationID) ||
 			!esc.Type.IsValid() || !esc.State.IsValid() || esc.Revision == 0 || esc.LocalDecisionMade || esc.LocalActionExecuted {
 			return nil, fmt.Errorf("%w: invalid escalation record", ErrCommandStoreInvalid)
@@ -814,8 +923,9 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 		s.escalations[k] = cloneEscalationRecord(esc)
 	}
 	for _, bj := range snap.BulkJobs {
-		k := cmdScopedKey{bj.TenantRef, bj.JobID}
-		if !cmdValidStrictID(bj.TenantRef) || !cmdValidStrictID(bj.EnvironmentRef) || !cmdValidStrictID(bj.JobID) {
+		k := cmdScopedKey{bj.TenantRef, bj.EnvironmentRef, bj.JobID}
+		if !cmdValidStrictID(bj.TenantRef) || !cmdValidStrictID(bj.EnvironmentRef) || !cmdValidStrictID(bj.JobID) ||
+			!cmdValidStrictID(bj.PreviewID) || !cmdValidStrictID(bj.ActorRef) || !isValidCanonicalBulkJobState(bj.State) {
 			return nil, fmt.Errorf("%w: invalid bulk job record", ErrCommandStoreInvalid)
 		}
 		if _, dup := s.bulkJobs[k]; dup {
@@ -838,6 +948,9 @@ func (s *FileCommandStore) persistLocked() error {
 		if snap.Incidents[i].TenantRef != snap.Incidents[j].TenantRef {
 			return snap.Incidents[i].TenantRef < snap.Incidents[j].TenantRef
 		}
+		if snap.Incidents[i].EnvironmentRef != snap.Incidents[j].EnvironmentRef {
+			return snap.Incidents[i].EnvironmentRef < snap.Incidents[j].EnvironmentRef
+		}
 		return snap.Incidents[i].IncidentID < snap.Incidents[j].IncidentID
 	})
 	for _, v := range s.alerts {
@@ -846,6 +959,9 @@ func (s *FileCommandStore) persistLocked() error {
 	sort.Slice(snap.Alerts, func(i, j int) bool {
 		if snap.Alerts[i].TenantRef != snap.Alerts[j].TenantRef {
 			return snap.Alerts[i].TenantRef < snap.Alerts[j].TenantRef
+		}
+		if snap.Alerts[i].EnvironmentRef != snap.Alerts[j].EnvironmentRef {
+			return snap.Alerts[i].EnvironmentRef < snap.Alerts[j].EnvironmentRef
 		}
 		return snap.Alerts[i].AlertID < snap.Alerts[j].AlertID
 	})
@@ -856,6 +972,9 @@ func (s *FileCommandStore) persistLocked() error {
 		if snap.Tasks[i].TenantRef != snap.Tasks[j].TenantRef {
 			return snap.Tasks[i].TenantRef < snap.Tasks[j].TenantRef
 		}
+		if snap.Tasks[i].EnvironmentRef != snap.Tasks[j].EnvironmentRef {
+			return snap.Tasks[i].EnvironmentRef < snap.Tasks[j].EnvironmentRef
+		}
 		return snap.Tasks[i].TaskID < snap.Tasks[j].TaskID
 	})
 	for _, v := range s.slaPolicies {
@@ -865,6 +984,9 @@ func (s *FileCommandStore) persistLocked() error {
 		if snap.SLAPolicies[i].TenantRef != snap.SLAPolicies[j].TenantRef {
 			return snap.SLAPolicies[i].TenantRef < snap.SLAPolicies[j].TenantRef
 		}
+		if snap.SLAPolicies[i].EnvironmentRef != snap.SLAPolicies[j].EnvironmentRef {
+			return snap.SLAPolicies[i].EnvironmentRef < snap.SLAPolicies[j].EnvironmentRef
+		}
 		return snap.SLAPolicies[i].PolicyID < snap.SLAPolicies[j].PolicyID
 	})
 	for _, v := range s.canonicalOwnership {
@@ -873,6 +995,9 @@ func (s *FileCommandStore) persistLocked() error {
 	sort.Slice(snap.CanonicalOwnership, func(i, j int) bool {
 		if snap.CanonicalOwnership[i].TenantRef != snap.CanonicalOwnership[j].TenantRef {
 			return snap.CanonicalOwnership[i].TenantRef < snap.CanonicalOwnership[j].TenantRef
+		}
+		if snap.CanonicalOwnership[i].EnvironmentRef != snap.CanonicalOwnership[j].EnvironmentRef {
+			return snap.CanonicalOwnership[i].EnvironmentRef < snap.CanonicalOwnership[j].EnvironmentRef
 		}
 		if snap.CanonicalOwnership[i].Kind != snap.CanonicalOwnership[j].Kind {
 			return snap.CanonicalOwnership[i].Kind < snap.CanonicalOwnership[j].Kind
@@ -886,6 +1011,9 @@ func (s *FileCommandStore) persistLocked() error {
 		if snap.SavedViews[i].TenantRef != snap.SavedViews[j].TenantRef {
 			return snap.SavedViews[i].TenantRef < snap.SavedViews[j].TenantRef
 		}
+		if snap.SavedViews[i].EnvironmentRef != snap.SavedViews[j].EnvironmentRef {
+			return snap.SavedViews[i].EnvironmentRef < snap.SavedViews[j].EnvironmentRef
+		}
 		return snap.SavedViews[i].ViewID < snap.SavedViews[j].ViewID
 	})
 	for _, v := range s.escalations {
@@ -894,6 +1022,9 @@ func (s *FileCommandStore) persistLocked() error {
 	sort.Slice(snap.Escalations, func(i, j int) bool {
 		if snap.Escalations[i].TenantRef != snap.Escalations[j].TenantRef {
 			return snap.Escalations[i].TenantRef < snap.Escalations[j].TenantRef
+		}
+		if snap.Escalations[i].EnvironmentRef != snap.Escalations[j].EnvironmentRef {
+			return snap.Escalations[i].EnvironmentRef < snap.Escalations[j].EnvironmentRef
 		}
 		return snap.Escalations[i].EscalationID < snap.Escalations[j].EscalationID
 	})
@@ -904,6 +1035,9 @@ func (s *FileCommandStore) persistLocked() error {
 		if snap.BulkJobs[i].TenantRef != snap.BulkJobs[j].TenantRef {
 			return snap.BulkJobs[i].TenantRef < snap.BulkJobs[j].TenantRef
 		}
+		if snap.BulkJobs[i].EnvironmentRef != snap.BulkJobs[j].EnvironmentRef {
+			return snap.BulkJobs[i].EnvironmentRef < snap.BulkJobs[j].EnvironmentRef
+		}
 		return snap.BulkJobs[i].JobID < snap.BulkJobs[j].JobID
 	})
 	return cmdWriteBoundedRegularSnapshot(s.path, ".cmdr-command-*.tmp", snap, maxCommandStoreBytes)
@@ -912,8 +1046,8 @@ func (s *FileCommandStore) persistLocked() error {
 func (s *FileCommandStore) GetIncident(tenantRef, envRef, incidentID string) (CommandIncidentRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.incidents[cmdScopedKey{tenantRef, incidentID}]
-	if !ok || rec.EnvironmentRef != envRef {
+	rec, ok := s.incidents[cmdScopedKey{tenantRef, envRef, incidentID}]
+	if !ok {
 		return CommandIncidentRecord{}, false
 	}
 	return cloneIncidentRecord(rec), true
@@ -935,8 +1069,8 @@ func (s *FileCommandStore) ListIncidents(tenantRef, envRef string) []CommandInci
 func (s *FileCommandStore) GetTask(tenantRef, envRef, taskID string) (CommandTaskRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.tasks[cmdScopedKey{tenantRef, taskID}]
-	if !ok || rec.EnvironmentRef != envRef {
+	rec, ok := s.tasks[cmdScopedKey{tenantRef, envRef, taskID}]
+	if !ok {
 		return CommandTaskRecord{}, false
 	}
 	return cloneTaskRecord(rec), true
@@ -958,8 +1092,8 @@ func (s *FileCommandStore) ListTasks(tenantRef, envRef string) []CommandTaskReco
 func (s *FileCommandStore) GetAlert(tenantRef, envRef, alertID string) (CommandAlertRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.alerts[cmdScopedKey{tenantRef, alertID}]
-	if !ok || rec.EnvironmentRef != envRef {
+	rec, ok := s.alerts[cmdScopedKey{tenantRef, envRef, alertID}]
+	if !ok {
 		return CommandAlertRecord{}, false
 	}
 	return rec, true
@@ -968,8 +1102,8 @@ func (s *FileCommandStore) GetAlert(tenantRef, envRef, alertID string) (CommandA
 func (s *FileCommandStore) GetEscalation(tenantRef, envRef, escID string) (EscalationRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.escalations[cmdScopedKey{tenantRef, escID}]
-	if !ok || rec.EnvironmentRef != envRef {
+	rec, ok := s.escalations[cmdScopedKey{tenantRef, envRef, escID}]
+	if !ok {
 		return EscalationRecord{}, false
 	}
 	return cloneEscalationRecord(rec), true
@@ -978,8 +1112,8 @@ func (s *FileCommandStore) GetEscalation(tenantRef, envRef, escID string) (Escal
 func (s *FileCommandStore) GetSavedView(tenantRef, envRef, viewID string) (CommandSavedViewRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.savedViews[cmdScopedKey{tenantRef, viewID}]
-	if !ok || rec.EnvironmentRef != envRef {
+	rec, ok := s.savedViews[cmdScopedKey{tenantRef, envRef, viewID}]
+	if !ok {
 		return CommandSavedViewRecord{}, false
 	}
 	return cloneCommandSavedView(rec), true
@@ -988,8 +1122,8 @@ func (s *FileCommandStore) GetSavedView(tenantRef, envRef, viewID string) (Comma
 func (s *FileCommandStore) GetBulkJob(tenantRef, envRef, jobID string) (BulkJobRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.bulkJobs[cmdScopedKey{tenantRef, jobID}]
-	if !ok || rec.EnvironmentRef != envRef {
+	rec, ok := s.bulkJobs[cmdScopedKey{tenantRef, envRef, jobID}]
+	if !ok {
 		return BulkJobRecord{}, false
 	}
 	return cloneBulkJobRecord(rec), true

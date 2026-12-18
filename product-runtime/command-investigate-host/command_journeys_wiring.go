@@ -47,24 +47,43 @@ func (a timelineCommandPolicyAdapter) CheckClass2Authority(ctx context.Context, 
 	return a.base.CheckClass2Authority(ctx, queue.CommandClass2PolicyRequest{})
 }
 
+type wsPrincipalScopeKey struct {
+	principal string
+	tenant    string
+	env       string
+}
+
+type wsObjectKey struct {
+	tenant string
+	env    string
+	kind   queue.Kind
+	id     string
+}
+
+type wsScopedIDKey struct {
+	tenant string
+	env    string
+	id     string
+}
+
 // WorkspaceCommandAuthorizer provides live revocable per-principal permission and per-object read checks.
 type WorkspaceCommandAuthorizer struct {
 	mu     sync.RWMutex
-	perms  map[string]map[string]bool // principal|tenant|env -> perm -> bool
-	denied map[string]bool            // tenant|env|kind|id -> true
+	perms  map[wsPrincipalScopeKey]map[string]bool
+	denied map[wsObjectKey]bool
 }
 
 func NewWorkspaceCommandAuthorizer() *WorkspaceCommandAuthorizer {
 	return &WorkspaceCommandAuthorizer{
-		perms:  make(map[string]map[string]bool),
-		denied: make(map[string]bool),
+		perms:  make(map[wsPrincipalScopeKey]map[string]bool),
+		denied: make(map[wsObjectKey]bool),
 	}
 }
 
 func (a *WorkspaceCommandAuthorizer) Grant(principal, tenant, env string, perms ...string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	k := principal + "|" + tenant + "|" + env
+	k := wsPrincipalScopeKey{principal: principal, tenant: tenant, env: env}
 	if a.perms[k] == nil {
 		a.perms[k] = make(map[string]bool)
 	}
@@ -76,7 +95,7 @@ func (a *WorkspaceCommandAuthorizer) Grant(principal, tenant, env string, perms 
 func (a *WorkspaceCommandAuthorizer) RevokePermission(principal, tenant, env, perm string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	k := principal + "|" + tenant + "|" + env
+	k := wsPrincipalScopeKey{principal: principal, tenant: tenant, env: env}
 	if a.perms[k] != nil {
 		delete(a.perms[k], perm)
 	}
@@ -84,33 +103,39 @@ func (a *WorkspaceCommandAuthorizer) RevokePermission(principal, tenant, env, pe
 
 func (a *WorkspaceCommandAuthorizer) RevokeObject(tenant, env string, kind queue.Kind, id string) {
 	a.mu.Lock()
-	a.denied[tenant+"|"+env+"|"+string(kind)+"|"+id] = true
+	a.denied[wsObjectKey{tenant: tenant, env: env, kind: kind, id: id}] = true
 	a.mu.Unlock()
 }
 
 func (a *WorkspaceCommandAuthorizer) RestoreObject(tenant, env string, kind queue.Kind, id string) {
 	a.mu.Lock()
-	delete(a.denied, tenant+"|"+env+"|"+string(kind)+"|"+id)
+	delete(a.denied, wsObjectKey{tenant: tenant, env: env, kind: kind, id: id})
 	a.mu.Unlock()
 }
 
-func (a *WorkspaceCommandAuthorizer) HasPermission(_ context.Context, principal, tenant, env, perm string) (bool, error) {
+func (a *WorkspaceCommandAuthorizer) HasPermission(ctx context.Context, principal, tenant, env, perm string) (bool, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return false, errors.New("context cancelled")
+	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.perms[principal+"|"+tenant+"|"+env][perm], nil
+	return a.perms[wsPrincipalScopeKey{principal: principal, tenant: tenant, env: env}][perm], nil
 }
 
-func (a *WorkspaceCommandAuthorizer) CanReadObject(_ context.Context, principal, tenant, env string, kind queue.Kind, id string) (bool, error) {
+func (a *WorkspaceCommandAuthorizer) CanReadObject(ctx context.Context, principal, tenant, env string, kind queue.Kind, id string) (bool, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return false, errors.New("context cancelled")
+	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.denied[tenant+"|"+env+"|"+string(kind)+"|"+id] {
+	if a.denied[wsObjectKey{tenant: tenant, env: env, kind: kind, id: id}] {
 		return false, nil
 	}
 	want := queue.PermIncidentRead
 	if kind == queue.Task {
 		want = queue.PermCommandRead
 	}
-	return a.perms[principal+"|"+tenant+"|"+env][want], nil
+	return a.perms[wsPrincipalScopeKey{principal: principal, tenant: tenant, env: env}][want], nil
 }
 
 // WorkspaceInvestigateCaseBridge bridges Command Incident->Case handoffs and Investigate Case Timeline authorization
@@ -118,7 +143,7 @@ func (a *WorkspaceCommandAuthorizer) CanReadObject(_ context.Context, principal,
 type WorkspaceInvestigateCaseBridge struct {
 	auth  *WorkspaceCommandAuthorizer
 	mu    sync.RWMutex
-	cases map[string]bridgedCase // tenant|env|caseID -> bridgedCase
+	cases map[wsScopedIDKey]bridgedCase
 	seq   int
 }
 
@@ -131,13 +156,21 @@ type bridgedCase struct {
 }
 
 func NewWorkspaceInvestigateCaseBridge(auth *WorkspaceCommandAuthorizer) *WorkspaceInvestigateCaseBridge {
-	return &WorkspaceInvestigateCaseBridge{auth: auth, cases: make(map[string]bridgedCase)}
+	return &WorkspaceInvestigateCaseBridge{auth: auth, cases: make(map[wsScopedIDKey]bridgedCase)}
+}
+
+func (b *WorkspaceInvestigateCaseBridge) SeedCase(tenant, env, caseID, status string) {
+	b.mu.Lock()
+	b.cases[wsScopedIDKey{tenant: tenant, env: env, id: caseID}] = bridgedCase{
+		CaseID: caseID, Tenant: tenant, Environment: env, Status: status,
+	}
+	b.mu.Unlock()
 }
 
 func (b *WorkspaceInvestigateCaseBridge) RevokeCase(tenant, env, caseID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	k := tenant + "|" + env + "|" + caseID
+	k := wsScopedIDKey{tenant: tenant, env: env, id: caseID}
 	if c, ok := b.cases[k]; ok {
 		c.Revoked = true
 		b.cases[k] = c
@@ -150,7 +183,7 @@ func (b *WorkspaceInvestigateCaseBridge) ReadAuthorizedCaseSummary(ctx context.C
 		return nil, err
 	}
 	b.mu.RLock()
-	c, ok := b.cases[tenant+"|"+env+"|"+caseID]
+	c, ok := b.cases[wsScopedIDKey{tenant: tenant, env: env, id: caseID}]
 	b.mu.RUnlock()
 	if !ok || c.Revoked {
 		return nil, nil
@@ -164,6 +197,17 @@ func (b *WorkspaceInvestigateCaseBridge) ReadAuthorizedCaseSummary(ctx context.C
 }
 
 func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandCaseHandoffRequest) (queue.CommandCaseHandoffResult, error) {
+	if ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
+		return queue.CommandCaseHandoffResult{}, queue.ErrCommandUnauthorized
+	}
+	wantPerm := queue.PermInvestigateCaseCreate
+	if req.ExistingCaseID != "" {
+		wantPerm = queue.PermInvestigateCaseRead
+	}
+	hasPerm, err := b.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, wantPerm)
+	if err != nil || !hasPerm {
+		return queue.CommandCaseHandoffResult{}, queue.ErrCommandUnauthorized
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	cid := req.ExistingCaseID
@@ -172,10 +216,14 @@ func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.C
 		b.seq++
 		cid = fmt.Sprintf("case-cmd-%d", b.seq)
 		created = true
-	}
-	k := req.TenantRef + "|" + req.EnvironmentRef + "|" + cid
-	if _, exists := b.cases[k]; !exists {
+		k := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: cid}
 		b.cases[k] = bridgedCase{CaseID: cid, Tenant: req.TenantRef, Environment: req.EnvironmentRef, Status: "investigating"}
+	} else {
+		k := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: cid}
+		existing, exists := b.cases[k]
+		if !exists || existing.Revoked {
+			return queue.CommandCaseHandoffResult{}, queue.ErrCommandNotFound
+		}
 	}
 	return queue.CommandCaseHandoffResult{CaseID: cid, CaseOwner: "Investigate", CreatedNew: created, IncidentMutated: false}, nil
 }
@@ -200,7 +248,7 @@ func (b *WorkspaceInvestigateCaseBridge) AuthorizeCaseRead(ctx context.Context, 
 		return "deny", err
 	}
 	b.mu.RLock()
-	c, ok := b.cases[principal.TenantRef+"|"+principal.EnvironmentRef+"|"+caseID]
+	c, ok := b.cases[wsScopedIDKey{tenant: principal.TenantRef, env: principal.EnvironmentRef, id: caseID}]
 	b.mu.RUnlock()
 	if !ok || c.Revoked {
 		return "deny", nil
@@ -220,7 +268,7 @@ func (s *WorkspaceTimelineSourceBridge) ResolveSourceIdentity(_ context.Context,
 	}
 	if s.cases != nil {
 		s.cases.mu.RLock()
-		c, ok := s.cases.cases[tenantRef+"|"+envRef+"|"+caseID]
+		c, ok := s.cases.cases[wsScopedIDKey{tenant: tenantRef, env: envRef, id: caseID}]
 		s.cases.mu.RUnlock()
 		if !ok || c.Revoked {
 			return timeline.SourceOwnerIdentity{}, errors.New("case not found or revoked")
@@ -248,22 +296,25 @@ func (s *WorkspaceTimelineSourceBridge) AuthorizeSourceRead(ctx context.Context,
 type GovernBoundaryAdapter struct {
 	auth    *WorkspaceCommandAuthorizer
 	mu      sync.RWMutex
-	results map[string]queue.AuthorizedGovernResult // tenant|env|resultID
+	results map[wsScopedIDKey]queue.AuthorizedGovernResult
 	reqs    []queue.CommandActionRequestInput
 	seq     int
 }
 
 func NewGovernBoundaryAdapter(auth *WorkspaceCommandAuthorizer) *GovernBoundaryAdapter {
-	return &GovernBoundaryAdapter{auth: auth, results: make(map[string]queue.AuthorizedGovernResult)}
+	return &GovernBoundaryAdapter{auth: auth, results: make(map[wsScopedIDKey]queue.AuthorizedGovernResult)}
 }
 
 func (g *GovernBoundaryAdapter) RegisterResult(res queue.AuthorizedGovernResult) {
 	g.mu.Lock()
-	g.results[res.Tenant+"|"+res.Environment+"|"+res.ID] = res
+	g.results[wsScopedIDKey{tenant: res.Tenant, env: res.Environment, id: res.ID}] = res
 	g.mu.Unlock()
 }
 
 func (g *GovernBoundaryAdapter) SubmitActionRequest(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandActionRequestInput) (queue.GovernActionRequestReceipt, error) {
+	if ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
+		return queue.GovernActionRequestReceipt{}, queue.ErrCommandUnauthorized
+	}
 	hasPerm, err := g.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, queue.PermGovernActionRequestCreate)
 	if err != nil || !hasPerm {
 		return queue.GovernActionRequestReceipt{}, queue.ErrCommandUnauthorized
@@ -288,7 +339,7 @@ func (g *GovernBoundaryAdapter) ReadAuthorizedGovernResult(ctx context.Context, 
 		return nil, err
 	}
 	g.mu.RLock()
-	res, ok := g.results[tenant+"|"+env+"|"+resultID]
+	res, ok := g.results[wsScopedIDKey{tenant: tenant, env: env, id: resultID}]
 	g.mu.RUnlock()
 	if !ok {
 		return nil, nil
@@ -299,11 +350,21 @@ func (g *GovernBoundaryAdapter) ReadAuthorizedGovernResult(ctx context.Context, 
 
 // WorkspaceSharedExportAdapter delegates Command bulk exports to Shared Capabilities.
 type WorkspaceSharedExportAdapter struct {
-	mu  sync.Mutex
-	seq int
+	auth *WorkspaceCommandAuthorizer
+	mu   sync.Mutex
+	seq  int
 }
 
-func (e *WorkspaceSharedExportAdapter) PrepareExportJob(_ context.Context, _ queue.CommandCallerContext, req queue.CommandExportRequest) (queue.CommandExportReceipt, error) {
+func (e *WorkspaceSharedExportAdapter) PrepareExportJob(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandExportRequest) (queue.CommandExportReceipt, error) {
+	if ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
+		return queue.CommandExportReceipt{}, queue.ErrCommandUnauthorized
+	}
+	if e.auth != nil {
+		hasPerm, err := e.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, queue.PermSharedExportCreate)
+		if err != nil || !hasPerm {
+			return queue.CommandExportReceipt{}, queue.ErrCommandUnauthorized
+		}
+	}
 	e.mu.Lock()
 	e.seq++
 	id := fmt.Sprintf("shared-exp-%d", e.seq)
@@ -354,7 +415,7 @@ func NewCommandInvestigateWorkspace(dir string) (*CommandInvestigateWorkspace, e
 	auth := NewWorkspaceCommandAuthorizer()
 	caseBridge := NewWorkspaceInvestigateCaseBridge(auth)
 	gov := NewGovernBoundaryAdapter(auth)
-	exp := &WorkspaceSharedExportAdapter{}
+	exp := &WorkspaceSharedExportAdapter{auth: auth}
 
 	cmdOwner, err := queue.NewCanonicalCommandOwner(cmdStore, auth, caseBridge)
 	if err != nil {
@@ -367,7 +428,8 @@ func NewCommandInvestigateWorkspace(dir string) (*CommandInvestigateWorkspace, e
 	slaSvc, _ := queue.NewSLAService(cmdStore, pol)
 	incSvc, _ := queue.NewIncidentService(cmdStore, pol, caseBridge, gov)
 	tskSvc, _ := queue.NewTaskService(cmdStore, pol)
-	bulkSvc, _ := queue.NewBulkService(cmdStore, auth, pol, exp)
+	// Pass cmdOwner as CommandAccessAuthorizer so CommandOwner.RevokeObject and Auth.RevokeObject share one live revocation view.
+	bulkSvc, _ := queue.NewBulkService(cmdStore, cmdOwner, pol, exp)
 	escSvc, _ := queue.NewEscalationService(cmdStore, pol, caseBridge, gov)
 
 	srcBridge := &WorkspaceTimelineSourceBridge{auth: auth, cases: caseBridge}

@@ -128,10 +128,10 @@ func (s *IncidentService) IngestAlertOrSignal(ctx context.Context, caller Comman
 		id = newCommandID("alrt")
 	}
 	if !cmdValidStrictID(id) || (req.Kind != "alert" && req.Kind != "signal") ||
-		!cmdValidStrictID(req.DedupKey) || !cmdValidStrictID(req.Severity) ||
-		(req.Confidence != "" && !cmdValidStrictID(req.Confidence)) ||
-		!cmdValidStrictID(req.Status) || !cmdValidOptionalText(req.Disposition, 256) ||
-		!cmdValidStrictID(req.SourceRef) || !cmdValidStrictID(req.SourceVersion) || req.ObservedAt.IsZero() {
+		!cmdValidStrictID(req.DedupKey) || !cmdValidBoundedID(req.Severity, 64) ||
+		(req.Confidence != "" && !cmdValidBoundedID(req.Confidence, 96)) ||
+		!cmdValidBoundedID(req.Status, 64) || !cmdValidOptionalText(req.Disposition, 256) ||
+		!cmdValidStrictID(req.SourceRef) || !cmdValidBoundedID(req.SourceVersion, 80) || req.ObservedAt.IsZero() {
 		return CommandAlertRecord{}, ErrCommandInvalidInput
 	}
 	perm := PermAlertManage
@@ -157,7 +157,7 @@ func (s *IncidentService) IngestAlertOrSignal(ctx context.Context, caller Comman
 		ObservedAt:     req.ObservedAt.UTC(),
 		IngestedAt:     now,
 	}
-	k := cmdScopedKey{caller.TenantRef, id}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	if _, exists := s.store.alerts[k]; exists {
@@ -200,14 +200,18 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 	if err != nil {
 		return CreateIncidentResult{}, err
 	}
+	id := req.IncidentID
+	if id == "" {
+		id = newCommandID("inc")
+	}
 	if !cmdValidFreeText(req.Title, 256) || !cmdValidOptionalText(req.BusinessImpact, 512) ||
 		!cmdValidOptionalText(req.NextAction, 256) || !cmdValidOptionalText(req.Rationale, 500) ||
-		(req.IncidentID != "" && !cmdValidStrictID(req.IncidentID)) ||
+		!cmdValidStrictID(id) ||
 		(req.DedupKey != "" && !cmdValidStrictID(req.DedupKey)) ||
-		(req.Priority != "" && !cmdValidStrictID(req.Priority)) ||
-		(req.Urgency != "" && !cmdValidStrictID(req.Urgency)) ||
-		(req.Impact != "" && !cmdValidStrictID(req.Impact)) ||
-		!cmdValidStrictID(req.SourceRef) || !cmdValidStrictID(req.SourceVersion) {
+		(req.Priority != "" && !cmdValidBoundedID(req.Priority, 64)) ||
+		(req.Urgency != "" && !cmdValidBoundedID(req.Urgency, 96)) ||
+		(req.Impact != "" && !cmdValidBoundedID(req.Impact, 96)) ||
+		!cmdValidStrictID(req.SourceRef) || !cmdValidBoundedID(req.SourceVersion, 80) {
 		return CreateIncidentResult{}, ErrCommandInvalidInput
 	}
 	if req.NextActionDueAt != "" && (req.NextAction == "" || !cmdValidRFC3339(req.NextActionDueAt)) {
@@ -223,7 +227,10 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 			return CreateIncidentResult{}, ErrCommandInvalidInput
 		}
 	}
-	if err := authorizeCommandMutation(ctx, s.policy, caller, PermIncidentManage, "CAP-CMD-106", "incident.create", req.IncidentID); err != nil {
+	if len(req.AlertIDs) > 0 && !cmdHasPerm(caller.Permissions, PermAlertRead) && !cmdHasPerm(caller.Permissions, PermSignalRead) {
+		return CreateIncidentResult{}, ErrCommandUnauthorized
+	}
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermIncidentManage, "CAP-CMD-106", "incident.create", id); err != nil {
 		return CreateIncidentResult{}, err
 	}
 	now := s.now()
@@ -231,14 +238,18 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 
-	// Verify every referenced Alert exists in the same tenant and environment and extract source Severity/Confidence.
+	// Verify every referenced Alert/Signal exists in the same tenant/environment and caller holds matching read permission.
 	var srcSev, srcConf *Dimension
 	alertIDs := make([]string, 0, len(req.AlertIDs))
 	seenAl := make(map[string]bool, len(req.AlertIDs))
 	for _, aid := range req.AlertIDs {
-		al, ok := s.store.alerts[cmdScopedKey{caller.TenantRef, aid}]
-		if !ok || al.EnvironmentRef != caller.EnvironmentRef {
+		al, ok := s.store.alerts[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, aid}]
+		if !ok {
 			return CreateIncidentResult{}, ErrCommandNotFound
+		}
+		if (al.Kind == "alert" && !cmdHasPerm(caller.Permissions, PermAlertRead)) ||
+			(al.Kind == "signal" && !cmdHasPerm(caller.Permissions, PermSignalRead)) {
+			return CreateIncidentResult{}, ErrCommandUnauthorized
 		}
 		if !seenAl[aid] {
 			seenAl[aid] = true
@@ -253,46 +264,54 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 	}
 	sort.Strings(alertIDs)
 
-	// Deterministic deduplication on non-empty DedupKey among active (non-closed, non-duplicate) Incidents.
+	// Deterministic deduplication on non-empty DedupKey among active (non-closed) Incidents ordered by (CreatedAt, IncidentID).
 	if req.DedupKey != "" {
-		for k, existing := range s.store.incidents {
+		var matches []CommandIncidentRecord
+		for _, existing := range s.store.incidents {
 			if existing.TenantRef == caller.TenantRef && existing.EnvironmentRef == caller.EnvironmentRef &&
-				existing.DedupKey == req.DedupKey && existing.State != IncidentClosed && existing.State != IncidentDuplicate {
-				upd := cloneIncidentRecord(existing)
-				existingSet := make(map[string]bool, len(upd.AlertIDs))
-				for _, a := range upd.AlertIDs {
+				existing.DedupKey == req.DedupKey && existing.State != IncidentClosed {
+				matches = append(matches, existing)
+			}
+		}
+		if len(matches) > 0 {
+			sort.Slice(matches, func(i, j int) bool {
+				if !matches[i].CreatedAt.Equal(matches[j].CreatedAt) {
+					return matches[i].CreatedAt.Before(matches[j].CreatedAt)
+				}
+				return matches[i].IncidentID < matches[j].IncidentID
+			})
+			existing := matches[0]
+			dk := cmdScopedKey{existing.TenantRef, existing.EnvironmentRef, existing.IncidentID}
+			upd := cloneIncidentRecord(existing)
+			existingSet := make(map[string]bool, len(upd.AlertIDs))
+			for _, a := range upd.AlertIDs {
+				existingSet[a] = true
+			}
+			for _, a := range alertIDs {
+				if !existingSet[a] {
+					upd.AlertIDs = append(upd.AlertIDs, a)
 					existingSet[a] = true
 				}
-				for _, a := range alertIDs {
-					if !existingSet[a] {
-						upd.AlertIDs = append(upd.AlertIDs, a)
-						existingSet[a] = true
-					}
-				}
-				sort.Strings(upd.AlertIDs)
-				upd.Revision++
-				upd.UpdatedAt = now
-				upd.AuditTrail = append(upd.AuditTrail, CommandAuditEntry{
-					AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
-					Action: "incident.deduplicate-attach-alerts", Capability: "CAP-CMD-106",
-					TargetKind: "incident", TargetID: upd.IncidentID,
-					Rationale: strings.TrimSpace(req.Rationale), CorrelationID: caller.CorrelationID,
-				})
-				s.store.incidents[k] = cloneIncidentRecord(upd)
-				if err := s.store.persistLocked(); err != nil {
-					s.store.incidents[k] = existing
-					return CreateIncidentResult{}, err
-				}
-				return CreateIncidentResult{Incident: cloneIncidentRecord(upd), Deduplicated: true}, nil
 			}
+			sort.Strings(upd.AlertIDs)
+			upd.Revision++
+			upd.UpdatedAt = now
+			upd.AuditTrail = append(upd.AuditTrail, CommandAuditEntry{
+				AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+				Action: "incident.deduplicate-attach-alerts", Capability: "CAP-CMD-106",
+				TargetKind: "incident", TargetID: upd.IncidentID,
+				Rationale: strings.TrimSpace(req.Rationale), CorrelationID: caller.CorrelationID,
+			})
+			s.store.incidents[dk] = cloneIncidentRecord(upd)
+			if err := s.store.persistLocked(); err != nil {
+				s.store.incidents[dk] = existing
+				return CreateIncidentResult{}, err
+			}
+			return CreateIncidentResult{Incident: cloneIncidentRecord(upd), Deduplicated: true}, nil
 		}
 	}
 
-	id := req.IncidentID
-	if id == "" {
-		id = newCommandID("inc")
-	}
-	k := cmdScopedKey{caller.TenantRef, id}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
 	if _, exists := s.store.incidents[k]; exists {
 		return CreateIncidentResult{}, ErrCommandConflict
 	}
@@ -352,8 +371,7 @@ type TransitionIncidentRequest struct {
 func (s *IncidentService) TransitionIncident(ctx context.Context, caller CommandCallerContext, req TransitionIncidentRequest) (CommandIncidentRecord, error) {
 	if !cmdValidStrictID(req.IncidentID) || !req.TargetState.IsValid() || !cmdValidFreeText(req.Rationale, 500) ||
 		!cmdValidOptionalText(req.NextAction, 256) ||
-		(req.DuplicateOfID != "" && !cmdValidStrictID(req.DuplicateOfID)) ||
-		(req.TargetState == IncidentDuplicate && !cmdValidStrictID(req.DuplicateOfID)) {
+		(req.DuplicateOfID != "" && (!cmdValidStrictID(req.DuplicateOfID) || req.TargetState != IncidentClosed)) {
 		return CommandIncidentRecord{}, ErrCommandInvalidInput
 	}
 	if req.NextActionDueAt != "" && (req.NextAction == "" || !cmdValidRFC3339(req.NextActionDueAt)) {
@@ -362,30 +380,33 @@ func (s *IncidentService) TransitionIncident(ctx context.Context, caller Command
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermIncidentManage, "CAP-CMD-106", "incident.transition:"+string(req.TargetState), req.IncidentID); err != nil {
 		return CommandIncidentRecord{}, err
 	}
-	k := cmdScopedKey{caller.TenantRef, req.IncidentID}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.IncidentID}
 	now := s.now()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	orig, ok := s.store.incidents[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok {
 		return CommandIncidentRecord{}, ErrCommandNotFound
 	}
 	if req.ExpectedRevision != 0 && orig.Revision != req.ExpectedRevision {
 		return CommandIncidentRecord{}, ErrCommandConflict
 	}
-	if (orig.State == IncidentClosed || orig.State == IncidentDuplicate) && req.TargetState != IncidentReopened {
-		return CommandIncidentRecord{}, fmt.Errorf("%w: closed/duplicate Incident must transition to reopened first", ErrCommandInvariant)
+	if orig.State == IncidentClosed && req.TargetState != IncidentReopened {
+		return CommandIncidentRecord{}, fmt.Errorf("%w: closed Incident must transition to reopened first", ErrCommandInvariant)
 	}
-	if req.TargetState == IncidentReopened && orig.State != IncidentClosed && orig.State != IncidentDuplicate && orig.State != IncidentResolved {
-		return CommandIncidentRecord{}, fmt.Errorf("%w: only closed/resolved/duplicate Incident can reopen", ErrCommandInvariant)
+	if req.TargetState == IncidentReopened && orig.State != IncidentClosed && orig.State != IncidentResolved {
+		return CommandIncidentRecord{}, fmt.Errorf("%w: only closed/resolved Incident can reopen", ErrCommandInvariant)
 	}
-	if req.TargetState == IncidentDuplicate {
+	if req.DuplicateOfID != "" {
 		if req.DuplicateOfID == req.IncidentID {
 			return CommandIncidentRecord{}, ErrCommandInvalidInput
 		}
-		dupTarget, dupOK := s.store.incidents[cmdScopedKey{caller.TenantRef, req.DuplicateOfID}]
-		if !dupOK || dupTarget.EnvironmentRef != caller.EnvironmentRef {
+		dupTarget, dupOK := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.DuplicateOfID}]
+		if !dupOK {
 			return CommandIncidentRecord{}, ErrCommandNotFound
+		}
+		if dupTarget.DuplicateOfID != "" {
+			return CommandIncidentRecord{}, fmt.Errorf("%w: cannot mark duplicate of an already-duplicate incident", ErrCommandInvariant)
 		}
 	}
 	upd := cloneIncidentRecord(orig)
@@ -393,11 +414,12 @@ func (s *IncidentService) TransitionIncident(ctx context.Context, caller Command
 	upd.State = req.TargetState
 	if req.TargetState == IncidentClosed {
 		upd.CloseReason = strings.TrimSpace(req.Rationale)
+		if req.DuplicateOfID != "" {
+			upd.DuplicateOfID = req.DuplicateOfID
+		}
 	} else if req.TargetState == IncidentReopened {
 		upd.ReopenReason = strings.TrimSpace(req.Rationale)
 		upd.DuplicateOfID = ""
-	} else if req.TargetState == IncidentDuplicate {
-		upd.DuplicateOfID = req.DuplicateOfID
 	}
 	if req.NextAction != "" {
 		upd.NextAction = strings.TrimSpace(req.NextAction)
@@ -468,7 +490,7 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	if !ok {
 		return CommandCaseHandoffResult{}, ErrCommandNotFound
 	}
-	if incSnap.State == IncidentClosed || incSnap.State == IncidentDuplicate {
+	if incSnap.State == IncidentClosed {
 		return CommandCaseHandoffResult{}, ErrCommandInvariant
 	}
 	// Call Investigate handoff port OUTSIDE store lock!
@@ -533,6 +555,9 @@ func (s *IncidentService) SubmitActionRequest(ctx context.Context, caller Comman
 	if !cmdValidStrictID(incidentID) || !cmdValidStrictID(proposedAction) || !cmdValidFreeText(targetScope, 256) || !cmdValidFreeText(rationale, 500) {
 		return GovernActionRequestReceipt{}, ErrCommandInvalidInput
 	}
+	if !cmdHasPerm(caller.Permissions, PermIncidentRead) {
+		return GovernActionRequestReceipt{}, ErrCommandUnauthorized
+	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermGovernActionRequestCreate, "CAP-CMD-106", "incident.submit-action-request", incidentID); err != nil {
 		return GovernActionRequestReceipt{}, err
 	}
@@ -543,13 +568,11 @@ func (s *IncidentService) SubmitActionRequest(ctx context.Context, caller Comman
 	if !ok {
 		return GovernActionRequestReceipt{}, ErrCommandNotFound
 	}
-	if incSnap.State == IncidentClosed || incSnap.State == IncidentDuplicate {
+	if incSnap.State == IncidentClosed {
 		return GovernActionRequestReceipt{}, ErrCommandInvariant
 	}
-	if incSnap.SourceFreshness != nil {
-		if fp, fErr := sourceFreshness(incSnap.SourceFreshness, s.now()); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
-			return GovernActionRequestReceipt{}, fmt.Errorf("%w: cannot submit action request on %s incident", ErrCommandStaleMutation, fp.State)
-		}
+	if _, fErr := checkFreshnessForMutation(incSnap.SourceFreshness, s.now()); fErr != nil {
+		return GovernActionRequestReceipt{}, fErr
 	}
 	receipt, err := s.governPort.SubmitActionRequest(ctx, caller, CommandActionRequestInput{
 		TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, IncidentID: incidentID,
@@ -620,9 +643,10 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 		!validTaskSourceKind(req.SourceKind) ||
 		(req.SourceKind != "standalone" && !cmdValidStrictID(req.SourceID)) ||
 		(req.IncidentID != "" && !cmdValidStrictID(req.IncidentID)) ||
+		(req.SourceKind == "incident" && req.IncidentID != "" && req.SourceID != req.IncidentID) ||
 		(req.ResultID != "" && !cmdValidStrictID(req.ResultID)) ||
 		(req.OwnerRef != "" && !cmdValidStrictID(req.OwnerRef)) ||
-		(req.Priority != "" && !cmdValidStrictID(req.Priority)) ||
+		(req.Priority != "" && !cmdValidBoundedID(req.Priority, 64)) ||
 		(req.DueAt != "" && !cmdValidRFC3339(req.DueAt)) ||
 		!cmdValidOptionalText(req.Rationale, 500) {
 		return CommandTaskRecord{}, ErrCommandInvalidInput
@@ -632,46 +656,70 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 			return CommandTaskRecord{}, ErrCommandInvalidInput
 		}
 	}
+	// CAP-CMD-107 §21: verify source-read permission alongside perm.command.task.manage before touching store.
+	if (req.SourceKind == "incident" || req.IncidentID != "") && !cmdHasPerm(caller.Permissions, PermIncidentRead) {
+		return CommandTaskRecord{}, ErrCommandUnauthorized
+	}
+	if req.SourceKind == "alert" && !cmdHasPerm(caller.Permissions, PermAlertRead) && !cmdHasPerm(caller.Permissions, PermSignalRead) {
+		return CommandTaskRecord{}, ErrCommandUnauthorized
+	}
+	if (req.SourceKind == "result" || req.ResultID != "") && !cmdHasPerm(caller.Permissions, PermGovernResultRead) {
+		return CommandTaskRecord{}, ErrCommandUnauthorized
+	}
+	if req.SourceKind == "sla" && !cmdHasPerm(caller.Permissions, PermSLAPolicyRead) {
+		return CommandTaskRecord{}, ErrCommandUnauthorized
+	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermTaskManage, "CAP-CMD-107", "task.create", id); err != nil {
 		return CommandTaskRecord{}, err
 	}
 	now := s.now()
 	ts := now.UTC().Format(time.RFC3339Nano)
-	k := cmdScopedKey{caller.TenantRef, id}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	if _, exists := s.store.tasks[k]; exists {
 		return CommandTaskRecord{}, ErrCommandConflict
 	}
-	if req.SourceKind == "incident" && req.IncidentID == "" {
-		if srcInc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, req.SourceID}]; !ok || srcInc.EnvironmentRef != caller.EnvironmentRef {
+	if req.SourceKind == "incident" {
+		if srcInc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.SourceID}]; !ok {
 			return CommandTaskRecord{}, ErrCommandNotFound
-		} else if srcInc.State == IncidentClosed || srcInc.State == IncidentDuplicate {
+		} else if srcInc.State == IncidentClosed {
 			return CommandTaskRecord{}, ErrCommandInvariant
 		}
 	} else if req.SourceKind == "alert" {
-		if srcAl, ok := s.store.alerts[cmdScopedKey{caller.TenantRef, req.SourceID}]; !ok || srcAl.EnvironmentRef != caller.EnvironmentRef {
+		srcAl, ok := s.store.alerts[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.SourceID}]
+		if !ok {
 			return CommandTaskRecord{}, ErrCommandNotFound
+		}
+		if (srcAl.Kind == "alert" && !cmdHasPerm(caller.Permissions, PermAlertRead)) ||
+			(srcAl.Kind == "signal" && !cmdHasPerm(caller.Permissions, PermSignalRead)) {
+			return CommandTaskRecord{}, ErrCommandUnauthorized
 		}
 	}
 	var origInc *CommandIncidentRecord
 	var incKey cmdScopedKey
 	if req.IncidentID != "" {
-		incKey = cmdScopedKey{caller.TenantRef, req.IncidentID}
+		incKey = cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.IncidentID}
 		inc, ok := s.store.incidents[incKey]
-		if !ok || inc.EnvironmentRef != caller.EnvironmentRef {
+		if !ok {
 			return CommandTaskRecord{}, ErrCommandNotFound
 		}
-		if inc.State == IncidentClosed || inc.State == IncidentDuplicate {
+		if inc.State == IncidentClosed {
 			return CommandTaskRecord{}, ErrCommandInvariant
 		}
 		cp := cloneIncidentRecord(inc)
 		origInc = &cp
-		inc.LinkedTaskIDs = append(inc.LinkedTaskIDs, id)
-		sort.Strings(inc.LinkedTaskIDs)
-		inc.Revision++
-		inc.UpdatedAt = now
-		s.store.incidents[incKey] = inc
+		updInc := cloneIncidentRecord(inc)
+		updInc.LinkedTaskIDs = append(updInc.LinkedTaskIDs, id)
+		sort.Strings(updInc.LinkedTaskIDs)
+		updInc.Revision++
+		updInc.UpdatedAt = now
+		updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
+			AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "incident.link-task", Capability: "CAP-CMD-107", TargetKind: "incident", TargetID: req.IncidentID,
+			Rationale: strings.TrimSpace(req.Rationale), CorrelationID: caller.CorrelationID,
+		})
+		s.store.incidents[incKey] = updInc
 	}
 	factors := AuthorizedFactors{}
 	if req.Priority != "" {
@@ -729,19 +777,18 @@ func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerCon
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermTaskManage, "CAP-CMD-107", "task.add-dependency", taskID); err != nil {
 		return CommandTaskRecord{}, err
 	}
-	k := cmdScopedKey{caller.TenantRef, taskID}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, taskID}
 	now := s.now()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	orig, ok := s.store.tasks[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok {
 		return CommandTaskRecord{}, ErrCommandNotFound
 	}
-	if orig.State == TaskCompleted || orig.State == TaskCancelled {
+	if orig.State.IsTerminal() {
 		return CommandTaskRecord{}, ErrCommandInvariant
 	}
-	dep, depOK := s.store.tasks[cmdScopedKey{caller.TenantRef, dependsOnTaskID}]
-	if !depOK || dep.EnvironmentRef != caller.EnvironmentRef {
+	if _, depOK := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, dependsOnTaskID}]; !depOK {
 		return CommandTaskRecord{}, ErrCommandNotFound
 	}
 	// Cycle check: DFS from dependsOnTaskID must NOT reach taskID!
@@ -757,7 +804,7 @@ func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerCon
 			continue
 		}
 		visited[cur] = true
-		if t, exists := s.store.tasks[cmdScopedKey{caller.TenantRef, cur}]; exists && t.EnvironmentRef == caller.EnvironmentRef {
+		if t, exists := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, cur}]; exists {
 			stack = append(stack, t.DependsOnTaskIDs...)
 		}
 	}
@@ -785,17 +832,49 @@ func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerCon
 }
 
 func (s *TaskService) TransitionTask(ctx context.Context, caller CommandCallerContext, taskID string, expectedRev uint64, target TaskState, blockerReason, rationale string) (CommandTaskRecord, error) {
-	if !cmdValidStrictID(taskID) || !cmdValidFreeText(rationale, 500) ||
-		(target != TaskOpen && target != TaskInProgress && target != TaskBlocked) ||
-		(target == TaskBlocked && !cmdValidFreeText(blockerReason, 500)) {
+	if !cmdValidStrictID(taskID) || !cmdValidFreeText(rationale, 500) || !target.IsValid() ||
+		target.IsTerminal() || (target == TaskBlocked && !cmdValidFreeText(blockerReason, 500)) {
 		return CommandTaskRecord{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermTaskManage, "CAP-CMD-107", "task.transition:"+string(target), taskID); err != nil {
 		return CommandTaskRecord{}, err
 	}
-	var out CommandTaskRecord
+	// CAP-CMD-107 §12/§14: TaskReopened is strictly for reopening a terminal (done/cancelled) Task with rationale.
+	if target == TaskReopened {
+		k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, taskID}
+		now := s.now()
+		s.store.mu.Lock()
+		defer s.store.mu.Unlock()
+		orig, ok := s.store.tasks[k]
+		if !ok {
+			return CommandTaskRecord{}, ErrCommandNotFound
+		}
+		if !orig.State.IsTerminal() {
+			return CommandTaskRecord{}, fmt.Errorf("%w: only done or cancelled Task can be reopened", ErrCommandInvariant)
+		}
+		if expectedRev != 0 && orig.Revision != expectedRev {
+			return CommandTaskRecord{}, ErrCommandConflict
+		}
+		upd := cloneTaskRecord(orig)
+		upd.State = TaskReopened
+		upd.ReopenReason = strings.TrimSpace(rationale)
+		upd.BlockerReason = ""
+		upd.Revision++
+		upd.UpdatedAt = now
+		upd.AuditTrail = append(upd.AuditTrail, CommandAuditEntry{
+			AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "task.transition:reopened", Capability: "CAP-CMD-107", TargetKind: "task", TargetID: taskID,
+			Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+		})
+		s.store.tasks[k] = cloneTaskRecord(upd)
+		if err := s.store.persistLocked(); err != nil {
+			s.store.tasks[k] = orig
+			return CommandTaskRecord{}, err
+		}
+		return cloneTaskRecord(upd), nil
+	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	err := asgn.mutateTarget(caller, Task, taskID, expectedRev, "task.transition:"+string(target), "CAP-CMD-107", rationale, nil,
+	if err := asgn.mutateTarget(caller, Task, taskID, expectedRev, "task.transition:"+string(target), "CAP-CMD-107", rationale, nil,
 		func(tsk *CommandTaskRecord) error {
 			tsk.State = target
 			if target == TaskBlocked {
@@ -803,17 +882,21 @@ func (s *TaskService) TransitionTask(ctx context.Context, caller CommandCallerCo
 			} else {
 				tsk.BlockerReason = ""
 			}
-			out = cloneTaskRecord(*tsk)
-			out.Revision++
 			return nil
-		})
-	return out, err
+		}); err != nil {
+		return CommandTaskRecord{}, err
+	}
+	updated, ok := s.store.GetTask(caller.TenantRef, caller.EnvironmentRef, taskID)
+	if !ok {
+		return CommandTaskRecord{}, ErrCommandNotFound
+	}
+	return updated, nil
 }
 
 type CloseTaskRequest struct {
 	TaskID           string
 	ExpectedRevision uint64
-	TerminalState    TaskState // TaskCompleted or TaskCancelled
+	TerminalState    TaskState // TaskDone or TaskCancelled
 	Outcome          string    // Mandatory per CAP-CMD-107
 	CloseReason      string    // Mandatory per CAP-CMD-107
 }
@@ -821,32 +904,32 @@ type CloseTaskRequest struct {
 // CloseTask closes a Task with mandatory Outcome & CloseReason, checking incomplete dependencies
 // for completion, and GUARANTEES the source Incident/Alert/Result is NEVER silently mutated (CAP-CMD-107).
 func (s *TaskService) CloseTask(ctx context.Context, caller CommandCallerContext, req CloseTaskRequest) (CommandTaskRecord, error) {
-	if !cmdValidStrictID(req.TaskID) || (req.TerminalState != TaskCompleted && req.TerminalState != TaskCancelled) ||
+	if !cmdValidStrictID(req.TaskID) || !req.TerminalState.IsTerminal() ||
 		!cmdValidFreeText(req.Outcome, 500) || !cmdValidFreeText(req.CloseReason, 500) {
 		return CommandTaskRecord{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermTaskManage, "CAP-CMD-107", "task.close:"+string(req.TerminalState), req.TaskID); err != nil {
 		return CommandTaskRecord{}, err
 	}
-	k := cmdScopedKey{caller.TenantRef, req.TaskID}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.TaskID}
 	now := s.now()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	orig, ok := s.store.tasks[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok {
 		return CommandTaskRecord{}, ErrCommandNotFound
 	}
-	if orig.State == TaskCompleted || orig.State == TaskCancelled {
+	if orig.State.IsTerminal() {
 		return CommandTaskRecord{}, ErrCommandConflict
 	}
 	if req.ExpectedRevision != 0 && orig.Revision != req.ExpectedRevision {
 		return CommandTaskRecord{}, ErrCommandConflict
 	}
-	if req.TerminalState == TaskCompleted {
+	if req.TerminalState == TaskDone {
 		for _, depID := range orig.DependsOnTaskIDs {
-			dep, depOK := s.store.tasks[cmdScopedKey{caller.TenantRef, depID}]
-			if !depOK || dep.EnvironmentRef != caller.EnvironmentRef || dep.State != TaskCompleted {
-				return CommandTaskRecord{}, fmt.Errorf("%w: dependency task %s is not completed", ErrCommandInvariant, depID)
+			dep, depOK := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, depID}]
+			if !depOK || dep.State != TaskDone {
+				return CommandTaskRecord{}, fmt.Errorf("%w: dependency task %s is not done", ErrCommandInvariant, depID)
 			}
 		}
 	}
@@ -943,6 +1026,47 @@ func NewBulkService(store *FileCommandStore, auth CommandAccessAuthorizer, polic
 	}, nil
 }
 
+func cloneBulkPreview(p BulkPreview) BulkPreview {
+	cp := p
+	cp.Included = append([]BulkPreviewDiff(nil), p.Included...)
+	cp.Excluded = append([]BulkPreviewExclusion(nil), p.Excluded...)
+	return cp
+}
+
+func (s *BulkService) hasLivePerm(ctx context.Context, caller CommandCallerContext, perm string) bool {
+	if !cmdHasPerm(caller.Permissions, perm) {
+		return false
+	}
+	ok, err := s.auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, perm)
+	return err == nil && ok
+}
+
+func (s *BulkService) canReadLive(ctx context.Context, caller CommandCallerContext, kind Kind, id string) bool {
+	readPerm := PermIncidentRead
+	if kind == Task {
+		readPerm = PermCommandRead
+	}
+	if !s.hasLivePerm(ctx, caller, readPerm) {
+		return false
+	}
+	canRead, err := s.auth.CanReadObject(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, kind, id)
+	return err == nil && canRead
+}
+
+func (s *BulkService) canMutateLive(ctx context.Context, caller CommandCallerContext, action BulkActionType, kind Kind) bool {
+	if !s.hasLivePerm(ctx, caller, PermCommandCoordinate) {
+		return false
+	}
+	if action == BulkAssign {
+		perm := PermIncidentManage
+		if kind == Task {
+			perm = PermTaskManage
+		}
+		return s.hasLivePerm(ctx, caller, perm)
+	}
+	return true
+}
+
 // PreviewBulkAction computes a mandatory CAP-CMD-108 preview (scope, count, inclusions, exclusions, diffs)
 // without performing any mutations.
 func (s *BulkService) PreviewBulkAction(ctx context.Context, caller CommandCallerContext, action BulkActionType, value string, targets []BulkTarget) (BulkPreview, error) {
@@ -955,8 +1079,15 @@ func (s *BulkService) PreviewBulkAction(ctx context.Context, caller CommandCalle
 	if caller.MSSPAggregatedView {
 		return BulkPreview{}, ErrCommandMSSPReadOnly
 	}
-	if !action.IsValid() || !cmdValidStrictID(value) || len(targets) == 0 || len(targets) > 100 {
+	valOK := cmdValidStrictID(value)
+	if action == BulkUpdatePriority {
+		valOK = cmdValidBoundedID(value, 64)
+	}
+	if !action.IsValid() || !valOK || len(targets) == 0 || len(targets) > 100 {
 		return BulkPreview{}, ErrCommandInvalidInput
+	}
+	if !s.hasLivePerm(ctx, caller, PermCommandCoordinate) {
+		return BulkPreview{}, ErrCommandUnauthorized
 	}
 	now := s.now()
 	prev := BulkPreview{
@@ -982,8 +1113,7 @@ func (s *BulkService) PreviewBulkAction(ctx context.Context, caller CommandCalle
 			continue
 		}
 		seen[key] = true
-		canRead, err := s.auth.CanReadObject(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, t.Kind, t.ID)
-		if err != nil || !canRead {
+		if !s.canReadLive(ctx, caller, t.Kind, t.ID) {
 			prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "unauthorized-or-not-found"})
 			continue
 		}
@@ -993,15 +1123,17 @@ func (s *BulkService) PreviewBulkAction(ctx context.Context, caller CommandCalle
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "unauthorized-or-not-found"})
 				continue
 			}
-			if inc.State == IncidentClosed || inc.State == IncidentDuplicate {
+			if !s.canMutateLive(ctx, caller, action, Incident) {
+				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "unauthorized-mutation"})
+				continue
+			}
+			if inc.State == IncidentClosed {
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "terminal-state"})
 				continue
 			}
-			if inc.SourceFreshness != nil {
-				if fp, fErr := sourceFreshness(inc.SourceFreshness, now); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
-					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "stale-source"})
-					continue
-				}
+			if _, fErr := checkFreshnessForMutation(inc.SourceFreshness, now); fErr != nil {
+				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "stale-source"})
+				continue
 			}
 			before, field := inc.OwnerRef, "owner"
 			if action == BulkUpdatePriority {
@@ -1021,15 +1153,17 @@ func (s *BulkService) PreviewBulkAction(ctx context.Context, caller CommandCalle
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "unauthorized-or-not-found"})
 				continue
 			}
-			if tsk.State == TaskCompleted || tsk.State == TaskCancelled {
+			if !s.canMutateLive(ctx, caller, action, Task) {
+				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "unauthorized-mutation"})
+				continue
+			}
+			if tsk.State.IsTerminal() {
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "terminal-state"})
 				continue
 			}
-			if tsk.SourceFreshness != nil {
-				if fp, fErr := sourceFreshness(tsk.SourceFreshness, now); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
-					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "stale-source"})
-					continue
-				}
+			if _, fErr := checkFreshnessForMutation(tsk.SourceFreshness, now); fErr != nil {
+				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "stale-source"})
+				continue
 			}
 			before, field := tsk.OwnerRef, "owner"
 			if action == BulkUpdatePriority {
@@ -1041,9 +1175,9 @@ func (s *BulkService) PreviewBulkAction(ctx context.Context, caller CommandCalle
 		}
 	}
 	s.mu.Lock()
-	s.previews[prev.PreviewID] = prev
+	s.previews[prev.PreviewID] = cloneBulkPreview(prev)
 	s.mu.Unlock()
-	return prev, nil
+	return cloneBulkPreview(prev), nil
 }
 
 // ExecuteBulkAction executes a previously previewed bulk operation, re-checking LIVE per-item ACL,
@@ -1055,16 +1189,29 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-108", "bulk.execute", previewID); err != nil {
 		return BulkJobRecord{}, err
 	}
+	if !s.hasLivePerm(ctx, caller, PermCommandCoordinate) {
+		return BulkJobRecord{}, ErrCommandUnauthorized
+	}
+	if retryOfJobID != "" {
+		prior, ok := s.store.GetBulkJob(caller.TenantRef, caller.EnvironmentRef, retryOfJobID)
+		if !ok {
+			return BulkJobRecord{}, ErrCommandNotFound
+		}
+		if prior.ActorRef != caller.ActorRef {
+			return BulkJobRecord{}, ErrCommandUnauthorized
+		}
+	}
 	now := s.now()
 	s.mu.Lock()
-	prev, ok := s.previews[previewID]
-	if !ok || prev.Consumed || prev.TenantRef != caller.TenantRef || prev.EnvironmentRef != caller.EnvironmentRef ||
-		prev.ActorRef != caller.ActorRef || now.After(prev.ExpiresAt) {
+	stored, ok := s.previews[previewID]
+	if !ok || stored.Consumed || stored.TenantRef != caller.TenantRef || stored.EnvironmentRef != caller.EnvironmentRef ||
+		stored.ActorRef != caller.ActorRef || now.After(stored.ExpiresAt) {
 		s.mu.Unlock()
 		return BulkJobRecord{}, ErrCommandPreviewRequired
 	}
-	prev.Consumed = true
-	s.previews[previewID] = prev
+	stored.Consumed = true
+	s.previews[previewID] = stored
+	prev := cloneBulkPreview(stored)
 	s.mu.Unlock()
 
 	if len(prev.Included) == 0 {
@@ -1079,14 +1226,13 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 	}
 	succeeded, failed := 0, 0
 	for _, item := range prev.Included {
-		// Re-check live per-item read & mutation permission at execution time (zero stale preview grants!).
-		canRead, rErr := s.auth.CanReadObject(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, item.Kind, item.ID)
-		if rErr != nil || !canRead {
+		// Re-check LIVE per-item read & mutation permissions at execution time (zero stale preview grants!).
+		if !s.canReadLive(ctx, caller, item.Kind, item.ID) || !s.canMutateLive(ctx, caller, prev.Action, item.Kind) {
 			failed++
 			results = append(results, BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "live-acl-revoked", BeforeRev: item.ExpectedRevision})
 			continue
 		}
-		// Re-check live CAP-CMD-109 freshness on BOTH Incidents and Tasks before mutating!
+		// Re-check live CAP-CMD-109 freshness (fail-closed) on BOTH Incidents and Tasks before mutating!
 		var itemFresh *SourceFreshness
 		if item.Kind == Incident {
 			if inc, iOK := s.store.GetIncident(caller.TenantRef, caller.EnvironmentRef, item.ID); iOK {
@@ -1097,12 +1243,10 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 				itemFresh = tsk.SourceFreshness
 			}
 		}
-		if itemFresh != nil {
-			if fp, fErr := sourceFreshness(itemFresh, now); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
-				failed++
-				results = append(results, BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision})
-				continue
-			}
+		if _, fErr := checkFreshnessForMutation(itemFresh, now); fErr != nil {
+			failed++
+			results = append(results, BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision})
+			continue
 		}
 		var execErr error
 		var afterRev uint64
@@ -1129,9 +1273,9 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 
 	state := "completed"
 	if succeeded == 0 {
-		state = "failed"
+		state = "conflicted"
 	} else if failed > 0 {
-		state = "partial"
+		state = "partial-success"
 	}
 	jobID := newCommandID("bjob")
 	job := BulkJobRecord{
@@ -1153,7 +1297,7 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 			Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
 		}},
 	}
-	k := cmdScopedKey{caller.TenantRef, jobID}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, jobID}
 	s.store.mu.Lock()
 	s.store.bulkJobs[k] = cloneBulkJobRecord(job)
 	pErr := s.store.persistLocked()
@@ -1169,8 +1313,20 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 
 // PreviewRetryFailedItems builds a fresh CAP-CMD-108 preview scoped ONLY to failed items from a prior BulkJobRecord.
 func (s *BulkService) PreviewRetryFailedItems(ctx context.Context, caller CommandCallerContext, priorJobID string, action BulkActionType, value string) (BulkPreview, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return BulkPreview{}, ErrCommandUnauthorized
+	}
+	if _, err := cmdValidateCaller(caller); err != nil {
+		return BulkPreview{}, err
+	}
+	if caller.MSSPAggregatedView {
+		return BulkPreview{}, ErrCommandMSSPReadOnly
+	}
 	if !cmdValidStrictID(priorJobID) {
 		return BulkPreview{}, ErrCommandInvalidInput
+	}
+	if !s.hasLivePerm(ctx, caller, PermCommandCoordinate) {
+		return BulkPreview{}, ErrCommandUnauthorized
 	}
 	job, ok := s.store.GetBulkJob(caller.TenantRef, caller.EnvironmentRef, priorJobID)
 	if !ok {
@@ -1199,6 +1355,9 @@ func (s *BulkService) PrepareBulkExport(ctx context.Context, caller CommandCalle
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSharedExportCreate, "CAP-CMD-108", "bulk.prepare-export", format); err != nil {
 		return CommandExportReceipt{}, err
 	}
+	if !s.hasLivePerm(ctx, caller, PermSharedExportCreate) {
+		return CommandExportReceipt{}, ErrCommandUnauthorized
+	}
 	if s.exportPort == nil {
 		return CommandExportReceipt{}, ErrCommandUnauthorized
 	}
@@ -1213,8 +1372,7 @@ func (s *BulkService) PrepareBulkExport(ctx context.Context, caller CommandCalle
 			continue
 		}
 		seen[ref] = true
-		ok, err := s.auth.CanReadObject(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, t.Kind, t.ID)
-		if err != nil || !ok {
+		if !s.canReadLive(ctx, caller, t.Kind, t.ID) {
 			continue // Never disclose unauthorized IDs in export manifest!
 		}
 		if t.Kind == Incident {
@@ -1248,6 +1406,8 @@ type EscalationService struct {
 	caseHand   InvestigateCaseHandoffPort
 	governPort GovernActionRequestPort
 	now        func() time.Time
+	inFlightMu sync.Mutex
+	inFlight   map[cmdScopedKey]bool
 }
 
 func NewEscalationService(store *FileCommandStore, policy CommandClass2PolicyPort, caseHand InvestigateCaseHandoffPort, governPort GovernActionRequestPort) (*EscalationService, error) {
@@ -1256,8 +1416,28 @@ func NewEscalationService(store *FileCommandStore, policy CommandClass2PolicyPor
 	}
 	return &EscalationService{
 		store: store, policy: policy, caseHand: caseHand, governPort: governPort,
-		now: func() time.Time { return time.Now().UTC() },
+		now:      func() time.Time { return time.Now().UTC() },
+		inFlight: make(map[cmdScopedKey]bool),
 	}, nil
+}
+
+func (s *EscalationService) acquireInFlight(k cmdScopedKey) bool {
+	s.inFlightMu.Lock()
+	defer s.inFlightMu.Unlock()
+	if s.inFlight == nil {
+		s.inFlight = make(map[cmdScopedKey]bool)
+	}
+	if s.inFlight[k] {
+		return false
+	}
+	s.inFlight[k] = true
+	return true
+}
+
+func (s *EscalationService) releaseInFlight(k cmdScopedKey) {
+	s.inFlightMu.Lock()
+	delete(s.inFlight, k)
+	s.inFlightMu.Unlock()
 }
 
 type CreateEscalationRequest struct {
@@ -1266,6 +1446,7 @@ type CreateEscalationRequest struct {
 	Type               EscalationType
 	TargetRecipientRef string
 	Rationale          string
+	Draft              bool // Optional: creates in canonical "drafted" state instead of "sent"
 }
 
 // CreateEscalation records a typed escalation with notification while STRICTLY PRESERVING
@@ -1284,42 +1465,49 @@ func (s *EscalationService) CreateEscalation(ctx context.Context, caller Command
 	defer s.store.mu.Unlock()
 	var preservedOwner string
 	if req.TargetKind == Incident {
-		inc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, req.TargetID}]
-		if !ok || inc.EnvironmentRef != caller.EnvironmentRef {
+		inc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.TargetID}]
+		if !ok {
 			return EscalationRecord{}, ErrCommandNotFound
 		}
-		if inc.State == IncidentClosed || inc.State == IncidentDuplicate {
+		if inc.State == IncidentClosed {
 			return EscalationRecord{}, ErrCommandInvariant
 		}
 		preservedOwner = inc.OwnerRef
 	} else {
-		tsk, ok := s.store.tasks[cmdScopedKey{caller.TenantRef, req.TargetID}]
-		if !ok || tsk.EnvironmentRef != caller.EnvironmentRef {
+		tsk, ok := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.TargetID}]
+		if !ok {
 			return EscalationRecord{}, ErrCommandNotFound
 		}
-		if tsk.State == TaskCompleted || tsk.State == TaskCancelled {
+		if tsk.State.IsTerminal() {
 			return EscalationRecord{}, ErrCommandInvariant
 		}
 		preservedOwner = tsk.OwnerRef
 	}
-	rec := EscalationRecord{
-		EscalationID:       id,
-		TenantRef:          caller.TenantRef,
-		EnvironmentRef:     caller.EnvironmentRef,
-		TargetKind:         req.TargetKind,
-		TargetID:           req.TargetID,
-		Type:               req.Type,
-		State:              EscalationRequested,
-		InitiatedBy:        caller.ActorRef,
-		PreservedOwnerRef:  preservedOwner,
-		TargetRecipientRef: req.TargetRecipientRef,
-		Rationale:          strings.TrimSpace(req.Rationale),
-		Notifications: []EscalationNotification{{
+	initState := EscalationSent
+	var notifs []EscalationNotification
+	if req.Draft {
+		initState = EscalationDrafted
+	} else {
+		notifs = []EscalationNotification{{
 			NotificationID: newCommandID("enot"),
 			RecipientRef:   req.TargetRecipientRef,
-			Message:        fmt.Sprintf("Escalation (%s) requested on %s %s", req.Type, req.TargetKind, req.TargetID),
+			Message:        fmt.Sprintf("Escalation (%s) sent on %s %s", req.Type, req.TargetKind, req.TargetID),
 			SentAt:         now,
-		}},
+		}}
+	}
+	rec := EscalationRecord{
+		EscalationID:        id,
+		TenantRef:           caller.TenantRef,
+		EnvironmentRef:      caller.EnvironmentRef,
+		TargetKind:          req.TargetKind,
+		TargetID:            req.TargetID,
+		Type:                req.Type,
+		State:               initState,
+		InitiatedBy:         caller.ActorRef,
+		PreservedOwnerRef:   preservedOwner,
+		TargetRecipientRef:  req.TargetRecipientRef,
+		Rationale:           strings.TrimSpace(req.Rationale),
+		Notifications:       notifs,
 		LocalDecisionMade:   false,
 		LocalActionExecuted: false,
 		Revision:            1,
@@ -1332,7 +1520,7 @@ func (s *EscalationService) CreateEscalation(ctx context.Context, caller Command
 			Rationale: strings.TrimSpace(req.Rationale), CorrelationID: caller.CorrelationID,
 		}},
 	}
-	k := cmdScopedKey{caller.TenantRef, id}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
 	s.store.escalations[k] = cloneEscalationRecord(rec)
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.escalations, k)
@@ -1349,15 +1537,15 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-110", "escalation.accept", escID); err != nil {
 		return EscalationRecord{}, err
 	}
-	k := cmdScopedKey{caller.TenantRef, escID}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, escID}
 	now := s.now()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	orig, ok := s.store.escalations[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok {
 		return EscalationRecord{}, ErrCommandNotFound
 	}
-	if orig.State != EscalationRequested {
+	if orig.State != EscalationSent {
 		return EscalationRecord{}, ErrCommandConflict
 	}
 	if caller.ActorRef != orig.TargetRecipientRef {
@@ -1375,38 +1563,50 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	})
 	var rollbackInc *CommandIncidentRecord
 	var rollbackTsk *CommandTaskRecord
-	tk := cmdScopedKey{caller.TenantRef, orig.TargetID}
+	tk := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, orig.TargetID}
 	if takeOwnership {
 		if orig.TargetKind == Incident {
 			inc, iOK := s.store.incidents[tk]
-			if !iOK || inc.EnvironmentRef != caller.EnvironmentRef {
+			if !iOK {
 				return EscalationRecord{}, ErrCommandNotFound
 			}
-			if inc.State == IncidentClosed || inc.State == IncidentDuplicate {
+			if inc.State == IncidentClosed {
 				return EscalationRecord{}, ErrCommandInvariant
 			}
 			cp := cloneIncidentRecord(inc)
 			rollbackInc = &cp
-			_ = closeAndAppendOwnershipPeriod(&inc.OwnershipHistory, caller.ActorRef, inc.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
-			inc.OwnerRef = caller.ActorRef
-			inc.Revision++
-			inc.UpdatedAt = now
-			s.store.incidents[tk] = inc
+			updInc := cloneIncidentRecord(inc)
+			_ = closeAndAppendOwnershipPeriod(&updInc.OwnershipHistory, caller.ActorRef, updInc.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
+			updInc.OwnerRef = caller.ActorRef
+			updInc.Revision++
+			updInc.UpdatedAt = now
+			updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
+				AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+				Action: "incident.ownership-transfer-from-escalation", Capability: "CAP-CMD-110", TargetKind: "incident", TargetID: orig.TargetID,
+				Rationale: strings.TrimSpace(note), CorrelationID: caller.CorrelationID,
+			})
+			s.store.incidents[tk] = updInc
 		} else {
 			tsk, tOK := s.store.tasks[tk]
-			if !tOK || tsk.EnvironmentRef != caller.EnvironmentRef {
+			if !tOK {
 				return EscalationRecord{}, ErrCommandNotFound
 			}
-			if tsk.State == TaskCompleted || tsk.State == TaskCancelled {
+			if tsk.State.IsTerminal() {
 				return EscalationRecord{}, ErrCommandInvariant
 			}
 			cp := cloneTaskRecord(tsk)
 			rollbackTsk = &cp
-			_ = closeAndAppendOwnershipPeriod(&tsk.OwnershipHistory, caller.ActorRef, tsk.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
-			tsk.OwnerRef = caller.ActorRef
-			tsk.Revision++
-			tsk.UpdatedAt = now
-			s.store.tasks[tk] = tsk
+			updTsk := cloneTaskRecord(tsk)
+			_ = closeAndAppendOwnershipPeriod(&updTsk.OwnershipHistory, caller.ActorRef, updTsk.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
+			updTsk.OwnerRef = caller.ActorRef
+			updTsk.Revision++
+			updTsk.UpdatedAt = now
+			updTsk.AuditTrail = append(updTsk.AuditTrail, CommandAuditEntry{
+				AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+				Action: "task.ownership-transfer-from-escalation", Capability: "CAP-CMD-110", TargetKind: "task", TargetID: orig.TargetID,
+				Rationale: strings.TrimSpace(note), CorrelationID: caller.CorrelationID,
+			})
+			s.store.tasks[tk] = updTsk
 		}
 	}
 	s.store.escalations[k] = cloneEscalationRecord(upd)
@@ -1424,26 +1624,48 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 }
 
 func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, caller CommandCallerContext, escID string, targetState EscalationState, note string) (EscalationRecord, error) {
-	if !cmdValidStrictID(escID) || (targetState != EscalationDeclined && targetState != EscalationReturned) || !cmdValidFreeText(note, 500) {
+	if !cmdValidStrictID(escID) || !cmdValidFreeText(note, 500) ||
+		(targetState != EscalationDeclined && targetState != EscalationReturnedForInfo &&
+			targetState != EscalationCancelled && targetState != EscalationExpired) {
 		return EscalationRecord{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-110", "escalation."+string(targetState), escID); err != nil {
 		return EscalationRecord{}, err
 	}
-	k := cmdScopedKey{caller.TenantRef, escID}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, escID}
 	now := s.now()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	orig, ok := s.store.escalations[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok {
 		return EscalationRecord{}, ErrCommandNotFound
 	}
-	if (targetState == EscalationDeclined && orig.State != EscalationRequested) ||
-		(targetState == EscalationReturned && orig.State != EscalationAccepted) {
-		return EscalationRecord{}, ErrCommandConflict
-	}
-	if caller.ActorRef != orig.TargetRecipientRef {
-		return EscalationRecord{}, ErrCommandUnauthorized
+	switch targetState {
+	case EscalationDeclined:
+		if orig.State != EscalationSent {
+			return EscalationRecord{}, ErrCommandConflict
+		}
+		if caller.ActorRef != orig.TargetRecipientRef {
+			return EscalationRecord{}, ErrCommandUnauthorized
+		}
+	case EscalationReturnedForInfo:
+		if orig.State != EscalationSent && orig.State != EscalationAccepted {
+			return EscalationRecord{}, ErrCommandConflict
+		}
+		if caller.ActorRef != orig.TargetRecipientRef {
+			return EscalationRecord{}, ErrCommandUnauthorized
+		}
+	case EscalationCancelled:
+		if orig.State != EscalationDrafted && orig.State != EscalationSent {
+			return EscalationRecord{}, ErrCommandConflict
+		}
+		if caller.ActorRef != orig.InitiatedBy {
+			return EscalationRecord{}, ErrCommandUnauthorized
+		}
+	case EscalationExpired:
+		if orig.State != EscalationSent {
+			return EscalationRecord{}, ErrCommandConflict
+		}
 	}
 	upd := cloneEscalationRecord(orig)
 	upd.State = targetState
@@ -1471,9 +1693,27 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 
 // HandoffToInvestigate opens or links an Investigate Case from an EscalationInvestigate record while keeping ownership intact.
 func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller CommandCallerContext, escID, existingCaseID, title, objective, rationale string) (EscalationRecord, CommandCaseHandoffResult, error) {
-	if !cmdValidStrictID(escID) || !cmdValidFreeText(rationale, 500) {
+	if !cmdValidStrictID(escID) || !cmdValidFreeText(rationale, 500) ||
+		(existingCaseID != "" && !cmdValidStrictID(existingCaseID)) ||
+		(existingCaseID == "" && (!cmdValidFreeText(title, 200) || !cmdValidFreeText(objective, 1000))) {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandInvalidInput
 	}
+	reqCasePerm := PermInvestigateCaseCreate
+	if existingCaseID != "" {
+		reqCasePerm = PermInvestigateCaseRead
+	}
+	if !cmdHasPerm(caller.Permissions, reqCasePerm) {
+		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandUnauthorized
+	}
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermIncidentManage, "CAP-CMD-110", "escalation.handoff-investigate", escID); err != nil {
+		return EscalationRecord{}, CommandCaseHandoffResult{}, err
+	}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, escID}
+	if !s.acquireInFlight(k) {
+		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
+	}
+	defer s.releaseInFlight(k)
+
 	orig, ok := s.store.GetEscalation(caller.TenantRef, caller.EnvironmentRef, escID)
 	if !ok {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandNotFound
@@ -1481,7 +1721,7 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	if orig.Type != EscalationInvestigate || orig.TargetKind != Incident {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandInvariant
 	}
-	if orig.State != EscalationRequested && orig.State != EscalationAccepted {
+	if orig.LinkedCaseID != "" || (orig.State != EscalationSent && orig.State != EscalationAccepted) {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
 	incSvc := &IncidentService{store: s.store, policy: s.policy, caseHand: s.caseHand, governPort: s.governPort, now: s.now}
@@ -1489,20 +1729,19 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	if err != nil {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, err
 	}
-	k := cmdScopedKey{caller.TenantRef, escID}
 	now := s.now()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	cur, ok := s.store.escalations[k]
-	if !ok || cur.EnvironmentRef != caller.EnvironmentRef {
+	if !ok {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandNotFound
 	}
-	if cur.Revision != orig.Revision || (cur.State != EscalationRequested && cur.State != EscalationAccepted) {
+	if cur.Revision != orig.Revision || cur.LinkedCaseID != "" || (cur.State != EscalationSent && cur.State != EscalationAccepted) {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
 	upd := cloneEscalationRecord(cur)
 	upd.LinkedCaseID = handoff.CaseID
-	upd.State = EscalationCompleted
+	upd.State = EscalationAccepted
 	upd.Revision++
 	upd.UpdatedAt = now
 	upd.AuditTrail = append(upd.AuditTrail, CommandAuditEntry{
@@ -1524,15 +1763,8 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	if !cmdValidStrictID(escID) || !cmdValidStrictID(proposedAction) || !cmdValidFreeText(targetScope, 256) || !cmdValidFreeText(rationale, 500) {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandInvalidInput
 	}
-	orig, ok := s.store.GetEscalation(caller.TenantRef, caller.EnvironmentRef, escID)
-	if !ok {
-		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
-	}
-	if orig.Type != EscalationGovern || orig.TargetKind != Incident {
-		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandInvariant
-	}
-	if orig.State != EscalationRequested && orig.State != EscalationAccepted {
-		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
+	if !cmdHasPerm(caller.Permissions, PermIncidentRead) {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandUnauthorized
 	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermGovernActionRequestCreate, "CAP-CMD-110", "escalation.submit-govern-action-request", escID); err != nil {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, err
@@ -1540,17 +1772,31 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	if s.governPort == nil {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandGovernBoundary
 	}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, escID}
+	if !s.acquireInFlight(k) {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
+	}
+	defer s.releaseInFlight(k)
+
+	orig, ok := s.store.GetEscalation(caller.TenantRef, caller.EnvironmentRef, escID)
+	if !ok {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
+	}
+	if orig.Type != EscalationGovern || orig.TargetKind != Incident {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandInvariant
+	}
+	if orig.GovernActionReqID != "" || (orig.State != EscalationSent && orig.State != EscalationAccepted) {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
+	}
 	incSnap, ok := s.store.GetIncident(caller.TenantRef, caller.EnvironmentRef, orig.TargetID)
 	if !ok {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
 	}
-	if incSnap.State == IncidentClosed || incSnap.State == IncidentDuplicate {
+	if incSnap.State == IncidentClosed {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandInvariant
 	}
-	if incSnap.SourceFreshness != nil {
-		if fp, fErr := sourceFreshness(incSnap.SourceFreshness, s.now()); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
-			return EscalationRecord{}, GovernActionRequestReceipt{}, fmt.Errorf("%w: stale/unavailable incident blocks Govern action request", ErrCommandStaleMutation)
-		}
+	if _, fErr := checkFreshnessForMutation(incSnap.SourceFreshness, s.now()); fErr != nil {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, fErr
 	}
 	receipt, err := s.governPort.SubmitActionRequest(ctx, caller, CommandActionRequestInput{
 		TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, IncidentID: orig.TargetID,
@@ -1563,22 +1809,21 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	if receipt.DecisionCreated || receipt.ExecutionTriggered || !cmdValidStrictID(receipt.ActionRequestID) {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandGovernBoundary
 	}
-	k := cmdScopedKey{caller.TenantRef, escID}
 	now := s.now()
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	cur, ok := s.store.escalations[k]
-	if !ok || cur.EnvironmentRef != caller.EnvironmentRef {
+	if !ok {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
 	}
-	if cur.Revision != orig.Revision || (cur.State != EscalationRequested && cur.State != EscalationAccepted) {
+	if cur.Revision != orig.Revision || cur.GovernActionReqID != "" || (cur.State != EscalationSent && cur.State != EscalationAccepted) {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
 	}
 	upd := cloneEscalationRecord(cur)
 	upd.GovernActionReqID = receipt.ActionRequestID
 	upd.LocalDecisionMade = false
 	upd.LocalActionExecuted = false
-	upd.State = EscalationCompleted
+	upd.State = EscalationAccepted
 	upd.Revision++
 	upd.UpdatedAt = now
 	upd.AuditTrail = append(upd.AuditTrail, CommandAuditEntry{
