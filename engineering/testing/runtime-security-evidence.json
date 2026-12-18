@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for Phase 3 Part 2 PR #257 (CAP-INV-101..105/107..109 durable Case/SavedView/Hypothesis/Entity/Artifact/Evidence/Finding services & CanonicalCaseQueueResolver + CAP-INV-110 durable Timeline store/mutations/CanonicalTimelineProvider + full 7-module InvestigateWorkspace wiring & Parcours A-E E2E certification across 14 implemented boundaries); anchored at main 1d3fe840 (PR #256).",
-  "source_commit": "1d3fe840dd3b3efc39fbeb872d56da581cd022d5",
-  "watched_tree_digest": "sha256:6b7f9e24592ddd79246cb4e553fae1b39ff4d8772db86d8cfba3881ed2cf86e5",
-  "global_coverage_percent": 91.91495249515728,
+  "reason": "Measured runtime security evidence for Phase 4 PR #258 (CAP-CMD-101..110 durable FileCommandStore, CanonicalCommandOwner implementing all 10 host read ports, Command services & both §47 Command Journeys E2E in command-investigate-host across 14 implemented boundaries); anchored at main b0cfaa69 (PR #257).",
+  "source_commit": "b0cfaa690d78c64782504c85515e208eeea52482",
+  "watched_tree_digest": "sha256:ed6f0d9407c7343de37c0cd9a44e47525c704207910eaaeca992551cbb8c7f37",
+  "global_coverage_percent": 91.82355654325129,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
