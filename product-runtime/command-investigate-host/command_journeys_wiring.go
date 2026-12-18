@@ -210,10 +210,22 @@ func (b *WorkspaceInvestigateCaseBridge) AuthorizeCaseRead(ctx context.Context, 
 
 // WorkspaceTimelineSourceBridge authorizes Timeline source entries independently.
 type WorkspaceTimelineSourceBridge struct {
-	auth *WorkspaceCommandAuthorizer
+	auth  *WorkspaceCommandAuthorizer
+	cases *WorkspaceInvestigateCaseBridge
 }
 
 func (s *WorkspaceTimelineSourceBridge) ResolveSourceIdentity(_ context.Context, tenantRef, envRef, caseID, sourceRef string) (timeline.SourceOwnerIdentity, error) {
+	if tenantRef == "" || envRef == "" || caseID == "" || sourceRef == "" {
+		return timeline.SourceOwnerIdentity{}, errors.New("invalid timeline source identity")
+	}
+	if s.cases != nil {
+		s.cases.mu.RLock()
+		c, ok := s.cases.cases[tenantRef+"|"+envRef+"|"+caseID]
+		s.cases.mu.RUnlock()
+		if !ok || c.Revoked {
+			return timeline.SourceOwnerIdentity{}, errors.New("case not found or revoked")
+		}
+	}
 	return timeline.SourceOwnerIdentity{
 		Reference: sourceRef, Kind: "artifact", ObjectID: sourceRef,
 		Tenant: tenantRef, Environment: envRef, CaseID: caseID,
@@ -358,7 +370,7 @@ func NewCommandInvestigateWorkspace(dir string) (*CommandInvestigateWorkspace, e
 	bulkSvc, _ := queue.NewBulkService(cmdStore, auth, pol, exp)
 	escSvc, _ := queue.NewEscalationService(cmdStore, pol, caseBridge, gov)
 
-	srcBridge := &WorkspaceTimelineSourceBridge{auth: auth}
+	srcBridge := &WorkspaceTimelineSourceBridge{auth: auth, cases: caseBridge}
 	tlSvc, err := timeline.NewTimelineMutationService(tlStore, timelineCommandPolicyAdapter{base: pol}, caseBridge, srcBridge)
 	if err != nil {
 		return nil, err
@@ -383,7 +395,7 @@ func (w *CommandInvestigateWorkspace) NewSameOriginHTTPHandler(
 	}
 	cmdHTTP := queue.NewHTTPHandler(cmdSessions, w.CommandOwner)
 	detailHTTP := queue.NewIncidentDetailHTTPHandlerWithResults(cmdSessions, w.CommandOwner, w.CommandOwner, w.Govern)
-	tlProvider, err := timeline.NewCanonicalTimelineProvider(tlAuth, w.TimelineStore, w.CaseBridge, &WorkspaceTimelineSourceBridge{auth: w.Auth})
+	tlProvider, err := timeline.NewCanonicalTimelineProvider(tlAuth, w.TimelineStore, w.CaseBridge, &WorkspaceTimelineSourceBridge{auth: w.Auth, cases: w.CaseBridge})
 	if err != nil {
 		return nil, err
 	}

@@ -746,6 +746,9 @@ func (s *CommandQueueService) QueryWorkQueue(ctx context.Context, caller Command
 			}
 		}
 		proj.Rows = filtered
+		if len(proj.Rows) == 0 && proj.State == "ready" {
+			proj.State = "no-authorized-items"
+		}
 		resp.SearchQuery = searchQ
 	}
 	if req.SelectedToken != "" {
@@ -1330,6 +1333,15 @@ func (s *OwnershipService) RegisterCanonicalOwnership(ctx context.Context, calle
 	}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
+	if req.Kind == Incident {
+		if inc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, req.ObjectID}]; !ok || inc.EnvironmentRef != caller.EnvironmentRef {
+			return CanonicalOwnershipRecord{}, ErrCommandNotFound
+		}
+	} else {
+		if tsk, ok := s.store.tasks[cmdScopedKey{caller.TenantRef, req.ObjectID}]; !ok || tsk.EnvironmentRef != caller.EnvironmentRef {
+			return CanonicalOwnershipRecord{}, ErrCommandNotFound
+		}
+	}
 	prev, had := s.store.canonicalOwnership[k]
 	s.store.canonicalOwnership[k] = rec
 	if err := s.store.persistLocked(); err != nil {
@@ -1656,15 +1668,13 @@ func (s *SLAService) AttachPolicy(ctx context.Context, caller CommandCallerConte
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.attach-policy", targetID); err != nil {
 		return err
 	}
-	s.store.mu.RLock()
-	pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, policyID}]
-	s.store.mu.RUnlock()
-	if !ok || pol.EnvironmentRef != caller.EnvironmentRef {
-		return ErrCommandNotFound
-	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
 	return asgn.mutateTarget(caller, kind, targetID, 0, "sla.attach-policy", "CAP-CMD-105", rationale,
 		func(inc *CommandIncidentRecord) error {
+			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, policyID}]
+			if !ok || pol.EnvironmentRef != caller.EnvironmentRef {
+				return ErrCommandNotFound
+			}
 			if pol.DeploymentMode != inc.DeploymentMode {
 				return fmt.Errorf("%w: SLA policy deployment mode mismatch (%s != %s)", ErrCommandInvariant, pol.DeploymentMode, inc.DeploymentMode)
 			}
@@ -1672,6 +1682,10 @@ func (s *SLAService) AttachPolicy(ctx context.Context, caller CommandCallerConte
 			return nil
 		},
 		func(tsk *CommandTaskRecord) error {
+			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, policyID}]
+			if !ok || pol.EnvironmentRef != caller.EnvironmentRef {
+				return ErrCommandNotFound
+			}
 			if pol.DeploymentMode != tsk.DeploymentMode {
 				return fmt.Errorf("%w: SLA policy deployment mode mismatch (%s != %s)", ErrCommandInvariant, pol.DeploymentMode, tsk.DeploymentMode)
 			}
@@ -1679,6 +1693,135 @@ func (s *SLAService) AttachPolicy(ctx context.Context, caller CommandCallerConte
 			return nil
 		},
 	)
+}
+
+type SLABreachFollowUpResult struct {
+	SLAState   string            `json:"sla_state"`
+	Task       CommandTaskRecord `json:"task"`
+	Escalation EscalationRecord  `json:"escalation"`
+}
+
+// CreateBreachFollowUp atomically creates a follow-up Task and hierarchical Escalation when
+// an Incident or Task's live SLA evaluates to "at-risk" or "breached" (CAP-CMD-105).
+func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, recipientRef, rationale string) (SLABreachFollowUpResult, error) {
+	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidStrictID(recipientRef) || !cmdValidFreeText(rationale, 500) {
+		return SLABreachFollowUpResult{}, ErrCommandInvalidInput
+	}
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.create-breach-followup", targetID); err != nil {
+		return SLABreachFollowUpResult{}, err
+	}
+	now := s.now()
+	tk := cmdScopedKey{caller.TenantRef, targetID}
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	var policyID, preservedOwner string
+	var createdAt time.Time
+	var pauses []SLAPauseInterval
+	var mode DeploymentMode
+	var origInc *CommandIncidentRecord
+	if kind == Incident {
+		inc, ok := s.store.incidents[tk]
+		if !ok || inc.EnvironmentRef != caller.EnvironmentRef {
+			return SLABreachFollowUpResult{}, ErrCommandNotFound
+		}
+		if inc.State == IncidentClosed || inc.State == IncidentDuplicate {
+			return SLABreachFollowUpResult{}, ErrCommandInvariant
+		}
+		policyID, preservedOwner, createdAt, pauses, mode = inc.SLAPolicyID, inc.OwnerRef, inc.CreatedAt, inc.SLAPauses, inc.DeploymentMode
+		cp := cloneIncidentRecord(inc)
+		origInc = &cp
+	} else {
+		tsk, ok := s.store.tasks[tk]
+		if !ok || tsk.EnvironmentRef != caller.EnvironmentRef {
+			return SLABreachFollowUpResult{}, ErrCommandNotFound
+		}
+		if tsk.State == TaskCompleted || tsk.State == TaskCancelled {
+			return SLABreachFollowUpResult{}, ErrCommandInvariant
+		}
+		policyID, preservedOwner, createdAt, pauses, mode = tsk.SLAPolicyID, tsk.OwnerRef, tsk.CreatedAt, tsk.SLAPauses, tsk.DeploymentMode
+	}
+	pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, policyID}]
+	if !ok || pol.EnvironmentRef != caller.EnvironmentRef {
+		return SLABreachFollowUpResult{}, ErrCommandInvariant
+	}
+	eval := evaluateSLADeterministic(pol, createdAt, pauses, now)
+	if eval == nil || (eval.State != "at-risk" && eval.State != "breached") {
+		return SLABreachFollowUpResult{}, fmt.Errorf("%w: follow-up requires at-risk or breached SLA, got %v", ErrCommandInvariant, eval)
+	}
+	taskID := newCommandID("tsk")
+	escID := newCommandID("esc")
+	taskRec := CommandTaskRecord{
+		TaskID:         taskID,
+		TenantRef:      caller.TenantRef,
+		EnvironmentRef: caller.EnvironmentRef,
+		DeploymentMode: mode,
+		Title:          fmt.Sprintf("SLA %s follow-up for %s", eval.State, targetID),
+		ExpectedResult: "Restore SLA compliance or document approved mitigation",
+		SourceKind:     "sla",
+		SourceID:       targetID,
+		OwnerRef:       recipientRef,
+		Priority:       "p0",
+		State:          TaskOpen,
+		SourceMutated:  false,
+		Revision:       1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		AuditTrail: []CommandAuditEntry{{
+			AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "sla.create-breach-task", Capability: "CAP-CMD-105", TargetKind: "task", TargetID: taskID,
+			Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+		}},
+	}
+	if kind == Incident {
+		taskRec.IncidentID = targetID
+		updInc := cloneIncidentRecord(*origInc)
+		updInc.LinkedTaskIDs = append(updInc.LinkedTaskIDs, taskID)
+		updInc.Revision++
+		updInc.UpdatedAt = now
+		s.store.incidents[tk] = updInc
+	}
+	escRec := EscalationRecord{
+		EscalationID:       escID,
+		TenantRef:          caller.TenantRef,
+		EnvironmentRef:     caller.EnvironmentRef,
+		TargetKind:         kind,
+		TargetID:           targetID,
+		Type:               EscalationHierarchical,
+		State:              EscalationRequested,
+		InitiatedBy:        caller.ActorRef,
+		PreservedOwnerRef:  preservedOwner,
+		TargetRecipientRef: recipientRef,
+		Rationale:          strings.TrimSpace(rationale),
+		Notifications: []EscalationNotification{{
+			NotificationID: newCommandID("enot"),
+			RecipientRef:   recipientRef,
+			Message:        fmt.Sprintf("SLA %s escalation for %s %s", eval.State, kind, targetID),
+			SentAt:         now,
+		}},
+		LocalDecisionMade:   false,
+		LocalActionExecuted: false,
+		Revision:            1,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+		AuditTrail: []CommandAuditEntry{{
+			AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "sla.create-breach-escalation", Capability: "CAP-CMD-105", TargetKind: "escalation", TargetID: escID,
+			Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+		}},
+	}
+	tKey := cmdScopedKey{caller.TenantRef, taskID}
+	eKey := cmdScopedKey{caller.TenantRef, escID}
+	s.store.tasks[tKey] = cloneTaskRecord(taskRec)
+	s.store.escalations[eKey] = cloneEscalationRecord(escRec)
+	if err := s.store.persistLocked(); err != nil {
+		delete(s.store.tasks, tKey)
+		delete(s.store.escalations, eKey)
+		if origInc != nil {
+			s.store.incidents[tk] = *origInc
+		}
+		return SLABreachFollowUpResult{}, err
+	}
+	return SLABreachFollowUpResult{SLAState: eval.State, Task: cloneTaskRecord(taskRec), Escalation: cloneEscalationRecord(escRec)}, nil
 }
 
 func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, timezone, reason string) (*AuthorizedSLA, error) {

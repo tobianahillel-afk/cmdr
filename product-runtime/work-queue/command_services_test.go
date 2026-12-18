@@ -993,7 +993,19 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 		t.Fatalf("TransitionIncident duplicate: %+v err=%v", dupInc, err)
 	}
 
-	// BulkAssign on Task + Bulk negative paths (all-excluded preview, wrong actor, stale during execute, export negative).
+	// BulkAssign on Task + Bulk negative paths (stale task excluded per CAP-CMD-109, then refreshed & executed).
+	bpStale, err := bulkSvc.PreviewBulkAction(ctx, alice, BulkAssign, "alice", []BulkTarget{
+		{Kind: Task, ID: "tsk-a"}, {Kind: Incident, ID: "inc-dup-src"}, {Kind: Kind("Bad"), ID: "x"},
+	})
+	if err != nil || len(bpStale.Included) != 0 || len(bpStale.Excluded) != 3 || bpStale.Excluded[0].Reason != "stale-source" {
+		t.Fatalf("PreviewBulkAction on stale task must exclude stale-source: %+v err=%v", bpStale, err)
+	}
+	if err := incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", SourceFreshness{
+		Source: "cmd", ObservedAt: now.Format(time.RFC3339Nano), Health: "available",
+		PolicyVersion: "v1", AgingAfterSeconds: 600, StaleAfterSeconds: 1800,
+	}, "refresh task freshness before bulk assign"); err != nil {
+		t.Fatalf("refresh Task freshness: %v", err)
+	}
 	bpAsgn, err := bulkSvc.PreviewBulkAction(ctx, alice, BulkAssign, "alice", []BulkTarget{
 		{Kind: Task, ID: "tsk-a"}, {Kind: Incident, ID: "inc-dup-src"}, {Kind: Kind("Bad"), ID: "x"},
 	})
@@ -1481,4 +1493,121 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 		t.Fatalf("tsk-rb did not roll back: got state %s", gotTsk.State)
 	}
 	_ = tskDep
+}
+
+func TestCommandSelfAuditHardeningSLABreachFollowUpAndStaleTaskGuards(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemoryCommandStore()
+	pol := &stubCmdPolicy{}
+	auth := newStubCmdAuth()
+	auth.Grant("alice", "tenant-a", "prod", fullCmdPerms()...)
+	auth.Grant("bob", "tenant-a", "prod", fullCmdPerms()...)
+	casePort := &stubCasePort{}
+	govPort := &stubGovernPort{}
+
+	owner, _ := NewCanonicalCommandOwner(store, auth, casePort)
+	queueSvc, _ := NewCommandQueueService(store, owner, pol)
+	ownSvc, _ := NewOwnershipService(store, pol)
+	slaSvc, _ := NewSLAService(store, pol)
+	incSvc, _ := NewIncidentService(store, pol, casePort, govPort)
+	tskSvc, _ := NewTaskService(store, pol)
+	bulkSvc, _ := NewBulkService(store, auth, pol, nil)
+	escSvc, _ := NewEscalationService(store, pol, casePort, govPort)
+
+	alice := makeCmdCaller("alice", "tenant-a", "prod", DeploymentInternal)
+	bob := makeCmdCaller("bob", "tenant-a", "prod", DeploymentInternal)
+	now := time.Now().UTC()
+
+	// 1. RegisterCanonicalOwnership rejects missing Incident/Task!
+	if _, err := ownSvc.RegisterCanonicalOwnership(ctx, alice, RegisterCanonicalOwnershipRequest{
+		Kind: Incident, ObjectID: "missing-inc", ProductOwner: "o", RegisterSource: "s", RegisterVersion: "v1", IdentityStatus: "resolved",
+	}); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("missing Incident canonical ownership must fail, got %v", err)
+	}
+	if _, err := ownSvc.RegisterCanonicalOwnership(ctx, alice, RegisterCanonicalOwnershipRequest{
+		Kind: Task, ObjectID: "missing-tsk", ProductOwner: "o", RegisterSource: "s", RegisterVersion: "v1", IdentityStatus: "resolved",
+	}); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("missing Task canonical ownership must fail, got %v", err)
+	}
+
+	// 2. CreateTask validates alert & incident SourceID even without IncidentID!
+	if _, err := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{
+		Title: "Bad Alert Ref", ExpectedResult: "E", SourceKind: "alert", SourceID: "missing-alrt",
+	}); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("missing alert source on CreateTask must fail, got %v", err)
+	}
+	if _, err := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{
+		Title: "Bad Inc Ref", ExpectedResult: "E", SourceKind: "incident", SourceID: "missing-inc",
+	}); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("missing incident source on CreateTask must fail, got %v", err)
+	}
+
+	// 3. SLAService.CreateBreachFollowUp on breached Incident & Task (and blocked on healthy!).
+	_, _ = incSvc.CreateOrDeduplicateIncident(ctx, alice, CreateIncidentRequest{IncidentID: "inc-sla", Title: "SLA Incident", SourceRef: "cmd", SourceVersion: "v1"})
+	_, _ = tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-sla", Title: "SLA Task", ExpectedResult: "Verify", SourceKind: "incident", SourceID: "inc-sla"})
+	_, _ = slaSvc.RegisterPolicy(ctx, alice, SLAPolicyRecord{
+		PolicyID: "pol-short", Version: "v1", PolicySource: "cat", CalendarSource: "24x7", Timezone: "UTC",
+		DeploymentMode: DeploymentInternal, TargetSeconds: 60, AtRiskThresholdSeconds: 20, ApproachingSeconds: 40, PauseAllowed: true, Applicable: true,
+	})
+	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-sla", "pol-short", "attach")
+	_ = slaSvc.AttachPolicy(ctx, alice, Task, "tsk-sla", "pol-short", "attach")
+	// Healthy SLA must reject CreateBreachFollowUp!
+	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", "bob", "too early"); !errors.Is(err, ErrCommandInvariant) {
+		t.Fatalf("healthy SLA must reject CreateBreachFollowUp, got %v", err)
+	}
+	// Advance SLA clock past target -> breached -> CreateBreachFollowUp creates Task + Escalation!
+	slaSvc.now = func() time.Time { return now.Add(2 * time.Minute) }
+	fuInc, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", "bob", "sla breached")
+	if err != nil || fuInc.SLAState != "breached" || fuInc.Task.SourceKind != "sla" || fuInc.Escalation.Type != EscalationHierarchical {
+		t.Fatalf("CreateBreachFollowUp Incident: %+v err=%v", fuInc, err)
+	}
+	fuTsk, err := slaSvc.CreateBreachFollowUp(ctx, alice, Task, "tsk-sla", "bob", "task sla breached")
+	if err != nil || fuTsk.SLAState != "breached" {
+		t.Fatalf("CreateBreachFollowUp Task: %+v err=%v", fuTsk, err)
+	}
+	// Zero-match search sets State == "no-authorized-items".
+	if qr, err := queueSvc.QueryWorkQueue(ctx, alice, QueryWorkQueueRequest{SearchQuery: "zzz-no-match"}); err != nil || qr.Result.State != "no-authorized-items" {
+		t.Fatalf("zero-match search must set no-authorized-items, got %+v err=%v", qr, err)
+	}
+
+	// 4. BulkService stale Task exclusion on Preview + stale Task failure on Execute!
+	staleFresh := SourceFreshness{
+		Source: "cmd", ObservedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano), Health: "available",
+		PolicyVersion: "v1", AgingAfterSeconds: 60, StaleAfterSeconds: 120,
+	}
+	prevFresh, err := bulkSvc.PreviewBulkAction(ctx, alice, BulkUpdatePriority, "p0", []BulkTarget{{Kind: Task, ID: "tsk-sla"}})
+	if err != nil || len(prevFresh.Included) != 1 {
+		t.Fatalf("Preview fresh task: %+v err=%v", prevFresh, err)
+	}
+	// Task becomes stale between Preview and Execute -> Execute fails closed on stale-source!
+	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-sla", staleFresh, "stale")
+	bjStale, err := bulkSvc.ExecuteBulkAction(ctx, alice, prevFresh.PreviewID, "stale task exec", "")
+	if err != nil || bjStale.State != "failed" || bjStale.Results[0].Reason != "stale-source" {
+		t.Fatalf("stale Task must fail ExecuteBulkAction, got %+v err=%v", bjStale, err)
+	}
+	// Preview on already-stale Task excludes it immediately!
+	prevStale, err := bulkSvc.PreviewBulkAction(ctx, alice, BulkUpdatePriority, "p0", []BulkTarget{{Kind: Task, ID: "tsk-sla"}})
+	if err != nil || len(prevStale.Included) != 0 || len(prevStale.Excluded) != 1 || prevStale.Excluded[0].Reason != "stale-source" {
+		t.Fatalf("stale Task must be excluded on Preview, got %+v err=%v", prevStale, err)
+	}
+
+	// 5. Escalation: double handoff rejected; AcceptEscalation(takeOwnership) blocked after Incident closed!
+	escInv, _ := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-sla", Type: EscalationInvestigate, TargetRecipientRef: "bob", Rationale: "inv"})
+	if _, _, err := escSvc.HandoffToInvestigate(ctx, alice, escInv.EscalationID, "case-1", "", "", "first"); err != nil {
+		t.Fatalf("first HandoffToInvestigate: %v", err)
+	}
+	if _, _, err := escSvc.HandoffToInvestigate(ctx, alice, escInv.EscalationID, "case-1", "", "", "second"); !errors.Is(err, ErrCommandConflict) {
+		t.Fatalf("double HandoffToInvestigate must fail ErrCommandConflict, got %v", err)
+	}
+	escOpen, _ := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-sla", Type: EscalationFunctional, TargetRecipientRef: "bob", Rationale: "esc"})
+	_, _ = incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{IncidentID: "inc-sla", TargetState: IncidentClosed, Rationale: "closed"})
+	if _, err := escSvc.AcceptEscalation(ctx, bob, escOpen.EscalationID, true, "closed incident"); !errors.Is(err, ErrCommandInvariant) {
+		t.Fatalf("AcceptEscalation(takeOwnership) on closed Incident must fail, got %v", err)
+	}
+	// Rollback check on CreateBreachFollowUp.
+	_, _ = incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{IncidentID: "inc-sla", TargetState: IncidentReopened, Rationale: "reopen"})
+	store.path = t.TempDir()
+	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", "bob", "persist fail"); err == nil {
+		t.Fatal("expected persist failure on CreateBreachFollowUp")
+	}
 }

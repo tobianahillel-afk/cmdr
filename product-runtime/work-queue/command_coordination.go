@@ -643,6 +643,17 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 	if _, exists := s.store.tasks[k]; exists {
 		return CommandTaskRecord{}, ErrCommandConflict
 	}
+	if req.SourceKind == "incident" && req.IncidentID == "" {
+		if srcInc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, req.SourceID}]; !ok || srcInc.EnvironmentRef != caller.EnvironmentRef {
+			return CommandTaskRecord{}, ErrCommandNotFound
+		} else if srcInc.State == IncidentClosed || srcInc.State == IncidentDuplicate {
+			return CommandTaskRecord{}, ErrCommandInvariant
+		}
+	} else if req.SourceKind == "alert" {
+		if srcAl, ok := s.store.alerts[cmdScopedKey{caller.TenantRef, req.SourceID}]; !ok || srcAl.EnvironmentRef != caller.EnvironmentRef {
+			return CommandTaskRecord{}, ErrCommandNotFound
+		}
+	}
 	var origInc *CommandIncidentRecord
 	var incKey cmdScopedKey
 	if req.IncidentID != "" {
@@ -1014,6 +1025,12 @@ func (s *BulkService) PreviewBulkAction(ctx context.Context, caller CommandCalle
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "terminal-state"})
 				continue
 			}
+			if tsk.SourceFreshness != nil {
+				if fp, fErr := sourceFreshness(tsk.SourceFreshness, now); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
+					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "stale-source"})
+					continue
+				}
+			}
 			before, field := tsk.OwnerRef, "owner"
 			if action == BulkUpdatePriority {
 				field, before = "priority", tsk.Priority
@@ -1069,14 +1086,22 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 			results = append(results, BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "live-acl-revoked", BeforeRev: item.ExpectedRevision})
 			continue
 		}
-		// Re-check live CAP-CMD-109 freshness before mutating!
+		// Re-check live CAP-CMD-109 freshness on BOTH Incidents and Tasks before mutating!
+		var itemFresh *SourceFreshness
 		if item.Kind == Incident {
-			if inc, iOK := s.store.GetIncident(caller.TenantRef, caller.EnvironmentRef, item.ID); iOK && inc.SourceFreshness != nil {
-				if fp, fErr := sourceFreshness(inc.SourceFreshness, now); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
-					failed++
-					results = append(results, BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision})
-					continue
-				}
+			if inc, iOK := s.store.GetIncident(caller.TenantRef, caller.EnvironmentRef, item.ID); iOK {
+				itemFresh = inc.SourceFreshness
+			}
+		} else {
+			if tsk, tOK := s.store.GetTask(caller.TenantRef, caller.EnvironmentRef, item.ID); tOK {
+				itemFresh = tsk.SourceFreshness
+			}
+		}
+		if itemFresh != nil {
+			if fp, fErr := sourceFreshness(itemFresh, now); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
+				failed++
+				results = append(results, BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision})
+				continue
 			}
 		}
 		var execErr error
@@ -1353,25 +1378,35 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	tk := cmdScopedKey{caller.TenantRef, orig.TargetID}
 	if takeOwnership {
 		if orig.TargetKind == Incident {
-			if inc, iOK := s.store.incidents[tk]; iOK && inc.EnvironmentRef == caller.EnvironmentRef {
-				cp := cloneIncidentRecord(inc)
-				rollbackInc = &cp
-				_ = closeAndAppendOwnershipPeriod(&inc.OwnershipHistory, caller.ActorRef, inc.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
-				inc.OwnerRef = caller.ActorRef
-				inc.Revision++
-				inc.UpdatedAt = now
-				s.store.incidents[tk] = inc
+			inc, iOK := s.store.incidents[tk]
+			if !iOK || inc.EnvironmentRef != caller.EnvironmentRef {
+				return EscalationRecord{}, ErrCommandNotFound
 			}
+			if inc.State == IncidentClosed || inc.State == IncidentDuplicate {
+				return EscalationRecord{}, ErrCommandInvariant
+			}
+			cp := cloneIncidentRecord(inc)
+			rollbackInc = &cp
+			_ = closeAndAppendOwnershipPeriod(&inc.OwnershipHistory, caller.ActorRef, inc.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
+			inc.OwnerRef = caller.ActorRef
+			inc.Revision++
+			inc.UpdatedAt = now
+			s.store.incidents[tk] = inc
 		} else {
-			if tsk, tOK := s.store.tasks[tk]; tOK && tsk.EnvironmentRef == caller.EnvironmentRef {
-				cp := cloneTaskRecord(tsk)
-				rollbackTsk = &cp
-				_ = closeAndAppendOwnershipPeriod(&tsk.OwnershipHistory, caller.ActorRef, tsk.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
-				tsk.OwnerRef = caller.ActorRef
-				tsk.Revision++
-				tsk.UpdatedAt = now
-				s.store.tasks[tk] = tsk
+			tsk, tOK := s.store.tasks[tk]
+			if !tOK || tsk.EnvironmentRef != caller.EnvironmentRef {
+				return EscalationRecord{}, ErrCommandNotFound
 			}
+			if tsk.State == TaskCompleted || tsk.State == TaskCancelled {
+				return EscalationRecord{}, ErrCommandInvariant
+			}
+			cp := cloneTaskRecord(tsk)
+			rollbackTsk = &cp
+			_ = closeAndAppendOwnershipPeriod(&tsk.OwnershipHistory, caller.ActorRef, tsk.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now)
+			tsk.OwnerRef = caller.ActorRef
+			tsk.Revision++
+			tsk.UpdatedAt = now
+			s.store.tasks[tk] = tsk
 		}
 	}
 	s.store.escalations[k] = cloneEscalationRecord(upd)
@@ -1446,6 +1481,9 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	if orig.Type != EscalationInvestigate || orig.TargetKind != Incident {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandInvariant
 	}
+	if orig.State != EscalationRequested && orig.State != EscalationAccepted {
+		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
+	}
 	incSvc := &IncidentService{store: s.store, policy: s.policy, caseHand: s.caseHand, governPort: s.governPort, now: s.now}
 	handoff, err := incSvc.OpenOrLinkInvestigateCase(ctx, caller, orig.TargetID, existingCaseID, title, objective, rationale)
 	if err != nil {
@@ -1458,6 +1496,9 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	cur, ok := s.store.escalations[k]
 	if !ok || cur.EnvironmentRef != caller.EnvironmentRef {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandNotFound
+	}
+	if cur.Revision != orig.Revision || (cur.State != EscalationRequested && cur.State != EscalationAccepted) {
+		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
 	upd := cloneEscalationRecord(cur)
 	upd.LinkedCaseID = handoff.CaseID
@@ -1490,6 +1531,9 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	if orig.Type != EscalationGovern || orig.TargetKind != Incident {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandInvariant
 	}
+	if orig.State != EscalationRequested && orig.State != EscalationAccepted {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
+	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermGovernActionRequestCreate, "CAP-CMD-110", "escalation.submit-govern-action-request", escID); err != nil {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, err
 	}
@@ -1499,6 +1543,9 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	incSnap, ok := s.store.GetIncident(caller.TenantRef, caller.EnvironmentRef, orig.TargetID)
 	if !ok {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
+	}
+	if incSnap.State == IncidentClosed || incSnap.State == IncidentDuplicate {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandInvariant
 	}
 	if incSnap.SourceFreshness != nil {
 		if fp, fErr := sourceFreshness(incSnap.SourceFreshness, s.now()); fErr == nil && (fp.State == "stale" || fp.State == "source-unavailable") {
@@ -1523,6 +1570,9 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	cur, ok := s.store.escalations[k]
 	if !ok || cur.EnvironmentRef != caller.EnvironmentRef {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
+	}
+	if cur.Revision != orig.Revision || (cur.State != EscalationRequested && cur.State != EscalationAccepted) {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
 	}
 	upd := cloneEscalationRecord(cur)
 	upd.GovernActionReqID = receipt.ActionRequestID

@@ -362,7 +362,13 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	if res, err := ws.Govern.ReadAuthorizedGovernResult(ctx, "alice", "tenant-a", "prod", "missing-res"); err != nil || res != nil {
 		t.Fatalf("missing govern result must return nil, got %+v err=%v", res, err)
 	}
-	srcBridge := &WorkspaceTimelineSourceBridge{auth: ws.Auth}
+	srcBridge := &WorkspaceTimelineSourceBridge{auth: ws.Auth, cases: ws.CaseBridge}
+	if _, err := srcBridge.ResolveSourceIdentity(ctx, "", "prod", "case-active-2", "art"); err == nil {
+		t.Fatal("empty tenant ResolveSourceIdentity must fail")
+	}
+	if _, err := srcBridge.ResolveSourceIdentity(ctx, "tenant-a", "prod", caseHandoff.CaseID, "art"); err == nil {
+		t.Fatal("revoked case ResolveSourceIdentity must fail")
+	}
 	if dec, _ := srcBridge.AuthorizeSourceRead(ctx, aliceTL, timeline.SourceOwnerIdentity{Tenant: "other", Environment: "prod"}, "perm.investigate.artifact.read"); dec != "deny" {
 		t.Fatal("cross-tenant timeline source must deny")
 	}
