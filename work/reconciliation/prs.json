@@ -5339,5 +5339,39 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "CAP-INV-002 durable Event Search engine, CAP-INV-004 Event Inspection actions & real HTTP host adapters (with Codex P1 redaction withholding), CAP-INV-006 Saved Query Assets 7-state durable service & Event Search execution, CAP-INV-005 Hunt Management 7-state durable service & selective Case promotion, and PR #255 reconciliation."
+  },
+  {
+    "pr_number": 257,
+    "title": "feat(investigate): complete CAP-INV-101..105, 107..110 durable services, 7-module wiring & Parcours A-E E2E",
+    "head_branch": "feat/phase3-investigate-cases-evidence-timeline",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Phase 3 Part 2 Investigate Completion: adds durable FileInvestigateCaseStore, CaseService (9 states, multi-Incident read-only linking, Hunt/Search/Inspection intake preserving SelectedReferences & verified telemetry SourceRef), SavedViewService, CanonicalCaseQueueResolver, HypothesisService, ObjectLinkService (zero silent merges), ArtifactService (OPEN-014), EvidenceService (4 separate dimensions, live non-artifact EvidenceSourceResolverPort, non-destructive contests, tenant/env-scoped notifications), FindingService (human + AI SoD, zero auto-Decision/Result); CAP-INV-110 durable FileTimelineEntryStore, TimelineMutationService (out-of-lock live Case+source re-auth, anti-promotion, period comparison, gap detection, CAP-INV-112/114 prep), CanonicalTimelineProvider (0 external go.mod deps); 7-module InvestigateWorkspace wiring & AI-free Parcours A-E E2E certification; remediates all 12 L2 Round 1 findings (10 P1, 2 P2) and all 3 Codex findings (P1 PRRT_kwDOR7G4ec7F3OzZ, P2 PRRT_kwDOR7G4ec7F3Ozf, P2 PRRT_kwDOR7G4ec7F3Ozn); reconciles PR #256; independent read-only L2 Round 4 L2_APPROVE at c76541dd (0 P0/P1/P2), PR 12/12 checks PASS (kernel 50185227532, full-kernel 50185227872, measured-closure 50185227400, coexist 50185227440, same-origin 50185227466, timeline 50185227543), post-merge main 6/6 workflows PASS (engineering-kernel 50189135436, engineering-kernel-full 50189134906, case-queue-closure 50189134850, command-investigate-readonly-host 50189134779, investigation-timeline-runtime 50189135037, coexist 50189135248), squash-merged without --admin at commit b0cfaa690d78c64782504c85515e208eeea52482.",
+    "commit": "b0cfaa690d78c64782504c85515e208eeea52482",
+    "files_introduced": [
+      "engineering/architecture/boundaries.json",
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/case-queue/case_lifecycle.go",
+      "product-runtime/case-queue/evidence_findings.go",
+      "product-runtime/case-queue/go.mod",
+      "product-runtime/case-queue/services_test.go",
+      "product-runtime/case-queue/store.go",
+      "product-runtime/case-search-workbench/go.mod",
+      "product-runtime/case-search-workbench/investigate_journeys_e2e_test.go",
+      "product-runtime/case-search-workbench/investigate_wiring.go",
+      "product-runtime/hunt-management/service.go",
+      "product-runtime/hunt-management/service_test.go",
+      "product-runtime/investigation-timeline/durable_service.go",
+      "product-runtime/investigation-timeline/durable_service_test.go",
+      "product-runtime/investigation-timeline/source_routing.go",
+      "tools/cmdr-dev/hunt_management_e2e.go",
+      "work/lots/E10-INV-005D/HANDOFF.json",
+      "work/lots/E10-INV-101F/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "CAP-INV-101..105/107..109 durable Case/SavedView/Hypothesis/Entity/Artifact/Evidence/Finding services (incl. live non-artifact EvidenceSourceResolverPort & Hunt promotion SelectedReferences/SourceRef provenance), CAP-INV-110 durable Investigation Timeline store/mutations/CanonicalTimelineProvider, 7-module InvestigateWorkspace wiring & Parcours A-E E2E certification, and PR #256 reconciliation."
   }
 ]

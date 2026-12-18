@@ -1,0 +1,1326 @@
+package workqueue
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	// Canonical Command, Shared, Investigate & Govern permissions (permission-catalog.md).
+	PermCommandRead               = "perm.command.read"
+	PermCommandCoordinate         = "perm.command.coordinate"
+	PermIncidentRead              = "perm.command.incident.read"
+	PermIncidentManage            = "perm.command.incident.manage"
+	PermAlertRead                 = "perm.command.alert.read"
+	PermAlertManage               = "perm.command.alert.manage"
+	PermSignalRead                = "perm.command.signal.read"
+	PermSignalManage              = "perm.command.signal.manage"
+	PermDetectionRead             = "perm.command.detection.read"
+	PermDetectionManage           = "perm.command.detection.manage"
+	PermTaskManage                = "perm.command.task.manage"
+	PermCommandSavedViewShare     = "perm.command.saved-view.share"
+	PermSLAPolicyRead             = "perm.command.sla.read"
+	PermSLAPolicyManage           = "perm.command.sla.manage"
+	PermSharedSavedViewRead       = "perm.shared-capabilities.saved-view.read"
+	PermSharedSavedViewManage     = "perm.shared-capabilities.saved-view.manage"
+	PermSharedOwnershipRead       = "perm.shared-capabilities.ownership.read"
+	PermSharedOwnershipManage     = "perm.shared-capabilities.ownership.manage"
+	PermSharedExportCreate        = "perm.shared-capabilities.export.create"
+	PermInvestigateCaseRead       = "perm.investigate.case.read"
+	PermInvestigateCaseCreate     = "perm.investigate.case.create"
+	PermGovernActionRequestCreate = "perm.govern.action-request.create"
+	PermGovernResultRead          = "perm.govern.result.read"
+
+	// Govern-exclusive permissions Command MUST NEVER locally exercise.
+	permGovernDecisionApprove     = "perm.govern.decision.approve"
+	permGovernResponseRunExecute  = "perm.govern.response-run.execute"
+	permGovernResponseRunRollback = "perm.govern.response-run.rollback"
+
+	maxCommandStoreBytes = 4 << 20
+)
+
+var (
+	ErrCommandUnauthorized    = errors.New("command: unauthorized")
+	ErrCommandPolicyRequired  = errors.New("command: OPEN-013 Class-2 policy port required")
+	ErrCommandMSSPReadOnly    = errors.New("command: ADR-0008 MSSP aggregated views are strictly read-only")
+	ErrCommandInvalidInput    = errors.New("command: invalid input")
+	ErrCommandNotFound        = errors.New("command: not found")
+	ErrCommandConflict        = errors.New("command: version or state conflict")
+	ErrCommandInvariant       = errors.New("command: canonical invariant violation")
+	ErrCommandStaleMutation   = errors.New("command: stale or unavailable source blocks unsafe mutation")
+	ErrCommandStoreInvalid    = errors.New("command: invalid durable store")
+	ErrCommandGovernBoundary  = errors.New("command: Govern decision/execution authority cannot run locally in Command")
+	ErrCommandPreviewRequired = errors.New("command: valid bulk preview required before execution")
+)
+
+var (
+	cmdIDSeq         uint64
+	cmdSecretTokenRe = regexp.MustCompile(`(^|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})`)
+	cmdSecretKVRe    = regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(?:password|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization))(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)`)
+	cmdPEMRe         = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+)
+
+func cmdContainsRawSecret(v string) bool {
+	return cmdPEMRe.MatchString(v) || cmdSecretTokenRe.MatchString(v) || cmdSecretKVRe.MatchString(v)
+}
+
+func cmdHasUnsafeRunes(v string) bool {
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func cmdValidStrictID(v string) bool {
+	if len(v) == 0 || len(v) > 128 || !utf8.ValidString(v) || strings.TrimSpace(v) != v {
+		return false
+	}
+	if cmdHasUnsafeRunes(v) || strings.ContainsAny(v, "*% \t\r\n") || strings.EqualFold(v, "all") || cmdContainsRawSecret(v) {
+		return false
+	}
+	return true
+}
+
+func cmdValidBoundedID(v string, maxBytes int) bool {
+	return len(v) <= maxBytes && cmdValidStrictID(v)
+}
+
+func cmdValidFreeText(v string, maxBytes int) bool {
+	tr := strings.TrimSpace(v)
+	if len(tr) == 0 || tr == "*" || len(v) > maxBytes || !utf8.ValidString(v) {
+		return false
+	}
+	if cmdHasUnsafeRunes(v) || cmdContainsRawSecret(v) {
+		return false
+	}
+	return true
+}
+
+func cmdValidOptionalText(v string, maxBytes int) bool {
+	if v == "" {
+		return true
+	}
+	return cmdValidFreeText(v, maxBytes)
+}
+
+func cmdValidRFC3339(v string) bool {
+	if len(v) == 0 || len(v) > 48 || strings.TrimSpace(v) != v || cmdHasUnsafeRunes(v) {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, v)
+	return err == nil && !t.IsZero()
+}
+
+func newCommandID(prefix string) string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	seq := atomic.AddUint64(&cmdIDSeq, 1)
+	return fmt.Sprintf("%s-%s-%d", prefix, hex.EncodeToString(b[:]), seq)
+}
+
+// -------------------------------------------------------------------------
+// Canonical §14 State Enums & Policies (CAP-CMD-101..110)
+// -------------------------------------------------------------------------
+
+type DeploymentMode string
+
+const (
+	DeploymentInternal DeploymentMode = "internal"
+	DeploymentMSSP     DeploymentMode = "mssp"
+)
+
+func (m DeploymentMode) IsValid() bool {
+	return m == DeploymentInternal || m == DeploymentMSSP
+}
+
+type IncidentState string
+
+// Canonical 11 CAP-CMD-106 §14 Incident functional states.
+const (
+	IncidentNew             IncidentState = "new"
+	IncidentTriaged         IncidentState = "triaged"
+	IncidentAssigned        IncidentState = "assigned"
+	IncidentInProgress      IncidentState = "in-progress"
+	IncidentBlocked         IncidentState = "blocked"
+	IncidentPendingExternal IncidentState = "pending-external"
+	IncidentPendingDecision IncidentState = "pending-decision"
+	IncidentMonitoring      IncidentState = "monitoring"
+	IncidentResolved        IncidentState = "resolved"
+	IncidentClosed          IncidentState = "closed"
+	IncidentReopened        IncidentState = "reopened"
+)
+
+func (s IncidentState) IsValid() bool {
+	switch s {
+	case IncidentNew, IncidentTriaged, IncidentAssigned, IncidentInProgress,
+		IncidentBlocked, IncidentPendingExternal, IncidentPendingDecision,
+		IncidentMonitoring, IncidentResolved, IncidentClosed, IncidentReopened:
+		return true
+	default:
+		return false
+	}
+}
+
+type TaskState string
+
+// Canonical 10 CAP-CMD-107 §14 Task functional states.
+const (
+	TaskOpen            TaskState = "open"
+	TaskAssigned        TaskState = "assigned"
+	TaskInProgress      TaskState = "in-progress"
+	TaskBlocked         TaskState = "blocked"
+	TaskPendingExternal TaskState = "pending-external"
+	TaskPendingDecision TaskState = "pending-decision"
+	TaskVerification    TaskState = "verification"
+	TaskDone            TaskState = "done"
+	TaskCancelled       TaskState = "cancelled"
+	TaskReopened        TaskState = "reopened"
+)
+
+func (s TaskState) IsValid() bool {
+	switch s {
+	case TaskOpen, TaskAssigned, TaskInProgress, TaskBlocked,
+		TaskPendingExternal, TaskPendingDecision, TaskVerification,
+		TaskDone, TaskCancelled, TaskReopened:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s TaskState) IsTerminal() bool {
+	return s == TaskDone || s == TaskCancelled
+}
+
+type EscalationType string
+
+const (
+	EscalationFunctional   EscalationType = "functional"
+	EscalationHierarchical EscalationType = "hierarchical"
+	EscalationTechnical    EscalationType = "technical"
+	EscalationInvestigate  EscalationType = "investigate"
+	EscalationGovern       EscalationType = "govern"
+)
+
+func (t EscalationType) IsValid() bool {
+	switch t {
+	case EscalationFunctional, EscalationHierarchical, EscalationTechnical, EscalationInvestigate, EscalationGovern:
+		return true
+	default:
+		return false
+	}
+}
+
+type EscalationState string
+
+// Canonical 7 CAP-CMD-110 §14 Escalation functional states.
+const (
+	EscalationDrafted         EscalationState = "drafted"
+	EscalationSent            EscalationState = "sent"
+	EscalationAccepted        EscalationState = "accepted"
+	EscalationDeclined        EscalationState = "declined"
+	EscalationReturnedForInfo EscalationState = "returned-for-information"
+	EscalationExpired         EscalationState = "expired"
+	EscalationCancelled       EscalationState = "cancelled"
+)
+
+func (s EscalationState) IsValid() bool {
+	switch s {
+	case EscalationDrafted, EscalationSent, EscalationAccepted, EscalationDeclined,
+		EscalationReturnedForInfo, EscalationExpired, EscalationCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidCanonicalBulkJobState(s string) bool {
+	switch s {
+	case "prepared", "validated", "executing", "partial-success", "completed", "cancelled", "conflicted":
+		return true
+	default:
+		return false
+	}
+}
+
+// checkFreshnessForMutation enforces CAP-CMD-109 fail-closed freshness before unsafe mutations.
+// Malformed metadata, "stale", or "source-unavailable" ALWAYS block with ErrCommandStaleMutation.
+func checkFreshnessForMutation(sf *SourceFreshness, now time.Time) (*FreshnessProjection, error) {
+	if sf == nil {
+		return &FreshnessProjection{State: "unknown", Source: "unreported"}, nil
+	}
+	fp, err := sourceFreshness(sf, now)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid source freshness metadata", ErrCommandStaleMutation)
+	}
+	if fp.State == "stale" || fp.State == "source-unavailable" {
+		return fp, fmt.Errorf("%w: state=%s source=%s", ErrCommandStaleMutation, fp.State, fp.Source)
+	}
+	return fp, nil
+}
+
+// -------------------------------------------------------------------------
+// Caller Context & Fail-Closed OPEN-013 / ADR-0008 Authorization
+// -------------------------------------------------------------------------
+
+type CommandCallerContext struct {
+	ActorRef               string
+	TenantRef              string
+	AuthorizedTenants      []string
+	EnvironmentRef         string
+	AuthorizedEnvironments []string
+	Permissions            []string
+	DeploymentMode         DeploymentMode
+	MSSPAggregatedView     bool
+	CorrelationID          string
+}
+
+type CommandClass2PolicyRequest struct {
+	ActorRef       string
+	TenantRef      string
+	EnvironmentRef string
+	Capability     string
+	Action         string
+	TargetID       string
+	DeploymentMode DeploymentMode
+	CorrelationID  string
+}
+
+// CommandClass2PolicyPort enforces OPEN-013 fail-closed authorization for every Class-2 Command mutation.
+type CommandClass2PolicyPort interface {
+	CheckClass2Authority(ctx context.Context, req CommandClass2PolicyRequest) (bool, string, error)
+}
+
+func cmdHasPerm(perms []string, want string) bool {
+	for _, p := range perms {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}
+
+func cmdHasScope(scopes []string, want string) bool {
+	for _, s := range scopes {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func cmdValidateCaller(c CommandCallerContext) (DeploymentMode, error) {
+	// ActorRef <= 120 ensures "command:" + ActorRef stays <= 128 bytes for FactorsOwner validators.
+	if !cmdValidBoundedID(c.ActorRef, 120) || !cmdValidStrictID(c.TenantRef) || !cmdValidStrictID(c.EnvironmentRef) {
+		return "", ErrCommandInvalidInput
+	}
+	if c.CorrelationID != "" && !cmdValidStrictID(c.CorrelationID) {
+		return "", ErrCommandInvalidInput
+	}
+	mode := c.DeploymentMode
+	if mode == "" {
+		mode = DeploymentInternal
+	}
+	if !mode.IsValid() {
+		return "", ErrCommandInvalidInput
+	}
+	for _, p := range c.Permissions {
+		if !cmdValidStrictID(p) {
+			return "", ErrCommandInvalidInput
+		}
+	}
+	if !cmdHasScope(c.AuthorizedTenants, c.TenantRef) || !cmdHasScope(c.AuthorizedEnvironments, c.EnvironmentRef) {
+		return "", ErrCommandUnauthorized
+	}
+	return mode, nil
+}
+
+func authorizeCommandMutation(ctx context.Context, policy CommandClass2PolicyPort, caller CommandCallerContext, requiredPerm, capID, action, targetID string) error {
+	if ctx == nil || ctx.Err() != nil {
+		return ErrCommandUnauthorized
+	}
+	mode, err := cmdValidateCaller(caller)
+	if err != nil {
+		return err
+	}
+	// ADR-0008: MSSP cross-tenant aggregated views are strictly read-only.
+	if caller.MSSPAggregatedView {
+		return ErrCommandMSSPReadOnly
+	}
+	if requiredPerm == permGovernDecisionApprove || requiredPerm == permGovernResponseRunExecute || requiredPerm == permGovernResponseRunRollback {
+		return ErrCommandGovernBoundary
+	}
+	if !cmdHasPerm(caller.Permissions, requiredPerm) {
+		return ErrCommandUnauthorized
+	}
+	if policy == nil {
+		return ErrCommandPolicyRequired
+	}
+	allowed, _, err := policy.CheckClass2Authority(ctx, CommandClass2PolicyRequest{
+		ActorRef:       caller.ActorRef,
+		TenantRef:      caller.TenantRef,
+		EnvironmentRef: caller.EnvironmentRef,
+		Capability:     capID,
+		Action:         action,
+		TargetID:       targetID,
+		DeploymentMode: mode,
+		CorrelationID:  caller.CorrelationID,
+	})
+	if err != nil || !allowed {
+		return ErrCommandUnauthorized
+	}
+	return nil
+}
+
+func cmdSanitizeActors(in []string, exclude string) ([]string, error) {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		if !cmdValidStrictID(raw) {
+			return nil, ErrCommandInvalidInput
+		}
+		if raw == exclude || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		out = append(out, raw)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// -------------------------------------------------------------------------
+// Domain Records (Persisted Atomically in FileCommandStore)
+// -------------------------------------------------------------------------
+
+type CommandAuditEntry struct {
+	AuditID       string    `json:"audit_id"`
+	Timestamp     time.Time `json:"timestamp"`
+	ActorRef      string    `json:"actor_ref"`
+	Action        string    `json:"action"`
+	Capability    string    `json:"capability"`
+	TargetKind    string    `json:"target_kind"`
+	TargetID      string    `json:"target_id"`
+	Rationale     string    `json:"rationale,omitempty"`
+	CorrelationID string    `json:"correlation_id,omitempty"`
+}
+
+type OwnershipPeriod struct {
+	OwnerRef   string     `json:"owner_ref,omitempty"`
+	TeamRef    string     `json:"team_ref,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	EndedAt    *time.Time `json:"ended_at,omitempty"`
+	ChangedBy  string     `json:"changed_by"`
+	Provenance string     `json:"provenance"`
+	Reason     string     `json:"reason,omitempty"`
+}
+
+type AssignmentProposal struct {
+	ProposalID    string    `json:"proposal_id"`
+	ProposedOwner string    `json:"proposed_owner"`
+	ProposedTeam  string    `json:"proposed_team,omitempty"`
+	ProposedBy    string    `json:"proposed_by"`
+	AIProposed    bool      `json:"ai_proposed,omitempty"`
+	AgentRef      string    `json:"agent_ref,omitempty"`
+	AgentVersion  string    `json:"agent_version,omitempty"`
+	Rationale     string    `json:"rationale"`
+	Effective     bool      `json:"effective"` // Always false: proposals never silently change ownership.
+	Status        string    `json:"status"`    // "pending", "accepted", "declined"
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type FactorSuggestion struct {
+	SuggestionID string    `json:"suggestion_id"`
+	Dimension    string    `json:"dimension"` // "priority", "urgency", "impact"
+	Value        string    `json:"value"`
+	ProposedBy   string    `json:"proposed_by"`
+	AIProposed   bool      `json:"ai_proposed,omitempty"`
+	Rationale    string    `json:"rationale"`
+	AutoApplied  bool      `json:"auto_applied"` // Always false (CAP-CMD-104).
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type FactorDivergenceNote struct {
+	NoteID      string    `json:"note_id"`
+	Dimensions  []string  `json:"dimensions"`
+	Explanation string    `json:"explanation"`
+	AuthorRef   string    `json:"author_ref"`
+	RecordedAt  time.Time `json:"recorded_at"`
+}
+
+type SourceFactorContest struct {
+	ContestID     string    `json:"contest_id"`
+	Dimension     string    `json:"dimension"` // "severity" or "confidence"
+	ClaimedValue  string    `json:"claimed_value"`
+	TargetSource  string    `json:"target_source"`
+	Rationale     string    `json:"rationale"`
+	AuthorRef     string    `json:"author_ref"`
+	SourceMutated bool      `json:"source_mutated"` // Always false: routed back to source owner.
+	SubmittedAt   time.Time `json:"submitted_at"`
+}
+
+type SLAPauseInterval struct {
+	PausedAt  time.Time  `json:"paused_at"`
+	ResumedAt *time.Time `json:"resumed_at,omitempty"`
+	ActorRef  string     `json:"actor_ref"`
+	Reason    string     `json:"reason"`
+	Timezone  string     `json:"timezone"`
+}
+
+type StalenessAck struct {
+	AckID          string    `json:"ack_id"`
+	ActorRef       string    `json:"actor_ref"`
+	ObservedState  string    `json:"observed_state"`
+	Rationale      string    `json:"rationale"`
+	MarkedCurrent  bool      `json:"marked_current"` // Always false (CAP-CMD-109).
+	ValidationTask string    `json:"validation_task_id,omitempty"`
+	AcknowledgedAt time.Time `json:"acknowledged_at"`
+}
+
+type CommandAlertRecord struct {
+	AlertID        string    `json:"alert_id"`
+	TenantRef      string    `json:"tenant_ref"`
+	EnvironmentRef string    `json:"environment_ref"`
+	Kind           string    `json:"kind"` // "alert" or "signal"
+	DedupKey       string    `json:"dedup_key"`
+	Severity       string    `json:"severity"`
+	Confidence     string    `json:"confidence,omitempty"`
+	Status         string    `json:"status"`
+	Disposition    string    `json:"disposition,omitempty"`
+	SourceRef      string    `json:"source_ref"`
+	SourceVersion  string    `json:"source_version"`
+	ObservedAt     time.Time `json:"observed_at"`
+	IngestedAt     time.Time `json:"ingested_at"`
+}
+
+type CommandIncidentRecord struct {
+	IncidentID        string                 `json:"incident_id"`
+	TenantRef         string                 `json:"tenant_ref"`
+	EnvironmentRef    string                 `json:"environment_ref"`
+	DeploymentMode    DeploymentMode         `json:"deployment_mode"`
+	DedupKey          string                 `json:"dedup_key,omitempty"`
+	Title             string                 `json:"title"`
+	BusinessImpact    string                 `json:"business_impact,omitempty"`
+	NextAction        string                 `json:"next_action,omitempty"`
+	NextActionDueAt   string                 `json:"next_action_due_at,omitempty"`
+	State             IncidentState          `json:"state"`
+	PriorState        IncidentState          `json:"prior_state,omitempty"`
+	DuplicateOfID     string                 `json:"duplicate_of_id,omitempty"`
+	OwnerRef          string                 `json:"owner_ref,omitempty"`
+	TeamRef           string                 `json:"team_ref,omitempty"`
+	ContributorRefs   []string               `json:"contributor_refs,omitempty"`
+	WatcherRefs       []string               `json:"watcher_refs,omitempty"`
+	OwnershipHistory  []OwnershipPeriod      `json:"ownership_history,omitempty"`
+	Proposals         []AssignmentProposal   `json:"assignment_proposals,omitempty"`
+	Factors           AuthorizedFactors      `json:"factors"` // 6 distinct dimensions, never merged
+	DivergenceNotes   []FactorDivergenceNote `json:"divergence_notes,omitempty"`
+	FactorSuggestions []FactorSuggestion     `json:"factor_suggestions,omitempty"`
+	SourceContests    []SourceFactorContest  `json:"source_contests,omitempty"`
+	SLAPolicyID       string                 `json:"sla_policy_id,omitempty"`
+	SLAPauses         []SLAPauseInterval     `json:"sla_pauses,omitempty"`
+	SourceFreshness   *SourceFreshness       `json:"source_freshness,omitempty"`
+	StalenessAcks     []StalenessAck         `json:"staleness_acks,omitempty"`
+	AlertIDs          []string               `json:"alert_ids,omitempty"`
+	LinkedCaseIDs     []string               `json:"linked_case_ids,omitempty"`
+	LinkedTaskIDs     []string               `json:"linked_task_ids,omitempty"`
+	LinkedResultIDs   []string               `json:"linked_result_ids,omitempty"`
+	SourceRef         string                 `json:"source_ref"`
+	SourceVersion     string                 `json:"source_version"`
+	CloseReason       string                 `json:"close_reason,omitempty"`
+	ReopenReason      string                 `json:"reopen_reason,omitempty"`
+	Revision          uint64                 `json:"revision"`
+	CreatedAt         time.Time              `json:"created_at"`
+	UpdatedAt         time.Time              `json:"updated_at"`
+	AuditTrail        []CommandAuditEntry    `json:"audit_trail,omitempty"`
+}
+
+type CommandTaskRecord struct {
+	TaskID            string               `json:"task_id"`
+	TenantRef         string               `json:"tenant_ref"`
+	EnvironmentRef    string               `json:"environment_ref"`
+	DeploymentMode    DeploymentMode       `json:"deployment_mode"`
+	Title             string               `json:"title"`
+	ExpectedResult    string               `json:"expected_result"`
+	SourceKind        string               `json:"source_kind"` // "incident", "alert", "result", "sla", "improvement", "standalone"
+	SourceID          string               `json:"source_id,omitempty"`
+	IncidentID        string               `json:"incident_id,omitempty"`
+	ResultID          string               `json:"result_id,omitempty"`
+	ImprovementAction bool                 `json:"improvement_action,omitempty"`
+	OwnerRef          string               `json:"owner_ref,omitempty"`
+	TeamRef           string               `json:"team_ref,omitempty"`
+	ContributorRefs   []string             `json:"contributor_refs,omitempty"`
+	WatcherRefs       []string             `json:"watcher_refs,omitempty"`
+	OwnershipHistory  []OwnershipPeriod    `json:"ownership_history,omitempty"`
+	Proposals         []AssignmentProposal `json:"assignment_proposals,omitempty"`
+	Priority          string               `json:"priority,omitempty"`
+	Factors           AuthorizedFactors    `json:"factors"`
+	DueAt             string               `json:"due_at,omitempty"`
+	SLAPolicyID       string               `json:"sla_policy_id,omitempty"`
+	SLAPauses         []SLAPauseInterval   `json:"sla_pauses,omitempty"`
+	SourceFreshness   *SourceFreshness     `json:"source_freshness,omitempty"`
+	StalenessAcks     []StalenessAck       `json:"staleness_acks,omitempty"`
+	State             TaskState            `json:"state"`
+	DependsOnTaskIDs  []string             `json:"depends_on_task_ids,omitempty"`
+	BlockerReason     string               `json:"blocker_reason,omitempty"`
+	Outcome           string               `json:"outcome,omitempty"`
+	CloseReason       string               `json:"close_reason,omitempty"`
+	ReopenReason      string               `json:"reopen_reason,omitempty"`
+	SourceMutated     bool                 `json:"source_mutated"` // Always false (CAP-CMD-107).
+	Revision          uint64               `json:"revision"`
+	CreatedAt         time.Time            `json:"created_at"`
+	UpdatedAt         time.Time            `json:"updated_at"`
+	AuditTrail        []CommandAuditEntry  `json:"audit_trail,omitempty"`
+}
+
+type CanonicalOwnershipRecord struct {
+	Kind              Kind      `json:"kind"`
+	ObjectID          string    `json:"object_id"`
+	TenantRef         string    `json:"tenant_ref"`
+	EnvironmentRef    string    `json:"environment_ref"`
+	ProductOwner      string    `json:"product_owner,omitempty"`
+	RegisterSource    string    `json:"register_source"`
+	RegisterVersion   string    `json:"register_version"`
+	IdentityStatus    string    `json:"identity_status"` // "resolved", "identity-unresolved", "unknown"
+	GovernApproverRef string    `json:"govern_approver_ref,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type SLAPolicyRecord struct {
+	PolicyID               string         `json:"policy_id"`
+	TenantRef              string         `json:"tenant_ref"`
+	EnvironmentRef         string         `json:"environment_ref"`
+	DeploymentMode         DeploymentMode `json:"deployment_mode"`
+	Version                string         `json:"version"`
+	PolicySource           string         `json:"policy_source"`
+	CalendarSource         string         `json:"calendar_source"`
+	Timezone               string         `json:"timezone"`
+	TargetSeconds          int64          `json:"target_seconds"`
+	AtRiskThresholdSeconds int64          `json:"at_risk_threshold_seconds"`
+	ApproachingSeconds     int64          `json:"approaching_seconds"`
+	PauseAllowed           bool           `json:"pause_allowed"`
+	Applicable             bool           `json:"applicable"`
+	CreatedAt              time.Time      `json:"created_at"`
+}
+
+type CommandSavedViewColumn struct {
+	Name           string `json:"name"`
+	RequiredPerm   string `json:"required_perm,omitempty"`
+	AccessDecision string `json:"access_decision"` // Must be "allow" on save.
+}
+
+type CommandSavedViewRecord struct {
+	ViewID         string                   `json:"view_id"`
+	TenantRef      string                   `json:"tenant_ref"`
+	EnvironmentRef string                   `json:"environment_ref"`
+	Name           string                   `json:"name"`
+	OwnerRef       string                   `json:"owner_ref"`
+	SharedWith     []string                 `json:"shared_with,omitempty"`
+	BaseView       View                     `json:"base_view"`
+	StatusFilter   string                   `json:"status_filter,omitempty"`
+	OwnerFilter    string                   `json:"owner_filter,omitempty"`
+	GroupBy        string                   `json:"group_by,omitempty"`
+	SortOrder      string                   `json:"sort_order,omitempty"`
+	SearchQuery    string                   `json:"search_query,omitempty"`
+	Columns        []CommandSavedViewColumn `json:"columns,omitempty"`
+	Version        string                   `json:"version"`
+	SchemaVersion  int                      `json:"schema_version"`
+	Revoked        bool                     `json:"revoked,omitempty"`
+	Revision       uint64                   `json:"revision"`
+	CreatedAt      time.Time                `json:"created_at"`
+	UpdatedAt      time.Time                `json:"updated_at"`
+	AuditTrail     []CommandAuditEntry      `json:"audit_trail,omitempty"`
+}
+
+type EscalationNotification struct {
+	NotificationID string    `json:"notification_id"`
+	RecipientRef   string    `json:"recipient_ref"`
+	Message        string    `json:"message"`
+	SentAt         time.Time `json:"sent_at"`
+}
+
+type EscalationRecord struct {
+	EscalationID        string                   `json:"escalation_id"`
+	TenantRef           string                   `json:"tenant_ref"`
+	EnvironmentRef      string                   `json:"environment_ref"`
+	TargetKind          Kind                     `json:"target_kind"`
+	TargetID            string                   `json:"target_id"`
+	Type                EscalationType           `json:"type"`
+	State               EscalationState          `json:"state"`
+	InitiatedBy         string                   `json:"initiated_by"`
+	PreservedOwnerRef   string                   `json:"preserved_owner_ref,omitempty"`
+	TargetRecipientRef  string                   `json:"target_recipient_ref"`
+	Rationale           string                   `json:"rationale"`
+	ResponseNote        string                   `json:"response_note,omitempty"`
+	LinkedCaseID        string                   `json:"linked_case_id,omitempty"`
+	GovernActionReqID   string                   `json:"govern_action_request_id,omitempty"`
+	Notifications       []EscalationNotification `json:"notifications,omitempty"`
+	LocalDecisionMade   bool                     `json:"local_decision_made"`   // Always false (CAP-CMD-110).
+	LocalActionExecuted bool                     `json:"local_action_executed"` // Always false (CAP-CMD-110).
+	Revision            uint64                   `json:"revision"`
+	CreatedAt           time.Time                `json:"created_at"`
+	UpdatedAt           time.Time                `json:"updated_at"`
+	AuditTrail          []CommandAuditEntry      `json:"audit_trail,omitempty"`
+}
+
+type BulkItemResult struct {
+	Kind      Kind   `json:"kind"`
+	ID        string `json:"id"`
+	Status    string `json:"status"` // "succeeded", "failed", "excluded"
+	Reason    string `json:"reason,omitempty"`
+	BeforeRev uint64 `json:"before_revision,omitempty"`
+	AfterRev  uint64 `json:"after_revision,omitempty"`
+}
+
+type BulkJobRecord struct {
+	JobID          string              `json:"job_id"`
+	PreviewID      string              `json:"preview_id"`
+	TenantRef      string              `json:"tenant_ref"`
+	EnvironmentRef string              `json:"environment_ref"`
+	ActorRef       string              `json:"actor_ref"`
+	Action         string              `json:"action"`
+	Rationale      string              `json:"rationale"`
+	State          string              `json:"state"` // Canonical CAP-CMD-108 §14 states
+	Results        []BulkItemResult    `json:"results"`
+	RetryOfJobID   string              `json:"retry_of_job_id,omitempty"`
+	ExecutedAt     time.Time           `json:"executed_at"`
+	AuditTrail     []CommandAuditEntry `json:"audit_trail,omitempty"`
+}
+
+// -------------------------------------------------------------------------
+// Durable Atomic FileCommandStore
+// -------------------------------------------------------------------------
+
+type cmdScopedKey struct {
+	tenant string
+	env    string
+	id     string
+}
+
+type cmdTypedKey struct {
+	tenant string
+	env    string
+	kind   Kind
+	id     string
+}
+
+type commandStoreSnapshot struct {
+	SchemaVersion      int                        `json:"schema_version"`
+	Incidents          []CommandIncidentRecord    `json:"incidents,omitempty"`
+	Alerts             []CommandAlertRecord       `json:"alerts,omitempty"`
+	Tasks              []CommandTaskRecord        `json:"tasks,omitempty"`
+	SLAPolicies        []SLAPolicyRecord          `json:"sla_policies,omitempty"`
+	CanonicalOwnership []CanonicalOwnershipRecord `json:"canonical_ownership,omitempty"`
+	SavedViews         []CommandSavedViewRecord   `json:"saved_views,omitempty"`
+	Escalations        []EscalationRecord         `json:"escalations,omitempty"`
+	BulkJobs           []BulkJobRecord            `json:"bulk_jobs,omitempty"`
+}
+
+type FileCommandStore struct {
+	mu                 sync.RWMutex
+	path               string
+	incidents          map[cmdScopedKey]CommandIncidentRecord
+	alerts             map[cmdScopedKey]CommandAlertRecord
+	tasks              map[cmdScopedKey]CommandTaskRecord
+	slaPolicies        map[cmdScopedKey]SLAPolicyRecord
+	canonicalOwnership map[cmdTypedKey]CanonicalOwnershipRecord
+	savedViews         map[cmdScopedKey]CommandSavedViewRecord
+	escalations        map[cmdScopedKey]EscalationRecord
+	bulkJobs           map[cmdScopedKey]BulkJobRecord
+}
+
+func newEmptyCommandStore(path string) *FileCommandStore {
+	return &FileCommandStore{
+		path:               path,
+		incidents:          make(map[cmdScopedKey]CommandIncidentRecord),
+		alerts:             make(map[cmdScopedKey]CommandAlertRecord),
+		tasks:              make(map[cmdScopedKey]CommandTaskRecord),
+		slaPolicies:        make(map[cmdScopedKey]SLAPolicyRecord),
+		canonicalOwnership: make(map[cmdTypedKey]CanonicalOwnershipRecord),
+		savedViews:         make(map[cmdScopedKey]CommandSavedViewRecord),
+		escalations:        make(map[cmdScopedKey]EscalationRecord),
+		bulkJobs:           make(map[cmdScopedKey]BulkJobRecord),
+	}
+}
+
+func NewInMemoryCommandStore() *FileCommandStore {
+	return newEmptyCommandStore("")
+}
+
+func NewFileCommandStore(path string) (*FileCommandStore, error) {
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("%w: path must be absolute", ErrCommandStoreInvalid)
+	}
+	s := newEmptyCommandStore(filepath.Clean(path))
+	raw, exists, err := cmdReadBoundedRegularSnapshot(s.path, maxCommandStoreBytes)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return s, nil
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, fmt.Errorf("%w: empty or truncated snapshot file", ErrCommandStoreInvalid)
+	}
+	var snap commandStoreSnapshot
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return nil, fmt.Errorf("%w: decode snapshot: %v", ErrCommandStoreInvalid, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: trailing snapshot data", ErrCommandStoreInvalid)
+	}
+	if snap.SchemaVersion != 1 {
+		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrCommandStoreInvalid, snap.SchemaVersion)
+	}
+	nowCheck := time.Now().UTC()
+	for _, inc := range snap.Incidents {
+		k := cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, inc.IncidentID}
+		if !cmdValidStrictID(inc.TenantRef) || !cmdValidStrictID(inc.EnvironmentRef) || !cmdValidStrictID(inc.IncidentID) ||
+			!inc.State.IsValid() || !inc.DeploymentMode.IsValid() || !cmdValidFreeText(inc.Title, 256) || inc.Revision == 0 {
+			return nil, fmt.Errorf("%w: invalid incident record", ErrCommandStoreInvalid)
+		}
+		if inc.SourceFreshness != nil {
+			if _, fErr := sourceFreshness(inc.SourceFreshness, nowCheck); fErr != nil {
+				return nil, fmt.Errorf("%w: invalid incident source freshness", ErrCommandStoreInvalid)
+			}
+		}
+		for _, p := range inc.Proposals {
+			if p.Effective {
+				return nil, fmt.Errorf("%w: incident proposal invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, fs := range inc.FactorSuggestions {
+			if fs.AutoApplied {
+				return nil, fmt.Errorf("%w: incident factor suggestion invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, sc := range inc.SourceContests {
+			if sc.SourceMutated {
+				return nil, fmt.Errorf("%w: incident source contest invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, ack := range inc.StalenessAcks {
+			if ack.MarkedCurrent {
+				return nil, fmt.Errorf("%w: incident staleness ack invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		if _, dup := s.incidents[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate incident record", ErrCommandStoreInvalid)
+		}
+		s.incidents[k] = cloneIncidentRecord(inc)
+	}
+	for _, al := range snap.Alerts {
+		k := cmdScopedKey{al.TenantRef, al.EnvironmentRef, al.AlertID}
+		if !cmdValidStrictID(al.TenantRef) || !cmdValidStrictID(al.EnvironmentRef) || !cmdValidStrictID(al.AlertID) || (al.Kind != "alert" && al.Kind != "signal") {
+			return nil, fmt.Errorf("%w: invalid alert record", ErrCommandStoreInvalid)
+		}
+		if _, dup := s.alerts[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate alert record", ErrCommandStoreInvalid)
+		}
+		s.alerts[k] = al
+	}
+	for _, tsk := range snap.Tasks {
+		k := cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.TaskID}
+		if !cmdValidStrictID(tsk.TenantRef) || !cmdValidStrictID(tsk.EnvironmentRef) || !cmdValidStrictID(tsk.TaskID) ||
+			!tsk.State.IsValid() || !tsk.DeploymentMode.IsValid() || !cmdValidFreeText(tsk.ExpectedResult, 1000) || tsk.Revision == 0 || tsk.SourceMutated {
+			return nil, fmt.Errorf("%w: invalid task record", ErrCommandStoreInvalid)
+		}
+		if tsk.SourceFreshness != nil {
+			if _, fErr := sourceFreshness(tsk.SourceFreshness, nowCheck); fErr != nil {
+				return nil, fmt.Errorf("%w: invalid task source freshness", ErrCommandStoreInvalid)
+			}
+		}
+		for _, p := range tsk.Proposals {
+			if p.Effective {
+				return nil, fmt.Errorf("%w: task proposal invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, ack := range tsk.StalenessAcks {
+			if ack.MarkedCurrent {
+				return nil, fmt.Errorf("%w: task staleness ack invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		if _, dup := s.tasks[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate task record", ErrCommandStoreInvalid)
+		}
+		s.tasks[k] = cloneTaskRecord(tsk)
+	}
+	for _, pol := range snap.SLAPolicies {
+		k := cmdScopedKey{pol.TenantRef, pol.EnvironmentRef, pol.PolicyID}
+		if !cmdValidStrictID(pol.TenantRef) || !cmdValidStrictID(pol.EnvironmentRef) || !cmdValidStrictID(pol.PolicyID) ||
+			!cmdValidBoundedID(pol.Version, 96) || !cmdValidStrictID(pol.PolicySource) || !cmdValidStrictID(pol.CalendarSource) ||
+			!pol.DeploymentMode.IsValid() || pol.TargetSeconds <= 0 || pol.AtRiskThresholdSeconds < 0 ||
+			pol.ApproachingSeconds < pol.AtRiskThresholdSeconds || pol.ApproachingSeconds > pol.TargetSeconds {
+			return nil, fmt.Errorf("%w: invalid sla policy", ErrCommandStoreInvalid)
+		}
+		if _, tzErr := time.LoadLocation(pol.Timezone); pol.Timezone == "" || tzErr != nil {
+			return nil, fmt.Errorf("%w: invalid sla policy timezone", ErrCommandStoreInvalid)
+		}
+		if _, dup := s.slaPolicies[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate sla policy", ErrCommandStoreInvalid)
+		}
+		s.slaPolicies[k] = pol
+	}
+	for _, co := range snap.CanonicalOwnership {
+		k := cmdTypedKey{co.TenantRef, co.EnvironmentRef, co.Kind, co.ObjectID}
+		if !cmdValidStrictID(co.TenantRef) || !cmdValidStrictID(co.EnvironmentRef) || !cmdValidStrictID(co.ObjectID) ||
+			(co.Kind != Incident && co.Kind != Task) ||
+			!cmdValidStrictID(co.RegisterSource) || !cmdValidBoundedID(co.RegisterVersion, 96) ||
+			(co.IdentityStatus != "resolved" && co.IdentityStatus != "identity-unresolved" && co.IdentityStatus != "unknown") ||
+			(co.IdentityStatus == "resolved" && !cmdValidStrictID(co.ProductOwner)) {
+			return nil, fmt.Errorf("%w: invalid canonical ownership", ErrCommandStoreInvalid)
+		}
+		if _, dup := s.canonicalOwnership[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate canonical ownership", ErrCommandStoreInvalid)
+		}
+		s.canonicalOwnership[k] = co
+	}
+	for _, sv := range snap.SavedViews {
+		k := cmdScopedKey{sv.TenantRef, sv.EnvironmentRef, sv.ViewID}
+		if !cmdValidStrictID(sv.TenantRef) || !cmdValidStrictID(sv.EnvironmentRef) || !cmdValidStrictID(sv.ViewID) ||
+			!cmdValidStrictID(sv.OwnerRef) || !isCanonicalCommandView(sv.BaseView) || !cmdValidStrictID(sv.Version) || sv.Revision == 0 {
+			return nil, fmt.Errorf("%w: invalid saved view", ErrCommandStoreInvalid)
+		}
+		for _, col := range sv.Columns {
+			if col.AccessDecision != "allow" || !cmdValidStrictID(col.Name) || (col.RequiredPerm != "" && !cmdValidStrictID(col.RequiredPerm)) {
+				return nil, fmt.Errorf("%w: invalid saved view column", ErrCommandStoreInvalid)
+			}
+		}
+		if _, dup := s.savedViews[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate saved view", ErrCommandStoreInvalid)
+		}
+		s.savedViews[k] = cloneCommandSavedView(sv)
+	}
+	for _, esc := range snap.Escalations {
+		k := cmdScopedKey{esc.TenantRef, esc.EnvironmentRef, esc.EscalationID}
+		if !cmdValidStrictID(esc.TenantRef) || !cmdValidStrictID(esc.EnvironmentRef) || !cmdValidStrictID(esc.EscalationID) ||
+			!esc.Type.IsValid() || !esc.State.IsValid() || esc.Revision == 0 || esc.LocalDecisionMade || esc.LocalActionExecuted {
+			return nil, fmt.Errorf("%w: invalid escalation record", ErrCommandStoreInvalid)
+		}
+		if _, dup := s.escalations[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate escalation record", ErrCommandStoreInvalid)
+		}
+		s.escalations[k] = cloneEscalationRecord(esc)
+	}
+	for _, bj := range snap.BulkJobs {
+		k := cmdScopedKey{bj.TenantRef, bj.EnvironmentRef, bj.JobID}
+		if !cmdValidStrictID(bj.TenantRef) || !cmdValidStrictID(bj.EnvironmentRef) || !cmdValidStrictID(bj.JobID) ||
+			!cmdValidStrictID(bj.PreviewID) || !cmdValidStrictID(bj.ActorRef) || !isValidCanonicalBulkJobState(bj.State) {
+			return nil, fmt.Errorf("%w: invalid bulk job record", ErrCommandStoreInvalid)
+		}
+		if _, dup := s.bulkJobs[k]; dup {
+			return nil, fmt.Errorf("%w: duplicate bulk job record", ErrCommandStoreInvalid)
+		}
+		s.bulkJobs[k] = cloneBulkJobRecord(bj)
+	}
+	return s, nil
+}
+
+func (s *FileCommandStore) persistLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	snap := commandStoreSnapshot{SchemaVersion: 1}
+	for _, v := range s.incidents {
+		snap.Incidents = append(snap.Incidents, cloneIncidentRecord(v))
+	}
+	sort.Slice(snap.Incidents, func(i, j int) bool {
+		if snap.Incidents[i].TenantRef != snap.Incidents[j].TenantRef {
+			return snap.Incidents[i].TenantRef < snap.Incidents[j].TenantRef
+		}
+		if snap.Incidents[i].EnvironmentRef != snap.Incidents[j].EnvironmentRef {
+			return snap.Incidents[i].EnvironmentRef < snap.Incidents[j].EnvironmentRef
+		}
+		return snap.Incidents[i].IncidentID < snap.Incidents[j].IncidentID
+	})
+	for _, v := range s.alerts {
+		snap.Alerts = append(snap.Alerts, v)
+	}
+	sort.Slice(snap.Alerts, func(i, j int) bool {
+		if snap.Alerts[i].TenantRef != snap.Alerts[j].TenantRef {
+			return snap.Alerts[i].TenantRef < snap.Alerts[j].TenantRef
+		}
+		if snap.Alerts[i].EnvironmentRef != snap.Alerts[j].EnvironmentRef {
+			return snap.Alerts[i].EnvironmentRef < snap.Alerts[j].EnvironmentRef
+		}
+		return snap.Alerts[i].AlertID < snap.Alerts[j].AlertID
+	})
+	for _, v := range s.tasks {
+		snap.Tasks = append(snap.Tasks, cloneTaskRecord(v))
+	}
+	sort.Slice(snap.Tasks, func(i, j int) bool {
+		if snap.Tasks[i].TenantRef != snap.Tasks[j].TenantRef {
+			return snap.Tasks[i].TenantRef < snap.Tasks[j].TenantRef
+		}
+		if snap.Tasks[i].EnvironmentRef != snap.Tasks[j].EnvironmentRef {
+			return snap.Tasks[i].EnvironmentRef < snap.Tasks[j].EnvironmentRef
+		}
+		return snap.Tasks[i].TaskID < snap.Tasks[j].TaskID
+	})
+	for _, v := range s.slaPolicies {
+		snap.SLAPolicies = append(snap.SLAPolicies, v)
+	}
+	sort.Slice(snap.SLAPolicies, func(i, j int) bool {
+		if snap.SLAPolicies[i].TenantRef != snap.SLAPolicies[j].TenantRef {
+			return snap.SLAPolicies[i].TenantRef < snap.SLAPolicies[j].TenantRef
+		}
+		if snap.SLAPolicies[i].EnvironmentRef != snap.SLAPolicies[j].EnvironmentRef {
+			return snap.SLAPolicies[i].EnvironmentRef < snap.SLAPolicies[j].EnvironmentRef
+		}
+		return snap.SLAPolicies[i].PolicyID < snap.SLAPolicies[j].PolicyID
+	})
+	for _, v := range s.canonicalOwnership {
+		snap.CanonicalOwnership = append(snap.CanonicalOwnership, v)
+	}
+	sort.Slice(snap.CanonicalOwnership, func(i, j int) bool {
+		if snap.CanonicalOwnership[i].TenantRef != snap.CanonicalOwnership[j].TenantRef {
+			return snap.CanonicalOwnership[i].TenantRef < snap.CanonicalOwnership[j].TenantRef
+		}
+		if snap.CanonicalOwnership[i].EnvironmentRef != snap.CanonicalOwnership[j].EnvironmentRef {
+			return snap.CanonicalOwnership[i].EnvironmentRef < snap.CanonicalOwnership[j].EnvironmentRef
+		}
+		if snap.CanonicalOwnership[i].Kind != snap.CanonicalOwnership[j].Kind {
+			return snap.CanonicalOwnership[i].Kind < snap.CanonicalOwnership[j].Kind
+		}
+		return snap.CanonicalOwnership[i].ObjectID < snap.CanonicalOwnership[j].ObjectID
+	})
+	for _, v := range s.savedViews {
+		snap.SavedViews = append(snap.SavedViews, cloneCommandSavedView(v))
+	}
+	sort.Slice(snap.SavedViews, func(i, j int) bool {
+		if snap.SavedViews[i].TenantRef != snap.SavedViews[j].TenantRef {
+			return snap.SavedViews[i].TenantRef < snap.SavedViews[j].TenantRef
+		}
+		if snap.SavedViews[i].EnvironmentRef != snap.SavedViews[j].EnvironmentRef {
+			return snap.SavedViews[i].EnvironmentRef < snap.SavedViews[j].EnvironmentRef
+		}
+		return snap.SavedViews[i].ViewID < snap.SavedViews[j].ViewID
+	})
+	for _, v := range s.escalations {
+		snap.Escalations = append(snap.Escalations, cloneEscalationRecord(v))
+	}
+	sort.Slice(snap.Escalations, func(i, j int) bool {
+		if snap.Escalations[i].TenantRef != snap.Escalations[j].TenantRef {
+			return snap.Escalations[i].TenantRef < snap.Escalations[j].TenantRef
+		}
+		if snap.Escalations[i].EnvironmentRef != snap.Escalations[j].EnvironmentRef {
+			return snap.Escalations[i].EnvironmentRef < snap.Escalations[j].EnvironmentRef
+		}
+		return snap.Escalations[i].EscalationID < snap.Escalations[j].EscalationID
+	})
+	for _, v := range s.bulkJobs {
+		snap.BulkJobs = append(snap.BulkJobs, cloneBulkJobRecord(v))
+	}
+	sort.Slice(snap.BulkJobs, func(i, j int) bool {
+		if snap.BulkJobs[i].TenantRef != snap.BulkJobs[j].TenantRef {
+			return snap.BulkJobs[i].TenantRef < snap.BulkJobs[j].TenantRef
+		}
+		if snap.BulkJobs[i].EnvironmentRef != snap.BulkJobs[j].EnvironmentRef {
+			return snap.BulkJobs[i].EnvironmentRef < snap.BulkJobs[j].EnvironmentRef
+		}
+		return snap.BulkJobs[i].JobID < snap.BulkJobs[j].JobID
+	})
+	return cmdWriteBoundedRegularSnapshot(s.path, ".cmdr-command-*.tmp", snap, maxCommandStoreBytes)
+}
+
+func (s *FileCommandStore) GetIncident(tenantRef, envRef, incidentID string) (CommandIncidentRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.incidents[cmdScopedKey{tenantRef, envRef, incidentID}]
+	if !ok {
+		return CommandIncidentRecord{}, false
+	}
+	return cloneIncidentRecord(rec), true
+}
+
+func (s *FileCommandStore) ListIncidents(tenantRef, envRef string) []CommandIncidentRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]CommandIncidentRecord, 0)
+	for _, inc := range s.incidents {
+		if inc.TenantRef == tenantRef && inc.EnvironmentRef == envRef {
+			out = append(out, cloneIncidentRecord(inc))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].IncidentID < out[j].IncidentID })
+	return out
+}
+
+func (s *FileCommandStore) GetTask(tenantRef, envRef, taskID string) (CommandTaskRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.tasks[cmdScopedKey{tenantRef, envRef, taskID}]
+	if !ok {
+		return CommandTaskRecord{}, false
+	}
+	return cloneTaskRecord(rec), true
+}
+
+func (s *FileCommandStore) ListTasks(tenantRef, envRef string) []CommandTaskRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]CommandTaskRecord, 0)
+	for _, tsk := range s.tasks {
+		if tsk.TenantRef == tenantRef && tsk.EnvironmentRef == envRef {
+			out = append(out, cloneTaskRecord(tsk))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TaskID < out[j].TaskID })
+	return out
+}
+
+func (s *FileCommandStore) GetAlert(tenantRef, envRef, alertID string) (CommandAlertRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.alerts[cmdScopedKey{tenantRef, envRef, alertID}]
+	if !ok {
+		return CommandAlertRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *FileCommandStore) GetEscalation(tenantRef, envRef, escID string) (EscalationRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.escalations[cmdScopedKey{tenantRef, envRef, escID}]
+	if !ok {
+		return EscalationRecord{}, false
+	}
+	return cloneEscalationRecord(rec), true
+}
+
+func (s *FileCommandStore) GetSavedView(tenantRef, envRef, viewID string) (CommandSavedViewRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.savedViews[cmdScopedKey{tenantRef, envRef, viewID}]
+	if !ok {
+		return CommandSavedViewRecord{}, false
+	}
+	return cloneCommandSavedView(rec), true
+}
+
+func (s *FileCommandStore) GetBulkJob(tenantRef, envRef, jobID string) (BulkJobRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.bulkJobs[cmdScopedKey{tenantRef, envRef, jobID}]
+	if !ok {
+		return BulkJobRecord{}, false
+	}
+	return cloneBulkJobRecord(rec), true
+}
+
+func cloneDimension(d *Dimension) *Dimension {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	return &cp
+}
+
+func cloneAuthorizedFactors(f AuthorizedFactors) AuthorizedFactors {
+	return AuthorizedFactors{
+		Priority:   cloneDimension(f.Priority),
+		Severity:   cloneDimension(f.Severity),
+		Urgency:    cloneDimension(f.Urgency),
+		Impact:     cloneDimension(f.Impact),
+		Confidence: cloneDimension(f.Confidence),
+		SLARisk:    cloneDimension(f.SLARisk),
+	}
+}
+
+func cloneSourceFreshness(sf *SourceFreshness) *SourceFreshness {
+	if sf == nil {
+		return nil
+	}
+	cp := *sf
+	return &cp
+}
+
+func cloneOwnershipHistory(in []OwnershipPeriod) []OwnershipPeriod {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]OwnershipPeriod, len(in))
+	for i, p := range in {
+		if p.EndedAt != nil {
+			t := *p.EndedAt
+			p.EndedAt = &t
+		}
+		out[i] = p
+	}
+	return out
+}
+
+func cloneSLAPauses(in []SLAPauseInterval) []SLAPauseInterval {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]SLAPauseInterval, len(in))
+	for i, p := range in {
+		if p.ResumedAt != nil {
+			t := *p.ResumedAt
+			p.ResumedAt = &t
+		}
+		out[i] = p
+	}
+	return out
+}
+
+func cloneIncidentRecord(c CommandIncidentRecord) CommandIncidentRecord {
+	cp := c
+	cp.ContributorRefs = append([]string(nil), c.ContributorRefs...)
+	cp.WatcherRefs = append([]string(nil), c.WatcherRefs...)
+	cp.OwnershipHistory = cloneOwnershipHistory(c.OwnershipHistory)
+	cp.Proposals = append([]AssignmentProposal(nil), c.Proposals...)
+	cp.Factors = cloneAuthorizedFactors(c.Factors)
+	if len(c.DivergenceNotes) > 0 {
+		cp.DivergenceNotes = make([]FactorDivergenceNote, len(c.DivergenceNotes))
+		for i, n := range c.DivergenceNotes {
+			n.Dimensions = append([]string(nil), n.Dimensions...)
+			cp.DivergenceNotes[i] = n
+		}
+	}
+	cp.FactorSuggestions = append([]FactorSuggestion(nil), c.FactorSuggestions...)
+	cp.SourceContests = append([]SourceFactorContest(nil), c.SourceContests...)
+	cp.SLAPauses = cloneSLAPauses(c.SLAPauses)
+	cp.SourceFreshness = cloneSourceFreshness(c.SourceFreshness)
+	cp.StalenessAcks = append([]StalenessAck(nil), c.StalenessAcks...)
+	cp.AlertIDs = append([]string(nil), c.AlertIDs...)
+	cp.LinkedCaseIDs = append([]string(nil), c.LinkedCaseIDs...)
+	cp.LinkedTaskIDs = append([]string(nil), c.LinkedTaskIDs...)
+	cp.LinkedResultIDs = append([]string(nil), c.LinkedResultIDs...)
+	cp.AuditTrail = append([]CommandAuditEntry(nil), c.AuditTrail...)
+	return cp
+}
+
+func cloneTaskRecord(t CommandTaskRecord) CommandTaskRecord {
+	cp := t
+	cp.ContributorRefs = append([]string(nil), t.ContributorRefs...)
+	cp.WatcherRefs = append([]string(nil), t.WatcherRefs...)
+	cp.OwnershipHistory = cloneOwnershipHistory(t.OwnershipHistory)
+	cp.Proposals = append([]AssignmentProposal(nil), t.Proposals...)
+	cp.Factors = cloneAuthorizedFactors(t.Factors)
+	cp.SLAPauses = cloneSLAPauses(t.SLAPauses)
+	cp.SourceFreshness = cloneSourceFreshness(t.SourceFreshness)
+	cp.StalenessAcks = append([]StalenessAck(nil), t.StalenessAcks...)
+	cp.DependsOnTaskIDs = append([]string(nil), t.DependsOnTaskIDs...)
+	cp.AuditTrail = append([]CommandAuditEntry(nil), t.AuditTrail...)
+	return cp
+}
+
+func cloneCommandSavedView(v CommandSavedViewRecord) CommandSavedViewRecord {
+	cp := v
+	cp.SharedWith = append([]string(nil), v.SharedWith...)
+	cp.Columns = append([]CommandSavedViewColumn(nil), v.Columns...)
+	cp.AuditTrail = append([]CommandAuditEntry(nil), v.AuditTrail...)
+	return cp
+}
+
+func cloneEscalationRecord(e EscalationRecord) EscalationRecord {
+	cp := e
+	cp.Notifications = append([]EscalationNotification(nil), e.Notifications...)
+	cp.AuditTrail = append([]CommandAuditEntry(nil), e.AuditTrail...)
+	return cp
+}
+
+func cloneBulkJobRecord(b BulkJobRecord) BulkJobRecord {
+	cp := b
+	cp.Results = append([]BulkItemResult(nil), b.Results...)
+	cp.AuditTrail = append([]CommandAuditEntry(nil), b.AuditTrail...)
+	return cp
+}
+
+func cmdReadBoundedRegularSnapshot(path string, maxBytes int) ([]byte, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("%w: stat: %v", ErrCommandStoreInvalid, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%w: snapshot must be a regular file", ErrCommandStoreInvalid)
+	}
+	f, err := os.Open(path) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: open: %v", ErrCommandStoreInvalid, err)
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, false, fmt.Errorf("%w: snapshot file identity mismatch", ErrCommandStoreInvalid)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: read: %v", ErrCommandStoreInvalid, err)
+	}
+	if len(raw) > maxBytes {
+		return nil, false, fmt.Errorf("%w: snapshot exceeds limit", ErrCommandStoreInvalid)
+	}
+	return raw, true, nil
+}
+
+func cmdWriteBoundedRegularSnapshot(path, tmpPattern string, v any, maxBytes int) error {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: target is not a regular file", ErrCommandStoreInvalid)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload := append(raw, '\n')
+	if len(payload) > maxBytes {
+		return fmt.Errorf("%w: snapshot exceeds size limit", ErrCommandStoreInvalid)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, tmpPattern)
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
