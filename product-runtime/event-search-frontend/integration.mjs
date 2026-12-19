@@ -236,7 +236,13 @@ export function createEventSearchController(options) {
 
   async function execute(deepLinkInput, executionInput) {
     const request = createExecutionRequest(deepLinkInput, executionInput, expectedContext);
-    const preserve = sameExecutionIntent(lastRequest, request) ? resultWindow : undefined;
+    const sameIntent = sameExecutionIntent(lastRequest, request);
+    if (!sameIntent) {
+      lastJob = undefined;
+      resultWindow = undefined;
+      lastRequest = undefined;
+    }
+    const preserve = sameIntent ? resultWindow : undefined;
     return runOperation("execute", request, preserve, undefined);
   }
 

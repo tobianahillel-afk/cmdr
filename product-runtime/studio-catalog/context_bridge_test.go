@@ -119,6 +119,27 @@ func TestFileToolOutputContractStoreDurabilityAndImmutability(t *testing.T) {
 		t.Fatal("env rebinding must fail")
 	}
 
+	// Codex P2 Regression (PRRT_kwDOR7G4ec7GjD4t): opaque non-SemVer pinned versions registered in reverse
+	// lexical order (opaque-z then opaque-a) MUST preserve opaque-a as latest across reopen!
+	if err := store.Put(ctx, ToolOutputContract{
+		TenantID: "tenant-a", ToolID: "tool-opaque", ToolVersion: "opaque-z", EnvironmentID: "prod",
+		Fields: []OutputFieldDefinition{{Name: "k", FunctionalType: "string", Required: true}},
+	}); err != nil {
+		t.Fatalf("put opaque-z: %v", err)
+	}
+	if err := store.Put(ctx, ToolOutputContract{
+		TenantID: "tenant-a", ToolID: "tool-opaque", ToolVersion: "opaque-a", EnvironmentID: "prod",
+		Fields: []OutputFieldDefinition{{Name: "k", FunctionalType: "string", Required: true}},
+	}); err != nil {
+		t.Fatalf("put opaque-a: %v", err)
+	}
+	if err := store.Put(ctx, ToolOutputContract{
+		TenantID: "tenant-b", ToolID: "tool-b", ToolVersion: "1.0.0", EnvironmentID: "prod",
+		Fields: []OutputFieldDefinition{{Name: "k", FunctionalType: "string", Required: true}},
+	}); err != nil {
+		t.Fatalf("put tenant-b tool-b: %v", err)
+	}
+
 	reopened, err := NewFileToolOutputContractStore(path)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
@@ -126,6 +147,10 @@ func TestFileToolOutputContractStoreDurabilityAndImmutability(t *testing.T) {
 	latest, err := reopened.Get(ctx, "tenant-a", "tool-net")
 	if err != nil || latest.ToolVersion != "1.1.0" {
 		t.Fatalf("expected latest 1.1.0 after reopen, got %+v err=%v", latest, err)
+	}
+	opaqueLatest, err := reopened.Get(ctx, "tenant-a", "tool-opaque")
+	if err != nil || opaqueLatest.ToolVersion != "opaque-a" {
+		t.Fatalf("Codex P2: expected opaque-a as latest after reopen (not sorted opaque-z), got %+v err=%v", opaqueLatest, err)
 	}
 	v1, err := reopened.GetByVersion(ctx, "tenant-a", "tool-net", "1.0.0")
 	if err != nil || v1.ToolVersion != "1.0.0" {
@@ -136,15 +161,21 @@ func TestFileToolOutputContractStoreDurabilityAndImmutability(t *testing.T) {
 		t.Fatalf("expected 2 versions after reopen, got %d err=%v", len(versions), err)
 	}
 
-	// Corrupt, empty, unknown fields, trailing JSON, bad schema, bad identifiers, duplicates!
+	// Corrupt, empty, unknown fields, trailing JSON, bad schema, bad identifiers, duplicates, and corrupt latest pointers!
 	for name, content := range map[string]string{
-		"empty.json":    "",
-		"bad.json":      "{bad",
-		"unknown.json":  `{"schema_version":1,"unknown_field":true,"contracts":[]}`,
-		"trailing.json": `{"schema_version":1,"contracts":[]} {"extra":1}`,
-		"schema.json":   `{"schema_version":99}`,
-		"badid.json":    `{"schema_version":1,"contracts":[{"tenant_id":"../bad","tool_id":"x","tool_version":"1.0.0"}]}`,
-		"dup.json":      `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"},{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}]}`,
+		"empty.json":        "",
+		"bad.json":          "{bad",
+		"unknown.json":      `{"schema_version":1,"unknown_field":true,"contracts":[]}`,
+		"trailing.json":     `{"schema_version":1,"contracts":[]} {"extra":1}`,
+		"schema.json":       `{"schema_version":99}`,
+		"badid.json":        `{"schema_version":1,"contracts":[{"tenant_id":"../bad","tool_id":"x","tool_version":"1.0.0"}]}`,
+		"dup.json":          `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"},{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}]}`,
+		"badlatest-t.json":  `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}],"latest":[{"tenant_id":"all","tool_id":"x","tool_version":"1.0.0"}]}`,
+		"badlatest-id.json": `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}],"latest":[{"tenant_id":"t","tool_id":"*","tool_version":"1.0.0"}]}`,
+		"badlatest-v.json":  `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}],"latest":[{"tenant_id":"t","tool_id":"x","tool_version":"latest"}]}`,
+		"duplatest.json":    `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}],"latest":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"},{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}]}`,
+		"misslatest.json":   `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}],"latest":[{"tenant_id":"t","tool_id":"x","tool_version":"2.0.0"}]}`,
+		"partlatest.json":   `{"schema_version":1,"contracts":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"},{"tenant_id":"t","tool_id":"y","tool_version":"1.0.0"}],"latest":[{"tenant_id":"t","tool_id":"x","tool_version":"1.0.0"}]}`,
 	} {
 		p := filepath.Join(dir, name)
 		_ = os.WriteFile(p, []byte(content), 0o600)

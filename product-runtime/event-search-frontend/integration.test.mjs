@@ -465,8 +465,10 @@ test("stale-completed-and-offline-transport-outcomes-are-explicit", async () => 
   assert.equal(controller.getView().resultWindow.rows[0].ref, "evt-1");
   assert.equal(controller.getView().job.jobId, "job-001");
 
-  // Cross-tenant / changed-intent offline transition MUST NOT leak prior-tenant job metadata!
+  // Cross-tenant / changed-intent offline transition MUST NOT leak prior-tenant job metadata
+  // AND MUST clear cached execution state so subsequent retry() cannot replay Tenant A's job/rows (Codex P2 PRRT_kwDOR7G4ec7GjD4r)!
   let crossStep = 0;
+  let retryCalled = 0;
   const multiCtrl = createEventSearchController({
     transport: {
       async execute(req) {
@@ -487,13 +489,21 @@ test("stale-completed-and-offline-transport-outcomes-are-explicit", async () => 
         };
       },
       async retry() {
-        throw new Error("not used");
+        retryCalled += 1;
+        throw new Error("must not retry Tenant A job from Tenant B offline context");
       },
     },
   });
   await multiCtrl.execute(deepLink({ tenantId: "tenant-a" }), execution({ correlationId: "corr-ta" }));
   const offB = await multiCtrl.execute(deepLink({ tenantId: "tenant-b" }), execution({ correlationId: "corr-tb" }));
   assert.equal(offB.kind, "offline");
+  assert.equal(multiCtrl.getView().resultWindow, undefined);
+  assert.equal(multiCtrl.getView().job, undefined);
+  await assert.rejects(
+    () => multiCtrl.retry(),
+    (err) => err instanceof IntegrationValidationError && err.code === "retry-unavailable",
+  );
+  assert.equal(retryCalled, 0);
   assert.equal(multiCtrl.getView().resultWindow, undefined);
   assert.equal(multiCtrl.getView().job, undefined);
 });

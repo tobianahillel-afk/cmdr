@@ -98,9 +98,16 @@ func (p *DefaultOpen013PolicyPort) CheckClass2Authority(ctx context.Context, req
 // Durable Atomic FileToolOutputContractStore (CAP-STD-005, §49)
 // -------------------------------------------------------------------------
 
+type toolOutputLatestPointer struct {
+	TenantID    string `json:"tenant_id"`
+	ToolID      string `json:"tool_id"`
+	ToolVersion string `json:"tool_version"`
+}
+
 type toolOutputContractFileSnapshot struct {
-	SchemaVersion int                  `json:"schema_version"`
-	Contracts     []ToolOutputContract `json:"contracts"`
+	SchemaVersion int                       `json:"schema_version"`
+	Contracts     []ToolOutputContract      `json:"contracts"`
+	Latest        []toolOutputLatestPointer `json:"latest,omitempty"`
 }
 
 func validateDurableOutputContract(c ToolOutputContract) error {
@@ -184,6 +191,37 @@ func (s *FileToolOutputContractStore) loadLocked() error {
 			return fmt.Errorf("%w: invalid or conflicting contract entry: %v", ErrStudioCorruptSnapshot, err)
 		}
 	}
+	if len(snap.Latest) > 0 {
+		seenLatest := make(map[toolOutputStoreKey]string, len(snap.Latest))
+		for _, ptr := range snap.Latest {
+			if err := validateStoreIdentifier(ptr.TenantID, "tenant_id"); err != nil || isWildcardScopeSelector(ptr.TenantID) {
+				return fmt.Errorf("%w: invalid latest pointer tenant_id", ErrStudioCorruptSnapshot)
+			}
+			if err := validateStoreIdentifier(ptr.ToolID, "tool_id"); err != nil || isWildcardScopeSelector(ptr.ToolID) {
+				return fmt.Errorf("%w: invalid latest pointer tool_id", ErrStudioCorruptSnapshot)
+			}
+			if !isPinnedToolVersion(strings.TrimSpace(ptr.ToolVersion)) {
+				return fmt.Errorf("%w: invalid latest pointer tool_version", ErrStudioCorruptSnapshot)
+			}
+			lKey := toolOutputStoreKey{tenantID: ptr.TenantID, toolID: ptr.ToolID}
+			if _, dup := seenLatest[lKey]; dup {
+				return fmt.Errorf("%w: duplicate latest pointer for (%s,%s)", ErrStudioCorruptSnapshot, ptr.TenantID, ptr.ToolID)
+			}
+			vKey := toolOutputVersionKey{tenantID: ptr.TenantID, toolID: ptr.ToolID, toolVersion: ptr.ToolVersion}
+			if _, exists := nextMem.versions[vKey]; !exists {
+				return fmt.Errorf("%w: latest pointer references unknown contract version", ErrStudioCorruptSnapshot)
+			}
+			seenLatest[lKey] = ptr.ToolVersion
+		}
+		if len(seenLatest) != len(nextMem.latest) {
+			return fmt.Errorf("%w: latest pointers do not match stored tools", ErrStudioCorruptSnapshot)
+		}
+		nextMem.mu.Lock()
+		for lKey, ver := range seenLatest {
+			nextMem.latest[lKey] = ver
+		}
+		nextMem.mu.Unlock()
+	}
 	s.mem = nextMem
 	return nil
 }
@@ -207,6 +245,14 @@ func (s *FileToolOutputContractStore) persistCandidateLocked(candidate *InMemory
 	for _, c := range candidate.versions {
 		items = append(items, c.Clone())
 	}
+	latestPtrs := make([]toolOutputLatestPointer, 0, len(candidate.latest))
+	for k, ver := range candidate.latest {
+		latestPtrs = append(latestPtrs, toolOutputLatestPointer{
+			TenantID:    k.tenantID,
+			ToolID:      k.toolID,
+			ToolVersion: ver,
+		})
+	}
 	candidate.mu.RUnlock()
 
 	sort.Slice(items, func(i, j int) bool {
@@ -218,9 +264,16 @@ func (s *FileToolOutputContractStore) persistCandidateLocked(candidate *InMemory
 		}
 		return compareVersionStrings(items[i].ToolVersion, items[j].ToolVersion) < 0
 	})
+	sort.Slice(latestPtrs, func(i, j int) bool {
+		if latestPtrs[i].TenantID != latestPtrs[j].TenantID {
+			return latestPtrs[i].TenantID < latestPtrs[j].TenantID
+		}
+		return latestPtrs[i].ToolID < latestPtrs[j].ToolID
+	})
 	payload, err := json.MarshalIndent(toolOutputContractFileSnapshot{
 		SchemaVersion: 1,
 		Contracts:     items,
+		Latest:        latestPtrs,
 	}, "", "  ")
 	if err != nil {
 		return err
