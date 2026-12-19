@@ -401,3 +401,109 @@ function createController(execute) {
     expectedContext: { tenantId: "tenant-a", environmentId: "prod-eu" },
   });
 }
+
+test("stale-completed-and-offline-transport-outcomes-are-explicit", async () => {
+  const staleOutcome = normalizeTransportOutcome(job({
+    state: "completed",
+    resultRefs: [{ source: "edr", ref: "evt-stale" }],
+    projections: [projection("evt-stale")],
+    stale: true,
+    staleSince: "2026-09-24T10:30:00Z",
+    freshness: [{ source: "edr", observedAt: "2026-09-24T10:20:00Z" }],
+    consequence: "Telemetry cache expired; re-run search before acting.",
+  }), request());
+  assert.equal(staleOutcome.shellState.kind, "stale");
+  assert.equal(staleOutcome.projections.length, 1);
+
+  assert.throws(() => normalizeTransportOutcome(job({
+    state: "completed",
+    resultRefs: [{ source: "edr", ref: "evt-stale" }],
+    projections: [projection("evt-stale")],
+    stale: true,
+    freshness: [{ source: "outside", observedAt: "2026-09-24T10:20:00Z" }],
+    consequence: "Out of scope source",
+  }), request()));
+
+  assert.throws(() => normalizeTransportOutcome(job({
+    state: "partial",
+    resultRefs: [{ source: "edr", ref: "evt-1" }],
+    projections: [projection("evt-1")],
+    failedSources: [{ source: "firewall", code: "TIMEOUT" }],
+    stale: true,
+    freshness: [{ source: "edr", observedAt: "2026-09-24T10:20:00Z" }],
+    consequence: "Cannot mix stale on partial",
+  }), request()));
+
+  assert.throws(() => normalizeTransportOutcome({
+    kind: "offline",
+    correlationId: "wrong-corr",
+    lastSync: "2026-09-24T10:55:00Z",
+  }, request()));
+
+  let step = 0;
+  const controller = createController(async (req) => {
+    step += 1;
+    if (step === 1) {
+      return job({
+        correlationId: req.correlationId,
+        queryVersion: req.queryVersion,
+        resultRefs: [{ source: "edr", ref: "evt-1" }],
+        projections: [projection("evt-1")],
+      });
+    }
+    return {
+      kind: "offline",
+      correlationId: req.correlationId,
+      lastSync: "2026-09-24T10:58:00Z",
+      message: "Read-only offline cache.",
+    };
+  });
+  await controller.execute(deepLink(), execution({ correlationId: "corr-101" }));
+  const off = await controller.execute(deepLink(), execution({ correlationId: "corr-102" }));
+  assert.equal(off.kind, "offline");
+  assert.equal(controller.getView().shellState.kind, "offline");
+  assert.equal(controller.getView().resultWindow.rows[0].ref, "evt-1");
+  assert.equal(controller.getView().job.jobId, "job-001");
+
+  // Cross-tenant / changed-intent offline transition MUST NOT leak prior-tenant job metadata
+  // AND MUST clear cached execution state so subsequent retry() cannot replay Tenant A's job/rows (Codex P2 PRRT_kwDOR7G4ec7GjD4r)!
+  let crossStep = 0;
+  let retryCalled = 0;
+  const multiCtrl = createEventSearchController({
+    transport: {
+      async execute(req) {
+        crossStep += 1;
+        if (crossStep === 1) {
+          return job({
+            tenantRef: req.tenantRef,
+            correlationId: req.correlationId,
+            queryVersion: req.queryVersion,
+            resultRefs: [{ source: "edr", ref: "evt-ta" }],
+            projections: [projection("evt-ta")],
+          });
+        }
+        return {
+          kind: "offline",
+          correlationId: req.correlationId,
+          lastSync: "2026-09-24T10:59:00Z",
+        };
+      },
+      async retry() {
+        retryCalled += 1;
+        throw new Error("must not retry Tenant A job from Tenant B offline context");
+      },
+    },
+  });
+  await multiCtrl.execute(deepLink({ tenantId: "tenant-a" }), execution({ correlationId: "corr-ta" }));
+  const offB = await multiCtrl.execute(deepLink({ tenantId: "tenant-b" }), execution({ correlationId: "corr-tb" }));
+  assert.equal(offB.kind, "offline");
+  assert.equal(multiCtrl.getView().resultWindow, undefined);
+  assert.equal(multiCtrl.getView().job, undefined);
+  await assert.rejects(
+    () => multiCtrl.retry(),
+    (err) => err instanceof IntegrationValidationError && err.code === "retry-unavailable",
+  );
+  assert.equal(retryCalled, 0);
+  assert.equal(multiCtrl.getView().resultWindow, undefined);
+  assert.equal(multiCtrl.getView().job, undefined);
+});

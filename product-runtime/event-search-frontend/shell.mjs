@@ -4,6 +4,7 @@ const SHELL_STATES = new Set([
   "loading",
   "empty",
   "partial",
+  "stale",
   "error",
   "offline",
   "permission-denied",
@@ -57,6 +58,16 @@ export function normalizeShellState(input) {
         freshness: normalizeFreshness(input.freshness),
         consequence: requiredText("partial-result consequence", input.consequence),
       });
+    case "stale":
+      rejectUnknown(input, new Set(["kind", "freshness", "consequence", "staleSince"]));
+      return freezeDeep({
+        kind,
+        freshness: normalizeFreshness(input.freshness),
+        consequence: requiredText("stale-result consequence", input.consequence),
+        ...(input.staleSince === undefined
+          ? {}
+          : { staleSince: normalizeInstant("stale since", input.staleSince) }),
+      });
     case "error":
       rejectUnknown(input, new Set(["kind", "message", "correlationId", "retryable"]));
       return freezeDeep({
@@ -108,7 +119,10 @@ export function renderEventSearchShell(document, mount, model, handlers = {}) {
   nav.append(element(document, "a", { href: "/investigate" }, "Investigate home"));
   root.append(nav);
 
-  const context = element(document, "section", { "aria-labelledby": "event-search-context-heading" });
+  const context = element(document, "section", {
+    role: "region",
+    "aria-label": "Context bar",
+  });
   context.append(element(document, "h2", { id: "event-search-context-heading" }, "Search context"));
   const contextList = element(document, "dl");
   appendDefinition(document, contextList, "Tenant", model.deepLink.tenantId);
@@ -116,6 +130,9 @@ export function renderEventSearchShell(document, mount, model, handlers = {}) {
   appendDefinition(document, contextList, "From", model.deepLink.from);
   appendDefinition(document, contextList, "To", model.deepLink.to);
   appendDefinition(document, contextList, "Sources", model.deepLink.sources.join(", "));
+  if (model.deepLink.activeRef !== undefined && model.ui.kind !== "permission-denied") {
+    appendDefinition(document, contextList, "Active object", model.deepLink.activeRef);
+  }
   context.append(contextList);
   root.append(context);
 
@@ -152,7 +169,7 @@ export function renderEventSearchShell(document, mount, model, handlers = {}) {
   });
   main.append(form);
 
-  if (model.deepLink.returnTo !== undefined) {
+  if (model.deepLink.returnTo !== undefined && model.ui.kind !== "permission-denied") {
     main.append(element(document, "a", { href: model.deepLink.returnTo }, "Return to previous context"));
   }
 
@@ -193,6 +210,16 @@ function renderStatus(document, ui, handlers) {
       region.append(textList(document, "Missing sources", ui.failedSources));
       region.append(freshnessList(document, ui.freshness));
       break;
+    case "stale":
+      region.append(element(document, "p", {}, ui.consequence));
+      region.append(element(document, "p", {}, "Displayed results are stale and may not reflect current source state."));
+      if (ui.staleSince !== undefined) {
+        region.append(element(document, "p", {}, "Stale since:"));
+        region.append(element(document, "time", { datetime: ui.staleSince }, ui.staleSince));
+      }
+      region.append(freshnessList(document, ui.freshness));
+      region.append(actionButton(document, "Refresh search", handlers.onRefresh ?? handlers.onRetry));
+      break;
     case "error":
       region.append(element(document, "p", {}, ui.message));
       region.append(element(document, "p", {}, "Correlation ID:"));
@@ -229,10 +256,32 @@ function stateTitle(kind) {
     loading: "Loading",
     empty: "No results",
     partial: "Partial results",
+    stale: "Stale results",
     error: "Search error",
     offline: "Offline",
     "permission-denied": "Permission denied",
   }[kind];
+}
+
+// WCAG 2.2 AA canonical Esc dismissal order: modal -> popover -> unpinned inspector -> selection.
+export function handleWorkspaceEscape(layers = {}) {
+  if (!isPlainObject(layers)) {
+    return null;
+  }
+  for (const name of ["modal", "popover", "inspector", "selection"]) {
+    const layer = layers[name];
+    if (name === "inspector" && layer?.pinned === true) {
+      continue;
+    }
+    if (layer && layer.open === true && typeof layer.close === "function") {
+      layer.close();
+      if (typeof layer.returnFocusTo?.focus === "function") {
+        layer.returnFocusTo.focus();
+      }
+      return name;
+    }
+  }
+  return null;
 }
 
 function actionButton(document, label, handler) {

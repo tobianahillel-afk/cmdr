@@ -409,22 +409,64 @@ export function createEventInspectionJourney({ searchController, transport, onVi
 // Render with native DOM text-only sinks. This is a view of server-authorized
 // content, never an authorization mechanism or a parser/decoding engine.
 export function renderEventInspection(document, mount, current,
-  { onDraftPivot, onContinuePivotInSearch, onReturnToInspectedEvent } = {}) {
+  { onDraftPivot, onContinuePivotInSearch, onReturnToInspectedEvent, onClose } = {}) {
   if (typeof document?.createElement !== "function" ||
       typeof mount?.replaceChildren !== "function") fail("invalid-dom");
-  const make = (tag, value = "") => {
+  const make = (tag, value = "", attrs = {}) => {
     const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (typeof el.setAttribute === "function") el.setAttribute(k, String(v));
+    }
     el.textContent = value;
     return el;
   };
-  const section = make("section");
+  const section = make("section", "", {
+    role: "region",
+    "aria-label": "Event inspection",
+    ...(current.kind === "loading" ? { "aria-busy": "true" } : {}),
+  });
   const heading = make("h2", current.kind === "inspected" ? "Event inspection" :
     current.kind === "search" ? "Event Search" :
-    current.kind === "loading" ? "Loading event inspection" : "Event inspection unavailable");
+    current.kind === "loading" ? "Loading event inspection" : "Event inspection unavailable", {
+    id: "event-inspection-heading",
+    tabindex: "-1",
+  });
   section.append(heading);
+  const statusRole = current.kind === "unavailable" ? "alert" : "status";
+  const statusLive = statusRole === "alert" ? "assertive" : "polite";
+  if (current.kind === "loading" || current.kind === "unavailable") {
+    section.append(make("p", current.kind === "loading"
+      ? "Loading authorized event inspection projection."
+      : "Event inspection unavailable under current authorization or source state.", {
+      role: statusRole,
+      "aria-live": statusLive,
+    }));
+  }
+  if (typeof onClose === "function") {
+    const closeBtn = make("button", "Close inspection", { type: "button", "aria-label": "Close event inspection" });
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => onClose());
+    section.append(closeBtn);
+    if (typeof section.addEventListener === "function") {
+      section.addEventListener("keydown", (event) => {
+        if (event?.key === "Escape") {
+          event.preventDefault?.();
+          onClose();
+        }
+      });
+    }
+  }
   if (current.kind === "inspected") {
     const p = current.inspection;
-    section.append(make("p", `Event: ${p.eventRef} | State: ${p.state}`));
+    section.append(make("p", `Event: ${p.eventRef} | State: ${p.state}`, {
+      role: "status",
+      "aria-live": "polite",
+    }));
+    if (p.enrichments.some((e) => e.stale === true)) {
+      section.append(make("p",
+        "Stale enrichment data — freshness expired; do not treat as current source truth.",
+        { role: "status", "aria-live": "polite" }));
+    }
     section.append(make("p", `Source: ${p.source.sourceRef} | Parser: ${p.parser.parserRef} ${p.parser.version}`));
     for (const [label, source] of [["Source fields", p.sourceFields],
       ["Normalized fields", p.normalizedFields],

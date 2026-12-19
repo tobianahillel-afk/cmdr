@@ -37,9 +37,11 @@ func prepareStudioCatalogProbeContext(ctx context.Context, root string) (studioC
 
 	goMod := []byte("module cmdr.local/studio-catalog-perf\n\ngo " + engineeringGoVersion +
 		"\n\nrequire (\n\t" + studioCatalogRuntimeModule + " v0.0.0\n\t" +
-		"github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings v0.0.0 // indirect\n)\n\nreplace " +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings v0.0.0 // indirect\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope v0.0.0 // indirect\n)\n\nreplace " +
 		studioCatalogRuntimeModule + " => ../product-runtime/studio-catalog\n\nreplace " +
-		"github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings => ../product-runtime/platform-settings\n")
+		"github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings => ../product-runtime/platform-settings\n\nreplace " +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope => ../product-runtime/context-envelope\n")
 	if _, err := writeRepoFile(root, filepath.Join(tempDir, "go.mod"), goMod); err != nil {
 		cleanup()
 		return studioCatalogProbe{}, func() {}, fmt.Errorf("write Studio Catalog probe go.mod: %w", err)

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   createShellModel,
+  handleWorkspaceEscape,
   normalizeShellState,
   renderEventSearchShell,
   ShellValidationError,
@@ -294,3 +295,66 @@ function findByAttribute(root, name) {
 function flattenText(root) {
   return [root.textContent, ...(root.children ?? []).map(flattenText)].join(" ");
 }
+
+test("seventh-mandatory-stale-state-context-bar-and-escape-dismissal-order", () => {
+  const stale = normalizeShellState({
+    kind: "stale",
+    freshness: [{ source: "edr", observedAt: "2026-09-24T10:15:00Z" }],
+    consequence: "Results exceed freshness SLA; refresh before escalating.",
+    staleSince: "2026-09-24T10:30:00Z",
+  });
+  assert.equal(stale.kind, "stale");
+  assert.equal(stale.staleSince, "2026-09-24T10:30:00.000Z");
+
+  const document = new FakeDocument();
+  const mount = new FakeElement("div");
+  const model = createShellModel({ ...validDeepLink(), activeRef: "event:ev-77" }, stale);
+  assert.equal(model.canExecute, true);
+  let refreshed = 0;
+  const rendered = renderEventSearchShell(document, mount, model, {
+    onRefresh() {
+      refreshed += 1;
+    },
+  });
+  assert.equal(rendered.focusTarget.textContent, "Stale results");
+  const contextBars = walk(mount, (n) => n.attributes?.role === "region" && n.attributes?.["aria-label"] === "Context bar");
+  assert.equal(contextBars.length, 1);
+  assert.equal(contextBars[0].attributes["aria-labelledby"], undefined);
+  assert.equal(flattenText(contextBars[0]).includes("event:ev-77"), true);
+  const refreshBtn = findByTag(mount, "button").find((b) => b.textContent === "Refresh search");
+  assert.ok(refreshBtn);
+  refreshBtn.dispatch("click");
+  assert.equal(refreshed, 1);
+
+  // Permission-denied must NOT render activeRef OR protected returnTo link!
+  const deniedMount = new FakeElement("div");
+  const deniedModel = createShellModel(
+    { ...validDeepLink(), activeRef: "event:secret-99", returnTo: "/investigate/cases/secret-case-42" },
+    { kind: "permission-denied", capability: "perm.investigate.search.execute", reasonCode: "DENY" },
+  );
+  renderEventSearchShell(document, deniedMount, deniedModel);
+  assert.equal(flattenText(deniedMount).includes("event:secret-99"), false);
+  assert.equal(findByTag(deniedMount, "a").some((a) => a.attributes.href === "/investigate/cases/secret-case-42"), false);
+
+  // Canonical WCAG Esc dismissal order: modal -> popover -> unpinned inspector -> selection (pinned inspector skipped; null safe).
+  assert.equal(handleWorkspaceEscape(null), null);
+  const order = [];
+  const focusTarget = new FakeElement("tr");
+  const layers = {
+    modal: { open: true, close() { this.open = false; order.push("modal"); }, returnFocusTo: focusTarget },
+    popover: { open: true, close() { this.open = false; order.push("popover"); } },
+    inspector: { open: true, pinned: true, close() { this.open = false; order.push("inspector"); } },
+    selection: { open: true, close() { this.open = false; order.push("selection"); } },
+  };
+  assert.equal(handleWorkspaceEscape(layers), "modal");
+  assert.equal(focusTarget.focused, true);
+  assert.equal(handleWorkspaceEscape(layers), "popover");
+  // Pinned inspector is skipped so Esc dismisses selection instead!
+  assert.equal(handleWorkspaceEscape(layers), "selection");
+  assert.equal(layers.inspector.open, true);
+  // Once unpinned, Esc closes inspector!
+  layers.inspector.pinned = false;
+  assert.equal(handleWorkspaceEscape(layers), "inspector");
+  assert.equal(handleWorkspaceEscape(layers), null);
+  assert.deepEqual(order, ["modal", "popover", "selection", "inspector"]);
+});

@@ -15,10 +15,11 @@ import (
 // durable audit, or the canonical production Incident Detail screen.
 var incidentDetailPage = template.Must(template.New("incident-detail").Parse(`<!doctype html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command — Incident Detail</title></head>
-<body><header><h1>Incident Detail — aperçu autorisé en lecture seule</h1><p>Tenant : {{.Tenant}} · Environnement : {{.Environment}}</p></header>
+<body><header role="region" aria-label="Barre de contexte"><h1>Incident Detail — aperçu autorisé en lecture seule</h1><p>Tenant : {{.Tenant}} · Environnement : {{.Environment}}</p></header>
 <main aria-label="Dossier Incident"><p><strong>Incident {{.Selected.ID}}</strong></p>
 <p>État : {{if .Selected.Status}}{{.Selected.Status}}{{else}}inconnu{{end}} · Responsable : {{if .Selected.Owner}}{{.Selected.Owner}}{{else}}inconnu{{end}} · Dernière mise à jour source : {{.Selected.UpdatedAt}}</p>
-<p>Fraîcheur : {{if .Selected.Freshness}}{{.Selected.Freshness.State}}{{if .Selected.Freshness.Source}} · {{.Selected.Freshness.Source}}{{end}}{{else}}inconnue — aucune politique source{{end}}</p>
+<p>Fraîcheur : {{if .Selected.Freshness}}{{.Selected.Freshness.State}}{{if .Selected.Freshness.Source}} · {{.Selected.Freshness.Source}}{{end}}{{else}}inconnue — aucune politique source{{end}}</p>{{if and .Selected.Freshness (eq .Selected.Freshness.State "stale")}}
+<p role="status" aria-live="polite">Alerte fraîcheur (stale) : données Incident périmées ; revalider la source avant décision.</p>{{end}}
 <h2>Informations métier de l'Incident (propriétaire Command)</h2>
 {{if .Overview}}
 <p>Titre : {{if .Overview.Title}}{{.Overview.Title}}{{else}}inconnu — non fourni{{end}}</p>
@@ -47,19 +48,19 @@ var incidentDetailPage = template.Must(template.New("incident-detail").Parse(`<!
 {{if .SelectedLinkedCases}}{{if .SelectedLinkedCases.Cases}}
 <ul>{{range .SelectedLinkedCases.Cases}}<li>Case {{.CaseID}} — {{.Status}} · <a href="/case-timeline?case_id={{urlquery .CaseID}}&amp;origin_incident={{urlquery $.Selected.ID}}&amp;origin_view=detail" rel="noreferrer">Ouvrir le Case (autorisation distincte)</a></li>{{end}}</ul>
 {{else}}<p>Aucun Case autorisé visible.</p>{{end}}{{else}}<p>Relations inconnues — source de liaison non fournie.</p>{{end}}
-<p>Statut du dossier : partiel. Décisions et actions de modification non disponibles, autres objets Govern non fournis par cet adaptateur ; aucune valeur n’est inventée.</p>
+<p role="status" aria-live="polite">Statut du dossier : partiel. Décisions et actions de modification non disponibles, autres objets Govern non fournis par cet adaptateur ; aucune valeur n’est inventée.</p>
 <nav aria-label="Retour à la Work Queue"><a href="{{.ReturnHref}}">Retour à l’Incident dans la Work Queue (nouvelle autorisation)</a></nav>
 <p>Aucune action de modification, d’export ou de réponse n’est accessible depuis cette vue.</p>
 </main></body></html>`))
 
 type incidentDetailView struct {
 	Result
-	Factors []factorLine
-	Overview *AuthorizedIncidentOverview
-	AlertOrigins []AuthorizedIncidentAlert
-	LinkedTasks []AuthorizedIncidentTask
+	Factors       []factorLine
+	Overview      *AuthorizedIncidentOverview
+	AlertOrigins  []AuthorizedIncidentAlert
+	LinkedTasks   []AuthorizedIncidentTask
 	GovernResults []AuthorizedGovernResult
-	ReturnHref string
+	ReturnHref    string
 }
 
 // NewIncidentDetailHTTPHandler is a separate read-only canonical Command
@@ -183,12 +184,12 @@ func NewIncidentDetailHTTPHandlerWithResults(sessions SessionResolver, owner Own
 			return
 		}
 		data := incidentDetailView{Result: result,
-			Overview: overview,
-			AlertOrigins: alertOrigins,
-			LinkedTasks: linkedTasks,
+			Overview:      overview,
+			AlertOrigins:  alertOrigins,
+			LinkedTasks:   linkedTasks,
 			GovernResults: governResults,
-			Factors: selectedFactorLines(result.SelectedFactors),
-			ReturnHref: "/command/work-queue?restore=1&selected=" + url.QueryEscape("Incident:"+id) + "&view=incidents",
+			Factors:       selectedFactorLines(result.SelectedFactors),
+			ReturnHref:    "/command/work-queue?restore=1&selected=" + url.QueryEscape("Incident:"+id) + "&view=incidents",
 		}
 		var page bytes.Buffer
 		if err := incidentDetailPage.Execute(&page, data); err != nil {
@@ -199,4 +200,55 @@ func NewIncidentDetailHTTPHandlerWithResults(sessions SessionResolver, owner Own
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(page.Bytes())
 	})
+}
+
+func isCanonicalSystemView(v string) bool {
+	for _, sv := range SystemViews {
+		if string(sv) == v {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildIncidentDetailReturnHref builds a canonical /command/work-queue return link guaranteed
+// to satisfy workqueue.NewHTTPHandler's strict query grammar.
+// When no extra presentation filters are present and incidentID is valid on the incidents view,
+// it emits the canonical 3-param restore link (restore=1&selected=Incident:<id>&view=incidents).
+// When presentation filters (status, owner, group, sort) or another canonical view are supplied,
+// it omits restore=1 so /command/work-queue accepts the filtered return link cleanly.
+func BuildIncidentDetailReturnHref(incidentID, view, status, owner, group, sortOrder string) string {
+	if !isCanonicalSystemView(view) {
+		view = string(Incidents)
+	}
+	validID := incidentID != "" && len(incidentID) <= 128 && utf8.ValidString(incidentID) &&
+		!invalidScope(incidentID) && !strings.Contains(incidentID, ":")
+	hasStatus := status != "" && len(status) <= 64 && !invalidScope(status)
+	hasOwner := owner != "" && len(owner) <= 128 && utf8.ValidString(owner) && !invalidScope(owner)
+	hasGroup := group == "type" || group == "status"
+	hasSort := sortOrder == "newest" || sortOrder == "oldest"
+
+	q := url.Values{}
+	q.Set("view", view)
+	if validID && view == string(Incidents) && !hasStatus && !hasOwner && !hasGroup && !hasSort {
+		q.Set("restore", "1")
+		q.Set("selected", "Incident:"+incidentID)
+		return "/command/work-queue?" + q.Encode()
+	}
+	if validID {
+		q.Set("selected", "Incident:"+incidentID)
+	}
+	if hasStatus {
+		q.Set("status", status)
+	}
+	if hasOwner {
+		q.Set("owner", owner)
+	}
+	if hasGroup {
+		q.Set("group", group)
+	}
+	if hasSort {
+		q.Set("sort", sortOrder)
+	}
+	return "/command/work-queue?" + q.Encode()
 }

@@ -2,6 +2,7 @@ package workqueue
 
 import (
 	"bytes"
+	"errors"
 	"html/template"
 	"net/url"
 )
@@ -13,7 +14,7 @@ var queuePage = template.Must(template.New("command-work-queue").Parse(`<!doctyp
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Command — Work Queue</title></head>
 <body>
-<header><h1>Work Queue</h1><p>Tenant : {{.Tenant}} — Environnement : {{.Environment}}</p></header>
+<header role="region" aria-label="Barre de contexte"><h1>Work Queue</h1><p>Tenant : {{.Tenant}} — Environnement : {{.Environment}}</p></header>
 <nav aria-label="Vues système">
 {{range .Views}}<a href="{{.Href}}"{{if .Selected}} aria-current="page"{{end}}>{{.Label}}</a> {{end}}
 </nav>
@@ -34,9 +35,9 @@ var queuePage = template.Must(template.New("command-work-queue").Parse(`<!doctyp
 {{if .StatusFilter}}<p>Filtre d’état actif : {{.StatusFilter}}</p>{{end}}
 {{if .OwnerFilter}}<p>Filtre de responsable actif : {{.OwnerFilter}}</p>{{end}}
 {{if .GroupBy}}<p>Regroupement actif : {{.GroupBy}}. Groupes ordonnés par clé et chronologie conservée dans chaque groupe. Chaque page répète son premier titre de groupe.</p>{{end}}
-<p role="status">État : {{.State}}</p>
+<p role="status" aria-live="polite">État : {{.State}}</p>
 {{if .Diagnostics}}<ul aria-label="Limites de la projection">{{range .Diagnostics}}<li>{{.}}</li>{{end}}</ul>{{end}}
-{{if .ViewFreshness}}<p aria-label="Fraîcheur de la vue autorisée">Fraîcheur de la vue autorisée ({{.ViewFreshness.Total}} éléments) : {{.ViewFreshness.Current}} actuels, {{.ViewFreshness.Aging}} vieillissants, {{.ViewFreshness.Stale}} périmés, {{.ViewFreshness.Partial}} partiels, {{.ViewFreshness.Unavailable}} sources indisponibles, {{.ViewFreshness.Unknown}} inconnus. Décompte du filtre et de la vue autorisés, toutes pages confondues ; aucune fraîcheur déduite sans politique source.</p>{{end}}
+{{if .ViewFreshness}}<p aria-label="Fraîcheur de la vue autorisée">Fraîcheur de la vue autorisée ({{.ViewFreshness.Total}} éléments) : {{.ViewFreshness.Current}} actuels, {{.ViewFreshness.Aging}} vieillissants, {{.ViewFreshness.Stale}} périmés, {{.ViewFreshness.Partial}} partiels, {{.ViewFreshness.Unavailable}} sources indisponibles, {{.ViewFreshness.Unknown}} inconnus. Décompte du filtre et de la vue autorisés, toutes pages confondues ; aucune fraîcheur déduite sans politique source.</p>{{if gt .ViewFreshness.Stale 0}}<p role="status" aria-live="polite">Alerte fraîcheur (stale) : {{.ViewFreshness.Stale}} élément(s) périmé(s) ; vérifier la fraîcheur source avant toute action.</p>{{end}}{{end}}
 {{if .Rows}}
 <table><caption>Éléments autorisés — page courante (50 maximum)</caption>
 <thead><tr><th scope="col">Type</th><th scope="col">Identifiant</th><th scope="col">Responsable</th><th scope="col">État</th><th scope="col">Mis à jour (UTC)</th><th scope="col">Fraîcheur source</th><th scope="col">Contexte</th></tr></thead>
@@ -69,38 +70,40 @@ var queuePage = template.Must(template.New("command-work-queue").Parse(`<!doctyp
 </main></body></html>`))
 
 type queuePageView struct {
-	Key View
-	Label string
+	Key      View
+	Label    string
 	Selected bool
-	Href string
+	Href     string
 }
 
 type queueSelectionRow struct {
 	Row
 	SelectionToken string
-	GroupStart bool
-	GroupLabel string
+	GroupStart     bool
+	GroupLabel     string
 }
 
 type factorLine struct {
-	Name string
-	Value string
-	Source string
+	Name       string
+	Value      string
+	Source     string
 	ObservedAt string
 }
 
 func selectedFactorLines(f *AuthorizedFactors) []factorLine {
 	var d AuthorizedFactors
-	if f != nil { d = *f }
+	if f != nil {
+		d = *f
+	}
 	names := [...]string{"Priorité", "Sévérité", "Urgence", "Impact", "Confiance", "Risque SLA"}
-	values := [...] *Dimension{d.Priority, d.Severity, d.Urgency, d.Impact, d.Confidence, d.SLARisk}
-	lines := make([]factorLine,0,len(names))
-	for i,dim := range values {
-		line := factorLine{Name:names[i],Value:"inconnue"}
+	values := [...]*Dimension{d.Priority, d.Severity, d.Urgency, d.Impact, d.Confidence, d.SLARisk}
+	lines := make([]factorLine, 0, len(names))
+	for i, dim := range values {
+		line := factorLine{Name: names[i], Value: "inconnue"}
 		if dim != nil {
-			line.Value, line.Source, line.ObservedAt = dim.Value,dim.Source,dim.ObservedAt
+			line.Value, line.Source, line.ObservedAt = dim.Value, dim.Source, dim.ObservedAt
 		}
-		lines=append(lines,line)
+		lines = append(lines, line)
 	}
 	return lines
 }
@@ -109,70 +112,116 @@ func renderQueuePage(result Result) ([]byte, error) {
 	labels := [...]string{"Tout", "Incidents", "Tâches", "Non assignés", "Risque SLA", "Mon travail"}
 	views := make([]queuePageView, 0, len(SystemViews))
 	for i, key := range SystemViews {
-		href := "/command/work-queue?view="+url.QueryEscape(string(key))
+		href := "/command/work-queue?view=" + url.QueryEscape(string(key))
 		if result.StatusFilter != "" {
-			href += "&status="+url.QueryEscape(result.StatusFilter)
+			href += "&status=" + url.QueryEscape(result.StatusFilter)
 		}
 		if result.SortOrder != "" {
-			href += "&sort="+url.QueryEscape(result.SortOrder)
+			href += "&sort=" + url.QueryEscape(result.SortOrder)
 		}
 		if result.OwnerFilter != "" {
-			href += "&owner="+url.QueryEscape(result.OwnerFilter)
+			href += "&owner=" + url.QueryEscape(result.OwnerFilter)
 		}
 		if result.GroupBy != "" {
-			href += "&group="+url.QueryEscape(result.GroupBy)
+			href += "&group=" + url.QueryEscape(result.GroupBy)
 		}
-		views = append(views, queuePageView{Key:key, Label:labels[i], Selected:key==result.View, Href:href})
+		views = append(views, queuePageView{Key: key, Label: labels[i], Selected: key == result.View, Href: href})
 	}
 	linked := make([]queueSelectionRow, 0, len(result.Rows))
 	previousGroup := ""
 	for i, row := range result.Rows {
 		group := ""
 		switch result.GroupBy {
-		case "type": group = string(row.Kind)
-		case "status": group = row.Status
+		case "type":
+			group = string(row.Kind)
+		case "status":
+			group = row.Status
 		}
 		linked = append(linked, queueSelectionRow{
-			Row: row, SelectionToken: string(row.Kind)+":"+row.ID,
+			Row: row, SelectionToken: string(row.Kind) + ":" + row.ID,
 			GroupStart: result.GroupBy != "" && (i == 0 || group != previousGroup),
 			GroupLabel: group,
 		})
 		previousGroup = group
 	}
-	firstPageHref := "/command/work-queue?view="+url.QueryEscape(string(result.View))
+	firstPageHref := "/command/work-queue?view=" + url.QueryEscape(string(result.View))
 	if result.StatusFilter != "" {
-		firstPageHref += "&status="+url.QueryEscape(result.StatusFilter)
+		firstPageHref += "&status=" + url.QueryEscape(result.StatusFilter)
 	}
 	if result.SortOrder != "" {
-		firstPageHref += "&sort="+url.QueryEscape(result.SortOrder)
+		firstPageHref += "&sort=" + url.QueryEscape(result.SortOrder)
 	}
 	if result.OwnerFilter != "" {
-		firstPageHref += "&owner="+url.QueryEscape(result.OwnerFilter)
+		firstPageHref += "&owner=" + url.QueryEscape(result.OwnerFilter)
 	}
 	if result.GroupBy != "" {
-		firstPageHref += "&group="+url.QueryEscape(result.GroupBy)
+		firstPageHref += "&group=" + url.QueryEscape(result.GroupBy)
 	}
 	nextPageHref := ""
 	if result.NextCursor != "" {
-		nextPageHref = firstPageHref+"&cursor="+url.QueryEscape(result.NextCursor)
+		nextPageHref = firstPageHref + "&cursor=" + url.QueryEscape(result.NextCursor)
 	}
 	previousPageHref := firstPageHref
 	if result.PreviousCursor != "" {
-		previousPageHref = firstPageHref+"&cursor="+url.QueryEscape(result.PreviousCursor)
+		previousPageHref = firstPageHref + "&cursor=" + url.QueryEscape(result.PreviousCursor)
 	}
 	var out bytes.Buffer
 	err := queuePage.Execute(&out, struct {
 		Result
-		Current View
-		Views []queuePageView
-		LinkedRows []queueSelectionRow
-		FirstPageHref string
+		Current          View
+		Views            []queuePageView
+		LinkedRows       []queueSelectionRow
+		FirstPageHref    string
 		PreviousPageHref string
-		NextPageHref string
-		FactorLines []factorLine
-	}{Result:result, Current:result.View, Views:views, LinkedRows:linked,
-		FirstPageHref:firstPageHref, PreviousPageHref:previousPageHref, NextPageHref:nextPageHref,
-		FactorLines:selectedFactorLines(result.SelectedFactors)})
-	if err != nil { return nil, err }
+		NextPageHref     string
+		FactorLines      []factorLine
+	}{Result: result, Current: result.View, Views: views, LinkedRows: linked,
+		FirstPageHref: firstPageHref, PreviousPageHref: previousPageHref, NextPageHref: nextPageHref,
+		FactorLines: selectedFactorLines(result.SelectedFactors)})
+	if err != nil {
+		return nil, err
+	}
 	return out.Bytes(), nil
+}
+
+// UIStateBanner represents one of the 7 canonical CMDR UI states (§50).
+type UIStateBanner struct {
+	State  string
+	Role   string
+	Live   string
+	Busy   bool
+	Label  string
+	Detail string
+}
+
+var uiStateBannerTemplate = template.Must(template.New("workqueue-ui-state").Parse(
+	`<section role="{{.Role}}" aria-live="{{.Live}}"{{if .Busy}} aria-busy="true"{{end}} data-ui-state="{{.State}}"><h2>{{.Label}}</h2>{{if .Detail}}<p>{{.Detail}}</p>{{end}}</section>`))
+
+// RenderWorkQueueUIStateBanner renders an escaped, WCAG 2.2 AA semantic banner for
+// any of the 7 mandatory CMDR UI states (loading, empty, partial, stale, error, offline, permission-denied).
+func RenderWorkQueueUIStateBanner(state, detail string) (string, error) {
+	var b UIStateBanner
+	switch state {
+	case "loading":
+		b = UIStateBanner{State: state, Role: "status", Live: "polite", Busy: true, Label: "Chargement", Detail: detail}
+	case "empty":
+		b = UIStateBanner{State: state, Role: "status", Live: "polite", Label: "Aucun résultat", Detail: detail}
+	case "partial":
+		b = UIStateBanner{State: state, Role: "status", Live: "polite", Label: "Résultats partiels", Detail: detail}
+	case "stale":
+		b = UIStateBanner{State: state, Role: "status", Live: "polite", Label: "Données périmées (stale)", Detail: detail}
+	case "error":
+		b = UIStateBanner{State: state, Role: "alert", Live: "assertive", Label: "Erreur", Detail: detail}
+	case "offline":
+		b = UIStateBanner{State: state, Role: "status", Live: "polite", Label: "Mode hors ligne (lecture seule)", Detail: detail}
+	case "permission-denied":
+		b = UIStateBanner{State: state, Role: "alert", Live: "assertive", Label: "Accès refusé", Detail: detail}
+	default:
+		return "", errors.New("unsupported work-queue ui state")
+	}
+	var out bytes.Buffer
+	if err := uiStateBannerTemplate.Execute(&out, b); err != nil {
+		return "", err
+	}
+	return out.String(), nil
 }

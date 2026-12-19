@@ -1,0 +1,833 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	casequeue "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
+	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
+	inspectionhost "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host"
+	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
+	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
+	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
+	savedquery "github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets"
+	workqueue "github.com/tobianahillel-afk/cmdr/product-runtime/work-queue"
+)
+
+const maxSchemaCatalogSnapshotBytes = 1 << 20
+
+func validWorkbenchRef(v string) bool {
+	if len(v) == 0 || len(v) > 128 || strings.TrimSpace(v) != v || !utf8.ValidString(v) {
+		return false
+	}
+	if strings.EqualFold(v, "all") {
+		return false
+	}
+	for _, r := range v {
+		if r == '*' || r == '%' || r == '/' || r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
+// -------------------------------------------------------------------------
+// First-Party WorkspaceOperationAuthorizer (event-search.OperationAuthorizer, §49)
+// -------------------------------------------------------------------------
+
+type opGrantKey struct {
+	actor  string
+	tenant string
+	env    string
+	op     search.Operation
+}
+
+type opSourceKey struct {
+	actor  string
+	tenant string
+	env    string
+	source string
+}
+
+// WorkspaceOperationAuthorizer is a first-party, fail-closed, revocable server-side
+// implementation of eventsearch.OperationAuthorizer enforcing exact operation and
+// per-source telemetry grants within (actor, tenant, environment).
+type WorkspaceOperationAuthorizer struct {
+	mu      sync.RWMutex
+	ops     map[opGrantKey]bool
+	sources map[opSourceKey]bool
+}
+
+// NewWorkspaceOperationAuthorizer constructs a fail-closed WorkspaceOperationAuthorizer.
+func NewWorkspaceOperationAuthorizer() *WorkspaceOperationAuthorizer {
+	return &WorkspaceOperationAuthorizer{
+		ops:     make(map[opGrantKey]bool),
+		sources: make(map[opSourceKey]bool),
+	}
+}
+
+// GrantOperation authorizes one or more Search Job lifecycle operations for (actor, tenant, env).
+func (a *WorkspaceOperationAuthorizer) GrantOperation(actor, tenant, env string, ops ...search.Operation) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	for _, op := range ops {
+		a.ops[opGrantKey{actor: actor, tenant: tenant, env: env, op: op}] = true
+	}
+	a.mu.Unlock()
+}
+
+// RevokeOperation revokes a Search Job lifecycle operation for (actor, tenant, env).
+func (a *WorkspaceOperationAuthorizer) RevokeOperation(actor, tenant, env string, op search.Operation) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.ops, opGrantKey{actor: actor, tenant: tenant, env: env, op: op})
+	a.mu.Unlock()
+}
+
+// AllowSource grants telemetry source access for Search Job operations in (actor, tenant, env).
+func (a *WorkspaceOperationAuthorizer) AllowSource(actor, tenant, env string, sources ...string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	for _, src := range sources {
+		a.sources[opSourceKey{actor: actor, tenant: tenant, env: env, source: src}] = true
+	}
+	a.mu.Unlock()
+}
+
+// RevokeSource revokes telemetry source access in (actor, tenant, env).
+func (a *WorkspaceOperationAuthorizer) RevokeSource(actor, tenant, env, source string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.sources, opSourceKey{actor: actor, tenant: tenant, env: env, source: source})
+	a.mu.Unlock()
+}
+
+// AuthorizeSource checks whether actor has live access to a specific telemetry source in (tenant, env).
+func (a *WorkspaceOperationAuthorizer) AuthorizeSource(ctx context.Context, actor, tenant, env, source string) bool {
+	if a == nil || ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	if !validWorkbenchRef(actor) || !validWorkbenchRef(tenant) || !validWorkbenchRef(env) || !validWorkbenchRef(source) {
+		return false
+	}
+	a.mu.RLock()
+	allowed := a.sources[opSourceKey{actor: actor, tenant: tenant, env: env, source: source}]
+	a.mu.RUnlock()
+	return allowed
+}
+
+// AuthorizeOperation implements search.OperationAuthorizer fail-closed.
+func (a *WorkspaceOperationAuthorizer) AuthorizeOperation(ctx context.Context, req search.OperationAuthRequest) error {
+	if a == nil || ctx == nil || ctx.Err() != nil {
+		return search.ErrOperationUnauthorized
+	}
+	if !validWorkbenchRef(req.ActorRef) || !validWorkbenchRef(req.TenantRef) || !validWorkbenchRef(req.EnvironmentRef) || req.Operation == "" {
+		return search.ErrOperationUnauthorized
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !a.ops[opGrantKey{actor: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef, op: req.Operation}] {
+		return search.ErrOperationUnauthorized
+	}
+	for _, src := range req.Sources {
+		if !validWorkbenchRef(src) || !a.sources[opSourceKey{actor: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef, source: src}] {
+			return search.ErrOperationUnauthorized
+		}
+	}
+	return nil
+}
+
+// -------------------------------------------------------------------------
+// First-Party Durable FileSourceSchemaCatalog (saved-query-assets.SourceSchemaCatalog, §49)
+// -------------------------------------------------------------------------
+
+// SourceFieldSpec describes a Data Source field's availability and access status.
+type SourceFieldSpec struct {
+	Name    string                `json:"name"`
+	Allowed bool                  `json:"allowed"`
+	State   savedquery.FieldState `json:"state"`
+}
+
+// SourceSchemaEntry is a durable tenant-scoped Data Source & field schema record.
+type SourceSchemaEntry struct {
+	TenantRef      string                 `json:"tenant_ref"`
+	EnvironmentRef string                 `json:"environment_ref,omitempty"`
+	SourceID       string                 `json:"source_id"`
+	Allowed        bool                   `json:"allowed"`
+	State          savedquery.SourceState `json:"state"`
+	Fields         []SourceFieldSpec      `json:"fields,omitempty"`
+}
+
+type schemaCatalogSnapshot struct {
+	SchemaVersion int                 `json:"schema_version"`
+	Sources       []SourceSchemaEntry `json:"sources,omitempty"`
+}
+
+type schemaSourceKey struct {
+	tenantRef string
+	sourceID  string
+}
+
+// FileSourceSchemaCatalog provides durable atomic JSON persistence implementing
+// savedquery.SourceSchemaCatalog with 0o600 permissions and 1 MiB bounded snapshots.
+type FileSourceSchemaCatalog struct {
+	mu               sync.RWMutex
+	path             string
+	maxSnapshotBytes int
+	sources          map[schemaSourceKey]SourceSchemaEntry
+}
+
+// NewFileSourceSchemaCatalog opens or initializes a durable FileSourceSchemaCatalog at an absolute path.
+func NewFileSourceSchemaCatalog(path string) (*FileSourceSchemaCatalog, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("source schema catalog path must be absolute")
+	}
+	c := &FileSourceSchemaCatalog{
+		path:             filepath.Clean(path),
+		maxSnapshotBytes: maxSchemaCatalogSnapshotBytes,
+		sources:          make(map[schemaSourceKey]SourceSchemaEntry),
+	}
+	info, err := os.Lstat(c.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("source schema catalog must be regular file")
+	}
+	f, err := os.Open(c.path) // #nosec G304 -- validated absolute regular file path
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, errors.New("source schema catalog file changed during open")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSchemaCatalogSnapshotBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || len(raw) > maxSchemaCatalogSnapshotBytes {
+		return nil, errors.New("source schema catalog snapshot empty or exceeds size limit")
+	}
+	var snap schemaCatalogSnapshot
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil || snap.SchemaVersion != 1 {
+		return nil, errors.New("corrupt source schema catalog snapshot")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("corrupt source schema catalog snapshot: trailing data")
+	}
+	for _, entry := range snap.Sources {
+		if err := validateSourceSchemaEntry(entry); err != nil {
+			return nil, err
+		}
+		k := schemaSourceKey{tenantRef: entry.TenantRef, sourceID: entry.SourceID}
+		if _, dup := c.sources[k]; dup {
+			return nil, errors.New("duplicate source schema entry in snapshot")
+		}
+		c.sources[k] = cloneSchemaEntry(entry)
+	}
+	return c, nil
+}
+
+func validSchemaFieldName(v string) bool {
+	if len(v) == 0 || len(v) > 128 || strings.TrimSpace(v) != v || !utf8.ValidString(v) {
+		return false
+	}
+	for _, r := range v {
+		if r == '*' || r == '/' || r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSourceSchemaEntry(entry SourceSchemaEntry) error {
+	if !validWorkbenchRef(entry.TenantRef) || !validWorkbenchRef(entry.SourceID) {
+		return errors.New("invalid source schema identifier")
+	}
+	if entry.EnvironmentRef != "" && !validWorkbenchRef(entry.EnvironmentRef) {
+		return errors.New("invalid source schema environment identifier")
+	}
+	switch entry.State {
+	case savedquery.SourceAvailable, savedquery.SourceStale, savedquery.SourceMissing:
+	default:
+		return errors.New("invalid source schema state")
+	}
+	seenFields := make(map[string]struct{}, len(entry.Fields))
+	for _, f := range entry.Fields {
+		if !validSchemaFieldName(f.Name) {
+			return errors.New("invalid source schema field name")
+		}
+		if _, dup := seenFields[f.Name]; dup {
+			return errors.New("duplicate source schema field")
+		}
+		seenFields[f.Name] = struct{}{}
+		switch f.State {
+		case savedquery.FieldAvailable, savedquery.FieldStale, savedquery.FieldMissing, savedquery.FieldRemoved:
+		default:
+			return errors.New("invalid source schema field state")
+		}
+	}
+	return nil
+}
+
+func cloneSchemaEntry(in SourceSchemaEntry) SourceSchemaEntry {
+	cp := in
+	if in.Fields != nil {
+		cp.Fields = append([]SourceFieldSpec(nil), in.Fields...)
+	}
+	return cp
+}
+
+func (c *FileSourceSchemaCatalog) persistLocked() error {
+	items := make([]SourceSchemaEntry, 0, len(c.sources))
+	for _, e := range c.sources {
+		items = append(items, cloneSchemaEntry(e))
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].TenantRef != items[j].TenantRef {
+			return items[i].TenantRef < items[j].TenantRef
+		}
+		return items[i].SourceID < items[j].SourceID
+	})
+	raw, err := json.MarshalIndent(schemaCatalogSnapshot{SchemaVersion: 1, Sources: items}, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload := append(raw, '\n')
+	limit := c.maxSnapshotBytes
+	if limit <= 0 {
+		limit = maxSchemaCatalogSnapshotBytes
+	}
+	if len(payload) > limit {
+		return errors.New("source schema catalog exceeds size limit")
+	}
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".cmdr-schema-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	err = func() error {
+		if e := tmp.Chmod(0o600); e != nil {
+			return e
+		}
+		if _, e := tmp.Write(payload); e != nil {
+			return e
+		}
+		if e := tmp.Sync(); e != nil {
+			return e
+		}
+		return tmp.Close()
+	}()
+	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, c.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// RegisterSource durably registers or updates a tenant-scoped Data Source schema entry.
+func (c *FileSourceSchemaCatalog) RegisterSource(ctx context.Context, entry SourceSchemaEntry) error {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return errors.New("source schema catalog unavailable")
+	}
+	if err := validateSourceSchemaEntry(entry); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := schemaSourceKey{tenantRef: entry.TenantRef, sourceID: entry.SourceID}
+	prev, had := c.sources[k]
+	c.sources[k] = cloneSchemaEntry(entry)
+	if err := c.persistLocked(); err != nil {
+		if had {
+			c.sources[k] = prev
+		} else {
+			delete(c.sources, k)
+		}
+		return err
+	}
+	return nil
+}
+
+// RevokeSource marks a tenant-scoped Data Source as unauthorized durably.
+func (c *FileSourceSchemaCatalog) RevokeSource(ctx context.Context, tenantRef, sourceID string) error {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return errors.New("source schema catalog unavailable")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := schemaSourceKey{tenantRef: tenantRef, sourceID: sourceID}
+	prev, ok := c.sources[k]
+	if !ok {
+		return errors.New("source not found")
+	}
+	updated := cloneSchemaEntry(prev)
+	updated.Allowed = false
+	c.sources[k] = updated
+	if err := c.persistLocked(); err != nil {
+		c.sources[k] = prev
+		return err
+	}
+	return nil
+}
+
+// ResolveSourceSchema implements savedquery.SourceSchemaCatalog against live durable schema records.
+func (c *FileSourceSchemaCatalog) ResolveSourceSchema(ctx context.Context, tenantRef, sourceID string, fieldNames []string) (savedquery.ResolvedSource, error) {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return savedquery.ResolvedSource{}, errors.New("source schema catalog unavailable")
+	}
+	c.mu.RLock()
+	entry, ok := c.sources[schemaSourceKey{tenantRef: tenantRef, sourceID: sourceID}]
+	c.mu.RUnlock()
+	if !ok {
+		return savedquery.ResolvedSource{Exists: false, Allowed: false, State: savedquery.SourceMissing}, nil
+	}
+	if !entry.Allowed {
+		return savedquery.ResolvedSource{
+			Exists: true, Allowed: false, TenantRef: entry.TenantRef,
+			EnvironmentRef: entry.EnvironmentRef, State: entry.State,
+		}, nil
+	}
+	fieldMap := make(map[string]SourceFieldSpec, len(entry.Fields))
+	for _, f := range entry.Fields {
+		fieldMap[f.Name] = f
+	}
+	resolved := make([]savedquery.ResolvedField, 0, len(fieldNames))
+	for _, name := range fieldNames {
+		if spec, found := fieldMap[name]; found {
+			resolved = append(resolved, savedquery.ResolvedField{
+				Name: spec.Name, Allowed: spec.Allowed, State: spec.State,
+			})
+		} else {
+			resolved = append(resolved, savedquery.ResolvedField{
+				Name: name, Allowed: true, State: savedquery.FieldRemoved,
+			})
+		}
+	}
+	return savedquery.ResolvedSource{
+		Exists:         true,
+		Allowed:        true,
+		TenantRef:      entry.TenantRef,
+		EnvironmentRef: entry.EnvironmentRef,
+		State:          entry.State,
+		Fields:         resolved,
+	}, nil
+}
+
+// -------------------------------------------------------------------------
+// First-Party CommandStoreIncidentReadAdapter (case-queue.IncidentReadPort, §49)
+// -------------------------------------------------------------------------
+
+type commandIncidentPrincipalCtxKey struct{}
+
+// WithCommandIncidentPrincipal binds the live verified requesting actor onto ctx
+// so CommandStoreIncidentReadAdapter always enforces per-caller Command ACLs.
+func WithCommandIncidentPrincipal(ctx context.Context, principal string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, commandIncidentPrincipalCtxKey{}, principal)
+}
+
+// CommandIncidentPrincipalFromContext extracts the live requesting principal from ctx.
+func CommandIncidentPrincipalFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	p, ok := ctx.Value(commandIncidentPrincipalCtxKey{}).(string)
+	if !ok || !validWorkbenchRef(p) {
+		return "", false
+	}
+	return p, true
+}
+
+// CommandStoreIncidentReadAdapter implements casequeue.IncidentReadPort read-only against
+// live Command FileCommandStore + CanonicalCommandOwner using the live context-bound caller
+// principal, never a static construction-time identity.
+type CommandStoreIncidentReadAdapter struct {
+	store *workqueue.FileCommandStore
+	owner *workqueue.CanonicalCommandOwner
+}
+
+// NewCommandStoreIncidentReadAdapter constructs a fail-closed read-only bridge from Investigate Cases to Command Incidents.
+func NewCommandStoreIncidentReadAdapter(store *workqueue.FileCommandStore, owner *workqueue.CanonicalCommandOwner) (*CommandStoreIncidentReadAdapter, error) {
+	if store == nil || owner == nil {
+		return nil, errors.New("command incident read adapter requires command store and canonical owner")
+	}
+	return &CommandStoreIncidentReadAdapter{store: store, owner: owner}, nil
+}
+
+// ResolveIncidentReadOnly authorizes Incident read for the live context-bound caller via
+// CanonicalCommandOwner BEFORE reading FileCommandStore, preventing confused-deputy access
+// and cross-tenant or unauthorized existence oracles.
+func (a *CommandStoreIncidentReadAdapter) ResolveIncidentReadOnly(ctx context.Context, tenantRef, environmentRef, incidentID string) (casequeue.ResolvedIncident, error) {
+	if a == nil || a.store == nil || a.owner == nil || ctx == nil || ctx.Err() != nil {
+		return casequeue.ResolvedIncident{}, errors.New("incident read port unavailable")
+	}
+	principal, ok := CommandIncidentPrincipalFromContext(ctx)
+	if !ok || !validWorkbenchRef(tenantRef) || !validWorkbenchRef(environmentRef) || !validWorkbenchRef(incidentID) {
+		return casequeue.ResolvedIncident{Exists: false, Allowed: false}, nil
+	}
+	canRead, err := a.owner.CanRead(ctx, principal, tenantRef, environmentRef, workqueue.Incident, incidentID)
+	if err != nil {
+		return casequeue.ResolvedIncident{}, err
+	}
+	if !canRead {
+		return casequeue.ResolvedIncident{Exists: false, Allowed: false}, nil
+	}
+	inc, exists := a.store.GetIncident(tenantRef, environmentRef, incidentID)
+	if !exists {
+		return casequeue.ResolvedIncident{Exists: false, Allowed: false}, nil
+	}
+	priority := ""
+	if inc.Factors.Priority != nil {
+		priority = inc.Factors.Priority.Value
+	}
+	impact := ""
+	if inc.Factors.Impact != nil {
+		impact = inc.Factors.Impact.Value
+	}
+	return casequeue.ResolvedIncident{
+		Exists:         true,
+		Allowed:        true,
+		TenantRef:      inc.TenantRef,
+		EnvironmentRef: inc.EnvironmentRef,
+		State:          string(inc.State),
+		Priority:       priority,
+		Impact:         impact,
+		Owner:          inc.OwnerRef,
+		UpdatedAt:      inc.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}, nil
+}
+
+// -------------------------------------------------------------------------
+// CAP-SET-004 — Investigate Context Envelope Integration & Pivot HTTP Wiring
+// -------------------------------------------------------------------------
+
+// InvestigateSourceAuthorizer verifies live per-source telemetry read access for Search Job return routes.
+type InvestigateSourceAuthorizer interface {
+	AuthorizeSource(ctx context.Context, actor, tenant, env, source string) bool
+}
+
+// InvestigateCallerScope captures live verified caller permissions, teams, and source access
+// for Investigate ReturnOrigin checks.
+type InvestigateCallerScope struct {
+	PrincipalID            string
+	TenantRef              string
+	AuthorizedTenants      []string
+	EnvironmentRef         string
+	AuthorizedEnvironments []string
+	AuthorizedSources      []string
+	Teams                  []string
+	Permissions            []string
+	SourceAuthorizer       InvestigateSourceAuthorizer
+}
+
+// InvestigateReturnRouteAuthorizer implements contextenvelope.ReturnRouteAuthorizer across
+// Investigate Event Search, Event Inspection, Cases, Hunts, Saved Queries, and Search Jobs.
+type InvestigateReturnRouteAuthorizer struct {
+	caller InvestigateCallerScope
+	ws     *InvestigateWorkspace
+}
+
+// NewInvestigateReturnRouteAuthorizer constructs a fail-closed ReturnRouteAuthorizer for InvestigateWorkspace.
+func NewInvestigateReturnRouteAuthorizer(caller InvestigateCallerScope, ws *InvestigateWorkspace) *InvestigateReturnRouteAuthorizer {
+	return &InvestigateReturnRouteAuthorizer{caller: caller, ws: ws}
+}
+
+func (a *InvestigateReturnRouteAuthorizer) hasPerm(want string) bool {
+	return principalHasPerm(a.caller.Permissions, want)
+}
+
+func (a *InvestigateReturnRouteAuthorizer) callerHasSource(ctx context.Context, tenantRef, envRef, src string) bool {
+	if !validWorkbenchRef(src) {
+		return false
+	}
+	inList := false
+	for _, s := range a.caller.AuthorizedSources {
+		if s == src {
+			inList = true
+			break
+		}
+	}
+	if !inList {
+		return false
+	}
+	if a.caller.SourceAuthorizer != nil && !a.caller.SourceAuthorizer.AuthorizeSource(ctx, a.caller.PrincipalID, tenantRef, envRef, src) {
+		return false
+	}
+	return true
+}
+
+func (a *InvestigateReturnRouteAuthorizer) inAuthorizedScope(tenantRef, envRef string) bool {
+	if !validWorkbenchRef(a.caller.PrincipalID) || !validWorkbenchRef(tenantRef) || a.caller.TenantRef != tenantRef {
+		return false
+	}
+	tenantOK := false
+	for _, t := range a.caller.AuthorizedTenants {
+		if t == tenantRef {
+			tenantOK = true
+			break
+		}
+	}
+	if !tenantOK {
+		return false
+	}
+	if envRef != "" {
+		if !validWorkbenchRef(envRef) || a.caller.EnvironmentRef != envRef {
+			return false
+		}
+		envOK := false
+		for _, e := range a.caller.AuthorizedEnvironments {
+			if e == envRef {
+				envOK = true
+				break
+			}
+		}
+		if !envOK {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *InvestigateReturnRouteAuthorizer) safeInvestigateFallback() string {
+	if a.hasPerm(search.PermissionSearchExecute) || a.hasPerm(search.PermissionSearchJobRead) {
+		return "/investigate/event-search"
+	}
+	if a.hasPerm(casequeue.PermCaseRead) {
+		return "/investigate/cases"
+	}
+	if a.hasPerm(savedquery.PermissionQueryRead) {
+		return "/investigate/saved-queries"
+	}
+	if a.hasPerm(hunt.PermissionHypothesisRead) {
+		return "/investigate/hunts"
+	}
+	return ""
+}
+
+// AuthorizeReturnRoute re-authorizes Investigate return routes and embedded Case, Hunt,
+// Saved Query Asset, or Search Job references against live canonical services and durable stores.
+func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+	if a == nil || a.ws == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
+	if !a.inAuthorizedScope(req.TenantRef, req.EnvironmentRef) || req.ProductRoot != "investigate" {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
+	canSearch := a.hasPerm(search.PermissionSearchExecute) || a.hasPerm(search.PermissionSearchJobRead)
+	canJobRead := a.hasPerm(search.PermissionSearchJobRead)
+	canCase := a.hasPerm(casequeue.PermCaseRead)
+	canHunt := a.hasPerm(hunt.PermissionQueryRead) || a.hasPerm(hunt.PermissionHypothesisRead) || a.hasPerm(hunt.PermissionCaseRead)
+	canAsset := a.hasPerm(savedquery.PermissionQueryRead)
+
+	switch req.Collection {
+	case "", "event-search":
+		if len(req.EmbeddedObjectRefs) == 0 && canSearch {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+
+	case "event-inspection":
+		if len(req.EmbeddedObjectRefs) == 0 && a.hasPerm(search.PermissionTelemetryRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+
+	case "cases", "case-timeline":
+		if !canCase {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.ws.CaseAuthority == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
+		}
+		verdict, err := a.ws.CaseAuthority.AuthorizeCaseRead(ctx, timeline.PrincipalIdentity{
+			ActorRef:       a.caller.PrincipalID,
+			TenantRef:      req.TenantRef,
+			EnvironmentRef: req.EnvironmentRef,
+			Permissions:    a.caller.Permissions,
+		}, req.EmbeddedObjectRefs[0])
+		if err != nil || verdict != "allow" {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
+	case "hunts":
+		if !canHunt {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.ws.Hunts == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/hunts"}, nil
+		}
+		h, code := a.ws.Hunts.Get(ctx, hunt.CallerContext{
+			PrincipalID:            a.caller.PrincipalID,
+			ActiveTenantRef:        req.TenantRef,
+			AuthorizedTenants:      a.caller.AuthorizedTenants,
+			ActiveEnvironmentRef:   req.EnvironmentRef,
+			AuthorizedEnvironments: a.caller.AuthorizedEnvironments,
+			Teams:                  a.caller.Teams,
+			Permissions:            a.caller.Permissions,
+		}, req.TenantRef, req.EnvironmentRef, req.EmbeddedObjectRefs[0])
+		if code != hunt.ErrorNone || h == nil || h.TenantRef != req.TenantRef || h.EnvironmentRef != req.EnvironmentRef || h.State == hunt.HuntStateArchived {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/hunts"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
+	case "saved-queries":
+		if !canAsset {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.ws.QueryAssets == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/saved-queries"}, nil
+		}
+		asset, code := a.ws.QueryAssets.Get(ctx, savedquery.CallerContext{
+			PrincipalID:            a.caller.PrincipalID,
+			ActiveTenantRef:        req.TenantRef,
+			AuthorizedTenants:      a.caller.AuthorizedTenants,
+			ActiveEnvironmentRef:   req.EnvironmentRef,
+			AuthorizedEnvironments: a.caller.AuthorizedEnvironments,
+			Teams:                  a.caller.Teams,
+			Permissions:            a.caller.Permissions,
+		}, req.TenantRef, req.EmbeddedObjectRefs[0])
+		if code != savedquery.ErrorNone || asset == nil || asset.TenantRef != req.TenantRef || asset.LifecycleState == savedquery.LifecycleArchived {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/saved-queries"}, nil
+		}
+		if asset.EnvironmentRef != "" && asset.EnvironmentRef != req.EnvironmentRef {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/saved-queries"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
+	case "jobs":
+		if !canJobRead {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.ws.JobStore == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		}
+		job, err := a.ws.JobStore.Get(ctx, req.TenantRef, req.EmbeddedObjectRefs[0])
+		if err != nil || job.Provenance.TenantRef != req.TenantRef || job.Provenance.EnvironmentRef != req.EnvironmentRef || len(job.Provenance.Sources) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		}
+		if a.ws.RefResolver != nil {
+			res, rErr := a.ws.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
+				TenantRef:      req.TenantRef,
+				EnvironmentRef: req.EnvironmentRef,
+				Kind:           hunt.ReferenceSearchJob,
+				ID:             req.EmbeddedObjectRefs[0],
+			})
+			if rErr != nil || !res.Exists || !res.Allowed || res.TenantRef != req.TenantRef || res.EnvironmentRef != req.EnvironmentRef {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+			}
+		}
+		for _, src := range job.Provenance.Sources {
+			if !a.callerHasSource(ctx, req.TenantRef, req.EnvironmentRef, src) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+			}
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
+	default:
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+	}
+}
+
+// ProjectInvestigateContext enforces caller scope BEFORE projecting cross-product context
+// for an Investigate transition via contextenvelope.ProjectAuthorized.
+func (w *InvestigateWorkspace) ProjectInvestigateContext(ctx context.Context, caller InvestigateCallerScope, in contextenvelope.Input) contextenvelope.Result {
+	if w == nil {
+		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
+		return contextenvelope.ProjectAuthorized(ctx, in, nil)
+	}
+	authz := NewInvestigateReturnRouteAuthorizer(caller, w)
+	if !authz.inAuthorizedScope(in.DestinationTenantRef, in.EnvironmentRef) {
+		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
+	}
+	return contextenvelope.ProjectAuthorized(ctx, in, authz)
+}
+
+// EvaluateInvestigateReturn re-authorizes a projected Investigate Context Envelope on return.
+func (w *InvestigateWorkspace) EvaluateInvestigateReturn(ctx context.Context, caller InvestigateCallerScope, envelope contextenvelope.Result) contextenvelope.ReturnEvaluation {
+	if w == nil {
+		return contextenvelope.EvaluateReturn(ctx, envelope, contextenvelope.ReturnScope{}, nil)
+	}
+	scope := contextenvelope.ReturnScope{
+		TenantRef:              caller.TenantRef,
+		EnvironmentRef:         caller.EnvironmentRef,
+		AuthorizedTenants:      append([]string(nil), caller.AuthorizedTenants...),
+		AuthorizedEnvironments: append([]string(nil), caller.AuthorizedEnvironments...),
+	}
+	return contextenvelope.EvaluateReturn(ctx, envelope, scope, NewInvestigateReturnRouteAuthorizer(caller, w))
+}
+
+// NewInspectionHTTPHandlerWithPivot wires CAP-INV-004 Event Inspection + Pivot HTTP host
+// to durable SearchJobStore, TelemetryEventStore, and first-party VerifiedSessionResolver +
+// CanonicalInspectionAccessPolicy.
+func (w *InvestigateWorkspace) NewInspectionHTTPHandlerWithPivot(
+	sessions inspectionhost.SessionResolver,
+	searchPol inspectionhost.SearchResultAccessPolicy,
+	telPol inspectionhost.TelemetryAccessPolicy,
+	pivotAuth inspectionhost.PivotAuthorizer,
+) (http.Handler, error) {
+	if w == nil {
+		return nil, errors.New("investigate workspace unavailable")
+	}
+	searchOwner, err := inspectionhost.NewSearchJobStoreOwner(w.JobStore, searchPol)
+	if err != nil {
+		return nil, err
+	}
+	telOwner, err := inspectionhost.NewTelemetryStoreOwner(w.TelemetryStore, telPol)
+	if err != nil {
+		return nil, err
+	}
+	return inspectionhost.NewHandlerWithPivotAuthorizer(sessions, searchOwner, telOwner, pivotAuth)
+}
