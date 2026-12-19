@@ -150,18 +150,21 @@ export function createIncrementalScheduler(schedule = queueMicrotask) {
   });
 }
 
-export function createResultRenderer(document, mount) {
+export function createResultRenderer(document, mount, options = {}) {
   if (!document || typeof document.createElement !== "function") {
     throw invalid("invalid-document", "a DOM-compatible document is required");
   }
   if (!mount || typeof mount.append !== "function") {
     throw invalid("invalid-mount", "a DOM-compatible mount point is required");
   }
+  const opts = isPlainObject(options) ? options : {};
+  const onSelect = typeof opts.onSelect === "function" ? opts.onSelect : undefined;
+  let selectedRef = typeof opts.selectedRef === "string" ? opts.selectedRef : undefined;
 
   const section = element(document, "section", { "aria-labelledby": "event-search-results-heading" });
   const heading = element(document, "h2", { id: "event-search-results-heading" }, "Search results");
   const status = element(document, "p", { "aria-live": "polite" });
-  const table = element(document, "table", { "aria-label": "Event Search results" });
+  const table = element(document, "table", { role: "grid", "aria-label": "Event Search results" });
   const caption = element(document, "caption", {}, "Windowed telemetry result projections");
   const head = element(document, "thead");
   const headerRow = element(document, "tr");
@@ -191,12 +194,13 @@ export function createResultRenderer(document, mount) {
         desired.add(result.ref);
         let row = nodes.get(result.ref);
         if (row === undefined) {
-          row = createResultRow(document, result);
+          row = createResultRow(document, result, onSelect);
           nodes.set(result.ref, row);
         } else {
           updateResultRow(row, result);
         }
         row.setAttribute("aria-rowindex", String(windowState.start + index + 1));
+        row.setAttribute("aria-selected", result.ref === selectedRef ? "true" : "false");
         body.append(row);
       }
 
@@ -219,14 +223,32 @@ export function createResultRenderer(document, mount) {
     getRowNode(ref) {
       return nodes.get(ref);
     },
+    setSelected(ref) {
+      selectedRef = typeof ref === "string" && ref !== "" ? ref : undefined;
+      for (const [rowRef, row] of nodes.entries()) {
+        row.setAttribute("aria-selected", rowRef === selectedRef ? "true" : "false");
+      }
+    },
+    focusRow(ref) {
+      const row = nodes.get(ref);
+      if (row && typeof row.focus === "function") {
+        row.focus();
+        return true;
+      }
+      return false;
+    },
     visibleRefs() {
       return Object.freeze([...nodes.keys()]);
     },
   });
 }
 
-function createResultRow(document, result) {
-  const row = element(document, "tr", { "data-result-ref": result.ref });
+function createResultRow(document, result, onSelect) {
+  const row = element(document, "tr", {
+    "data-result-ref": result.ref,
+    tabindex: "0",
+    "aria-selected": "false",
+  });
   row.append(
     element(document, "td"),
     element(document, "td"),
@@ -234,6 +256,15 @@ function createResultRow(document, result) {
     element(document, "td"),
   );
   updateResultRow(row, result);
+  if (typeof onSelect === "function" && typeof row.addEventListener === "function") {
+    row.addEventListener("click", () => onSelect(result.ref, row));
+    row.addEventListener("keydown", (event) => {
+      if (event?.key === "Enter" || event?.key === " ") {
+        event.preventDefault?.();
+        onSelect(result.ref, row);
+      }
+    });
+  }
   return row;
 }
 

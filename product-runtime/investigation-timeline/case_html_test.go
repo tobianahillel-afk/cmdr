@@ -246,3 +246,45 @@ func TestCaseHTMLFilterEscapesRequestControlledValuesAndDoesNotGrantCaseRead(t *
 		}
 	}
 }
+
+func TestTimelineUIStateBannersAndContextHeader(t *testing.T) {
+	states := []struct {
+		name     string
+		wantRole string
+		wantLive string
+		wantBusy bool
+	}{
+		{"loading", `role="status"`, `aria-live="polite"`, true},
+		{"empty", `role="status"`, `aria-live="polite"`, false},
+		{"partial", `role="status"`, `aria-live="polite"`, false},
+		{"stale", `role="status"`, `aria-live="polite"`, false},
+		{"error", `role="alert"`, `aria-live="assertive"`, false},
+		{"offline", `role="status"`, `aria-live="polite"`, false},
+		{"permission-denied", `role="alert"`, `aria-live="assertive"`, false},
+	}
+	for _, tc := range states {
+		html, err := RenderTimelineUIStateBanner(tc.name, `<img src=x onerror=1>`)
+		if err != nil {
+			t.Fatalf("timeline state %s failed: %v", tc.name, err)
+		}
+		if !strings.Contains(html, tc.wantRole) || !strings.Contains(html, tc.wantLive) ||
+			strings.Contains(html, "<img") || !strings.Contains(html, "&lt;img") {
+			t.Fatalf("timeline state %s unsafe or missing ARIA: %s", tc.name, html)
+		}
+		if tc.wantBusy && !strings.Contains(html, `aria-busy="true"`) {
+			t.Fatalf("loading state missing aria-busy: %s", html)
+		}
+	}
+	if _, err := RenderTimelineUIStateBanner("bogus", "x"); err == nil {
+		t.Fatal("unknown timeline UI state must fail closed")
+	}
+
+	h, _ := httpWorkspaceFixture(t)
+	ok := httpWorkspaceGet(h, "/case-timeline?case_id=case-one&limit=50", "Bearer analyst-a", map[string]string{"Accept": "text/html"})
+	if ok.Code != http.StatusOK || !strings.Contains(ok.Body.String(), `<header role="region" aria-label="Barre de contexte">`) ||
+		!strings.Contains(ok.Body.String(), `Tenant : tenant-a`) ||
+		!strings.Contains(ok.Body.String(), `Environnement : prod`) ||
+		!strings.Contains(ok.Body.String(), `role="status" aria-live="polite"`) {
+		t.Fatalf("timeline HTML missing WCAG context header, tenant/env, or live status: %d %s", ok.Code, ok.Body.String())
+	}
+}

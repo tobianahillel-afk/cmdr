@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for Phase 4 PR #258 (CAP-CMD-101..110 durable FileCommandStore, CanonicalCommandOwner implementing all 10 host read ports, Command services & both §47 Command Journeys E2E in command-investigate-host across 14 implemented boundaries); anchored at main b0cfaa69 (PR #257).",
-  "source_commit": "b0cfaa690d78c64782504c85515e208eeea52482",
-  "watched_tree_digest": "sha256:eae26852c3241948b676ed59ae30a0087d0c085f24230881ee66c3a229831135",
-  "global_coverage_percent": 91.79569099696896,
+  "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
+  "source_commit": "2835adc735f42f1b9bb9d9355489b81f423c95c6",
+  "watched_tree_digest": "sha256:297fa98e3206d06f72d9705abfc01b91542227632cc7408e6be04c11bfe89614",
+  "global_coverage_percent": 92.15307305759568,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

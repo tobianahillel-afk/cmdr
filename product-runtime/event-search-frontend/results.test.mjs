@@ -201,6 +201,31 @@ class FakeElement {
     this.attributes[name] = String(value);
   }
 
+  addEventListener(type, handler) {
+    this.listeners = this.listeners ?? new Map();
+    const list = this.listeners.get(type) ?? [];
+    list.push(handler);
+    this.listeners.set(type, list);
+  }
+
+  dispatch(type, extra = {}) {
+    const event = {
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      ...extra,
+    };
+    for (const fn of this.listeners?.get(type) ?? []) {
+      fn(event);
+    }
+    return event;
+  }
+
+  focus() {
+    this.focused = true;
+  }
+
   append(...nodes) {
     for (const node of nodes) {
       if (node.parent !== undefined) {
@@ -243,3 +268,39 @@ function findByTag(root, tag) {
 function flattenText(root) {
   return [root.textContent, ...(root.children ?? []).map(flattenText)].join(" ");
 }
+
+test("keyboard-selection-aria-selected-and-focus-restoration", () => {
+  const document = new FakeDocument();
+  const mount = new FakeElement("div");
+  const selected = [];
+  const renderer = createResultRenderer(document, mount, {
+    selectedRef: "evt-1",
+    onSelect(ref) {
+      selected.push(ref);
+    },
+  });
+  assert.equal(findByTag(mount, "table")[0].attributes.role, "grid");
+  // Passing null options must not throw TypeError!
+  const nullOptMount = new FakeElement("div");
+  assert.ok(createResultRenderer(document, nullOptMount, null));
+  renderer.render(createResultWindow([result("evt-1", 1), result("evt-2", 2)], { size: 10 }));
+  const row1 = renderer.getRowNode("evt-1");
+  const row2 = renderer.getRowNode("evt-2");
+  assert.equal(row1.attributes.tabindex, "0");
+  assert.equal(row1.attributes["aria-selected"], "true");
+  assert.equal(row2.attributes["aria-selected"], "false");
+
+  row2.dispatch("click");
+  const enterEv = row2.dispatch("keydown", { key: "Enter" });
+  const spaceEv = row1.dispatch("keydown", { key: " " });
+  assert.equal(enterEv.defaultPrevented, true);
+  assert.equal(spaceEv.defaultPrevented, true);
+  assert.deepEqual(selected, ["evt-2", "evt-2", "evt-1"]);
+
+  renderer.setSelected("evt-2");
+  assert.equal(row1.attributes["aria-selected"], "false");
+  assert.equal(row2.attributes["aria-selected"], "true");
+  assert.equal(renderer.focusRow("evt-2"), true);
+  assert.equal(row2.focused, true);
+  assert.equal(renderer.focusRow("missing"), false);
+});

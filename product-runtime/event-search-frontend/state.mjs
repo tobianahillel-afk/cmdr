@@ -174,6 +174,101 @@ export function parseDeepLink(search, expected = {}) {
   return normalizeDeepLinkState(input, expected);
 }
 
+const SCOPE_CHANGE_KEYS = new Set([
+  "tenantId",
+  "environmentId",
+  "sources",
+  "query",
+  "filters",
+]);
+const SAFE_SETTINGS_RETURN_PATH = /^\/settings(?:\/[A-Za-z0-9._-]+)?$/u;
+
+function isSafeSettingsCollectionReturn(path) {
+  if (typeof path !== "string" || !SAFE_SETTINGS_RETURN_PATH.test(path)) {
+    return false;
+  }
+  const suffix = path.slice("/settings".length);
+  return suffix === "" || (suffix !== "/." && suffix !== "/.." && !suffix.includes(".."));
+}
+
+// CAP-SET-004 client-side scope-change scrubber: changing tenant or environment
+// clears protected active object references and incompatible return paths, and
+// tenant switches never silently inherit prior-tenant environment, filters, sources, or query.
+export function scrubContextOnScopeChange(currentState, nextScope) {
+  const current = normalizeDeepLinkState(currentState);
+  if (!isPlainObject(nextScope)) {
+    throw invalid("invalid-scope-change", "next scope must be a plain object");
+  }
+  for (const key of Object.keys(nextScope)) {
+    if (!SCOPE_CHANGE_KEYS.has(key)) {
+      throw invalid("unknown-scope-field", `unknown scope-change field: ${key}`);
+    }
+  }
+  const nextTenant = nextScope.tenantId !== undefined
+    ? requiredScope("next tenant", nextScope.tenantId)
+    : current.tenantId;
+  const tenantChanged = nextTenant !== current.tenantId;
+  if (tenantChanged) {
+    if (nextScope.environmentId === undefined) {
+      return deepFreeze({
+        state: undefined,
+        tenantId: nextTenant,
+        environmentChoiceRequired: true,
+        scrubbed: true,
+        reason: "tenant-changed",
+      });
+    }
+    const nextEnv = requiredScope("next environment", nextScope.environmentId);
+    const nextInput = {
+      version: current.version,
+      tenantId: nextTenant,
+      environmentId: nextEnv,
+      from: current.from,
+      to: current.to,
+      query: nextScope.query,
+      sources: nextScope.sources,
+      filters: nextScope.filters ?? Object.create(null),
+    };
+    return deepFreeze({
+      state: normalizeDeepLinkState(nextInput),
+      environmentChoiceRequired: false,
+      scrubbed: true,
+      reason: "tenant-changed",
+    });
+  }
+
+  const nextEnv = nextScope.environmentId !== undefined
+    ? requiredScope("next environment", nextScope.environmentId)
+    : current.environmentId;
+  const envChanged = nextEnv !== current.environmentId;
+  if (!envChanged) {
+    return deepFreeze({
+      state: current,
+      environmentChoiceRequired: false,
+      scrubbed: false,
+      reason: "",
+    });
+  }
+  const returnTo = isSafeSettingsCollectionReturn(current.returnTo) ? current.returnTo : undefined;
+  const nextInput = {
+    version: current.version,
+    tenantId: nextTenant,
+    environmentId: nextEnv,
+    from: current.from,
+    to: current.to,
+    query: nextScope.query ?? current.query,
+    sources: nextScope.sources ?? [...current.sources],
+    filters: nextScope.filters ?? Object.fromEntries(Object.entries(current.filters).map(([k, v]) => [k, [...v]])),
+    ...(returnTo === undefined ? {} : { returnTo }),
+  };
+  return deepFreeze({
+    state: normalizeDeepLinkState(nextInput),
+    environmentChoiceRequired: false,
+    scrubbed: true,
+    reason: "environment-changed",
+  });
+}
+
 function normalizeSources(value) {
   if (!Array.isArray(value) || value.length === 0) {
     throw invalid("empty-sources", "at least one explicit source is required");

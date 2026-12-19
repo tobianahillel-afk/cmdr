@@ -36,8 +36,10 @@ func preparePlatformSettingsProbeContext(ctx context.Context, root string) (plat
 	}
 
 	goMod := []byte("module cmdr.local/platform-settings-perf\n\ngo " + engineeringGoVersion +
-		"\n\nrequire " + platformSettingsRuntimeModule + " v0.0.0\n\nreplace " +
-		platformSettingsRuntimeModule + " => ../product-runtime/platform-settings\n")
+		"\n\nrequire (\n\t" + platformSettingsRuntimeModule + " v0.0.0\n\t" +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope v0.0.0 // indirect\n)\n\nreplace " +
+		platformSettingsRuntimeModule + " => ../product-runtime/platform-settings\n\nreplace " +
+		"github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope => ../product-runtime/context-envelope\n")
 	if _, err := writeRepoFile(root, filepath.Join(tempDir, "go.mod"), goMod); err != nil {
 		cleanup()
 		return platformSettingsProbe{}, func() {}, fmt.Errorf("write Platform Settings probe go.mod: %w", err)

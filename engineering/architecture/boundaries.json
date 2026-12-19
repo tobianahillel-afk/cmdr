@@ -150,7 +150,8 @@
       "mutable_by_implementation": true,
       "may_depend_on": [
         "command-work-queue-runtime",
-        "investigation-timeline-runtime"
+        "investigation-timeline-runtime",
+        "pilot-context-envelope-runtime"
       ]
     },
     {
@@ -162,7 +163,8 @@
       "mutable_by_implementation": true,
       "may_depend_on": [
         "event-inspection-runtime",
-        "event-search-runtime"
+        "event-search-runtime",
+        "pilot-context-envelope-runtime"
       ]
     },
     {
@@ -172,7 +174,9 @@
         "product-runtime/platform-settings/**"
       ],
       "mutable_by_implementation": true,
-      "may_depend_on": []
+      "may_depend_on": [
+        "pilot-context-envelope-runtime"
+      ]
     },
     {
       "id": "studio-catalog-runtime",
@@ -182,7 +186,8 @@
       ],
       "mutable_by_implementation": true,
       "may_depend_on": [
-        "platform-settings-runtime"
+        "platform-settings-runtime",
+        "pilot-context-envelope-runtime"
       ]
     },
     {
@@ -199,7 +204,9 @@
         "saved-query-assets-runtime",
         "hunt-management-runtime",
         "case-queue-runtime",
-        "investigation-timeline-runtime"
+        "investigation-timeline-runtime",
+        "command-work-queue-runtime",
+        "pilot-context-envelope-runtime"
       ]
     }
   ]

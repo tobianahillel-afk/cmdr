@@ -141,7 +141,7 @@ func (h *CaseTimelineHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		var rendered bytes.Buffer
-		if err := renderTimelineHTML(&rendered, query, caseID, selection, result,
+		if err := renderTimelineHTMLWithScope(&rendered, query, Scope{Tenant: scope.Tenant, Environment: scope.Environment}, caseID, selection, result,
 			r.Context().Value(sourceLinkContextKey{}) == true); err != nil {
 			writeCaseTimelineError(w, http.StatusServiceUnavailable)
 			return

@@ -5373,5 +5373,28 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "CAP-INV-101..105/107..109 durable Case/SavedView/Hypothesis/Entity/Artifact/Evidence/Finding services (incl. live non-artifact EvidenceSourceResolverPort & Hunt promotion SelectedReferences/SourceRef provenance), CAP-INV-110 durable Investigation Timeline store/mutations/CanonicalTimelineProvider, 7-module InvestigateWorkspace wiring & Parcours A-E E2E certification, and PR #256 reconciliation."
+  },
+  {
+    "pr_number": 258,
+    "title": "feat(command): complete CAP-CMD-101..110 durable services, all 10 host ports & §47 Journeys 1-2 E2E",
+    "head_branch": "feat/phase4-command-coordination-cap-cmd-101-110",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Phase 4 Command Completion: adds durable atomic (tenant, env, id)-isolated FileCommandStore (0 third-party deps), real first-party CanonicalCommandOwner implementing all 10 host read ports (Owner, FactorsOwner, SLAOwner, CanonicalOwnershipOwner, LinkedCasesOwner, IncidentOverviewOwner, IncidentAlertReferencesOwner, IncidentAlertOwner, IncidentTaskReferencesOwner, IncidentResultReferencesOwner), full CAP-CMD-101..110 coordination services (Saved Views + CMD-IWQ-005 team-load migration, AI-non-effective Assignment, Canonical vs Operational Ownership, 6-dim Priority/Severity/Urgency/Impact/Confidence/SLARisk, deterministic SLA Tracking + atomic breach follow-up, Alert/Signal dedup & 11-state Incident Coordination, 10-state Task Coordination with acyclic deps, mandatory-preview Bulk Coordination with live per-item RBAC/object ACL & Shared export, fail-closed Freshness/Staleness, 5-type/7-state Escalation preserving owner until accept + concurrency-serialized Investigate & Govern Action Request boundary); wires CommandInvestigateWorkspace with durable cases.json (NewFileWorkspaceInvestigateCaseBridge) and certifies both §47 Command Journeys E2E; remediates all 12 L2 Round 1 findings (7 P1, 5 P2) + 4 Notes and both Codex P1 findings (PRRT_kwDOR7G4ec7GHebH source-kind-specific Alert/Signal ACL, PRRT_kwDOR7G4ec7GHebN durable cases.json); reconciles PR #257; independent read-only L2 Round 3 L2_APPROVE at 43d32ecd (0 P0/P1/P2), PR required checks PASS (kernel 50300424960, full-kernel 50300424716), post-merge main 5/5 workflows PASS (engineering-kernel 50305934786, engineering-kernel-full 50305934763, command-work-queue-runtime 50305934836, command-investigate-readonly-host 50305934799, coexist 50305934787), squash-merged without --admin at commit 2835adc735f42f1b9bb9d9355489b81f423c95c6.",
+    "commit": "2835adc735f42f1b9bb9d9355489b81f423c95c6",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/command-investigate-host/command_journeys_e2e_test.go",
+      "product-runtime/command-investigate-host/command_journeys_wiring.go",
+      "product-runtime/work-queue/command_coordination.go",
+      "product-runtime/work-queue/command_services.go",
+      "product-runtime/work-queue/command_services_test.go",
+      "product-runtime/work-queue/command_store.go",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "CAP-CMD-101..110 durable FileCommandStore, CanonicalCommandOwner (all 10 host read ports), all 9 Command coordination services, CommandInvestigateWorkspace with durable cases.json & §47 Journeys 1-2 E2E certification, and PR #257 reconciliation."
   }
 ]

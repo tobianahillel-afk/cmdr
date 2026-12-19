@@ -623,11 +623,14 @@ class FakeDocument {
 class FakeElement {
   constructor(tag) {
     this.tagName = tag; this.children = []; this.textContent = "";
+    this.attributes = Object.create(null);
     this.handlers = Object.create(null);
   }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
   append(...children) { this.children.push(...children); }
   addEventListener(event, handler) { this.handlers[event] = handler; }
   click() { this.handlers.click?.(); }
+  keydown(key) { this.handlers.keydown?.({ key, preventDefault() {} }); }
   replaceChildren(...children) { this.children = [...children]; this.textContent = ""; }
 }
 function allNodes(node) {
@@ -636,3 +639,29 @@ function allNodes(node) {
 function allText(node) {
   return allNodes(node).map(x => x.textContent);
 }
+
+test("renderEventInspection emits WCAG 2.2 AA landmarks, stale enrichment warning, and Esc close", () => {
+  const doc = new FakeDocument();
+  const mount = new FakeElement("div");
+  const normalized = normalizeInspection(inspection(), {
+    tenantRef: "tenant-a", environmentRef: "prod", eventRef: "event-1", correlationId: "corr-1",
+  });
+  let closed = 0;
+  renderEventInspection(doc, mount, { kind: "inspected", inspection: normalized }, {
+    onClose() { closed += 1; },
+  });
+  const root = mount.children[0];
+  assert.equal(root.attributes.role, "region");
+  assert.equal(root.attributes["aria-label"], "Event inspection");
+  assert.equal(allText(mount).some((t) => t.includes("Stale enrichment data")), true);
+  root.keydown("Escape");
+  assert.equal(closed, 1);
+
+  const loadMount = new FakeElement("div");
+  renderEventInspection(doc, loadMount, { kind: "loading" });
+  assert.equal(loadMount.children[0].attributes["aria-busy"], "true");
+
+  const unavailMount = new FakeElement("div");
+  renderEventInspection(doc, unavailMount, { kind: "unavailable" });
+  assert.equal(allNodes(unavailMount).some((n) => n.attributes?.role === "alert"), true);
+});

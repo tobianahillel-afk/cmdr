@@ -1,0 +1,596 @@
+package studiocatalog
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
+)
+
+// -------------------------------------------------------------------------
+// First-Party Fail-Closed OPEN-013 Open013PolicyPort (§49)
+// -------------------------------------------------------------------------
+
+type open013ScopeKey struct {
+	tenantID    string
+	envID       string
+	toolID      string
+	actionClass ActionClass
+}
+
+// DefaultOpen013PolicyPort is a first-party revocable OPEN-013 policy port for CAP-STD-007.
+// It fails CLOSED by default, rejects wildcard selectors, and ONLY authorizes ActionClass2Preparation
+// (never Class 3/4 governed actions belonging to GovernAuthorityPort).
+type DefaultOpen013PolicyPort struct {
+	mu      sync.RWMutex
+	allowed map[open013ScopeKey]bool
+}
+
+// NewDefaultOpen013PolicyPort constructs a fail-closed OPEN-013 policy port.
+func NewDefaultOpen013PolicyPort() *DefaultOpen013PolicyPort {
+	return &DefaultOpen013PolicyPort{allowed: make(map[open013ScopeKey]bool)}
+}
+
+// AllowToolScope explicitly authorizes a non-wildcard Class-2 tool scope under OPEN-013.
+func (p *DefaultOpen013PolicyPort) AllowToolScope(tenantID, envID, toolID string, actionClass ActionClass) {
+	if p == nil || actionClass != ActionClass2Preparation ||
+		validateStoreIdentifier(tenantID, "tenant_id") != nil || isWildcardScopeSelector(tenantID) ||
+		validateStoreIdentifier(toolID, "tool_id") != nil || isWildcardScopeSelector(toolID) {
+		return
+	}
+	if envID != "" && (validateStoreIdentifier(envID, "environment_id") != nil || isWildcardScopeSelector(envID)) {
+		return
+	}
+	p.mu.Lock()
+	p.allowed[open013ScopeKey{tenantID: tenantID, envID: envID, toolID: toolID, actionClass: actionClass}] = true
+	p.mu.Unlock()
+}
+
+// RevokeToolScope immediately revokes a previously authorized OPEN-013 scope.
+func (p *DefaultOpen013PolicyPort) RevokeToolScope(tenantID, envID, toolID string, actionClass ActionClass) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.allowed, open013ScopeKey{tenantID: tenantID, envID: envID, toolID: toolID, actionClass: actionClass})
+	p.mu.Unlock()
+}
+
+// CheckClass2Authority implements Open013PolicyPort fail-closed strictly for ActionClass2Preparation.
+func (p *DefaultOpen013PolicyPort) CheckClass2Authority(ctx context.Context, req Open013PolicyRequest) (bool, string, error) {
+	if p == nil || ctx == nil || ctx.Err() != nil {
+		return false, "open-013-context-unavailable", ErrInvalidInput
+	}
+	if req.ActionClass != ActionClass2Preparation {
+		return false, "open-013-non-class2-action-forbidden", nil
+	}
+	if validateStoreIdentifier(req.TenantID, "tenant_id") != nil || isWildcardScopeSelector(req.TenantID) ||
+		validateStoreIdentifier(req.ActorPrincipalID, "actor_principal_id") != nil || isWildcardScopeSelector(req.ActorPrincipalID) ||
+		validateStoreIdentifier(req.ToolID, "tool_id") != nil || isWildcardScopeSelector(req.ToolID) ||
+		!isPinnedToolVersion(strings.TrimSpace(req.ToolVersion)) {
+		return false, "open-013-invalid-request", nil
+	}
+	if req.EnvironmentID != "" && (validateStoreIdentifier(req.EnvironmentID, "environment_id") != nil || isWildcardScopeSelector(req.EnvironmentID)) {
+		return false, "open-013-invalid-environment", nil
+	}
+	p.mu.RLock()
+	ok := p.allowed[open013ScopeKey{
+		tenantID:    req.TenantID,
+		envID:       req.EnvironmentID,
+		toolID:      req.ToolID,
+		actionClass: req.ActionClass,
+	}]
+	p.mu.RUnlock()
+	if !ok {
+		return false, "OPEN-013: Class-2 tool authority not granted for scope", nil
+	}
+	return true, "open-013-authorized", nil
+}
+
+// -------------------------------------------------------------------------
+// Durable Atomic FileToolOutputContractStore (CAP-STD-005, §49)
+// -------------------------------------------------------------------------
+
+type toolOutputLatestPointer struct {
+	TenantID    string `json:"tenant_id"`
+	ToolID      string `json:"tool_id"`
+	ToolVersion string `json:"tool_version"`
+}
+
+type toolOutputContractFileSnapshot struct {
+	SchemaVersion int                       `json:"schema_version"`
+	Contracts     []ToolOutputContract      `json:"contracts"`
+	Latest        []toolOutputLatestPointer `json:"latest,omitempty"`
+}
+
+func validateDurableOutputContract(c ToolOutputContract) error {
+	if err := validateStoreIdentifier(c.TenantID, "tenant_id"); err != nil || isWildcardScopeSelector(c.TenantID) {
+		return ErrInvalidOutputContract
+	}
+	if err := validateStoreIdentifier(c.ToolID, "tool_id"); err != nil || isWildcardScopeSelector(c.ToolID) {
+		return ErrInvalidOutputContract
+	}
+	if !isPinnedToolVersion(strings.TrimSpace(c.ToolVersion)) {
+		return ErrInvalidOutputContract
+	}
+	if c.EnvironmentID != "" {
+		if err := validateStoreIdentifier(c.EnvironmentID, "environment_id"); err != nil || isWildcardScopeSelector(c.EnvironmentID) {
+			return ErrInvalidOutputContract
+		}
+	}
+	return nil
+}
+
+// FileToolOutputContractStore provides durable atomic JSON persistence implementing
+// both ToolOutputContractStore and VersionedToolOutputContractStore with 0o600 permissions,
+// 16 MiB bounded snapshots, strict identifier/JSON validation, and permanent per-version immutability (AUDIT-G).
+type FileToolOutputContractStore struct {
+	mu               sync.Mutex
+	path             string
+	maxSnapshotBytes int
+	mem              *InMemoryToolOutputContractStore
+}
+
+// NewFileToolOutputContractStore opens or initializes a durable FileToolOutputContractStore.
+func NewFileToolOutputContractStore(path string) (*FileToolOutputContractStore, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, ErrInvalidIdentifier
+	}
+	s := &FileToolOutputContractStore{
+		path:             filepath.Clean(path),
+		maxSnapshotBytes: maxStudioSnapshotBytes,
+		mem:              NewInMemoryToolOutputContractStore(),
+	}
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *FileToolOutputContractStore) snapshotLimit() int {
+	if s.maxSnapshotBytes <= 0 {
+		return maxStudioSnapshotBytes
+	}
+	return s.maxSnapshotBytes
+}
+
+func (s *FileToolOutputContractStore) loadLocked() error {
+	data, exists, err := readBoundedStudioSnapshot(s.path, s.snapshotLimit())
+	if err != nil || !exists {
+		return err
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("%w: truncated empty output contract snapshot", ErrStudioCorruptSnapshot)
+	}
+	var snap toolOutputContractFileSnapshot
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return fmt.Errorf("%w: %v", ErrStudioCorruptSnapshot, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("%w: trailing data in output contract snapshot", ErrStudioCorruptSnapshot)
+	}
+	if snap.SchemaVersion != 1 {
+		return fmt.Errorf("%w: unsupported schema_version %d", ErrStudioCorruptSnapshot, snap.SchemaVersion)
+	}
+	nextMem := NewInMemoryToolOutputContractStore()
+	for _, c := range snap.Contracts {
+		if err := validateDurableOutputContract(c); err != nil {
+			return fmt.Errorf("%w: invalid contract identifier: %v", ErrStudioCorruptSnapshot, err)
+		}
+		if err := nextMem.Put(context.Background(), c); err != nil {
+			return fmt.Errorf("%w: invalid or conflicting contract entry: %v", ErrStudioCorruptSnapshot, err)
+		}
+	}
+	if len(snap.Latest) > 0 {
+		seenLatest := make(map[toolOutputStoreKey]string, len(snap.Latest))
+		for _, ptr := range snap.Latest {
+			if err := validateStoreIdentifier(ptr.TenantID, "tenant_id"); err != nil || isWildcardScopeSelector(ptr.TenantID) {
+				return fmt.Errorf("%w: invalid latest pointer tenant_id", ErrStudioCorruptSnapshot)
+			}
+			if err := validateStoreIdentifier(ptr.ToolID, "tool_id"); err != nil || isWildcardScopeSelector(ptr.ToolID) {
+				return fmt.Errorf("%w: invalid latest pointer tool_id", ErrStudioCorruptSnapshot)
+			}
+			if !isPinnedToolVersion(strings.TrimSpace(ptr.ToolVersion)) {
+				return fmt.Errorf("%w: invalid latest pointer tool_version", ErrStudioCorruptSnapshot)
+			}
+			lKey := toolOutputStoreKey{tenantID: ptr.TenantID, toolID: ptr.ToolID}
+			if _, dup := seenLatest[lKey]; dup {
+				return fmt.Errorf("%w: duplicate latest pointer for (%s,%s)", ErrStudioCorruptSnapshot, ptr.TenantID, ptr.ToolID)
+			}
+			vKey := toolOutputVersionKey{tenantID: ptr.TenantID, toolID: ptr.ToolID, toolVersion: ptr.ToolVersion}
+			if _, exists := nextMem.versions[vKey]; !exists {
+				return fmt.Errorf("%w: latest pointer references unknown contract version", ErrStudioCorruptSnapshot)
+			}
+			seenLatest[lKey] = ptr.ToolVersion
+		}
+		if len(seenLatest) != len(nextMem.latest) {
+			return fmt.Errorf("%w: latest pointers do not match stored tools", ErrStudioCorruptSnapshot)
+		}
+		nextMem.mu.Lock()
+		for lKey, ver := range seenLatest {
+			nextMem.latest[lKey] = ver
+		}
+		nextMem.mu.Unlock()
+	}
+	s.mem = nextMem
+	return nil
+}
+
+func (s *FileToolOutputContractStore) cloneMemLocked() *InMemoryToolOutputContractStore {
+	cp := NewInMemoryToolOutputContractStore()
+	s.mem.mu.RLock()
+	defer s.mem.mu.RUnlock()
+	for k, ver := range s.mem.latest {
+		cp.latest[k] = ver
+	}
+	for k, c := range s.mem.versions {
+		cp.versions[k] = c.Clone()
+	}
+	return cp
+}
+
+func (s *FileToolOutputContractStore) persistCandidateLocked(candidate *InMemoryToolOutputContractStore) error {
+	candidate.mu.RLock()
+	items := make([]ToolOutputContract, 0, len(candidate.versions))
+	for _, c := range candidate.versions {
+		items = append(items, c.Clone())
+	}
+	latestPtrs := make([]toolOutputLatestPointer, 0, len(candidate.latest))
+	for k, ver := range candidate.latest {
+		latestPtrs = append(latestPtrs, toolOutputLatestPointer{
+			TenantID:    k.tenantID,
+			ToolID:      k.toolID,
+			ToolVersion: ver,
+		})
+	}
+	candidate.mu.RUnlock()
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].TenantID != items[j].TenantID {
+			return items[i].TenantID < items[j].TenantID
+		}
+		if items[i].ToolID != items[j].ToolID {
+			return items[i].ToolID < items[j].ToolID
+		}
+		return compareVersionStrings(items[i].ToolVersion, items[j].ToolVersion) < 0
+	})
+	sort.Slice(latestPtrs, func(i, j int) bool {
+		if latestPtrs[i].TenantID != latestPtrs[j].TenantID {
+			return latestPtrs[i].TenantID < latestPtrs[j].TenantID
+		}
+		return latestPtrs[i].ToolID < latestPtrs[j].ToolID
+	})
+	payload, err := json.MarshalIndent(toolOutputContractFileSnapshot{
+		SchemaVersion: 1,
+		Contracts:     items,
+		Latest:        latestPtrs,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	return writeStudioSnapshotAtomic(s.path, payload, s.snapshotLimit())
+}
+
+// Put durably inserts an immutable ToolOutputContract version without partial mutation on disk failure.
+func (s *FileToolOutputContractStore) Put(ctx context.Context, contract ToolOutputContract) error {
+	if s == nil {
+		return ErrInvalidOutputContract
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := validateDurableOutputContract(contract); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	candidate := s.cloneMemLocked()
+	if err := candidate.Put(ctx, contract); err != nil {
+		return err
+	}
+	if err := s.persistCandidateLocked(candidate); err != nil {
+		return err
+	}
+	s.mem = candidate
+	return nil
+}
+
+// Get returns a deep copy of the latest registered contract for (tenantID, toolID).
+func (s *FileToolOutputContractStore) Get(ctx context.Context, tenantID, toolID string) (*ToolOutputContract, error) {
+	if s == nil {
+		return nil, ErrOutputContractNotFound
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.Lock()
+	mem := s.mem
+	s.mu.Unlock()
+	return mem.Get(ctx, tenantID, toolID)
+}
+
+// GetByVersion returns a deep copy of the exact versioned contract for (tenantID, toolID, toolVersion).
+func (s *FileToolOutputContractStore) GetByVersion(ctx context.Context, tenantID, toolID, toolVersion string) (*ToolOutputContract, error) {
+	if s == nil {
+		return nil, ErrOutputContractNotFound
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.Lock()
+	mem := s.mem
+	s.mu.Unlock()
+	return mem.GetByVersion(ctx, tenantID, toolID, toolVersion)
+}
+
+// ListVersions returns all versions registered for (tenantID, toolID) in deterministic sorted order.
+func (s *FileToolOutputContractStore) ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolOutputContract, error) {
+	if s == nil {
+		return nil, ErrOutputContractNotFound
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.Lock()
+	mem := s.mem
+	s.mu.Unlock()
+	return mem.ListVersions(ctx, tenantID, toolID)
+}
+
+// -------------------------------------------------------------------------
+// CAP-SET-004 — CMDR Studio ReturnRouteAuthorizer & Context Envelope Bridge
+// -------------------------------------------------------------------------
+
+// StudioReturnRouteAuthorizer implements contextenvelope.ReturnRouteAuthorizer over
+// live CMDR Studio Catalog, Tool, and ToolCall stores and verified caller AuthContext.
+type StudioReturnRouteAuthorizer struct {
+	auth    AuthContext
+	catalog Store
+	tools   ToolStore
+	calls   ToolCallStore
+}
+
+// NewStudioReturnRouteAuthorizer constructs a live fail-closed Studio ReturnRouteAuthorizer.
+func NewStudioReturnRouteAuthorizer(auth AuthContext, catalog Store, tools ToolStore, calls ToolCallStore) *StudioReturnRouteAuthorizer {
+	return &StudioReturnRouteAuthorizer{auth: auth, catalog: catalog, tools: tools, calls: calls}
+}
+
+func authorizeStudioCallerScope(auth AuthContext, tenantRef, envRef string) bool {
+	if validateStoreIdentifier(auth.PrincipalID, "principal_id") != nil || isWildcardScopeSelector(auth.PrincipalID) {
+		return false
+	}
+	if ValidateTenantScope(auth, tenantRef, "ctx-scope") != nil {
+		return false
+	}
+	if ValidateEnvironmentContext(auth, "ctx-scope") != nil {
+		return false
+	}
+	if envRef != "" {
+		if validateStoreIdentifier(envRef, "environment_id") != nil || isWildcardScopeSelector(envRef) {
+			return false
+		}
+		if !EnvironmentVisibleToCaller(auth, envRef) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *StudioReturnRouteAuthorizer) safeStudioFallback() string {
+	if a.auth.HasPermission(PermStudioLibraryRead) {
+		return "/studio/library"
+	}
+	return ""
+}
+
+// AuthorizeReturnRoute re-authorizes CMDR Studio return routes and embedded Asset, Tool,
+// or Tool Call identifiers against live stores and live caller permissions (CAP-SET-004).
+func (a *StudioReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+	if a == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
+	if !authorizeStudioCallerScope(a.auth, req.TenantRef, req.EnvironmentRef) {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
+	if req.ProductRoot != "studio" {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
+
+	switch req.Collection {
+	case "", "library":
+		if !a.auth.HasPermission(PermStudioLibraryRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		var assetID string
+		switch len(req.EmbeddedObjectRefs) {
+		case 1:
+			assetID = req.EmbeddedObjectRefs[0]
+		case 2:
+			if !IsValidAssetKind(AssetKind(req.EmbeddedObjectRefs[0])) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/library"}, nil
+			}
+			assetID = req.EmbeddedObjectRefs[1]
+		default:
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/library"}, nil
+		}
+		if a.catalog == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/library"}, nil
+		}
+		asset, err := a.catalog.Get(ctx, req.TenantRef, assetID)
+		if err != nil || asset == nil || asset.LifecycleState == LifecycleStateArchived || !a.auth.CanReadAssetKind(asset.Type) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/library"}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 2 && string(asset.Type) != req.EmbeddedObjectRefs[0] {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/library"}, nil
+		}
+		if asset.EnvironmentID != "" && asset.EnvironmentID != req.EnvironmentRef {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/library"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
+	case "tools":
+		if !a.auth.HasPermission(PermStudioLibraryRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.tools == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/tools"}, nil
+		}
+		tool, err := a.tools.Get(ctx, req.TenantRef, req.EmbeddedObjectRefs[0])
+		if err != nil || tool == nil || tool.FunctionalState == ToolStateDisabled {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/tools"}, nil
+		}
+		if tool.EnvironmentID != "" && tool.EnvironmentID != req.EnvironmentRef {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/tools"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
+	case "tool-calls":
+		if !a.auth.HasPermission(PermStudioToolCallRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeStudioFallback()}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.calls == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/tool-calls"}, nil
+		}
+		call, err := a.calls.Get(ctx, req.TenantRef, req.EmbeddedObjectRefs[0])
+		if err != nil || call == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/tool-calls"}, nil
+		}
+		if call.EnvironmentID != "" && call.EnvironmentID != req.EnvironmentRef {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/tool-calls"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
+	case "builder":
+		if len(req.EmbeddedObjectRefs) == 0 && a.auth.HasPermission(PermStudioBuilderRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeStudioFallback()}, nil
+
+	case "control-room":
+		if len(req.EmbeddedObjectRefs) == 0 && a.auth.HasPermission(PermStudioControlRoomRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeStudioFallback()}, nil
+
+	default:
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeStudioFallback()}, nil
+	}
+}
+
+// ProjectStudioContext validates live caller scope BEFORE projecting cross-product context
+// via contextenvelope.ProjectAuthorized, failing closed on any unauthorized tenant/environment.
+func ProjectStudioContext(
+	ctx context.Context,
+	auth AuthContext,
+	catalog Store,
+	tools ToolStore,
+	calls ToolCallStore,
+	in contextenvelope.Input,
+) contextenvelope.Result {
+	if !authorizeStudioCallerScope(auth, in.DestinationTenantRef, in.EnvironmentRef) {
+		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
+	}
+	return contextenvelope.ProjectAuthorized(ctx, in, NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls))
+}
+
+// EvaluateStudioReturn re-authorizes a previously projected Studio Context Envelope on return
+// without ever resurrecting a tenant revoked from AuthorizedTenantSet or synthesizing revoked environments.
+func EvaluateStudioReturn(
+	ctx context.Context,
+	auth AuthContext,
+	catalog Store,
+	tools ToolStore,
+	calls ToolCallStore,
+	envelope contextenvelope.Result,
+) contextenvelope.ReturnEvaluation {
+	authTenants := cloneStrings(auth.AuthorizedTenantSet)
+	// Only fall back to single active tenant when ATS was not supplied (never resurrect a revoked ATS tenant).
+	if len(authTenants) == 0 && auth.TenantID != "" {
+		authTenants = []string{auth.TenantID}
+	}
+	authEnvs := cloneStrings(auth.AuthorizedEnvironments)
+	scope := contextenvelope.ReturnScope{
+		TenantRef:              auth.TenantID,
+		EnvironmentRef:         auth.EnvironmentID,
+		AuthorizedTenants:      authTenants,
+		AuthorizedEnvironments: authEnvs,
+	}
+	return contextenvelope.EvaluateReturn(ctx, envelope, scope, NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls))
+}
+
+// ContextualOwnerSurfaceNavigationLink pairs a validated CAP-STD-001 OwnerSurfaceNavigationLink
+// with its authoritative CAP-SET-004 Context Envelope projection.
+type ContextualOwnerSurfaceNavigationLink struct {
+	OwnerSurfaceNavigationLink
+	ContextEnvelope *contextenvelope.Result `json:"context_envelope,omitempty"`
+}
+
+// OpenOwningSurfaceWithContext resolves an authorized Studio Library asset into a validated
+// ContextualOwnerSurfaceNavigationLink backed by a live CAP-SET-004 contextenvelope.ProjectAuthorized projection.
+func (f *LibraryCatalogFacade) OpenOwningSurfaceWithContext(
+	ctx context.Context,
+	auth AuthContext,
+	catalog Store,
+	tools ToolStore,
+	calls ToolCallStore,
+	tenantRef, assetID, returnOrigin string,
+	filters map[string]string,
+	correlationID string,
+) (*ContextualOwnerSurfaceNavigationLink, *ErrorEnvelope) {
+	link, errEnv := f.OpenOwningSurface(ctx, auth, tenantRef, assetID, returnOrigin, filters, correlationID)
+	if errEnv != nil {
+		return nil, errEnv
+	}
+	envRef := link.EnvironmentID
+	if envRef == "" {
+		envRef = auth.EnvironmentID
+	}
+	destAuth := contextenvelope.AuthorizationAllow
+	if strings.HasPrefix(link.OwningSurface, "/studio/builder") && !auth.HasPermission(PermStudioBuilderRead) {
+		destAuth = contextenvelope.AuthorizationDeny
+	}
+	proj := ProjectStudioContext(ctx, auth, catalog, tools, calls, contextenvelope.Input{
+		SourceProduct:                  "Studio",
+		DestinationProduct:             "Studio",
+		SourceTenantRef:                auth.TenantID,
+		DestinationTenantRef:           link.TenantID,
+		EnvironmentRef:                 envRef,
+		EnvironmentTenantRef:           link.TenantID,
+		DestinationRequiresEnvironment: envRef != "",
+		EnvironmentCompatible:          true,
+		DestinationAuthorization:       destAuth,
+		ContextFresh:                   true,
+		ReturnOrigin:                   link.ReturnOrigin,
+	})
+	if proj.Error != "" {
+		return nil, NewError(ErrorCodeInvalidInput, "context envelope rejected navigation parameters", link.CorrelationID, 400, false)
+	}
+	if !proj.ProtectedRefsVisible {
+		return nil, NewPermissionDeniedError(PermStudioBuilderRead, link.CorrelationID)
+	}
+	link.ReturnOrigin = proj.ReturnOrigin
+	return &ContextualOwnerSurfaceNavigationLink{
+		OwnerSurfaceNavigationLink: *link,
+		ContextEnvelope:            &proj,
+	}, nil
+}
