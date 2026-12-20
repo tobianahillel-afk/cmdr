@@ -991,13 +991,16 @@ func evaluatePerformanceMetrics(target PerformanceTarget, env PerformanceEnviron
 			}
 			values = append(values, value)
 			if len(individual) > 0 {
+				if batchOps > 0 && len(individual) != batchOps {
+					return nil, fmt.Errorf("performance target %s metric %s sample %d: individual latency count %d does not match batch_operations %d", target.ID, metric.ID, i+1, len(individual), batchOps)
+				}
 				pooledIndividual = append(pooledIndividual, individual...)
 			} else if batchOps > 1 {
 				hasBatchMeanOnly = true
 			}
 		}
-		if (metric.Aggregation == "p95" || metric.Aggregation == "p99") && hasBatchMeanOnly && len(pooledIndividual) == 0 {
-			return nil, fmt.Errorf("performance target %s metric %s claims individual %s over multi-operation batch means without per-operation latencies (ENG-07: use batch-mean-p95 or emit individual latencies)", target.ID, metric.ID, metric.Aggregation)
+		if (metric.Aggregation == "p95" || metric.Aggregation == "p99") && hasBatchMeanOnly {
+			return nil, fmt.Errorf("performance target %s metric %s claims individual %s over multi-operation batch means without per-operation latencies (ENG-07: use batch-mean-p95 or emit individual latencies on every sample)", target.ID, metric.ID, metric.Aggregation)
 		}
 		aggInput := values
 		if (metric.Aggregation == "p95" || metric.Aggregation == "p99") && len(pooledIndividual) > 0 {

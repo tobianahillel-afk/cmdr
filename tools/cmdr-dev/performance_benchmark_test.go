@@ -383,3 +383,26 @@ func TestCaseSearchWorkbenchProbeExecutesRealRuntime(t *testing.T) {
 		t.Fatalf("unexpected Case Search Workbench observation: %#v", observation)
 	}
 }
+
+func TestENG07_MixedBatchMeanAndMismatchedIndividualLatenciesFailClosed(t *testing.T) {
+	target := benchmarkTargetForTest()
+	target.Metrics[0].Aggregation = "p95"
+	env := PerformanceEnvironment{ID: "ci-ubuntu-standard", Kind: "shared-ci"}
+
+	// Mixed sample 1 (individual latencies) + sample 2 (batch-mean-only) MUST fail closed instead of dropping sample 2.
+	mixedSamples := []BenchmarkSample{
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 1.0, BatchOperations: 4, IndividualValues: []float64{1.0, 1.0, 1.0, 1.0}}}},
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 2.0, BatchOperations: 4}}},
+	}
+	if _, err := evaluatePerformanceMetrics(target, env, mixedSamples, nil); err == nil {
+		t.Fatal("expected mixed batch-mean and individual-latency samples under p95 to fail closed")
+	}
+
+	// Individual latency count mismatching batch_operations MUST fail closed.
+	mismatchedCount := []BenchmarkSample{
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 1.0, BatchOperations: 4, IndividualValues: []float64{1.0, 1.0}}}},
+	}
+	if _, err := evaluatePerformanceMetrics(target, env, mismatchedCount, nil); err == nil {
+		t.Fatal("expected individual latency count != batch_operations to fail closed")
+	}
+}

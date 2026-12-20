@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -528,6 +530,8 @@ func TestENG01_RuntimeReverificationHandoffBindings(t *testing.T) {
 	entry := ImplementationLedgerEntry{
 		Capability:      "CAP-INV-002",
 		WorkUnit:        "E10-INV-002G",
+		ManifestPath:    "work/lots/E10-INV-002G/manifest.json",
+		HandoffPath:     "work/lots/E10-INV-002G/HANDOFF.json",
 		RuntimeBoundary: "event-search-runtime",
 		RuntimeRoot:     "product-runtime/event-search/**",
 	}
@@ -664,5 +668,159 @@ func TestENG01_RuntimeReverificationHandoffBindings(t *testing.T) {
 	borrowedRun.Evidence.PushRun = 50119154157
 	if _, err := validateRuntimeReverificationHandoff(root, entry, v1Commit, "E10-INV-002H-REVERIFY", borrowedRun); err == nil {
 		t.Fatal("expected in_flight borrowing an old run ID to fail closed")
+	}
+
+	// 7. P1-1: in_flight MUST reject a foreign/non-ancestor predecessorValidatedHead.
+	runTestGit(t, root, "checkout", "-b", "foreign-predecessor-branch", v1Commit)
+	writeTestFile(t, root, "product-runtime/event-search/engine.go", "package eventsearch\n// foreign\n")
+	runTestGit(t, root, "add", ".")
+	runTestGit(t, root, "commit", "-m", "foreign commit")
+	foreignPredecessorCommit := testGitOutput(t, root, "rev-parse", "HEAD")
+	runTestGit(t, root, "checkout", "-")
+	if _, err := validateRuntimeReverificationHandoff(root, entry, foreignPredecessorCommit, "E10-INV-002H-REVERIFY", inFlight); err == nil || !strings.Contains(err.Error(), "ancestor") {
+		t.Fatalf("expected in_flight with non-ancestor predecessor head to fail closed, got: %v", err)
+	}
+
+	// 8. P1-1: resolveRuntimeSuccessorEvidence MUST reject terminal VERIFIED/ACCEPTED status on in_flight successor.
+	writeTestFile(t, root, "work/lots/E10-INV-002G/RUNTIME-EVIDENCE-SUCCESSOR.json", `{
+  "schema_version": 2,
+  "evidence_kind": "runtime-tree-reverification",
+  "predecessor_work_unit": "E10-INV-002G",
+  "successor_work_unit": "E10-INV-002H-REVERIFY",
+  "manifest_path": "work/lots/E10-INV-002H-REVERIFY/manifest.json",
+  "handoff_path": "work/lots/E10-INV-002H-REVERIFY/HANDOFF.json",
+  "added_runtime_paths": []
+}`)
+	writeTestFile(t, root, "work/lots/E10-INV-002H-REVERIFY/manifest.json", `{
+  "schema_version": 2,
+  "id": "E10-INV-002H-REVERIFY",
+  "title": "Reverify event-search",
+  "type": "task",
+  "parent": "E10-INV-002",
+  "goal": "Reverify event-search runtime tree",
+  "product_refs": {"capabilities": ["CAP-INV-002"], "requirements": [], "screens": [], "permissions": [], "open_decisions": [], "implementation_contracts": [], "canonical_objects": []},
+  "depends_on": ["E10-INV-002G"],
+  "allowed_paths": ["product-runtime/event-search/**", "work/lots/E10-INV-002H-REVERIFY/**"],
+  "forbidden_paths": ["cmdr-product-spec/**"],
+  "inputs": ["historical handoff"],
+  "outputs": ["reverification handoff"],
+  "invariants": ["historical untouched"],
+  "security_properties": ["fail-closed"],
+  "acceptance_tests": ["ledger audit"],
+  "performance_budget": {"applicable": false, "rationale": "metadata only", "metrics": []},
+  "migration": {"required": false, "rationale": "metadata only", "steps": []},
+  "rollback": {"strategy": "revert", "verification": ["doctor"]},
+  "required_checks": ["CHK-MANIFESTS"],
+  "definition_of_ready": ["predecessor accepted"],
+  "definition_of_done": ["reverified"],
+  "complexity": {"primary_components": 1, "estimated_files_changed": 2, "estimated_net_loc": 50, "production_files": 0, "net_production_loc": 0, "bounded_contexts": 1, "independent_migrations": 0, "distinct_security_models": 1, "separately_testable_behaviors": 1}
+}`)
+	inFlightBytes, err := json.MarshalIndent(inFlight, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, "work/lots/E10-INV-002H-REVERIFY/HANDOFF.json", string(inFlightBytes)+"\n")
+	origManifest := WorkManifestV2{ID: "E10-INV-002G", Parent: "E10-INV-002"}
+	for _, badStatus := range []string{"VERIFIED", "ACCEPTED"} {
+		badGraph := WorkGraph{Nodes: []WorkNode{
+			{ID: "E10-INV-002G", Status: "ACCEPTED"},
+			{ID: "E10-INV-002H-REVERIFY", Status: badStatus, DependsOn: []string{"E10-INV-002G"}},
+		}}
+		if _, err := resolveRuntimeSuccessorEvidence(root, badGraph, entry, origManifest, v1Commit); err == nil {
+			t.Fatalf("expected in_flight successor with graph status %s to fail closed", badStatus)
+		}
+	}
+	okGraph := WorkGraph{Nodes: []WorkNode{
+		{ID: "E10-INV-002G", Status: "ACCEPTED"},
+		{ID: "E10-INV-002H-REVERIFY", Status: "IN_PROGRESS", DependsOn: []string{"E10-INV-002G"}},
+	}}
+	resolved, err := resolveRuntimeSuccessorEvidence(root, okGraph, entry, origManifest, v1Commit)
+	if err != nil || resolved == nil || resolved.attestationState != "in_flight" {
+		t.Fatalf("expected valid IN_PROGRESS in_flight successor to resolve, got resolved=%+v err=%v", resolved, err)
+	}
+}
+
+func TestENG01_RequireSettledRejectsInFlightAndPairwiseRunIDCollisions(t *testing.T) {
+	// P2-1: Non-transitive 3-claim run ID reuse MUST fail closed even when Claim 1 has empty attestedTreeSHA on another root.
+	claims := []ledgerRunClaim{
+		{workUnit: "W1", runtimeRoot: "product-runtime/a/**", finalHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", attestedTreeSHA: "", runtimeTreeDigest: "", pushRun: 1001, pullRequestRun: 2001},
+		{workUnit: "W2", runtimeRoot: "product-runtime/b/**", finalHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", attestedTreeSHA: "1111111111111111111111111111111111111111", runtimeTreeDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000001", pushRun: 1001, pullRequestRun: 2001},
+		{workUnit: "W3", runtimeRoot: "product-runtime/b/**", finalHead: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", attestedTreeSHA: "2222222222222222222222222222222222222222", runtimeTreeDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000002", pushRun: 1001, pullRequestRun: 2001},
+	}
+	if err := validateLedgerRunIDUniqueness(claims); err == nil {
+		t.Fatal("expected non-transitive 3-claim run ID collision between W2 and W3 to fail closed")
+	}
+
+	// P1-1: Verify an isolated git repo passes --require-settled when settled, and when an in_flight
+	// successor is present passes default audit (InFlightAttestations==1) while failing --require-settled.
+	tmpRoot := t.TempDir()
+	runTestGit(t, tmpRoot, "init")
+	runTestGit(t, tmpRoot, "config", "user.name", "CMDR Test")
+	runTestGit(t, tmpRoot, "config", "user.email", "cmdr-test@example.invalid")
+	writeTestFile(t, tmpRoot, "cmdr-product-spec/README.md", "# spec\n")
+	writeTestFile(t, tmpRoot, "product-runtime/event-search/engine.go", "package eventsearch\n// v1\n")
+	runTestGit(t, tmpRoot, "add", ".")
+	runTestGit(t, tmpRoot, "commit", "-m", "v1 baseline")
+	v1 := testGitOutput(t, tmpRoot, "rev-parse", "HEAD")
+
+	tmpState := CurrentState{}
+	tmpState.ProductSpec.BaselineCommit = v1
+	settledGraph := WorkGraph{
+		SchemaVersion: 1,
+		Nodes: []WorkNode{
+			{ID: "E10-INV-002", Status: "DECOMPOSED"},
+			{ID: "E10-INV-002G", Status: "ACCEPTED", DependsOn: []string{"E10-INV-002"}},
+		},
+	}
+	writeTestFile(t, tmpRoot, "engineering/architecture/boundaries.json", `{"schema_version":1,"default_policy":"deny-unregistered-path","boundaries":[{"id":"product-spec","kind":"product-documentation","roots":["cmdr-product-spec/**"],"mutable_by_implementation":false,"may_depend_on":[]},{"id":"event-search-runtime","kind":"product-runtime","roots":["product-runtime/event-search/**"],"mutable_by_implementation":true,"may_depend_on":[]},{"id":"work-governance","kind":"governance","roots":["work/**"],"mutable_by_implementation":true,"may_depend_on":[]}]}`)
+	writeTestFile(t, tmpRoot, "engineering/implementation/ledger.json", fmt.Sprintf(`{"schema_version":1,"ledger_kind":"verified-runtime-implementation-evidence","product_spec_baseline":"%s","entries":[{"capability":"CAP-INV-002","work_unit":"E10-INV-002G","manifest_path":"work/lots/E10-INV-002G/manifest.json","handoff_path":"work/lots/E10-INV-002G/HANDOFF.json","runtime_boundary":"event-search-runtime","runtime_root":"product-runtime/event-search/**"}]}`, v1))
+	manifestV2 := func(id, dep string) string {
+		return fmt.Sprintf(`{"schema_version":2,"id":%q,"title":"Event search","type":"task","parent":"E10-INV-002","goal":"Event search","product_refs":{"capabilities":["CAP-INV-002"],"requirements":[],"screens":[],"permissions":[],"open_decisions":[],"implementation_contracts":[],"canonical_objects":[]},"depends_on":[%q],"allowed_paths":["product-runtime/event-search/**","work/lots/%s/**"],"forbidden_paths":["cmdr-product-spec/**"],"inputs":["spec"],"outputs":["runtime"],"invariants":["ok"],"security_properties":["ok"],"acceptance_tests":["ok"],"performance_budget":{"applicable":false,"rationale":"test","metrics":[]},"migration":{"required":false,"rationale":"test","steps":[]},"rollback":{"strategy":"revert","verification":["doctor"]},"required_checks":["CHK-MANIFESTS"],"definition_of_ready":["ready"],"definition_of_done":["done"],"complexity":{"primary_components":1,"estimated_files_changed":2,"estimated_net_loc":50,"production_files":0,"net_production_loc":0,"bounded_contexts":1,"independent_migrations":0,"distinct_security_models":1,"separately_testable_behaviors":1}}`, id, dep, id)
+	}
+	writeTestFile(t, tmpRoot, "work/lots/E10-INV-002G/manifest.json", manifestV2("E10-INV-002G", "E10-INV-002"))
+	writeTestFile(t, tmpRoot, "work/lots/E10-INV-002G/HANDOFF.json", fmt.Sprintf(`{"schema_version":1,"work_unit":"E10-INV-002G","result":"VERIFIED","implementation_commit":"%s","final_validated_head":"%s","pull_request":10,"evidence":{"push_run":101,"pull_request_run":102,"contract":"EVENT-SEARCH-EXECUTABLE-CONTRACT-V1","fixtures":14,"negative_fixtures":11,"runtime_files":1,"runtime_dependencies":0,"cross_boundary_edges":0,"global_coverage_percent":92.0,"sast_findings":0,"sca_actionable_findings":0},"invariants":["ok"],"product_spec_mutated":false}`, v1, v1))
+
+	mockObligations := ObligationSet{
+		SpecTreeDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		Obligations:    []ImplementationObligation{{Family: "capability", SubjectID: "CAP-INV-002"}},
+	}
+	settledSummary, err := runImplementationLedgerAuditForObligations(tmpRoot, tmpState, settledGraph, mockObligations, true)
+	if err != nil {
+		t.Fatalf("expected settled repo --require-settled audit to pass: %v", err)
+	}
+	if settledSummary.InFlightAttestations != 0 {
+		t.Fatalf("expected 0 in-flight attestations on settled repo, got %d", settledSummary.InFlightAttestations)
+	}
+
+	writeTestFile(t, tmpRoot, "product-runtime/event-search/engine.go", "package eventsearch\n// v2\n")
+	runTestGit(t, tmpRoot, "add", "product-runtime/event-search/engine.go")
+	runTestGit(t, tmpRoot, "commit", "-m", "v2 runtime change")
+	v2 := testGitOutput(t, tmpRoot, "rev-parse", "HEAD")
+	v2Digest, err := computeRuntimeRootTreeDigest(tmpRoot, v2, "product-runtime/event-search")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpGraph := WorkGraph{
+		SchemaVersion: 1,
+		Nodes: []WorkNode{
+			{ID: "E10-INV-002", Status: "DECOMPOSED"},
+			{ID: "E10-INV-002G", Status: "ACCEPTED", DependsOn: []string{"E10-INV-002"}},
+			{ID: "E10-INV-002H-REVERIFY", Status: "IN_PROGRESS", DependsOn: []string{"E10-INV-002G"}},
+		},
+	}
+	writeTestFile(t, tmpRoot, "work/lots/E10-INV-002G/RUNTIME-EVIDENCE-SUCCESSOR.json", `{"schema_version":2,"evidence_kind":"runtime-tree-reverification","predecessor_work_unit":"E10-INV-002G","successor_work_unit":"E10-INV-002H-REVERIFY","manifest_path":"work/lots/E10-INV-002H-REVERIFY/manifest.json","handoff_path":"work/lots/E10-INV-002H-REVERIFY/HANDOFF.json","added_runtime_paths":[]}`)
+	writeTestFile(t, tmpRoot, "work/lots/E10-INV-002H-REVERIFY/manifest.json", manifestV2("E10-INV-002H-REVERIFY", "E10-INV-002G"))
+	writeTestFile(t, tmpRoot, "work/lots/E10-INV-002H-REVERIFY/HANDOFF.json", fmt.Sprintf(`{"schema_version":2,"handoff_kind":"runtime-tree-reverification","work_unit":"E10-INV-002H-REVERIFY","predecessor_work_unit":"E10-INV-002G","runtime_boundary":"event-search-runtime","runtime_root":"product-runtime/event-search/**","result":"IN_FLIGHT","attestation_state":"in_flight","runtime_tree_digest":"%s","evidence":{"workflow_name":"engineering-kernel-full","trigger_event":"pull_request","conclusion":"in_flight_local_verified","commands_executed":["go test ./..."],"test_results":{"passed":10,"failed":0,"skipped":0,"runtime_global_coverage_percent":92.0},"artifacts":["local-pre-merge"]},"invariants":["historical untouched"],"product_spec_mutated":false}`, v2Digest))
+
+	inFlightSummary, err := runImplementationLedgerAuditForObligations(tmpRoot, tmpState, tmpGraph, mockObligations, false)
+	if err != nil {
+		t.Fatalf("expected in-flight reverification to pass default audit: %v", err)
+	}
+	if inFlightSummary.InFlightAttestations != 1 {
+		t.Fatalf("expected 1 in-flight attestation, got %d", inFlightSummary.InFlightAttestations)
+	}
+	if _, err := runImplementationLedgerAuditForObligations(tmpRoot, tmpState, tmpGraph, mockObligations, true); err == nil || !strings.Contains(err.Error(), "unsettled in-flight") {
+		t.Fatalf("expected --require-settled audit to fail closed on in-flight attestation, got: %v", err)
 	}
 }

@@ -91,16 +91,19 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 }
 
 func runImplementationLedgerAuditWithOptions(root string, state CurrentState, graph WorkGraph, requireSettled bool) (ImplementationLedgerAuditSummary, error) {
+	obligations, err := buildCurrentObligationSet(root, state)
+	if err != nil {
+		return ImplementationLedgerAuditSummary{}, err
+	}
+	return runImplementationLedgerAuditForObligations(root, state, graph, obligations, requireSettled)
+}
+
+func runImplementationLedgerAuditForObligations(root string, state CurrentState, graph WorkGraph, obligations ObligationSet, requireSettled bool) (ImplementationLedgerAuditSummary, error) {
 	var ledger ImplementationLedger
 	if err := decodeStrict(root, implementationLedgerPath, &ledger); err != nil {
 		return ImplementationLedgerAuditSummary{}, err
 	}
 	if err := validateImplementationLedgerShape(ledger, state); err != nil {
-		return ImplementationLedgerAuditSummary{}, err
-	}
-
-	obligations, err := buildCurrentObligationSet(root, state)
-	if err != nil {
 		return ImplementationLedgerAuditSummary{}, err
 	}
 	activeCapabilities := map[string]bool{}
@@ -321,8 +324,8 @@ func compatibleRunClaimState(a, b ledgerRunClaim) bool {
 // pull_request_run roles, while permitting co-located or co-merged capabilities
 // validated together at the exact same commit and repository tree.
 func validateLedgerRunIDUniqueness(claims []ledgerRunClaim) error {
-	seenPush := make(map[int]ledgerRunClaim, len(claims))
-	seenPR := make(map[int]ledgerRunClaim, len(claims))
+	seenPush := make(map[int][]ledgerRunClaim, len(claims))
+	seenPR := make(map[int][]ledgerRunClaim, len(claims))
 	for _, c := range claims {
 		if c.pushRun < 1 || c.pullRequestRun < 1 || strings.TrimSpace(c.finalHead) == "" {
 			return fmt.Errorf("implementation handoff %s requires positive push_run, pull_request_run, and non-empty final_validated_head", c.workUnit)
@@ -330,24 +333,24 @@ func validateLedgerRunIDUniqueness(claims []ledgerRunClaim) error {
 		if c.pushRun == c.pullRequestRun {
 			return fmt.Errorf("implementation handoff %s reuses identical run id %d for both push_run and pull_request_run", c.workUnit, c.pushRun)
 		}
-		if prev, ok := seenPush[c.pushRun]; ok && !compatibleRunClaimState(prev, c) {
-			return fmt.Errorf("implementation handoff %s reuses push_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pushRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+		for _, prev := range seenPush[c.pushRun] {
+			if !compatibleRunClaimState(prev, c) {
+				return fmt.Errorf("implementation handoff %s reuses push_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pushRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+			}
 		}
-		if prev, ok := seenPR[c.pullRequestRun]; ok && !compatibleRunClaimState(prev, c) {
-			return fmt.Errorf("implementation handoff %s reuses pull_request_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pullRequestRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+		for _, prev := range seenPR[c.pullRequestRun] {
+			if !compatibleRunClaimState(prev, c) {
+				return fmt.Errorf("implementation handoff %s reuses pull_request_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pullRequestRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+			}
 		}
-		if prev, ok := seenPR[c.pushRun]; ok {
-			return fmt.Errorf("implementation handoff %s push_run %d collides with pull_request_run recorded for %s", c.workUnit, c.pushRun, prev.workUnit)
+		if prevs := seenPR[c.pushRun]; len(prevs) > 0 {
+			return fmt.Errorf("implementation handoff %s push_run %d collides with pull_request_run recorded for %s", c.workUnit, c.pushRun, prevs[0].workUnit)
 		}
-		if prev, ok := seenPush[c.pullRequestRun]; ok {
-			return fmt.Errorf("implementation handoff %s pull_request_run %d collides with push_run recorded for %s", c.workUnit, c.pullRequestRun, prev.workUnit)
+		if prevs := seenPush[c.pullRequestRun]; len(prevs) > 0 {
+			return fmt.Errorf("implementation handoff %s pull_request_run %d collides with push_run recorded for %s", c.workUnit, c.pullRequestRun, prevs[0].workUnit)
 		}
-		if _, exists := seenPush[c.pushRun]; !exists {
-			seenPush[c.pushRun] = c
-		}
-		if _, exists := seenPR[c.pullRequestRun]; !exists {
-			seenPR[c.pullRequestRun] = c
-		}
+		seenPush[c.pushRun] = append(seenPush[c.pushRun], c)
+		seenPR[c.pullRequestRun] = append(seenPR[c.pullRequestRun], c)
 	}
 	return nil
 }
@@ -782,6 +785,9 @@ func validateRuntimeReverificationHandoff(
 		if handoff.Evidence.TriggerEvent != "pull_request" || handoff.Evidence.Conclusion != "in_flight_local_verified" {
 			return "", fmt.Errorf("in-flight successor reverification %s requires trigger_event=pull_request and conclusion=in_flight_local_verified", successorWorkUnit)
 		}
+		if err := ensureGitAncestor(root, predecessorValidatedHead, currentHead); err != nil {
+			return "", fmt.Errorf("in-flight successor reverification %s predecessor head %s is not an ancestor of HEAD %s: %w", successorWorkUnit, predecessorValidatedHead, currentHead, err)
+		}
 		predecessorDigest, err := computeRuntimeRootTreeDigest(root, predecessorValidatedHead, filepath.ToSlash(baseRoot))
 		if err != nil {
 			return "", fmt.Errorf("compute predecessor runtime tree digest for %s at %s: %w", baseRoot, predecessorValidatedHead, err)
@@ -878,9 +884,9 @@ func resolveRuntimeSuccessorEvidence(root string, graph WorkGraph, entry Impleme
 			}
 		case "in_flight":
 			switch node.Status {
-			case "IN_PROGRESS", "IMPLEMENTED", "TESTED", "REVIEWED", "VERIFIED", "ACCEPTED":
+			case "IN_PROGRESS", "IMPLEMENTED", "TESTED", "REVIEWED":
 			default:
-				return nil, fmt.Errorf("in-flight successor %s has invalid graph status %q", proof.SuccessorWorkUnit, node.Status)
+				return nil, fmt.Errorf("in-flight successor %s must not have terminal/invalid graph status %q", proof.SuccessorWorkUnit, node.Status)
 			}
 		default:
 			return nil, fmt.Errorf("successor %s has unsupported attestation_state %q", proof.SuccessorWorkUnit, handoff.AttestationState)

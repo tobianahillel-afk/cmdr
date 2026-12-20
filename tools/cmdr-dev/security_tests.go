@@ -447,8 +447,8 @@ func validateRuntimeSecurityAdapterManifest(adapter runtimeSecurityAdapter) erro
 		if strings.TrimSpace(rx) == "" {
 			return fmt.Errorf("adapter %s missing %s selector", adapter.BoundaryID, label)
 		}
-		if strings.Contains(rx, ".*") || strings.Contains(rx, ".+") {
-			return fmt.Errorf("adapter %s %s selector %q must not use permissive wildcard regexes", adapter.BoundaryID, label, rx)
+		if !strings.HasPrefix(rx, "^") || (!strings.HasSuffix(rx, "$") && !strings.HasSuffix(rx, "$)")) || strings.ContainsAny(rx, "*+?.[]{}\\") {
+			return fmt.Errorf("adapter %s %s selector %q must be an anchored literal test selector without wildcards, quantifiers, or character classes", adapter.BoundaryID, label, rx)
 		}
 	}
 	if adapter.AuthorizationTestRegex == adapter.TenantTestRegex {
@@ -1094,6 +1094,24 @@ func parsePilotCoverageProfile(data []byte, changedPaths []string) (RuntimeCover
 	return parseRuntimeCoverageProfile(data, changedPaths, runtimeSecurityAdapters()[pilotRuntimeBoundaryID])
 }
 
+func validateImplementedNodeAdaptersCoverageCompleteness(root string, adapters map[string]runtimeSecurityAdapter, implementationStates map[string]string) error {
+	ids := make([]string, 0, len(adapters))
+	for id := range adapters {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		adapter := adapters[id]
+		if adapter.RuntimeKind != "node" || implementationStates[id] != "implemented" {
+			continue
+		}
+		if err := validateNodeCoverageCompleteness(root, adapter); err != nil {
+			return fmt.Errorf("adapter %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
 func runSecurityTestAudit(root, changesFile string) (SecurityTestAuditSummary, error) {
 	var architecture ArchitectureRegistry
 	if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(architectureRegistryPath)), &architecture); err != nil {
@@ -1125,12 +1143,16 @@ func runSecurityTestAudit(root, changesFile string) (SecurityTestAuditSummary, e
 	if err != nil {
 		return SecurityTestAuditSummary{}, err
 	}
-	if err := validateAllRuntimeSecurityAdapters(runtimeSecurityAdapters()); err != nil {
+	adapters := runtimeSecurityAdapters()
+	if err := validateAllRuntimeSecurityAdapters(adapters); err != nil {
 		return SecurityTestAuditSummary{}, fmt.Errorf("runtime security adapter manifest invalid: %w", err)
 	}
 	implementationStates, err := detectRuntimeImplementationStates(root, architecture)
 	if err != nil {
 		return SecurityTestAuditSummary{}, err
+	}
+	if err := validateImplementedNodeAdaptersCoverageCompleteness(root, adapters, implementationStates); err != nil {
+		return SecurityTestAuditSummary{}, fmt.Errorf("runtime security node coverage completeness invalid: %w", err)
 	}
 	return evaluateSecurityTestPolicyWithImplementationStates(
 		architecture, gates, policy, evidence, changed, head, implementationStates,
@@ -1157,12 +1179,16 @@ func runCommittedRuntimeSecurityEvidenceAudit(root string) (SecurityTestAuditSum
 	if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), &evidence); err != nil {
 		return SecurityTestAuditSummary{}, err
 	}
-	if err := validateAllRuntimeSecurityAdapters(runtimeSecurityAdapters()); err != nil {
+	adapters := runtimeSecurityAdapters()
+	if err := validateAllRuntimeSecurityAdapters(adapters); err != nil {
 		return SecurityTestAuditSummary{}, fmt.Errorf("runtime security adapter manifest invalid: %w", err)
 	}
 	implementationStates, err := detectRuntimeImplementationStates(root, architecture)
 	if err != nil {
 		return SecurityTestAuditSummary{}, err
+	}
+	if err := validateImplementedNodeAdaptersCoverageCompleteness(root, adapters, implementationStates); err != nil {
+		return SecurityTestAuditSummary{}, fmt.Errorf("runtime security node coverage completeness invalid: %w", err)
 	}
 	summary, err := validateCommittedRuntimeSecurityEvidence(
 		architecture, gates, policy, evidence, implementationStates,

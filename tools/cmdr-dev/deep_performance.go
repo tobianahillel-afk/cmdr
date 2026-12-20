@@ -340,8 +340,22 @@ func validateDeepPerformancePolicy(policy DeepPerformancePolicy, registry Perfor
 			return fmt.Errorf("deep performance target %s requires rationale", target.ID)
 		}
 		deepByPerformanceTarget[target.PerformanceTargetID]++
-		if performanceTarget.ScopeKind == "product-runtime" && !runtimeBoundaries[performanceTarget.BoundaryID] {
-			return fmt.Errorf("deep performance target %s references performance target outside current runtime boundaries", target.ID)
+		if performanceTarget.ScopeKind == "product-runtime" {
+			if !runtimeBoundaries[performanceTarget.BoundaryID] {
+				return fmt.Errorf("deep performance target %s references performance target outside current runtime boundaries", target.ID)
+			}
+			for _, depRoot := range transitiveRuntimeDependencyRoots(performanceTarget.BoundaryID, architecture) {
+				matchedDep := false
+				for _, pat := range target.TriggerPaths {
+					if patternCovers(pat, depRoot) {
+						matchedDep = true
+						break
+					}
+				}
+				if !matchedDep {
+					return fmt.Errorf("deep performance target %s for %s must include transitive runtime dependency trigger root %s (ENG-08)", target.ID, performanceTarget.BoundaryID, depRoot)
+				}
+			}
 		}
 	}
 

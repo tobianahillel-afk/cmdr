@@ -215,4 +215,55 @@ func TestENG08_PerformanceRegistryRequiresTransitiveDependencyTriggers(t *testin
 	if _, err := validatePerformanceRegistry(validPerformancePolicy(), reg, arch); err != nil {
 		t.Fatalf("expected target covering transitive dependency root to pass: %v", err)
 	}
+
+	// P2-5: validateDeepPerformancePolicy MUST also reject missing transitive dependency roots.
+	deepPolicy := DeepPerformancePolicy{
+		SchemaVersion:     1,
+		DefaultPolicy:     "deny-unregistered-deep-performance-target",
+		EvidenceDirectory: "engineering/testing/deep-performance-evidence",
+		ControlPlanePaths: []string{"engineering/performance/deep-performance-policy.json"},
+		Caps: DeepPerformanceCaps{
+			MaxTargetsPerRun:         6,
+			MaxTargetDurationSeconds: 120,
+			MaxTargetMemoryMiB:       512,
+			MaxConcurrency:           8,
+		},
+		Targets: []DeepPerformanceTarget{
+			{
+				ID:                  "PERF-DEEP-RUNTIME-A",
+				PerformanceTargetID: "PERF-TGT-RUNTIME-A",
+				Kind:                "load",
+				HandlerKey:          "builtin-platform-settings-secret-check-v1",
+				Stages:              []string{"nightly", "on-demand"},
+				TriggerPaths:        []string{"runtime/a/**"},
+				DurationSeconds:     5,
+				TimeoutSeconds:      60,
+				MemoryLimitMiB:      256,
+				Concurrency:         2,
+				Iterations:          10,
+				Rationale:           "test runtime-a",
+			},
+			{
+				ID:                  "PERF-DEEP-COMPOSITE",
+				PerformanceTargetID: "PERF-TGT-COMPOSITE",
+				Kind:                "load",
+				HandlerKey:          "builtin-studio-catalog-browse-v1",
+				Stages:              []string{"nightly", "on-demand"},
+				TriggerPaths:        []string{"module/composite/**"}, // missing runtime/a/**
+				DurationSeconds:     5,
+				TimeoutSeconds:      60,
+				MemoryLimitMiB:      256,
+				Concurrency:         2,
+				Iterations:          10,
+				Rationale:           "test composite",
+			},
+		},
+	}
+	if err := validateDeepPerformancePolicy(deepPolicy, reg, arch); err == nil {
+		t.Fatal("expected validateDeepPerformancePolicy to reject deep target omitting transitive runtime dependency root")
+	}
+	deepPolicy.Targets[1].TriggerPaths = append(deepPolicy.Targets[1].TriggerPaths, "runtime/a/**")
+	if err := validateDeepPerformancePolicy(deepPolicy, reg, arch); err != nil {
+		t.Fatalf("expected validateDeepPerformancePolicy with transitive dependency root to pass: %v", err)
+	}
 }

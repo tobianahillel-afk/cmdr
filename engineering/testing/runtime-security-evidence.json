@@ -3,7 +3,7 @@
   "status": "measured",
   "reason": "Measured runtime security evidence anchored on main ancestor e359af88 with exact watched_tree_digest of Lot 1 (E11-REMED-001A-ENG)",
   "source_commit": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "watched_tree_digest": "sha256:9c84eb579c41cef40fc69a1dfb25350557bef1eec27a35c93c9ab0411c0c369a",
+  "watched_tree_digest": "sha256:b0493bcd4d48352b0bf0d5566403ace55c3b9ad7eed6690ee1dd88c4c5b40202",
   "global_coverage_percent": 92.22373291034066,
   "scopes": [
     {

@@ -730,6 +730,16 @@ func TestENG05_SecurityManifestRejectsWildcardAndGenericSingleTestReuse(t *testi
 	if err := validateRuntimeSecurityAdapterManifest(wildTenant); err == nil {
 		t.Fatal("expected wildcard TenantTestRegex to fail closed")
 	}
+	charClassAuth := validManifest()
+	charClassAuth.AuthorizationTestRegex = "^Test[A-Za-z]*$"
+	if err := validateRuntimeSecurityAdapterManifest(charClassAuth); err == nil {
+		t.Fatal("expected character-class/quantifier AuthorizationTestRegex to fail closed")
+	}
+	quantTenant := validManifest()
+	quantTenant.TenantTestRegex = "^TestTenant.{1,99}$"
+	if err := validateRuntimeSecurityAdapterManifest(quantTenant); err == nil {
+		t.Fatal("expected quantifier TenantTestRegex to fail closed")
+	}
 
 	// 2. Wildcard inside RequiredTests must fail closed.
 	wildGuarantee := validManifest()
