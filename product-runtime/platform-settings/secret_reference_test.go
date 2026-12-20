@@ -41,14 +41,61 @@ func (s stubStepUpPolicy) VerifyStepUp(_ context.Context, _ StepUpCheckRequest) 
 	return s.allow, s.msg, s.err
 }
 
+func newTestGovernanceGate(tenants []string, envs []string) *DefaultClass2GovernanceGate {
+	gate := NewDefaultClass2GovernanceGate()
+	actions := []string{
+		ActionSecretRegister,
+		ActionSecretActivate,
+		ActionSecretStartRotation,
+		ActionSecretCompleteRotation,
+		ActionSecretRevoke,
+		ActionSecretExpire,
+		ActionSecretExternalRotate,
+		ActionSecretExternalRevoke,
+		ActionSecretRecordExternalOutcome,
+	}
+	for _, tenant := range tenants {
+		for _, env := range envs {
+			for _, action := range actions {
+				gate.AllowScope(tenant, env, action)
+			}
+		}
+	}
+	return gate
+}
+
+func newTestConfiguredSecretService(store SecretReferenceStore, now func() time.Time) (*SecretReferenceService, *DefaultClass2GovernanceGate, *DefaultConsumerAccessPolicy) {
+	gate := newTestGovernanceGate([]string{"tenant-a", "tenant-b"}, []string{"", "env-prod", "env-dev"})
+	consumerPolicy := NewDefaultConsumerAccessPolicy()
+	svc := NewSecretReferenceService(store).
+		WithClock(now).
+		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
+		WithClass2GovernanceGate(gate).
+		WithConsumerAccessPolicy(consumerPolicy)
+	return svc, gate, consumerPolicy
+}
+
+func withTestConsumer(ctx context.Context, principal, tenant, env, product, action string, authEnvs ...string) context.Context {
+	cc := AuthenticatedConsumerContext{
+		PrincipalID:     principal,
+		TenantID:        tenant,
+		EnvironmentID:   env,
+		ConsumerProduct: product,
+		Action:          action,
+	}
+	if len(authEnvs) > 0 {
+		cc.AuthorizedEnvironments = append([]string(nil), authEnvs...)
+		cc.ExplicitAuthorizedEnvironments = true
+	}
+	return WithAuthenticatedConsumerContext(ctx, cc)
+}
+
 func TestAuthorizationSecretReferenceDeniedAndSoDStepUp(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
-	svc := NewSecretReferenceService(NewInMemorySecretReferenceStore()).
-		WithClock(func() time.Time { return now }).
-		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
-		WithStepUpPolicy(DefaultStepUpPolicy{MaxAge: 10 * time.Minute})
+	svc, _, _ := newTestConfiguredSecretService(NewInMemorySecretReferenceStore(), func() time.Time { return now })
 
 	adminA := NewAuthContext("admin-a", "tenant-a", PermPlatformSettingsSecretRefManage).
 		WithEnvironment("env-prod", "env-prod").
@@ -160,6 +207,8 @@ func TestAuthorizationSecretReferenceDeniedAndSoDStepUp(t *testing.T) {
 	// OPEN-013 Class 2 governance gate denial blocks mutations fail-closed.
 	gatedSvc := NewSecretReferenceService(NewInMemorySecretReferenceStore()).
 		WithClock(func() time.Time { return now }).
+		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
 		WithClass2GovernanceGate(stubGovernanceGate{allow: false, msg: "OPEN-013 policy denied"})
 	if _, err := gatedSvc.RegisterSecretReference(ctx, adminA, RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-gated", Purpose: "gated", SecretType: "api-token", OpaqueLocator: "opaque-locator:x",
@@ -168,6 +217,8 @@ func TestAuthorizationSecretReferenceDeniedAndSoDStepUp(t *testing.T) {
 	}
 	errGatedSvc := NewSecretReferenceService(NewInMemorySecretReferenceStore()).
 		WithClock(func() time.Time { return now }).
+		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
 		WithClass2GovernanceGate(stubGovernanceGate{err: errors.New("policy down")})
 	if _, err := errGatedSvc.RegisterSecretReference(ctx, adminA, RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-gated", Purpose: "gated", SecretType: "api-token", OpaqueLocator: "opaque-locator:x",
@@ -177,18 +228,23 @@ func TestAuthorizationSecretReferenceDeniedAndSoDStepUp(t *testing.T) {
 
 	// SoD/StepUp errors fail closed too.
 	errSoDSvc := NewSecretReferenceService(NewInMemorySecretReferenceStore()).
-		WithSoDPolicy(stubSoDPolicy{err: errors.New("sod error")})
+		WithClock(func() time.Time { return now }).
+		WithSoDPolicy(stubSoDPolicy{err: errors.New("sod error")}).
+		WithClass2GovernanceGate(newTestGovernanceGate([]string{"tenant-a"}, []string{"", "env-prod"}))
 	if _, err := errSoDSvc.RegisterSecretReference(ctx, adminA, RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-sod", Purpose: "sod", SecretType: "api-token", OpaqueLocator: "opaque-locator:x",
 	}); !errors.Is(err, ErrSoDViolation) {
 		t.Fatalf("SoD error must fail closed, got %v", err)
 	}
 	errStepSvc := NewSecretReferenceService(NewInMemorySecretReferenceStore()).
-		WithStepUpPolicy(stubStepUpPolicy{err: errors.New("stepup error")})
+		WithClock(func() time.Time { return now }).
+		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(stubStepUpPolicy{err: errors.New("stepup error")}).
+		WithClass2GovernanceGate(newTestGovernanceGate([]string{"tenant-a"}, []string{"", "env-prod"}))
 	_, _ = errStepSvc.RegisterSecretReference(ctx, adminA, RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-st", Purpose: "st", SecretType: "api-token", OpaqueLocator: "opaque-locator:x", InitialState: SecretRefStateActive,
 	})
-	if _, err := errStepSvc.TransitionSecretReference(ctx, adminA, TransitionSecretReferenceRequest{
+	if _, err := errStepSvc.TransitionSecretReference(ctx, adminB, TransitionSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-st", ExpectedVersion: 1, TargetState: SecretRefStateRevoked, Reason: "revoke",
 	}); !errors.Is(err, ErrStepUpRequired) {
 		t.Fatalf("step-up error must fail closed, got %v", err)
@@ -198,12 +254,16 @@ func TestAuthorizationSecretReferenceDeniedAndSoDStepUp(t *testing.T) {
 func TestTenantIsolationSecretReferenceAndConsumerBoundary(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	svc := NewSecretReferenceService(NewInMemorySecretReferenceStore()).WithClock(func() time.Time { return now })
+	svc, _, consumerPolicy := newTestConfiguredSecretService(NewInMemorySecretReferenceStore(), func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "env-prod", "cmdr-studio", "", "studio:invoke", "")
+	consumerPolicy.Allow("tenant-a", "env-prod", "cmdr-studio", "", "", "")
 
 	adminA := NewAuthContext("admin-a", "tenant-a", PermPlatformSettingsSecretRefManage).
-		WithEnvironment("env-prod", "env-prod")
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-a")
 	adminB := NewAuthContext("admin-b", "tenant-b", PermPlatformSettingsSecretRefManage).
-		WithEnvironment("env-prod", "env-prod")
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-b")
 
 	// Wildcard and missing tenant/env rejected everywhere.
 	for _, tc := range []struct {
@@ -257,18 +317,19 @@ func TestTenantIsolationSecretReferenceAndConsumerBoundary(t *testing.T) {
 		t.Fatalf("foreign lookup under own tenant must return NotFound: %v", err)
 	}
 
-	// Caller in tenant-a but env-dev cannot inspect env-prod reference, but CAN see tenant-wide ref in List.
+	// Caller in tenant-a but env-dev cannot inspect env-prod reference (uniform ErrNotFound per SET-07), but CAN see tenant-wide ref in List.
 	adminADev := NewAuthContext("admin-a-dev", "tenant-a", PermPlatformSettingsSecretRefRead).WithEnvironment("env-dev", "env-dev")
-	if _, err := svc.InspectSecretReference(ctx, adminADev, InspectSecretReferenceRequest{TenantID: "tenant-a", RefID: "sec-prod"}); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("cross-env inspect must fail: %v", err)
+	if _, err := svc.InspectSecretReference(ctx, adminADev, InspectSecretReferenceRequest{TenantID: "tenant-a", RefID: "sec-prod"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-env inspect must fail uniformly with ErrNotFound (SET-07): %v", err)
 	}
 	listDev, err := svc.ListSecretReferences(ctx, adminADev, "tenant-a")
 	if err != nil || len(listDev) != 1 || listDev[0].Reference.RefID != "sec-tenant-wide" {
 		t.Fatalf("expected only tenant-wide ref visible in env-dev, got %#v err=%v", listDev, err)
 	}
 
-	// Consumer boundary verification (CAP-SET-009 -> CAP-STD-004).
-	okRes, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+	// Consumer boundary verification (CAP-SET-009 -> CAP-STD-004, server-authenticated context required per SET-06).
+	consumerCtx := withTestConsumer(ctx, "user-1", "tenant-a", "env-prod", "cmdr-studio", "")
+	okRes, err := svc.ResolveSecretReferenceForConsumer(consumerCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod",
 		CallerPrincipalID: "user-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
 		ConsumerProduct: "cmdr-studio", ExpectedSecretType: "api-token", RequiredScope: "studio:invoke",
@@ -277,22 +338,24 @@ func TestTenantIsolationSecretReferenceAndConsumerBoundary(t *testing.T) {
 		t.Fatalf("expected authorized consumer resolution, got %#v err=%v", okRes, err)
 	}
 
-	// Negative consumer checks: cross-tenant, cross-env, wildcard, wrong consumer, wrong type, wrong scope, missing.
+	// Negative consumer checks: unauthenticated ctx, cross-tenant, cross-env, wildcard, wrong consumer, wrong type, wrong scope, missing.
 	for _, tc := range []struct {
 		name string
+		cctx context.Context
 		req  ConsumerSecretCheckRequest
 	}{
-		{"cross_tenant", ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", CallerPrincipalID: "u", CallerTenantID: "tenant-b", ConsumerProduct: "cmdr-studio"}},
-		{"wildcard_tenant", ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "*", CallerPrincipalID: "u", CallerTenantID: "*", ConsumerProduct: "cmdr-studio"}},
-		{"cross_env", ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-dev", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-dev", ConsumerProduct: "cmdr-studio"}},
-		{"mismatched_caller_env", ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-dev", ConsumerProduct: "cmdr-studio"}},
-		{"unauthorized_consumer", ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod", ConsumerProduct: "other-product"}},
-		{"wrong_type", ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod", ConsumerProduct: "cmdr-studio", ExpectedSecretType: "ssh-key"}},
-		{"wrong_scope", ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod", ConsumerProduct: "cmdr-studio", RequiredScope: "admin:all"}},
-		{"missing_ref", ConsumerSecretCheckRequest{RefID: "sec-missing", TenantID: "tenant-a", CallerPrincipalID: "u", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio"}},
+		{"unauthenticated_ctx", ctx, ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "user-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod", ConsumerProduct: "cmdr-studio", ExpectedSecretType: "api-token", RequiredScope: "studio:invoke"}},
+		{"cross_tenant", withTestConsumer(ctx, "u", "tenant-b", "env-prod", "cmdr-studio", ""), ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", CallerPrincipalID: "u", CallerTenantID: "tenant-b", ConsumerProduct: "cmdr-studio"}},
+		{"wildcard_tenant", withTestConsumer(ctx, "u", "*", "", "cmdr-studio", ""), ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "*", CallerPrincipalID: "u", CallerTenantID: "*", ConsumerProduct: "cmdr-studio"}},
+		{"cross_env", withTestConsumer(ctx, "u", "tenant-a", "env-dev", "cmdr-studio", ""), ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-dev", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-dev", ConsumerProduct: "cmdr-studio"}},
+		{"mismatched_caller_env", withTestConsumer(ctx, "u", "tenant-a", "env-dev", "cmdr-studio", ""), ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-dev", ConsumerProduct: "cmdr-studio"}},
+		{"unauthorized_consumer", withTestConsumer(ctx, "u", "tenant-a", "env-prod", "other-product", ""), ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod", ConsumerProduct: "other-product"}},
+		{"wrong_type", withTestConsumer(ctx, "u", "tenant-a", "env-prod", "cmdr-studio", ""), ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod", ConsumerProduct: "cmdr-studio", ExpectedSecretType: "ssh-key"}},
+		{"wrong_scope", withTestConsumer(ctx, "u", "tenant-a", "env-prod", "cmdr-studio", ""), ConsumerSecretCheckRequest{RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "u", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod", ConsumerProduct: "cmdr-studio", RequiredScope: "admin:all"}},
+		{"missing_ref", withTestConsumer(ctx, "u", "tenant-a", "env-prod", "cmdr-studio", ""), ConsumerSecretCheckRequest{RefID: "sec-missing", TenantID: "tenant-a", CallerPrincipalID: "u", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio"}},
 	} {
 		t.Run("consumer_"+tc.name, func(t *testing.T) {
-			res, err := svc.ResolveSecretReferenceForConsumer(ctx, tc.req)
+			res, err := svc.ResolveSecretReferenceForConsumer(tc.cctx, tc.req)
 			if err != nil || res.Authorized {
 				t.Fatalf("%s: expected fail-closed consumer denial, got %#v err=%v", tc.name, res, err)
 			}
@@ -301,7 +364,7 @@ func TestTenantIsolationSecretReferenceAndConsumerBoundary(t *testing.T) {
 
 	// Expiry auto-blocks consumer even before explicit state transition.
 	now = now.Add(2 * time.Hour)
-	expRes, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+	expRes, err := svc.ResolveSecretReferenceForConsumer(consumerCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod",
 		CallerPrincipalID: "user-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
 		ConsumerProduct: "cmdr-studio",
@@ -314,8 +377,10 @@ func TestTenantIsolationSecretReferenceAndConsumerBoundary(t *testing.T) {
 func TestSecretReferenceLifecycleExternalHandoffAndAudit(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
-	svc := NewSecretReferenceService(NewInMemorySecretReferenceStore()).WithClock(func() time.Time { return now })
-	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage)
+	svc, _, consumerPolicy := newTestConfiguredSecretService(NewInMemorySecretReferenceStore(), func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "", "cmdr-studio", "", "", "")
+	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage).WithStepUp(now.Add(-time.Minute), "su-1")
+	adminReviewer := NewAuthContext("admin-2", "tenant-a", PermPlatformSettingsSecretRefManage).WithStepUp(now.Add(-time.Minute), "su-2")
 
 	// Reject raw secret material in registration fields (constructed dynamically to avoid static scanner hits).
 	rawSamples := []string{
@@ -335,12 +400,14 @@ func TestSecretReferenceLifecycleExternalHandoffAndAudit(t *testing.T) {
 
 	// Pending ref is NOT authorized for consumer until activated.
 	ref, err := svc.RegisterSecretReference(ctx, admin, RegisterSecretReferenceRequest{
-		TenantID: "tenant-a", RefID: "sec-life", Purpose: "SIEM integration", SecretType: "api-token", OpaqueLocator: "opaque:siem-1",
+		TenantID: "tenant-a", RefID: "sec-life", Purpose: "SIEM integration", SecretType: "api-token",
+		OpaqueLocator: "opaque:siem-1", AllowedConsumers: []string{"cmdr-studio"},
 	})
 	if err != nil || ref.State != SecretRefStatePending {
 		t.Fatalf("expected pending state, got %#v err=%v", ref, err)
 	}
-	pendCheck, _ := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+	lifeConsumerCtx := withTestConsumer(ctx, "u", "tenant-a", "", "cmdr-studio", "")
+	pendCheck, _ := svc.ResolveSecretReferenceForConsumer(lifeConsumerCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-life", TenantID: "tenant-a", CallerPrincipalID: "u", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio",
 	})
 	if pendCheck.Authorized {
@@ -396,27 +463,27 @@ func TestSecretReferenceLifecycleExternalHandoffAndAudit(t *testing.T) {
 		t.Fatalf("observed external outcome failed: %#v err=%v", ref, err)
 	}
 
-	// Revoke reference -> terminal state; external revocation stays unknown until observed!
-	ref, err = svc.TransitionSecretReference(ctx, admin, TransitionSecretReferenceRequest{
+	// Revoke reference (distinct reviewer for SoD) -> terminal state; external revocation stays unknown until observed!
+	ref, err = svc.TransitionSecretReference(ctx, adminReviewer, TransitionSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-life", ExpectedVersion: 3, TargetState: SecretRefStateRevoked, Reason: "decommissioned",
 	})
 	if err != nil || ref.State != SecretRefStateRevoked || ref.ExternalRevocationStatus != ExternalOpStatusUnknown {
 		t.Fatalf("revocation failed: %#v err=%v", ref, err)
 	}
 	// Cannot reactivate or rotate a revoked reference!
-	if _, err := svc.TransitionSecretReference(ctx, admin, TransitionSecretReferenceRequest{
+	if _, err := svc.TransitionSecretReference(ctx, adminReviewer, TransitionSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-life", ExpectedVersion: 4, TargetState: SecretRefStateActive, Reason: "re-enable",
 	}); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("revoked must be terminal, got %v", err)
 	}
-	if _, err := svc.PrepareExternalOperationHandoff(ctx, admin, ExternalOperationHandoffRequest{
+	if _, err := svc.PrepareExternalOperationHandoff(ctx, adminReviewer, ExternalOperationHandoffRequest{
 		TenantID: "tenant-a", RefID: "sec-life", Operation: "rotate-underlying-secret",
 		TargetTechnicalOwner: "security-credential-owner", Reason: "rotate revoked",
 	}); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("cannot prepare rotation handoff for revoked reference, got %v", err)
 	}
 	// Consumer check reports Revoked=true, Authorized=false.
-	revCheck, _ := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+	revCheck, _ := svc.ResolveSecretReferenceForConsumer(lifeConsumerCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-life", TenantID: "tenant-a", CallerPrincipalID: "u", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio",
 	})
 	if revCheck.Authorized || !revCheck.Revoked {
@@ -440,8 +507,8 @@ func TestFileSecretReferenceStoreDurabilityAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
-	svc := NewSecretReferenceService(store).WithClock(func() time.Time { return now })
-	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage)
+	svc, _, _ := newTestConfiguredSecretService(store, func() time.Time { return now })
+	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage).WithStepUp(now.Add(-time.Minute), "su-dur")
 
 	if _, err := svc.RegisterSecretReference(ctx, admin, RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-durable", Purpose: "durable ref", SecretType: "api-token",
@@ -460,7 +527,7 @@ func TestFileSecretReferenceStoreDurabilityAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen failed: %v", err)
 	}
-	svc2 := NewSecretReferenceService(reopened).WithClock(func() time.Time { return now })
+	svc2, _, _ := newTestConfiguredSecretService(reopened, func() time.Time { return now })
 	proj, err := svc2.InspectSecretReference(ctx, admin, InspectSecretReferenceRequest{TenantID: "tenant-a", RefID: "sec-durable"})
 	if err != nil || proj.Reference.Version != 2 || proj.EffectiveState != SecretRefStateRotating {
 		t.Fatalf("durable reload mismatch: %#v err=%v", proj, err)
@@ -490,15 +557,18 @@ func TestFileSecretReferenceStoreDurabilityAndLimits(t *testing.T) {
 
 func TestSecretReferenceConcurrencyRace(t *testing.T) {
 	ctx := context.Background()
-	svc := NewSecretReferenceService(NewInMemorySecretReferenceStore())
-	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage)
+	now := time.Now().UTC()
+	svc, _, consumerPolicy := newTestConfiguredSecretService(NewInMemorySecretReferenceStore(), func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "", "cmdr-studio", "", "", "")
+	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage).WithStepUp(now.Add(-time.Minute), "su-race")
 	if _, err := svc.RegisterSecretReference(ctx, admin, RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", RefID: "sec-race", Purpose: "race", SecretType: "api-token",
-		OpaqueLocator: "opaque:race", InitialState: SecretRefStateActive,
+		OpaqueLocator: "opaque:race", AllowedConsumers: []string{"cmdr-studio"}, InitialState: SecretRefStateActive,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
+	raceConsumerCtx := withTestConsumer(ctx, "u", "tenant-a", "", "cmdr-studio", "")
 	var wg sync.WaitGroup
 	var wins int
 	var mu sync.Mutex
@@ -514,7 +584,7 @@ func TestSecretReferenceConcurrencyRace(t *testing.T) {
 				wins++
 				mu.Unlock()
 			}
-			_, _ = svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+			_, _ = svc.ResolveSecretReferenceForConsumer(raceConsumerCtx, ConsumerSecretCheckRequest{
 				RefID: "sec-race", TenantID: "tenant-a", CallerPrincipalID: "u", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio",
 			})
 		}()
@@ -532,7 +602,7 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	now := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
 
 	// Default nil store constructors & helper edge cases.
-	svc := NewSecretReferenceService(nil).WithClock(func() time.Time { return now })
+	svc, _, _ := newTestConfiguredSecretService(nil, func() time.Time { return now })
 	if (*SecretReference)(nil).Clone() != nil {
 		t.Fatal("nil clone must return nil")
 	}
@@ -591,7 +661,8 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 		t.Fatalf("tenant outside AuthorizedTenants must fail, got %v", err)
 	}
 
-	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage).WithEnvironment("env-prod", "env-prod")
+	admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage).WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-edge-1")
+	adminRev := NewAuthContext("admin-2", "tenant-a", PermPlatformSettingsSecretRefManage).WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-edge-2")
 	// Registration input error matrix.
 	for _, tc := range []struct {
 		name string
@@ -651,7 +722,7 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	if v, err := svc.ValidateSecretReference(ctx, admin, InspectSecretReferenceRequest{TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-all"}); err != nil || !v.UsableForBinding || v.Valid {
 		t.Fatalf("rotating validate should be usable with advisory issue, got %#v err=%v", v, err)
 	}
-	if _, err := svc.TransitionSecretReference(ctx, admin, TransitionSecretReferenceRequest{
+	if _, err := svc.TransitionSecretReference(ctx, adminRev, TransitionSecretReferenceRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-all", ExpectedVersion: 3, TargetState: SecretRefStateRevoked, Reason: "revoked",
 	}); err != nil {
 		t.Fatal(err)
@@ -819,12 +890,12 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	if _, err := svc.TransitionSecretReference(ctx, admin, TransitionSecretReferenceRequest{TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-x2", ExpectedVersion: 1, TargetState: SecretRefStateRotating, NewExpiresAt: now.Add(-time.Minute), Reason: "past expiry"}); !errors.Is(err, ErrInvalidTimestamp) {
 		t.Fatalf("past new_expires_at must fail: %v", err)
 	}
-	devAdmin := NewAuthContext("admin-dev", "tenant-a", PermPlatformSettingsSecretRefManage).WithEnvironment("env-dev", "env-dev")
-	if _, err := svc.TransitionSecretReference(ctx, devAdmin, TransitionSecretReferenceRequest{TenantID: "tenant-a", RefID: "sec-x2", ExpectedVersion: 1, TargetState: SecretRefStateRotating, Reason: "cross env"}); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("cross-env transition must fail: %v", err)
+	devAdmin := NewAuthContext("admin-dev", "tenant-a", PermPlatformSettingsSecretRefManage).WithEnvironment("env-dev", "env-dev").WithStepUp(now.Add(-time.Minute), "su-dev")
+	if _, err := svc.TransitionSecretReference(ctx, devAdmin, TransitionSecretReferenceRequest{TenantID: "tenant-a", RefID: "sec-x2", ExpectedVersion: 1, TargetState: SecretRefStateRotating, Reason: "cross env"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-env transition must fail uniformly with ErrNotFound (SET-07): %v", err)
 	}
-	if _, err := svc.PrepareExternalOperationHandoff(ctx, devAdmin, ExternalOperationHandoffRequest{TenantID: "tenant-a", RefID: "sec-x2", Operation: "rotate-underlying-secret", Reason: "cross env"}); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("cross-env handoff must fail: %v", err)
+	if _, err := svc.PrepareExternalOperationHandoff(ctx, devAdmin, ExternalOperationHandoffRequest{TenantID: "tenant-a", RefID: "sec-x2", Operation: "rotate-underlying-secret", Reason: "cross env"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-env handoff must fail uniformly with ErrNotFound (SET-07): %v", err)
 	}
 	if _, err := svc.PrepareExternalOperationHandoff(ctx, readerOnly, ExternalOperationHandoffRequest{TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-x2", Operation: "rotate-underlying-secret", TargetTechnicalOwner: "sec-owner", Reason: "no perm"}); !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("reader handoff must fail: %v", err)
@@ -832,8 +903,8 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	if _, err := svc.PrepareExternalOperationHandoff(ctx, admin, ExternalOperationHandoffRequest{TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-missing", Operation: "rotate-underlying-secret", Reason: "missing"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing ref handoff must fail: %v", err)
 	}
-	if _, err := svc.RecordObservedExternalOutcome(ctx, devAdmin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-x2", ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "owner", Operation: "rotate-underlying-secret", Result: "success", Summary: "ok", ObservedAt: now}); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("cross-env outcome must fail: %v", err)
+	if _, err := svc.RecordObservedExternalOutcome(ctx, devAdmin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-x2", ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "owner", Operation: "rotate-underlying-secret", Result: "success", Summary: "ok", ObservedAt: now}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-env outcome must fail uniformly with ErrNotFound (SET-07): %v", err)
 	}
 	if _, err := svc.RecordObservedExternalOutcome(ctx, readerOnly, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-x2", ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "owner", Operation: "rotate-underlying-secret", Result: "success", Summary: "ok", ObservedAt: now}); !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("reader outcome must fail: %v", err)
@@ -848,19 +919,19 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 		t.Fatalf("cross-tenant audit list must fail: %v", err)
 	}
 	depSvc := NewDependencyProjectionService(NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
-	depAdmin := NewAuthContext("da", "tenant-a", PermPlatformSettingsDependencyManage).WithEnvironment("env-prod", "env-prod")
+	depAdmin := NewAuthContext("da", "tenant-a", PermPlatformSettingsModelProviderManage).WithEnvironment("env-prod", "env-prod")
 	_, _ = depSvc.UpsertProjection(ctx, depAdmin, UpsertDependencyProjectionRequest{TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "dp1", Kind: DependencyKindProvider, DisplayName: "P1", HealthState: DependencyStateAvailable, AllowedConsumers: []string{"cmdr-studio"}, CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "src", EvidenceRef: "ev"})
 	if _, err := depSvc.ListProjections(ctx, NewAuthContext("no", "tenant-a"), "tenant-a", "", "cmdr-studio", ""); !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("no-perm list projections must fail: %v", err)
 	}
-	if _, err := depSvc.ListProjections(ctx, NewAuthContext("tb", "tenant-b", PermPlatformSettingsDependencyRead), "tenant-a", "", "cmdr-studio", ""); !errors.Is(err, ErrCrossTenant) {
+	if _, err := depSvc.ListProjections(ctx, NewAuthContext("tb", "tenant-b", PermSettingsHealthRead), "tenant-a", "", "cmdr-studio", ""); !errors.Is(err, ErrCrossTenant) {
 		t.Fatalf("cross-tenant list projections must fail: %v", err)
 	}
-	unauthList, err := depSvc.ListProjections(ctx, NewAuthContext("r", "tenant-a", PermPlatformSettingsDependencyRead).WithEnvironment("env-prod", "env-prod"), "tenant-a", "env-prod", "foreign-prod", "")
+	unauthList, err := depSvc.ListProjections(ctx, NewAuthContext("r", "tenant-a", PermSettingsHealthRead).WithEnvironment("env-prod", "env-prod"), "tenant-a", "env-prod", "foreign-prod", "")
 	if err != nil || len(unauthList) != 1 || unauthList[0].HealthState != DependencyStateUnauthorized {
 		t.Fatalf("expected unauthorized state in ListProjections, got %#v err=%v", unauthList, err)
 	}
-	devList, err := depSvc.ListProjections(ctx, NewAuthContext("r", "tenant-a", PermPlatformSettingsDependencyRead).WithEnvironment("env-dev", "env-dev"), "tenant-a", "env-dev", "cmdr-studio", "")
+	devList, err := depSvc.ListProjections(ctx, NewAuthContext("r", "tenant-a", PermSettingsHealthRead).WithEnvironment("env-dev", "env-dev"), "tenant-a", "env-dev", "cmdr-studio", "")
 	if err != nil || len(devList) != 0 {
 		t.Fatalf("cross-env item must be hidden in ListProjections, got %#v err=%v", devList, err)
 	}
@@ -876,10 +947,8 @@ func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := NewSecretReferenceService(fileStore).
-		WithClock(func() time.Time { return now }).
-		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
-		WithStepUpPolicy(DefaultStepUpPolicy{MaxAge: 10 * time.Minute})
+	svc, _, consumerPolicy := newTestConfiguredSecretService(fileStore, func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "env-prod", "cmdr-studio", "", "siem:read", "")
 
 	adminProd := NewAuthContext("admin-prod", "tenant-a", PermPlatformSettingsSecretRefManage).
 		WithEnvironment("env-prod", "env-prod").
@@ -973,19 +1042,19 @@ func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
 	}); !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("P1-1: unprivileged outcome must fail before lookup, got %v", err)
 	}
-	// Multi-env caller targeting req.EnvironmentID="env-dev" cannot operate on env-prod ref in Handoff or Outcome!
+	// Multi-env caller targeting req.EnvironmentID="env-dev" cannot operate on env-prod ref in Handoff or Outcome (uniform ErrNotFound per SET-07)!
 	if _, err := svc.PrepareExternalOperationHandoff(ctx, adminMulti, ExternalOperationHandoffRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-dev", RefID: "sec-prod-1",
 		Operation: "rotate-underlying-secret", TargetTechnicalOwner: "sec-owner", Reason: "mismatch env",
-	}); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("P1-1: handoff req.EnvironmentID mismatch must return ErrCrossEnvironment, got %v", err)
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SET-07: handoff req.EnvironmentID mismatch must return uniform ErrNotFound, got %v", err)
 	}
 	if _, err := svc.RecordObservedExternalOutcome(ctx, adminMulti, RecordObservedExternalOutcomeRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-dev", RefID: "sec-prod-1",
 		ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "sec-owner",
 		Operation: "rotate-underlying-secret", Result: "success", Summary: "mismatch env", ObservedAt: now,
-	}); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("P1-1: outcome req.EnvironmentID mismatch must return ErrCrossEnvironment, got %v", err)
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SET-07: outcome req.EnvironmentID mismatch must return uniform ErrNotFound, got %v", err)
 	}
 
 	// P3-2: Recording rotation outcome on a pending reference must fail with ErrInvalidTransition.
@@ -997,19 +1066,20 @@ func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
 		t.Fatalf("P3-2: rotation outcome on pending ref must return ErrInvalidTransition, got %v", err)
 	}
 
-	// P1-2: env-dev reader MUST NOT see env-prod audit events in ListAuditEvents!
+	// P1-2 & SET-07: env-dev reader MUST NOT see env-prod audit events or any leaked target state/version/env!
 	devAudit, err := svc.ListAuditEvents(ctx, devReader, "tenant-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range devAudit {
-		if ev.EnvironmentID == "env-prod" || ev.RefID == "sec-prod-1" {
-			t.Fatalf("P1-2: env-dev caller leaked env-prod audit event: %#v", ev)
+		if ev.EnvironmentID == "env-prod" || (ev.RefID == "sec-prod-1" && (ev.Outcome == "allowed" || ev.BeforeState != "" || ev.AfterState != "" || ev.BeforeVersion != 0 || ev.AfterVersion != 0)) {
+			t.Fatalf("P1-2/SET-07: env-dev caller leaked env-prod audit event: %#v", ev)
 		}
 	}
 
 	// P1-3: Unscoped consumer (CallerEnvironmentID=="" and empty CallerAuthorizedEnvironments) MUST NOT access env-prod ref!
-	bypassRes, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+	unscopedCtx := withTestConsumer(ctx, "user-unscoped", "tenant-a", "", "cmdr-studio", "")
+	bypassRes, err := svc.ResolveSecretReferenceForConsumer(unscopedCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
 		CallerPrincipalID: "user-unscoped", CallerTenantID: "tenant-a",
 		CallerEnvironmentID: "", CallerAuthorizedEnvironments: nil,
@@ -1018,8 +1088,9 @@ func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
 	if err != nil || bypassRes.Authorized {
 		t.Fatalf("P1-3: unscoped consumer must fail closed for env-prod ref, got %#v err=%v", bypassRes, err)
 	}
-	// Multi-env consumer with CallerAuthorizedEnvironments=["env-prod","env-dev"] succeeds for env-prod.
-	multiRes, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+	// Multi-env consumer with server-attested AuthorizedEnvironments=["env-prod","env-dev"] succeeds for env-prod.
+	multiConsumerCtx := withTestConsumer(ctx, "user-multi", "tenant-a", "", "cmdr-studio", "", "env-prod", "env-dev")
+	multiRes, err := svc.ResolveSecretReferenceForConsumer(multiConsumerCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
 		CallerPrincipalID: "user-multi", CallerTenantID: "tenant-a",
 		CallerEnvironmentID: "", CallerAuthorizedEnvironments: []string{"env-prod", "env-dev"},
@@ -1029,16 +1100,17 @@ func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
 		t.Fatalf("P1-3: multi-env authorized consumer should pass, got %#v err=%v", multiRes, err)
 	}
 
-	// P2-2: Unauthorized consumer receives zeroed Revoked/Expired/EffectiveState/SecretType/EnvironmentID (no lifecycle leak).
-	foreignConsumer, err := svc.ResolveSecretReferenceForConsumer(ctx, ConsumerSecretCheckRequest{
+	// SET-06 / SET-07: Unauthorized consumer receives uniform Exists=false and zeroed Revoked/Expired/EffectiveState/SecretType/EnvironmentID (no existence or lifecycle oracle).
+	foreignConsumerCtx := withTestConsumer(ctx, "user-1", "tenant-a", "env-prod", "unauthorized-app", "")
+	foreignConsumer, err := svc.ResolveSecretReferenceForConsumer(foreignConsumerCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-prod-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
 		CallerPrincipalID: "user-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
 		ConsumerProduct: "unauthorized-app",
 	})
-	if err != nil || !foreignConsumer.Exists || foreignConsumer.Authorized ||
+	if err != nil || foreignConsumer.Exists || foreignConsumer.Authorized ||
 		foreignConsumer.Revoked || foreignConsumer.Expired || foreignConsumer.EffectiveState != "" ||
 		foreignConsumer.SecretType != "" || foreignConsumer.EnvironmentID != "" {
-		t.Fatalf("P2-2: unauthorized consumer must not leak lifecycle or type metadata: %#v err=%v", foreignConsumer, err)
+		t.Fatalf("SET-06/07: unauthorized consumer must not leak existence, lifecycle, or type metadata: %#v err=%v", foreignConsumer, err)
 	}
 
 	// P1-4: Advance clock past sec-prod-pend.ExpiresAt -> cannot resurrect expired pending directly to active!
@@ -1153,7 +1225,7 @@ func FuzzSecretReferenceInputSanitization(f *testing.F) {
 	f.Add("../escape", "Bearer "+"syntheticFuzzToken1234", "ok")
 	f.Add("sec*\x00", "ok", "password="+"syntheticFuzz123")
 	f.Fuzz(func(t *testing.T, refID, locator, purpose string) {
-		svc := NewSecretReferenceService(NewInMemorySecretReferenceStore())
+		svc, _, _ := newTestConfiguredSecretService(NewInMemorySecretReferenceStore(), func() time.Time { return time.Now().UTC() })
 		admin := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefManage)
 		ref, err := svc.RegisterSecretReference(context.Background(), admin, RegisterSecretReferenceRequest{
 			TenantID: "tenant-a", RefID: refID, Purpose: purpose, SecretType: "api-token", OpaqueLocator: locator,

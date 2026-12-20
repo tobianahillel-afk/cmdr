@@ -107,10 +107,10 @@ func TestDefectB_CanManageAssetKind_ToolRequiresPermStudioArtifactManage(t *test
 		t.Fatalf("expected CanManageAssetKind(AssetKindTool) to return true with PermStudioArtifactManage")
 	}
 
-	// Verify alias perm.cmdr-studio.artifact.manage also works
-	authAlias := NewAuthContext("usr-manager-alias", "tenant-alpha", nil, "perm.cmdr-studio.artifact.manage")
-	if !authAlias.CanManageAssetKind(AssetKindTool) {
-		t.Fatalf("expected CanManageAssetKind(AssetKindTool) to return true with alias perm.cmdr-studio.artifact.manage")
+	// Verify non-catalog invented alias perm.cmdr-studio.artifact.manage is NOT accepted (NEW-01).
+	authInvented := NewAuthContext("usr-manager-invented", "tenant-alpha", nil, "perm.cmdr-studio.artifact.manage")
+	if authInvented.CanManageAssetKind(AssetKindTool) {
+		t.Fatalf("NEW-01: invented non-catalog alias must not grant CanManageAssetKind(AssetKindTool)")
 	}
 }
 

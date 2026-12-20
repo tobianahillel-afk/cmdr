@@ -390,12 +390,12 @@ func (s *EligibilityService) EvaluateEligibility(
 		return finalize(EligibilityStatePermissionBlocked, "cross-tenant tool invocation is forbidden (ADR-0008 read-only MSSP)")
 	}
 
-	// 2. Permission needs: Library visibility NEVER implies invoke permission (CAP-STD-007 §2, §25).
-	if !auth.HasPermission(PermStudioToolInvoke) {
-		res.MissingPermissions = append(res.MissingPermissions, PermStudioToolInvoke)
+	// 2. Permission needs: Library visibility NEVER implies invoke permission (CAP-STD-007 §2, §25, NEW-01).
+	if !auth.HasPermission(PermStudioDeploymentManage) {
+		res.MissingPermissions = append(res.MissingPermissions, PermStudioDeploymentManage)
 	}
-	if needsSensitive && !auth.HasPermission(PermStudioToolSensitiveInvoke) {
-		res.MissingPermissions = append(res.MissingPermissions, PermStudioToolSensitiveInvoke)
+	if needsSensitive && !auth.HasPermission(PermStudioAssuranceApprove) {
+		res.MissingPermissions = append(res.MissingPermissions, PermStudioAssuranceApprove)
 	}
 	if len(res.MissingPermissions) > 0 {
 		return finalize(EligibilityStatePermissionBlocked, "caller lacks required tool invocation permission(s)")

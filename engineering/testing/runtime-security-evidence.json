@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence anchored on main ancestor e359af88 with exact watched_tree_digest of Lot 1 (E11-REMED-001A-ENG)",
-  "source_commit": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "watched_tree_digest": "sha256:b0493bcd4d48352b0bf0d5566403ace55c3b9ad7eed6690ee1dd88c4c5b40202",
-  "global_coverage_percent": 92.22373291034066,
+  "reason": "Measured runtime security evidence anchored on main ancestor 916baf5d with exact watched_tree_digest of Lot 2 (E11-REMED-002A-SEC)",
+  "source_commit": "916baf5d4ec714df701d44afbca5e5006aaee493",
+  "watched_tree_digest": "sha256:552882756a1f504adca4ea7f742264b1546dcfe2946dda25306a987d99517276",
+  "global_coverage_percent": 92.14900345664485,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
@@ -73,40 +73,40 @@
     {
       "boundary_id": "command-work-queue-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 90.61461794019934,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "command-investigate-host-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 91.73166926677067,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "event-inspection-http-host-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 92.48704663212435,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "platform-settings-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 93.35219236209335,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "studio-catalog-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 93.21342925659472,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },

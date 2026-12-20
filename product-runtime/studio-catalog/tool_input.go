@@ -645,11 +645,13 @@ type InputValidationOutcome struct {
 
 // CallerScopeContext provides caller tenant/environment identity and authorized scope sets.
 type CallerScopeContext struct {
-	PrincipalID            string   `json:"principal_id"`
-	TenantID               string   `json:"tenant_id"`
-	EnvironmentID          string   `json:"environment_id,omitempty"`
-	AuthorizedTenants      []string `json:"authorized_tenants,omitempty"`
-	AuthorizedEnvironments []string `json:"authorized_environments,omitempty"`
+	PrincipalID                    string   `json:"principal_id"`
+	TenantID                       string   `json:"tenant_id"`
+	EnvironmentID                  string   `json:"environment_id,omitempty"`
+	AuthorizedTenants              []string `json:"authorized_tenants,omitempty"`
+	AuthorizedEnvironments         []string `json:"authorized_environments,omitempty"`
+	ExplicitAuthorizedTenants      bool     `json:"explicit_authorized_tenants,omitempty"`
+	ExplicitAuthorizedEnvironments bool     `json:"explicit_authorized_environments,omitempty"`
 }
 
 // ScopeFromAuth builds CallerScopeContext from an AuthContext, propagating both tenant and environment scope.
@@ -662,11 +664,13 @@ func ScopeFromAuth(auth *AuthContext) CallerScopeContext {
 		envID = strings.TrimSpace(envID)
 	}
 	return CallerScopeContext{
-		PrincipalID:            strings.TrimSpace(auth.PrincipalID),
-		TenantID:               strings.TrimSpace(auth.TenantID),
-		EnvironmentID:          envID,
-		AuthorizedTenants:      cloneStrings(auth.AuthorizedTenantSet),
-		AuthorizedEnvironments: cloneStrings(auth.AuthorizedEnvironments),
+		PrincipalID:                    strings.TrimSpace(auth.PrincipalID),
+		TenantID:                       strings.TrimSpace(auth.TenantID),
+		EnvironmentID:                  envID,
+		AuthorizedTenants:              cloneStringsPreserveEmpty(auth.AuthorizedTenantSet),
+		AuthorizedEnvironments:         cloneStringsPreserveEmpty(auth.AuthorizedEnvironments),
+		ExplicitAuthorizedTenants:      auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil,
+		ExplicitAuthorizedEnvironments: auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil,
 	}
 }
 
@@ -2380,16 +2384,19 @@ type ToolInputService interface {
 // to verify existence, caller permission, freshness/revocation, secret type, and tenant/environment scope.
 // No raw secret value is ever requested or transmitted across this boundary.
 type SecretReferenceCheckRequest struct {
-	RefID                        string   `json:"ref_id"`
-	Owner                        string   `json:"owner"`
-	SecretType                   string   `json:"secret_type,omitempty"`
-	RequiredScope                string   `json:"required_scope,omitempty"`
-	TenantID                     string   `json:"tenant_id"`
-	EnvironmentID                string   `json:"environment_id,omitempty"`
-	CallerPrincipalID            string   `json:"caller_principal_id"`
-	CallerTenantID               string   `json:"caller_tenant_id"`
-	CallerEnvironmentID          string   `json:"caller_environment_id,omitempty"`
-	CallerAuthorizedEnvironments []string `json:"caller_authorized_environments,omitempty"`
+	RefID                          string   `json:"ref_id"`
+	Owner                          string   `json:"owner"`
+	SecretType                     string   `json:"secret_type,omitempty"`
+	RequiredScope                  string   `json:"required_scope,omitempty"`
+	TenantID                       string   `json:"tenant_id"`
+	EnvironmentID                  string   `json:"environment_id,omitempty"`
+	CallerPrincipalID              string   `json:"caller_principal_id"`
+	CallerTenantID                 string   `json:"caller_tenant_id"`
+	CallerEnvironmentID            string   `json:"caller_environment_id,omitempty"`
+	CallerAuthorizedTenants        []string `json:"caller_authorized_tenants,omitempty"`
+	CallerAuthorizedEnvironments   []string `json:"caller_authorized_environments,omitempty"`
+	ExplicitAuthorizedTenants      bool     `json:"explicit_authorized_tenants,omitempty"`
+	ExplicitAuthorizedEnvironments bool     `json:"explicit_authorized_environments,omitempty"`
 }
 
 // SecretReferenceCheckResult carries the authoritative non-secret verification outcome from Platform Settings.
@@ -2697,8 +2704,9 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 			reqEnv = secEnv
 		}
 		callerEnvAuth := AuthContext{
-			EnvironmentID:          effectiveEnv,
-			AuthorizedEnvironments: scope.AuthorizedEnvironments,
+			EnvironmentID:                  effectiveEnv,
+			AuthorizedEnvironments:         scope.AuthorizedEnvironments,
+			ExplicitAuthorizedEnvironments: scope.ExplicitAuthorizedEnvironments || scope.AuthorizedEnvironments != nil,
 		}
 		if hasControlRune(sec.EnvironmentID) || (reqEnv != "" && !EnvironmentVisibleToCaller(callerEnvAuth, reqEnv)) {
 			recordIssue(pName, string(ErrorCodeCrossScopeBlocked),
@@ -2711,16 +2719,19 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 			requiredScope = strings.TrimSpace(param.SecretRefPolicy.RequiredScope)
 		}
 		res, err := authorizer.VerifySecretReference(ctx, SecretReferenceCheckRequest{
-			RefID:                        strings.TrimSpace(sec.RefID),
-			Owner:                        "Settings",
-			SecretType:                   strings.TrimSpace(sec.SecretType),
-			RequiredScope:                requiredScope,
-			TenantID:                     scope.TenantID, // Strictly pin outbound lookup to the active validated tenant.
-			EnvironmentID:                reqEnv,
-			CallerPrincipalID:            scope.PrincipalID,
-			CallerTenantID:               scope.TenantID,
-			CallerEnvironmentID:          effectiveEnv,
-			CallerAuthorizedEnvironments: cloneStrings(scope.AuthorizedEnvironments),
+			RefID:                          strings.TrimSpace(sec.RefID),
+			Owner:                          "Settings",
+			SecretType:                     strings.TrimSpace(sec.SecretType),
+			RequiredScope:                  requiredScope,
+			TenantID:                       scope.TenantID, // Strictly pin outbound lookup to the active validated tenant.
+			EnvironmentID:                  reqEnv,
+			CallerPrincipalID:              scope.PrincipalID,
+			CallerTenantID:                 scope.TenantID,
+			CallerEnvironmentID:            effectiveEnv,
+			CallerAuthorizedTenants:        cloneStringsPreserveEmpty(scope.AuthorizedTenants),
+			CallerAuthorizedEnvironments:   cloneStringsPreserveEmpty(scope.AuthorizedEnvironments),
+			ExplicitAuthorizedTenants:      scope.ExplicitAuthorizedTenants || scope.AuthorizedTenants != nil,
+			ExplicitAuthorizedEnvironments: scope.ExplicitAuthorizedEnvironments || scope.AuthorizedEnvironments != nil,
 		})
 		if err != nil {
 			recordIssue(pName, string(ErrorCodeRestrictedInput),

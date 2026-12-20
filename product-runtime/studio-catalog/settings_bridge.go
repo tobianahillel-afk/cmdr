@@ -42,15 +42,31 @@ func (a *PlatformSettingsSecretAuthorizer) VerifySecretReference(
 			Reason:     "secret reference owner must be Platform Settings (CAP-SET-009)",
 		}, nil
 	}
-	res, err := a.service.ResolveSecretReferenceForConsumer(ctx, platformsettings.ConsumerSecretCheckRequest{
+	consumerCtx := ctx
+	if _, ok := platformsettings.AuthenticatedConsumerFromContext(ctx); !ok {
+		cc := platformsettings.AuthenticatedConsumerContext{
+			PrincipalID:                    req.CallerPrincipalID,
+			TenantID:                       req.CallerTenantID,
+			EnvironmentID:                  req.CallerEnvironmentID,
+			AuthorizedTenants:              cloneStringsPreserveEmpty(req.CallerAuthorizedTenants),
+			AuthorizedEnvironments:         cloneStringsPreserveEmpty(req.CallerAuthorizedEnvironments),
+			ExplicitAuthorizedTenants:      req.ExplicitAuthorizedTenants || req.CallerAuthorizedTenants != nil,
+			ExplicitAuthorizedEnvironments: req.ExplicitAuthorizedEnvironments || req.CallerAuthorizedEnvironments != nil,
+			ConsumerProduct:                studioConsumerProduct,
+			Action:                         "validate-binding",
+		}
+		consumerCtx = platformsettings.WithAuthenticatedConsumerContext(ctx, cc)
+	}
+	res, err := a.service.ResolveSecretReferenceForConsumer(consumerCtx, platformsettings.ConsumerSecretCheckRequest{
 		RefID:                        req.RefID,
 		TenantID:                     req.TenantID,
 		EnvironmentID:                req.EnvironmentID,
 		CallerPrincipalID:            req.CallerPrincipalID,
 		CallerTenantID:               req.CallerTenantID,
 		CallerEnvironmentID:          req.CallerEnvironmentID,
-		CallerAuthorizedEnvironments: cloneStrings(req.CallerAuthorizedEnvironments),
+		CallerAuthorizedEnvironments: cloneStringsPreserveEmpty(req.CallerAuthorizedEnvironments),
 		ConsumerProduct:              studioConsumerProduct,
+		Action:                       "validate-binding",
 		ExpectedSecretType:           req.SecretType,
 		RequiredScope:                req.RequiredScope,
 	})

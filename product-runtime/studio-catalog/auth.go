@@ -21,22 +21,30 @@ const (
 	PermCmdrStudioVersionManage     = "perm.cmdr-studio.version.manage"
 	PermStudioBuilderRead           = "perm.studio.builder.read"
 	PermStudioControlRoomRead       = "perm.studio.control-room.read"
-	PermStudioRuntimeHealthReport   = "perm.studio.runtime-health.report"
-	PermStudioToolInvoke            = "perm.studio.tool.invoke"
-	PermStudioToolSensitiveInvoke   = "perm.studio.tool.sensitive-invoke"
-	PermStudioToolCallRead          = "perm.studio.tool-call.read"
-	PermStudioToolCallCancel        = "perm.studio.tool-call.cancel"
-	PermStudioToolCallReconcile     = "perm.studio.tool-call.reconcile"
+	PermStudioDeploymentManage      = "perm.studio.deployment.manage"
+	PermStudioAssuranceApprove      = "perm.studio.assurance.approve"
+	PermCmdrStudioHumanGateManage   = "perm.cmdr-studio.human-gate.manage"
 )
 
 // AuthContext holds caller identity, tenant/environment authorization context, and permissions.
 type AuthContext struct {
-	PrincipalID            string          `json:"principal_id"`
-	TenantID               string          `json:"tenant_id"`
-	EnvironmentID          string          `json:"environment_id,omitempty"`
-	AuthorizedTenantSet    []string        `json:"authorized_tenant_set"`             // ATS for MSSP aggregation
-	AuthorizedEnvironments []string        `json:"authorized_environments,omitempty"` // Explicit allowed environments for caller
-	Permissions            map[string]bool `json:"permissions"`
+	PrincipalID                    string          `json:"principal_id"`
+	TenantID                       string          `json:"tenant_id"`
+	EnvironmentID                  string          `json:"environment_id,omitempty"`
+	AuthorizedTenantSet            []string        `json:"authorized_tenant_set"`                      // ATS for MSSP aggregation
+	AuthorizedEnvironments         []string        `json:"authorized_environments,omitempty"`          // Explicit allowed environments for caller
+	ExplicitAuthorizedTenants      bool            `json:"explicit_authorized_tenants,omitempty"`      // True when ATS was explicitly supplied (empty fails closed per CTX-04)
+	ExplicitAuthorizedEnvironments bool            `json:"explicit_authorized_environments,omitempty"` // True when AuthorizedEnvironments was explicitly supplied (empty fails closed per CTX-04)
+	Permissions                    map[string]bool `json:"permissions"`
+}
+
+func cloneStringsPreserveEmpty(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 // isWildcardScopeSelector rejects wildcard selectors ("*", "%", "all") case-insensitively.
@@ -53,22 +61,81 @@ func (ac AuthContext) WithEnvironment(envID string, authorizedEnvs ...string) Au
 	}
 	ac.EnvironmentID = envID
 	if len(authorizedEnvs) > 0 {
-		ac.AuthorizedEnvironments = cloneStrings(authorizedEnvs)
+		ac.AuthorizedEnvironments = cloneStringsPreserveEmpty(authorizedEnvs)
+		ac.ExplicitAuthorizedEnvironments = true
 	}
 	return ac
 }
 
+// WithAuthorizedTenants sets an explicit AuthorizedTenantSet on AuthContext (empty fails closed per CTX-04).
+func (ac AuthContext) WithAuthorizedTenants(tenants ...string) AuthContext {
+	out := make([]string, len(tenants))
+	copy(out, tenants)
+	ac.AuthorizedTenantSet = out
+	ac.ExplicitAuthorizedTenants = true
+	return ac
+}
+
+// RevokeTenant removes tenantID from AuthorizedTenantSet, preserving ExplicitAuthorizedTenants=true
+// so revoking the last tenant fails closed rather than falling back to TenantID (CTX-04).
+func (ac AuthContext) RevokeTenant(tenantID string) AuthContext {
+	target := strings.TrimSpace(tenantID)
+	remaining := make([]string, 0)
+	if ac.ExplicitAuthorizedTenants || ac.AuthorizedTenantSet != nil {
+		for _, t := range ac.AuthorizedTenantSet {
+			if strings.TrimSpace(t) != target {
+				remaining = append(remaining, t)
+			}
+		}
+	} else if ac.TenantID != "" && strings.TrimSpace(ac.TenantID) != target {
+		remaining = append(remaining, ac.TenantID)
+	}
+	ac.AuthorizedTenantSet = remaining
+	ac.ExplicitAuthorizedTenants = true
+	return ac
+}
+
+// WithAuthorizedEnvironments sets an explicit AuthorizedEnvironments list (empty fails closed per CTX-04).
+func (ac AuthContext) WithAuthorizedEnvironments(envs ...string) AuthContext {
+	out := make([]string, len(envs))
+	copy(out, envs)
+	ac.AuthorizedEnvironments = out
+	ac.ExplicitAuthorizedEnvironments = true
+	return ac
+}
+
+// RevokeEnvironment removes envID from AuthorizedEnvironments, preserving ExplicitAuthorizedEnvironments=true
+// so revoking the last environment fails closed (CTX-04).
+func (ac AuthContext) RevokeEnvironment(envID string) AuthContext {
+	target := strings.TrimSpace(envID)
+	remaining := make([]string, 0)
+	if ac.ExplicitAuthorizedEnvironments || ac.AuthorizedEnvironments != nil {
+		for _, e := range ac.AuthorizedEnvironments {
+			if strings.TrimSpace(e) != target {
+				remaining = append(remaining, e)
+			}
+		}
+	} else if ac.EnvironmentID != "" && strings.TrimSpace(ac.EnvironmentID) != target {
+		remaining = append(remaining, ac.EnvironmentID)
+	}
+	ac.AuthorizedEnvironments = remaining
+	ac.ExplicitAuthorizedEnvironments = true
+	return ac
+}
+
 // NewAuthContext constructs an AuthContext with normalized permissions.
+// A non-nil authorizedTenants slice (including []string{}) marks ExplicitAuthorizedTenants=true so empty ATS fails closed (CTX-04).
 func NewAuthContext(principalID, tenantID string, authorizedTenants []string, permissions ...string) AuthContext {
 	perms := make(map[string]bool)
 	for _, p := range permissions {
 		perms[strings.TrimSpace(p)] = true
 	}
 	return AuthContext{
-		PrincipalID:         principalID,
-		TenantID:            tenantID,
-		AuthorizedTenantSet: authorizedTenants,
-		Permissions:         perms,
+		PrincipalID:               principalID,
+		TenantID:                  tenantID,
+		AuthorizedTenantSet:       cloneStringsPreserveEmpty(authorizedTenants),
+		ExplicitAuthorizedTenants: authorizedTenants != nil,
+		Permissions:               perms,
 	}
 }
 
@@ -129,49 +196,10 @@ func resolvePermissionAlias(perm string) string {
 	case "perm.cmdr-studio.agent-team.manage":
 		return PermStudioAgentTeamManage
 
-	case PermCmdrStudioVersionRead:
-		return "perm.studio.version.read"
-	case "perm.studio.version.read":
-		return PermCmdrStudioVersionRead
-	case PermCmdrStudioVersionManage:
-		return "perm.studio.version.manage"
-	case "perm.studio.version.manage":
-		return PermCmdrStudioVersionManage
-
-	case PermStudioArtifactManage:
-		return "perm.cmdr-studio.artifact.manage"
-	case "perm.cmdr-studio.artifact.manage":
-		return PermStudioArtifactManage
-
-	case PermStudioRuntimeHealthReport:
-		return "perm.cmdr-studio.runtime-health.report"
-	case "perm.cmdr-studio.runtime-health.report":
-		return PermStudioRuntimeHealthReport
-
-	case PermStudioToolInvoke:
-		return "perm.cmdr-studio.tool.invoke"
-	case "perm.cmdr-studio.tool.invoke":
-		return PermStudioToolInvoke
-
-	case PermStudioToolSensitiveInvoke:
-		return "perm.cmdr-studio.tool.sensitive-invoke"
-	case "perm.cmdr-studio.tool.sensitive-invoke":
-		return PermStudioToolSensitiveInvoke
-
-	case PermStudioToolCallRead:
-		return "perm.cmdr-studio.tool-call.read"
-	case "perm.cmdr-studio.tool-call.read":
-		return PermStudioToolCallRead
-
-	case PermStudioToolCallCancel:
-		return "perm.cmdr-studio.tool-call.cancel"
-	case "perm.cmdr-studio.tool-call.cancel":
-		return PermStudioToolCallCancel
-
-	case PermStudioToolCallReconcile:
-		return "perm.cmdr-studio.tool-call.reconcile"
-	case "perm.cmdr-studio.tool-call.reconcile":
-		return PermStudioToolCallReconcile
+	case PermStudioDeploymentManage:
+		return "perm.cmdr-studio.deployment.manage"
+	case "perm.cmdr-studio.deployment.manage":
+		return PermStudioDeploymentManage
 
 	default:
 		return ""
@@ -231,23 +259,23 @@ func ValidateEnvironmentContext(auth AuthContext, correlationID string) *ErrorEn
 	if isWildcardScopeSelector(env) || hasControlRune(auth.EnvironmentID) {
 		return NewError(ErrorCodeCrossScopeBlocked, "Wildcard or invalid caller environment selector is strictly forbidden (cross-scope-blocked)", correlationID, 403, false)
 	}
+	explicitEnvs := auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil
 	for _, ae := range auth.AuthorizedEnvironments {
 		trimmed := strings.TrimSpace(ae)
 		if trimmed == "" || isWildcardScopeSelector(trimmed) || hasControlRune(ae) {
 			return NewError(ErrorCodeCrossScopeBlocked, "Wildcard, blank, or invalid authorized_environments entry is forbidden (cross-scope-blocked)", correlationID, 403, false)
 		}
 	}
-	if env != "" && len(auth.AuthorizedEnvironments) > 0 && !containsTrimmed(auth.AuthorizedEnvironments, env) {
+	if env != "" && explicitEnvs && !containsTrimmed(auth.AuthorizedEnvironments, env) {
 		return NewError(ErrorCodeCrossScopeBlocked, "Active environment is not authorized for caller (cross-scope-blocked)", correlationID, 403, false)
 	}
 	return nil
 }
 
-// EnvironmentVisibleToCaller is the single Studio environment visibility policy (AUDIT-A).
+// EnvironmentVisibleToCaller is the single Studio environment visibility policy (AUDIT-A / CTX-04).
 // Objects without an environment binding are tenant-scoped and remain visible within the validated tenant.
 // An environment-scoped object is visible only when it matches the caller's active environment (when set)
-// and belongs to the caller's AuthorizedEnvironments (when set). A caller with neither an active nor an
-// authorized environment cannot see environment-scoped objects (no implicit wildcard default).
+// and belongs to the caller's AuthorizedEnvironments (when explicitly set; an explicit empty slice fails closed).
 func EnvironmentVisibleToCaller(auth AuthContext, objectEnv string) bool {
 	if hasControlRune(objectEnv) {
 		return false
@@ -266,7 +294,7 @@ func EnvironmentVisibleToCaller(auth AuthContext, objectEnv string) bool {
 	if caller != "" && obj != caller {
 		return false
 	}
-	if len(auth.AuthorizedEnvironments) > 0 {
+	if auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil {
 		return containsTrimmed(auth.AuthorizedEnvironments, obj)
 	}
 	return caller != ""
@@ -335,8 +363,9 @@ func ValidateTenantScope(auth AuthContext, tenantRef string, correlationID strin
 		)
 	}
 
-	// If ATS is present, active tenant must be in the ATS
-	if len(auth.AuthorizedTenantSet) > 0 {
+	// CTX-04: Distinguish omitted (nil) from explicitly empty ([]string{}) ATS; empty ATS fails closed!
+	explicitATS := auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil
+	if explicitATS {
 		activeFound := false
 		for _, t := range auth.AuthorizedTenantSet {
 			if strings.TrimSpace(t) == activeTenant {
@@ -376,8 +405,8 @@ func ValidateTenantScope(auth AuthContext, tenantRef string, correlationID strin
 		)
 	}
 
-	// If ATS is specified, requested tenant must be in the set
-	if len(auth.AuthorizedTenantSet) > 0 {
+	// If ATS is explicitly specified (including empty), requested tenant must be in the set.
+	if explicitATS {
 		found := false
 		for _, t := range auth.AuthorizedTenantSet {
 			if strings.TrimSpace(t) == trimmed {

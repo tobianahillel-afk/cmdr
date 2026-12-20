@@ -462,7 +462,7 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 
 	case "tool-calls":
-		if !a.auth.HasPermission(PermStudioToolCallRead) {
+		if !a.auth.HasPermission(PermStudioControlRoomRead) {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeStudioFallback()}, nil
 		}
 		if len(req.EmbeddedObjectRefs) == 0 {
@@ -514,7 +514,7 @@ func ProjectStudioContext(
 }
 
 // EvaluateStudioReturn re-authorizes a previously projected Studio Context Envelope on return
-// without ever resurrecting a tenant revoked from AuthorizedTenantSet or synthesizing revoked environments.
+// without ever resurrecting a tenant revoked from AuthorizedTenantSet or synthesizing revoked environments (CTX-04).
 func EvaluateStudioReturn(
 	ctx context.Context,
 	auth AuthContext,
@@ -523,12 +523,23 @@ func EvaluateStudioReturn(
 	calls ToolCallStore,
 	envelope contextenvelope.Result,
 ) contextenvelope.ReturnEvaluation {
-	authTenants := cloneStrings(auth.AuthorizedTenantSet)
-	// Only fall back to single active tenant when ATS was not supplied (never resurrect a revoked ATS tenant).
-	if len(authTenants) == 0 && auth.TenantID != "" {
+	explicitATS := auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil
+	var authTenants []string
+	if explicitATS {
+		authTenants = cloneStringsPreserveEmpty(auth.AuthorizedTenantSet)
+		if authTenants == nil {
+			authTenants = []string{}
+		}
+	} else if auth.TenantID != "" {
 		authTenants = []string{auth.TenantID}
 	}
-	authEnvs := cloneStrings(auth.AuthorizedEnvironments)
+	var authEnvs []string
+	if auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil {
+		authEnvs = cloneStringsPreserveEmpty(auth.AuthorizedEnvironments)
+		if authEnvs == nil {
+			authEnvs = []string{}
+		}
+	}
 	scope := contextenvelope.ReturnScope{
 		TenantRef:              auth.TenantID,
 		EnvironmentRef:         auth.EnvironmentID,

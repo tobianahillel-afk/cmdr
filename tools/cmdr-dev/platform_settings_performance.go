@@ -161,10 +161,19 @@ func main() {
 
 	ctx := context.Background()
 	now := time.Date(2026, time.December, 14, 18, 0, 0, 0, time.UTC)
+	govGate := platformsettings.NewDefaultClass2GovernanceGate()
+	govGate.AllowScope("tenant-perf", "env-prod", platformsettings.ActionSecretRegister)
+	consumerPolicy := platformsettings.NewDefaultConsumerAccessPolicy()
+	consumerPolicy.Allow("tenant-perf", "env-prod", "cmdr-studio", "", "edr:read", "validate-binding")
 	svc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).
-		WithClock(func() time.Time { return now })
+		WithClock(func() time.Time { return now }).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
+		WithClass2GovernanceGate(govGate).
+		WithConsumerAccessPolicy(consumerPolicy)
 	admin := platformsettings.NewAuthContext("admin-perf", "tenant-perf", platformsettings.PermPlatformSettingsSecretRefManage).
-		WithEnvironment("env-prod", "env-prod")
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "stepup-perf")
 	if _, err := svc.RegisterSecretReference(ctx, admin, platformsettings.RegisterSecretReferenceRequest{
 		TenantID: "tenant-perf", EnvironmentID: "env-prod", RefID: "sec-perf-001",
 		Purpose: "Synthetic benchmark secret reference", SecretType: "api-token",
@@ -175,12 +184,22 @@ func main() {
 		fatal(err.Error())
 	}
 
+	consumerCtx := platformsettings.WithAuthenticatedConsumerContext(ctx, platformsettings.AuthenticatedConsumerContext{
+		PrincipalID:            "studio-perf",
+		TenantID:               "tenant-perf",
+		EnvironmentID:          "env-prod",
+		AuthorizedTenants:      []string{"tenant-perf"},
+		AuthorizedEnvironments: []string{"env-prod"},
+		ConsumerProduct:        "cmdr-studio",
+		Action:                 "validate-binding",
+	})
 	req := platformsettings.ConsumerSecretCheckRequest{
 		RefID: "sec-perf-001", TenantID: "tenant-perf", EnvironmentID: "env-prod",
 		CallerPrincipalID: "studio-perf", CallerTenantID: "tenant-perf", CallerEnvironmentID: "env-prod",
-		ConsumerProduct: "cmdr-studio", ExpectedSecretType: "api-token", RequiredScope: "edr:read",
+		ConsumerProduct: "cmdr-studio", Action: "validate-binding",
+		ExpectedSecretType: "api-token", RequiredScope: "edr:read",
 	}
-	preflight, err := svc.ResolveSecretReferenceForConsumer(ctx, req)
+	preflight, err := svc.ResolveSecretReferenceForConsumer(consumerCtx, req)
 	if err != nil || !preflight.Authorized {
 		fatal("secret-check preflight failed")
 	}
@@ -200,7 +219,7 @@ func main() {
 		if *mode == "latency" {
 			opStart = time.Now()
 		}
-		res, err := svc.ResolveSecretReferenceForConsumer(ctx, req)
+		res, err := svc.ResolveSecretReferenceForConsumer(consumerCtx, req)
 		if err != nil || !res.Authorized {
 			fatal("secret-check iteration failed")
 		}

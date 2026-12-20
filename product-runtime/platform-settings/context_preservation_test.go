@@ -15,43 +15,43 @@ func TestDefaultClass2GovernanceGateFailClosedAndRevocation(t *testing.T) {
 
 	// Fail closed by default (OPEN-013).
 	ok, reason, err := gate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
-		TenantID: "tenant-a", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: "secret-ref.register",
+		TenantID: "tenant-a", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: ActionSecretRegister,
 	})
 	if err != nil || ok || !strings.Contains(reason, "OPEN-013") {
 		t.Fatalf("expected fail-closed deny, got ok=%v reason=%q err=%v", ok, reason, err)
 	}
 
 	// Wildcard "all" MUST be rejected in both AllowScope and EvaluateClass2Authority (L2 #5).
-	gate.AllowScope("all", "prod", "secret-ref.register")
-	gate.AllowScope("tenant-a", "all", "secret-ref.register")
+	gate.AllowScope("all", "prod", ActionSecretRegister)
+	gate.AllowScope("tenant-a", "all", ActionSecretRegister)
 	if ok, _, _ := gate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
-		TenantID: "all", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: "secret-ref.register",
+		TenantID: "all", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: ActionSecretRegister,
 	}); ok {
 		t.Fatal("wildcard tenant 'all' must fail closed")
 	}
 	if ok, _, _ := gate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
-		TenantID: "tenant-a", EnvironmentID: "all", ActorPrincipalID: "admin-1", Action: "secret-ref.register",
+		TenantID: "tenant-a", EnvironmentID: "all", ActorPrincipalID: "admin-1", Action: ActionSecretRegister,
 	}); ok {
 		t.Fatal("wildcard env 'all' must fail closed")
 	}
 
 	// Explicit scope allow works and respects exact env/action boundaries.
-	gate.AllowScope("tenant-a", "prod", "secret-ref.register")
+	gate.AllowScope("tenant-a", "prod", ActionSecretRegister)
 	if ok, _, err := gate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
-		TenantID: "tenant-a", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: "secret-ref.register",
+		TenantID: "tenant-a", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: ActionSecretRegister,
 	}); err != nil || !ok {
 		t.Fatalf("expected allow after explicit grant, got ok=%v err=%v", ok, err)
 	}
 	if ok, _, _ := gate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
-		TenantID: "tenant-a", EnvironmentID: "staging", ActorPrincipalID: "admin-1", Action: "secret-ref.register",
+		TenantID: "tenant-a", EnvironmentID: "staging", ActorPrincipalID: "admin-1", Action: ActionSecretRegister,
 	}); ok {
 		t.Fatal("cross-env scope must remain denied")
 	}
 
 	// Revocation takes immediate effect.
-	gate.RevokeScope("tenant-a", "prod", "secret-ref.register")
+	gate.RevokeScope("tenant-a", "prod", ActionSecretRegister)
 	if ok, _, _ := gate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
-		TenantID: "tenant-a", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: "secret-ref.register",
+		TenantID: "tenant-a", EnvironmentID: "prod", ActorPrincipalID: "admin-1", Action: ActionSecretRegister,
 	}); ok {
 		t.Fatal("revoked scope must deny")
 	}
@@ -117,7 +117,7 @@ func TestContextPreservationServiceAndSettingsReturnRouteAuthorizer(t *testing.T
 
 	svc := NewContextPreservationService(secStore, depStore)
 	adminAuth := NewAuthContext("admin-1", "tenant-a",
-		PermPlatformSettingsSecretRefRead, PermPlatformSettingsDependencyRead,
+		PermPlatformSettingsSecretRefRead, PermPlatformSettingsSandboxRead,
 		PermPlatformSettingsTenantRead, PermPlatformSettingsEnvironmentRead,
 	).WithEnvironment("prod", "prod", "staging")
 
@@ -219,7 +219,7 @@ func TestContextPreservationServiceAndSettingsReturnRouteAuthorizer(t *testing.T
 	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "staging", ProductRoot: "settings", Collection: "dependencies", EmbeddedObjectRefs: []string{"dep-prod-1"}}); d.Allowed {
 		t.Fatalf("L2 #5: active env mismatch must deny, got %+v", d)
 	}
-	stagingAdminAuth := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefRead, PermPlatformSettingsDependencyRead).WithEnvironment("staging", "prod", "staging")
+	stagingAdminAuth := NewAuthContext("admin-1", "tenant-a", PermPlatformSettingsSecretRefRead, PermPlatformSettingsSandboxRead).WithEnvironment("staging", "prod", "staging")
 	stagingAuthz := NewSettingsReturnRouteAuthorizer(stagingAdminAuth, secStore, depStore)
 	if d, _ := stagingAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "staging", ProductRoot: "settings", Collection: "dependencies", EmbeddedObjectRefs: []string{"dep-prod-1"}}); d.Allowed || d.SafeFallbackRoute != "/settings/dependencies" {
 		t.Fatalf("env mismatch dep must deny with fallback, got %+v", d)

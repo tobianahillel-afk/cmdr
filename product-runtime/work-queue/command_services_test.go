@@ -176,10 +176,10 @@ func fullCmdPerms() []string {
 		PermSignalRead, PermSignalManage,
 		PermDetectionRead, PermDetectionManage,
 		PermTaskManage, PermCommandSavedViewShare,
-		PermSLAPolicyRead, PermSLAPolicyManage,
+		PermSettingsTenantRead, PermSettingsTenantManage,
 		PermSharedSavedViewRead, PermSharedSavedViewManage,
-		PermSharedOwnershipRead, PermSharedOwnershipManage,
-		PermSharedExportCreate,
+		PermSharedEntityRead, PermSharedEntityManage,
+		PermSharedReportExport,
 		PermInvestigateCaseRead, PermInvestigateCaseCreate,
 		PermGovernActionRequestCreate, PermGovernResultRead,
 	}
@@ -449,7 +449,7 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 		ViewID: "sv-p0", Name: "Critical Queue", BaseView: All, SearchQuery: "ws-01",
 		Columns: []CommandSavedViewColumn{
 			{Name: "title", AccessDecision: "allow"},
-			{Name: "sla", RequiredPerm: PermSLAPolicyRead, AccessDecision: "allow"},
+			{Name: "sla", RequiredPerm: PermSettingsTenantRead, AccessDecision: "allow"},
 			{Name: "secret-col", RequiredPerm: "perm.command.unheld", AccessDecision: "allow"},
 		},
 		SharedWith: []string{"bob"}, Version: "v1",
@@ -659,10 +659,10 @@ func TestCommandAdversarialGuardsMSSPPolicyRevocationAndCorruptSnapshots(t *test
 		t.Fatalf("limited caller must not read Severity or SLARisk without independent perms: %+v err=%v", fLim, err)
 	}
 	if slaLim, _ := owner.ReadAuthorizedSLA(ctx, "limited", "tenant-a", "prod", Incident, "inc-sec"); slaLim != nil {
-		t.Fatalf("limited caller must not read SLA without PermSLAPolicyRead: %+v", slaLim)
+		t.Fatalf("limited caller must not read SLA without PermSettingsTenantRead: %+v", slaLim)
 	}
 	if coLim, _ := owner.ReadAuthorizedCanonicalOwnership(ctx, "limited", "tenant-a", "prod", Incident, "inc-sec"); coLim != nil {
-		t.Fatalf("limited caller must not read CanonicalOwnership without PermSharedOwnershipRead: %+v", coLim)
+		t.Fatalf("limited caller must not read CanonicalOwnership without PermSharedEntityRead: %+v", coLim)
 	}
 	// Live revocation on CanonicalCommandOwner hides object!
 	owner.RevokeObject("tenant-a", "prod", string(Incident), "inc-sec")
@@ -1788,9 +1788,9 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	if _, err := queueSvc.AcknowledgeStaleness(ctx, coordOnly, Incident, "same-inc", "no task perm", true); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("P1-3 AcknowledgeStaleness(createValidationTask=true) without PermTaskManage must fail, got %v", err)
 	}
-	// CreateBreachFollowUp requires PermSLAPolicyRead & PermTaskManage and never leaks SLA details in error!
+	// CreateBreachFollowUp requires PermSettingsTenantRead & PermTaskManage and never leaks SLA details in error!
 	if _, err := slaSvc.CreateBreachFollowUp(ctx, coordOnly, Incident, "same-inc", "bob", "missing sla/task perms"); !errors.Is(err, ErrCommandUnauthorized) {
-		t.Fatalf("P1-3 CreateBreachFollowUp without PermSLAPolicyRead/PermTaskManage must fail, got %v", err)
+		t.Fatalf("P1-3 CreateBreachFollowUp without PermSettingsTenantRead/PermTaskManage must fail, got %v", err)
 	}
 	if _, err := slaSvc.CreateBreachFollowUp(ctx, aliceProd, Incident, "same-inc", "bob", "still healthy"); err == nil || !errors.Is(err, ErrCommandInvariant) ||
 		strings.Contains(err.Error(), "cat-prod") || strings.Contains(err.Error(), "v-prod") {
@@ -1809,7 +1809,7 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 		t.Fatalf("P1-3 CreateTask referencing result without PermGovernResultRead must fail, got %v", err)
 	}
 	if _, err := tskSvc.CreateTask(ctx, noAlertRead, CreateTaskRequest{Title: "T", ExpectedResult: "E", SourceKind: "sla", SourceID: "same-inc"}); !errors.Is(err, ErrCommandUnauthorized) {
-		t.Fatalf("P1-3 CreateTask referencing sla without PermSLAPolicyRead must fail, got %v", err)
+		t.Fatalf("P1-3 CreateTask referencing sla without PermSettingsTenantRead must fail, got %v", err)
 	}
 	// SubmitActionRequest requires PermIncidentRead alongside PermGovernActionRequestCreate!
 	govOnly := aliceProd
@@ -1837,12 +1837,12 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 		t.Fatalf("P1-4 expected unauthorized-mutation exclusion, got %+v err=%v", prevNoMut, err)
 	}
 	auth.Grant("alice", "tenant-a", "prod", PermIncidentManage)
-	// Live PermSharedExportCreate revocation blocks PrepareBulkExport!
-	auth.RevokePerm("alice", "tenant-a", "prod", PermSharedExportCreate)
+	// Live PermSharedReportExport revocation blocks PrepareBulkExport!
+	auth.RevokePerm("alice", "tenant-a", "prod", PermSharedReportExport)
 	if _, err := bulkSvc.PrepareBulkExport(ctx, aliceProd, "json", []BulkTarget{{Kind: Incident, ID: "same-inc"}}, "revoked export"); !errors.Is(err, ErrCommandUnauthorized) {
-		t.Fatalf("P1-4 live revoked PermSharedExportCreate must fail PrepareBulkExport, got %v", err)
+		t.Fatalf("P1-4 live revoked PermSharedReportExport must fail PrepareBulkExport, got %v", err)
 	}
-	auth.Grant("alice", "tenant-a", "prod", PermSharedExportCreate)
+	auth.Grant("alice", "tenant-a", "prod", PermSharedReportExport)
 
 	// [P1-7 & Note 2] Canonical §14 states: Task reopen, Escalation drafted/cancelled/expired, Incident duplicate cycle!
 	if _, err := tskSvc.TransitionTask(ctx, aliceProd, "same-tsk", 0, TaskVerification, "", "verify"); err != nil {

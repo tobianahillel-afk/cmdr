@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "handoff_kind": "runtime-tree-reverification",
+  "work_unit": "E10-STD-004C-REVERIFY",
+  "predecessor_work_unit": "E10-STD-004A-INPUT",
+  "runtime_boundary": "studio-catalog-runtime",
+  "runtime_root": "product-runtime/studio-catalog/**",
+  "result": "IN_FLIGHT",
+  "attestation_state": "in_flight",
+  "attested_commit": "",
+  "attested_tree_sha": "",
+  "runtime_tree_digest": "sha256:a0b5ea3e84284bffbf61beeabb729b048ed7bb61bc475b956a5361e419fb90f1",
+  "pull_request": 0,
+  "evidence": {
+    "workflow_name": "engineering-kernel-full",
+    "push_run": 0,
+    "pull_request_run": 0,
+    "trigger_event": "pull_request",
+    "conclusion": "in_flight_local_verified",
+    "commands_executed": [
+      "go -C product-runtime/studio-catalog test -race -count=1 -cover ./...",
+      "go -C product-runtime/studio-catalog vet ./...",
+      "go -C tools/cmdr-dev run . permission-catalog-audit --root ../.. --json",
+      "go -C tools/cmdr-dev run . security-test-audit --root ../.. --measure --json",
+      "go -C tools/cmdr-dev run . mainline-health-gate --root ../.. --json"
+    ],
+    "test_results": {
+      "passed": 247,
+      "failed": 0,
+      "skipped": 0,
+      "runtime_global_coverage_percent": 92.15,
+      "sast_findings": 0,
+      "sca_actionable_findings": 0
+    },
+    "artifacts": [
+      "local:go-test-race-studio-catalog-lot2",
+      "branch:fix/post-pr260-lot2-security-governance-permissions"
+    ]
+  },
+  "invariants": [
+    "historical E10-STD-004A-INPUT/HANDOFF.json and prior settled E10-STD-004B-REVERIFY/HANDOFF.json preserved untouched",
+    "in_flight attestation borrows zero prior attested_commit, attested_tree_sha, or CI run IDs",
+    "must be settled with exact post-merge main SHA, tree SHA, and GitHub Actions run IDs before E11-REMED-008A-CERT"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}

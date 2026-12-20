@@ -248,7 +248,10 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 	now := time.Now().UTC()
 
 	authorAuth := NewAuthContext("author-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermStudioArtifactManage).WithEnvironment("env-prod", "env-prod")
-	healthReporterAuth := NewAuthContext("runtime-probe-svc", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead, PermStudioRuntimeHealthReport).WithEnvironment("env-prod", "env-prod")
+	healthReporterAuth := NewAuthContext("runtime-probe-svc", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+	healthCtx := WithAuthenticatedRuntimeHealthReporter(ctx, AuthenticatedRuntimeHealthReporter{
+		ReporterID: "runtime-probe-svc", TenantID: "tenant-alpha", EnvironmentID: "env-prod",
+	})
 
 	t.Run("1_AuthoringPermissionAloneCannotUpdateRuntimeAvailability", func(t *testing.T) {
 		store := NewInMemoryToolStore()
@@ -291,14 +294,14 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 		})
 
 		// Claiming 'available' without wired CAP-STD-015 authority MUST fail closed (403)
-		errAvail := svc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-unwired", RuntimeAvailabilityStatus{
+		errAvail := svc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-unwired", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: now,
 			AuthoritativeSource: "self-declared", EvidenceRef: "ev-1",
 		})
 		assertStatusCode(t, "unwired authority blocks available", errAvail, 403, ErrorCodePermissionDenied)
 
 		// Operational degradation without authoritative_source/evidence_ref MUST fail (400)
-		errNoProv := svc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-unwired", RuntimeAvailabilityStatus{
+		errNoProv := svc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-unwired", RuntimeAvailabilityStatus{
 			IsAvailable: false, HealthStatus: "degraded", CheckedAt: now,
 		})
 		assertStatusCode(t, "degraded without provenance", errNoProv, 400, ErrorCodeInvalidMetadata)
@@ -309,7 +312,7 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 			{IsAvailable: false, HealthStatus: "unavailable", CheckedAt: now.Add(-1 * time.Second), AuthoritativeSource: "monitor-1", EvidenceRef: "ev-unavail"},
 			{IsAvailable: false, HealthStatus: "unknown", CheckedAt: now},
 		} {
-			if err := svc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-unwired", st); err != nil {
+			if err := svc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-unwired", st); err != nil {
 				t.Fatalf("expected %s report to succeed: %v", st.HealthStatus, err)
 			}
 		}
@@ -325,7 +328,7 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 		})
 
 		// Rejected by authority -> 403
-		errRej := rejectSvc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
+		errRej := rejectSvc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: now,
 		})
 		assertStatusCode(t, "authority rejected health report", errRej, 403, ErrorCodePermissionDenied)
@@ -334,7 +337,7 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 		errSvc := NewDefaultToolService(store).WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
 			err: errors.New("authority unreachable"),
 		})
-		errUnreach := errSvc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
+		errUnreach := errSvc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: now,
 		})
 		assertStatusCode(t, "authority error fails closed", errUnreach, 403, ErrorCodePermissionDenied)
@@ -347,20 +350,20 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 			WithRuntimeHealthMaxAge(2 * time.Minute)
 
 		// Future timestamp beyond skew rejected (400)
-		errFuture := okSvc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
+		errFuture := okSvc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: now.Add(5 * time.Minute),
 		})
 		assertStatusCode(t, "future checked_at rejected", errFuture, 400, ErrorCodeInvalidMetadata)
 
 		// Expired report beyond TTL rejected (400 stale-reference)
-		errExpired := okSvc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
+		errExpired := okSvc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: now.Add(-10 * time.Minute),
 		})
 		assertStatusCode(t, "expired available report rejected", errExpired, 400, ErrorCodeStaleReference)
 
 		// Fresh authoritative report succeeds and stamps authority provenance
 		t1 := now.Add(-10 * time.Second)
-		if err := okSvc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
+		if err := okSvc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: t1,
 		}); err != nil {
 			t.Fatalf("fresh authoritative report failed: %v", err)
@@ -388,7 +391,7 @@ func TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation(t *testing.T) {
 		}
 
 		// Monotonicity: replaying an OLDER timestamp (t1 - 30s) MUST fail with 400 stale-reference
-		errReplay := okSvc.SetRuntimeAvailability(ctx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
+		errReplay := okSvc.SetRuntimeAvailability(healthCtx, &healthReporterAuth, "tenant-alpha", "tool-wired", RuntimeAvailabilityStatus{
 			IsAvailable: false, HealthStatus: "degraded", CheckedAt: t1.Add(-30 * time.Second),
 			AuthoritativeSource: "cap-std-015-runtime-owner", EvidenceRef: "old-probe",
 		})
@@ -425,8 +428,11 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioSkillManage, PermCmdrStudioVersionManage,
 	).WithEnvironment("env-dev", "env-dev")
 	healthAuth := NewAuthContext("health-l2", "tenant-alpha", []string{"tenant-alpha"},
-		PermStudioLibraryRead, PermStudioRuntimeHealthReport,
+		PermStudioLibraryRead,
 	).WithEnvironment("env-dev", "env-dev")
+	healthL2Ctx := WithAuthenticatedRuntimeHealthReporter(ctx, AuthenticatedRuntimeHealthReporter{
+		ReporterID: "health-l2", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+	})
 
 	t.Run("P1_1_ZeroCheckedAtWatermarkResetAndOperationalTimestampRequired", func(t *testing.T) {
 		store := NewInMemoryToolStore()
@@ -441,7 +447,7 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 
 		// Operational statuses without CheckedAt MUST be rejected (400 invalid-metadata).
 		for _, st := range []string{"degraded", "unavailable", "partial", "stale"} {
-			err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+			err := svc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
 				IsAvailable: false, HealthStatus: st, AuthoritativeSource: "mon", EvidenceRef: "ev-0",
 			})
 			assertStatusCode(t, "operational status "+st+" requires CheckedAt", err, 400, ErrorCodeInvalidMetadata)
@@ -450,19 +456,19 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 		// T1 available -> T2 unavailable.
 		t1 := now.Add(-30 * time.Second)
 		t2 := now.Add(-5 * time.Second)
-		if err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+		if err := svc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: t1,
 		}); err != nil {
 			t.Fatalf("T1 available: %v", err)
 		}
-		if err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+		if err := svc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
 			IsAvailable: false, HealthStatus: "unavailable", CheckedAt: t2, AuthoritativeSource: "mon", EvidenceRef: "ev-outage",
 		}); err != nil {
 			t.Fatalf("T2 unavailable: %v", err)
 		}
 
 		// Attempting to reset watermark to zero via unknown/unverified MUST fail with 400 stale-reference!
-		errReset := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+		errReset := svc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
 			IsAvailable: false, HealthStatus: "unknown", CheckedAt: time.Time{},
 		})
 		assertStatusCode(t, "zero CheckedAt cannot reset non-zero watermark", errReset, 400, ErrorCodeStaleReference)
@@ -475,7 +481,7 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 		}
 
 		// Replaying T1 after blocked reset STILL fails with 400 stale-reference; tool stays unavailable.
-		errReplay := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
+		errReplay := svc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-wm", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: t1,
 		})
 		assertStatusCode(t, "replaying T1 after blocked reset fails", errReplay, 400, ErrorCodeStaleReference)
@@ -498,14 +504,14 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 		}
 
 		// Write with CheckedAt = now - 25s exceeds authority's 20s TTL -> rejected on write!
-		errTooOld := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
+		errTooOld := svc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: now.Add(-25 * time.Second), Message: "All probes healthy",
 		})
 		assertStatusCode(t, "write exceeding authority TTL rejected", errTooOld, 400, ErrorCodeStaleReference)
 
 		// Write with CheckedAt = now - 5s succeeds and persists ExpiresAt = CheckedAt + 20s (caller forged ExpiresAt ignored).
 		tFresh := now.Add(-5 * time.Second)
-		if err := svc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
+		if err := svc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: tFresh, ExpiresAt: now.Add(24 * time.Hour), Message: "All probes healthy",
 		}); err != nil {
 			t.Fatalf("fresh tight-TTL write failed: %v", err)
@@ -554,7 +560,7 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 		blankReasonSvc := NewDefaultToolService(store).WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
 			authorized: false, reason: "\n\t  \r",
 		})
-		errBlankReason := blankReasonSvc.SetRuntimeAvailability(ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
+		errBlankReason := blankReasonSvc.SetRuntimeAvailability(healthL2Ctx, &healthAuth, "tenant-alpha", "tool-ttl", RuntimeAvailabilityStatus{
 			IsAvailable: true, HealthStatus: "available", CheckedAt: now,
 		})
 		env, ok := errBlankReason.(*ErrorEnvelope)

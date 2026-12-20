@@ -483,6 +483,12 @@ func evaluateSecurityDimension(root string) HealthDimensionResult {
 		return res
 	}
 
+	permAudit, err := runPermissionCatalogAudit(root)
+	if err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("permission catalog audit failed: %v", err))
+		return res
+	}
+
 	evidenceDetail := fmt.Sprintf("runtime security evidence valid (status=%s, scopes=%d)", secEv.CoverageStatus, secEv.RegisteredScopes)
 	if secEv.GlobalCoveragePercent != nil {
 		evidenceDetail = fmt.Sprintf("runtime security evidence valid (status=%s, global_coverage=%.2f%%, scopes=%d)", secEv.CoverageStatus, *secEv.GlobalCoveragePercent, secEv.RegisteredScopes)
@@ -497,6 +503,7 @@ func evaluateSecurityDimension(root string) HealthDimensionResult {
 		fmt.Sprintf("runtime dependencies verified (0 unapproved across %d boundaries)", deps.RuntimeBoundaries),
 		fmt.Sprintf("architecture boundary edges verified (%d observed, %d cross-boundary across %d boundaries)", edges.ObservedEdges, edges.CrossBoundaryEdges, edges.RuntimeBoundaries),
 		evidenceDetail,
+		fmt.Sprintf("permission catalog verified (0 non-catalog perm.* literals across %d runtime source files; %d canonical IDs)", permAudit.ScannedFiles, permAudit.CanonicalPermissions),
 	)
 	return res
 }

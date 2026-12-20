@@ -255,7 +255,7 @@ func TestStudioReturnRouteAuthorizerAndContextEnvelopeBridge(t *testing.T) {
 	})
 
 	auth := NewAuthContext("studio-user", "tenant-a", []string{"tenant-a"},
-		PermStudioLibraryRead, PermStudioSkillRead, PermStudioToolCallRead, PermStudioBuilderRead, PermStudioControlRoomRead,
+		PermStudioLibraryRead, PermStudioSkillRead, PermStudioBuilderRead, PermStudioControlRoomRead,
 	).WithEnvironment("prod", "prod", "staging")
 
 	// L2 #1 Regression: cross-tenant projection with empty ReturnOrigin MUST fail closed!

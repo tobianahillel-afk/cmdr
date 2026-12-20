@@ -666,7 +666,7 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 	if (req.SourceKind == "result" || req.ResultID != "") && !cmdHasPerm(caller.Permissions, PermGovernResultRead) {
 		return CommandTaskRecord{}, ErrCommandUnauthorized
 	}
-	if req.SourceKind == "sla" && !cmdHasPerm(caller.Permissions, PermSLAPolicyRead) {
+	if req.SourceKind == "sla" && !cmdHasPerm(caller.Permissions, PermSettingsTenantRead) {
 		return CommandTaskRecord{}, ErrCommandUnauthorized
 	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermTaskManage, "CAP-CMD-107", "task.create", id); err != nil {
@@ -1352,10 +1352,10 @@ func (s *BulkService) PrepareBulkExport(ctx context.Context, caller CommandCalle
 	if (format != "json" && format != "csv") || len(targets) == 0 || len(targets) > 100 || !cmdValidFreeText(rationale, 500) {
 		return CommandExportReceipt{}, ErrCommandInvalidInput
 	}
-	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSharedExportCreate, "CAP-CMD-108", "bulk.prepare-export", format); err != nil {
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSharedReportExport, "CAP-CMD-108", "bulk.prepare-export", format); err != nil {
 		return CommandExportReceipt{}, err
 	}
-	if !s.hasLivePerm(ctx, caller, PermSharedExportCreate) {
+	if !s.hasLivePerm(ctx, caller, PermSharedReportExport) {
 		return CommandExportReceipt{}, ErrCommandUnauthorized
 	}
 	if s.exportPort == nil {

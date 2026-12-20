@@ -919,6 +919,8 @@ func seedSyntheticSecurityRepo(t *testing.T) string {
 		},
 	})
 
+	writeTextFixture(t, filepath.Join(root, filepath.FromSlash(canonicalPermissionCatalogPath)), "# Permission Catalog\n- `perm.command.read`\n")
+
 	return root
 }
 

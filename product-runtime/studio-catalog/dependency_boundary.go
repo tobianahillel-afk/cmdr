@@ -340,7 +340,7 @@ func (s *DependencyBoundaryService) resolveCorrelationID(raw string) (string, *E
 func (s *DependencyBoundaryService) toSettingsAuth(auth AuthContext, validatedTenantRef string) platformsettings.AuthContext {
 	perms := map[string]bool{}
 	if auth.HasPermission(PermStudioLibraryRead) || auth.HasPermission(PermStudioArtifactManage) || auth.HasPermission(PermStudioSkillRead) {
-		perms[platformsettings.PermPlatformSettingsDependencyRead] = true
+		perms[platformsettings.PermSettingsHealthRead] = true
 		perms[platformsettings.PermPlatformSettingsSecretRefRead] = true
 	}
 	tenant := strings.TrimSpace(validatedTenantRef)
@@ -348,12 +348,14 @@ func (s *DependencyBoundaryService) toSettingsAuth(auth AuthContext, validatedTe
 		tenant = auth.TenantID
 	}
 	return platformsettings.AuthContext{
-		PrincipalID:            auth.PrincipalID,
-		TenantID:               tenant,
-		EnvironmentID:          auth.EnvironmentID,
-		AuthorizedTenants:      append([]string(nil), auth.AuthorizedTenantSet...),
-		AuthorizedEnvironments: append([]string(nil), auth.AuthorizedEnvironments...),
-		Permissions:            perms,
+		PrincipalID:                    auth.PrincipalID,
+		TenantID:                       tenant,
+		EnvironmentID:                  auth.EnvironmentID,
+		AuthorizedTenants:              cloneStringsPreserveEmpty(auth.AuthorizedTenantSet),
+		AuthorizedEnvironments:         cloneStringsPreserveEmpty(auth.AuthorizedEnvironments),
+		ExplicitAuthorizedTenants:      auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil,
+		ExplicitAuthorizedEnvironments: auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil,
+		Permissions:                    perms,
 	}
 }
 
@@ -502,7 +504,8 @@ func (s *DependencyBoundaryService) DiscoverDependencies(
 }
 
 func mapSecretEffectiveStateToStudio(st platformsettings.SecretReferenceState, allowedConsumers []string) StudioDependencyState {
-	if len(allowedConsumers) > 0 && !containsTrimmed(allowedConsumers, studioConsumerProduct) {
+	// SET-06: Empty AllowedConsumers fails closed as unauthorized (never implicit wildcard).
+	if len(allowedConsumers) == 0 || !containsTrimmed(allowedConsumers, studioConsumerProduct) {
 		return StudioDepStateUnauthorized
 	}
 	switch st {
@@ -585,15 +588,27 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 		if envForCheck == "" {
 			envForCheck = auth.EnvironmentID
 		}
-		check, err := s.secrets.ResolveSecretReferenceForConsumer(ctx, platformsettings.ConsumerSecretCheckRequest{
+		consumerCtx := platformsettings.WithAuthenticatedConsumerContext(ctx, platformsettings.AuthenticatedConsumerContext{
+			PrincipalID:                    auth.PrincipalID,
+			TenantID:                       auth.TenantID,
+			EnvironmentID:                  auth.EnvironmentID,
+			AuthorizedTenants:              cloneStringsPreserveEmpty(auth.AuthorizedTenantSet),
+			AuthorizedEnvironments:         cloneStringsPreserveEmpty(auth.AuthorizedEnvironments),
+			ExplicitAuthorizedTenants:      auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil,
+			ExplicitAuthorizedEnvironments: auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil,
+			ConsumerProduct:                studioConsumerProduct,
+			Action:                         "validate-dependency",
+		})
+		check, err := s.secrets.ResolveSecretReferenceForConsumer(consumerCtx, platformsettings.ConsumerSecretCheckRequest{
 			RefID:                        req.RefID,
 			TenantID:                     req.TenantRef,
 			EnvironmentID:                envForCheck,
 			CallerPrincipalID:            auth.PrincipalID,
 			CallerTenantID:               auth.TenantID,
 			CallerEnvironmentID:          auth.EnvironmentID,
-			CallerAuthorizedEnvironments: cloneStrings(auth.AuthorizedEnvironments),
+			CallerAuthorizedEnvironments: cloneStringsPreserveEmpty(auth.AuthorizedEnvironments),
 			ConsumerProduct:              studioConsumerProduct,
+			Action:                       "validate-dependency",
 			ExpectedSecretType:           req.ExpectedSecretType,
 			RequiredScope:                req.RequiredScope,
 		})
@@ -603,7 +618,11 @@ func (s *DependencyBoundaryService) ValidateDependencyAvailability(
 			return base, nil
 		}
 		if !check.Exists {
-			base.State = StudioDepStateUnavailable
+			if strings.Contains(check.Reason, "unauthorized") {
+				base.State = StudioDepStateUnauthorized
+			} else {
+				base.State = StudioDepStateUnavailable
+			}
 			base.Reason = check.Reason
 			return base, nil
 		}

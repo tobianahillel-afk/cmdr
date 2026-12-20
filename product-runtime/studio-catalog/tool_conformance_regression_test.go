@@ -100,7 +100,10 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 		authorized: true, source: "runtime-owner", evidence: "probe-123",
 	})
 	ctx := context.Background()
-	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage, PermStudioRuntimeHealthReport).WithEnvironment("env-dev", "env-dev")
+	auth := NewAuthContext("designer-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioArtifactManage).WithEnvironment("env-dev", "env-dev")
+	healthCtx := WithAuthenticatedRuntimeHealthReporter(ctx, AuthenticatedRuntimeHealthReporter{
+		ReporterID: "runtime-probe-1", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+	})
 	if _, err := svc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
 		TenantRef:           "tenant-alpha",
 		ID:                  "tool-rt-update",
@@ -120,7 +123,7 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 		{IsAvailable: false, HealthStatus: "available", CheckedAt: now},
 	}
 	for _, st := range invalidStatuses {
-		if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "tool-rt-update", st); err == nil {
+		if err := svc.SetRuntimeAvailability(healthCtx, &auth, "tenant-alpha", "tool-rt-update", st); err == nil {
 			t.Fatalf("expected SetRuntimeAvailability to reject %+v", st)
 		}
 	}
@@ -128,23 +131,23 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 	// Auth, tenant scope, cross-tenant write, permission, and blank ID checks on SetRuntimeAvailability.
 	unauth := NewAuthContext("reader-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
 	if err := svc.SetRuntimeAvailability(ctx, &unauth, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
-		t.Fatal("expected SetRuntimeAvailability without manage perm to fail")
+		t.Fatal("expected SetRuntimeAvailability without health reporter identity to fail")
 	}
 	mssp := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha", "tenant-bravo"}, PermStudioArtifactManage)
-	if err := svc.SetRuntimeAvailability(ctx, &mssp, "tenant-bravo", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+	if err := svc.SetRuntimeAvailability(healthCtx, &mssp, "tenant-bravo", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
 		t.Fatal("expected cross-tenant SetRuntimeAvailability to fail")
 	}
-	if err := svc.SetRuntimeAvailability(ctx, &auth, "*", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+	if err := svc.SetRuntimeAvailability(healthCtx, &auth, "*", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
 		t.Fatal("expected wildcard tenant SetRuntimeAvailability to fail")
 	}
-	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "   ", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+	if err := svc.SetRuntimeAvailability(healthCtx, &auth, "tenant-alpha", "   ", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
 		t.Fatal("expected blank toolID SetRuntimeAvailability to fail")
 	}
-	if err := svc.SetRuntimeAvailability(ctx, nil, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
+	if err := svc.SetRuntimeAvailability(healthCtx, nil, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{HealthStatus: "unavailable"}); err == nil {
 		t.Fatal("expected nil auth SetRuntimeAvailability to fail")
 	}
 
-	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{
+	if err := svc.SetRuntimeAvailability(healthCtx, &auth, "tenant-alpha", "tool-rt-update", RuntimeAvailabilityStatus{
 		IsAvailable:         true,
 		HealthStatus:        "available",
 		CheckedAt:           now,
@@ -153,7 +156,7 @@ func TestCAPSTD003_A_DecoupledRuntimeStatus_AndSetRuntimeAvailabilityValidation(
 	}); err != nil {
 		t.Fatalf("expected valid authoritative availability report to succeed: %v", err)
 	}
-	if err := svc.SetRuntimeAvailability(ctx, &auth, "tenant-alpha", "missing-tool", RuntimeAvailabilityStatus{
+	if err := svc.SetRuntimeAvailability(healthCtx, &auth, "tenant-alpha", "missing-tool", RuntimeAvailabilityStatus{
 		IsAvailable:  false,
 		HealthStatus: "unavailable",
 	}); err == nil {
@@ -357,9 +360,12 @@ func TestCAPSTD003_C_StateTransition_ValidationAndImmutabilityAndConcurrency(t *
 	svc.WithRuntimeHealthAuthority(stubRuntimeHealthAuthority{
 		authorized: true, source: "runtime-owner", evidence: "probe-immutable-01",
 	})
-	rtAuth := NewAuthContext("runtime-probe-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioRuntimeHealthReport).WithEnvironment("env-dev", "env-dev")
+	rtAuth := NewAuthContext("runtime-probe-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead).WithEnvironment("env-dev", "env-dev")
+	rtCtx := WithAuthenticatedRuntimeHealthReporter(ctx, AuthenticatedRuntimeHealthReporter{
+		ReporterID: "runtime-probe-1", TenantID: "tenant-alpha", EnvironmentID: "env-dev",
+	})
 	now := time.Now().UTC()
-	if err := svc.SetRuntimeAvailability(ctx, &rtAuth, "tenant-alpha", "tool-incomplete", RuntimeAvailabilityStatus{
+	if err := svc.SetRuntimeAvailability(rtCtx, &rtAuth, "tenant-alpha", "tool-incomplete", RuntimeAvailabilityStatus{
 		IsAvailable:         true,
 		HealthStatus:        "available",
 		CheckedAt:           now,
