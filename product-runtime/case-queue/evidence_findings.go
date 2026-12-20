@@ -51,7 +51,7 @@ func (s *ArtifactService) RegisterArtifact(ctx context.Context, caller CallerCon
 	} else if req.Restricted {
 		state = ArtifactRestricted
 	}
-	return s.createArtifact(caller, ArtifactRecord{
+	return s.createArtifact(ctx, caller, ArtifactRecord{
 		CaseID:            req.CaseID,
 		ArtifactType:      req.ArtifactType,
 		Origin:            strings.TrimSpace(req.Origin),
@@ -76,7 +76,7 @@ func (s *ArtifactService) AcceptArtifactProposal(ctx context.Context, caller Cal
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.accept-proposal", draft.CaseRef); err != nil {
 		return ArtifactRecord{}, err
 	}
-	return s.createArtifact(caller, ArtifactRecord{
+	return s.createArtifact(ctx, caller, ArtifactRecord{
 		CaseID:            draft.CaseRef,
 		ArtifactType:      artifactType,
 		Origin:            "event:" + draft.SourceRef + "@" + draft.EventRef,
@@ -98,7 +98,7 @@ func (s *ArtifactService) PromoteAttachmentToArtifact(ctx context.Context, calle
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.promote-attachment", caseID); err != nil {
 		return ArtifactRecord{}, err
 	}
-	return s.createArtifact(caller, ArtifactRecord{
+	return s.createArtifact(ctx, caller, ArtifactRecord{
 		CaseID:             caseID,
 		ArtifactType:       artifactType,
 		Origin:             "attachment:" + attachmentID,
@@ -123,8 +123,11 @@ func (s *ArtifactService) CreateDerivative(ctx context.Context, caller CallerCon
 	}
 	now := s.now()
 	id := newOpaqueID("art")
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return ArtifactRecord{}, err
+	}
+	defer unlock()
 	parent, ok := s.store.artifacts[scopedKey{caller.TenantRef, parentID}]
 	if !ok || parent.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
@@ -179,8 +182,11 @@ func (s *ArtifactService) MarkCandidateEvidence(ctx context.Context, caller Call
 		return ArtifactRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, artifactID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return ArtifactRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.artifacts[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
@@ -219,8 +225,11 @@ func (s *ArtifactService) RetireArtifact(ctx context.Context, caller CallerConte
 		return ArtifactRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, artifactID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return ArtifactRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.artifacts[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
@@ -250,11 +259,14 @@ func (s *ArtifactService) RetireArtifact(ctx context.Context, caller CallerConte
 	return cloneArtifactRecord(updated), nil
 }
 
-func (s *ArtifactService) createArtifact(caller CallerContext, rec ArtifactRecord, action, rationale string) (ArtifactRecord, error) {
+func (s *ArtifactService) createArtifact(ctx context.Context, caller CallerContext, rec ArtifactRecord, action, rationale string) (ArtifactRecord, error) {
 	now := s.now()
 	id := newOpaqueID("art")
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return ArtifactRecord{}, err
+	}
+	defer unlock()
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, rec.CaseID); err != nil {
 		return ArtifactRecord{}, err
 	}
@@ -371,8 +383,11 @@ func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerConte
 	}
 	now := s.now()
 	id := newOpaqueID("evd")
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EvidenceRecord{}, err
+	}
+	defer unlock()
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return EvidenceRecord{}, err
 	}
@@ -500,8 +515,11 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 		}
 	}
 	k := scopedKey{caller.TenantRef, req.EvidenceID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return QualifyEvidenceResult{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.evidence[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return QualifyEvidenceResult{}, ErrNotFound
@@ -600,8 +618,11 @@ func (s *EvidenceService) ContestEvidence(ctx context.Context, caller CallerCont
 		return EvidenceRecord{}, 0, err
 	}
 	k := scopedKey{caller.TenantRef, evidenceID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EvidenceRecord{}, 0, err
+	}
+	defer unlock()
 	orig, ok := s.store.evidence[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EvidenceRecord{}, 0, ErrNotFound
@@ -650,8 +671,11 @@ func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerCon
 		return EvidenceRecord{}, 0, err
 	}
 	k := scopedKey{caller.TenantRef, evidenceID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EvidenceRecord{}, 0, err
+	}
+	defer unlock()
 	orig, ok := s.store.evidence[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EvidenceRecord{}, 0, ErrNotFound
@@ -822,8 +846,11 @@ func (s *FindingService) AuthorFinding(ctx context.Context, caller CallerContext
 	if err := authorizeMutation(ctx, s.policy, caller, PermFindingAuthor, "CAP-INV-109", "finding.author", req.CaseID); err != nil {
 		return FindingRecord{}, err
 	}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return FindingRecord{}, err
+	}
+	defer unlock()
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return FindingRecord{}, err
 	}
@@ -883,8 +910,11 @@ func (s *FindingService) SubmitForReview(ctx context.Context, caller CallerConte
 		return FindingRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, findingID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return FindingRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
@@ -960,8 +990,11 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 		}
 	}
 	k := scopedKey{caller.TenantRef, req.FindingID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return FindingRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
@@ -1038,8 +1071,11 @@ func (s *FindingService) DisputeFinding(ctx context.Context, caller CallerContex
 		return FindingRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, findingID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return FindingRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
@@ -1078,8 +1114,11 @@ func (s *FindingService) SupersedeFinding(ctx context.Context, caller CallerCont
 		return FindingRecord{}, err
 	}
 	oldKey := scopedKey{caller.TenantRef, olderID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return FindingRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.findings[oldKey]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound

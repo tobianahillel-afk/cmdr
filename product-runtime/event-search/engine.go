@@ -416,9 +416,11 @@ func (s *InMemoryTelemetryEventStore) GetSourceFreshness(ctx context.Context, te
 	return SourceFreshness{}, false, nil
 }
 
-// FileTelemetryEventStore persists TelemetryEventStore state durably via atomic rename.
+// FileTelemetryEventStore persists TelemetryEventStore state durably with cross-instance
+// file locking (Option A: reload-before-read, reload-before-write, 0600 + dir fsync).
 type FileTelemetryEventStore struct {
 	*InMemoryTelemetryEventStore
+	fileMu   sync.Mutex
 	path     string
 	maxBytes int
 }
@@ -429,7 +431,14 @@ type telemetrySnapshot struct {
 	Freshness     []SourceFreshness `json:"freshness,omitempty"`
 }
 
-// NewFileTelemetryEventStore opens or initializes a durable JSON telemetry event store.
+func (s *FileTelemetryEventStore) snapshotLimit() int {
+	if s != nil && s.maxBytes > 0 {
+		return s.maxBytes
+	}
+	return maxSnapshotBytes
+}
+
+// NewFileTelemetryEventStore opens or initializes a multi-instance durable JSON telemetry event store.
 func NewFileTelemetryEventStore(path string) (*FileTelemetryEventStore, error) {
 	clean := filepath.Clean(strings.TrimSpace(path))
 	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
@@ -438,63 +447,142 @@ func NewFileTelemetryEventStore(path string) (*FileTelemetryEventStore, error) {
 	mem := NewInMemoryTelemetryEventStore()
 	store := &FileTelemetryEventStore{InMemoryTelemetryEventStore: mem, path: clean}
 	mem.onCommit = store.writeSnapshotAtomic
-
-	raw, exists, err := readBoundedRegularSnapshot(clean, maxSnapshotBytes)
+	unlock, err := acquireEventSearchFileLock(context.Background(), clean)
 	if err != nil {
+		return nil, fmt.Errorf("%w: acquire telemetry lock: %v", ErrInvalidStore, err)
+	}
+	defer unlock()
+	if err := store.reloadLocked(); err != nil {
 		return nil, err
 	}
+	return store, nil
+}
+
+func (s *FileTelemetryEventStore) reloadLocked() error {
+	raw, exists, err := readBoundedRegularSnapshot(s.path, s.snapshotLimit())
+	if err != nil {
+		return err
+	}
 	if !exists {
-		return store, nil
+		s.InMemoryTelemetryEventStore.mu.Lock()
+		s.InMemoryTelemetryEventStore.events = make(map[telemetryKey]TelemetryRecord)
+		s.InMemoryTelemetryEventStore.freshness = make(map[freshnessKey]SourceFreshness)
+		s.InMemoryTelemetryEventStore.mu.Unlock()
+		return nil
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: empty or truncated telemetry snapshot", ErrInvalidStore)
+		return fmt.Errorf("%w: empty or truncated telemetry snapshot", ErrInvalidStore)
 	}
 	var snap telemetrySnapshot
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode telemetry snapshot: %v", ErrInvalidStore, err)
+		return fmt.Errorf("%w: decode telemetry snapshot: %v", ErrInvalidStore, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing telemetry snapshot data", ErrInvalidStore)
+		return fmt.Errorf("%w: trailing telemetry snapshot data", ErrInvalidStore)
 	}
 	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported telemetry schema version %d", ErrInvalidStore, snap.SchemaVersion)
+		return fmt.Errorf("%w: unsupported telemetry schema version %d", ErrInvalidStore, snap.SchemaVersion)
 	}
+	loadedEvents := make(map[telemetryKey]TelemetryRecord, len(snap.Events))
 	for _, ev := range snap.Events {
 		if err := validateTelemetryRecord(ev); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted telemetry event: %v", ErrInvalidStore, err)
+			return fmt.Errorf("%w: invalid persisted telemetry event: %v", ErrInvalidStore, err)
 		}
 		k := telemetryKey{tenantRef: ev.TenantRef, envRef: ev.EnvironmentRef, source: ev.Source, eventRef: ev.EventRef}
-		if _, dup := mem.events[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate persisted telemetry event %s", ErrInvalidStore, ev.EventRef)
+		if _, dup := loadedEvents[k]; dup {
+			return fmt.Errorf("%w: duplicate persisted telemetry event %s", ErrInvalidStore, ev.EventRef)
 		}
-		mem.events[k] = ev.Clone()
+		loadedEvents[k] = ev.Clone()
 	}
+	loadedFresh := make(map[freshnessKey]SourceFreshness, len(snap.Freshness))
 	for _, fr := range snap.Freshness {
 		if err := validateSourceFreshness(fr); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted freshness: %v", ErrInvalidStore, err)
+			return fmt.Errorf("%w: invalid persisted freshness: %v", ErrInvalidStore, err)
 		}
 		k := freshnessKey{tenantRef: fr.TenantRef, envRef: fr.EnvironmentRef, source: fr.Source}
-		if _, dup := mem.freshness[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate persisted freshness %s", ErrInvalidStore, fr.Source)
+		if _, dup := loadedFresh[k]; dup {
+			return fmt.Errorf("%w: duplicate persisted freshness %s", ErrInvalidStore, fr.Source)
 		}
-		mem.freshness[k] = fr
+		loadedFresh[k] = fr
 	}
-	return store, nil
+	s.InMemoryTelemetryEventStore.mu.Lock()
+	s.InMemoryTelemetryEventStore.events = loadedEvents
+	s.InMemoryTelemetryEventStore.freshness = loadedFresh
+	s.InMemoryTelemetryEventStore.mu.Unlock()
+	return nil
+}
+
+func (s *FileTelemetryEventStore) withFileLock(ctx context.Context, fn func() error) error {
+	if s == nil || s.InMemoryTelemetryEventStore == nil {
+		return ErrInvalidStore
+	}
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	unlock, err := acquireEventSearchFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (s *FileTelemetryEventStore) PutEvent(ctx context.Context, rec TelemetryRecord) error {
+	return s.withFileLock(ctx, func() error { return s.InMemoryTelemetryEventStore.PutEvent(ctx, rec) })
+}
+
+func (s *FileTelemetryEventStore) GetEvent(ctx context.Context, tenantRef, envRef, source, eventRef string) (TelemetryRecord, error) {
+	var out TelemetryRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemoryTelemetryEventStore.GetEvent(ctx, tenantRef, envRef, source, eventRef)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileTelemetryEventStore) QueryEvents(ctx context.Context, tenantRef, envRef string, sources []string, start, end time.Time) ([]TelemetryRecord, error) {
+	var out []TelemetryRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemoryTelemetryEventStore.QueryEvents(ctx, tenantRef, envRef, sources, start, end)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileTelemetryEventStore) SetSourceFreshness(ctx context.Context, status SourceFreshness) error {
+	return s.withFileLock(ctx, func() error { return s.InMemoryTelemetryEventStore.SetSourceFreshness(ctx, status) })
+}
+
+func (s *FileTelemetryEventStore) GetSourceFreshness(ctx context.Context, tenantRef, envRef, source string) (SourceFreshness, bool, error) {
+	var out SourceFreshness
+	var ok bool
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, ok, e = s.InMemoryTelemetryEventStore.GetSourceFreshness(ctx, tenantRef, envRef, source)
+		return e
+	})
+	return out, ok, err
 }
 
 func (s *FileTelemetryEventStore) writeSnapshotAtomic(events []TelemetryRecord, freshness []SourceFreshness) error {
-	limit := maxSnapshotBytes
-	if s.maxBytes > 0 {
-		limit = s.maxBytes
-	}
 	return writeBoundedRegularSnapshot(s.path, ".telemetry-*.tmp", telemetrySnapshot{
 		SchemaVersion: 1,
 		Events:        events,
 		Freshness:     freshness,
-	}, limit)
+	}, s.snapshotLimit())
 }
 
 // -------------------------------------------------------------------------
@@ -681,9 +769,11 @@ func (s *InMemoryQueryExecutionStore) ListExecutions(ctx context.Context, tenant
 	return out, nil
 }
 
-// FileQueryExecutionStore persists QueryExecutionRecord snapshots durably via atomic rename.
+// FileQueryExecutionStore persists QueryExecutionRecord snapshots durably with cross-instance
+// file locking (Option A: reload-before-read, reload-before-write, 0600 + dir fsync).
 type FileQueryExecutionStore struct {
 	*InMemoryQueryExecutionStore
+	fileMu   sync.Mutex
 	path     string
 	maxBytes int
 }
@@ -691,6 +781,13 @@ type FileQueryExecutionStore struct {
 type execSnapshot struct {
 	SchemaVersion int                    `json:"schema_version"`
 	Records       []QueryExecutionRecord `json:"records"`
+}
+
+func (s *FileQueryExecutionStore) snapshotLimit() int {
+	if s != nil && s.maxBytes > 0 {
+		return s.maxBytes
+	}
+	return maxSnapshotBytes
 }
 
 func NewFileQueryExecutionStore(path string) (*FileQueryExecutionStore, error) {
@@ -701,52 +798,113 @@ func NewFileQueryExecutionStore(path string) (*FileQueryExecutionStore, error) {
 	mem := NewInMemoryQueryExecutionStore()
 	store := &FileQueryExecutionStore{InMemoryQueryExecutionStore: mem, path: clean}
 	mem.onCommit = store.writeSnapshotAtomic
-
-	raw, exists, err := readBoundedRegularSnapshot(clean, maxSnapshotBytes)
+	unlock, err := acquireEventSearchFileLock(context.Background(), clean)
 	if err != nil {
+		return nil, fmt.Errorf("%w: acquire execution lock: %v", ErrInvalidStore, err)
+	}
+	defer unlock()
+	if err := store.reloadLocked(); err != nil {
 		return nil, err
 	}
+	return store, nil
+}
+
+func (s *FileQueryExecutionStore) reloadLocked() error {
+	raw, exists, err := readBoundedRegularSnapshot(s.path, s.snapshotLimit())
+	if err != nil {
+		return err
+	}
 	if !exists {
-		return store, nil
+		s.InMemoryQueryExecutionStore.mu.Lock()
+		s.InMemoryQueryExecutionStore.records = make(map[execKey]QueryExecutionRecord)
+		s.InMemoryQueryExecutionStore.mu.Unlock()
+		return nil
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: empty or truncated execution snapshot", ErrInvalidStore)
+		return fmt.Errorf("%w: empty or truncated execution snapshot", ErrInvalidStore)
 	}
 	var snap execSnapshot
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode execution snapshot: %v", ErrInvalidStore, err)
+		return fmt.Errorf("%w: decode execution snapshot: %v", ErrInvalidStore, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing execution snapshot data", ErrInvalidStore)
+		return fmt.Errorf("%w: trailing execution snapshot data", ErrInvalidStore)
 	}
 	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported execution schema version %d", ErrInvalidStore, snap.SchemaVersion)
+		return fmt.Errorf("%w: unsupported execution schema version %d", ErrInvalidStore, snap.SchemaVersion)
 	}
+	loaded := make(map[execKey]QueryExecutionRecord, len(snap.Records))
 	for _, r := range snap.Records {
 		if err := validateExecutionRecord(r); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted execution record: %v", ErrInvalidStore, err)
+			return fmt.Errorf("%w: invalid persisted execution record: %v", ErrInvalidStore, err)
 		}
 		k := execKey{tenantRef: r.TenantRef, runID: r.RunID}
-		if _, dup := mem.records[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate persisted execution record %s", ErrInvalidStore, r.RunID)
+		if _, dup := loaded[k]; dup {
+			return fmt.Errorf("%w: duplicate persisted execution record %s", ErrInvalidStore, r.RunID)
 		}
-		mem.records[k] = r.Clone()
+		loaded[k] = r.Clone()
 	}
-	return store, nil
+	s.InMemoryQueryExecutionStore.mu.Lock()
+	s.InMemoryQueryExecutionStore.records = loaded
+	s.InMemoryQueryExecutionStore.mu.Unlock()
+	return nil
+}
+
+func (s *FileQueryExecutionStore) withFileLock(ctx context.Context, fn func() error) error {
+	if s == nil || s.InMemoryQueryExecutionStore == nil {
+		return ErrInvalidStore
+	}
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	unlock, err := acquireEventSearchFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (s *FileQueryExecutionStore) SaveExecution(ctx context.Context, rec QueryExecutionRecord) error {
+	return s.withFileLock(ctx, func() error { return s.InMemoryQueryExecutionStore.SaveExecution(ctx, rec) })
+}
+
+func (s *FileQueryExecutionStore) GetExecution(ctx context.Context, tenantRef, runID string) (QueryExecutionRecord, error) {
+	var out QueryExecutionRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemoryQueryExecutionStore.GetExecution(ctx, tenantRef, runID)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileQueryExecutionStore) ListExecutions(ctx context.Context, tenantRef string) ([]QueryExecutionRecord, error) {
+	var out []QueryExecutionRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemoryQueryExecutionStore.ListExecutions(ctx, tenantRef)
+		return e
+	})
+	return out, err
 }
 
 func (s *FileQueryExecutionStore) writeSnapshotAtomic(records []QueryExecutionRecord) error {
-	limit := maxSnapshotBytes
-	if s.maxBytes > 0 {
-		limit = s.maxBytes
-	}
 	return writeBoundedRegularSnapshot(s.path, ".query-exec-*.tmp", execSnapshot{
 		SchemaVersion: 1,
 		Records:       records,
-	}, limit)
+	}, s.snapshotLimit())
 }
 
 // -------------------------------------------------------------------------
@@ -1679,6 +1837,11 @@ func writeBoundedRegularSnapshot(path, tmpPattern string, v any, maxBytes int) e
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -1697,5 +1860,5 @@ func writeBoundedRegularSnapshot(path, tmpPattern string, v any, maxBytes int) e
 		cleanup()
 		return err
 	}
-	return nil
+	return syncEventSearchDir(dir)
 }

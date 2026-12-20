@@ -234,6 +234,39 @@ func validateHuntRecord(h *HuntRecord) error {
 	if err1 != nil || err2 != nil || !start.Before(end) {
 		return ErrHuntStoreInvalid
 	}
+	if h.UpdatedAt.Before(h.CreatedAt) {
+		return fmt.Errorf("%w: updated_at precedes created_at", ErrHuntStoreInvalid)
+	}
+	if !h.ClosedAt.IsZero() && h.ClosedAt.Before(h.CreatedAt) {
+		return fmt.Errorf("%w: closed_at precedes created_at", ErrHuntStoreInvalid)
+	}
+	if !h.ArchivedAt.IsZero() && h.ArchivedAt.Before(h.CreatedAt) {
+		return fmt.Errorf("%w: archived_at precedes created_at", ErrHuntStoreInvalid)
+	}
+	if h.DerivedFromHuntID != "" {
+		if !validScopeRef(h.DerivedFromHuntID) || isWildcardScope(h.DerivedFromHuntID) || h.DerivedFromHuntID == h.HuntID {
+			return fmt.Errorf("%w: invalid or self-referential derived_from_hunt_id", ErrHuntStoreInvalid)
+		}
+	}
+	for _, ref := range h.References {
+		if !validScopeRef(ref.ID) || strings.TrimSpace(string(ref.Kind)) == "" {
+			return fmt.Errorf("%w: invalid hunt reference entry", ErrHuntStoreInvalid)
+		}
+	}
+	seenPromoted := make(map[string]bool, len(h.PromotedCaseRefs))
+	for _, cid := range h.PromotedCaseRefs {
+		if !validScopeRef(cid) || isWildcardScope(cid) || seenPromoted[cid] {
+			return fmt.Errorf("%w: invalid or duplicate promoted_case_ref", ErrHuntStoreInvalid)
+		}
+		seenPromoted[cid] = true
+	}
+	seenAudit := make(map[string]bool, len(h.AuditTrail))
+	for _, ev := range h.AuditTrail {
+		if !validScopeRef(ev.EventID) || seenAudit[ev.EventID] || ev.At.IsZero() {
+			return fmt.Errorf("%w: invalid or duplicate hunt audit entry", ErrHuntStoreInvalid)
+		}
+		seenAudit[ev.EventID] = true
+	}
 	if h.IsCase || h.IsWorkQueue || h.IsDetectionRule || h.AutoConfirmedFinding {
 		return fmt.Errorf("%w: non-equivalence invariant violated", ErrHuntStoreInvalid)
 	}
@@ -254,6 +287,32 @@ func (s *InMemoryHuntStore) snapshotLocked() []*HuntRecord {
 	return out
 }
 
+func (s *InMemoryHuntStore) validateDerivationGraphLocked(candidate *HuntRecord) error {
+	if candidate == nil || candidate.DerivedFromHuntID == "" {
+		return nil
+	}
+	if candidate.DerivedFromHuntID == candidate.HuntID {
+		return fmt.Errorf("%w: hunt cannot derive from itself", ErrHuntStoreInvalid)
+	}
+	parent, ok := s.hunts[huntKey{tenantRef: candidate.TenantRef, huntID: candidate.DerivedFromHuntID}]
+	if !ok || parent.EnvironmentRef != candidate.EnvironmentRef {
+		return fmt.Errorf("%w: derived_from_hunt_id %s missing or environment mismatch", ErrHuntStoreInvalid, candidate.DerivedFromHuntID)
+	}
+	visited := map[string]bool{candidate.HuntID: true}
+	for cur := candidate.DerivedFromHuntID; cur != ""; {
+		if visited[cur] {
+			return fmt.Errorf("%w: cyclic hunt derivation involving %s", ErrHuntStoreInvalid, candidate.HuntID)
+		}
+		visited[cur] = true
+		node := s.hunts[huntKey{tenantRef: candidate.TenantRef, huntID: cur}]
+		if node == nil {
+			break
+		}
+		cur = node.DerivedFromHuntID
+	}
+	return nil
+}
+
 func (s *InMemoryHuntStore) Create(ctx context.Context, rec *HuntRecord) error {
 	if s == nil {
 		return ErrHuntStoreInvalid
@@ -272,6 +331,9 @@ func (s *InMemoryHuntStore) Create(ctx context.Context, rec *HuntRecord) error {
 	defer s.mu.Unlock()
 	if _, dup := s.hunts[k]; dup {
 		return ErrHuntStoreExists
+	}
+	if err := s.validateDerivationGraphLocked(rec); err != nil {
+		return err
 	}
 	s.hunts[k] = rec.Clone()
 	if s.onCommit != nil {
@@ -353,6 +415,9 @@ func (s *InMemoryHuntStore) CompareAndSwap(ctx context.Context, expectedRevision
 	if rec.EnvironmentRef != cur.EnvironmentRef || !rec.CreatedAt.Equal(cur.CreatedAt) || len(rec.AuditTrail) < len(cur.AuditTrail) {
 		return ErrHuntStoreInvalid
 	}
+	if err := s.validateDerivationGraphLocked(rec); err != nil {
+		return err
+	}
 	prev := cur.Clone()
 	s.hunts[k] = rec.Clone()
 	if s.onCommit != nil {
@@ -366,6 +431,7 @@ func (s *InMemoryHuntStore) CompareAndSwap(ctx context.Context, expectedRevision
 
 type FileHuntStore struct {
 	*InMemoryHuntStore
+	fileMu   sync.Mutex
 	path     string
 	maxBytes int
 }
@@ -373,6 +439,13 @@ type FileHuntStore struct {
 type huntSnapshot struct {
 	SchemaVersion int           `json:"schema_version"`
 	Hunts         []*HuntRecord `json:"hunts"`
+}
+
+func (s *FileHuntStore) snapshotLimit() int {
+	if s != nil && s.maxBytes > 0 {
+		return s.maxBytes
+	}
+	return maxHuntSnapshotBytes
 }
 
 func NewFileHuntStore(path string) (*FileHuntStore, error) {
@@ -383,60 +456,152 @@ func NewFileHuntStore(path string) (*FileHuntStore, error) {
 	mem := NewInMemoryHuntStore()
 	store := &FileHuntStore{InMemoryHuntStore: mem, path: clean}
 	mem.onCommit = store.writeSnapshotAtomic
+	unlock, err := acquireHuntFileLock(context.Background(), clean)
+	if err != nil {
+		return nil, fmt.Errorf("%w: acquire hunt lock: %v", ErrHuntStoreInvalid, err)
+	}
+	defer unlock()
+	if err := store.reloadLocked(); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
 
-	info, err := os.Lstat(clean)
+func (s *FileHuntStore) reloadLocked() error {
+	limit := s.snapshotLimit()
+	info, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return store, nil
+			s.InMemoryHuntStore.mu.Lock()
+			s.InMemoryHuntStore.hunts = make(map[huntKey]*HuntRecord)
+			s.InMemoryHuntStore.mu.Unlock()
+			return nil
 		}
-		return nil, fmt.Errorf("%w: stat snapshot: %v", ErrHuntStoreInvalid, err)
+		return fmt.Errorf("%w: stat snapshot: %v", ErrHuntStoreInvalid, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: snapshot must be regular file", ErrHuntStoreInvalid)
+		return fmt.Errorf("%w: snapshot must be regular file", ErrHuntStoreInvalid)
 	}
-	f, err := os.Open(clean) // #nosec G304 -- validated absolute regular file path.
+	f, err := os.Open(s.path) // #nosec G304 -- validated absolute regular file path.
 	if err != nil {
-		return nil, fmt.Errorf("%w: open snapshot: %v", ErrHuntStoreInvalid, err)
+		return fmt.Errorf("%w: open snapshot: %v", ErrHuntStoreInvalid, err)
 	}
 	defer f.Close()
 	fInfo, err := f.Stat()
 	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
-		return nil, fmt.Errorf("%w: snapshot identity mismatch", ErrHuntStoreInvalid)
+		return fmt.Errorf("%w: snapshot identity mismatch", ErrHuntStoreInvalid)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxHuntSnapshotBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: read snapshot: %v", ErrHuntStoreInvalid, err)
+		return fmt.Errorf("%w: read snapshot: %v", ErrHuntStoreInvalid, err)
 	}
-	if len(raw) > maxHuntSnapshotBytes {
-		return nil, fmt.Errorf("%w: snapshot exceeds limit", ErrHuntStoreInvalid)
+	if len(raw) > limit {
+		return fmt.Errorf("%w: snapshot exceeds limit", ErrHuntStoreInvalid)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: empty or truncated hunt snapshot", ErrHuntStoreInvalid)
+		return fmt.Errorf("%w: empty or truncated hunt snapshot", ErrHuntStoreInvalid)
 	}
 	var snap huntSnapshot
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode hunt snapshot: %v", ErrHuntStoreInvalid, err)
+		return fmt.Errorf("%w: decode hunt snapshot: %v", ErrHuntStoreInvalid, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing hunt snapshot data", ErrHuntStoreInvalid)
+		return fmt.Errorf("%w: trailing hunt snapshot data", ErrHuntStoreInvalid)
 	}
 	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported hunt schema version %d", ErrHuntStoreInvalid, snap.SchemaVersion)
+		return fmt.Errorf("%w: unsupported hunt schema version %d", ErrHuntStoreInvalid, snap.SchemaVersion)
 	}
+	loaded := make(map[huntKey]*HuntRecord, len(snap.Hunts))
 	for _, h := range snap.Hunts {
 		if err := validateHuntRecord(h); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted hunt: %v", ErrHuntStoreInvalid, err)
+			return fmt.Errorf("%w: invalid persisted hunt: %v", ErrHuntStoreInvalid, err)
 		}
 		k := huntKey{tenantRef: h.TenantRef, huntID: h.HuntID}
-		if _, dup := mem.hunts[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate persisted hunt %s", ErrHuntStoreInvalid, h.HuntID)
+		if _, dup := loaded[k]; dup {
+			return fmt.Errorf("%w: duplicate persisted hunt %s", ErrHuntStoreInvalid, h.HuntID)
 		}
-		mem.hunts[k] = h.Clone()
+		loaded[k] = h.Clone()
 	}
-	return store, nil
+	// INV-C10: Verify derivation graph integrity (no missing parent hunt, no environment mismatch, no cycles).
+	for k, h := range loaded {
+		if h.DerivedFromHuntID == "" {
+			continue
+		}
+		visited := map[string]bool{h.HuntID: true}
+		curID := h.DerivedFromHuntID
+		for curID != "" {
+			if visited[curID] {
+				return fmt.Errorf("%w: cyclic hunt derivation chain involving %s", ErrHuntStoreInvalid, h.HuntID)
+			}
+			visited[curID] = true
+			parent, exists := loaded[huntKey{tenantRef: k.tenantRef, huntID: curID}]
+			if !exists {
+				return fmt.Errorf("%w: orphan hunt %s references missing parent hunt %s", ErrHuntStoreInvalid, h.HuntID, curID)
+			}
+			if parent.EnvironmentRef != h.EnvironmentRef {
+				return fmt.Errorf("%w: cross-environment hunt derivation %s -> %s", ErrHuntStoreInvalid, h.HuntID, curID)
+			}
+			curID = parent.DerivedFromHuntID
+		}
+	}
+	s.InMemoryHuntStore.mu.Lock()
+	s.InMemoryHuntStore.hunts = loaded
+	s.InMemoryHuntStore.mu.Unlock()
+	return nil
+}
+
+func (s *FileHuntStore) withFileLock(ctx context.Context, fn func() error) error {
+	if s == nil || s.InMemoryHuntStore == nil {
+		return ErrHuntStoreInvalid
+	}
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	unlock, err := acquireHuntFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (s *FileHuntStore) Create(ctx context.Context, rec *HuntRecord) error {
+	return s.withFileLock(ctx, func() error { return s.InMemoryHuntStore.Create(ctx, rec) })
+}
+
+func (s *FileHuntStore) Get(ctx context.Context, tenantRef, huntID string) (*HuntRecord, error) {
+	var out *HuntRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemoryHuntStore.Get(ctx, tenantRef, huntID)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileHuntStore) List(ctx context.Context, tenantRef string) ([]*HuntRecord, error) {
+	var out []*HuntRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemoryHuntStore.List(ctx, tenantRef)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileHuntStore) CompareAndSwap(ctx context.Context, expectedRevision uint64, rec *HuntRecord) error {
+	return s.withFileLock(ctx, func() error { return s.InMemoryHuntStore.CompareAndSwap(ctx, expectedRevision, rec) })
 }
 
 func (s *FileHuntStore) writeSnapshotAtomic(hunts []*HuntRecord) error {
@@ -445,10 +610,7 @@ func (s *FileHuntStore) writeSnapshotAtomic(hunts []*HuntRecord) error {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	limit := maxHuntSnapshotBytes
-	if s.maxBytes > 0 {
-		limit = s.maxBytes
-	}
+	limit := s.snapshotLimit()
 	raw, err := json.MarshalIndent(huntSnapshot{SchemaVersion: 1, Hunts: hunts}, "", "  ")
 	if err != nil {
 		return err
@@ -467,6 +629,11 @@ func (s *FileHuntStore) writeSnapshotAtomic(hunts []*HuntRecord) error {
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -485,7 +652,7 @@ func (s *FileHuntStore) writeSnapshotAtomic(hunts []*HuntRecord) error {
 		cleanup()
 		return err
 	}
-	return nil
+	return syncHuntDir(dir)
 }
 
 // -------------------------------------------------------------------------
@@ -1344,6 +1511,9 @@ func (s *HuntService) ReuseFromArchive(ctx context.Context, caller CallerContext
 	}
 	if arch.State != HuntStateArchived {
 		return nil, ErrorIllegalHuntTransition
+	}
+	if newHuntID != "" && newHuntID == archivedHuntID {
+		return nil, ErrorHuntAlreadyExists
 	}
 	if newTimeStart == "" {
 		newTimeStart = arch.TimeStart

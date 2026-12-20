@@ -1,0 +1,119 @@
+{
+  "schema_version": 2,
+  "id": "E10-INV-101H-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+  "type": "task",
+  "parent": "E10-INV-101",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/case-queue modifications in Lot 3 (E11-REMED-003A-PERSIST: Option-A cross-instance file locking, reload-before-read/write, fsync durability, WAL/graph invariant validation) without borrowing prior CI runs or mutating historical E10-INV-101F/HANDOFF.json; settle post-merge in Lot 4.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-INV-101",
+      "CAP-INV-102"
+    ],
+    "requirements": [
+      "REQ-PROD-014",
+      "REQ-PROD-020"
+    ],
+    "screens": [
+      "INV-CAS-001"
+    ],
+    "permissions": [],
+    "open_decisions": [
+      "OPEN-013"
+    ],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/correlation-identifiers.md",
+      "cmdr-product-spec/17-implementation-contracts/object-reference-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/pagination-filtering-sorting.md",
+      "cmdr-product-spec/17-implementation-contracts/saved-view-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/frontend-state-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/screen-routing-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/case.md",
+      "cmdr-product-spec/05-domain-model/objects/incident.md",
+      "cmdr-product-spec/05-domain-model/objects/finding.md",
+      "cmdr-product-spec/05-domain-model/objects/saved-view.md"
+    ]
+  },
+  "depends_on": [
+    "E10-INV-101G-REVERIFY",
+    "E11-REMED-002A-SEC"
+  ],
+  "allowed_paths": [
+    "product-runtime/case-queue/**",
+    "work/lots/E10-INV-101H-REVERIFY/**",
+    "work/lots/E10-INV-101F/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-INV-101F/HANDOFF.json",
+    "work/lots/E10-INV-101G-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-INV-101F/HANDOFF.json and settled E10-INV-101G-REVERIFY/HANDOFF.json",
+    "Lot 3 (E11-REMED-003A-PERSIST) persistence & concurrency hardening on product-runtime/case-queue"
+  ],
+  "outputs": [
+    "work/lots/E10-INV-101H-REVERIFY/HANDOFF.json (in_flight during Lot 3 PR, settled post-merge in Lot 4)",
+    "work/lots/E10-INV-101F/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-INV-101F/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-INV-101G-REVERIFY and E11-REMED-002A-SEC are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E10-INV-101H-REVERIFY/HANDOFF.json matches exact Lot 3 product-runtime/case-queue runtime_tree_digest (in_flight) and is settled against post-merge main SHA and CI runs in Lot 4"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

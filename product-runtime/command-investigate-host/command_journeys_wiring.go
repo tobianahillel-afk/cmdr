@@ -179,52 +179,97 @@ func NewFileWorkspaceInvestigateCaseBridge(path string, auth *WorkspaceCommandAu
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("case bridge path must be absolute")
 	}
+	cleaned := filepath.Clean(path)
 	b := &WorkspaceInvestigateCaseBridge{
 		auth:  auth,
-		path:  filepath.Clean(path),
+		path:  cleaned,
 		cases: make(map[wsScopedIDKey]bridgedCase),
+	}
+	if statInfo, statErr := os.Lstat(filepath.Dir(cleaned)); statErr == nil && statInfo.IsDir() {
+		unlock, err := acquireHostFileLock(context.Background(), cleaned)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		if err := b.reloadLocked(); err != nil {
+			return nil, err
+		}
+	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, statErr
+	}
+	return b, nil
+}
+
+func (b *WorkspaceInvestigateCaseBridge) reloadLocked() error {
+	if b.path == "" {
+		return nil
 	}
 	raw, exists, err := readBoundedCaseSnapshot(b.path, maxCaseBridgeSnapshotBytes)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !exists {
-		return b, nil
+		b.cases = make(map[wsScopedIDKey]bridgedCase)
+		b.seq = 0
+		return nil
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, errors.New("case bridge snapshot is empty")
+		return errors.New("case bridge snapshot is empty")
 	}
 	var snap caseBridgeSnapshot
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("decode case bridge snapshot: %w", err)
+		return fmt.Errorf("decode case bridge snapshot: %w", err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, errors.New("trailing data in case bridge snapshot")
+		return errors.New("trailing data in case bridge snapshot")
 	}
 	if snap.SchemaVersion != 1 || snap.NextSeq < 0 {
-		return nil, errors.New("invalid case bridge snapshot schema or sequence")
+		return errors.New("invalid case bridge snapshot schema or sequence")
 	}
+	loaded := make(map[wsScopedIDKey]bridgedCase, len(snap.Cases))
 	maxSeq := snap.NextSeq
 	for _, c := range snap.Cases {
 		if strings.TrimSpace(c.Tenant) == "" || strings.TrimSpace(c.Environment) == "" || strings.TrimSpace(c.CaseID) == "" || strings.TrimSpace(c.Status) == "" {
-			return nil, errors.New("invalid case bridge record")
+			return errors.New("invalid case bridge record")
 		}
 		k := wsScopedIDKey{tenant: c.Tenant, env: c.Environment, id: c.CaseID}
-		if _, dup := b.cases[k]; dup {
-			return nil, errors.New("duplicate case bridge record")
+		if _, dup := loaded[k]; dup {
+			return errors.New("duplicate case bridge record")
 		}
 		if strings.HasPrefix(c.CaseID, "case-cmd-") {
 			if n, convErr := strconv.Atoi(strings.TrimPrefix(c.CaseID, "case-cmd-")); convErr == nil && n > maxSeq {
 				maxSeq = n
 			}
 		}
-		b.cases[k] = c
+		loaded[k] = c
 	}
+	b.cases = loaded
 	b.seq = maxSeq
-	return b, nil
+	return nil
+}
+
+func (b *WorkspaceInvestigateCaseBridge) lockAndReload(ctx context.Context) (func(), error) {
+	b.mu.Lock()
+	if b.path == "" {
+		return func() { b.mu.Unlock() }, nil
+	}
+	unlockFile, err := acquireHostFileLock(ctx, b.path)
+	if err != nil {
+		b.mu.Unlock()
+		return nil, err
+	}
+	if err := b.reloadLocked(); err != nil {
+		unlockFile()
+		b.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		b.mu.Unlock()
+	}, nil
 }
 
 func (b *WorkspaceInvestigateCaseBridge) persistLocked() error {
@@ -301,6 +346,11 @@ func writeBoundedCaseSnapshot(path string, v any, maxBytes int) error {
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -319,12 +369,15 @@ func writeBoundedCaseSnapshot(path string, v any, maxBytes int) error {
 		cleanup()
 		return err
 	}
-	return nil
+	return syncHostStoreDir(dir)
 }
 
 func (b *WorkspaceInvestigateCaseBridge) SeedCase(tenant, env, caseID, status string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	unlock, err := b.lockAndReload(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	k := wsScopedIDKey{tenant: tenant, env: env, id: caseID}
 	prev, had := b.cases[k]
 	prevSeq := b.seq
@@ -347,8 +400,11 @@ func (b *WorkspaceInvestigateCaseBridge) SeedCase(tenant, env, caseID, status st
 }
 
 func (b *WorkspaceInvestigateCaseBridge) RevokeCase(tenant, env, caseID string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	unlock, err := b.lockAndReload(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	k := wsScopedIDKey{tenant: tenant, env: env, id: caseID}
 	orig, ok := b.cases[k]
 	if !ok {
@@ -369,9 +425,12 @@ func (b *WorkspaceInvestigateCaseBridge) ReadAuthorizedCaseSummary(ctx context.C
 	if err != nil || !hasPerm {
 		return nil, err
 	}
-	b.mu.RLock()
+	unlock, err := b.lockAndReload(ctx)
+	if err != nil {
+		return nil, err
+	}
 	c, ok := b.cases[wsScopedIDKey{tenant: tenant, env: env, id: caseID}]
-	b.mu.RUnlock()
+	unlock()
 	if !ok || c.Revoked {
 		return nil, nil
 	}
@@ -395,8 +454,11 @@ func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.C
 	if err != nil || !hasPerm {
 		return queue.CommandCaseHandoffResult{}, queue.ErrCommandUnauthorized
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	unlock, err := b.lockAndReload(ctx)
+	if err != nil {
+		return queue.CommandCaseHandoffResult{}, err
+	}
+	defer unlock()
 	cid := req.ExistingCaseID
 	created := false
 	if cid == "" {
@@ -422,9 +484,12 @@ func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.C
 }
 
 // Implement timeline.CaseAuthorityPort so the same-origin /case-timeline route enforces independent Case ACL.
-func (b *WorkspaceInvestigateCaseBridge) ListCasesForScope(_ context.Context, tenantRef, environmentRef string) ([]string, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+func (b *WorkspaceInvestigateCaseBridge) ListCasesForScope(ctx context.Context, tenantRef, environmentRef string) ([]string, error) {
+	unlock, err := b.lockAndReload(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	var ids []string
 	for _, c := range b.cases {
 		if c.Tenant == tenantRef && c.Environment == environmentRef && !c.Revoked {
@@ -440,9 +505,12 @@ func (b *WorkspaceInvestigateCaseBridge) AuthorizeCaseRead(ctx context.Context, 
 	if err != nil || !hasPerm {
 		return "deny", err
 	}
-	b.mu.RLock()
+	unlock, err := b.lockAndReload(ctx)
+	if err != nil {
+		return "deny", err
+	}
 	c, ok := b.cases[wsScopedIDKey{tenant: principal.TenantRef, env: principal.EnvironmentRef, id: caseID}]
-	b.mu.RUnlock()
+	unlock()
 	if !ok || c.Revoked {
 		return "deny", nil
 	}
@@ -455,14 +523,17 @@ type WorkspaceTimelineSourceBridge struct {
 	cases *WorkspaceInvestigateCaseBridge
 }
 
-func (s *WorkspaceTimelineSourceBridge) ResolveSourceIdentity(_ context.Context, tenantRef, envRef, caseID, sourceRef string) (timeline.SourceOwnerIdentity, error) {
+func (s *WorkspaceTimelineSourceBridge) ResolveSourceIdentity(ctx context.Context, tenantRef, envRef, caseID, sourceRef string) (timeline.SourceOwnerIdentity, error) {
 	if tenantRef == "" || envRef == "" || caseID == "" || sourceRef == "" {
 		return timeline.SourceOwnerIdentity{}, errors.New("invalid timeline source identity")
 	}
 	if s.cases != nil {
-		s.cases.mu.RLock()
+		unlock, err := s.cases.lockAndReload(ctx)
+		if err != nil {
+			return timeline.SourceOwnerIdentity{}, err
+		}
 		c, ok := s.cases.cases[wsScopedIDKey{tenant: tenantRef, env: envRef, id: caseID}]
-		s.cases.mu.RUnlock()
+		unlock()
 		if !ok || c.Revoked {
 			return timeline.SourceOwnerIdentity{}, errors.New("case not found or revoked")
 		}

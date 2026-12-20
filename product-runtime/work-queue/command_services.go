@@ -99,8 +99,11 @@ func (o *CanonicalCommandOwner) List(ctx context.Context, tenant, environment st
 		return nil, ErrOwner
 	}
 	now := o.now()
-	o.store.mu.RLock()
-	defer o.store.mu.RUnlock()
+	unlock, err := o.store.lockAndReload(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	out := make([]Item, 0, len(o.store.incidents)+len(o.store.tasks))
 	for _, inc := range o.store.incidents {
 		if inc.TenantRef != tenant || inc.EnvironmentRef != environment {
@@ -267,9 +270,12 @@ func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, princ
 		if raw.SLARisk != nil {
 			out.SLARisk = cloneDimension(raw.SLARisk)
 		} else if slaPolicyID != "" {
-			o.store.mu.RLock()
+			unlock, lErr := o.store.lockAndReload(ctx)
+			if lErr != nil {
+				return AuthorizedFactors{}, lErr
+			}
 			pol, ok := o.store.slaPolicies[cmdScopedKey{tenant, environment, slaPolicyID}]
-			o.store.mu.RUnlock()
+			unlock()
 			if ok {
 				if sla := evaluateSLADeterministic(pol, createdAt, pauses, o.now()); sla != nil {
 					out.SLARisk = &Dimension{Value: sla.State, Source: pol.PolicySource, ObservedAt: sla.ObservedAt}
@@ -312,9 +318,12 @@ func (o *CanonicalCommandOwner) ReadAuthorizedSLA(ctx context.Context, principal
 	if policyID == "" {
 		return &AuthorizedSLA{State: "unknown"}, nil
 	}
-	o.store.mu.RLock()
+	unlock, err := o.store.lockAndReload(ctx)
+	if err != nil {
+		return nil, err
+	}
 	pol, ok := o.store.slaPolicies[cmdScopedKey{tenant, environment, policyID}]
-	o.store.mu.RUnlock()
+	unlock()
 	if !ok {
 		return &AuthorizedSLA{State: "unknown"}, nil
 	}
@@ -334,9 +343,12 @@ func (o *CanonicalCommandOwner) ReadAuthorizedCanonicalOwnership(ctx context.Con
 	if err != nil || !canReadReg {
 		return nil, err
 	}
-	o.store.mu.RLock()
+	unlock, err := o.store.lockAndReload(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rec, ok := o.store.canonicalOwnership[cmdTypedKey{tenant, environment, kind, id}]
-	o.store.mu.RUnlock()
+	unlock()
 	if !ok {
 		return &AuthorizedCanonicalOwnership{IdentityStatus: "unknown"}, nil
 	}
@@ -577,10 +589,13 @@ func (s *CommandQueueService) SaveView(ctx context.Context, caller CommandCaller
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSharedSavedViewManage, "CAP-CMD-101", "command-saved-view.save", viewID); err != nil {
 		return CommandSavedViewRecord{}, err
 	}
-	now := s.now()
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, viewID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CommandSavedViewRecord{}, err
+	}
+	defer unlock()
+	now := s.now()
 	prev, exists := s.store.savedViews[k]
 	if exists {
 		if prev.OwnerRef != caller.ActorRef {
@@ -642,8 +657,11 @@ func (s *CommandQueueService) RevokeView(ctx context.Context, caller CommandCall
 		return CommandSavedViewRecord{}, err
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, viewID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CommandSavedViewRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.savedViews[k]
 	if !ok {
 		return CommandSavedViewRecord{}, ErrCommandNotFound
@@ -931,10 +949,13 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-109", "freshness.acknowledge-staleness", id); err != nil {
 		return AcknowledgeStalenessResult{}, err
 	}
-	now := s.now()
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return AcknowledgeStalenessResult{}, err
+	}
+	defer unlock()
+	now := s.now()
 
 	var sf *SourceFreshness
 	var origInc CommandIncidentRecord
@@ -1103,7 +1124,6 @@ func (s *AssignmentService) ProposeAssignment(ctx context.Context, caller Comman
 	if req.AIProposed {
 		agentRef, agentVer = req.AgentRef, req.AgentVersion
 	}
-	now := s.now()
 	prop := AssignmentProposal{
 		ProposalID:    newCommandID("asgnprop"),
 		ProposedOwner: req.ProposedOwner,
@@ -1115,14 +1135,15 @@ func (s *AssignmentService) ProposeAssignment(ctx context.Context, caller Comman
 		Rationale:     strings.TrimSpace(req.Rationale),
 		Effective:     false,
 		Status:        "pending",
-		CreatedAt:     now,
 	}
-	err := s.mutateTarget(caller, req.Kind, req.TargetID, 0, "assignment.propose", "CAP-CMD-102", req.Rationale,
-		func(inc *CommandIncidentRecord) error {
+	err := s.mutateTarget(ctx, caller, req.Kind, req.TargetID, 0, "assignment.propose", "CAP-CMD-102", req.Rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
+			prop.CreatedAt = now
 			inc.Proposals = append(inc.Proposals, prop)
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, now time.Time) error {
+			prop.CreatedAt = now
 			tsk.Proposals = append(tsk.Proposals, prop)
 			return nil
 		},
@@ -1156,10 +1177,9 @@ func (s *AssignmentService) Assign(ctx context.Context, caller CommandCallerCont
 	if err := authorizeCommandMutation(ctx, s.policy, caller, perm, "CAP-CMD-102", "assignment.assign", req.TargetID); err != nil {
 		return 0, err
 	}
-	now := s.now()
 	var newRev uint64
-	err := s.mutateTarget(caller, req.Kind, req.TargetID, req.ExpectedRevision, "assignment.assign", "CAP-CMD-102", req.Rationale,
-		func(inc *CommandIncidentRecord) error {
+	err := s.mutateTarget(ctx, caller, req.Kind, req.TargetID, req.ExpectedRevision, "assignment.assign", "CAP-CMD-102", req.Rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
 			if req.ProposalID != "" {
 				if err := validatePendingProposalMatch(inc.Proposals, req.ProposalID, req.NewOwner); err != nil {
 					return err
@@ -1180,7 +1200,7 @@ func (s *AssignmentService) Assign(ctx context.Context, caller CommandCallerCont
 			newRev = inc.Revision + 1
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, now time.Time) error {
 			if req.ProposalID != "" {
 				if err := validatePendingProposalMatch(tsk.Proposals, req.ProposalID, req.NewOwner); err != nil {
 					return err
@@ -1214,10 +1234,9 @@ func (s *AssignmentService) AcceptAssignment(ctx context.Context, caller Command
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-102", "assignment.accept", targetID); err != nil {
 		return 0, err
 	}
-	now := s.now()
 	var newRev uint64
-	err := s.mutateTarget(caller, kind, targetID, expectedRev, "assignment.accept", "CAP-CMD-102", rationale,
-		func(inc *CommandIncidentRecord) error {
+	err := s.mutateTarget(ctx, caller, kind, targetID, expectedRev, "assignment.accept", "CAP-CMD-102", rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
 			team := inc.TeamRef
 			if proposalID != "" {
 				prop, ok := findPendingProposalFor(inc.Proposals, proposalID, caller.ActorRef)
@@ -1241,7 +1260,7 @@ func (s *AssignmentService) AcceptAssignment(ctx context.Context, caller Command
 			newRev = inc.Revision + 1
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, now time.Time) error {
 			team := tsk.TeamRef
 			if proposalID != "" {
 				prop, ok := findPendingProposalFor(tsk.Proposals, proposalID, caller.ActorRef)
@@ -1275,15 +1294,15 @@ func (s *AssignmentService) DeclineAssignmentProposal(ctx context.Context, calle
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-102", "assignment.decline", targetID); err != nil {
 		return err
 	}
-	return s.mutateTarget(caller, kind, targetID, 0, "assignment.decline", "CAP-CMD-102", rationale,
-		func(inc *CommandIncidentRecord) error {
+	return s.mutateTarget(ctx, caller, kind, targetID, 0, "assignment.decline", "CAP-CMD-102", rationale,
+		func(inc *CommandIncidentRecord, _ time.Time) error {
 			if !hasPendingProposalFor(inc.Proposals, proposalID, caller.ActorRef) {
 				return ErrCommandNotFound
 			}
 			markProposalStatus(inc.Proposals, proposalID, "declined")
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, _ time.Time) error {
 			if !hasPendingProposalFor(tsk.Proposals, proposalID, caller.ActorRef) {
 				return ErrCommandNotFound
 			}
@@ -1300,10 +1319,9 @@ func (s *AssignmentService) ReleaseAssignment(ctx context.Context, caller Comman
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-102", "assignment.release", targetID); err != nil {
 		return 0, err
 	}
-	now := s.now()
 	var newRev uint64
-	err := s.mutateTarget(caller, kind, targetID, expectedRev, "assignment.release", "CAP-CMD-102", rationale,
-		func(inc *CommandIncidentRecord) error {
+	err := s.mutateTarget(ctx, caller, kind, targetID, expectedRev, "assignment.release", "CAP-CMD-102", rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
 			if inc.OwnerRef == "" {
 				return ErrCommandConflict
 			}
@@ -1315,7 +1333,7 @@ func (s *AssignmentService) ReleaseAssignment(ctx context.Context, caller Comman
 			newRev = inc.Revision + 1
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, now time.Time) error {
 			if tsk.OwnerRef == "" {
 				return ErrCommandConflict
 			}
@@ -1380,15 +1398,19 @@ func markProposalStatus(props []AssignmentProposal, proposalID, status string) {
 }
 
 func (s *AssignmentService) mutateTarget(
+	ctx context.Context,
 	caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64,
 	action, capID, rationale string,
-	onIncident func(*CommandIncidentRecord) error,
-	onTask func(*CommandTaskRecord) error,
+	onIncident func(*CommandIncidentRecord, time.Time) error,
+	onTask func(*CommandTaskRecord, time.Time) error,
 ) error {
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, targetID}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	if kind == Incident {
 		orig, ok := s.store.incidents[k]
 		if !ok {
@@ -1401,7 +1423,7 @@ func (s *AssignmentService) mutateTarget(
 			return ErrCommandConflict
 		}
 		upd := cloneIncidentRecord(orig)
-		if err := onIncident(&upd); err != nil {
+		if err := onIncident(&upd, now); err != nil {
 			return err
 		}
 		upd.Revision++
@@ -1429,7 +1451,7 @@ func (s *AssignmentService) mutateTarget(
 		return ErrCommandConflict
 	}
 	upd := cloneTaskRecord(orig)
-	if err := onTask(&upd); err != nil {
+	if err := onTask(&upd, now); err != nil {
 		return err
 	}
 	upd.Revision++
@@ -1504,8 +1526,11 @@ func (s *OwnershipService) RegisterCanonicalOwnership(ctx context.Context, calle
 		GovernApproverRef: req.GovernApproverRef,
 		UpdatedAt:         now,
 	}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CanonicalOwnershipRecord{}, err
+	}
+	defer unlock()
 	if req.Kind == Incident {
 		if _, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.ObjectID}]; !ok {
 			return CanonicalOwnershipRecord{}, ErrCommandNotFound
@@ -1557,10 +1582,9 @@ func (s *OwnershipService) UpdateOperationalOwnership(ctx context.Context, calle
 		return 0, err
 	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	now := s.now()
 	var newRev uint64
-	err := asgn.mutateTarget(caller, req.Kind, req.ObjectID, req.ExpectedRevision, "ownership.update-operational", "CAP-CMD-103", req.Rationale,
-		func(inc *CommandIncidentRecord) error {
+	err := asgn.mutateTarget(ctx, caller, req.Kind, req.ObjectID, req.ExpectedRevision, "ownership.update-operational", "CAP-CMD-103", req.Rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
 			if inc.OwnerRef != req.OperationalOwner || inc.TeamRef != req.TeamRef {
 				_ = closeAndAppendOwnershipPeriod(&inc.OwnershipHistory, req.OperationalOwner, req.TeamRef, caller.ActorRef, strings.TrimSpace(req.Provenance), req.Rationale, now)
 			}
@@ -1571,7 +1595,7 @@ func (s *OwnershipService) UpdateOperationalOwnership(ctx context.Context, calle
 			newRev = inc.Revision + 1
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, now time.Time) error {
 			if tsk.OwnerRef != req.OperationalOwner || tsk.TeamRef != req.TeamRef {
 				_ = closeAndAppendOwnershipPeriod(&tsk.OwnershipHistory, req.OperationalOwner, req.TeamRef, caller.ActorRef, strings.TrimSpace(req.Provenance), req.Rationale, now)
 			}
@@ -1634,11 +1658,10 @@ func (s *PriorityService) UpdateCommandFactors(ctx context.Context, caller Comma
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-104", "factors.update-command", req.ObjectID); err != nil {
 		return AuthorizedFactors{}, err
 	}
-	now := s.now()
-	ts := now.UTC().Format(time.RFC3339Nano)
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
 	var updated AuthorizedFactors
-	apply := func(f *AuthorizedFactors) {
+	apply := func(f *AuthorizedFactors, now time.Time) {
+		ts := now.UTC().Format(time.RFC3339Nano)
 		if req.Priority != "" {
 			f.Priority = &Dimension{Value: req.Priority, Source: "command:" + caller.ActorRef, ObservedAt: ts}
 		}
@@ -1650,13 +1673,13 @@ func (s *PriorityService) UpdateCommandFactors(ctx context.Context, caller Comma
 		}
 		updated = cloneAuthorizedFactors(*f)
 	}
-	err := asgn.mutateTarget(caller, req.Kind, req.ObjectID, req.ExpectedRevision, "factors.update-command", "CAP-CMD-104", req.Rationale,
-		func(inc *CommandIncidentRecord) error {
-			apply(&inc.Factors)
+	err := asgn.mutateTarget(ctx, caller, req.Kind, req.ObjectID, req.ExpectedRevision, "factors.update-command", "CAP-CMD-104", req.Rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
+			apply(&inc.Factors, now)
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
-			apply(&tsk.Factors)
+		func(tsk *CommandTaskRecord, now time.Time) error {
+			apply(&tsk.Factors, now)
 			if req.Priority != "" {
 				tsk.Priority = req.Priority
 			}
@@ -1680,14 +1703,14 @@ func (s *PriorityService) RecordDivergenceExplanation(ctx context.Context, calle
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-104", "factors.explain-divergence", incidentID); err != nil {
 		return FactorDivergenceNote{}, err
 	}
-	now := s.now()
 	note := FactorDivergenceNote{
 		NoteID: newCommandID("div"), Dimensions: append([]string(nil), dims...),
-		Explanation: strings.TrimSpace(explanation), AuthorRef: caller.ActorRef, RecordedAt: now,
+		Explanation: strings.TrimSpace(explanation), AuthorRef: caller.ActorRef,
 	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	err := asgn.mutateTarget(caller, Incident, incidentID, 0, "factors.explain-divergence", "CAP-CMD-104", explanation,
-		func(inc *CommandIncidentRecord) error {
+	err := asgn.mutateTarget(ctx, caller, Incident, incidentID, 0, "factors.explain-divergence", "CAP-CMD-104", explanation,
+		func(inc *CommandIncidentRecord, now time.Time) error {
+			note.RecordedAt = now
 			inc.DivergenceNotes = append(inc.DivergenceNotes, note)
 			return nil
 		}, nil)
@@ -1709,11 +1732,12 @@ func (s *PriorityService) SubmitFactorSuggestion(ctx context.Context, caller Com
 	sug := FactorSuggestion{
 		SuggestionID: newCommandID("fsug"), Dimension: dimension, Value: value,
 		ProposedBy: caller.ActorRef, AIProposed: aiProposed, Rationale: strings.TrimSpace(rationale),
-		AutoApplied: false, CreatedAt: s.now(),
+		AutoApplied: false,
 	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	err := asgn.mutateTarget(caller, Incident, incidentID, 0, "factors.suggest", "CAP-CMD-104", rationale,
-		func(inc *CommandIncidentRecord) error {
+	err := asgn.mutateTarget(ctx, caller, Incident, incidentID, 0, "factors.suggest", "CAP-CMD-104", rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
+			sug.CreatedAt = now
 			inc.FactorSuggestions = append(inc.FactorSuggestions, sug)
 			return nil
 		}, nil)
@@ -1732,8 +1756,8 @@ func (s *PriorityService) ContestSourceFactor(ctx context.Context, caller Comman
 	}
 	var out SourceFactorContest
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	err := asgn.mutateTarget(caller, Incident, incidentID, 0, "factors.contest-source", "CAP-CMD-104", rationale,
-		func(inc *CommandIncidentRecord) error {
+	err := asgn.mutateTarget(ctx, caller, Incident, incidentID, 0, "factors.contest-source", "CAP-CMD-104", rationale,
+		func(inc *CommandIncidentRecord, now time.Time) error {
 			claimed := "unknown"
 			if dimension == "severity" && inc.Factors.Severity != nil {
 				claimed = inc.Factors.Severity.Value
@@ -1743,7 +1767,7 @@ func (s *PriorityService) ContestSourceFactor(ctx context.Context, caller Comman
 			out = SourceFactorContest{
 				ContestID: newCommandID("fcont"), Dimension: dimension, ClaimedValue: claimed,
 				TargetSource: targetSource, Rationale: strings.TrimSpace(rationale),
-				AuthorRef: caller.ActorRef, SourceMutated: false, SubmittedAt: s.now(),
+				AuthorRef: caller.ActorRef, SourceMutated: false, SubmittedAt: now,
 			}
 			inc.SourceContests = append(inc.SourceContests, out)
 			return nil
@@ -1821,10 +1845,13 @@ func (s *SLAService) RegisterPolicy(ctx context.Context, caller CommandCallerCon
 	}
 	pol.TenantRef = caller.TenantRef
 	pol.EnvironmentRef = caller.EnvironmentRef
-	pol.CreatedAt = s.now()
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, pol.PolicyID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return SLAPolicyRecord{}, err
+	}
+	defer unlock()
+	pol.CreatedAt = s.now()
 	prev, had := s.store.slaPolicies[k]
 	s.store.slaPolicies[k] = pol
 	if err := s.store.persistLocked(); err != nil {
@@ -1846,8 +1873,8 @@ func (s *SLAService) AttachPolicy(ctx context.Context, caller CommandCallerConte
 		return err
 	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	return asgn.mutateTarget(caller, kind, targetID, 0, "sla.attach-policy", "CAP-CMD-105", rationale,
-		func(inc *CommandIncidentRecord) error {
+	return asgn.mutateTarget(ctx, caller, kind, targetID, 0, "sla.attach-policy", "CAP-CMD-105", rationale,
+		func(inc *CommandIncidentRecord, _ time.Time) error {
 			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, policyID}]
 			if !ok {
 				return ErrCommandNotFound
@@ -1858,7 +1885,7 @@ func (s *SLAService) AttachPolicy(ctx context.Context, caller CommandCallerConte
 			inc.SLAPolicyID = policyID
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, _ time.Time) error {
 			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, policyID}]
 			if !ok {
 				return ErrCommandNotFound
@@ -1890,10 +1917,13 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.create-breach-followup", targetID); err != nil {
 		return SLABreachFollowUpResult{}, err
 	}
-	now := s.now()
 	tk := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, targetID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return SLABreachFollowUpResult{}, err
+	}
+	defer unlock()
+	now := s.now()
 	var policyID, preservedOwner string
 	var createdAt time.Time
 	var pauses []SLAPauseInterval
@@ -2024,11 +2054,10 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.pause", targetID); err != nil {
 		return nil, err
 	}
-	now := s.now()
 	var evaluated *AuthorizedSLA
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	err := asgn.mutateTarget(caller, kind, targetID, 0, "sla.pause", "CAP-CMD-105", reason,
-		func(inc *CommandIncidentRecord) error {
+	err := asgn.mutateTarget(ctx, caller, kind, targetID, 0, "sla.pause", "CAP-CMD-105", reason,
+		func(inc *CommandIncidentRecord, now time.Time) error {
 			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, inc.SLAPolicyID}]
 			if !ok || !pol.Applicable || !pol.PauseAllowed {
 				return fmt.Errorf("%w: SLA policy does not allow pause", ErrCommandInvariant)
@@ -2042,7 +2071,7 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 			evaluated = evaluateSLADeterministic(pol, inc.CreatedAt, inc.SLAPauses, now)
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, now time.Time) error {
 			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, tsk.SLAPolicyID}]
 			if !ok || !pol.Applicable || !pol.PauseAllowed {
 				return fmt.Errorf("%w: SLA policy does not allow pause", ErrCommandInvariant)
@@ -2072,11 +2101,10 @@ func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext,
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.resume", targetID); err != nil {
 		return nil, err
 	}
-	now := s.now()
 	var evaluated *AuthorizedSLA
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	err := asgn.mutateTarget(caller, kind, targetID, 0, "sla.resume", "CAP-CMD-105", reason,
-		func(inc *CommandIncidentRecord) error {
+	err := asgn.mutateTarget(ctx, caller, kind, targetID, 0, "sla.resume", "CAP-CMD-105", reason,
+		func(inc *CommandIncidentRecord, now time.Time) error {
 			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, inc.SLAPolicyID}]
 			if !ok {
 				return ErrCommandNotFound
@@ -2090,7 +2118,7 @@ func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext,
 			evaluated = evaluateSLADeterministic(pol, inc.CreatedAt, inc.SLAPauses, now)
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, now time.Time) error {
 			pol, ok := s.store.slaPolicies[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, tsk.SLAPolicyID}]
 			if !ok {
 				return ErrCommandNotFound

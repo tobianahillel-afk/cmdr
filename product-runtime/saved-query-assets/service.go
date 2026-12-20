@@ -782,6 +782,10 @@ func (s *InMemorySavedQueryAssetStore) AppendExecutionLink(ctx context.Context, 
 	if _, exists := s.latest[k]; !exists {
 		return ErrAssetStoreNotFound
 	}
+	// INV-C10 (Lot 3 P2-2): Match reloadLocked invariant on write — never persist an execution link referencing an unknown version.
+	if _, verExists := s.versions[assetVerKey{tenantRef: tenantRef, assetID: assetID, queryVersion: link.QueryVersion}]; !verExists {
+		return fmt.Errorf("%w: execution link references unknown query version %s", ErrAssetStoreInvalid, link.QueryVersion)
+	}
 	prev := append([]ExecutionRunLink(nil), s.runs[k]...)
 	s.runs[k] = append(s.runs[k], link)
 	if s.onCommit != nil {
@@ -809,9 +813,12 @@ func (s *InMemorySavedQueryAssetStore) ListExecutionLinks(ctx context.Context, t
 	return append([]ExecutionRunLink(nil), s.runs[assetKey{tenantRef: tenantRef, assetID: assetID}]...), nil
 }
 
-// FileSavedQueryAssetStore persists SavedQueryAssetStore durably via atomic rename.
+// FileSavedQueryAssetStore persists SavedQueryAssetStore durably with cross-instance
+// file locking (Option A: reload-before-read, reload-before-write, 0600 + dir fsync) and
+// full INV-C10 orphan-version, supersession-graph, and execution-link integrity validation.
 type FileSavedQueryAssetStore struct {
 	*InMemorySavedQueryAssetStore
+	fileMu   sync.Mutex
 	path     string
 	maxBytes int
 }
@@ -823,6 +830,13 @@ type savedAssetSnapshot struct {
 	Runs          []persistedAssetRuns     `json:"runs,omitempty"`
 }
 
+func (s *FileSavedQueryAssetStore) snapshotLimit() int {
+	if s != nil && s.maxBytes > 0 {
+		return s.maxBytes
+	}
+	return maxAssetSnapshotBytes
+}
+
 func NewFileSavedQueryAssetStore(path string) (*FileSavedQueryAssetStore, error) {
 	clean := filepath.Clean(strings.TrimSpace(path))
 	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
@@ -831,116 +845,284 @@ func NewFileSavedQueryAssetStore(path string) (*FileSavedQueryAssetStore, error)
 	mem := NewInMemorySavedQueryAssetStore()
 	store := &FileSavedQueryAssetStore{InMemorySavedQueryAssetStore: mem, path: clean}
 	mem.onCommit = store.writeSnapshotAtomic
+	unlock, err := acquireSavedQueryFileLock(context.Background(), clean)
+	if err != nil {
+		return nil, fmt.Errorf("%w: acquire lock: %v", ErrAssetStoreInvalid, err)
+	}
+	defer unlock()
+	if err := store.reloadLocked(); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
 
-	info, err := os.Lstat(clean)
+func (s *FileSavedQueryAssetStore) reloadLocked() error {
+	limit := s.snapshotLimit()
+	info, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return store, nil
+			s.InMemorySavedQueryAssetStore.mu.Lock()
+			s.InMemorySavedQueryAssetStore.latest = make(map[assetKey]*SavedQueryAssetRecord)
+			s.InMemorySavedQueryAssetStore.versions = make(map[assetVerKey]*SavedQueryAssetRecord)
+			s.InMemorySavedQueryAssetStore.runs = make(map[assetKey][]ExecutionRunLink)
+			s.InMemorySavedQueryAssetStore.mu.Unlock()
+			return nil
 		}
-		return nil, fmt.Errorf("%w: stat snapshot: %v", ErrAssetStoreInvalid, err)
+		return fmt.Errorf("%w: stat snapshot: %v", ErrAssetStoreInvalid, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: snapshot must be regular file", ErrAssetStoreInvalid)
+		return fmt.Errorf("%w: snapshot must be regular file", ErrAssetStoreInvalid)
 	}
-	f, err := os.Open(clean) // #nosec G304 -- validated absolute regular file path.
+	f, err := os.Open(s.path) // #nosec G304 -- validated absolute regular file path.
 	if err != nil {
-		return nil, fmt.Errorf("%w: open snapshot: %v", ErrAssetStoreInvalid, err)
+		return fmt.Errorf("%w: open snapshot: %v", ErrAssetStoreInvalid, err)
 	}
 	defer f.Close()
 	fInfo, err := f.Stat()
 	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
-		return nil, fmt.Errorf("%w: snapshot identity mismatch", ErrAssetStoreInvalid)
+		return fmt.Errorf("%w: snapshot identity mismatch", ErrAssetStoreInvalid)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxAssetSnapshotBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: read snapshot: %v", ErrAssetStoreInvalid, err)
+		return fmt.Errorf("%w: read snapshot: %v", ErrAssetStoreInvalid, err)
 	}
-	if len(raw) > maxAssetSnapshotBytes {
-		return nil, fmt.Errorf("%w: snapshot exceeds limit", ErrAssetStoreInvalid)
+	if len(raw) > limit {
+		return fmt.Errorf("%w: snapshot exceeds limit", ErrAssetStoreInvalid)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: empty or truncated snapshot", ErrAssetStoreInvalid)
+		return fmt.Errorf("%w: empty or truncated snapshot", ErrAssetStoreInvalid)
 	}
 	var snap savedAssetSnapshot
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode snapshot: %v", ErrAssetStoreInvalid, err)
+		return fmt.Errorf("%w: decode snapshot: %v", ErrAssetStoreInvalid, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing snapshot data", ErrAssetStoreInvalid)
+		return fmt.Errorf("%w: trailing snapshot data", ErrAssetStoreInvalid)
 	}
 	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrAssetStoreInvalid, snap.SchemaVersion)
+		return fmt.Errorf("%w: unsupported schema version %d", ErrAssetStoreInvalid, snap.SchemaVersion)
 	}
+	loadedLatest := make(map[assetKey]*SavedQueryAssetRecord, len(snap.Assets))
+	loadedVersions := make(map[assetVerKey]*SavedQueryAssetRecord, len(snap.Versions)+len(snap.Assets))
+	loadedRuns := make(map[assetKey][]ExecutionRunLink, len(snap.Runs))
 	seenQueries := make(map[string]bool, len(snap.Assets))
 	for _, a := range snap.Assets {
 		if err := validateAssetRecord(a); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted asset: %v", ErrAssetStoreInvalid, err)
+			return fmt.Errorf("%w: invalid persisted asset: %v", ErrAssetStoreInvalid, err)
+		}
+		if a.UpdatedAt.Before(a.CreatedAt) {
+			return fmt.Errorf("%w: persisted asset updated_at precedes created_at", ErrAssetStoreInvalid)
 		}
 		k := assetKey{tenantRef: a.TenantRef, assetID: a.AssetID}
-		if _, dup := mem.latest[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate persisted asset %s", ErrAssetStoreInvalid, a.AssetID)
+		if _, dup := loadedLatest[k]; dup {
+			return fmt.Errorf("%w: duplicate persisted asset %s", ErrAssetStoreInvalid, a.AssetID)
 		}
 		qKey := a.TenantRef + "\x00" + a.QueryRef
 		if seenQueries[qKey] {
-			return nil, fmt.Errorf("%w: duplicate persisted query_ref %s", ErrAssetStoreInvalid, a.QueryRef)
+			return fmt.Errorf("%w: duplicate persisted query_ref %s", ErrAssetStoreInvalid, a.QueryRef)
 		}
 		seenQueries[qKey] = true
-		mem.latest[k] = a.Clone()
+		loadedLatest[k] = a.Clone()
 		vk := assetVerKey{tenantRef: a.TenantRef, assetID: a.AssetID, queryVersion: a.QueryVersion}
-		mem.versions[vk] = a.Clone()
+		loadedVersions[vk] = a.Clone()
 	}
 	seenVers := make(map[assetVerKey]bool, len(snap.Versions))
 	for _, v := range snap.Versions {
 		if err := validateAssetRecord(v); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted asset version: %v", ErrAssetStoreInvalid, err)
+			return fmt.Errorf("%w: invalid persisted asset version: %v", ErrAssetStoreInvalid, err)
+		}
+		// INV-C10: Reject orphan historical versions with no parent asset or mismatched environment!
+		parent, hasParent := loadedLatest[assetKey{tenantRef: v.TenantRef, assetID: v.AssetID}]
+		if !hasParent {
+			return fmt.Errorf("%w: orphan persisted asset version %s@%s without parent asset", ErrAssetStoreInvalid, v.AssetID, v.QueryVersion)
+		}
+		if parent.EnvironmentRef != v.EnvironmentRef || parent.QueryRef != v.QueryRef {
+			return fmt.Errorf("%w: persisted asset version %s@%s metadata disagrees with parent", ErrAssetStoreInvalid, v.AssetID, v.QueryVersion)
 		}
 		vk := assetVerKey{tenantRef: v.TenantRef, assetID: v.AssetID, queryVersion: v.QueryVersion}
 		if seenVers[vk] {
-			return nil, fmt.Errorf("%w: duplicate persisted asset version %s@%s", ErrAssetStoreInvalid, v.AssetID, v.QueryVersion)
+			return fmt.Errorf("%w: duplicate persisted asset version %s@%s", ErrAssetStoreInvalid, v.AssetID, v.QueryVersion)
 		}
 		seenVers[vk] = true
-		if existing, exists := mem.versions[vk]; exists && !reflect.DeepEqual(existing, v) {
-			return nil, fmt.Errorf("%w: conflicting latest and version record for %s@%s", ErrAssetStoreInvalid, v.AssetID, v.QueryVersion)
+		if existing, exists := loadedVersions[vk]; exists && !reflect.DeepEqual(existing, v) {
+			return fmt.Errorf("%w: conflicting latest and version record for %s@%s", ErrAssetStoreInvalid, v.AssetID, v.QueryVersion)
 		}
-		mem.versions[vk] = v.Clone()
+		loadedVersions[vk] = v.Clone()
+	}
+	// INV-C10: Validate supersession graph integrity (existence, reciprocity, acyclicity, same environment).
+	for ak, a := range loadedLatest {
+		if a.SupersededByAssetRef != "" {
+			if a.SupersededByAssetRef == a.AssetID {
+				return fmt.Errorf("%w: self-superseding asset %s", ErrAssetStoreInvalid, a.AssetID)
+			}
+			newer, ok := loadedLatest[assetKey{tenantRef: ak.tenantRef, assetID: a.SupersededByAssetRef}]
+			if !ok || newer.EnvironmentRef != a.EnvironmentRef || newer.SupersedesAssetRef != a.AssetID {
+				return fmt.Errorf("%w: broken supersession link %s -> %s", ErrAssetStoreInvalid, a.AssetID, a.SupersededByAssetRef)
+			}
+		}
+		if a.SupersedesAssetRef != "" {
+			if a.SupersedesAssetRef == a.AssetID {
+				return fmt.Errorf("%w: self-superseding asset %s", ErrAssetStoreInvalid, a.AssetID)
+			}
+			older, ok := loadedLatest[assetKey{tenantRef: ak.tenantRef, assetID: a.SupersedesAssetRef}]
+			if !ok || older.EnvironmentRef != a.EnvironmentRef || older.SupersededByAssetRef != a.AssetID {
+				return fmt.Errorf("%w: broken reverse supersession link %s <- %s", ErrAssetStoreInvalid, a.AssetID, a.SupersedesAssetRef)
+			}
+		}
+		visited := map[string]bool{a.AssetID: true}
+		for cur := a.SupersededByAssetRef; cur != ""; {
+			if visited[cur] {
+				return fmt.Errorf("%w: cyclic supersession chain involving %s", ErrAssetStoreInvalid, a.AssetID)
+			}
+			visited[cur] = true
+			node := loadedLatest[assetKey{tenantRef: ak.tenantRef, assetID: cur}]
+			if node == nil {
+				break
+			}
+			cur = node.SupersededByAssetRef
+		}
 	}
 	seenRuns := make(map[assetKey]bool, len(snap.Runs))
 	for _, pr := range snap.Runs {
 		if !validScopeRef(pr.TenantRef) || isWildcardScope(pr.TenantRef) ||
 			!validScopeRef(pr.AssetID) || isWildcardScope(pr.AssetID) {
-			return nil, fmt.Errorf("%w: invalid persisted run scope", ErrAssetStoreInvalid)
+			return fmt.Errorf("%w: invalid persisted run scope", ErrAssetStoreInvalid)
 		}
 		ak := assetKey{tenantRef: pr.TenantRef, assetID: pr.AssetID}
 		if seenRuns[ak] {
-			return nil, fmt.Errorf("%w: duplicate persisted run bucket", ErrAssetStoreInvalid)
+			return fmt.Errorf("%w: duplicate persisted run bucket", ErrAssetStoreInvalid)
 		}
-		if _, exists := mem.latest[ak]; !exists {
-			return nil, fmt.Errorf("%w: persisted run bucket references unknown asset", ErrAssetStoreInvalid)
+		if _, exists := loadedLatest[ak]; !exists {
+			return fmt.Errorf("%w: persisted run bucket references unknown asset", ErrAssetStoreInvalid)
 		}
 		for _, link := range pr.Links {
 			if err := validateExecutionRunLink(link); err != nil {
-				return nil, fmt.Errorf("%w: invalid persisted execution link", ErrAssetStoreInvalid)
+				return fmt.Errorf("%w: invalid persisted execution link", ErrAssetStoreInvalid)
+			}
+			if _, verExists := loadedVersions[assetVerKey{tenantRef: pr.TenantRef, assetID: pr.AssetID, queryVersion: link.QueryVersion}]; !verExists {
+				return fmt.Errorf("%w: persisted execution link references unknown query version %s", ErrAssetStoreInvalid, link.QueryVersion)
 			}
 		}
 		seenRuns[ak] = true
-		mem.runs[ak] = append([]ExecutionRunLink(nil), pr.Links...)
+		loadedRuns[ak] = append([]ExecutionRunLink(nil), pr.Links...)
 	}
-	return store, nil
+	s.InMemorySavedQueryAssetStore.mu.Lock()
+	s.InMemorySavedQueryAssetStore.latest = loadedLatest
+	s.InMemorySavedQueryAssetStore.versions = loadedVersions
+	s.InMemorySavedQueryAssetStore.runs = loadedRuns
+	s.InMemorySavedQueryAssetStore.mu.Unlock()
+	return nil
+}
+
+func (s *FileSavedQueryAssetStore) withFileLock(ctx context.Context, fn func() error) error {
+	if s == nil || s.InMemorySavedQueryAssetStore == nil {
+		return ErrAssetStoreInvalid
+	}
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	unlock, err := acquireSavedQueryFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (s *FileSavedQueryAssetStore) Create(ctx context.Context, rec *SavedQueryAssetRecord) error {
+	return s.withFileLock(ctx, func() error { return s.InMemorySavedQueryAssetStore.Create(ctx, rec) })
+}
+
+func (s *FileSavedQueryAssetStore) Get(ctx context.Context, tenantRef, assetID string) (*SavedQueryAssetRecord, error) {
+	var out *SavedQueryAssetRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySavedQueryAssetStore.Get(ctx, tenantRef, assetID)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileSavedQueryAssetStore) GetVersion(ctx context.Context, tenantRef, assetID, queryVersion string) (*SavedQueryAssetRecord, error) {
+	var out *SavedQueryAssetRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySavedQueryAssetStore.GetVersion(ctx, tenantRef, assetID, queryVersion)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileSavedQueryAssetStore) List(ctx context.Context, tenantRef string) ([]*SavedQueryAssetRecord, error) {
+	var out []*SavedQueryAssetRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySavedQueryAssetStore.List(ctx, tenantRef)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileSavedQueryAssetStore) ListVersions(ctx context.Context, tenantRef, assetID string) ([]*SavedQueryAssetRecord, error) {
+	var out []*SavedQueryAssetRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySavedQueryAssetStore.ListVersions(ctx, tenantRef, assetID)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileSavedQueryAssetStore) CompareAndSwap(ctx context.Context, expectedRevision uint64, rec *SavedQueryAssetRecord) error {
+	return s.withFileLock(ctx, func() error { return s.InMemorySavedQueryAssetStore.CompareAndSwap(ctx, expectedRevision, rec) })
+}
+
+func (s *FileSavedQueryAssetStore) RegisterNewVersion(ctx context.Context, expectedRevision uint64, rec *SavedQueryAssetRecord) error {
+	return s.withFileLock(ctx, func() error { return s.InMemorySavedQueryAssetStore.RegisterNewVersion(ctx, expectedRevision, rec) })
+}
+
+func (s *FileSavedQueryAssetStore) RecordSupersessionAtomic(ctx context.Context, tenantRef, olderID, newerID string, mutate func(older, newer *SavedQueryAssetRecord) error) (*SavedQueryAssetRecord, *SavedQueryAssetRecord, error) {
+	var o, n *SavedQueryAssetRecord
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		o, n, e = s.InMemorySavedQueryAssetStore.RecordSupersessionAtomic(ctx, tenantRef, olderID, newerID, mutate)
+		return e
+	})
+	return o, n, err
+}
+
+func (s *FileSavedQueryAssetStore) AppendExecutionLink(ctx context.Context, tenantRef, assetID string, link ExecutionRunLink) error {
+	return s.withFileLock(ctx, func() error { return s.InMemorySavedQueryAssetStore.AppendExecutionLink(ctx, tenantRef, assetID, link) })
+}
+
+func (s *FileSavedQueryAssetStore) ListExecutionLinks(ctx context.Context, tenantRef, assetID string) ([]ExecutionRunLink, error) {
+	var out []ExecutionRunLink
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySavedQueryAssetStore.ListExecutionLinks(ctx, tenantRef, assetID)
+		return e
+	})
+	return out, err
 }
 
 func (s *FileSavedQueryAssetStore) writeSnapshotAtomic(assets, versions []*SavedQueryAssetRecord, runs []persistedAssetRuns) error {
 	if info, err := os.Lstat(s.path); err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("snapshot target is not regular file")
+		return fmt.Errorf("%w: snapshot target is not regular file", ErrAssetStoreInvalid)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	limit := maxAssetSnapshotBytes
-	if s.maxBytes > 0 {
-		limit = s.maxBytes
-	}
+	limit := s.snapshotLimit()
 	raw, err := json.MarshalIndent(savedAssetSnapshot{
 		SchemaVersion: 1,
 		Assets:        assets,
@@ -952,7 +1134,7 @@ func (s *FileSavedQueryAssetStore) writeSnapshotAtomic(assets, versions []*Saved
 	}
 	payload := append(raw, '\n')
 	if len(payload) > limit {
-		return fmt.Errorf("serialized snapshot exceeds %d bytes", limit)
+		return fmt.Errorf("%w: serialized snapshot exceeds %d bytes", ErrAssetStoreInvalid, limit)
 	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -964,6 +1146,11 @@ func (s *FileSavedQueryAssetStore) writeSnapshotAtomic(assets, versions []*Saved
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -982,7 +1169,7 @@ func (s *FileSavedQueryAssetStore) writeSnapshotAtomic(assets, versions []*Saved
 		cleanup()
 		return err
 	}
-	return nil
+	return syncSavedQueryDir(dir)
 }
 
 // -------------------------------------------------------------------------

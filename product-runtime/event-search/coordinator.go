@@ -405,9 +405,11 @@ func sortJobsDeterministic(jobs []SearchJob) {
 }
 
 // FileSearchJobStore persists authoritative SearchJob snapshots durably to a local JSON
-// file via atomic temp-file sync + rename so jobs survive restarts (AUDIT-I).
+// file with cross-instance file locking (Option A: reload-before-read, reload-before-write,
+// atomic 0600 temp-file sync + rename + parent-dir fsync).
 type FileSearchJobStore struct {
 	*InMemorySearchJobStore
+	fileMu   sync.Mutex
 	path     string
 	maxBytes int
 }
@@ -424,8 +426,8 @@ type searchJobSnapshot struct {
 	Jobs          []SearchJob `json:"jobs"`
 }
 
-// NewFileSearchJobStore opens or initializes a durable JSON-backed SearchJobStore at an
-// absolute file path, validating every persisted record on load.
+// NewFileSearchJobStore opens or initializes a multi-instance durable JSON-backed SearchJobStore
+// at an absolute file path, validating every persisted record on load.
 func NewFileSearchJobStore(path string) (*FileSearchJobStore, error) {
 	clean := filepath.Clean(strings.TrimSpace(path))
 	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
@@ -437,66 +439,161 @@ func NewFileSearchJobStore(path string) (*FileSearchJobStore, error) {
 		path:                   clean,
 	}
 	mem.onCommit = store.writeSnapshotAtomic
+	if _, statErr := os.Lstat(filepath.Dir(clean)); statErr == nil {
+		unlock, err := acquireEventSearchFileLock(context.Background(), clean)
+		if err != nil {
+			return nil, fmt.Errorf("%w: acquire lock: %v", ErrInvalidStore, err)
+		}
+		defer unlock()
+		if err := store.reloadLocked(); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: stat snapshot dir: %v", ErrInvalidStore, statErr)
+	}
+	return store, nil
+}
 
-	info, err := os.Lstat(clean)
+func (s *FileSearchJobStore) reloadLocked() error {
+	limit := s.snapshotLimit()
+	info, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return store, nil
+			s.InMemorySearchJobStore.mu.Lock()
+			s.InMemorySearchJobStore.jobs = make(map[jobStoreKey]SearchJob)
+			s.InMemorySearchJobStore.mu.Unlock()
+			return nil
 		}
-		return nil, fmt.Errorf("%w: stat snapshot: %v", ErrInvalidStore, err)
+		return fmt.Errorf("%w: stat snapshot: %v", ErrInvalidStore, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: snapshot path must be a regular file", ErrInvalidStore)
+		return fmt.Errorf("%w: snapshot path must be a regular file", ErrInvalidStore)
 	}
-	if info.Size() > maxSnapshotBytes {
-		return nil, fmt.Errorf("%w: snapshot exceeds maximum size", ErrInvalidStore)
+	if info.Size() > int64(limit) {
+		return fmt.Errorf("%w: snapshot exceeds maximum size", ErrInvalidStore)
 	}
-	f, err := os.Open(clean) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
+	f, err := os.Open(s.path) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
 	if err != nil {
-		return nil, fmt.Errorf("%w: open snapshot: %v", ErrInvalidStore, err)
+		return fmt.Errorf("%w: open snapshot: %v", ErrInvalidStore, err)
 	}
 	defer f.Close()
 	fInfo, err := f.Stat()
 	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
-		return nil, fmt.Errorf("%w: snapshot file identity mismatch", ErrInvalidStore)
+		return fmt.Errorf("%w: snapshot file identity mismatch", ErrInvalidStore)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxSnapshotBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: read snapshot: %v", ErrInvalidStore, err)
+		return fmt.Errorf("%w: read snapshot: %v", ErrInvalidStore, err)
 	}
-	if len(raw) > maxSnapshotBytes {
-		return nil, fmt.Errorf("%w: snapshot exceeds maximum size", ErrInvalidStore)
+	if len(raw) > limit {
+		return fmt.Errorf("%w: snapshot exceeds maximum size", ErrInvalidStore)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return store, nil
+		s.InMemorySearchJobStore.mu.Lock()
+		s.InMemorySearchJobStore.jobs = make(map[jobStoreKey]SearchJob)
+		s.InMemorySearchJobStore.mu.Unlock()
+		return nil
 	}
 	var snap searchJobSnapshot
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode snapshot: %v", ErrInvalidStore, err)
+		return fmt.Errorf("%w: decode snapshot: %v", ErrInvalidStore, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing snapshot data", ErrInvalidStore)
+		return fmt.Errorf("%w: trailing snapshot data", ErrInvalidStore)
 	}
 	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrInvalidStore, snap.SchemaVersion)
+		return fmt.Errorf("%w: unsupported schema version %d", ErrInvalidStore, snap.SchemaVersion)
 	}
+	loaded := make(map[jobStoreKey]SearchJob, len(snap.Jobs))
 	for _, job := range snap.Jobs {
 		if err := validateJobIdentity(job); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted job: %v", ErrInvalidStore, err)
+			return fmt.Errorf("%w: invalid persisted job: %v", ErrInvalidStore, err)
 		}
 		if err := validateJobStateInvariants(job); err != nil {
-			return nil, fmt.Errorf("%w: invalid persisted job invariants: %v", ErrInvalidStore, err)
+			return fmt.Errorf("%w: invalid persisted job invariants: %v", ErrInvalidStore, err)
 		}
 		key := jobStoreKey{tenantRef: job.Provenance.TenantRef, jobID: job.ID}
-		if _, dup := mem.jobs[key]; dup {
-			return nil, fmt.Errorf("%w: duplicate persisted job %s", ErrInvalidStore, job.ID)
+		if _, dup := loaded[key]; dup {
+			return fmt.Errorf("%w: duplicate persisted job %s", ErrInvalidStore, job.ID)
 		}
-		mem.jobs[key] = cloneJob(job)
+		loaded[key] = cloneJob(job)
 	}
-	return store, nil
+	s.InMemorySearchJobStore.mu.Lock()
+	s.InMemorySearchJobStore.jobs = loaded
+	s.InMemorySearchJobStore.mu.Unlock()
+	return nil
+}
+
+func (s *FileSearchJobStore) withFileLock(ctx context.Context, fn func() error) error {
+	if s == nil || s.InMemorySearchJobStore == nil {
+		return ErrInvalidStore
+	}
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	unlock, err := acquireEventSearchFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (s *FileSearchJobStore) Create(ctx context.Context, job SearchJob) error {
+	return s.withFileLock(ctx, func() error {
+		return s.InMemorySearchJobStore.Create(ctx, job)
+	})
+}
+
+func (s *FileSearchJobStore) Get(ctx context.Context, tenantRef, jobID string) (SearchJob, error) {
+	var out SearchJob
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySearchJobStore.Get(ctx, tenantRef, jobID)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileSearchJobStore) CompareAndSwap(ctx context.Context, expectedVersion uint64, job SearchJob) (SearchJob, error) {
+	var out SearchJob
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySearchJobStore.CompareAndSwap(ctx, expectedVersion, job)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileSearchJobStore) ListByTenant(ctx context.Context, tenantRef string) ([]SearchJob, error) {
+	var out []SearchJob
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySearchJobStore.ListByTenant(ctx, tenantRef)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileSearchJobStore) ListAll(ctx context.Context) ([]SearchJob, error) {
+	var out []SearchJob
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemorySearchJobStore.ListAll(ctx)
+		return e
+	})
+	return out, err
 }
 
 func (s *FileSearchJobStore) writeSnapshotAtomic(list []SearchJob) error {
@@ -526,6 +623,11 @@ func (s *FileSearchJobStore) writeSnapshotAtomic(list []SearchJob) error {
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -544,7 +646,7 @@ func (s *FileSearchJobStore) writeSnapshotAtomic(list []SearchJob) error {
 		cleanup()
 		return err
 	}
-	return nil
+	return syncEventSearchDir(dir)
 }
 
 type activeRun struct {

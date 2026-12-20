@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	platformsettings "github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings"
@@ -226,10 +225,44 @@ func NewDependencyBindingStore() *DependencyBindingStore {
 	}
 }
 
-func (s *DependencyBindingStore) put(b *StudioDependencyBinding) {
+func (s *DependencyBindingStore) createWithAudit(b *StudioDependencyBinding, rec DependencyBindingAuditRecord) error {
+	if b == nil || validateStoreIdentifier(b.TenantID, "tenant_id") != nil || validateStoreIdentifier(b.BindingID, "binding_id") != nil {
+		return ErrInvalidIdentifier
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.bindings[depBindingKey{tenantID: b.TenantID, bindingID: b.BindingID}] = b.Clone()
+	k := depBindingKey{tenantID: b.TenantID, bindingID: b.BindingID}
+	if _, exists := s.bindings[k]; exists {
+		return fmt.Errorf("%w: duplicate binding_id %s", ErrStudioDuplicateID, b.BindingID)
+	}
+	for _, existing := range s.audit {
+		if existing.EventID != "" && existing.EventID == rec.EventID {
+			return fmt.Errorf("%w: duplicate binding audit event_id %s", ErrStudioDuplicateID, rec.EventID)
+		}
+	}
+	s.bindings[k] = b.Clone()
+	s.audit = append(s.audit, rec)
+	return nil
+}
+
+func (s *DependencyBindingStore) updateWithAudit(b *StudioDependencyBinding, rec DependencyBindingAuditRecord) error {
+	if b == nil || validateStoreIdentifier(b.TenantID, "tenant_id") != nil || validateStoreIdentifier(b.BindingID, "binding_id") != nil {
+		return ErrInvalidIdentifier
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := depBindingKey{tenantID: b.TenantID, bindingID: b.BindingID}
+	if _, exists := s.bindings[k]; !exists {
+		return ErrAssetNotFound
+	}
+	for _, existing := range s.audit {
+		if existing.EventID != "" && existing.EventID == rec.EventID {
+			return fmt.Errorf("%w: duplicate binding audit event_id %s", ErrStudioDuplicateID, rec.EventID)
+		}
+	}
+	s.bindings[k] = b.Clone()
+	s.audit = append(s.audit, rec)
+	return nil
 }
 
 func (s *DependencyBindingStore) get(tenantID, bindingID string) (*StudioDependencyBinding, bool) {
@@ -259,10 +292,16 @@ func (s *DependencyBindingStore) list(tenantID, assetID string) []*StudioDepende
 	return out
 }
 
-func (s *DependencyBindingStore) appendAudit(rec DependencyBindingAuditRecord) {
+func (s *DependencyBindingStore) appendAudit(rec DependencyBindingAuditRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, existing := range s.audit {
+		if existing.EventID != "" && existing.EventID == rec.EventID {
+			return fmt.Errorf("%w: duplicate binding audit event_id %s", ErrStudioDuplicateID, rec.EventID)
+		}
+	}
 	s.audit = append(s.audit, rec)
+	return nil
 }
 
 func (s *DependencyBindingStore) listAudit(tenantID, assetID string) []DependencyBindingAuditRecord {
@@ -317,7 +356,7 @@ func (s *DependencyBoundaryService) WithClock(fn func() time.Time) *DependencyBo
 }
 
 func (s *DependencyBoundaryService) nextID(prefix string) string {
-	return fmt.Sprintf("%s-%d", prefix, atomic.AddUint64(&s.seq, 1))
+	return generateStudioUniqueID(prefix, &s.seq)
 }
 
 func (s *DependencyBoundaryService) resolveCorrelationID(raw string) (string, *ErrorEnvelope) {
@@ -830,13 +869,14 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 		CorrelationID:                corr,
 		GrantsExecutionAuthorization: false,
 	}
-	s.store.put(binding)
-	s.store.appendAudit(DependencyBindingAuditRecord{
+	if err := s.store.createWithAudit(binding, DependencyBindingAuditRecord{
 		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
 		TenantID: binding.TenantID, EnvironmentID: binding.EnvironmentID, AssetID: binding.AssetID,
 		BindingID: binding.BindingID, RefID: binding.RefID, Kind: binding.Kind, Purpose: binding.Purpose,
 		Action: "bind-dependency", HealthSnapshot: binding.HealthState, Outcome: "allowed", Timestamp: now,
-	})
+	}); err != nil {
+		return nil, NewError(ErrorCodeConcurrencyConflict, "failed to persist dependency binding and audit atomically", corr, 409, false)
+	}
 	return binding.Clone(), nil
 }
 
@@ -902,13 +942,14 @@ func (s *DependencyBoundaryService) RefreshDependencyHealth(
 	updated.AuthoritativeSource = assessment.AuthoritativeSource
 	updated.EvidenceRef = assessment.EvidenceRef
 	updated.HealthRefreshedAt = now
-	s.store.put(updated)
-	s.store.appendAudit(DependencyBindingAuditRecord{
+	if err := s.store.updateWithAudit(updated, DependencyBindingAuditRecord{
 		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
 		TenantID: updated.TenantID, EnvironmentID: updated.EnvironmentID, AssetID: updated.AssetID,
 		BindingID: updated.BindingID, RefID: updated.RefID, Kind: updated.Kind, Purpose: updated.Purpose,
 		Action: "refresh-health", HealthSnapshot: updated.HealthState, Outcome: "allowed", Timestamp: now,
-	})
+	}); err != nil {
+		return nil, NewError(ErrorCodeConcurrencyConflict, "failed to persist refreshed dependency health and audit", corr, 409, false)
+	}
 	return updated.Clone(), nil
 }
 

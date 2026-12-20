@@ -1,11 +1,9 @@
 package studiocatalog
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -138,16 +136,22 @@ type FileToolOutputContractStore struct {
 	mem              *InMemoryToolOutputContractStore
 }
 
-// NewFileToolOutputContractStore opens or initializes a durable FileToolOutputContractStore.
+// NewFileToolOutputContractStore opens or initializes a multi-instance durable FileToolOutputContractStore (STD-02 / STD-10 / R-07).
 func NewFileToolOutputContractStore(path string) (*FileToolOutputContractStore, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, ErrInvalidIdentifier
 	}
+	cleaned := filepath.Clean(path)
 	s := &FileToolOutputContractStore{
-		path:             filepath.Clean(path),
+		path:             cleaned,
 		maxSnapshotBytes: maxStudioSnapshotBytes,
 		mem:              NewInMemoryToolOutputContractStore(),
 	}
+	unlock, err := acquireStudioFileLock(context.Background(), cleaned)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := s.loadLocked(); err != nil {
 		return nil, err
 	}
@@ -163,21 +167,19 @@ func (s *FileToolOutputContractStore) snapshotLimit() int {
 
 func (s *FileToolOutputContractStore) loadLocked() error {
 	data, exists, err := readBoundedStudioSnapshot(s.path, s.snapshotLimit())
-	if err != nil || !exists {
+	if err != nil {
 		return err
+	}
+	if !exists {
+		s.mem = NewInMemoryToolOutputContractStore()
+		return nil
 	}
 	if len(data) == 0 {
 		return fmt.Errorf("%w: truncated empty output contract snapshot", ErrStudioCorruptSnapshot)
 	}
 	var snap toolOutputContractFileSnapshot
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&snap); err != nil {
+	if err := unmarshalStrictStudioJSON(data, &snap); err != nil {
 		return fmt.Errorf("%w: %v", ErrStudioCorruptSnapshot, err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return fmt.Errorf("%w: trailing data in output contract snapshot", ErrStudioCorruptSnapshot)
 	}
 	if snap.SchemaVersion != 1 {
 		return fmt.Errorf("%w: unsupported schema_version %d", ErrStudioCorruptSnapshot, snap.SchemaVersion)
@@ -190,6 +192,13 @@ func (s *FileToolOutputContractStore) loadLocked() error {
 		if err := nextMem.Put(context.Background(), c); err != nil {
 			return fmt.Errorf("%w: invalid or conflicting contract entry: %v", ErrStudioCorruptSnapshot, err)
 		}
+	}
+	// STD-10: Never arbitrarily reconstruct Latest when contracts are present without an authoritative Latest pointer list!
+	if len(snap.Contracts) > 0 && len(snap.Latest) == 0 {
+		return fmt.Errorf("%w: missing authoritative latest pointers for stored output contracts", ErrStudioCorruptSnapshot)
+	}
+	if len(snap.Contracts) == 0 && len(snap.Latest) > 0 {
+		return fmt.Errorf("%w: latest pointers present without stored contracts", ErrStudioCorruptSnapshot)
 	}
 	if len(snap.Latest) > 0 {
 		seenLatest := make(map[toolOutputStoreKey]string, len(snap.Latest))
@@ -282,7 +291,7 @@ func (s *FileToolOutputContractStore) persistCandidateLocked(candidate *InMemory
 	return writeStudioSnapshotAtomic(s.path, payload, s.snapshotLimit())
 }
 
-// Put durably inserts an immutable ToolOutputContract version without partial mutation on disk failure.
+// Put durably inserts an immutable ToolOutputContract version under cross-instance file locking without partial mutation on disk failure.
 func (s *FileToolOutputContractStore) Put(ctx context.Context, contract ToolOutputContract) error {
 	if s == nil {
 		return ErrInvalidOutputContract
@@ -295,6 +304,14 @@ func (s *FileToolOutputContractStore) Put(ctx context.Context, contract ToolOutp
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
 	candidate := s.cloneMemLocked()
 	if err := candidate.Put(ctx, contract); err != nil {
 		return err
@@ -306,7 +323,7 @@ func (s *FileToolOutputContractStore) Put(ctx context.Context, contract ToolOutp
 	return nil
 }
 
-// Get returns a deep copy of the latest registered contract for (tenantID, toolID).
+// Get returns a deep copy of the latest registered contract for (tenantID, toolID) after authoritative reload.
 func (s *FileToolOutputContractStore) Get(ctx context.Context, tenantID, toolID string) (*ToolOutputContract, error) {
 	if s == nil {
 		return nil, ErrOutputContractNotFound
@@ -315,12 +332,19 @@ func (s *FileToolOutputContractStore) Get(ctx context.Context, tenantID, toolID 
 		return nil, ctx.Err()
 	}
 	s.mu.Lock()
-	mem := s.mem
-	s.mu.Unlock()
-	return mem.Get(ctx, tenantID, toolID)
+	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	return s.mem.Get(ctx, tenantID, toolID)
 }
 
-// GetByVersion returns a deep copy of the exact versioned contract for (tenantID, toolID, toolVersion).
+// GetByVersion returns a deep copy of the exact versioned contract for (tenantID, toolID, toolVersion) after authoritative reload.
 func (s *FileToolOutputContractStore) GetByVersion(ctx context.Context, tenantID, toolID, toolVersion string) (*ToolOutputContract, error) {
 	if s == nil {
 		return nil, ErrOutputContractNotFound
@@ -329,12 +353,19 @@ func (s *FileToolOutputContractStore) GetByVersion(ctx context.Context, tenantID
 		return nil, ctx.Err()
 	}
 	s.mu.Lock()
-	mem := s.mem
-	s.mu.Unlock()
-	return mem.GetByVersion(ctx, tenantID, toolID, toolVersion)
+	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	return s.mem.GetByVersion(ctx, tenantID, toolID, toolVersion)
 }
 
-// ListVersions returns all versions registered for (tenantID, toolID) in deterministic sorted order.
+// ListVersions returns all versions registered for (tenantID, toolID) in deterministic sorted order after authoritative reload.
 func (s *FileToolOutputContractStore) ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolOutputContract, error) {
 	if s == nil {
 		return nil, ErrOutputContractNotFound
@@ -343,9 +374,16 @@ func (s *FileToolOutputContractStore) ListVersions(ctx context.Context, tenantID
 		return nil, ctx.Err()
 	}
 	s.mu.Lock()
-	mem := s.mem
-	s.mu.Unlock()
-	return mem.ListVersions(ctx, tenantID, toolID)
+	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	return s.mem.ListVersions(ctx, tenantID, toolID)
 }
 
 // -------------------------------------------------------------------------

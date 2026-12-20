@@ -258,6 +258,7 @@ type ContextPreservationService struct {
 	deps      DependencyProjectionStore
 	auditSink func(ctx context.Context, ev AdministrativeAuditEvent) error
 	now       func() time.Time
+	seq       uint64
 	mu        sync.Mutex
 	audit     []ContextAuditRecord
 }
@@ -425,6 +426,7 @@ func (s *ContextPreservationService) recordAudit(ctx context.Context, rec Contex
 	s.mu.Unlock()
 	if sink != nil {
 		if err := sink(ctx, AdministrativeAuditEvent{
+			EventID:          generateRestartSafeID("aud-ctx004", &s.seq),
 			CorrelationID:    rec.CorrelationID,
 			ActorPrincipalID: rec.ActorPrincipalID,
 			TenantID:         rec.TenantRef,

@@ -185,9 +185,50 @@ type dependencySnapshot struct {
 	Projections   []*DependencyProjection `json:"projections"`
 }
 
-// FileDependencyProjectionStore persists Settings dependency projections atomically (0600, 16 MiB cap).
+func validateDependencyProjectionForStore(p *DependencyProjection) error {
+	if p == nil {
+		return fmt.Errorf("%w: nil dependency projection", ErrInvalidIdentifier)
+	}
+	if !validIdentifier(p.TenantID) || !validIdentifier(p.RefID) {
+		return fmt.Errorf("%w: invalid dependency projection identifiers", ErrInvalidIdentifier)
+	}
+	if p.EnvironmentID != "" && !validIdentifier(p.EnvironmentID) {
+		return fmt.Errorf("%w: invalid dependency projection environment_id", ErrInvalidIdentifier)
+	}
+	if !p.Kind.IsValid() {
+		return fmt.Errorf("%w: invalid dependency kind %q", ErrInvalidDependencyKind, p.Kind)
+	}
+	if !p.HealthState.IsValid() {
+		return fmt.Errorf("%w: invalid dependency health_state %q", ErrInvalidState, p.HealthState)
+	}
+	if p.Owner != "" && p.Owner != CanonicalOwnerSettings {
+		return fmt.Errorf("%w: unexpected dependency projection owner %q", ErrCorruptSnapshot, p.Owner)
+	}
+	if !p.CheckedAt.IsZero() && !p.ExpiresAt.IsZero() && !p.ExpiresAt.After(p.CheckedAt) {
+		return fmt.Errorf("%w: dependency projection expires_at must follow checked_at", ErrCorruptSnapshot)
+	}
+	if containsRawSecretMaterial(p.DisplayName) || containsRawSecretMaterial(p.AuthoritativeSource) ||
+		containsRawSecretMaterial(p.EvidenceRef) || containsRawSecretMaterial(p.Message) {
+		return ErrRawSecretRejected
+	}
+	for _, k := range p.CompatibleAssetKinds {
+		if !validIdentifier(k) {
+			return fmt.Errorf("%w: invalid compatible_asset_kind", ErrInvalidIdentifier)
+		}
+	}
+	for _, c := range p.AllowedConsumers {
+		if !validIdentifier(c) {
+			return fmt.Errorf("%w: invalid allowed_consumer", ErrInvalidIdentifier)
+		}
+	}
+	return nil
+}
+
+// FileDependencyProjectionStore persists Settings dependency projections atomically with
+// cross-instance file locking (Option A: reload-before-read, reload-before-write, 0600,
+// 16 MiB cap, atomic temp write + fsync + rename + parent-dir fsync).
 type FileDependencyProjectionStore struct {
-	mu               sync.RWMutex
+	mu               sync.Mutex
 	path             string
 	maxSnapshotBytes int
 	items            map[tenantRefKey]*DependencyProjection
@@ -195,14 +236,20 @@ type FileDependencyProjectionStore struct {
 
 // NewFileDependencyProjectionStore opens or initializes a durable Settings dependency projection store.
 func NewFileDependencyProjectionStore(path string) (*FileDependencyProjectionStore, error) {
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return nil, ErrInvalidIdentifier
 	}
+	cleaned := filepath.Clean(path)
 	store := &FileDependencyProjectionStore{
-		path:             filepath.Clean(path),
+		path:             cleaned,
 		maxSnapshotBytes: maxSnapshotBytes,
 		items:            make(map[tenantRefKey]*DependencyProjection),
 	}
+	unlock, err := acquireFileLock(context.Background(), cleaned)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := store.loadLocked(); err != nil {
 		return nil, err
 	}
@@ -218,14 +265,18 @@ func (s *FileDependencyProjectionStore) snapshotLimit() int {
 
 func (s *FileDependencyProjectionStore) loadLocked() error {
 	data, exists, err := readBoundedSnapshotFile(s.path, s.snapshotLimit())
-	if err != nil || !exists {
+	if err != nil {
 		return err
+	}
+	if !exists {
+		s.items = make(map[tenantRefKey]*DependencyProjection)
+		return nil
 	}
 	if len(data) == 0 {
 		return fmt.Errorf("%w: truncated empty dependency projection snapshot", ErrCorruptSnapshot)
 	}
 	var snap dependencySnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
+	if err := unmarshalStrictJSON(data, &snap); err != nil {
 		return fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
 	}
 	if snap.SchemaVersion != 1 {
@@ -233,8 +284,8 @@ func (s *FileDependencyProjectionStore) loadLocked() error {
 	}
 	loaded := make(map[tenantRefKey]*DependencyProjection, len(snap.Projections))
 	for _, p := range snap.Projections {
-		if p == nil || !validIdentifier(p.TenantID) || !validIdentifier(p.RefID) || !p.Kind.IsValid() || !p.HealthState.IsValid() {
-			return fmt.Errorf("%w: invalid dependency projection in snapshot", ErrCorruptSnapshot)
+		if err := validateDependencyProjectionForStore(p); err != nil {
+			return fmt.Errorf("%w: %v", ErrCorruptSnapshot, err)
 		}
 		k := tenantRefKey{tenantID: p.TenantID, refID: p.RefID}
 		if _, dup := loaded[k]; dup {
@@ -269,8 +320,8 @@ func (s *FileDependencyProjectionStore) Put(ctx context.Context, proj *Dependenc
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if proj == nil || !validIdentifier(proj.TenantID) || !validIdentifier(proj.RefID) {
-		return ErrInvalidIdentifier
+	if err := validateDependencyProjectionForStore(proj); err != nil {
+		return err
 	}
 	_, err := s.UpsertAtomic(ctx, proj.TenantID, proj.RefID, func(_ *DependencyProjection) (*DependencyProjection, error) {
 		return proj.Clone(), nil
@@ -291,6 +342,14 @@ func (s *FileDependencyProjectionStore) UpsertAtomic(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := acquireFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
 	k := tenantRefKey{tenantID: tenantID, refID: refID}
 	var cur *DependencyProjection
 	if existing, ok := s.items[k]; ok {
@@ -298,6 +357,9 @@ func (s *FileDependencyProjectionStore) UpsertAtomic(
 	}
 	nextProj, err := build(cur)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateDependencyProjectionForStore(nextProj); err != nil {
 		return nil, err
 	}
 	next := make(map[tenantRefKey]*DependencyProjection, len(s.items)+1)
@@ -316,8 +378,16 @@ func (s *FileDependencyProjectionStore) Get(ctx context.Context, tenantID, refID
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
 	item, ok := s.items[tenantRefKey{tenantID: tenantID, refID: refID}]
 	if !ok {
 		return nil, ErrNotFound
@@ -329,8 +399,16 @@ func (s *FileDependencyProjectionStore) List(ctx context.Context, tenantID strin
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
 	out := make([]*DependencyProjection, 0)
 	for k, item := range s.items {
 		if k.tenantID == tenantID {

@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "work_unit": "E11-REMED-002A-SEC",
+  "title": "Lot 2 — Security, Governance, Session and Permission Hardening (NEW-01..02, SET-01/04/05/06/07, CTX-04/05)",
+  "result": "ACCEPTED",
+  "pull_request": 262,
+  "pr_head_commit": "4317962103db0bfa10e0ce6eed6a5db43cab9252",
+  "merged_commit": "e72b7a653386be80a6446f46986353cc5d4310e3",
+  "merged_tree_sha": "2e1773b6669dd42bdd24e1869653c3cc661fbe2b",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "531f0168-e7a4-465c-8fef-679082f5b033",
+    "blocking_findings": 0
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 50627011788,
+      "engineering-kernel-full": 50627011837
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 50629955352,
+      "engineering-kernel-full": 50629955344,
+      "runtime_push_runs": [
+        50629955258,
+        50629955278,
+        50629955281,
+        50629955372,
+        50629955419
+      ]
+    },
+    "findings_closed": [
+      "NEW-01",
+      "NEW-02",
+      "SET-01",
+      "SET-04",
+      "SET-05",
+      "SET-06",
+      "SET-07",
+      "CTX-04",
+      "CTX-05"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E11-REMED-003A-PERSIST"
+  ]
+}

@@ -1444,9 +1444,13 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 		t.Fatal("unauth SubmitGovernActionRequest")
 	}
 
-	// 2. Atomic Persistence Rollback Verification: point store.path at a directory so persistLocked() fails cleanly!
+	// 2. Atomic Persistence Rollback Verification: persist seeded baseline then enforce a tight maxWriteBytes so reloadLocked succeeds while persistLocked fails cleanly!
 	prevBulk, _ := bulkSvc.PreviewBulkAction(ctx, alice, BulkUpdatePriority, "p0", []BulkTarget{{Kind: Incident, ID: "inc-rb"}})
-	store.path = t.TempDir()
+	store.path = filepath.Join(t.TempDir(), "rollback-cmd.json")
+	if err := store.persistLocked(); err != nil {
+		t.Fatalf("seed rollback baseline: %v", err)
+	}
+	store.maxWriteBytes = 16
 	if _, err := incSvc.IngestAlertOrSignal(ctx, alice, IngestAlertRequest{AlertID: "al-fail", Kind: "alert", DedupKey: "k-f", Severity: "low", Status: "open", SourceRef: "s", SourceVersion: "v1", ObservedAt: now}); err == nil {
 		t.Fatal("expected persist failure on IngestAlert")
 	}
@@ -1517,6 +1521,7 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 		t.Fatal("expected persist failure on ExecuteBulkAction")
 	}
 	// Verify in-memory inc-rb & tsk-rb revisions rolled back cleanly!
+	store.maxWriteBytes = 0
 	gotInc, _ := store.GetIncident("tenant-a", "prod", "inc-rb")
 	if gotInc.State != incRB.Incident.State {
 		t.Fatalf("inc-rb did not roll back: got state %s", gotInc.State)

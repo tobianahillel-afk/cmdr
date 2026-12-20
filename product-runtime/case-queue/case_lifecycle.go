@@ -108,8 +108,11 @@ func (s *CaseService) CreateCase(ctx context.Context, caller CallerContext, req 
 		}},
 	}
 	k := scopedKey{caller.TenantRef, id}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CaseRecord{}, err
+	}
+	defer unlock()
 	s.store.cases[k] = cloneCaseRecord(rec)
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.cases, k)
@@ -134,7 +137,7 @@ func (s *CaseService) UpdateMetadata(ctx context.Context, caller CallerContext, 
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.update-metadata", req.CaseID); err != nil {
 		return CaseRecord{}, err
 	}
-	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, false, "case.update-metadata", "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(ctx, caller, req.CaseID, req.ExpectedRevision, false, "case.update-metadata", "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
 		c.Objective = strings.TrimSpace(req.Objective)
 		c.Scope = strings.TrimSpace(req.Scope)
 		c.NextAction = strings.TrimSpace(req.NextAction)
@@ -165,7 +168,7 @@ func (s *CaseService) AssignCase(ctx context.Context, caller CallerContext, req 
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", action, req.CaseID); err != nil {
 		return CaseRecord{}, err
 	}
-	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, false, action, "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(ctx, caller, req.CaseID, req.ExpectedRevision, false, action, "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
 		c.OwnerRef = req.OwnerRef
 		c.ContributorRefs = contribs
 		return nil
@@ -186,7 +189,7 @@ func (s *CaseService) TransitionState(ctx context.Context, caller CallerContext,
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.transition", req.CaseID); err != nil {
 		return CaseRecord{}, err
 	}
-	return s.mutateCase(caller, req.CaseID, req.ExpectedRevision, true, "case.transition:"+string(req.TargetState), "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(ctx, caller, req.CaseID, req.ExpectedRevision, true, "case.transition:"+string(req.TargetState), "CAP-INV-102", req.Rationale, func(c *CaseRecord) error {
 		if c.State == CaseClosed && req.TargetState != CaseReopened {
 			return fmt.Errorf("%w: closed Case must transition to reopened first", ErrForbiddenInvariant)
 		}
@@ -225,7 +228,7 @@ func (s *CaseService) LinkIncident(ctx context.Context, caller CallerContext, ca
 	if err != nil || !ri.Exists || !ri.Allowed || ri.TenantRef != caller.TenantRef || (ri.EnvironmentRef != "" && ri.EnvironmentRef != caller.EnvironmentRef) {
 		return LinkIncidentResult{}, ErrUnauthorized
 	}
-	updated, err := s.mutateCase(caller, caseID, expectedRev, false, "case.link-incident", "CAP-INV-102", rationale, func(c *CaseRecord) error {
+	updated, err := s.mutateCase(ctx, caller, caseID, expectedRev, false, "case.link-incident", "CAP-INV-102", rationale, func(c *CaseRecord) error {
 		for _, id := range c.LinkedIncidentIDs {
 			if id == incidentID {
 				return nil
@@ -366,8 +369,11 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 		})
 	}
 	k := scopedKey{caller.TenantRef, id}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CaseRecord{}, err
+	}
+	defer unlock()
 	s.store.cases[k] = cloneCaseRecord(rec)
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.cases, k)
@@ -392,7 +398,7 @@ func (s *CaseService) AcceptEventSearchLink(ctx context.Context, caller CallerCo
 		return CaseRecord{}, err
 	}
 	now := s.now()
-	return s.mutateCase(caller, draft.CaseRef, expectedRev, false, "case.accept-search-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(ctx, caller, draft.CaseRef, expectedRev, false, "case.accept-search-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
 		for _, res := range draft.SelectedResults {
 			c.EventLinks = append(c.EventLinks, CaseEventLink{
 				LinkID:       newOpaqueID("clnk"),
@@ -421,7 +427,7 @@ func (s *CaseService) AcceptEventInspectionLink(ctx context.Context, caller Call
 		return CaseRecord{}, err
 	}
 	now := s.now()
-	return s.mutateCase(caller, draft.CaseRef, expectedRev, false, "case.accept-inspection-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+	return s.mutateCase(ctx, caller, draft.CaseRef, expectedRev, false, "case.accept-inspection-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
 		c.EventLinks = append(c.EventLinks, CaseEventLink{
 			LinkID:        newOpaqueID("clnk"),
 			EventRef:      draft.EventRef,
@@ -491,10 +497,13 @@ func (s *CaseService) PrepareExport(ctx context.Context, caller CallerContext, i
 	}, nil
 }
 
-func (s *CaseService) mutateCase(caller CallerContext, caseID string, expectedRev uint64, allowClosed bool, action, capID, rationale string, fn func(*CaseRecord) error) (CaseRecord, error) {
+func (s *CaseService) mutateCase(ctx context.Context, caller CallerContext, caseID string, expectedRev uint64, allowClosed bool, action, capID, rationale string, fn func(*CaseRecord) error) (CaseRecord, error) {
 	k := scopedKey{caller.TenantRef, caseID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CaseRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.cases[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return CaseRecord{}, ErrNotFound
@@ -603,8 +612,11 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 	}
 	now := s.now()
 	k := scopedKey{caller.TenantRef, viewID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return SavedViewRecord{}, err
+	}
+	defer unlock()
 	prev, exists := s.store.savedViews[k]
 	if exists {
 		if prev.EnvironmentRef != caller.EnvironmentRef || prev.OwnerRef != caller.ActorRef {
@@ -661,8 +673,11 @@ func (s *SavedViewService) RevokeView(ctx context.Context, caller CallerContext,
 		return SavedViewRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, viewID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return SavedViewRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.savedViews[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return SavedViewRecord{}, ErrNotFound
@@ -703,9 +718,12 @@ func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenan
 	if tenantRef != r.Caller.TenantRef || !hasPermission(r.Caller.Permissions, PermSavedViewRead) {
 		return ResolvedSavedView{Exists: true, Allowed: false}, nil
 	}
-	r.Store.mu.RLock()
+	unlock, err := r.Store.lockAndReload(ctx)
+	if err != nil {
+		return ResolvedSavedView{}, err
+	}
 	v, ok := r.Store.savedViews[scopedKey{tenantRef, viewID}]
-	r.Store.mu.RUnlock()
+	unlock()
 	if !ok || v.EnvironmentRef != r.Caller.EnvironmentRef {
 		return ResolvedSavedView{Exists: false, Allowed: false}, nil
 	}
@@ -840,8 +858,11 @@ func (s *HypothesisService) ProposeHypothesis(ctx context.Context, caller Caller
 	}
 	now := s.now()
 	id := newOpaqueID("hyp")
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return HypothesisRecord{}, err
+	}
+	defer unlock()
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return HypothesisRecord{}, err
 	}
@@ -900,8 +921,11 @@ func (s *HypothesisService) LinkEvidence(ctx context.Context, caller CallerConte
 		return HypothesisRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, hypID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return HypothesisRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.hypotheses[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return HypothesisRecord{}, ErrNotFound
@@ -949,8 +973,11 @@ func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerCo
 		return HypothesisRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, hypID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return HypothesisRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.hypotheses[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return HypothesisRecord{}, ErrNotFound
@@ -1007,8 +1034,11 @@ func (s *HypothesisService) SupersedeHypothesis(ctx context.Context, caller Call
 		return HypothesisRecord{}, err
 	}
 	oldKey := scopedKey{caller.TenantRef, olderID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return HypothesisRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.hypotheses[oldKey]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return HypothesisRecord{}, ErrNotFound
@@ -1093,8 +1123,11 @@ func (s *ObjectLinkService) RegisterEntity(ctx context.Context, caller CallerCon
 	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "entity.register", caseID); err != nil {
 		return EntityRefRecord{}, err
 	}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EntityRefRecord{}, err
+	}
+	defer unlock()
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, caseID); err != nil {
 		return EntityRefRecord{}, err
 	}
@@ -1184,8 +1217,11 @@ func (s *ObjectLinkService) LinkObjects(ctx context.Context, caller CallerContex
 	if err := authorizeMutation(ctx, s.policy, caller, PermInvestigateEntityManage, "CAP-INV-104", "object.link", req.CaseID); err != nil {
 		return ObjectLinkRecord{}, err
 	}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return ObjectLinkRecord{}, err
+	}
+	defer unlock()
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return ObjectLinkRecord{}, err
 	}
@@ -1220,8 +1256,11 @@ func (s *ObjectLinkService) FlagConflict(ctx context.Context, caller CallerConte
 		return EntityRefRecord{}, err
 	}
 	k := scopedKey{caller.TenantRef, entityID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EntityRefRecord{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.entities[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EntityRefRecord{}, ErrNotFound
@@ -1261,8 +1300,11 @@ func (s *ObjectLinkService) ProposeMerge(ctx context.Context, caller CallerConte
 	}
 	sk := scopedKey{caller.TenantRef, sourceID}
 	tk := scopedKey{caller.TenantRef, targetID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EntityMergeProposal{}, err
+	}
+	defer unlock()
 	src, ok1 := s.store.entities[sk]
 	tgt, ok2 := s.store.entities[tk]
 	if !ok1 || !ok2 || src.EnvironmentRef != caller.EnvironmentRef || tgt.EnvironmentRef != caller.EnvironmentRef || src.CaseID != tgt.CaseID {
@@ -1317,8 +1359,11 @@ func (s *ObjectLinkService) ApproveMergeBySharedOwner(ctx context.Context, calle
 		return EntityMergeProposal{}, err
 	}
 	pk := scopedKey{caller.TenantRef, proposalID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EntityMergeProposal{}, err
+	}
+	defer unlock()
 	origProp, ok := s.store.mergeProps[pk]
 	if !ok || origProp.EnvironmentRef != caller.EnvironmentRef {
 		return EntityMergeProposal{}, ErrNotFound

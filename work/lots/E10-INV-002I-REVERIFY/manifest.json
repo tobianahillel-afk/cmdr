@@ -1,0 +1,119 @@
+{
+  "schema_version": 2,
+  "id": "E10-INV-002I-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-INV-002 (event-search-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+  "type": "task",
+  "parent": "E10-INV-002",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/event-search modifications in Lot 3 (E11-REMED-003A-PERSIST: Option-A cross-instance file locking, reload-before-read/write, fsync durability, WAL/graph invariant validation) without borrowing prior CI runs or mutating historical E10-INV-002G/HANDOFF.json; settle post-merge in Lot 4.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-INV-002"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-010",
+      "REQ-PROD-011",
+      "REQ-PROD-014",
+      "REQ-PROD-045"
+    ],
+    "screens": [
+      "INV-EVS-001"
+    ],
+    "permissions": [
+      "perm.investigate.search.execute",
+      "perm.investigate.evidence.collect",
+      "perm.investigate.evidence.export"
+    ],
+    "open_decisions": [
+      "OPEN-013"
+    ],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/search-query-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/audit-event-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/frontend-state-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/query.md",
+      "cmdr-product-spec/05-domain-model/objects/search-job.md",
+      "cmdr-product-spec/05-domain-model/objects/telemetry-event.md"
+    ]
+  },
+  "depends_on": [
+    "E10-INV-002H-REVERIFY",
+    "E11-REMED-002A-SEC"
+  ],
+  "allowed_paths": [
+    "product-runtime/event-search/**",
+    "work/lots/E10-INV-002I-REVERIFY/**",
+    "work/lots/E10-INV-002G/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-INV-002G/HANDOFF.json",
+    "work/lots/E10-INV-002H-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-INV-002G/HANDOFF.json and settled E10-INV-002H-REVERIFY/HANDOFF.json",
+    "Lot 3 (E11-REMED-003A-PERSIST) persistence & concurrency hardening on product-runtime/event-search"
+  ],
+  "outputs": [
+    "work/lots/E10-INV-002I-REVERIFY/HANDOFF.json (in_flight during Lot 3 PR, settled post-merge in Lot 4)",
+    "work/lots/E10-INV-002G/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-INV-002G/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-INV-002H-REVERIFY and E11-REMED-002A-SEC are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E10-INV-002I-REVERIFY/HANDOFF.json matches exact Lot 3 product-runtime/event-search runtime_tree_digest (in_flight) and is settled against post-merge main SHA and CI runs in Lot 4"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}
