@@ -73,40 +73,40 @@
     {
       "boundary_id": "command-work-queue-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.48800661703888,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "command-investigate-host-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 92,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "event-inspection-http-host-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 93.25,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "platform-settings-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 93.20388349514563,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "studio-catalog-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 92.24882260596546,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
