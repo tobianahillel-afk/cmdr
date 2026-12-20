@@ -111,7 +111,16 @@ func (r *WorkspaceSessionResolver) IsDurable() bool {
 }
 
 func (r *WorkspaceSessionResolver) loadLocked() error {
-	f, err := os.Open(r.storePath)
+	cleanPath := filepath.Clean(r.storePath)
+	if info, err := os.Lstat(cleanPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	} else if !info.Mode().IsRegular() {
+		return ErrSessionStoreCorrupt
+	}
+	f, err := os.Open(cleanPath) // #nosec G304 -- validated server-configured local regular-file session store path.
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -221,7 +230,7 @@ func (r *WorkspaceSessionResolver) persistLocked(sessions map[[32]byte]registere
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if df, err := os.Open(dir); err == nil {
+	if df, err := os.Open(filepath.Clean(dir)); err == nil { // #nosec G304 -- cleaned parent directory of server-configured session store opened solely for fsync.
 		_ = df.Sync()
 		_ = df.Close()
 	}
@@ -304,12 +313,14 @@ func (r *WorkspaceSessionResolver) RotateSession(oldToken, newToken string, scop
 }
 
 // RevokeSession immediately and permanently invalidates a registered opaque session token.
+// In-memory revocation is always applied fail-closed even if durable persistence fails (Codex P1).
 func (r *WorkspaceSessionResolver) RevokeSession(token string) {
 	_ = r.RevokeSessionErr(token)
 }
 
 // RevokeSessionErr immediately and permanently invalidates a registered opaque session token,
-// returning any durable persistence error if backed by disk.
+// returning any durable persistence error if backed by disk. The in-memory revocation is always
+// committed first so a persistence error can never leave a revoked session active in-process (Codex P1).
 func (r *WorkspaceSessionResolver) RevokeSessionErr(token string) error {
 	if r == nil || token == "" {
 		return nil
@@ -327,10 +338,10 @@ func (r *WorkspaceSessionResolver) RevokeSessionErr(token string) error {
 	}
 	s.revoked = true
 	next[digest] = s
+	r.sessions = next
 	if err := r.persistLocked(next); err != nil {
 		return err
 	}
-	r.sessions = next
 	return nil
 }
 

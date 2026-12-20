@@ -194,6 +194,46 @@ func TestLot2_CTX05_WorkspaceSessionResolverUnambiguousImmutableAndDurable(t *te
 		t.Fatalf("P2-5: cross-tenant RotateSession must fail closed, got %v", err)
 	}
 
+	// Codex P1 (PRRT_kwDOR7G4ec7GrDoK): Persistence failure on RevokeSessionErr / RevokeSession MUST
+	// still revoke the token in memory (fail closed) while surfacing the persistence error on RevokeSessionErr!
+	failPath := filepath.Join(tmp, "revoke-fail-store.json")
+	failRes, err := NewDurableWorkspaceSessionResolver(failPath)
+	if err != nil {
+		t.Fatalf("new failRes: %v", err)
+	}
+	failRes.WithClock(func() time.Time { return now })
+	tokFail1 := "tok-codex-p1-revoke-diskfail-1"
+	tokFail2 := "tok-codex-p1-revoke-diskfail-2"
+	if err := failRes.RegisterSession(tokFail1, scopeAlice, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register tokFail1: %v", err)
+	}
+	if err := failRes.RegisterSession(tokFail2, scopeAlice, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register tokFail2: %v", err)
+	}
+	// Replace file with a non-empty directory so os.Rename(tmp, failPath) deterministically fails across all OSes!
+	_ = os.Remove(failPath)
+	if err := os.MkdirAll(filepath.Join(failPath, "blocker"), 0o750); err != nil {
+		t.Fatalf("setup dir blocker: %v", err)
+	}
+	if err := failRes.RevokeSessionErr(tokFail1); err == nil {
+		t.Fatal("Codex P1: RevokeSessionErr must return persistence error when storePath is unwritable")
+	}
+	reqFail1 := httptest.NewRequest(http.MethodGet, "/command/work-queue", nil)
+	reqFail1.Header.Set("Authorization", "Bearer "+tokFail1)
+	if _, err := failRes.ResolveSession(ctx, reqFail1); !errors.Is(err, ErrSessionUnauthorized) {
+		t.Fatalf("Codex P1: token revoked during disk persistence error must fail closed in memory, got %v", err)
+	}
+	failRes.RevokeSession(tokFail2)
+	reqFail2 := httptest.NewRequest(http.MethodGet, "/command/work-queue", nil)
+	reqFail2.Header.Set("Authorization", "Bearer "+tokFail2)
+	if _, err := failRes.ResolveSession(ctx, reqFail2); !errors.Is(err, ErrSessionUnauthorized) {
+		t.Fatalf("Codex P1: RevokeSession wrapper must fail closed in memory even on disk failure, got %v", err)
+	}
+	// Opening a directory as a durable store must fail closed with ErrSessionStoreCorrupt.
+	if _, err := NewDurableWorkspaceSessionResolver(failPath); !errors.Is(err, ErrSessionStoreCorrupt) {
+		t.Fatalf("opening directory as session store must fail closed, got %v", err)
+	}
+
 	// 8. Corrupt / empty / empty-path / duplicate-digest / invalid-schema snapshots fail closed!
 	if _, err := NewDurableWorkspaceSessionResolver(""); !errors.Is(err, ErrSessionStoreCorrupt) {
 		t.Fatalf("empty path must fail closed, got %v", err)

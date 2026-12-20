@@ -201,6 +201,45 @@ func TestLot2_CTX05_VerifiedSessionResolverUnambiguousImmutableAndDurable(t *tes
 		t.Fatalf("P2-5: cross-tenant RotateSession must fail closed, got %v", err)
 	}
 
+	// Codex P1 (PRRT_kwDOR7G4ec7GrDoK): Persistence failure on RevokeSessionErr / RevokeSession MUST
+	// still revoke the token in memory (fail closed) while surfacing the persistence error on RevokeSessionErr!
+	failPath := filepath.Join(tmp, "insp-revoke-fail-store.json")
+	failRes, err := NewDurableVerifiedSessionResolver(failPath)
+	if err != nil {
+		t.Fatalf("new failRes: %v", err)
+	}
+	failRes.WithClock(func() time.Time { return now })
+	tokFail1 := "tok-codex-p1-insp-diskfail-1"
+	tokFail2 := "tok-codex-p1-insp-diskfail-2"
+	if err := failRes.RegisterSession(tokFail1, sessAlice, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register tokFail1: %v", err)
+	}
+	if err := failRes.RegisterSession(tokFail2, sessAlice, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register tokFail2: %v", err)
+	}
+	_ = os.Remove(failPath)
+	if err := os.MkdirAll(filepath.Join(failPath, "blocker"), 0o750); err != nil {
+		t.Fatalf("setup dir blocker: %v", err)
+	}
+	if err := failRes.RevokeSessionErr(tokFail1); err == nil {
+		t.Fatal("Codex P1: RevokeSessionErr must return persistence error when storePath is unwritable")
+	}
+	reqFail1 := httptest.NewRequest(http.MethodGet, "/api/event-inspection", nil)
+	reqFail1.Header.Set("Authorization", "Bearer "+tokFail1)
+	if _, _, err := failRes.ResolveInspectionSession(reqFail1); !errors.Is(err, ErrInspectionUnauthorized) {
+		t.Fatalf("Codex P1: token revoked during disk persistence error must fail closed in memory, got %v", err)
+	}
+	failRes.RevokeSession(tokFail2)
+	reqFail2 := httptest.NewRequest(http.MethodGet, "/api/event-inspection", nil)
+	reqFail2.Header.Set("Authorization", "Bearer "+tokFail2)
+	if _, _, err := failRes.ResolveInspectionSession(reqFail2); !errors.Is(err, ErrInspectionUnauthorized) {
+		t.Fatalf("Codex P1: RevokeSession wrapper must fail closed in memory even on disk failure, got %v", err)
+	}
+	// Opening a directory as a durable store must fail closed with ErrInspectionStoreCorrupt.
+	if _, err := NewDurableVerifiedSessionResolver(failPath); !errors.Is(err, ErrInspectionStoreCorrupt) {
+		t.Fatalf("opening directory as inspection session store must fail closed, got %v", err)
+	}
+
 	// 8. Corrupt / empty / invalid snapshots fail closed!
 	if _, err := NewDurableVerifiedSessionResolver(""); !errors.Is(err, ErrInspectionStoreCorrupt) {
 		t.Fatalf("empty path must fail closed, got %v", err)

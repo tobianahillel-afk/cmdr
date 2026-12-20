@@ -974,6 +974,47 @@ func TestLot2_L2Round1_AntiOracleMetadataRedactionAndConsumerScope(t *testing.T)
 		t.Fatalf("P2-3: empty RequiredScope against non-empty AllowedScopes must fail closed, got %#v err=%v", r, err)
 	}
 
+	// Codex P1 (PRRT_kwDOR7G4ec7GrDoJ): WithAuthenticatedConsumerContext MUST preserve non-nil empty
+	// AuthorizedTenants / AuthorizedEnvironments slices even when ExplicitAuthorized* booleans are omitted!
+	cPolicy.Allow("tenant-a", "env-prod", "cmdr-studio", "", "edr:read", "validate-binding")
+	cPolicy.Allow("tenant-a", "", "cmdr-studio", "", "edr:read", "validate-binding")
+	envAdmin := NewAuthContext("sec-admin-env", "tenant-a", PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-env")
+	if _, err := secSvc.RegisterSecretReference(ctx, envAdmin, RegisterSecretReferenceRequest{
+		RefID: "sec-env-codex", TenantID: "tenant-a", EnvironmentID: "env-prod", Purpose: "codex p1 check",
+		SecretType: "api-token", OpaqueLocator: "vault://tenant-a/env-prod/codex",
+		AllowedConsumers: []string{"cmdr-studio"}, AllowedScopes: []string{"edr:read"},
+		InitialState: SecretRefStateActive, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed sec-env-codex: %v", err)
+	}
+	emptyTenantsOnlyCtx := WithAuthenticatedConsumerContext(ctx, AuthenticatedConsumerContext{
+		PrincipalID: "svc-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		AuthorizedTenants: []string{}, // non-nil empty WITHOUT ExplicitAuthorizedTenants=true!
+		ConsumerProduct:   "cmdr-studio", Action: "validate-binding",
+	})
+	if r, err := secSvc.ResolveSecretReferenceForConsumer(emptyTenantsOnlyCtx, ConsumerSecretCheckRequest{
+		RefID: "sec-env-codex", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "svc-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
+		ConsumerProduct: "cmdr-studio", Action: "validate-binding", ExpectedSecretType: "api-token", RequiredScope: "edr:read",
+	}); err != nil || r.Exists || r.Authorized {
+		t.Fatalf("Codex P1: non-nil empty AuthorizedTenants without explicit flag must fail closed, got %#v err=%v", r, err)
+	}
+	emptyEnvsOnlyCtx := WithAuthenticatedConsumerContext(ctx, AuthenticatedConsumerContext{
+		PrincipalID: "svc-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		AuthorizedTenants:      []string{"tenant-a"},
+		AuthorizedEnvironments: []string{}, // non-nil empty WITHOUT ExplicitAuthorizedEnvironments=true!
+		ConsumerProduct:        "cmdr-studio", Action: "validate-binding",
+	})
+	if r, err := secSvc.ResolveSecretReferenceForConsumer(emptyEnvsOnlyCtx, ConsumerSecretCheckRequest{
+		RefID: "sec-env-codex", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "svc-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
+		ConsumerProduct: "cmdr-studio", Action: "validate-binding", ExpectedSecretType: "api-token", RequiredScope: "edr:read",
+	}); err != nil || r.Exists || r.Authorized {
+		t.Fatalf("Codex P1: non-nil empty AuthorizedEnvironments without explicit flag must fail closed, got %#v err=%v", r, err)
+	}
+
 	// Hygiene: Failing ContextPreservationService auditSink must mark DiagnosticOnly=true!
 	ctxSvc := NewContextPreservationService(NewInMemorySecretReferenceStore(), NewInMemoryDependencyProjectionStore()).WithAuditSink(func(context.Context, AdministrativeAuditEvent) error {
 		return errors.New("audit sink down")

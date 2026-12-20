@@ -121,16 +121,22 @@ type AuthenticatedConsumerContext struct {
 type authenticatedConsumerCtxKey struct{}
 
 // WithAuthenticatedConsumerContext attaches server-verified consumer identity to ctx (SET-06).
+// Non-nil empty AuthorizedTenants / AuthorizedEnvironments slices are preserved as non-nil empty
+// and set ExplicitAuthorizedTenants / ExplicitAuthorizedEnvironments so empty scopes always fail closed (Codex P1).
 func WithAuthenticatedConsumerContext(ctx context.Context, consumer AuthenticatedConsumerContext) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cp := consumer
 	if consumer.AuthorizedTenants != nil {
-		cp.AuthorizedTenants = append([]string(nil), consumer.AuthorizedTenants...)
+		cp.ExplicitAuthorizedTenants = true
+		cp.AuthorizedTenants = make([]string, len(consumer.AuthorizedTenants))
+		copy(cp.AuthorizedTenants, consumer.AuthorizedTenants)
 	}
 	if consumer.AuthorizedEnvironments != nil {
-		cp.AuthorizedEnvironments = append([]string(nil), consumer.AuthorizedEnvironments...)
+		cp.ExplicitAuthorizedEnvironments = true
+		cp.AuthorizedEnvironments = make([]string, len(consumer.AuthorizedEnvironments))
+		copy(cp.AuthorizedEnvironments, consumer.AuthorizedEnvironments)
 	}
 	return context.WithValue(ctx, authenticatedConsumerCtxKey{}, cp)
 }
