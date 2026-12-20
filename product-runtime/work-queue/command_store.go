@@ -35,13 +35,15 @@ const (
 	PermDetectionManage           = "perm.command.detection.manage"
 	PermTaskManage                = "perm.command.task.manage"
 	PermCommandSavedViewShare     = "perm.command.saved-view.share"
-	PermSLAPolicyRead             = "perm.command.sla.read"
-	PermSLAPolicyManage           = "perm.command.sla.manage"
+	PermSettingsTenantRead        = "perm.platform-settings.tenant.read"
+	PermSettingsTenantManage      = "perm.platform-settings.tenant.manage"
+	permSettingsTenantReadAlias   = "perm.settings.tenant.read"
+	permSettingsTenantManageAlias = "perm.settings.tenant.manage"
 	PermSharedSavedViewRead       = "perm.shared-capabilities.saved-view.read"
 	PermSharedSavedViewManage     = "perm.shared-capabilities.saved-view.manage"
-	PermSharedOwnershipRead       = "perm.shared-capabilities.ownership.read"
-	PermSharedOwnershipManage     = "perm.shared-capabilities.ownership.manage"
-	PermSharedExportCreate        = "perm.shared-capabilities.export.create"
+	PermSharedEntityRead          = "perm.shared-capabilities.entity.read"
+	PermSharedEntityManage        = "perm.shared-capabilities.entity.manage"
+	PermSharedReportExport        = "perm.shared.report.export"
 	PermInvestigateCaseRead       = "perm.investigate.case.read"
 	PermInvestigateCaseCreate     = "perm.investigate.case.create"
 	PermGovernActionRequestCreate = "perm.govern.action-request.create"
@@ -310,8 +312,19 @@ type CommandClass2PolicyPort interface {
 }
 
 func cmdHasPerm(perms []string, want string) bool {
+	alias := ""
+	switch want {
+	case PermSettingsTenantRead:
+		alias = permSettingsTenantReadAlias
+	case permSettingsTenantReadAlias:
+		alias = PermSettingsTenantRead
+	case PermSettingsTenantManage:
+		alias = permSettingsTenantManageAlias
+	case permSettingsTenantManageAlias:
+		alias = PermSettingsTenantManage
+	}
 	for _, p := range perms {
-		if p == want {
+		if p == want || (alias != "" && p == alias) {
 			return true
 		}
 	}

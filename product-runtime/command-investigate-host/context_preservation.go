@@ -1,11 +1,19 @@
 package commandinvestigatehost
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,12 +26,15 @@ import (
 )
 
 // -------------------------------------------------------------------------
-// First-Party Server-Side WorkspaceSessionResolver (workqueue.SessionResolver, §49)
+// First-Party Server-Side WorkspaceSessionResolver (workqueue.SessionResolver, §49 / CTX-05)
 // -------------------------------------------------------------------------
+
+const maxWorkspaceSessionStoreBytes = 4 << 20
 
 var (
 	ErrSessionUnauthorized = errors.New("session unauthorized")
 	ErrSessionExpired      = errors.New("session expired")
+	ErrSessionStoreCorrupt = errors.New("session store corrupt")
 )
 
 type registeredSession struct {
@@ -32,23 +43,198 @@ type registeredSession struct {
 	revoked   bool
 }
 
+type durableWorkspaceSessionRecord struct {
+	TokenSHA256 string             `json:"token_sha256"`
+	Scope       queue.SessionScope `json:"scope"`
+	ExpiresAt   time.Time          `json:"expires_at"`
+	Revoked     bool               `json:"revoked"`
+}
+
+type durableWorkspaceSessionSnapshot struct {
+	SchemaVersion int                             `json:"schema_version"`
+	Sessions      []durableWorkspaceSessionRecord `json:"sessions"`
+}
+
 // WorkspaceSessionResolver is a first-party, fail-closed server-side session resolver
 // implementing workqueue.SessionResolver and Timeline principal resolution.
 // Sessions are keyed strictly by SHA-256 digests of server-registered opaque tokens,
-// revoked tokens can never be resurrected, duplicate auth headers/cookies fail closed,
+// session-to-identity bindings are immutable until explicit RotateSession, revoked tokens
+// can never be resurrected, duplicate or simultaneous Authorization/cookie credentials fail closed,
 // and client-supplied tenant/principal headers or queries are never trusted.
+//
+// Durability contract (CTX-05):
+// - NewWorkspaceSessionResolver() is strictly process-ephemeral (in-memory only; revocations do NOT survive restart).
+// - NewDurableWorkspaceSessionResolver(path) atomically persists SHA-256 digests and revocations to disk (0600) so revocations survive restart.
 type WorkspaceSessionResolver struct {
-	mu       sync.RWMutex
-	sessions map[[32]byte]registeredSession
-	now      func() time.Time
+	mu        sync.RWMutex
+	sessions  map[[32]byte]registeredSession
+	now       func() time.Time
+	storePath string
 }
 
-// NewWorkspaceSessionResolver constructs a fail-closed WorkspaceSessionResolver.
+// NewWorkspaceSessionResolver constructs an in-memory, process-ephemeral fail-closed WorkspaceSessionResolver.
+// Sessions and revocations created on this constructor do NOT survive process restarts; use
+// NewDurableWorkspaceSessionResolver(path) when restart-durable revocation is required (CTX-05).
 func NewWorkspaceSessionResolver() *WorkspaceSessionResolver {
 	return &WorkspaceSessionResolver{
 		sessions: make(map[[32]byte]registeredSession),
 		now:      func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// NewDurableWorkspaceSessionResolver opens or initializes a file-backed WorkspaceSessionResolver
+// storing ONLY SHA-256 token digests, verified scopes, expiries, and permanent revocation flags (0600, atomic write).
+func NewDurableWorkspaceSessionResolver(path string) (*WorkspaceSessionResolver, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, ErrSessionStoreCorrupt
+	}
+	clean := filepath.Clean(path)
+	r := &WorkspaceSessionResolver{
+		sessions:  make(map[[32]byte]registeredSession),
+		now:       func() time.Time { return time.Now().UTC() },
+		storePath: clean,
+	}
+	if err := r.loadLocked(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// IsDurable reports whether this resolver persists sessions and revocations across restarts.
+func (r *WorkspaceSessionResolver) IsDurable() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.storePath != ""
+}
+
+func (r *WorkspaceSessionResolver) loadLocked() error {
+	cleanPath := filepath.Clean(r.storePath)
+	if info, err := os.Lstat(cleanPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	} else if !info.Mode().IsRegular() {
+		return ErrSessionStoreCorrupt
+	}
+	f, err := os.Open(cleanPath) // #nosec G304 -- validated server-configured local regular-file session store path.
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceSessionStoreBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 || len(data) > maxWorkspaceSessionStoreBytes {
+		return ErrSessionStoreCorrupt
+	}
+	var snap durableWorkspaceSessionSnapshot
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return fmt.Errorf("%w: %v", ErrSessionStoreCorrupt, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("%w: trailing data", ErrSessionStoreCorrupt)
+	}
+	if snap.SchemaVersion != 1 {
+		return fmt.Errorf("%w: unsupported schema_version %d", ErrSessionStoreCorrupt, snap.SchemaVersion)
+	}
+	loaded := make(map[[32]byte]registeredSession, len(snap.Sessions))
+	for _, rec := range snap.Sessions {
+		rawDigest, err := hex.DecodeString(rec.TokenSHA256)
+		if err != nil || len(rawDigest) != 32 {
+			return fmt.Errorf("%w: invalid token_sha256", ErrSessionStoreCorrupt)
+		}
+		if !validScopeRef(rec.Scope.Principal) || !validScopeRef(rec.Scope.Tenant) || !validScopeRef(rec.Scope.Environment) || rec.ExpiresAt.IsZero() {
+			return fmt.Errorf("%w: invalid session scope or expiry", ErrSessionStoreCorrupt)
+		}
+		var d [32]byte
+		copy(d[:], rawDigest)
+		if _, dup := loaded[d]; dup {
+			return fmt.Errorf("%w: duplicate token digest", ErrSessionStoreCorrupt)
+		}
+		loaded[d] = registeredSession{
+			scope:     rec.Scope,
+			expiresAt: rec.ExpiresAt.UTC(),
+			revoked:   rec.Revoked,
+		}
+	}
+	r.sessions = loaded
+	return nil
+}
+
+func (r *WorkspaceSessionResolver) persistLocked(sessions map[[32]byte]registeredSession) error {
+	if r.storePath == "" {
+		return nil
+	}
+	records := make([]durableWorkspaceSessionRecord, 0, len(sessions))
+	for d, s := range sessions {
+		records = append(records, durableWorkspaceSessionRecord{
+			TokenSHA256: hex.EncodeToString(d[:]),
+			Scope:       s.scope,
+			ExpiresAt:   s.expiresAt.UTC(),
+			Revoked:     s.revoked,
+		})
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].TokenSHA256 < records[j].TokenSHA256 })
+	payload, err := json.MarshalIndent(durableWorkspaceSessionSnapshot{
+		SchemaVersion: 1,
+		Sessions:      records,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	if len(payload) > maxWorkspaceSessionStoreBytes {
+		return ErrSessionStoreCorrupt
+	}
+	dir := filepath.Dir(r.storePath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".cmdr-ws-sessions-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, r.storePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if df, err := os.Open(filepath.Clean(dir)); err == nil { // #nosec G304 -- cleaned parent directory of server-configured session store opened solely for fsync.
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return nil
 }
 
 // WithClock overrides the clock safely under mutex synchronization.
@@ -62,7 +248,8 @@ func (r *WorkspaceSessionResolver) WithClock(fn func() time.Time) *WorkspaceSess
 }
 
 // RegisterSession registers a verified server-side opaque session token bound to an exact scope.
-// Re-registering a previously revoked token is permanently forbidden.
+// Reassigning ANY already-registered token (active, expired, or revoked) is permanently forbidden (CTX-05);
+// use RotateSession for legitimate session rotation.
 func (r *WorkspaceSessionResolver) RegisterSession(token string, scope queue.SessionScope, expiresAt time.Time) error {
 	if r == nil || !validSessionToken(token) || !validScopeRef(scope.Principal) ||
 		!validScopeRef(scope.Tenant) || !validScopeRef(scope.Environment) || expiresAt.IsZero() {
@@ -71,27 +258,96 @@ func (r *WorkspaceSessionResolver) RegisterSession(token string, scope queue.Ses
 	digest := sha256.Sum256([]byte(token))
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if prev, exists := r.sessions[digest]; exists && prev.revoked {
+	if _, exists := r.sessions[digest]; exists {
 		return ErrSessionUnauthorized
 	}
-	r.sessions[digest] = registeredSession{scope: scope, expiresAt: expiresAt.UTC()}
+	next := make(map[[32]byte]registeredSession, len(r.sessions)+1)
+	for k, v := range r.sessions {
+		next[k] = v
+	}
+	next[digest] = registeredSession{scope: scope, expiresAt: expiresAt.UTC()}
+	if err := r.persistLocked(next); err != nil {
+		return err
+	}
+	r.sessions = next
+	return nil
+}
+
+// RotateSession atomically revokes an active, non-expired session token and issues a fresh
+// unused token with the validated target scope and expiry (CTX-05).
+func (r *WorkspaceSessionResolver) RotateSession(oldToken, newToken string, scope queue.SessionScope, expiresAt time.Time) error {
+	if r == nil || !validSessionToken(oldToken) || !validSessionToken(newToken) || oldToken == newToken ||
+		!validScopeRef(scope.Principal) || !validScopeRef(scope.Tenant) || !validScopeRef(scope.Environment) || expiresAt.IsZero() {
+		return ErrSessionUnauthorized
+	}
+	oldDigest := sha256.Sum256([]byte(oldToken))
+	newDigest := sha256.Sum256([]byte(newToken))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prev, exists := r.sessions[oldDigest]
+	if !exists || prev.revoked {
+		return ErrSessionUnauthorized
+	}
+	if !r.now().UTC().Before(prev.expiresAt) {
+		return ErrSessionExpired
+	}
+	// CTX-05 (P2-5): Session rotation MUST preserve immutable (Principal, Tenant) identity binding.
+	if scope.Principal != prev.scope.Principal || scope.Tenant != prev.scope.Tenant {
+		return ErrSessionUnauthorized
+	}
+	if _, used := r.sessions[newDigest]; used {
+		return ErrSessionUnauthorized
+	}
+	next := make(map[[32]byte]registeredSession, len(r.sessions)+1)
+	for k, v := range r.sessions {
+		next[k] = v
+	}
+	prev.revoked = true
+	next[oldDigest] = prev
+	next[newDigest] = registeredSession{scope: scope, expiresAt: expiresAt.UTC()}
+	if err := r.persistLocked(next); err != nil {
+		return err
+	}
+	r.sessions = next
 	return nil
 }
 
 // RevokeSession immediately and permanently invalidates a registered opaque session token.
+// In-memory revocation is always applied fail-closed even if durable persistence fails (Codex P1).
 func (r *WorkspaceSessionResolver) RevokeSession(token string) {
+	_ = r.RevokeSessionErr(token)
+}
+
+// RevokeSessionErr immediately and permanently invalidates a registered opaque session token,
+// returning any durable persistence error if backed by disk. The in-memory revocation is always
+// committed first so a persistence error can never leave a revoked session active in-process (Codex P1).
+func (r *WorkspaceSessionResolver) RevokeSessionErr(token string) error {
 	if r == nil || token == "" {
-		return
+		return nil
 	}
 	digest := sha256.Sum256([]byte(token))
 	r.mu.Lock()
-	if s, ok := r.sessions[digest]; ok {
-		s.revoked = true
-		r.sessions[digest] = s
+	defer r.mu.Unlock()
+	s, ok := r.sessions[digest]
+	if !ok || s.revoked {
+		return nil
 	}
-	r.mu.Unlock()
+	next := make(map[[32]byte]registeredSession, len(r.sessions))
+	for k, v := range r.sessions {
+		next[k] = v
+	}
+	s.revoked = true
+	next[digest] = s
+	r.sessions = next
+	if err := r.persistLocked(next); err != nil {
+		return err
+	}
+	return nil
 }
 
+// extractOpaqueSessionToken enforces an unambiguous single-channel credential contract (CTX-05):
+// duplicate Authorization headers, duplicate cmdr_session cookies, or simultaneous Authorization + cmdr_session
+// cookie credentials ALWAYS fail closed.
 func extractOpaqueSessionToken(req *http.Request) string {
 	if req == nil {
 		return ""
@@ -100,8 +356,28 @@ func extractOpaqueSessionToken(req *http.Request) string {
 	if len(authValues) > 1 {
 		return ""
 	}
-	if len(authValues) == 1 && strings.TrimSpace(authValues[0]) != "" {
-		parts := strings.SplitN(strings.TrimSpace(authValues[0]), " ", 2)
+	hasAuthHeader := len(authValues) == 1
+	var sessionCookie string
+	cookieMatches := 0
+	for _, c := range req.Cookies() {
+		if c != nil && c.Name == "cmdr_session" {
+			cookieMatches++
+			sessionCookie = strings.TrimSpace(c.Value)
+		}
+	}
+	if cookieMatches > 1 {
+		return ""
+	}
+	// Reject ambiguous/contradictory simultaneous Authorization header and cmdr_session cookie!
+	if hasAuthHeader && cookieMatches > 0 {
+		return ""
+	}
+	if hasAuthHeader {
+		trimmed := strings.TrimSpace(authValues[0])
+		if trimmed == "" {
+			return ""
+		}
+		parts := strings.SplitN(trimmed, " ", 2)
 		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
 			tok := strings.TrimSpace(parts[1])
 			if validSessionToken(tok) {
@@ -110,15 +386,7 @@ func extractOpaqueSessionToken(req *http.Request) string {
 		}
 		return ""
 	}
-	var sessionCookie string
-	matches := 0
-	for _, c := range req.Cookies() {
-		if c != nil && c.Name == "cmdr_session" {
-			matches++
-			sessionCookie = strings.TrimSpace(c.Value)
-		}
-	}
-	if matches == 1 && validSessionToken(sessionCookie) {
+	if cookieMatches == 1 && validSessionToken(sessionCookie) {
 		return sessionCookie
 	}
 	return ""

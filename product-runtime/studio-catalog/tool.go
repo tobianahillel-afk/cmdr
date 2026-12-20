@@ -2293,9 +2293,38 @@ func buildDraftToolAuditDiff(before, after *ToolDefinition) (string, string) {
 // Operational Decoupled Runtime Health Updates
 // -------------------------------------------------------------------------
 
+// AuthenticatedRuntimeHealthReporter carries server-verified technical service identity
+// for operational Tool runtime health reporting (SET-04 / SET-05 / NEW-01). It is NOT a user permission.
+type AuthenticatedRuntimeHealthReporter struct {
+	ReporterID          string
+	TenantID            string
+	EnvironmentID       string
+	AuthoritativeSource string
+}
+
+type runtimeHealthReporterCtxKey struct{}
+
+// WithAuthenticatedRuntimeHealthReporter attaches a server-verified runtime health reporter identity to ctx.
+func WithAuthenticatedRuntimeHealthReporter(ctx context.Context, reporter AuthenticatedRuntimeHealthReporter) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, runtimeHealthReporterCtxKey{}, reporter)
+}
+
+// RuntimeHealthReporterFromContext extracts the server-verified runtime health reporter identity from ctx.
+func RuntimeHealthReporterFromContext(ctx context.Context) (AuthenticatedRuntimeHealthReporter, bool) {
+	if ctx == nil {
+		return AuthenticatedRuntimeHealthReporter{}, false
+	}
+	v, ok := ctx.Value(runtimeHealthReporterCtxKey{}).(AuthenticatedRuntimeHealthReporter)
+	return v, ok
+}
+
 // SetRuntimeAvailability atomically updates runtime availability status without modifying immutable contract definitions.
-// AUDIT-E: Strictly separates runtime-health reporting authority (PermStudioRuntimeHealthReport + RuntimeHealthAuthority)
-// from Studio tool authoring permissions (PermStudioArtifactManage), enforces provenance, freshness TTL, and monotonic timestamps,
+// AUDIT-E / SET-04 / SET-05: Strictly separates operational runtime-health reporting authority
+// (server-verified AuthenticatedRuntimeHealthReporter on ctx + RuntimeHealthAuthority) from Studio tool authoring
+// permissions (PermStudioArtifactManage), enforces provenance, freshness TTL, and monotonic timestamps,
 // and fails closed on unverified 'available' claims when no CAP-STD-015 RuntimeHealthAuthority is wired.
 func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *AuthContext, tenantRef TenantRef, toolID string, status RuntimeAvailabilityStatus) error {
 	corrID := GenerateCorrelationID()
@@ -2311,9 +2340,19 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 			fmt.Sprintf("Cross-tenant runtime availability update from %q to %q is strictly forbidden", callerTenant, trimmedTenant),
 			corrID, 403, false)
 	}
-	// AUDIT-E: Authoring permission (PermStudioArtifactManage) alone MUST NOT update operational runtime health.
-	if !ac.HasPermission(PermStudioRuntimeHealthReport) {
-		return NewPermissionDeniedError(PermStudioRuntimeHealthReport, corrID)
+	// AUDIT-E / NEW-01: Authoring permission (PermStudioArtifactManage) alone MUST NOT update operational runtime health;
+	// a server-verified AuthenticatedRuntimeHealthReporter service identity on ctx is strictly required.
+	reporter, hasReporter := RuntimeHealthReporterFromContext(ctx)
+	if !hasReporter ||
+		validateStoreIdentifier(reporter.ReporterID, "reporter_id") != nil || isWildcardScopeSelector(reporter.ReporterID) ||
+		validateStoreIdentifier(reporter.TenantID, "reporter_tenant_id") != nil || isWildcardScopeSelector(reporter.TenantID) {
+		return NewError(ErrorCodePermissionDenied, "authenticated runtime health reporter service identity is required to report runtime availability", corrID, 403, false)
+	}
+	if strings.TrimSpace(reporter.TenantID) != trimmedTenant {
+		return NewError(ErrorCodeCrossTenantMutationForbidden, "runtime health reporter tenant does not match target tenant", corrID, 403, false)
+	}
+	if reporter.EnvironmentID != "" && (validateStoreIdentifier(reporter.EnvironmentID, "reporter_environment_id") != nil || isWildcardScopeSelector(reporter.EnvironmentID)) {
+		return NewError(ErrorCodeCrossScopeBlocked, "runtime health reporter environment is invalid", corrID, 403, false)
 	}
 	trimmedToolID := strings.TrimSpace(toolID)
 	if trimmedToolID == "" {
@@ -2322,6 +2361,14 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 	normalized, err := validateRuntimeAvailabilityStatus(status)
 	if err != nil {
 		return NewInvalidMetadataError(err.Error(), corrID)
+	}
+	if repSrc := strings.TrimSpace(reporter.AuthoritativeSource); repSrc != "" {
+		if normalized.AuthoritativeSource != "" && normalized.AuthoritativeSource != repSrc {
+			return NewError(ErrorCodePermissionDenied, "reported authoritative_source does not match authenticated runtime health reporter", corrID, 403, false)
+		}
+		if normalized.AuthoritativeSource == "" {
+			normalized.AuthoritativeSource = repSrc
+		}
 	}
 	now := time.Now().UTC()
 	if !normalized.CheckedAt.IsZero() && normalized.CheckedAt.After(now.Add(maxRuntimeHealthFutureSkew)) {
@@ -2335,6 +2382,9 @@ func (s *DefaultToolService) SetRuntimeAvailability(ctx context.Context, auth *A
 	}
 	if scopedTool == nil {
 		return NewAssetNotFoundError(trimmedToolID, trimmedTenant, corrID)
+	}
+	if scopedTool.EnvironmentID != "" && strings.TrimSpace(reporter.EnvironmentID) != strings.TrimSpace(scopedTool.EnvironmentID) {
+		return NewError(ErrorCodePermissionDenied, "runtime health reporter environment does not match tool environment", corrID, 403, false)
 	}
 
 	// Never trust caller-supplied ExpiresAt; it is computed strictly by authoritative TTL logic below.

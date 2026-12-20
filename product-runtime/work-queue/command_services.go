@@ -258,8 +258,8 @@ func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, princ
 		out.Severity = cloneDimension(raw.Severity)
 		out.Confidence = cloneDimension(raw.Confidence)
 	}
-	// SLA risk dimension requires independent PermSLAPolicyRead permission.
-	canReadSLA, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSLAPolicyRead)
+	// SLA risk dimension requires independent Settings tenant policy read permission (CAP-CMD-105 §5/§9, NEW-02).
+	canReadSLA, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSettingsTenantRead)
 	if err != nil {
 		return AuthorizedFactors{}, err
 	}
@@ -280,7 +280,7 @@ func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, princ
 	return out, nil
 }
 
-// ReadAuthorizedSLA implements SLAOwner (CAP-CMD-105) with independent PermSLAPolicyRead check.
+// ReadAuthorizedSLA implements SLAOwner (CAP-CMD-105) with independent PermSettingsTenantRead check (NEW-02).
 func (o *CanonicalCommandOwner) ReadAuthorizedSLA(ctx context.Context, principal, tenant, environment string, kind Kind, id string) (*AuthorizedSLA, error) {
 	allowed, err := o.CanRead(ctx, principal, tenant, environment, kind, id)
 	if err != nil {
@@ -289,7 +289,7 @@ func (o *CanonicalCommandOwner) ReadAuthorizedSLA(ctx context.Context, principal
 	if !allowed {
 		return nil, nil
 	}
-	canReadSLA, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSLAPolicyRead)
+	canReadSLA, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSettingsTenantRead)
 	if err != nil || !canReadSLA {
 		return nil, err
 	}
@@ -330,7 +330,7 @@ func (o *CanonicalCommandOwner) ReadAuthorizedCanonicalOwnership(ctx context.Con
 	if !allowed {
 		return nil, nil
 	}
-	canReadReg, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSharedOwnershipRead)
+	canReadReg, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSharedEntityRead)
 	if err != nil || !canReadReg {
 		return nil, err
 	}
@@ -1487,7 +1487,7 @@ func (s *OwnershipService) RegisterCanonicalOwnership(ctx context.Context, calle
 	if req.IdentityStatus == "resolved" && req.ProductOwner == "" {
 		return CanonicalOwnershipRecord{}, ErrCommandInvalidInput
 	}
-	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSharedOwnershipManage, "CAP-CMD-103", "ownership.register-canonical", req.ObjectID); err != nil {
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSharedEntityManage, "CAP-CMD-103", "ownership.register-canonical", req.ObjectID); err != nil {
 		return CanonicalOwnershipRecord{}, err
 	}
 	now := s.now()
@@ -1816,7 +1816,7 @@ func (s *SLAService) RegisterPolicy(ctx context.Context, caller CommandCallerCon
 	if _, tzErr := time.LoadLocation(pol.Timezone); pol.Timezone == "" || tzErr != nil {
 		return SLAPolicyRecord{}, ErrCommandInvalidInput
 	}
-	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSLAPolicyManage, "CAP-CMD-105", "sla.register-policy", pol.PolicyID); err != nil {
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSettingsTenantManage, "CAP-CMD-105", "sla.register-policy", pol.PolicyID); err != nil {
 		return SLAPolicyRecord{}, err
 	}
 	pol.TenantRef = caller.TenantRef
@@ -1884,7 +1884,7 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidStrictID(recipientRef) || !cmdValidFreeText(rationale, 500) {
 		return SLABreachFollowUpResult{}, ErrCommandInvalidInput
 	}
-	if !cmdHasPerm(caller.Permissions, PermSLAPolicyRead) || !cmdHasPerm(caller.Permissions, PermTaskManage) {
+	if !cmdHasPerm(caller.Permissions, PermSettingsTenantRead) || !cmdHasPerm(caller.Permissions, PermTaskManage) {
 		return SLABreachFollowUpResult{}, ErrCommandUnauthorized
 	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.create-breach-followup", targetID); err != nil {
@@ -2016,7 +2016,12 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 	if _, tzErr := time.LoadLocation(timezone); timezone == "" || tzErr != nil {
 		return nil, ErrCommandInvalidInput
 	}
-	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSLAPolicyManage, "CAP-CMD-105", "sla.pause", targetID); err != nil {
+	// CAP-CMD-105 §8, §21 (P1-2 / NEW-02): PauseSLA requires Command coordination AND Settings tenant policy
+	// read+manage authority so bare perm.command.coordinate holders cannot pause SLAs or exfiltrate *AuthorizedSLA.
+	if !cmdHasPerm(caller.Permissions, PermSettingsTenantRead) || !cmdHasPerm(caller.Permissions, PermSettingsTenantManage) {
+		return nil, ErrCommandUnauthorized
+	}
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.pause", targetID); err != nil {
 		return nil, err
 	}
 	now := s.now()
@@ -2059,7 +2064,12 @@ func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext,
 	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
 		return nil, ErrCommandInvalidInput
 	}
-	if err := authorizeCommandMutation(ctx, s.policy, caller, PermSLAPolicyManage, "CAP-CMD-105", "sla.resume", targetID); err != nil {
+	// CAP-CMD-105 §8, §21 (P1-2 / NEW-02): ResumeSLA requires Command coordination AND Settings tenant policy
+	// read+manage authority so bare perm.command.coordinate holders cannot resume SLAs or exfiltrate *AuthorizedSLA.
+	if !cmdHasPerm(caller.Permissions, PermSettingsTenantRead) || !cmdHasPerm(caller.Permissions, PermSettingsTenantManage) {
+		return nil, ErrCommandUnauthorized
+	}
+	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.resume", targetID); err != nil {
 		return nil, err
 	}
 	now := s.now()

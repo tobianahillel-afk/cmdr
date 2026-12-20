@@ -564,6 +564,35 @@ func (s *FileToolCallStore) CompareAndSwap(ctx context.Context, expectedVersion 
 // ToolCallService (CAP-STD-008 + CAP-STD-009 + CAP-STD-016)
 // -------------------------------------------------------------------------
 
+// AuthenticatedRuntimeReconciler carries server-verified runtime execution producer identity
+// for CAP-STD-009 lifecycle status reconciliation (SET-04 / NEW-01). It is NOT a user permission
+// and is completely disjoint from AuthenticatedRuntimeHealthReporter and authoring permissions.
+type AuthenticatedRuntimeReconciler struct {
+	ReconcilerID  string
+	TenantID      string
+	EnvironmentID string
+	RuntimeSource string
+}
+
+type runtimeReconcilerCtxKey struct{}
+
+// WithAuthenticatedRuntimeReconciler attaches a server-verified runtime reconciler identity to ctx.
+func WithAuthenticatedRuntimeReconciler(ctx context.Context, reconciler AuthenticatedRuntimeReconciler) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, runtimeReconcilerCtxKey{}, reconciler)
+}
+
+// RuntimeReconcilerFromContext extracts the server-verified runtime reconciler identity from ctx.
+func RuntimeReconcilerFromContext(ctx context.Context) (AuthenticatedRuntimeReconciler, bool) {
+	if ctx == nil {
+		return AuthenticatedRuntimeReconciler{}, false
+	}
+	v, ok := ctx.Value(runtimeReconcilerCtxKey{}).(AuthenticatedRuntimeReconciler)
+	return v, ok
+}
+
 // ToolCallService orchestrates CAP-STD-008 Tool Call preparation, CAP-STD-009 lifecycle/provenance
 // reconciliation, and CAP-STD-016 cross-product handoffs without executing commands (REQ-PROD-006).
 type ToolCallService struct {
@@ -1025,8 +1054,8 @@ func (s *ToolCallService) MarkCallSubmitted(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(tenantRef)
-	if !auth.HasPermission(PermStudioToolInvoke) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool.invoke is required to submit a prepared Tool Call", corr, 403, false)
+	if !auth.HasPermission(PermStudioDeploymentManage) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.deployment.manage is required to submit a prepared Tool Call", corr, 403, false)
 	}
 	if err := validateStoreIdentifier(callID, "call_id"); err != nil || looksLikeRawSecret(callID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid call_id", corr, 400, false)
@@ -1053,11 +1082,7 @@ func (s *ToolCallService) MarkCallSubmitted(
 	if !cur.FreshnessExpiresAt.IsZero() && !now.Before(cur.FreshnessExpiresAt) {
 		return nil, NewError(ErrorCodeStaleReference, "prepared tool call eligibility has expired; re-prepare before submitting", corr, 409, false)
 	}
-	// Enforce sensitive invoke permission when call carries secret references or sensitive risk (P1-2).
-	if (cur.RequiresSensitiveInvoke || len(cur.SecretRefIDs) > 0) && !auth.HasPermission(PermStudioToolSensitiveInvoke) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool.sensitive-invoke is required to submit sensitive tool calls", corr, 403, false)
-	}
-	// Re-verify CAP-STD-007 eligibility right before submission (P1-2).
+	// Re-verify CAP-STD-007 eligibility right before submission (P1-2 / P1-4).
 	if s.eligibility == nil {
 		return nil, NewError(ErrorCodeUnavailableRuntime, "CAP-STD-007 EligibilityService is unavailable", corr, 503, true)
 	}
@@ -1075,6 +1100,22 @@ func (s *ToolCallService) MarkCallSubmitted(
 	}
 	if !reElig.Eligible {
 		return nil, NewError(ErrorCodePermissionDenied, fmt.Sprintf("tool call is no longer eligible for submission (%s)", reElig.State), corr, 403, false)
+	}
+	// Enforce fail-closed server-side sensitive invocation policy when call carries secret references or sensitive risk (P1-4 / NEW-01).
+	if cur.RequiresSensitiveInvoke || len(cur.SecretRefIDs) > 0 {
+		allowed, denyReason := s.eligibility.authorizeSensitiveInvocation(ctx, auth, SensitiveInvocationPolicyRequest{
+			TenantID:         cur.TenantID,
+			EnvironmentID:    cur.EnvironmentID,
+			ActorPrincipalID: auth.PrincipalID,
+			ToolID:           cur.ToolID,
+			ToolVersion:      cur.ToolVersion,
+			ActionClass:      reElig.ActionClass,
+			RiskClass:        reElig.RiskClassification,
+			HasSecretRefs:    len(cur.SecretRefIDs) > 0,
+		})
+		if !allowed {
+			return nil, NewError(ErrorCodePermissionDenied, denyReason, corr, 403, false)
+		}
 	}
 
 	next := cur.Clone()
@@ -1135,9 +1176,19 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(req.TenantRef)
-	// Strictly require PermStudioToolCallReconcile (no RuntimeHealthReport fallback, P2-1).
-	if !auth.HasPermission(PermStudioToolCallReconcile) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.reconcile is required to reconcile runtime status", corr, 403, false)
+	// Strictly require server-verified AuthenticatedRuntimeReconciler service identity (no authoring/health fallback, P2-1 / NEW-01).
+	reconciler, hasReconciler := RuntimeReconcilerFromContext(ctx)
+	if !hasReconciler ||
+		validateStoreIdentifier(reconciler.ReconcilerID, "reconciler_id") != nil || isWildcardScopeSelector(reconciler.ReconcilerID) ||
+		validateStoreIdentifier(reconciler.TenantID, "reconciler_tenant_id") != nil || isWildcardScopeSelector(reconciler.TenantID) ||
+		validateStoreIdentifier(reconciler.RuntimeSource, "reconciler_runtime_source") != nil || isWildcardScopeSelector(reconciler.RuntimeSource) {
+		return nil, NewError(ErrorCodePermissionDenied, "authenticated runtime reconciler service identity is required to reconcile runtime status", corr, 403, false)
+	}
+	if strings.TrimSpace(reconciler.TenantID) != tenantID {
+		return nil, NewError(ErrorCodeCrossTenantMutationForbidden, "runtime reconciler tenant does not match target tenant", corr, 403, false)
+	}
+	if reconciler.EnvironmentID != "" && (validateStoreIdentifier(reconciler.EnvironmentID, "reconciler_environment_id") != nil || isWildcardScopeSelector(reconciler.EnvironmentID)) {
+		return nil, NewError(ErrorCodeCrossScopeBlocked, "runtime reconciler environment is invalid", corr, 403, false)
 	}
 	if err := validateStoreIdentifier(req.CallID, "call_id"); err != nil || looksLikeRawSecret(req.CallID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid call_id", corr, 400, false)
@@ -1184,11 +1235,14 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 		if !EnvironmentVisibleToCaller(auth, cur.EnvironmentID) {
 			return nil, NewAssetNotFoundError(req.CallID, tenantID, corr)
 		}
+		if strings.TrimSpace(reconciler.EnvironmentID) != strings.TrimSpace(cur.EnvironmentID) {
+			return nil, NewError(ErrorCodePermissionDenied, "runtime reconciler environment does not match tool call environment", corr, 403, false)
+		}
 		if req.EnvironmentID != "" && strings.TrimSpace(req.EnvironmentID) != cur.EnvironmentID {
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "environment mismatch on runtime reconciliation", corr, 403, false)
 		}
 	}
-	if req.RuntimeSource != cur.RuntimeSource {
+	if req.RuntimeSource != cur.RuntimeSource || strings.TrimSpace(reconciler.RuntimeSource) != cur.RuntimeSource {
 		return nil, NewError(ErrorCodePermissionDenied, "runtime_source does not match canonical call runtime owner", corr, 403, false)
 	}
 	// Idempotent duplicate event handling (CAP-STD-009 §22).
@@ -1271,9 +1325,9 @@ func (s *ToolCallService) RequestCancel(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(req.TenantRef)
-	// Strictly require PermStudioToolCallCancel (no ArtifactManage fallback, P2-1).
-	if !auth.HasPermission(PermStudioToolCallCancel) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.cancel is required to cancel a Tool Call", corr, 403, false)
+	// Strictly require operational Control Room + Deployment authority (never Human Gate authoring or ArtifactManage, P1-4 / NEW-01).
+	if !auth.HasPermission(PermStudioControlRoomRead) || !auth.HasPermission(PermStudioDeploymentManage) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.control-room.read and perm.studio.deployment.manage are required to cancel a Tool Call", corr, 403, false)
 	}
 	if strings.TrimSpace(req.Reason) == "" || len(req.Reason) > 1024 || hasControlRune(req.Reason) || looksLikeRawSecret(req.Reason) {
 		return nil, NewError(ErrorCodeInvalidInput, "cancel reason is required and must be secret-safe", corr, 400, false)
@@ -1338,8 +1392,8 @@ func (s *ToolCallService) InspectToolCall(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(tenantRef)
-	if !auth.HasPermission(PermStudioToolCallRead) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read is required to inspect Tool Calls", corr, 403, false)
+	if !auth.HasPermission(PermStudioControlRoomRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.control-room.read is required to inspect Tool Calls", corr, 403, false)
 	}
 	if err := validateStoreIdentifier(callID, "call_id"); err != nil || looksLikeRawSecret(callID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid call_id", corr, 400, false)
@@ -1380,8 +1434,8 @@ func (s *ToolCallService) ListToolCalls(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(tenantRef)
-	if !auth.HasPermission(PermStudioToolCallRead) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read is required to list Tool Calls", corr, 403, false)
+	if !auth.HasPermission(PermStudioControlRoomRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.control-room.read is required to list Tool Calls", corr, 403, false)
 	}
 	all, err := s.store.List(ctx, tenantID)
 	if err != nil {
@@ -1413,8 +1467,8 @@ func (s *ToolCallService) PrepareCrossProductHandoff(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(tenantRef)
-	if !auth.HasPermission(PermStudioToolCallRead) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.tool-call.read is required for cross-product handoff", corr, 403, false)
+	if !auth.HasPermission(PermStudioControlRoomRead) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.control-room.read is required for cross-product handoff", corr, 403, false)
 	}
 	dest := strings.ToLower(strings.TrimSpace(destinationProduct))
 	switch dest {

@@ -381,10 +381,151 @@ type RuntimeHealthCheckResult struct {
 	Reason              string
 }
 
+// AuthenticatedHealthProducer carries server-verified technical producer identity for
+// operational dependency health reporting (SET-04 / SET-05). It is NOT a user permission.
+type AuthenticatedHealthProducer struct {
+	ProducerID    string           `json:"producer_id"`
+	TenantID      string           `json:"tenant_id"`
+	EnvironmentID string           `json:"environment_id,omitempty"`
+	AllowedKinds  []DependencyKind `json:"allowed_kinds,omitempty"`
+}
+
+// HealthProducerAuthorizer verifies server-side that a technical health producer is authorized
+// to report operational health for an existing Settings dependency (SET-05).
+type HealthProducerAuthorizer interface {
+	AuthorizeHealthProducer(ctx context.Context, producer AuthenticatedHealthProducer, existing *DependencyProjection) (bool, string, error)
+}
+
+type healthProducerScopeKey struct {
+	producerID string
+	tenantID   string
+	envID      string
+	refID      string
+}
+
+// DefaultHealthProducerAuthorizer is a first-party, fail-closed server-side registry of
+// authorized operational health producers (SET-04 / SET-05).
+type DefaultHealthProducerAuthorizer struct {
+	mu      sync.RWMutex
+	allowed map[healthProducerScopeKey]bool
+}
+
+// NewDefaultHealthProducerAuthorizer creates a fail-closed DefaultHealthProducerAuthorizer.
+func NewDefaultHealthProducerAuthorizer() *DefaultHealthProducerAuthorizer {
+	return &DefaultHealthProducerAuthorizer{allowed: make(map[healthProducerScopeKey]bool)}
+}
+
+// AuthorizeProducer grants a non-wildcard technical health producer authority to report health
+// for an exact (tenant, env, refID) dependency.
+func (a *DefaultHealthProducerAuthorizer) AuthorizeProducer(producerID, tenantID, envID, refID string) {
+	if a == nil || !validIdentifier(producerID) || isWildcardScope(producerID) ||
+		!validIdentifier(tenantID) || isWildcardScope(tenantID) ||
+		!validIdentifier(refID) || isWildcardScope(refID) {
+		return
+	}
+	if envID != "" && (!validIdentifier(envID) || isWildcardScope(envID)) {
+		return
+	}
+	a.mu.Lock()
+	a.allowed[healthProducerScopeKey{producerID: producerID, tenantID: tenantID, envID: envID, refID: refID}] = true
+	a.mu.Unlock()
+}
+
+// RevokeProducer immediately revokes a health producer's authority for (tenant, env, refID).
+func (a *DefaultHealthProducerAuthorizer) RevokeProducer(producerID, tenantID, envID, refID string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.allowed, healthProducerScopeKey{producerID: producerID, tenantID: tenantID, envID: envID, refID: refID})
+	a.mu.Unlock()
+}
+
+// AuthorizeHealthProducer implements HealthProducerAuthorizer fail-closed.
+func (a *DefaultHealthProducerAuthorizer) AuthorizeHealthProducer(
+	ctx context.Context,
+	producer AuthenticatedHealthProducer,
+	existing *DependencyProjection,
+) (bool, string, error) {
+	if a == nil || ctx == nil || ctx.Err() != nil || existing == nil {
+		return false, "health producer authorization unavailable", ErrUnauthorizedHealthReport
+	}
+	if !validIdentifier(producer.ProducerID) || isWildcardScope(producer.ProducerID) ||
+		!validIdentifier(producer.TenantID) || isWildcardScope(producer.TenantID) {
+		return false, "invalid health producer identity", nil
+	}
+	if producer.TenantID != existing.TenantID {
+		return false, "cross-tenant health producer denied", nil
+	}
+	if existing.EnvironmentID != "" && producer.EnvironmentID != existing.EnvironmentID {
+		return false, "cross-environment health producer denied", nil
+	}
+	if len(producer.AllowedKinds) > 0 {
+		matched := false
+		for _, k := range producer.AllowedKinds {
+			if k == existing.Kind {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false, "health producer not authorized for dependency kind", nil
+		}
+	}
+	a.mu.RLock()
+	ok := a.allowed[healthProducerScopeKey{
+		producerID: producer.ProducerID,
+		tenantID:   existing.TenantID,
+		envID:      existing.EnvironmentID,
+		refID:      existing.RefID,
+	}]
+	a.mu.RUnlock()
+	if !ok {
+		return false, "health producer is not registered for this dependency", nil
+	}
+	return true, "health-producer-authorized", nil
+}
+
+// ReportDependencyHealthRequest updates ONLY operational health evidence on an existing dependency (SET-05).
+// It CANNOT create dependencies, alter AllowedConsumers, change Revoked, or mutate administrative identity/compatibility.
+type ReportDependencyHealthRequest struct {
+	TenantID            string                `json:"tenant_id"`
+	EnvironmentID       string                `json:"environment_id,omitempty"`
+	RefID               string                `json:"ref_id"`
+	ExpectedVersion     uint64                `json:"expected_version"`
+	HealthState         DependencyHealthState `json:"health_state"`
+	CheckedAt           time.Time             `json:"checked_at"`
+	ExpiresAt           time.Time             `json:"expires_at"`
+	AuthoritativeSource string                `json:"authoritative_source"`
+	EvidenceRef         string                `json:"evidence_ref"`
+	Message             string                `json:"message,omitempty"`
+}
+
+// UpdateDependencyConsumersRequest updates the AllowedConsumers ACL of an existing dependency (admin only, SET-05).
+type UpdateDependencyConsumersRequest struct {
+	TenantID         string   `json:"tenant_id"`
+	EnvironmentID    string   `json:"environment_id,omitempty"`
+	RefID            string   `json:"ref_id"`
+	ExpectedVersion  uint64   `json:"expected_version"`
+	AllowedConsumers []string `json:"allowed_consumers"`
+	Reason           string   `json:"reason"`
+}
+
+// SetDependencyRevocationRequest revokes or restores an existing dependency (admin only, SET-05).
+type SetDependencyRevocationRequest struct {
+	TenantID        string `json:"tenant_id"`
+	EnvironmentID   string `json:"environment_id,omitempty"`
+	RefID           string `json:"ref_id"`
+	ExpectedVersion uint64 `json:"expected_version"`
+	Revoked         bool   `json:"revoked"`
+	Reason          string `json:"reason"`
+}
+
 // DependencyProjectionService owns Settings Provider/Runtime/Integration projections for CAP-STD-015.
 type DependencyProjectionService struct {
-	store DependencyProjectionStore
-	now   func() time.Time
+	store              DependencyProjectionStore
+	healthProducerAuth HealthProducerAuthorizer
+	now                func() time.Time
 }
 
 // NewDependencyProjectionService creates a new Settings dependency projection service.
@@ -398,6 +539,12 @@ func NewDependencyProjectionService(store DependencyProjectionStore) *Dependency
 	}
 }
 
+// WithHealthProducerAuthorizer attaches a server-side technical health producer authorizer (SET-04 / SET-05).
+func (s *DependencyProjectionService) WithHealthProducerAuthorizer(authz HealthProducerAuthorizer) *DependencyProjectionService {
+	s.healthProducerAuth = authz
+	return s
+}
+
 // WithClock overrides the service clock for deterministic freshness testing.
 func (s *DependencyProjectionService) WithClock(fn func() time.Time) *DependencyProjectionService {
 	if fn != nil {
@@ -406,7 +553,9 @@ func (s *DependencyProjectionService) WithClock(fn func() time.Time) *Dependency
 	return s
 }
 
-// UpsertProjection atomically records an authoritative Settings provider/runtime/integration health projection (P2-1).
+// UpsertProjection atomically registers or updates an administrative Settings provider/runtime/integration
+// projection. Strictly requires canonical Settings admin permission for req.Kind (SET-04 / SET-05);
+// operational health producers MUST use ReportDependencyHealth and cannot call UpsertProjection.
 func (s *DependencyProjectionService) UpsertProjection(
 	ctx context.Context,
 	auth AuthContext,
@@ -419,14 +568,14 @@ func (s *DependencyProjectionService) UpsertProjection(
 	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
 		return nil, err
 	}
-	if !auth.HasPermission(PermPlatformSettingsDependencyManage) && !auth.HasPermission(PermPlatformSettingsHealthReport) {
+	if !req.Kind.IsValid() {
+		return nil, ErrInvalidDependencyKind
+	}
+	if !auth.CanManageDependencyKind(req.Kind) {
 		return nil, ErrPermissionDenied
 	}
 	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
 		return nil, err
-	}
-	if !req.Kind.IsValid() {
-		return nil, ErrInvalidDependencyKind
 	}
 	if !req.HealthState.IsValid() {
 		return nil, ErrInvalidState
@@ -477,11 +626,11 @@ func (s *DependencyProjectionService) UpsertProjection(
 		if existing != nil {
 			if existing.EnvironmentID != "" {
 				if scopeErr := validateCallerScope(auth, existing.TenantID, existing.EnvironmentID); scopeErr != nil {
-					return nil, ErrCrossEnvironment
+					return nil, ErrNotFound
 				}
 			}
 			if existing.EnvironmentID != req.EnvironmentID {
-				return nil, ErrCrossEnvironment
+				return nil, ErrNotFound
 			}
 			if existing.Kind != req.Kind {
 				return nil, ErrInvalidDependencyKind
@@ -513,6 +662,226 @@ func (s *DependencyProjectionService) UpsertProjection(
 	})
 }
 
+// ReportDependencyHealth updates ONLY operational health state/freshness/evidence on an existing dependency
+// from a server-authenticated technical health producer (SET-04 / SET-05).
+// It CANNOT create a dependency, modify AllowedConsumers, alter Revoked status, or mutate identity/compatibility.
+func (s *DependencyProjectionService) ReportDependencyHealth(
+	ctx context.Context,
+	producer AuthenticatedHealthProducer,
+	req ReportDependencyHealthRequest,
+) (*DependencyProjection, error) {
+	now := s.now().UTC()
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if s.healthProducerAuth == nil {
+		return nil, ErrUnauthorizedHealthReport
+	}
+	if !validIdentifier(producer.ProducerID) || isWildcardScope(producer.ProducerID) ||
+		!validIdentifier(producer.TenantID) || isWildcardScope(producer.TenantID) {
+		return nil, ErrUnauthorizedHealthReport
+	}
+	if producer.EnvironmentID != "" && (!validIdentifier(producer.EnvironmentID) || isWildcardScope(producer.EnvironmentID)) {
+		return nil, ErrUnauthorizedHealthReport
+	}
+	if !validIdentifier(req.TenantID) || isWildcardScope(req.TenantID) {
+		return nil, ErrInvalidIdentifier
+	}
+	if req.TenantID != producer.TenantID {
+		return nil, ErrCrossTenant
+	}
+	if req.EnvironmentID != "" && (!validIdentifier(req.EnvironmentID) || isWildcardScope(req.EnvironmentID)) {
+		return nil, ErrInvalidIdentifier
+	}
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return nil, err
+	}
+	if req.ExpectedVersion == 0 {
+		return nil, ErrVersionConflict
+	}
+	if !req.HealthState.IsValid() {
+		return nil, ErrInvalidState
+	}
+	if strings.TrimSpace(req.AuthoritativeSource) == "" || !validSafeText(req.AuthoritativeSource) {
+		if containsRawSecretMaterial(req.AuthoritativeSource) {
+			return nil, ErrRawSecretRejected
+		}
+		return nil, fmt.Errorf("%w: authoritative_source", ErrInvalidIdentifier)
+	}
+	if strings.TrimSpace(req.EvidenceRef) == "" || !validSafeText(req.EvidenceRef) {
+		if containsRawSecretMaterial(req.EvidenceRef) {
+			return nil, ErrRawSecretRejected
+		}
+		return nil, fmt.Errorf("%w: evidence_ref", ErrInvalidIdentifier)
+	}
+	if req.Message != "" && !validSafeText(req.Message) {
+		if containsRawSecretMaterial(req.Message) {
+			return nil, ErrRawSecretRejected
+		}
+		return nil, fmt.Errorf("%w: message", ErrInvalidIdentifier)
+	}
+	if req.CheckedAt.IsZero() || req.ExpiresAt.IsZero() || !req.ExpiresAt.After(req.CheckedAt) {
+		return nil, ErrInvalidTimestamp
+	}
+	if req.CheckedAt.After(now.Add(1 * time.Minute)) {
+		return nil, ErrInvalidTimestamp
+	}
+
+	return s.store.UpsertAtomic(ctx, req.TenantID, req.RefID, func(existing *DependencyProjection) (*DependencyProjection, error) {
+		// SET-07 (P2-1): Uniform ErrUnauthorizedHealthReport across missing, cross-env, and unauthorized targets
+		// so health producers cannot probe dependency existence across environments or unauthorized kinds.
+		if existing == nil {
+			return nil, ErrUnauthorizedHealthReport
+		}
+		if req.EnvironmentID != "" && existing.EnvironmentID != req.EnvironmentID {
+			return nil, ErrUnauthorizedHealthReport
+		}
+		allowed, _, err := s.healthProducerAuth.AuthorizeHealthProducer(ctx, producer, existing)
+		if err != nil || !allowed {
+			return nil, ErrUnauthorizedHealthReport
+		}
+		if existing.Version != req.ExpectedVersion {
+			return nil, ErrVersionConflict
+		}
+		if req.CheckedAt.Before(existing.CheckedAt) {
+			return nil, ErrStaleHealthEvidence
+		}
+		// Strictly preserve administrative fields: Owner, Kind, DisplayName, AllowedConsumers, CompatibleAssetKinds, Revoked, TenantID, EnvironmentID.
+		next := existing.Clone()
+		next.HealthState = req.HealthState
+		next.CheckedAt = req.CheckedAt.UTC()
+		next.ExpiresAt = req.ExpiresAt.UTC()
+		next.AuthoritativeSource = strings.TrimSpace(req.AuthoritativeSource)
+		next.EvidenceRef = strings.TrimSpace(req.EvidenceRef)
+		next.Message = strings.TrimSpace(req.Message)
+		next.Version = existing.Version + 1
+		next.UpdatedAt = now
+		return next, nil
+	})
+}
+
+// UpdateDependencyConsumers replaces the AllowedConsumers ACL of an existing dependency (admin only, SET-05).
+func (s *DependencyProjectionService) UpdateDependencyConsumers(
+	ctx context.Context,
+	auth AuthContext,
+	req UpdateDependencyConsumersRequest,
+) (*DependencyProjection, error) {
+	now := s.now().UTC()
+	if auth.Offline {
+		return nil, ErrOfflineMutationForbidden
+	}
+	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
+		return nil, err
+	}
+	// SET-07 (P1-3): Pre-lookup permission gate prevents zero-permission/read-only existence oracles.
+	if !auth.CanManageAnyDependency() {
+		return nil, ErrPermissionDenied
+	}
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return nil, err
+	}
+	if req.ExpectedVersion == 0 {
+		return nil, ErrVersionConflict
+	}
+	if strings.TrimSpace(req.Reason) == "" || !validSafeText(req.Reason) {
+		if containsRawSecretMaterial(req.Reason) {
+			return nil, ErrRawSecretRejected
+		}
+		return nil, fmt.Errorf("%w: reason", ErrInvalidIdentifier)
+	}
+	consumers := make([]string, 0, len(req.AllowedConsumers))
+	seen := make(map[string]bool, len(req.AllowedConsumers))
+	for _, c := range req.AllowedConsumers {
+		if err := validateIdentifierOrSecret(c, "allowed_consumers"); err != nil {
+			return nil, err
+		}
+		if !seen[c] {
+			seen[c] = true
+			consumers = append(consumers, c)
+		}
+	}
+	return s.store.UpsertAtomic(ctx, req.TenantID, req.RefID, func(existing *DependencyProjection) (*DependencyProjection, error) {
+		if existing == nil {
+			return nil, ErrNotFound
+		}
+		if existing.EnvironmentID != "" {
+			if scopeErr := validateCallerScope(auth, existing.TenantID, existing.EnvironmentID); scopeErr != nil {
+				return nil, ErrNotFound
+			}
+			if req.EnvironmentID != "" && req.EnvironmentID != existing.EnvironmentID {
+				return nil, ErrNotFound
+			}
+		}
+		if !auth.CanManageDependencyKind(existing.Kind) {
+			return nil, ErrNotFound
+		}
+		if existing.Version != req.ExpectedVersion {
+			return nil, ErrVersionConflict
+		}
+		next := existing.Clone()
+		next.AllowedConsumers = consumers
+		next.Version = existing.Version + 1
+		next.UpdatedAt = now
+		return next, nil
+	})
+}
+
+// SetDependencyRevocation revokes or restores an existing dependency (admin only, SET-05).
+func (s *DependencyProjectionService) SetDependencyRevocation(
+	ctx context.Context,
+	auth AuthContext,
+	req SetDependencyRevocationRequest,
+) (*DependencyProjection, error) {
+	now := s.now().UTC()
+	if auth.Offline {
+		return nil, ErrOfflineMutationForbidden
+	}
+	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
+		return nil, err
+	}
+	// SET-07 (P1-3): Pre-lookup permission gate prevents zero-permission/read-only existence oracles.
+	if !auth.CanManageAnyDependency() {
+		return nil, ErrPermissionDenied
+	}
+	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
+		return nil, err
+	}
+	if req.ExpectedVersion == 0 {
+		return nil, ErrVersionConflict
+	}
+	if strings.TrimSpace(req.Reason) == "" || !validSafeText(req.Reason) {
+		if containsRawSecretMaterial(req.Reason) {
+			return nil, ErrRawSecretRejected
+		}
+		return nil, fmt.Errorf("%w: reason", ErrInvalidIdentifier)
+	}
+	return s.store.UpsertAtomic(ctx, req.TenantID, req.RefID, func(existing *DependencyProjection) (*DependencyProjection, error) {
+		if existing == nil {
+			return nil, ErrNotFound
+		}
+		if existing.EnvironmentID != "" {
+			if scopeErr := validateCallerScope(auth, existing.TenantID, existing.EnvironmentID); scopeErr != nil {
+				return nil, ErrNotFound
+			}
+			if req.EnvironmentID != "" && req.EnvironmentID != existing.EnvironmentID {
+				return nil, ErrNotFound
+			}
+		}
+		if !auth.CanManageDependencyKind(existing.Kind) {
+			return nil, ErrNotFound
+		}
+		if existing.Version != req.ExpectedVersion {
+			return nil, ErrVersionConflict
+		}
+		next := existing.Clone()
+		next.Revoked = req.Revoked
+		next.Message = strings.TrimSpace(req.Reason)
+		next.Version = existing.Version + 1
+		next.UpdatedAt = now
+		return next, nil
+	})
+}
+
 func (s *DependencyProjectionService) evaluateFreshness(proj *DependencyProjection, now time.Time) *DependencyProjection {
 	cp := proj.Clone()
 	if cp.Revoked {
@@ -530,6 +899,7 @@ func (s *DependencyProjectionService) evaluateFreshness(proj *DependencyProjecti
 }
 
 // InspectProjection returns a freshness-evaluated Settings projection for an authorized reader.
+// Cross-environment or unauthorized-kind lookups return uniform ErrNotFound (SET-07 anti-oracle).
 func (s *DependencyProjectionService) InspectProjection(
 	ctx context.Context,
 	auth AuthContext,
@@ -538,9 +908,7 @@ func (s *DependencyProjectionService) InspectProjection(
 	if err := validateCallerScope(auth, tenantID, envID); err != nil {
 		return nil, err
 	}
-	if !auth.HasPermission(PermPlatformSettingsDependencyRead) &&
-		!auth.HasPermission(PermPlatformSettingsDependencyManage) &&
-		!auth.HasPermission(PermPlatformSettingsHealthReport) {
+	if !auth.CanReadAnyDependency() {
 		return nil, ErrPermissionDenied
 	}
 	if err := validateIdentifierOrSecret(refID, "ref_id"); err != nil {
@@ -550,21 +918,38 @@ func (s *DependencyProjectionService) InspectProjection(
 	if err != nil {
 		return nil, err
 	}
+	if !auth.CanReadDependencyKind(proj.Kind) {
+		return nil, ErrNotFound
+	}
 	if proj.EnvironmentID != "" {
 		if err := validateCallerScope(auth, proj.TenantID, proj.EnvironmentID); err != nil {
-			return nil, ErrCrossEnvironment
+			return nil, ErrNotFound
 		}
 		if envID != "" && envID != proj.EnvironmentID {
-			return nil, ErrCrossEnvironment
+			return nil, ErrNotFound
 		}
 	}
 	fresh := s.evaluateFreshness(proj, s.now().UTC())
-	if consumerProduct != "" && len(fresh.AllowedConsumers) > 0 && !containsExact(fresh.AllowedConsumers, consumerProduct) {
-		fresh.HealthState = DependencyStateUnauthorized
-		fresh.DisplayName = "[RESTRICTED]"
-		fresh.Message = "consumer is not authorized for this dependency"
+	if consumerProduct != "" && (len(fresh.AllowedConsumers) == 0 || !containsExact(fresh.AllowedConsumers, consumerProduct)) {
+		redactUnauthorizedProjection(fresh)
 	}
 	return fresh, nil
+}
+
+// redactUnauthorizedProjection clears protected metadata when consumerProduct is unauthorized (CAP-STD-015 §15 / SET-07 P2-2).
+func redactUnauthorizedProjection(fresh *DependencyProjection) {
+	fresh.HealthState = DependencyStateUnauthorized
+	fresh.DisplayName = "[RESTRICTED]"
+	fresh.Message = "consumer is not authorized for this dependency"
+	fresh.AllowedConsumers = nil
+	fresh.CompatibleAssetKinds = nil
+	fresh.AuthoritativeSource = ""
+	fresh.EvidenceRef = ""
+	fresh.Revoked = false
+	fresh.CheckedAt = time.Time{}
+	fresh.ExpiresAt = time.Time{}
+	fresh.Version = 0
+	fresh.UpdatedAt = time.Time{}
 }
 
 // ListProjections discovers Settings projections visible in the caller's tenant and environment scope.
@@ -577,13 +962,15 @@ func (s *DependencyProjectionService) ListProjections(
 	if err := validateCallerScope(auth, tenantID, envID); err != nil {
 		return nil, err
 	}
-	if !auth.HasPermission(PermPlatformSettingsDependencyRead) &&
-		!auth.HasPermission(PermPlatformSettingsDependencyManage) &&
-		!auth.HasPermission(PermPlatformSettingsHealthReport) {
+	if kind != "" {
+		if !kind.IsValid() {
+			return nil, ErrInvalidDependencyKind
+		}
+		if !auth.CanReadDependencyKind(kind) {
+			return nil, ErrPermissionDenied
+		}
+	} else if !auth.CanReadAnyDependency() {
 		return nil, ErrPermissionDenied
-	}
-	if kind != "" && !kind.IsValid() {
-		return nil, ErrInvalidDependencyKind
 	}
 	items, err := s.store.List(ctx, tenantID)
 	if err != nil {
@@ -595,6 +982,9 @@ func (s *DependencyProjectionService) ListProjections(
 		if kind != "" && p.Kind != kind {
 			continue
 		}
+		if !auth.CanReadDependencyKind(p.Kind) {
+			continue
+		}
 		if p.EnvironmentID != "" {
 			if err := validateCallerScope(auth, p.TenantID, p.EnvironmentID); err != nil {
 				continue
@@ -604,10 +994,8 @@ func (s *DependencyProjectionService) ListProjections(
 			}
 		}
 		fresh := s.evaluateFreshness(p, now)
-		if consumerProduct != "" && len(fresh.AllowedConsumers) > 0 && !containsExact(fresh.AllowedConsumers, consumerProduct) {
-			fresh.HealthState = DependencyStateUnauthorized
-			fresh.DisplayName = "[RESTRICTED]"
-			fresh.Message = "consumer is not authorized for this dependency"
+		if consumerProduct != "" && (len(fresh.AllowedConsumers) == 0 || !containsExact(fresh.AllowedConsumers, consumerProduct)) {
+			redactUnauthorizedProjection(fresh)
 		}
 		out = append(out, fresh)
 	}
@@ -671,7 +1059,7 @@ func (s *DependencyProjectionService) VerifyRuntimeHealthEvidence(
 		if proj.EnvironmentID != "" && proj.EnvironmentID != req.EnvironmentID {
 			return RuntimeHealthCheckResult{Authorized: false, EffectiveState: DependencyStateUnauthorized, Reason: "dependency environment mismatch"}, nil
 		}
-		if req.ConsumerProduct != "" && len(proj.AllowedConsumers) > 0 && !containsExact(proj.AllowedConsumers, req.ConsumerProduct) {
+		if req.ConsumerProduct == "" || len(proj.AllowedConsumers) == 0 || !containsExact(proj.AllowedConsumers, req.ConsumerProduct) {
 			return RuntimeHealthCheckResult{Authorized: false, EffectiveState: DependencyStateUnauthorized, Reason: "consumer not authorized for dependency"}, nil
 		}
 		if expectedKind, ok := req.ExpectedKindsByRef[refID]; ok && expectedKind != "" && proj.Kind != expectedKind {

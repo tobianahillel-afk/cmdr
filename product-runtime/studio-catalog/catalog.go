@@ -1445,7 +1445,7 @@ func (s *DefaultCatalogService) Open(ctx context.Context, auth AuthContext, req 
 
 	// Caller must have read permission for this kind
 	if !auth.CanReadAssetKind(asset.Type) {
-		return nil, NewPermissionDeniedError(fmt.Sprintf("perm.studio.%s.read", asset.Type), corrID)
+		return nil, NewPermissionDeniedError(canonicalAssetReadPermission(asset.Type), corrID)
 	}
 
 	targetSurface := "builder"
@@ -1656,7 +1656,7 @@ func (s *DefaultCatalogService) ClonePreparation(ctx context.Context, auth AuthC
 	}
 
 	if !auth.CanReadAssetKind(source.Type) {
-		return nil, NewPermissionDeniedError(fmt.Sprintf("perm.studio.%s.read", source.Type), corrID)
+		return nil, NewPermissionDeniedError(canonicalAssetReadPermission(source.Type), corrID)
 	}
 
 	now := time.Now().UTC()

@@ -17,13 +17,15 @@ func TestAuthorizationAndTenantIsolationDependencyProjection(t *testing.T) {
 	svc := NewDependencyProjectionService(NewInMemoryDependencyProjectionStore()).
 		WithClock(func() time.Time { return now })
 
-	settingsAdmin := NewAuthContext("set-admin", "tenant-a", PermPlatformSettingsDependencyManage).
-		WithEnvironment("env-prod", "env-prod")
-	studioReader := NewAuthContext("studio-user", "tenant-a", PermPlatformSettingsDependencyRead).
+	settingsAdmin := NewAuthContext("set-admin", "tenant-a",
+		PermPlatformSettingsSandboxManage, PermPlatformSettingsModelProviderManage, PermPlatformSettingsIntegrationManage,
+	).WithEnvironment("env-prod", "env-prod")
+	studioReader := NewAuthContext("studio-user", "tenant-a", PermSettingsHealthRead).
 		WithEnvironment("env-prod", "env-prod")
 	noPerm := NewAuthContext("viewer", "tenant-a").WithEnvironment("env-prod", "env-prod")
-	tenantB := NewAuthContext("set-admin-b", "tenant-b", PermPlatformSettingsDependencyManage).
-		WithEnvironment("env-prod", "env-prod")
+	tenantB := NewAuthContext("set-admin-b", "tenant-b",
+		PermPlatformSettingsSandboxManage, PermPlatformSettingsModelProviderManage, PermPlatformSettingsIntegrationManage,
+	).WithEnvironment("env-prod", "env-prod")
 
 	baseReq := UpsertDependencyProjectionRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "rt-worker-1",
@@ -66,8 +68,8 @@ func TestAuthorizationAndTenantIsolationDependencyProjection(t *testing.T) {
 	}
 	rebindEnv := baseReq
 	rebindEnv.EnvironmentID = ""
-	if _, err := svc.UpsertProjection(ctx, settingsAdmin, rebindEnv); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("environment rebinding must fail, got %v", err)
+	if _, err := svc.UpsertProjection(ctx, settingsAdmin, rebindEnv); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("environment rebinding must fail uniformly with ErrNotFound, got %v", err)
 	}
 
 	// Monotonic CheckedAt enforcement rejects older timestamp.
@@ -84,9 +86,9 @@ func TestAuthorizationAndTenantIsolationDependencyProjection(t *testing.T) {
 	if _, err := svc.InspectProjection(ctx, tenantB, "tenant-a", "env-prod", "rt-worker-1", "cmdr-studio"); !errors.Is(err, ErrCrossTenant) {
 		t.Fatalf("cross-tenant inspect must fail: %v", err)
 	}
-	devReader := NewAuthContext("dev-reader", "tenant-a", PermPlatformSettingsDependencyRead).WithEnvironment("env-dev", "env-dev")
-	if _, err := svc.InspectProjection(ctx, devReader, "tenant-a", "env-dev", "rt-worker-1", "cmdr-studio"); !errors.Is(err, ErrCrossEnvironment) {
-		t.Fatalf("cross-env inspect must fail: %v", err)
+	devReader := NewAuthContext("dev-reader", "tenant-a", PermSettingsHealthRead).WithEnvironment("env-dev", "env-dev")
+	if _, err := svc.InspectProjection(ctx, devReader, "tenant-a", "env-dev", "rt-worker-1", "cmdr-studio"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-env inspect must fail uniformly with ErrNotFound (SET-07), got %v", err)
 	}
 
 	// Unauthorized consumer sees DependencyStateUnauthorized.
@@ -169,10 +171,13 @@ func TestFileDependencyProjectionStoreDurabilityAndRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := NewDependencyProjectionService(store).WithClock(func() time.Time { return now })
-	admin := NewAuthContext("set-admin", "tenant-a", PermPlatformSettingsHealthReport)
+	admin := NewAuthContext("set-admin", "tenant-a",
+		PermPlatformSettingsModelProviderManage, PermPlatformSettingsSandboxManage, PermPlatformSettingsIntegrationManage,
+	)
 	if _, err := svc.UpsertProjection(ctx, admin, UpsertDependencyProjectionRequest{
 		TenantID: "tenant-a", RefID: "prov-model-1", Kind: DependencyKindProvider, DisplayName: "Provider One",
-		HealthState: DependencyStateDegraded, CheckedAt: now, ExpiresAt: now.Add(5 * time.Minute),
+		HealthState: DependencyStateDegraded, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(5 * time.Minute),
 		AuthoritativeSource: "settings-probe", EvidenceRef: "ev-1",
 	}); err != nil {
 		t.Fatal(err)
@@ -321,7 +326,9 @@ func TestL2Round1DependencyProjectionSecurityRegressions(t *testing.T) {
 	// P1-7: VerifyRuntimeHealthEvidence rejects incompatible asset kind, mismatched dependency kind,
 	// upgrading revoked/unavailable/unauthorized to degraded, and validates canonical multi-dep EvidenceRef!
 	svc := NewDependencyProjectionService(NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
-	admin := NewAuthContext("set-admin", "tenant-a", PermPlatformSettingsDependencyManage).WithEnvironment("env-prod", "env-prod")
+	admin := NewAuthContext("set-admin", "tenant-a",
+		PermPlatformSettingsSandboxManage, PermPlatformSettingsModelProviderManage, PermPlatformSettingsIntegrationManage,
+	).WithEnvironment("env-prod", "env-prod")
 
 	_, _ = svc.UpsertProjection(ctx, admin, UpsertDependencyProjectionRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-wf-only", Kind: DependencyKindProvider,

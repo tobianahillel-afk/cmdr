@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -103,6 +104,156 @@ type RecordObservedExternalOutcomeRequest struct {
 	CorrelationID   string    `json:"correlation_id,omitempty"`
 }
 
+// AuthenticatedConsumerContext carries server-verified consumer identity, tenant/environment scope,
+// product, and requested action across the Settings/Security secret reference boundary (SET-06).
+type AuthenticatedConsumerContext struct {
+	PrincipalID                    string
+	TenantID                       string
+	EnvironmentID                  string
+	AuthorizedTenants              []string
+	AuthorizedEnvironments         []string
+	ExplicitAuthorizedTenants      bool
+	ExplicitAuthorizedEnvironments bool
+	ConsumerProduct                string
+	Action                         string
+}
+
+type authenticatedConsumerCtxKey struct{}
+
+// WithAuthenticatedConsumerContext attaches server-verified consumer identity to ctx (SET-06).
+// Non-nil empty AuthorizedTenants / AuthorizedEnvironments slices are preserved as non-nil empty
+// and set ExplicitAuthorizedTenants / ExplicitAuthorizedEnvironments so empty scopes always fail closed (Codex P1).
+func WithAuthenticatedConsumerContext(ctx context.Context, consumer AuthenticatedConsumerContext) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cp := consumer
+	if consumer.AuthorizedTenants != nil {
+		cp.ExplicitAuthorizedTenants = true
+		cp.AuthorizedTenants = make([]string, len(consumer.AuthorizedTenants))
+		copy(cp.AuthorizedTenants, consumer.AuthorizedTenants)
+	}
+	if consumer.AuthorizedEnvironments != nil {
+		cp.ExplicitAuthorizedEnvironments = true
+		cp.AuthorizedEnvironments = make([]string, len(consumer.AuthorizedEnvironments))
+		copy(cp.AuthorizedEnvironments, consumer.AuthorizedEnvironments)
+	}
+	return context.WithValue(ctx, authenticatedConsumerCtxKey{}, cp)
+}
+
+// AuthenticatedConsumerFromContext extracts server-verified consumer identity from ctx.
+func AuthenticatedConsumerFromContext(ctx context.Context) (AuthenticatedConsumerContext, bool) {
+	if ctx == nil {
+		return AuthenticatedConsumerContext{}, false
+	}
+	v, ok := ctx.Value(authenticatedConsumerCtxKey{}).(AuthenticatedConsumerContext)
+	return v, ok
+}
+
+// ConsumerAccessPolicy evaluates whether an authenticated consumer is genuinely authorized
+// under ref.AccessPolicyRef and req.RequiredScope (SET-06).
+type ConsumerAccessPolicy interface {
+	AuthorizeConsumerSecretAccess(ctx context.Context, consumer AuthenticatedConsumerContext, ref *SecretReference, req ConsumerSecretCheckRequest) (bool, string, error)
+}
+
+type consumerPolicyKey struct {
+	tenantID        string
+	envID           string
+	consumerProduct string
+	policyRef       string
+	scope           string
+	action          string
+}
+
+// DefaultConsumerAccessPolicy is a first-party, fail-closed server-side policy evaluator for
+// SecretReference.AccessPolicyRef and ConsumerSecretCheckRequest.RequiredScope (SET-06).
+type DefaultConsumerAccessPolicy struct {
+	mu      sync.RWMutex
+	allowed map[consumerPolicyKey]bool
+}
+
+// NewDefaultConsumerAccessPolicy constructs a fail-closed DefaultConsumerAccessPolicy.
+func NewDefaultConsumerAccessPolicy() *DefaultConsumerAccessPolicy {
+	return &DefaultConsumerAccessPolicy{allowed: make(map[consumerPolicyKey]bool)}
+}
+
+// Allow grants an explicit non-wildcard (tenant, env, consumerProduct, policyRef, scope, action) tuple.
+func (p *DefaultConsumerAccessPolicy) Allow(tenantID, envID, consumerProduct, policyRef, scope, action string) {
+	if p == nil || !validIdentifier(tenantID) || isWildcardScope(tenantID) ||
+		!validIdentifier(consumerProduct) || isWildcardScope(consumerProduct) {
+		return
+	}
+	if envID != "" && (!validIdentifier(envID) || isWildcardScope(envID)) {
+		return
+	}
+	if policyRef != "" && (!validSafeText(policyRef) || isWildcardScope(policyRef)) {
+		return
+	}
+	if scope != "" && (!validIdentifier(scope) || isWildcardScope(scope)) {
+		return
+	}
+	if action != "" && (!validIdentifier(action) || isWildcardScope(action)) {
+		return
+	}
+	p.mu.Lock()
+	p.allowed[consumerPolicyKey{
+		tenantID:        tenantID,
+		envID:           envID,
+		consumerProduct: consumerProduct,
+		policyRef:       policyRef,
+		scope:           scope,
+		action:          action,
+	}] = true
+	p.mu.Unlock()
+}
+
+// Revoke immediately revokes a previously granted consumer secret policy tuple.
+func (p *DefaultConsumerAccessPolicy) Revoke(tenantID, envID, consumerProduct, policyRef, scope, action string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.allowed, consumerPolicyKey{
+		tenantID:        tenantID,
+		envID:           envID,
+		consumerProduct: consumerProduct,
+		policyRef:       policyRef,
+		scope:           scope,
+		action:          action,
+	})
+	p.mu.Unlock()
+}
+
+// AuthorizeConsumerSecretAccess evaluates policy authorization fail-closed (SET-06).
+func (p *DefaultConsumerAccessPolicy) AuthorizeConsumerSecretAccess(
+	ctx context.Context,
+	consumer AuthenticatedConsumerContext,
+	ref *SecretReference,
+	req ConsumerSecretCheckRequest,
+) (bool, string, error) {
+	if p == nil || ctx == nil || ctx.Err() != nil || ref == nil {
+		return false, "consumer secret policy unavailable", ErrPermissionDenied
+	}
+	action := strings.TrimSpace(req.Action)
+	if action == "" {
+		action = strings.TrimSpace(consumer.Action)
+	}
+	p.mu.RLock()
+	ok := p.allowed[consumerPolicyKey{
+		tenantID:        ref.TenantID,
+		envID:           ref.EnvironmentID,
+		consumerProduct: consumer.ConsumerProduct,
+		policyRef:       ref.AccessPolicyRef,
+		scope:           req.RequiredScope,
+		action:          action,
+	}]
+	p.mu.RUnlock()
+	if !ok {
+		return false, "consumer secret access policy denied", nil
+	}
+	return true, "", nil
+}
+
 // ConsumerSecretCheckRequest is sent by an authorized consumer product (Studio, Endpoint, Integration)
 // across the Settings/Security boundary to verify a Secret Reference without reading any secret value.
 type ConsumerSecretCheckRequest struct {
@@ -114,6 +265,8 @@ type ConsumerSecretCheckRequest struct {
 	CallerEnvironmentID          string   `json:"caller_environment_id,omitempty"`
 	CallerAuthorizedEnvironments []string `json:"caller_authorized_environments,omitempty"`
 	ConsumerProduct              string   `json:"consumer_product"`
+	Action                       string   `json:"action,omitempty"`
+	ExpectedVersion              uint64   `json:"expected_version,omitempty"`
 	ExpectedSecretType           string   `json:"expected_secret_type,omitempty"`
 	RequiredScope                string   `json:"required_scope,omitempty"`
 }
@@ -135,16 +288,20 @@ type ConsumerSecretCheckResult struct {
 
 // SecretReferenceService implements CAP-SET-009 Secret Reference administrative lifecycle,
 // rotation/revocation handoff boundaries, immutable audit provenance, and consumer verification.
+// Governed Class-2 mutations fail CLOSED unless sodPolicy, stepUpPolicy (when required),
+// and governanceGate are explicitly configured and return positive decisions (SET-01).
 type SecretReferenceService struct {
 	store          SecretReferenceStore
 	now            func() time.Time
 	sodPolicy      SoDPolicy
 	stepUpPolicy   StepUpPolicy
 	governanceGate Class2GovernanceGate
+	consumerPolicy ConsumerAccessPolicy
 	seq            uint64
 }
 
 // NewSecretReferenceService creates a CAP-SET-009 service backed by the given store.
+// Class-2 mutations fail closed until SoDPolicy, StepUpPolicy, and Class2GovernanceGate are configured (SET-01).
 func NewSecretReferenceService(store SecretReferenceStore) *SecretReferenceService {
 	if store == nil {
 		store = NewInMemorySecretReferenceStore()
@@ -153,6 +310,12 @@ func NewSecretReferenceService(store SecretReferenceStore) *SecretReferenceServi
 		store: store,
 		now:   func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// WithConsumerAccessPolicy attaches a server-side policy evaluator for consumer secret resolution (SET-06).
+func (s *SecretReferenceService) WithConsumerAccessPolicy(policy ConsumerAccessPolicy) *SecretReferenceService {
+	s.consumerPolicy = policy
+	return s
 }
 
 // WithClock overrides the service clock (useful for deterministic expiry/freshness verification).
@@ -237,24 +400,29 @@ func (s *SecretReferenceService) checkPolicyControls(
 	tenantID, envID, refID, action, createdBy, updatedBy, reason string,
 	requireStepUp bool,
 ) error {
-	if s.sodPolicy != nil {
-		allowed, msg, err := s.sodPolicy.CheckSeparationOfDuties(ctx, SoDCheckRequest{
-			TenantID:         tenantID,
-			EnvironmentID:    envID,
-			RefID:            refID,
-			Action:           action,
-			ActorPrincipalID: auth.PrincipalID,
-			CreatedBy:        createdBy,
-			UpdatedBy:        updatedBy,
-		})
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrSoDViolation, err)
-		}
-		if !allowed {
-			return fmt.Errorf("%w: %s", ErrSoDViolation, msg)
-		}
+	// SET-01: Fail CLOSED when any required governance/SoD/step-up policy dependency is absent.
+	if s.sodPolicy == nil {
+		return fmt.Errorf("%w: separation of duties policy is not configured", ErrSoDViolation)
 	}
-	if requireStepUp && s.stepUpPolicy != nil {
+	allowed, msg, err := s.sodPolicy.CheckSeparationOfDuties(ctx, SoDCheckRequest{
+		TenantID:         tenantID,
+		EnvironmentID:    envID,
+		RefID:            refID,
+		Action:           action,
+		ActorPrincipalID: auth.PrincipalID,
+		CreatedBy:        createdBy,
+		UpdatedBy:        updatedBy,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSoDViolation, err)
+	}
+	if !allowed {
+		return fmt.Errorf("%w: %s", ErrSoDViolation, msg)
+	}
+	if requireStepUp {
+		if s.stepUpPolicy == nil {
+			return fmt.Errorf("%w: step-up authentication policy is not configured", ErrStepUpRequired)
+		}
 		allowed, msg, err := s.stepUpPolicy.VerifyStepUp(ctx, StepUpCheckRequest{
 			TenantID:          tenantID,
 			EnvironmentID:     envID,
@@ -273,21 +441,22 @@ func (s *SecretReferenceService) checkPolicyControls(
 			return fmt.Errorf("%w: %s", ErrStepUpRequired, msg)
 		}
 	}
-	if s.governanceGate != nil {
-		allowed, msg, err := s.governanceGate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
-			TenantID:         tenantID,
-			EnvironmentID:    envID,
-			RefID:            refID,
-			Action:           action,
-			ActorPrincipalID: auth.PrincipalID,
-			Reason:           reason,
-		})
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrGovernancePolicyBlocked, err)
-		}
-		if !allowed {
-			return fmt.Errorf("%w: %s", ErrGovernancePolicyBlocked, msg)
-		}
+	if s.governanceGate == nil {
+		return fmt.Errorf("%w: OPEN-013 Class-2 governance gate is not configured", ErrGovernancePolicyBlocked)
+	}
+	allowed, msg, err = s.governanceGate.EvaluateClass2Authority(ctx, Class2GovernanceRequest{
+		TenantID:         tenantID,
+		EnvironmentID:    envID,
+		RefID:            refID,
+		Action:           action,
+		ActorPrincipalID: auth.PrincipalID,
+		Reason:           reason,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrGovernancePolicyBlocked, err)
+	}
+	if !allowed {
+		return fmt.Errorf("%w: %s", ErrGovernancePolicyBlocked, msg)
 	}
 	return nil
 }
@@ -308,7 +477,7 @@ func (s *SecretReferenceService) RegisterSecretReference(
 			TenantID:         req.TenantID,
 			EnvironmentID:    req.EnvironmentID,
 			RefID:            req.RefID,
-			Action:           "register-reference",
+			Action:           ActionSecretRegister,
 			Outcome:          "denied",
 			Reason:           reason,
 			Timestamp:        now,
@@ -378,7 +547,7 @@ func (s *SecretReferenceService) RegisterSecretReference(
 		}
 	}
 
-	if err := s.checkPolicyControls(ctx, auth, req.TenantID, req.EnvironmentID, req.RefID, "register-reference", "", "", req.Reason, false); err != nil {
+	if err := s.checkPolicyControls(ctx, auth, req.TenantID, req.EnvironmentID, req.RefID, ActionSecretRegister, "", "", req.Reason, false); err != nil {
 		return recordDeny(err.Error(), err)
 	}
 
@@ -425,7 +594,7 @@ func (s *SecretReferenceService) RegisterSecretReference(
 		TenantID:         ref.TenantID,
 		EnvironmentID:    ref.EnvironmentID,
 		RefID:            ref.RefID,
-		Action:           "register-reference",
+		Action:           ActionSecretRegister,
 		Outcome:          "allowed",
 		Reason:           strings.TrimSpace(req.Reason),
 		AfterState:       ref.State,
@@ -476,11 +645,12 @@ func (s *SecretReferenceService) InspectSecretReference(
 		return nil, err
 	}
 	if ref.EnvironmentID != "" {
+		// SET-07: Return uniform ErrNotFound across unauthorized environments to prevent existence oracles.
 		if err := validateCallerScope(auth, ref.TenantID, ref.EnvironmentID); err != nil {
-			return nil, ErrCrossEnvironment
+			return nil, ErrNotFound
 		}
 		if req.EnvironmentID != "" && req.EnvironmentID != ref.EnvironmentID {
-			return nil, ErrCrossEnvironment
+			return nil, ErrNotFound
 		}
 	}
 	eff, expired := s.effectiveStateAt(ref, now)
@@ -566,16 +736,16 @@ func validReferenceTransition(from, to SecretReferenceState) bool {
 func transitionActionName(from, to SecretReferenceState) (string, bool) {
 	switch to {
 	case SecretRefStateRotating:
-		return "start-rotation", true
+		return ActionSecretStartRotation, true
 	case SecretRefStateActive:
 		if from == SecretRefStateRotating {
-			return "complete-rotation", true
+			return ActionSecretCompleteRotation, true
 		}
-		return "activate-reference", false
+		return ActionSecretActivate, false
 	case SecretRefStateRevoked:
-		return "revoke-reference", true
+		return ActionSecretRevoke, true
 	case SecretRefStateExpired:
-		return "expire-reference", false
+		return ActionSecretExpire, false
 	default:
 		return "transition-reference", false
 	}
@@ -592,6 +762,9 @@ func (s *SecretReferenceService) TransitionSecretReference(
 	corr := s.normalizeCorrelation(req.CorrelationID)
 	now := s.now().UTC()
 	auditEnv := req.EnvironmentID
+	if auditEnv == "" {
+		auditEnv = auth.EnvironmentID
+	}
 
 	recordDeny := func(action string, beforeState SecretReferenceState, beforeVer uint64, reason string, err error) (*SecretReference, error) {
 		s.emitAudit(ctx, AdministrativeAuditEvent{
@@ -644,16 +817,17 @@ func (s *SecretReferenceService) TransitionSecretReference(
 
 	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return recordDeny("transition-reference", "", 0, err.Error(), err)
+		return recordDeny("transition-reference", "", 0, "secret reference not found or unauthorized", ErrNotFound)
 	}
 	if cur.EnvironmentID != "" {
-		auditEnv = cur.EnvironmentID
+		// SET-07: Return uniform ErrNotFound and do NOT record target state/version/environment in audit on cross-env denial.
 		if err := validateCallerScope(auth, cur.TenantID, cur.EnvironmentID); err != nil {
-			return recordDeny("transition-reference", cur.State, cur.Version, "cross-environment forbidden", ErrCrossEnvironment)
+			return recordDeny("transition-reference", "", 0, "secret reference not found or unauthorized", ErrNotFound)
 		}
 		if req.EnvironmentID != "" && req.EnvironmentID != cur.EnvironmentID {
-			return recordDeny("transition-reference", cur.State, cur.Version, "request environment mismatch", ErrCrossEnvironment)
+			return recordDeny("transition-reference", "", 0, "secret reference not found or unauthorized", ErrNotFound)
 		}
+		auditEnv = cur.EnvironmentID
 	}
 	// Evaluate effective time-aware state so a time-expired pending/active ref cannot bypass expired -> active prohibition (P1-4),
 	// while a ref explicitly in SecretRefStateRotating may complete rotating -> active (with SoD, step-up, and future ExpiresAt).
@@ -748,9 +922,15 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 	corr := s.normalizeCorrelation(req.CorrelationID)
 	now := s.now().UTC()
 	auditEnv := req.EnvironmentID
+	if auditEnv == "" {
+		auditEnv = auth.EnvironmentID
+	}
 	action := "external-handoff"
-	if req.Operation == "rotate-underlying-secret" || req.Operation == "revoke-underlying-credential" {
-		action = "external-handoff:" + req.Operation
+	switch req.Operation {
+	case "rotate-underlying-secret":
+		action = ActionSecretExternalRotate
+	case "revoke-underlying-credential":
+		action = ActionSecretExternalRevoke
 	}
 	recordDeny := func(beforeState SecretReferenceState, beforeVer uint64, reason string, err error) (*ExternalOperationHandoff, error) {
 		s.emitAudit(ctx, AdministrativeAuditEvent{
@@ -810,16 +990,17 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 
 	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return recordDeny("", 0, err.Error(), err)
+		return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
 	}
 	if cur.EnvironmentID != "" {
-		auditEnv = cur.EnvironmentID
+		// SET-07: Uniform anti-oracle response without leaking target state/version/env.
 		if err := validateCallerScope(auth, cur.TenantID, cur.EnvironmentID); err != nil {
-			return recordDeny(cur.State, cur.Version, "cross-environment forbidden", ErrCrossEnvironment)
+			return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
 		}
 		if req.EnvironmentID != "" && req.EnvironmentID != cur.EnvironmentID {
-			return recordDeny(cur.State, cur.Version, "request environment mismatch", ErrCrossEnvironment)
+			return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
 		}
+		auditEnv = cur.EnvironmentID
 	}
 	// Run SoD/step-up/OPEN-013 controls BEFORE checking revoked state to avoid pre-control state oracle (P1-1).
 	if err := s.checkPolicyControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, action, cur.CreatedBy, cur.UpdatedBy, req.Reason, true); err != nil {
@@ -873,6 +1054,9 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 	corr := s.normalizeCorrelation(req.CorrelationID)
 	now := s.now().UTC()
 	auditEnv := req.EnvironmentID
+	if auditEnv == "" {
+		auditEnv = auth.EnvironmentID
+	}
 
 	recordDeny := func(beforeState SecretReferenceState, beforeVer uint64, reason string, err error) (*SecretReference, error) {
 		s.emitAudit(ctx, AdministrativeAuditEvent{
@@ -881,7 +1065,7 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 			TenantID:         req.TenantID,
 			EnvironmentID:    auditEnv,
 			RefID:            req.RefID,
-			Action:           "record-external-outcome",
+			Action:           ActionSecretRecordExternalOutcome,
 			Outcome:          "denied",
 			Reason:           reason,
 			BeforeState:      beforeState,
@@ -927,18 +1111,19 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 
 	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return recordDeny("", 0, err.Error(), err)
+		return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
 	}
 	if cur.EnvironmentID != "" {
-		auditEnv = cur.EnvironmentID
+		// SET-07: Uniform anti-oracle response without leaking target state/version/env.
 		if err := validateCallerScope(auth, cur.TenantID, cur.EnvironmentID); err != nil {
-			return recordDeny(cur.State, cur.Version, "cross-environment forbidden", ErrCrossEnvironment)
+			return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
 		}
 		if req.EnvironmentID != "" && req.EnvironmentID != cur.EnvironmentID {
-			return recordDeny(cur.State, cur.Version, "request environment mismatch", ErrCrossEnvironment)
+			return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
 		}
+		auditEnv = cur.EnvironmentID
 	}
-	if err := s.checkPolicyControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, "record-external-outcome", cur.CreatedBy, cur.UpdatedBy, req.Summary, false); err != nil {
+	if err := s.checkPolicyControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, ActionSecretRecordExternalOutcome, cur.CreatedBy, cur.UpdatedBy, req.Summary, false); err != nil {
 		return recordDeny(cur.State, cur.Version, err.Error(), err)
 	}
 	if req.Operation == "rotate-underlying-secret" && (cur.State == SecretRefStatePending || cur.State == SecretRefStateRevoked) {
@@ -979,7 +1164,7 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 
 	auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 		CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: next.TenantID, EnvironmentID: next.EnvironmentID,
-		RefID: next.RefID, Action: "record-external-outcome", Outcome: "allowed",
+		RefID: next.RefID, Action: ActionSecretRecordExternalOutcome, Outcome: "allowed",
 		Reason: outcome.Summary, BeforeState: cur.State, AfterState: next.State,
 		BeforeVersion: cur.Version, AfterVersion: next.Version, Timestamp: now,
 	})
@@ -990,9 +1175,9 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 }
 
 // ResolveSecretReferenceForConsumer enforces the Settings/Security reference boundary for
-// authorized consumers (Studio CAP-STD-004/015, Endpoint, Integration). It never returns
-// a raw secret value and fails closed on cross-tenant, cross-environment, unscoped caller,
-// revoked, expired, pending, secret-type-mismatched, or unauthorized consumer requests.
+// server-authenticated consumers (Studio CAP-STD-004/015, Endpoint, Integration). It never returns
+// a raw secret value, requires AuthenticatedConsumerContext on ctx, fails closed on empty AllowedConsumers
+// or missing/denied policy evaluation, and never reveals existence or metadata prior to authorization (SET-06 / SET-07).
 func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	ctx context.Context,
 	req ConsumerSecretCheckRequest,
@@ -1006,8 +1191,22 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 			Reason:      reason,
 		}
 	}
+	const uniformDeniedReason = "secret reference not found or unauthorized"
 	if ctx != nil && ctx.Err() != nil {
 		return failClosed("context cancelled"), ctx.Err()
+	}
+	// SET-06: Require server-verified consumer identity on ctx; self-declared request fields alone never authorize.
+	consumer, hasAuthConsumer := AuthenticatedConsumerFromContext(ctx)
+	if !hasAuthConsumer {
+		return failClosed("authenticated server-side consumer context is required"), nil
+	}
+	if !validIdentifier(consumer.PrincipalID) || isWildcardScope(consumer.PrincipalID) ||
+		!validIdentifier(consumer.TenantID) || isWildcardScope(consumer.TenantID) ||
+		!validIdentifier(consumer.ConsumerProduct) || isWildcardScope(consumer.ConsumerProduct) {
+		return failClosed("invalid authenticated consumer context"), nil
+	}
+	if consumer.EnvironmentID != "" && (!validIdentifier(consumer.EnvironmentID) || isWildcardScope(consumer.EnvironmentID)) {
+		return failClosed("invalid authenticated consumer environment"), nil
 	}
 	if !validIdentifier(req.CallerPrincipalID) || !validIdentifier(req.ConsumerProduct) || !validIdentifier(req.RefID) {
 		return failClosed("invalid consumer secret check request"), nil
@@ -1018,8 +1217,20 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	if isWildcardScope(req.TenantID) || isWildcardScope(req.CallerTenantID) || !validIdentifier(req.TenantID) || !validIdentifier(req.CallerTenantID) {
 		return failClosed("invalid or wildcard tenant scope"), nil
 	}
-	if req.TenantID != req.CallerTenantID {
-		return failClosed("cross-tenant secret reference access denied"), nil
+	if req.TenantID != req.CallerTenantID || consumer.TenantID != req.TenantID ||
+		consumer.PrincipalID != req.CallerPrincipalID || consumer.ConsumerProduct != req.ConsumerProduct {
+		return failClosed("cross-tenant or mismatched consumer identity denied"), nil
+	}
+	// CTX-04: Explicitly empty authorized tenants/environments fail closed.
+	if consumer.ExplicitAuthorizedTenants || consumer.AuthorizedTenants != nil {
+		for _, at := range consumer.AuthorizedTenants {
+			if isWildcardScope(at) || !validIdentifier(at) {
+				return failClosed("invalid consumer authorized tenant scope"), nil
+			}
+		}
+		if !containsExact(consumer.AuthorizedTenants, req.TenantID) {
+			return failClosed("consumer tenant scope unauthorized"), nil
+		}
 	}
 	if req.EnvironmentID != "" && (isWildcardScope(req.EnvironmentID) || !validIdentifier(req.EnvironmentID)) {
 		return failClosed("invalid environment scope"), nil
@@ -1027,53 +1238,101 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	if req.CallerEnvironmentID != "" && (isWildcardScope(req.CallerEnvironmentID) || !validIdentifier(req.CallerEnvironmentID)) {
 		return failClosed("invalid caller environment scope"), nil
 	}
-	for _, ae := range req.CallerAuthorizedEnvironments {
+	if consumer.EnvironmentID != "" && req.CallerEnvironmentID != "" && consumer.EnvironmentID != req.CallerEnvironmentID {
+		return failClosed("caller environment mismatch"), nil
+	}
+	// SET-06: Derive environment scope strictly from server-authenticated consumer context;
+	// self-declared request fields can only narrow (never widen or substitute) attested scope.
+	effectiveCallerEnv := consumer.EnvironmentID
+	authEnvs := consumer.AuthorizedEnvironments
+	explicitAuthEnvs := consumer.ExplicitAuthorizedEnvironments || consumer.AuthorizedEnvironments != nil
+	for _, ae := range authEnvs {
 		if isWildcardScope(ae) || !validIdentifier(ae) {
-			return failClosed("invalid caller authorized environment scope"), nil
+			return failClosed("invalid consumer authorized environment scope"), nil
 		}
 	}
-	if req.CallerEnvironmentID != "" && len(req.CallerAuthorizedEnvironments) > 0 && !containsExact(req.CallerAuthorizedEnvironments, req.CallerEnvironmentID) {
+	for _, rae := range req.CallerAuthorizedEnvironments {
+		if isWildcardScope(rae) || !validIdentifier(rae) {
+			return failClosed("invalid caller authorized environment scope"), nil
+		}
+		if !explicitAuthEnvs || !containsExact(authEnvs, rae) {
+			return failClosed("caller authorized environment exceeds authenticated consumer scope"), nil
+		}
+	}
+	if req.CallerEnvironmentID != "" && effectiveCallerEnv == "" {
+		if !explicitAuthEnvs || !containsExact(authEnvs, req.CallerEnvironmentID) {
+			return failClosed("caller environment exceeds authenticated consumer scope"), nil
+		}
+		effectiveCallerEnv = req.CallerEnvironmentID
+	}
+	if effectiveCallerEnv != "" && explicitAuthEnvs && !containsExact(authEnvs, effectiveCallerEnv) {
 		return failClosed("caller active environment is not authorized"), nil
 	}
-	if req.EnvironmentID != "" && req.CallerEnvironmentID != "" && req.EnvironmentID != req.CallerEnvironmentID {
-		return failClosed("caller environment mismatch"), nil
+	if req.EnvironmentID != "" {
+		if effectiveCallerEnv != "" && req.EnvironmentID != effectiveCallerEnv {
+			return failClosed("caller environment mismatch"), nil
+		}
+		if explicitAuthEnvs {
+			if !containsExact(authEnvs, req.EnvironmentID) {
+				return failClosed("requested environment is not authorized for consumer"), nil
+			}
+		} else if effectiveCallerEnv == "" {
+			return failClosed("requested environment requires explicit consumer environment scope"), nil
+		}
+	}
+	if req.Action != "" && (!validIdentifier(req.Action) || isWildcardScope(req.Action)) {
+		return failClosed("invalid consumer action"), nil
+	}
+	if consumer.Action != "" && req.Action != "" && consumer.Action != req.Action {
+		return failClosed("consumer action mismatch"), nil
 	}
 
 	ref, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return failClosed("secret reference not found"), nil
+		return failClosed(uniformDeniedReason), nil
 	}
 	if ref.TenantID != req.TenantID {
-		return failClosed("cross-tenant secret reference access denied"), nil
+		return failClosed(uniformDeniedReason), nil
 	}
-	// Fail closed for environment-scoped references: caller must prove explicit environment authority (P1-3).
+	// Fail closed for environment-scoped references with uniform anti-oracle denial (SET-07).
 	if ref.EnvironmentID != "" {
 		if req.EnvironmentID != "" && req.EnvironmentID != ref.EnvironmentID {
-			return failClosed("secret reference environment scope mismatch"), nil
+			return failClosed(uniformDeniedReason), nil
 		}
-		if req.CallerEnvironmentID != "" {
-			if req.CallerEnvironmentID != ref.EnvironmentID {
-				return failClosed("caller environment scope mismatch"), nil
+		if effectiveCallerEnv != "" {
+			if effectiveCallerEnv != ref.EnvironmentID {
+				return failClosed(uniformDeniedReason), nil
 			}
-			if len(req.CallerAuthorizedEnvironments) > 0 && !containsExact(req.CallerAuthorizedEnvironments, ref.EnvironmentID) {
-				return failClosed("caller environment scope unauthorized"), nil
+			if explicitAuthEnvs && !containsExact(authEnvs, ref.EnvironmentID) {
+				return failClosed(uniformDeniedReason), nil
 			}
 		} else {
-			if len(req.CallerAuthorizedEnvironments) == 0 || !containsExact(req.CallerAuthorizedEnvironments, ref.EnvironmentID) {
-				return failClosed("unscoped caller cannot access environment-scoped secret reference"), nil
+			if !explicitAuthEnvs || !containsExact(authEnvs, ref.EnvironmentID) {
+				return failClosed(uniformDeniedReason), nil
 			}
 		}
 	}
 
-	// Check AllowedConsumers BEFORE populating lifecycle/type/env metadata to avoid unauthorized consumer metadata leaks (P2-2).
-	if len(ref.AllowedConsumers) > 0 && !containsExact(ref.AllowedConsumers, req.ConsumerProduct) {
-		return ConsumerSecretCheckResult{
-			Exists:      true,
-			Authorized:  false,
-			Owner:       CanonicalOwnerSettings,
-			MaskedValue: MaskedSecretMarker,
-			Reason:      "consumer product is not authorized for this secret reference",
-		}, nil
+	// SET-06: Empty AllowedConsumers MUST fail closed (never wildcard allow) and NEVER reveal Exists: true!
+	if len(ref.AllowedConsumers) == 0 || !containsExact(ref.AllowedConsumers, consumer.ConsumerProduct) {
+		return failClosed(uniformDeniedReason), nil
+	}
+	if len(ref.AllowedScopes) > 0 && (req.RequiredScope == "" || !containsExact(ref.AllowedScopes, req.RequiredScope)) {
+		return failClosed(uniformDeniedReason), nil
+	}
+	if req.RequiredScope != "" && !containsExact(ref.AllowedScopes, req.RequiredScope) {
+		return failClosed(uniformDeniedReason), nil
+	}
+	// SET-06: Always require real positive policy evaluation (fail closed when ConsumerAccessPolicy is absent or denies).
+	if s.consumerPolicy == nil {
+		return failClosed(uniformDeniedReason), nil
+	}
+	policyOK, _, policyErr := s.consumerPolicy.AuthorizeConsumerSecretAccess(ctx, consumer, ref, req)
+	if policyErr != nil || !policyOK {
+		return failClosed(uniformDeniedReason), nil
+	}
+	if req.ExpectedVersion > 0 && ref.Version != req.ExpectedVersion {
+		return failClosed("secret reference version mismatch"), nil
 	}
 
 	effState, expired := s.effectiveStateAt(ref, s.now().UTC())
@@ -1093,12 +1352,6 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	if req.ExpectedSecretType != "" && ref.SecretType != req.ExpectedSecretType {
 		res.Reason = "secret reference type mismatch"
 		return res, nil
-	}
-	if req.RequiredScope != "" {
-		if !containsExact(ref.AllowedScopes, req.RequiredScope) && ref.AccessPolicyRef != req.RequiredScope {
-			res.Reason = "secret reference does not satisfy required scope"
-			return res, nil
-		}
 	}
 	if res.Revoked {
 		res.Reason = "secret reference is revoked"
@@ -1173,11 +1426,7 @@ func (s *SecretReferenceService) ListAuditEvents(
 		if err := validateIdentifierOrSecret(refID, "ref_id"); err != nil {
 			return nil, err
 		}
-		if ref, err := s.store.Get(ctx, tenantID, refID); err == nil && ref.EnvironmentID != "" {
-			if err := validateCallerScope(auth, ref.TenantID, ref.EnvironmentID); err != nil {
-				return nil, ErrCrossEnvironment
-			}
-		}
+		// SET-07: Do NOT return ErrCrossEnvironment for an existing cross-env ref; filter audit events uniformly instead!
 	}
 	raw, err := s.store.ListAudit(ctx, tenantID, refID)
 	if err != nil {

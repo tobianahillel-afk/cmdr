@@ -1,0 +1,117 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-003C-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 2 (E11-REMED-002A-SEC)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/studio-catalog modifications in Lot 2 (E11-REMED-002A-SEC: NEW-01 canonical permission catalog, CTX-04 explicit empty-scope fail-closed, SET-06 authenticated consumer context) without borrowing prior CI runs or mutating historical E10-STD-003A-TOOL/HANDOFF.json; settle post-merge in Lot 3.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-003",
+      "CAP-STD-004"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-OBJ-009",
+      "REQ-AI-002"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.studio.library.read",
+      "perm.studio.skill.read",
+      "perm.studio.workflow.read",
+      "perm.studio.automation-agent.read",
+      "perm.studio.agent-team.read",
+      "perm.cmdr-studio.version.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/capability.md",
+      "cmdr-product-spec/05-domain-model/objects/model-provider.md",
+      "cmdr-product-spec/05-domain-model/objects/version.md",
+      "cmdr-product-spec/05-domain-model/objects/skill.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-003B-REVERIFY",
+    "E11-REMED-001A-ENG"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "work/lots/E10-STD-003C-REVERIFY/**",
+    "work/lots/E10-STD-003A-TOOL/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-STD-003A-TOOL/HANDOFF.json",
+    "work/lots/E10-STD-003B-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-STD-003A-TOOL/HANDOFF.json and settled E10-STD-003B-REVERIFY/HANDOFF.json (PR #259 ad1aa422)",
+    "Lot 2 (E11-REMED-002A-SEC) security/permission hardening on product-runtime/studio-catalog"
+  ],
+  "outputs": [
+    "work/lots/E10-STD-003C-REVERIFY/HANDOFF.json (in_flight during PR #262, settled post-merge in Lot 3)",
+    "work/lots/E10-STD-003A-TOOL/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-STD-003A-TOOL/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-STD-003B-REVERIFY and E11-REMED-001A-ENG are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E10-STD-003C-REVERIFY/HANDOFF.json matches exact Lot 2 studio-catalog runtime_tree_digest (in_flight) and is settled against post-merge main SHA and CI runs in Lot 3"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

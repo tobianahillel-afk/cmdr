@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence anchored on main ancestor e359af88 with exact watched_tree_digest of Lot 1 (E11-REMED-001A-ENG)",
-  "source_commit": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "watched_tree_digest": "sha256:b0493bcd4d48352b0bf0d5566403ace55c3b9ad7eed6690ee1dd88c4c5b40202",
-  "global_coverage_percent": 92.22373291034066,
+  "reason": "Measured runtime security evidence anchored on main ancestor 916baf5d with exact watched_tree_digest of Lot 2 (E11-REMED-002A-SEC, L2 + Codex P1 + G304 remediated)",
+  "source_commit": "916baf5d4ec714df701d44afbca5e5006aaee493",
+  "watched_tree_digest": "sha256:25d4c86c1962c028ac2a19dc5385b7d174aa22ccca29a49869add0f1b3c43016",
+  "global_coverage_percent": 92.12952799121844,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

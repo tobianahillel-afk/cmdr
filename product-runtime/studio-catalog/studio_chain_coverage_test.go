@@ -369,10 +369,13 @@ func TestEligibilityAndToolCallInputValidationMatrixAndConcurrency(t *testing.T)
 	})
 
 	invoker := NewAuthContext("inv", "tenant-a", []string{"tenant-a"},
-		PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolCallRead, PermStudioToolCallCancel, PermStudioToolCallReconcile).
+		PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead, PermCmdrStudioHumanGateManage).
 		WithEnvironment("env-prod", "env-prod")
 	noPerm := NewAuthContext("no", "tenant-a", []string{"tenant-a"}).WithEnvironment("env-prod", "env-prod")
-	devAuth := NewAuthContext("dev", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioToolInvoke).WithEnvironment("env-dev", "env-dev")
+	devAuth := NewAuthContext("dev", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage).WithEnvironment("env-dev", "env-dev")
+	recCtxRT1 := WithAuthenticatedRuntimeReconciler(ctx, AuthenticatedRuntimeReconciler{
+		ReconcilerID: "reconciler-rt-1", TenantID: "tenant-a", EnvironmentID: "env-prod", RuntimeSource: "rt-1",
+	})
 
 	eligSvc := NewEligibilityService(tStore, nil).WithClock(func() time.Time { return now })
 	// Eligibility negative matrix.
@@ -453,18 +456,18 @@ func TestEligibilityAndToolCallInputValidationMatrixAndConcurrency(t *testing.T)
 		t.Fatal("missing call submit must fail")
 	}
 	if _, errEnv := callSvc.ReconcileRuntimeStatus(ctx, noPerm, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: CallStateRunning, EventTime: now}); errEnv == nil {
-		t.Fatal("no-perm reconcile must fail")
+		t.Fatal("unauthenticated reconcile must fail")
 	}
-	if _, errEnv := callSvc.ReconcileRuntimeStatus(ctx, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: "bogus", EventTime: now}); errEnv == nil {
+	if _, errEnv := callSvc.ReconcileRuntimeStatus(recCtxRT1, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: "bogus", EventTime: now}); errEnv == nil {
 		t.Fatal("bogus target state reconcile must fail")
 	}
-	if _, errEnv := callSvc.ReconcileRuntimeStatus(ctx, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: CallStateRunning, ProgressPercent: 150, EventTime: now}); errEnv == nil {
+	if _, errEnv := callSvc.ReconcileRuntimeStatus(recCtxRT1, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: CallStateRunning, ProgressPercent: 150, EventTime: now}); errEnv == nil {
 		t.Fatal("progress > 100 must fail")
 	}
-	if _, errEnv := callSvc.ReconcileRuntimeStatus(ctx, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: CallStateRunning, EventTime: now.Add(5 * time.Minute)}); errEnv == nil {
+	if _, errEnv := callSvc.ReconcileRuntimeStatus(recCtxRT1, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: CallStateRunning, EventTime: now.Add(5 * time.Minute)}); errEnv == nil {
 		t.Fatal("future event_time must fail")
 	}
-	if _, errEnv := callSvc.ReconcileRuntimeStatus(ctx, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: CallStateRunning, Message: rawTok, EventTime: now}); errEnv == nil {
+	if _, errEnv := callSvc.ReconcileRuntimeStatus(recCtxRT1, invoker, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, EventID: "e1", RuntimeSource: "rt-1", TargetState: CallStateRunning, Message: rawTok, EventTime: now}); errEnv == nil {
 		t.Fatal("secret in message must fail")
 	}
 	if _, errEnv := callSvc.RequestCancel(ctx, noPerm, CancelToolCallRequest{TenantRef: "tenant-a", CallID: vpCall.CallID, Reason: "no perm"}); errEnv == nil {
@@ -494,7 +497,7 @@ func TestEligibilityAndToolCallInputValidationMatrixAndConcurrency(t *testing.T)
 		t.Fatalf("prepare okCall failed: %#v err=%v", okCall, errEnv)
 	}
 	_, _ = callSvc.MarkCallSubmitted(ctx, invoker, "tenant-a", "env-prod", okCall.CallID, "corr-ok-9")
-	_, _ = callSvc.ReconcileRuntimeStatus(ctx, invoker, ReconcileRuntimeStatusRequest{
+	_, _ = callSvc.ReconcileRuntimeStatus(recCtxRT1, invoker, ReconcileRuntimeStatusRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID,
 		EventID: "ev-p", RuntimeSource: "rt-1", TargetState: CallStatePartial, ProgressPercent: 60, EventTime: now.Add(time.Second),
 	})
@@ -623,16 +626,22 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 		t.Fatal("secret binding must require sensitive invoke")
 	}
 	multiAuth := NewAuthContext("m1", "tenant-a", []string{"tenant-a"},
-		PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolSensitiveInvoke,
-		PermStudioToolCallRead, PermStudioToolCallCancel, PermStudioToolCallReconcile).
+		PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioAssuranceApprove,
+		PermStudioControlRoomRead, PermCmdrStudioHumanGateManage).
 		WithEnvironment("", "env-prod", "env-dev")
 	msspAuth := NewAuthContext("mssp", "tenant-mssp", []string{"tenant-mssp", "tenant-a"},
-		PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolCallCancel, PermStudioToolCallReconcile).
+		PermStudioLibraryRead, PermStudioDeploymentManage, PermCmdrStudioHumanGateManage).
 		WithEnvironment("env-prod", "env-prod")
 	noPerm := NewAuthContext("np", "tenant-a", []string{"tenant-a"}).WithEnvironment("env-prod", "env-prod")
 	devAuth := NewAuthContext("dev", "tenant-a", []string{"tenant-a"},
-		PermStudioLibraryRead, PermStudioToolInvoke, PermStudioToolCallRead, PermStudioToolCallCancel, PermStudioToolCallReconcile).
+		PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead, PermCmdrStudioHumanGateManage).
 		WithEnvironment("env-dev", "env-dev")
+	recCtxProd := WithAuthenticatedRuntimeReconciler(ctx, AuthenticatedRuntimeReconciler{
+		ReconcilerID: "rec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod", RuntimeSource: "rt",
+	})
+	recCtxDev := WithAuthenticatedRuntimeReconciler(ctx, AuthenticatedRuntimeReconciler{
+		ReconcilerID: "rec-dev", TenantID: "tenant-a", EnvironmentID: "env-dev", RuntimeSource: "rt",
+	})
 
 	nilElig := NewEligibilityService(nil, nil)
 	if _, errEnv := nilElig.EvaluateEligibility(ctx, multiAuth, EvaluateEligibilityRequest{TenantRef: "tenant-a", ToolID: "x", ToolVersion: "1.0.0"}); errEnv == nil || errEnv.Code != ErrorCodeAssetNotFound {
@@ -667,7 +676,7 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 	if r, errEnv := plainElig.EvaluateEligibility(ctx, multiAuth, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-unv", ToolVersion: "1.0.0"}); errEnv != nil || r.State != EligibilityStateRuntimeUnavailable {
 		t.Fatalf("missing required dep must be runtime-unavailable: %#v err=%v", r, errEnv)
 	}
-	authB := NewAuthContext("b1", "tenant-b", []string{"tenant-b"}, PermStudioLibraryRead, PermStudioToolInvoke)
+	authB := NewAuthContext("b1", "tenant-b", []string{"tenant-b"}, PermStudioLibraryRead, PermStudioDeploymentManage)
 	_, _ = plainElig.EvaluateEligibility(ctx, authB, EvaluateEligibilityRequest{TenantRef: "tenant-b", ToolID: "t-b", ToolVersion: "1.0.0"})
 	if _, errEnv := plainElig.ListEligibilityAudit(ctx, multiAuth, "tenant-b", ""); errEnv == nil {
 		t.Fatal("cross-tenant ListEligibilityAudit must fail")
@@ -900,31 +909,31 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 	if _, errEnv := cs2.MarkCallSubmitted(ctx, multiAuth, "tenant-a", "env-dev", okCall.CallID, ""); errEnv == nil || errEnv.Code != ErrorCodeCrossScopeBlocked {
 		t.Fatalf("multi-env mismatch submit must 403: %v", errEnv)
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, msspAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, msspAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil {
 		t.Fatal("MSSP reconcile must fail")
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "*", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "*", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil {
 		t.Fatal("wildcard env reconcile must fail")
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, devAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-dev", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil || errEnv.Code != ErrorCodeAssetNotFound {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxDev, devAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-dev", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil || errEnv.Code != ErrorCodeAssetNotFound {
 		t.Fatalf("cross-env reconcile must 404: %v", errEnv)
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-dev", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil || errEnv.Code != ErrorCodeCrossScopeBlocked {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-dev", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now}); errEnv == nil || errEnv.Code != ErrorCodeCrossScopeBlocked {
 		t.Fatalf("multi-env mismatch reconcile must 403: %v", errEnv)
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now.Add(-time.Minute)}); errEnv == nil {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, EventTime: now.Add(-time.Minute)}); errEnv == nil {
 		t.Fatal("backdated event_time before CreatedAt must fail")
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, Warnings: []string{rawTok}, EventTime: now}); errEnv == nil {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, Warnings: []string{rawTok}, EventTime: now}); errEnv == nil {
 		t.Fatal("secret in warnings must fail")
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, Errors: []string{rawTok}, EventTime: now}); errEnv == nil {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, Errors: []string{rawTok}, EventTime: now}); errEnv == nil {
 		t.Fatal("secret in errors must fail")
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, ProducedRefs: []string{rawTok}, EventTime: now}); errEnv == nil {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: okCall.CallID, EventID: "e1", RuntimeSource: "rt", TargetState: CallStateQueued, ProducedRefs: []string{rawTok}, EventTime: now}); errEnv == nil {
 		t.Fatal("secret in produced_refs must fail")
 	}
-	if _, errEnv := cs2.ReconcileRuntimeStatus(ctx, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: disCall.CallID, EventID: "e-term", RuntimeSource: "rt", TargetState: CallStateRunning, EventTime: now}); errEnv == nil {
+	if _, errEnv := cs2.ReconcileRuntimeStatus(recCtxProd, multiAuth, ReconcileRuntimeStatusRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: disCall.CallID, EventID: "e-term", RuntimeSource: "rt", TargetState: CallStateRunning, EventTime: now}); errEnv == nil {
 		t.Fatal("reconciling terminal call must fail")
 	}
 	if _, errEnv := cs2.RequestCancel(ctx, msspAuth, CancelToolCallRequest{TenantRef: "tenant-a", CallID: okCall.CallID, Reason: "mssp"}); errEnv == nil {

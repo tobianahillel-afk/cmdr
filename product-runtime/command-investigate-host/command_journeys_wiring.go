@@ -553,7 +553,7 @@ func (e *WorkspaceSharedExportAdapter) PrepareExportJob(ctx context.Context, cal
 		return queue.CommandExportReceipt{}, queue.ErrCommandUnauthorized
 	}
 	if e.auth != nil {
-		hasPerm, err := e.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, queue.PermSharedExportCreate)
+		hasPerm, err := e.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, queue.PermSharedReportExport)
 		if err != nil || !hasPerm {
 			return queue.CommandExportReceipt{}, queue.ErrCommandUnauthorized
 		}

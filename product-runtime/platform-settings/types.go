@@ -23,16 +23,41 @@ import (
 	"unicode/utf8"
 )
 
-// Canonical permission identifiers (CAP-SET-009 §21; dual namespaces preserved without bulk rename).
+// Canonical permission identifiers from cmdr-product-spec/14-security-permissions-and-trust/permission-catalog.md
+// (dual namespaces preserved without bulk rename; zero invented perm.* IDs per SET-04).
 const (
 	PermPlatformSettingsSecretRefRead   = "perm.platform-settings.secret-reference.read"
 	PermPlatformSettingsSecretRefManage = "perm.platform-settings.secret-reference.manage"
 	PermSettingsSecretReadMetadata      = "perm.settings.secret.read-metadata"
 	PermSettingsSecretManage            = "perm.settings.secret.manage"
 
-	PermPlatformSettingsDependencyRead   = "perm.platform-settings.dependency.read"
-	PermPlatformSettingsDependencyManage = "perm.platform-settings.dependency.manage"
-	PermPlatformSettingsHealthReport     = "perm.platform-settings.health.report"
+	PermPlatformSettingsModelProviderRead   = "perm.platform-settings.model-provider.read"
+	PermPlatformSettingsModelProviderManage = "perm.platform-settings.model-provider.manage"
+	PermSettingsModelRead                   = "perm.settings.model.read"
+	PermSettingsModelManage                 = "perm.settings.model.manage"
+
+	PermPlatformSettingsIntegrationRead   = "perm.platform-settings.integration.read"
+	PermPlatformSettingsIntegrationManage = "perm.platform-settings.integration.manage"
+	PermSettingsSourceRead                = "perm.settings.source.read"
+	PermSettingsSourceManage              = "perm.settings.source.manage"
+
+	PermPlatformSettingsSandboxRead   = "perm.platform-settings.sandbox-environment.read"
+	PermPlatformSettingsSandboxManage = "perm.platform-settings.sandbox-environment.manage"
+	PermSettingsSandboxRead           = "perm.settings.sandbox.read"
+	PermSettingsSandboxManage         = "perm.settings.sandbox.manage"
+
+	PermSettingsHealthRead = "perm.settings.health.read"
+
+	// Canonical Class-2 action identifiers shared across SecretReferenceService and governance policies (SET-01).
+	ActionSecretRegister              = "register-reference"
+	ActionSecretActivate              = "activate-reference"
+	ActionSecretStartRotation         = "start-rotation"
+	ActionSecretCompleteRotation      = "complete-rotation"
+	ActionSecretRevoke                = "revoke-reference"
+	ActionSecretExpire                = "expire-reference"
+	ActionSecretExternalRotate        = "external-handoff:rotate-underlying-secret"
+	ActionSecretExternalRevoke        = "external-handoff:revoke-underlying-credential"
+	ActionSecretRecordExternalOutcome = "record-external-outcome"
 
 	CanonicalOwnerSettings = "Settings"
 	MaskedSecretMarker     = "***"
@@ -102,16 +127,18 @@ const (
 
 // AuthContext carries server-resolved principal, scope, permissions, and step-up context.
 type AuthContext struct {
-	PrincipalID            string          `json:"principal_id"`
-	TenantID               string          `json:"tenant_id"`
-	EnvironmentID          string          `json:"environment_id,omitempty"`
-	AuthorizedTenants      []string        `json:"authorized_tenants,omitempty"`
-	AuthorizedEnvironments []string        `json:"authorized_environments,omitempty"`
-	Permissions            map[string]bool `json:"permissions,omitempty"`
-	StepUpVerified         bool            `json:"step_up_verified,omitempty"`
-	StepUpVerifiedAt       time.Time       `json:"step_up_verified_at,omitempty"`
-	StepUpEvidenceRef      string          `json:"step_up_evidence_ref,omitempty"`
-	Offline                bool            `json:"offline,omitempty"`
+	PrincipalID                    string          `json:"principal_id"`
+	TenantID                       string          `json:"tenant_id"`
+	EnvironmentID                  string          `json:"environment_id,omitempty"`
+	AuthorizedTenants              []string        `json:"authorized_tenants,omitempty"`
+	AuthorizedEnvironments         []string        `json:"authorized_environments,omitempty"`
+	ExplicitAuthorizedTenants      bool            `json:"explicit_authorized_tenants,omitempty"`
+	ExplicitAuthorizedEnvironments bool            `json:"explicit_authorized_environments,omitempty"`
+	Permissions                    map[string]bool `json:"permissions,omitempty"`
+	StepUpVerified                 bool            `json:"step_up_verified,omitempty"`
+	StepUpVerifiedAt               time.Time       `json:"step_up_verified_at,omitempty"`
+	StepUpEvidenceRef              string          `json:"step_up_evidence_ref,omitempty"`
+	Offline                        bool            `json:"offline,omitempty"`
 }
 
 // NewAuthContext builds an AuthContext with normalized permission entries.
@@ -122,20 +149,74 @@ func NewAuthContext(principalID, tenantID string, permissions ...string) AuthCon
 			perms[trimmed] = true
 		}
 	}
+	var authTenants []string
+	if tenantID != "" {
+		authTenants = []string{tenantID}
+	}
 	return AuthContext{
-		PrincipalID:       principalID,
-		TenantID:          tenantID,
-		AuthorizedTenants: []string{tenantID},
-		Permissions:       perms,
+		PrincipalID:               principalID,
+		TenantID:                  tenantID,
+		AuthorizedTenants:         authTenants,
+		ExplicitAuthorizedTenants: tenantID != "",
+		Permissions:               perms,
 	}
 }
 
-// WithEnvironment returns a copy of AuthContext bound to an active environment and allowed list.
+// WithAuthorizedTenants sets an explicit authorized tenant set (including an explicitly empty set that fails closed).
+func (a AuthContext) WithAuthorizedTenants(tenants ...string) AuthContext {
+	a.ExplicitAuthorizedTenants = true
+	if len(tenants) == 0 {
+		a.AuthorizedTenants = []string{}
+		return a
+	}
+	a.AuthorizedTenants = append([]string(nil), tenants...)
+	return a
+}
+
+// RevokeTenant removes tenantID from AuthorizedTenants and marks the set explicit so revoking the last tenant fails closed (CTX-04).
+func (a AuthContext) RevokeTenant(tenantID string) AuthContext {
+	a.ExplicitAuthorizedTenants = true
+	next := make([]string, 0, len(a.AuthorizedTenants))
+	for _, t := range a.AuthorizedTenants {
+		if t != tenantID {
+			next = append(next, t)
+		}
+	}
+	a.AuthorizedTenants = next
+	return a
+}
+
+// WithEnvironment returns a copy of AuthContext bound to an active environment and optional allowed list.
 func (a AuthContext) WithEnvironment(envID string, authorizedEnvs ...string) AuthContext {
 	a.EnvironmentID = envID
 	if len(authorizedEnvs) > 0 {
 		a.AuthorizedEnvironments = append([]string(nil), authorizedEnvs...)
+		a.ExplicitAuthorizedEnvironments = true
 	}
+	return a
+}
+
+// WithAuthorizedEnvironments sets an explicit authorized environment set (including an explicitly empty set that fails closed).
+func (a AuthContext) WithAuthorizedEnvironments(envs ...string) AuthContext {
+	a.ExplicitAuthorizedEnvironments = true
+	if len(envs) == 0 {
+		a.AuthorizedEnvironments = []string{}
+		return a
+	}
+	a.AuthorizedEnvironments = append([]string(nil), envs...)
+	return a
+}
+
+// RevokeEnvironment removes envID from AuthorizedEnvironments and marks the set explicit so revoking the last environment fails closed (CTX-04).
+func (a AuthContext) RevokeEnvironment(envID string) AuthContext {
+	a.ExplicitAuthorizedEnvironments = true
+	next := make([]string, 0, len(a.AuthorizedEnvironments))
+	for _, e := range a.AuthorizedEnvironments {
+		if e != envID {
+			next = append(next, e)
+		}
+	}
+	a.AuthorizedEnvironments = next
 	return a
 }
 
@@ -147,7 +228,7 @@ func (a AuthContext) WithStepUp(verifiedAt time.Time, evidenceRef string) AuthCo
 	return a
 }
 
-// HasPermission checks canonical permissions including dual-namespace aliases (CAP-SET-009 §21).
+// HasPermission checks canonical permissions including dual-namespace aliases from permission-catalog.md.
 func (a AuthContext) HasPermission(perm string) bool {
 	if a.Permissions == nil {
 		return false
@@ -164,6 +245,30 @@ func (a AuthContext) HasPermission(perm string) bool {
 		return a.Permissions[PermSettingsSecretManage]
 	case PermSettingsSecretManage:
 		return a.Permissions[PermPlatformSettingsSecretRefManage]
+	case PermPlatformSettingsModelProviderRead:
+		return a.Permissions[PermSettingsModelRead]
+	case PermSettingsModelRead:
+		return a.Permissions[PermPlatformSettingsModelProviderRead]
+	case PermPlatformSettingsModelProviderManage:
+		return a.Permissions[PermSettingsModelManage]
+	case PermSettingsModelManage:
+		return a.Permissions[PermPlatformSettingsModelProviderManage]
+	case PermPlatformSettingsIntegrationRead:
+		return a.Permissions[PermSettingsSourceRead]
+	case PermSettingsSourceRead:
+		return a.Permissions[PermPlatformSettingsIntegrationRead]
+	case PermPlatformSettingsIntegrationManage:
+		return a.Permissions[PermSettingsSourceManage]
+	case PermSettingsSourceManage:
+		return a.Permissions[PermPlatformSettingsIntegrationManage]
+	case PermPlatformSettingsSandboxRead:
+		return a.Permissions[PermSettingsSandboxRead]
+	case PermSettingsSandboxRead:
+		return a.Permissions[PermPlatformSettingsSandboxRead]
+	case PermPlatformSettingsSandboxManage:
+		return a.Permissions[PermSettingsSandboxManage]
+	case PermSettingsSandboxManage:
+		return a.Permissions[PermPlatformSettingsSandboxManage]
 	default:
 		return false
 	}
@@ -177,6 +282,52 @@ func (a AuthContext) CanReadSecretReference() bool {
 // CanManageSecretReference reports whether the caller can mutate Secret Reference lifecycle metadata.
 func (a AuthContext) CanManageSecretReference() bool {
 	return a.HasPermission(PermPlatformSettingsSecretRefManage)
+}
+
+// CanManageDependencyKind reports whether the caller holds the canonical Settings manage permission for kind (SET-04/SET-05).
+func (a AuthContext) CanManageDependencyKind(kind DependencyKind) bool {
+	switch kind {
+	case DependencyKindProvider:
+		return a.HasPermission(PermPlatformSettingsModelProviderManage)
+	case DependencyKindIntegration:
+		return a.HasPermission(PermPlatformSettingsIntegrationManage)
+	case DependencyKindRuntime:
+		return a.HasPermission(PermPlatformSettingsSandboxManage)
+	default:
+		return false
+	}
+}
+
+// CanManageAnyDependency reports whether the caller holds at least one canonical Settings dependency manage permission (SET-05/SET-07).
+func (a AuthContext) CanManageAnyDependency() bool {
+	return a.CanManageDependencyKind(DependencyKindProvider) ||
+		a.CanManageDependencyKind(DependencyKindIntegration) ||
+		a.CanManageDependencyKind(DependencyKindRuntime)
+}
+
+// CanReadDependencyKind reports whether the caller holds the canonical read/manage permission for kind or settings health read (SET-04).
+func (a AuthContext) CanReadDependencyKind(kind DependencyKind) bool {
+	if a.HasPermission(PermSettingsHealthRead) {
+		return true
+	}
+	switch kind {
+	case DependencyKindProvider:
+		return a.HasPermission(PermPlatformSettingsModelProviderRead) || a.HasPermission(PermPlatformSettingsModelProviderManage)
+	case DependencyKindIntegration:
+		return a.HasPermission(PermPlatformSettingsIntegrationRead) || a.HasPermission(PermPlatformSettingsIntegrationManage)
+	case DependencyKindRuntime:
+		return a.HasPermission(PermPlatformSettingsSandboxRead) || a.HasPermission(PermPlatformSettingsSandboxManage)
+	default:
+		return false
+	}
+}
+
+// CanReadAnyDependency reports whether the caller can read at least one Settings dependency kind or health projections.
+func (a AuthContext) CanReadAnyDependency() bool {
+	return a.HasPermission(PermSettingsHealthRead) ||
+		a.CanReadDependencyKind(DependencyKindProvider) ||
+		a.CanReadDependencyKind(DependencyKindIntegration) ||
+		a.CanReadDependencyKind(DependencyKindRuntime)
 }
 
 // SecretReference is the canonical Platform Settings opaque reference object (CAP-SET-009).
@@ -371,7 +522,7 @@ func (CreatorDistinctSoDPolicy) CheckSeparationOfDuties(_ context.Context, req S
 		return false, "actor principal is required for SoD verification", nil
 	}
 	switch req.Action {
-	case "complete-rotation", "revoke-reference":
+	case ActionSecretCompleteRotation, ActionSecretRevoke:
 		if req.CreatedBy != "" && req.ActorPrincipalID == req.CreatedBy {
 			return false, "separation of duties forbids creator from performing " + req.Action, nil
 		}
@@ -485,8 +636,29 @@ func validateCallerScope(auth AuthContext, targetTenant, targetEnv string) error
 	if auth.TenantID != targetTenant {
 		return ErrCrossTenant
 	}
-	if len(auth.AuthorizedTenants) > 0 && !containsExact(auth.AuthorizedTenants, targetTenant) {
-		return ErrCrossTenant
+	// CTX-04: Distinguish omitted (nil) from explicitly empty ([]string{}) authorized tenant sets.
+	// An explicitly empty AuthorizedTenants slice MUST fail closed and never implicitly authorize auth.TenantID.
+	if auth.ExplicitAuthorizedTenants || auth.AuthorizedTenants != nil {
+		for _, at := range auth.AuthorizedTenants {
+			if isWildcardScope(at) {
+				return ErrWildcardScope
+			}
+			if !validIdentifier(at) {
+				return ErrInvalidIdentifier
+			}
+		}
+		if !containsExact(auth.AuthorizedTenants, targetTenant) {
+			return ErrCrossTenant
+		}
+	}
+	explicitEnvs := auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil
+	for _, ae := range auth.AuthorizedEnvironments {
+		if isWildcardScope(ae) {
+			return ErrWildcardScope
+		}
+		if !validIdentifier(ae) {
+			return ErrInvalidIdentifier
+		}
 	}
 	if auth.EnvironmentID != "" {
 		if isWildcardScope(auth.EnvironmentID) {
@@ -495,16 +667,8 @@ func validateCallerScope(auth AuthContext, targetTenant, targetEnv string) error
 		if !validIdentifier(auth.EnvironmentID) {
 			return ErrInvalidIdentifier
 		}
-		if len(auth.AuthorizedEnvironments) > 0 && !containsExact(auth.AuthorizedEnvironments, auth.EnvironmentID) {
+		if explicitEnvs && !containsExact(auth.AuthorizedEnvironments, auth.EnvironmentID) {
 			return ErrCrossEnvironment
-		}
-	}
-	for _, ae := range auth.AuthorizedEnvironments {
-		if isWildcardScope(ae) {
-			return ErrWildcardScope
-		}
-		if !validIdentifier(ae) {
-			return ErrInvalidIdentifier
 		}
 	}
 	if targetEnv != "" {
@@ -517,10 +681,11 @@ func validateCallerScope(auth AuthContext, targetTenant, targetEnv string) error
 		if auth.EnvironmentID != "" && auth.EnvironmentID != targetEnv {
 			return ErrCrossEnvironment
 		}
-		if len(auth.AuthorizedEnvironments) > 0 && !containsExact(auth.AuthorizedEnvironments, targetEnv) {
-			return ErrCrossEnvironment
-		}
-		if auth.EnvironmentID == "" && len(auth.AuthorizedEnvironments) == 0 {
+		if explicitEnvs {
+			if !containsExact(auth.AuthorizedEnvironments, targetEnv) {
+				return ErrCrossEnvironment
+			}
+		} else if auth.EnvironmentID == "" {
 			return ErrCrossEnvironment
 		}
 	}

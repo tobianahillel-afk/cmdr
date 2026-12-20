@@ -85,6 +85,97 @@ type Open013PolicyPort interface {
 	CheckClass2Authority(ctx context.Context, req Open013PolicyRequest) (bool, string, error)
 }
 
+// SensitiveInvocationPolicyRequest carries server-verified caller/tool context for sensitive tool invocations
+// (CAP-STD-007 §21 / CAP-STD-008 §21: atomic tool.sensitive-invoke remains deferred and MUST NOT be conflated
+// with perm.studio.assurance.approve per separation-of-duties.md).
+type SensitiveInvocationPolicyRequest struct {
+	TenantID         string             `json:"tenant_id"`
+	EnvironmentID    string             `json:"environment_id,omitempty"`
+	ActorPrincipalID string             `json:"actor_principal_id"`
+	ToolID           string             `json:"tool_id"`
+	ToolVersion      string             `json:"tool_version"`
+	ActionClass      ActionClass        `json:"action_class"`
+	RiskClass        RiskClassification `json:"risk_classification"`
+	HasSecretRefs    bool               `json:"has_secret_refs"`
+}
+
+// SensitiveInvocationPolicyPort enforces fail-closed server-side authorization for sensitive tool invocations
+// while preserving Builder/Operator vs Assurance Approver Separation of Duties (P1-4 / NEW-01).
+type SensitiveInvocationPolicyPort interface {
+	AuthorizeSensitiveInvocation(ctx context.Context, auth AuthContext, req SensitiveInvocationPolicyRequest) (bool, string, error)
+}
+
+// DefaultSensitiveInvocationPolicy is a first-party fail-closed sensitive invocation policy bound to an explicit
+// server-side allowlist of (tenant, principal) operators. It explicitly enforces SoD by rejecting callers holding
+// perm.studio.assurance.approve or lacking perm.studio.deployment.manage.
+type DefaultSensitiveInvocationPolicy struct {
+	mu      sync.RWMutex
+	allowed map[string]bool // key: tenantID + "\x00" + principalID
+}
+
+// NewDefaultSensitiveInvocationPolicy constructs a fail-closed DefaultSensitiveInvocationPolicy (denies all until granted).
+func NewDefaultSensitiveInvocationPolicy() *DefaultSensitiveInvocationPolicy {
+	return &DefaultSensitiveInvocationPolicy{allowed: make(map[string]bool)}
+}
+
+// AllowOperator explicitly grants sensitive tool invocation eligibility to a validated operator principal within tenantID.
+func (p *DefaultSensitiveInvocationPolicy) AllowOperator(tenantID, principalID string) {
+	if p == nil || validateStoreIdentifier(tenantID, "tenant_id") != nil || isWildcardScopeSelector(tenantID) ||
+		validateStoreIdentifier(principalID, "principal_id") != nil || isWildcardScopeSelector(principalID) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.allowed == nil {
+		p.allowed = make(map[string]bool)
+	}
+	p.allowed[strings.TrimSpace(tenantID)+"\x00"+strings.TrimSpace(principalID)] = true
+}
+
+// RevokeOperator removes sensitive tool invocation eligibility for principalID in tenantID.
+func (p *DefaultSensitiveInvocationPolicy) RevokeOperator(tenantID, principalID string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.allowed, strings.TrimSpace(tenantID)+"\x00"+strings.TrimSpace(principalID))
+}
+
+// AuthorizeSensitiveInvocation enforces canonical deployment authority, SoD against perm.studio.assurance.approve,
+// tenant scope match, and explicit server-side operator grant.
+func (p *DefaultSensitiveInvocationPolicy) AuthorizeSensitiveInvocation(
+	ctx context.Context,
+	auth AuthContext,
+	req SensitiveInvocationPolicyRequest,
+) (bool, string, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return false, "context unavailable", context.Canceled
+	}
+	if p == nil {
+		return false, "sensitive invocation policy unavailable", nil
+	}
+	if !auth.HasPermission(PermStudioDeploymentManage) {
+		return false, "perm.studio.deployment.manage is required for sensitive tool invocation", nil
+	}
+	// Preserve Separation of Duties (separation-of-duties.md): Assurance Approvers MUST NOT execute sensitive invocations.
+	if auth.HasPermission(PermStudioAssuranceApprove) {
+		return false, "separation of duties forbids perm.studio.assurance.approve holders from executing sensitive tool invocations", nil
+	}
+	tenantID := strings.TrimSpace(req.TenantID)
+	principalID := strings.TrimSpace(auth.PrincipalID)
+	if tenantID == "" || principalID == "" || strings.TrimSpace(auth.TenantID) != tenantID {
+		return false, "sensitive invocation requires active-tenant principal match", nil
+	}
+	p.mu.RLock()
+	ok := p.allowed[tenantID+"\x00"+principalID]
+	p.mu.RUnlock()
+	if !ok {
+		return false, "caller lacks server-verified sensitive invocation authorization", nil
+	}
+	return true, "", nil
+}
+
 // EvaluateEligibilityRequest defines inputs for CAP-STD-007 Class 1 eligibility assessment.
 type EvaluateEligibilityRequest struct {
 	TenantRef                 string         `json:"tenant_ref"`
@@ -148,14 +239,15 @@ type EligibilityAuditRecord struct {
 
 // EligibilityService implements CAP-STD-007 deterministic eligibility evaluation.
 type EligibilityService struct {
-	tools      ToolStore
-	boundaries *DependencyBoundaryService
-	govern     GovernAuthorityPort
-	open013    Open013PolicyPort
-	now        func() time.Time
-	seq        uint64
-	mu         sync.RWMutex
-	audit      []EligibilityAuditRecord
+	tools           ToolStore
+	boundaries      *DependencyBoundaryService
+	govern          GovernAuthorityPort
+	open013         Open013PolicyPort
+	sensitivePolicy SensitiveInvocationPolicyPort
+	now             func() time.Time
+	seq             uint64
+	mu              sync.RWMutex
+	audit           []EligibilityAuditRecord
 }
 
 // NewEligibilityService constructs a CAP-STD-007 EligibilityService wired to real Studio stores/boundaries.
@@ -177,6 +269,33 @@ func (s *EligibilityService) WithGovernAuthority(port GovernAuthorityPort) *Elig
 func (s *EligibilityService) WithOpen013Policy(port Open013PolicyPort) *EligibilityService {
 	s.open013 = port
 	return s
+}
+
+// WithSensitiveInvocationPolicy attaches a fail-closed server-side sensitive tool invocation policy port (P1-4 / NEW-01).
+func (s *EligibilityService) WithSensitiveInvocationPolicy(port SensitiveInvocationPolicyPort) *EligibilityService {
+	s.sensitivePolicy = port
+	return s
+}
+
+func (s *EligibilityService) authorizeSensitiveInvocation(
+	ctx context.Context,
+	auth AuthContext,
+	req SensitiveInvocationPolicyRequest,
+) (bool, string) {
+	if s == nil || s.sensitivePolicy == nil {
+		return false, "sensitive tool invocation requires configured server-side sensitive invocation policy port (fail-closed)"
+	}
+	allowed, reason, err := s.sensitivePolicy.AuthorizeSensitiveInvocation(ctx, auth, req)
+	if err != nil {
+		return false, "sensitive invocation policy verification failed"
+	}
+	if !allowed {
+		if strings.TrimSpace(reason) == "" {
+			return false, "caller lacks server-verified sensitive invocation authorization"
+		}
+		return false, strings.TrimSpace(reason)
+	}
+	return true, ""
 }
 
 // WithClock overrides the clock for deterministic testing.
@@ -390,15 +509,43 @@ func (s *EligibilityService) EvaluateEligibility(
 		return finalize(EligibilityStatePermissionBlocked, "cross-tenant tool invocation is forbidden (ADR-0008 read-only MSSP)")
 	}
 
-	// 2. Permission needs: Library visibility NEVER implies invoke permission (CAP-STD-007 §2, §25).
-	if !auth.HasPermission(PermStudioToolInvoke) {
-		res.MissingPermissions = append(res.MissingPermissions, PermStudioToolInvoke)
-	}
-	if needsSensitive && !auth.HasPermission(PermStudioToolSensitiveInvoke) {
-		res.MissingPermissions = append(res.MissingPermissions, PermStudioToolSensitiveInvoke)
+	// 2. Permission needs: Library visibility NEVER implies invoke permission (CAP-STD-007 §2, §25, NEW-01 / P1-4).
+	if !auth.HasPermission(PermStudioDeploymentManage) {
+		res.MissingPermissions = append(res.MissingPermissions, PermStudioDeploymentManage)
 	}
 	if len(res.MissingPermissions) > 0 {
 		return finalize(EligibilityStatePermissionBlocked, "caller lacks required tool invocation permission(s)")
+	}
+	if needsSensitive {
+		hasSecretRefs := false
+		for _, b := range req.Bindings {
+			if b.SourceType == BindingSourceSecretRef || b.SecretRef != nil {
+				hasSecretRefs = true
+				break
+			}
+		}
+		if !hasSecretRefs && tool.InputContract != nil {
+			for _, p := range tool.InputContract.Parameters {
+				if p.IsSensitive || p.FunctionalType == FunctionalTypeSecretRef {
+					hasSecretRefs = true
+					break
+				}
+			}
+		}
+		allowed, denyReason := s.authorizeSensitiveInvocation(ctx, auth, SensitiveInvocationPolicyRequest{
+			TenantID:         res.TenantID,
+			EnvironmentID:    res.EnvironmentID,
+			ActorPrincipalID: auth.PrincipalID,
+			ToolID:           res.ToolID,
+			ToolVersion:      res.ToolVersion,
+			ActionClass:      tool.ActionClass,
+			RiskClass:        tool.RiskClassification,
+			HasSecretRefs:    hasSecretRefs,
+		})
+		if !allowed {
+			res.MissingPermissions = append(res.MissingPermissions, "sensitive-invocation-authorization")
+			return finalize(EligibilityStatePermissionBlocked, denyReason)
+		}
 	}
 
 	// 3. Tool contract lifecycle & anti-agent compatibility checks (P1-6 strict state validation).

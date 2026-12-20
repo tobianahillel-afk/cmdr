@@ -9,7 +9,7 @@ import (
 	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
 )
 
-// Canonical Platform Settings read/manage permissions from cmdr-product-spec/14-security-permissions-and-trust/permission-catalog.md.
+// Canonical Platform Settings tenant/environment permissions from cmdr-product-spec/14-security-permissions-and-trust/permission-catalog.md.
 const (
 	PermPlatformSettingsTenantRead        = "perm.platform-settings.tenant.read"
 	PermPlatformSettingsTenantManage      = "perm.platform-settings.tenant.manage"
@@ -17,7 +17,6 @@ const (
 	PermSettingsTenantManage              = "perm.settings.tenant.manage"
 	PermPlatformSettingsEnvironmentRead   = "perm.platform-settings.environment.read"
 	PermPlatformSettingsEnvironmentManage = "perm.platform-settings.environment.manage"
-	PermSettingsHealthRead                = "perm.settings.health.read"
 )
 
 // -------------------------------------------------------------------------
@@ -188,7 +187,7 @@ func (a *SettingsReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context
 		}
 		depID := req.EmbeddedObjectRefs[0]
 		dep, err := a.deps.Get(ctx, req.TenantRef, depID)
-		if err != nil || dep == nil || dep.Revoked {
+		if err != nil || dep == nil || dep.Revoked || !a.auth.CanReadDependencyKind(dep.Kind) {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/settings/dependencies"}, nil
 		}
 		if dep.EnvironmentID != "" && dep.EnvironmentID != req.EnvironmentRef {
@@ -205,8 +204,7 @@ func (a *SettingsReturnRouteAuthorizer) canReadSecrets() bool {
 }
 
 func (a *SettingsReturnRouteAuthorizer) canReadDependencies() bool {
-	return a.auth.Permissions[PermPlatformSettingsDependencyRead] ||
-		a.auth.Permissions[PermPlatformSettingsDependencyManage]
+	return a.auth.CanReadAnyDependency()
 }
 
 func (a *SettingsReturnRouteAuthorizer) canReadTenants() bool {
@@ -233,8 +231,9 @@ func (a *SettingsReturnRouteAuthorizer) safeSettingsFallback() string {
 	return ""
 }
 
-// ContextAuditRecord captures minimal non-sensitive audit metadata for CAP-SET-004 §20
+// ContextAuditRecord captures minimal non-sensitive diagnostic telemetry for CAP-SET-004 §20
 // without ever recording raw payloads, denied object IDs, or secret material.
+// In-memory records are diagnostic telemetry only (DiagnosticOnly=true) unless persisted via a durable audit sink (SET-07).
 type ContextAuditRecord struct {
 	Operation        string    `json:"operation"`
 	CorrelationID    string    `json:"correlation_id,omitempty"`
@@ -247,18 +246,28 @@ type ContextAuditRecord struct {
 	Scrubbed         bool      `json:"scrubbed"`
 	Reason           string    `json:"reason,omitempty"`
 	TraceMinimalOnly bool      `json:"trace_minimal_only"`
+	DiagnosticOnly   bool      `json:"diagnostic_only"`
 	Timestamp        time.Time `json:"timestamp"`
 }
 
 // ContextPreservationService is the canonical Platform Settings service for CAP-SET-004,
 // coordinating cross-product Context Envelope projection, return re-authorization, and
-// minimal leak-free auditing.
+// minimal leak-free diagnostic tracing (plus optional durable audit sink).
 type ContextPreservationService struct {
-	secrets SecretReferenceStore
-	deps    DependencyProjectionStore
-	now     func() time.Time
-	mu      sync.Mutex
-	audit   []ContextAuditRecord
+	secrets   SecretReferenceStore
+	deps      DependencyProjectionStore
+	auditSink func(ctx context.Context, ev AdministrativeAuditEvent) error
+	now       func() time.Time
+	mu        sync.Mutex
+	audit     []ContextAuditRecord
+}
+
+// WithAuditSink attaches a durable audit sink so CAP-SET-004 context events are persisted rather than held only in memory (SET-07).
+func (s *ContextPreservationService) WithAuditSink(fn func(ctx context.Context, ev AdministrativeAuditEvent) error) *ContextPreservationService {
+	if s != nil {
+		s.auditSink = fn
+	}
+	return s
 }
 
 // NewContextPreservationService creates a CAP-SET-004 ContextPreservationService.
@@ -293,7 +302,7 @@ func (s *ContextPreservationService) ProjectCrossProductContext(
 	if reason == "" {
 		reason = res.ClearedReason
 	}
-	s.recordAudit(ContextAuditRecord{
+	s.recordAudit(ctx, ContextAuditRecord{
 		Operation:        "context.project",
 		CorrelationID:    correlationIDFromContext(ctx),
 		ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
@@ -305,9 +314,19 @@ func (s *ContextPreservationService) ProjectCrossProductContext(
 		Scrubbed:         scrubbed,
 		Reason:           reason,
 		TraceMinimalOnly: res.TraceMinimalOnly,
+		DiagnosticOnly:   s.auditSink == nil,
 		Timestamp:        s.now(),
 	})
 	return res
+}
+
+func cloneStringsPreserveEmpty(src []string, explicit bool) []string {
+	if src == nil && !explicit {
+		return nil
+	}
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
 }
 
 // EvaluateCrossProductReturn runs contextenvelope.EvaluateReturn on return navigation
@@ -327,15 +346,24 @@ func (s *ContextPreservationService) EvaluateCrossProductReturn(
 	scope := contextenvelope.ReturnScope{
 		TenantRef:              auth.TenantID,
 		EnvironmentRef:         auth.EnvironmentID,
-		AuthorizedTenants:      append([]string(nil), auth.AuthorizedTenants...),
-		AuthorizedEnvironments: append([]string(nil), auth.AuthorizedEnvironments...),
+		AuthorizedTenants:      cloneStringsPreserveEmpty(auth.AuthorizedTenants, auth.ExplicitAuthorizedTenants),
+		AuthorizedEnvironments: cloneStringsPreserveEmpty(auth.AuthorizedEnvironments, auth.ExplicitAuthorizedEnvironments),
+	}
+	// CTX-04: Explicitly empty authorized tenant or environment sets MUST fail closed on return evaluation.
+	if (auth.ExplicitAuthorizedTenants || auth.AuthorizedTenants != nil) && !containsExact(auth.AuthorizedTenants, auth.TenantID) {
+		scope.TenantRef = ""
+		scope.AuthorizedTenants = []string{}
+	}
+	if (auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil) && auth.EnvironmentID != "" && !containsExact(auth.AuthorizedEnvironments, auth.EnvironmentID) {
+		scope.EnvironmentRef = ""
+		scope.AuthorizedEnvironments = []string{}
 	}
 	eval := contextenvelope.EvaluateReturn(ctx, envelope, scope, authorizer)
 	state := "return-allowed"
 	if !eval.Allowed {
 		state = "return-scrubbed"
 	}
-	s.recordAudit(ContextAuditRecord{
+	s.recordAudit(ctx, ContextAuditRecord{
 		Operation:        "context.evaluate-return",
 		CorrelationID:    correlationIDFromContext(ctx),
 		ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
@@ -345,12 +373,13 @@ func (s *ContextPreservationService) EvaluateCrossProductReturn(
 		Scrubbed:         eval.Scrubbed,
 		Reason:           eval.Reason,
 		TraceMinimalOnly: eval.TraceMinimalOnly,
+		DiagnosticOnly:   s.auditSink == nil,
 		Timestamp:        s.now(),
 	})
 	return eval
 }
 
-// AuditRecords returns a snapshot copy of recorded CAP-SET-004 audit entries.
+// AuditRecords returns a snapshot copy of in-memory diagnostic CAP-SET-004 trace entries (not durable audit proof).
 func (s *ContextPreservationService) AuditRecords() []ContextAuditRecord {
 	if s == nil {
 		return nil
@@ -362,15 +391,60 @@ func (s *ContextPreservationService) AuditRecords() []ContextAuditRecord {
 	return out
 }
 
-func (s *ContextPreservationService) recordAudit(rec ContextAuditRecord) {
+// ListContextDiagnosticsForScope returns only diagnostic trace records visible within auth's authorized tenant & environment scope (SET-07).
+func (s *ContextPreservationService) ListContextDiagnosticsForScope(auth AuthContext, tenantID string) ([]ContextAuditRecord, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if err := validateCallerScope(auth, tenantID, ""); err != nil {
+		return nil, err
+	}
+	if !auth.CanReadSecretReference() && !auth.CanReadAnyDependency() && !auth.HasPermission(PermPlatformSettingsTenantRead) && !auth.HasPermission(PermSettingsTenantRead) {
+		return nil, ErrPermissionDenied
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	out := make([]ContextAuditRecord, 0, len(s.audit))
+	for _, rec := range s.audit {
+		if rec.TenantRef != tenantID {
+			continue
+		}
+		if rec.EnvironmentRef != "" {
+			if err := validateCallerScope(auth, rec.TenantRef, rec.EnvironmentRef); err != nil {
+				continue
+			}
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+func (s *ContextPreservationService) recordAudit(ctx context.Context, rec ContextAuditRecord) {
+	s.mu.Lock()
+	sink := s.auditSink
+	s.mu.Unlock()
+	if sink != nil {
+		if err := sink(ctx, AdministrativeAuditEvent{
+			CorrelationID:    rec.CorrelationID,
+			ActorPrincipalID: rec.ActorPrincipalID,
+			TenantID:         rec.TenantRef,
+			EnvironmentID:    rec.EnvironmentRef,
+			Action:           rec.Operation,
+			Outcome:          rec.State,
+			Reason:           rec.Reason,
+			Timestamp:        rec.Timestamp,
+		}); err != nil {
+			rec.DiagnosticOnly = true
+		}
+	}
+	s.mu.Lock()
 	const maxAuditRecords = 1024
 	if len(s.audit) >= maxAuditRecords {
 		s.audit = append(s.audit[1:], rec)
-		return
+	} else {
+		s.audit = append(s.audit, rec)
 	}
-	s.audit = append(s.audit, rec)
+	s.mu.Unlock()
 }
 
 func sanitizeAuditActor(actor string) string {

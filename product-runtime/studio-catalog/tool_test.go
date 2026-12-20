@@ -142,7 +142,7 @@ func setupTestToolService(t *testing.T) (*DefaultToolService, *InMemoryToolStore
 				Parameters:  []Parameter{{Name: "payload", Type: "string", Required: true}},
 			},
 		},
-		Parameters: []Parameter{{Name: "payload", Type: "string", Required: true}},
+		Parameters:         []Parameter{{Name: "payload", Type: "string", Required: true}},
 		ActionClass:        ActionClass1Assessment,
 		RiskClassification: RiskClassificationMedium,
 		SideEffects:        SideEffectContext{HasSideEffects: true, MutationScope: "local-session", IsReversible: true},
@@ -894,9 +894,12 @@ func TestTool_ToAsset_Conversion(t *testing.T) {
 		t.Errorf("asset fields mismatch with tool")
 	}
 
-	// Verify SetRuntimeAvailability (requires dedicated PermStudioRuntimeHealthReport + provenance under AUDIT-E)
-	availAuth := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead, PermStudioRuntimeHealthReport).WithEnvironment("env-prod", "env-prod")
-	err = svc.SetRuntimeAvailability(ctx, &availAuth, "tenant-alpha", "tool-text-formatter", RuntimeAvailabilityStatus{
+	// Verify SetRuntimeAvailability (requires server-verified AuthenticatedRuntimeHealthReporter + provenance under AUDIT-E/NEW-01)
+	availAuth := NewAuthContext("ops-1", "tenant-alpha", []string{"tenant-alpha"}, PermStudioBuilderRead).WithEnvironment("env-prod", "env-prod")
+	availCtx := WithAuthenticatedRuntimeHealthReporter(ctx, AuthenticatedRuntimeHealthReporter{
+		ReporterID: "ops-1", TenantID: "tenant-alpha", EnvironmentID: "env-prod", AuthoritativeSource: "runtime-health-probe",
+	})
+	err = svc.SetRuntimeAvailability(availCtx, &availAuth, "tenant-alpha", "tool-text-formatter", RuntimeAvailabilityStatus{
 		IsAvailable:         false,
 		HealthStatus:        "degraded",
 		CheckedAt:           time.Now().UTC(),

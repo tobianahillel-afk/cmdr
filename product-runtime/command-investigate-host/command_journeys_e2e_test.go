@@ -34,10 +34,10 @@ func fullJourneyPerms() []string {
 		queue.PermAlertRead, queue.PermAlertManage,
 		queue.PermSignalRead, queue.PermSignalManage,
 		queue.PermTaskManage, queue.PermCommandSavedViewShare,
-		queue.PermSLAPolicyRead, queue.PermSLAPolicyManage,
+		queue.PermSettingsTenantRead, queue.PermSettingsTenantManage,
 		queue.PermSharedSavedViewRead, queue.PermSharedSavedViewManage,
-		queue.PermSharedOwnershipRead, queue.PermSharedOwnershipManage,
-		queue.PermSharedExportCreate,
+		queue.PermSharedEntityRead, queue.PermSharedEntityManage,
+		queue.PermSharedReportExport,
 		queue.PermInvestigateCaseRead, queue.PermInvestigateCaseCreate,
 		queue.PermGovernActionRequestCreate, queue.PermGovernResultRead,
 		"perm.investigate.artifact.read", "perm.shared-capabilities.timeline-entry.read", timeline.PermTimelineManage,
@@ -371,14 +371,14 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 		t.Fatalf("P1-6 live revoked PermInvestigateCaseCreate must fail, got %v", err)
 	}
 	ws.Auth.Grant("alice", "tenant-a", "prod", queue.PermInvestigateCaseCreate)
-	// Live PermSharedExportCreate revocation blocks WorkspaceSharedExportAdapter!
-	ws.Auth.RevokePermission("alice", "tenant-a", "prod", queue.PermSharedExportCreate)
+	// Live PermSharedReportExport revocation blocks WorkspaceSharedExportAdapter!
+	ws.Auth.RevokePermission("alice", "tenant-a", "prod", queue.PermSharedReportExport)
 	if _, err := ws.Export.PrepareExportJob(ctx, alice, queue.CommandExportRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "prod", Format: "json", ItemRefs: []string{"Incident:inc-j1"},
 	}); !errors.Is(err, queue.ErrCommandUnauthorized) {
-		t.Fatalf("P1-6 live revoked PermSharedExportCreate must fail WorkspaceSharedExportAdapter, got %v", err)
+		t.Fatalf("P1-6 live revoked PermSharedReportExport must fail WorkspaceSharedExportAdapter, got %v", err)
 	}
-	ws.Auth.Grant("alice", "tenant-a", "prod", queue.PermSharedExportCreate)
+	ws.Auth.Grant("alice", "tenant-a", "prod", queue.PermSharedReportExport)
 	// Unified revocation: revoking on CommandOwner immediately excludes item in BulkSvc too!
 	ws.CommandOwner.RevokeObject("tenant-a", "prod", string(queue.Task), "tsk-j1")
 	if bPrev, err := ws.BulkSvc.PreviewBulkAction(ctx, alice, queue.BulkUpdatePriority, "p2", []queue.BulkTarget{{Kind: queue.Task, ID: "tsk-j1"}}); err != nil || len(bPrev.Included) != 0 {

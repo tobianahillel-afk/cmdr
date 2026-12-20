@@ -603,9 +603,7 @@ func TestCAPSTD004_EdgeCases_AliasCloneCoercionAndOptionalSecretDefaults(t *test
 		{PermStudioAutomationAgentManage, "perm.cmdr-studio.automation-agent.manage"},
 		{PermStudioAgentTeamRead, "perm.cmdr-studio.agent-team.read"},
 		{PermStudioAgentTeamManage, "perm.cmdr-studio.agent-team.manage"},
-		{PermCmdrStudioVersionRead, "perm.studio.version.read"},
-		{PermCmdrStudioVersionManage, "perm.studio.version.manage"},
-		{PermStudioArtifactManage, "perm.cmdr-studio.artifact.manage"},
+		{PermStudioDeploymentManage, "perm.cmdr-studio.deployment.manage"},
 	}
 	for _, pair := range aliasPairs {
 		a1 := NewAuthContext("u", "t", nil, pair[0])

@@ -10,15 +10,49 @@ import (
 	platformsettings "github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings"
 )
 
+func newTestStudioSecretService(now func() time.Time) (*platformsettings.SecretReferenceService, *platformsettings.DefaultConsumerAccessPolicy) {
+	gate := platformsettings.NewDefaultClass2GovernanceGate()
+	actions := []string{
+		platformsettings.ActionSecretRegister,
+		platformsettings.ActionSecretActivate,
+		platformsettings.ActionSecretStartRotation,
+		platformsettings.ActionSecretCompleteRotation,
+		platformsettings.ActionSecretRevoke,
+		platformsettings.ActionSecretExpire,
+		platformsettings.ActionSecretExternalRotate,
+		platformsettings.ActionSecretExternalRevoke,
+		platformsettings.ActionSecretRecordExternalOutcome,
+	}
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		for _, env := range []string{"", "env-prod", "env-dev"} {
+			for _, act := range actions {
+				gate.AllowScope(tenant, env, act)
+			}
+		}
+	}
+	consumerPolicy := platformsettings.NewDefaultConsumerAccessPolicy()
+	svc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).
+		WithClock(now).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
+		WithClass2GovernanceGate(gate).
+		WithConsumerAccessPolicy(consumerPolicy)
+	return svc, consumerPolicy
+}
+
 func TestCAP_SET_009_WiredIntoCAP_STD_004_ToolInputValidation(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
 
 	// Real Platform Settings CAP-SET-009 service (zero mocks).
-	secretSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).
-		WithClock(func() time.Time { return now })
+	secretSvc, consumerPolicy := newTestStudioSecretService(func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "edr:read", "validate-binding")
 	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage).
-		WithEnvironment("env-prod", "env-prod")
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-set-1")
+	setReviewer := platformsettings.NewAuthContext("set-reviewer", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-set-2")
 
 	if _, err := secretSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-edr-live",
@@ -105,7 +139,7 @@ func TestCAP_SET_009_WiredIntoCAP_STD_004_ToolInputValidation(t *testing.T) {
 	}
 
 	// 3. Revoking the Secret Reference in Platform Settings IMMEDIATELY blocks Studio CAP-STD-004 validation!
-	if _, err := secretSvc.TransitionSecretReference(ctx, setAdmin, platformsettings.TransitionSecretReferenceRequest{
+	if _, err := secretSvc.TransitionSecretReference(ctx, setReviewer, platformsettings.TransitionSecretReferenceRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-edr-live",
 		ExpectedVersion: 1, TargetState: platformsettings.SecretRefStateRevoked, Reason: "compromised token",
 	}); err != nil {
@@ -143,8 +177,9 @@ func TestCAP_STD_015_RuntimeHealthAuthorityWiredIntoCAP_STD_003(t *testing.T) {
 
 	depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).
 		WithClock(func() time.Time { return now })
-	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a", platformsettings.PermPlatformSettingsDependencyManage).
-		WithEnvironment("env-prod", "env-prod")
+	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a",
+		platformsettings.PermPlatformSettingsSandboxManage, platformsettings.PermPlatformSettingsModelProviderManage, platformsettings.PermPlatformSettingsIntegrationManage,
+	).WithEnvironment("env-prod", "env-prod")
 
 	if _, err := depSvc.UpsertProjection(ctx, setAdmin, platformsettings.UpsertDependencyProjectionRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "rt-det-01",
@@ -162,8 +197,11 @@ func TestCAP_STD_015_RuntimeHealthAuthorityWiredIntoCAP_STD_003(t *testing.T) {
 
 	designer := NewAuthContext("designer-1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).
 		WithEnvironment("env-prod", "env-prod")
-	healthReporter := NewAuthContext("health-svc", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioRuntimeHealthReport).
+	healthReporter := NewAuthContext("health-svc", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).
 		WithEnvironment("env-prod", "env-prod")
+	healthCtx := WithAuthenticatedRuntimeHealthReporter(ctx, AuthenticatedRuntimeHealthReporter{
+		ReporterID: "health-svc", TenantID: "tenant-a", EnvironmentID: "env-prod",
+	})
 
 	// Create tool bound to rt-det-01 and an unbound tool.
 	_, err := toolSvc.CreateDraftTool(ctx, &designer, &CreateDraftToolRequest{
@@ -188,14 +226,14 @@ func TestCAP_STD_015_RuntimeHealthAuthorityWiredIntoCAP_STD_003(t *testing.T) {
 	}
 
 	// 1. Tool without bound Settings refs cannot be marked available.
-	if err := toolSvc.SetRuntimeAvailability(ctx, &healthReporter, "tenant-a", "tool-unbound", RuntimeAvailabilityStatus{
+	if err := toolSvc.SetRuntimeAvailability(healthCtx, &healthReporter, "tenant-a", "tool-unbound", RuntimeAvailabilityStatus{
 		IsAvailable: true, HealthStatus: "available", CheckedAt: now, EvidenceRef: "ev-health-101",
 	}); err == nil {
 		t.Fatal("unbound tool must fail SetRuntimeAvailability against real Settings authority")
 	}
 
 	// 2. Bound tool succeeds with matching fresh Settings evidence.
-	if err := toolSvc.SetRuntimeAvailability(ctx, &healthReporter, "tenant-a", "tool-bound", RuntimeAvailabilityStatus{
+	if err := toolSvc.SetRuntimeAvailability(healthCtx, &healthReporter, "tenant-a", "tool-bound", RuntimeAvailabilityStatus{
 		IsAvailable: true, HealthStatus: "available", CheckedAt: now, EvidenceRef: "ev-health-101",
 	}); err != nil {
 		t.Fatalf("expected bound tool availability update to pass, got %v", err)
@@ -215,12 +253,12 @@ func TestCAP_STD_015_RuntimeHealthAuthorityWiredIntoCAP_STD_003(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := toolSvc.SetRuntimeAvailability(ctx, &healthReporter, "tenant-a", "tool-bound", RuntimeAvailabilityStatus{
+	if err := toolSvc.SetRuntimeAvailability(healthCtx, &healthReporter, "tenant-a", "tool-bound", RuntimeAvailabilityStatus{
 		IsAvailable: true, HealthStatus: "available", CheckedAt: now.Add(time.Second), EvidenceRef: "ev-health-102",
 	}); err == nil {
 		t.Fatal("claiming available when Settings projection is degraded must be rejected")
 	}
-	if err := toolSvc.SetRuntimeAvailability(ctx, &healthReporter, "tenant-a", "tool-bound", RuntimeAvailabilityStatus{
+	if err := toolSvc.SetRuntimeAvailability(healthCtx, &healthReporter, "tenant-a", "tool-bound", RuntimeAvailabilityStatus{
 		IsAvailable: false, HealthStatus: "degraded", CheckedAt: now.Add(time.Second), EvidenceRef: "ev-health-102",
 	}); err != nil {
 		t.Fatalf("reporting degraded matching Settings projection must succeed, got %v", err)
@@ -265,13 +303,19 @@ func TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh(t *t
 
 	depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).
 		WithClock(func() time.Time { return now })
-	secretSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).
-		WithClock(func() time.Time { return now })
+	secretSvc, consumerPolicy := newTestStudioSecretService(func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "siem:read", "validate-dependency")
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "", "validate-dependency")
 	boundarySvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
 
 	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a",
-		platformsettings.PermPlatformSettingsDependencyManage, platformsettings.PermPlatformSettingsSecretRefManage).
-		WithEnvironment("env-prod", "env-prod")
+		platformsettings.PermPlatformSettingsModelProviderManage,
+		platformsettings.PermPlatformSettingsSandboxManage,
+		platformsettings.PermPlatformSettingsIntegrationManage,
+		platformsettings.PermPlatformSettingsSecretRefManage,
+	).WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-dep-1")
+	setReviewer := platformsettings.NewAuthContext("set-reviewer", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-dep-2")
 
 	// Seed all 6 CAP-STD-015 scenarios in real Platform Settings.
 	_, _ = depSvc.UpsertProjection(ctx, setAdmin, platformsettings.UpsertDependencyProjectionRequest{
@@ -366,7 +410,8 @@ func TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh(t *t
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-ok", Kind: StudioDepKindProvider, TargetAssetKind: AssetKindWorkflow}, StudioDepStateIncompatible)
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-ok", Kind: StudioDepKindRuntime, TargetAssetKind: AssetKindTool}, StudioDepStateIncompatible)
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "api-token", RequiredScope: "siem:read"}, StudioDepStateAvailable)
-	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "ssh-key"}, StudioDepStateIncompatible)
+	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "ssh-key", RequiredScope: "siem:read"}, StudioDepStateIncompatible)
+	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "api-token"}, StudioDepStateUnauthorized)
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-unauth", Kind: StudioDepKindSecretReference}, StudioDepStateUnauthorized)
 
 	// 3. Bind authorized provider & opaque Secret Reference; reject unauthorized, incompatible, unavailable, reader-only, and raw secrets.
@@ -418,8 +463,9 @@ func TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh(t *t
 		t.Fatalf("expected expired secret ref to refresh to stale, got %#v err=%v", refreshedSec, errEnv)
 	}
 
-	// 5. Revoke secret ref in Settings -> refresh reflects unavailable without mutating Settings.
-	if _, err := secretSvc.TransitionSecretReference(ctx, setAdmin, platformsettings.TransitionSecretReferenceRequest{
+	// 5. Revoke secret ref in Settings (with fresh step-up after clock advance) -> refresh reflects unavailable without mutating Settings.
+	setReviewerFresh := setReviewer.WithStepUp(now.Add(-time.Minute), "su-dep-2-fresh")
+	if _, err := secretSvc.TransitionSecretReference(ctx, setReviewerFresh, platformsettings.TransitionSecretReferenceRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", ExpectedVersion: 1, TargetState: platformsettings.SecretRefStateRevoked, Reason: "revoke",
 	}); err != nil {
 		t.Fatal(err)
@@ -490,11 +536,13 @@ func TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh(t *t
 	if _, errEnv := boundarySvc.RefreshDependencyHealth(ctx, readerOnly, RefreshDependencyHealthRequest{TenantRef: "tenant-a", BindingID: "missing"}); errEnv == nil || errEnv.Code != ErrorCodeAssetNotFound {
 		t.Fatalf("missing binding refresh must fail: %v", errEnv)
 	}
+	studioAllowed := []string{studioConsumerProduct}
 	if mapSettingsDepState("unknown") != StudioDepStateUnavailable ||
-		mapSecretEffectiveStateToStudio(platformsettings.SecretRefStateRotating, nil) != StudioDepStateDegraded ||
-		mapSecretEffectiveStateToStudio(platformsettings.SecretRefStateExpired, nil) != StudioDepStateStale ||
-		mapSecretEffectiveStateToStudio(platformsettings.SecretRefStatePending, nil) != StudioDepStateUnavailable ||
-		mapSecretEffectiveStateToStudio("unknown", nil) != StudioDepStateUnavailable {
+		mapSecretEffectiveStateToStudio(platformsettings.SecretRefStateActive, nil) != StudioDepStateUnauthorized ||
+		mapSecretEffectiveStateToStudio(platformsettings.SecretRefStateRotating, studioAllowed) != StudioDepStateDegraded ||
+		mapSecretEffectiveStateToStudio(platformsettings.SecretRefStateExpired, studioAllowed) != StudioDepStateStale ||
+		mapSecretEffectiveStateToStudio(platformsettings.SecretRefStatePending, studioAllowed) != StudioDepStateUnavailable ||
+		mapSecretEffectiveStateToStudio("unknown", studioAllowed) != StudioDepStateUnavailable {
 		t.Fatal("state mapping edge checks failed")
 	}
 
@@ -536,9 +584,11 @@ func TestCAP_STD_015_EdgeCasesAndNilGuards(t *testing.T) {
 
 	// Secret ref pending/rotating/missing + Discover filtering + Bind validation edge cases.
 	depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
-	secretSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).WithClock(func() time.Time { return now })
-	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage, platformsettings.PermPlatformSettingsDependencyManage).
-		WithEnvironment("env-prod", "env-prod")
+	secretSvc, consumerPolicy := newTestStudioSecretService(func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "", "validate-dependency")
+	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a",
+		platformsettings.PermPlatformSettingsSecretRefManage, platformsettings.PermPlatformSettingsModelProviderManage).
+		WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-edge-1")
 	_, _ = secretSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-pend", Purpose: "pend", SecretType: "api-token",
 		OpaqueLocator: "opaque:pend", AllowedConsumers: []string{"cmdr-studio"}, InitialState: platformsettings.SecretRefStatePending,
@@ -557,8 +607,8 @@ func TestCAP_STD_015_EdgeCasesAndNilGuards(t *testing.T) {
 	})
 
 	svc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
-	if r, _ := svc.ValidateDependencyAvailability(ctx, designer, ValidateDependencyRequest{TenantRef: "tenant-a", RefID: "sec-missing", Kind: StudioDepKindSecretReference}); r.State != StudioDepStateUnavailable {
-		t.Fatalf("missing secret ref must be unavailable: %#v", r)
+	if r, _ := svc.ValidateDependencyAvailability(ctx, designer, ValidateDependencyRequest{TenantRef: "tenant-a", RefID: "sec-missing", Kind: StudioDepKindSecretReference}); r.State != StudioDepStateUnauthorized {
+		t.Fatalf("missing secret ref must return uniform unauthorized anti-oracle (SET-07): %#v", r)
 	}
 	if r, _ := svc.ValidateDependencyAvailability(ctx, designer, ValidateDependencyRequest{TenantRef: "tenant-a", RefID: "sec-pend", Kind: StudioDepKindSecretReference}); r.State != StudioDepStateUnavailable {
 		t.Fatalf("pending secret ref must be unavailable: %#v", r)
@@ -604,10 +654,14 @@ func TestL2Round1StudioBoundarySecurityRegressions(t *testing.T) {
 	now := time.Date(2026, 12, 14, 22, 0, 0, 0, time.UTC)
 
 	depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
-	secretSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).WithClock(func() time.Time { return now })
+	secretSvc, consumerPolicy := newTestStudioSecretService(func() time.Time { return now })
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "", "validate-dependency")
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "", "validate-binding")
 	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a",
-		platformsettings.PermPlatformSettingsDependencyManage, platformsettings.PermPlatformSettingsSecretRefManage).
-		WithEnvironment("env-prod", "env-prod")
+		platformsettings.PermPlatformSettingsModelProviderManage, platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-l2-1")
+	setReviewer := platformsettings.NewAuthContext("set-reviewer", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-l2-2")
 
 	_, _ = depSvc.UpsertProjection(ctx, setAdmin, platformsettings.UpsertDependencyProjectionRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-prod", Kind: platformsettings.DependencyKindProvider,
@@ -631,7 +685,7 @@ func TestL2Round1StudioBoundarySecurityRegressions(t *testing.T) {
 		SecretType: "ssh-key", OpaqueLocator: "opaque:gov", AllowedConsumers: []string{"govern"},
 		InitialState: platformsettings.SecretRefStateActive, ExpiresAt: now.Add(time.Hour),
 	})
-	_, _ = secretSvc.TransitionSecretReference(ctx, setAdmin, platformsettings.TransitionSecretReferenceRequest{
+	_, _ = secretSvc.TransitionSecretReference(ctx, setReviewer, platformsettings.TransitionSecretReferenceRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-gov-revoked", ExpectedVersion: 1,
 		TargetState: platformsettings.SecretRefStateRevoked, Reason: "revoked",
 	})

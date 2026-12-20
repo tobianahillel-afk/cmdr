@@ -12,33 +12,33 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 
 | ID | Priority | Scope | Summary | Lot | Status |
 |---|---|---|---|---|---|
-| `ENG-01` | P1 | `tools/cmdr-dev/implementation_ledger.go`, `work/lots/*/HANDOFF.json` | Old attestations reused via `runtime_tree_digest` without commit/tree/run binding; historical handoffs mutated. | Lot 1 | `IN_PROGRESS` |
-| `ENG-02` | P1 | `engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md` | Aggregated 12-row matrix claiming 304 obligations & 100% conformance; wrong Investigate canonical spec paths (`search-and-hunting`). | Lot 1 (reopen + fix paths) / Lot 8 (atomic matrix) | `IN_PROGRESS` |
-| `ENG-03` | P1 | `tools/cmdr-dev/runtime_security_node.go` | Node negative tests only checked exit code 0; zero-match filters pass silently (reproduced independently). | Lot 1 | `IN_PROGRESS` |
-| `ENG-04` | P2 | `tools/cmdr-dev/security_tests.go`, `runtime_security_node.go` | Frontend coverage excluded `inspection.mjs`, `inspection-http.mjs`, and their test files with no fail-closed unmeasured-file discovery. | Lot 1 | `IN_PROGRESS` |
-| `ENG-05` | P1 | `tools/cmdr-dev/security_tests.go` | Overly permissive `.*` regexes and identical auth/tenant selectors across boundaries. | Lot 1 | `IN_PROGRESS` |
-| `ENG-06` | P2 | `engineering/state/current.json`, `work/graph.json`, `work/reconciliation/*` | Stale `current.json` (PR #241–#245 / `CAP-STD-015`), missing PR #260 and active remediation lots. | Lot 1 | `IN_PROGRESS` |
-| `ENG-07` | P2 | `studio_catalog_performance.go`, `performance_benchmark.go`, `performance-registry.json` | Studio browse benchmark only seeded 25 same-scope assets with `Limit: 25` (no pagination/filtering); `p95` computed over batch means without honest distinction. | Lot 1 | `IN_PROGRESS` |
-| `ENG-08` | P2 | `performance_benchmark.go`, `performance_registry.go`, `deep_performance.go` | Cross-boundary dependency changes (`event-search`, `case-queue`, `investigation-timeline`, etc.) did not trigger dependent benchmarks (`case-search-workbench`, hosts, Studio). | Lot 1 | `IN_PROGRESS` |
+| `ENG-01` | P1 | `tools/cmdr-dev/implementation_ledger.go`, `work/lots/*/HANDOFF.json` | Old attestations reused via `runtime_tree_digest` without commit/tree/run binding; historical handoffs mutated. | Lot 1 | `FIXED_AND_MERGED (PR #261 / 916baf5d)` |
+| `ENG-02` | P1 | `engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md` | Aggregated 12-row matrix claiming 304 obligations & 100% conformance; wrong Investigate canonical spec paths (`search-and-hunting`). | Lot 1 (reopen + fix paths) / Lot 8 (atomic matrix) | `PARTIAL_LOT1_MERGED_PENDING_LOT8 (PR #261 / 916baf5d)` |
+| `ENG-03` | P1 | `tools/cmdr-dev/runtime_security_node.go` | Node negative tests only checked exit code 0; zero-match filters pass silently (reproduced independently). | Lot 1 | `FIXED_AND_MERGED (PR #261 / 916baf5d)` |
+| `ENG-04` | P2 | `tools/cmdr-dev/security_tests.go`, `runtime_security_node.go` | Frontend coverage excluded `inspection.mjs`, `inspection-http.mjs`, and their test files with no fail-closed unmeasured-file discovery. | Lot 1 | `FIXED_AND_MERGED (PR #261 / 916baf5d)` |
+| `ENG-05` | P1 | `tools/cmdr-dev/security_tests.go` | Overly permissive `.*` regexes and identical auth/tenant selectors across boundaries. | Lot 1 | `FIXED_AND_MERGED (PR #261 / 916baf5d)` |
+| `ENG-06` | P2 | `engineering/state/current.json`, `work/graph.json`, `work/reconciliation/*` | Stale `current.json` (PR #241–#245 / `CAP-STD-015`), missing PR #260 and active remediation lots. | Lot 1 | `FIXED_AND_MERGED (PR #261 / 916baf5d)` |
+| `ENG-07` | P2 | `studio_catalog_performance.go`, `performance_benchmark.go`, `performance-registry.json` | Studio browse benchmark only seeded 25 same-scope assets with `Limit: 25` (no pagination/filtering); `p95` computed over batch means without honest distinction. | Lot 1 | `FIXED_AND_MERGED (PR #261 / 916baf5d)` |
+| `ENG-08` | P2 | `performance_benchmark.go`, `performance_registry.go`, `deep_performance.go` | Cross-boundary dependency changes (`event-search`, `case-queue`, `investigation-timeline`, etc.) did not trigger dependent benchmarks (`case-search-workbench`, hosts, Studio). | Lot 1 | `FIXED_AND_MERGED (PR #261 / 916baf5d)` |
 
 ## 2. Preflight-Discovered Findings (`NEW-01`..`NEW-02` — Lot 2)
 
 | ID | Priority | Scope | Summary | Lot | Status |
 |---|---|---|---|---|---|
-| `NEW-01` | P1 | `product-runtime/studio-catalog/auth.go` | 15 non-canonical `perm.*` identifiers absent from `permission-catalog.md` and `cmdr-product-spec/**` (`perm.studio.{runtime-health.report,tool.invoke,tool.sensitive-invoke,tool-call.*,version.*}`, `perm.cmdr-studio.{artifact.manage,runtime-health.report,tool.invoke,tool.sensitive-invoke,tool-call.*}`). | Lot 2 | `OPEN` |
-| `NEW-02` | P1 | `product-runtime/work-queue/command_store.go` | 5 non-canonical `perm.*` identifiers absent from `permission-catalog.md` and `cmdr-product-spec/**` (`perm.command.sla.{read,manage}`, `perm.shared-capabilities.ownership.{read,manage}`, `perm.shared-capabilities.export.create`). | Lot 2 | `OPEN` |
+| `NEW-01` | P1 | `product-runtime/studio-catalog/auth.go` | 15 non-canonical `perm.*` identifiers absent from `permission-catalog.md` and `cmdr-product-spec/**` (`perm.studio.{runtime-health.report,tool.invoke,tool.sensitive-invoke,tool-call.*,version.*}`, `perm.cmdr-studio.{artifact.manage,runtime-health.report,tool.invoke,tool.sensitive-invoke,tool-call.*}`). | Lot 2 | `IN_PROGRESS (Lot 2)` |
+| `NEW-02` | P1 | `product-runtime/work-queue/command_store.go` | 5 non-canonical `perm.*` identifiers absent from `permission-catalog.md` and `cmdr-product-spec/**` (`perm.command.sla.{read,manage}`, `perm.shared-capabilities.ownership.{read,manage}`, `perm.shared-capabilities.export.create`). | Lot 2 | `IN_PROGRESS (Lot 2)` |
 
 ## 3. Platform Settings Findings (`SET-01`..`SET-07` — Lots 2–3)
 
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
-| `SET-01` | P1 | `platform-settings/secret_reference_service.go` — fail-open when governance/SoD/step-up port is nil; test/action-ID gaps. | Lot 2 | `OPEN` |
+| `SET-01` | P1 | `platform-settings/secret_reference_service.go` — fail-open when governance/SoD/step-up port is nil; test/action-ID gaps. | Lot 2 | `IN_PROGRESS (Lot 2)` |
 | `SET-02` | P1 | `platform-settings/secret_reference_service.go` — unverified/non-durable external secret handoffs. | Lot 3 | `OPEN` |
 | `SET-03` | P1 | `platform-settings/{secret_reference_store,dependency_projection}.go` — cross-instance lock/CAS/durability & restart-unsafe IDs. | Lot 3 | `OPEN` |
-| `SET-04` | P1 | `platform-settings/types.go` — 3 invented `perm.platform-settings.{dependency.read,dependency.manage,health.report}` IDs. | Lot 2 | `OPEN` |
-| `SET-05` | P1 | `platform-settings/dependency_projection.go` — conflated health reporting and dependency admin authority. | Lot 2 | `OPEN` |
-| `SET-06` | P1 | `platform-settings/secret_reference_service.go` — fail-open consumer/secret resolution & empty `AllowedConsumers`. | Lot 2 | `OPEN` |
-| `SET-07` | P2 | `platform-settings/*` — existence oracle / audit scoping consistency. | Lot 2 | `OPEN` |
+| `SET-04` | P1 | `platform-settings/types.go` — 3 invented `perm.platform-settings.{dependency.read,dependency.manage,health.report}` IDs. | Lot 2 | `IN_PROGRESS (Lot 2)` |
+| `SET-05` | P1 | `platform-settings/dependency_projection.go` — conflated health reporting and dependency admin authority. | Lot 2 | `IN_PROGRESS (Lot 2)` |
+| `SET-06` | P1 | `platform-settings/secret_reference_service.go` — fail-open consumer/secret resolution & empty `AllowedConsumers`. | Lot 2 | `IN_PROGRESS (Lot 2)` |
+| `SET-07` | P2 | `platform-settings/*` — existence oracle / audit scoping consistency. | Lot 2 | `IN_PROGRESS (Lot 2)` |
 
 ## 4. CMDR Studio Findings (`STD-01`..`STD-10` — Lots 3–4)
 
@@ -111,8 +111,8 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 | `CTX-01` | P1 | `context-envelope/*`, hosts — server-side owner-derived destination & return authorization even when `ReturnOrigin == ""`. | Lot 7 | `OPEN` |
 | `CTX-02` | P1 | `context-envelope/*`, hosts — route registry bound to real mounted routes/handlers. | Lot 7 | `OPEN` |
 | `CTX-03` | P1 | `event-inspection-host/*`, `case-search-workbench/*` — `TelemetryRead` + live source revocation + per-object URL ref auth on returns. | Lot 7 | `OPEN` |
-| `CTX-04` | P1 | `context-envelope/*`, hosts — fail-closed explicitly empty `AuthorizedTenants`/`AuthorizedEnvironments`. | Lot 2 | `OPEN` |
-| `CTX-05` | P1 | `command-investigate-host/*`, `event-inspection-host/*` — unambiguous session credentials, token immutability, revocation durability. | Lot 2 | `OPEN` |
+| `CTX-04` | P1 | `platform-settings/types.go`, `studio-catalog/{auth,context_bridge}.go` — fail-closed explicitly empty `AuthorizedTenants`/`AuthorizedEnvironments`. | Lot 2 | `IN_PROGRESS (Lot 2)` |
+| `CTX-05` | P1 | `command-investigate-host/*`, `event-inspection-host/*` — unambiguous session credentials, token immutability, revocation durability. | Lot 2 | `IN_PROGRESS (Lot 2)` |
 
 ## 9. Historical Reserves (`R-01`..`R-15`)
 
