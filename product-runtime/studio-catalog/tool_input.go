@@ -2993,7 +2993,9 @@ func (s *DefaultToolInputService) validateInputBindingsWithContract(
 	outcome := DeterministicValidateInputBindings(contract, req.Bindings, scope, corrID)
 	outcome.ContractAuthority = authority
 	outcome.ValidationMode = mode
-	hasSecretParam := s.verifySecretAuthority(ctx, contract, req.Bindings, scope, mode, outcome)
+	// Attach server-verified Platform Settings consumer context derived strictly from validated AuthContext ac (SET-06 / P1-1).
+	consumerCtx := attachVerifiedStudioConsumerContext(ctx, ac, scope.EnvironmentID)
+	hasSecretParam := s.verifySecretAuthority(consumerCtx, contract, req.Bindings, scope, mode, outcome)
 	outcome.InvocationReady = outcome.Valid && mode == ValidationModeAuthoritative && toolReadyForInvocation && (!hasSecretParam || outcome.SecretAuthorityVerified)
 	return outcome, contract, nil
 }

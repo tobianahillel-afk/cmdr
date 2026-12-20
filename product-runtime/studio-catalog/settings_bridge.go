@@ -22,8 +22,33 @@ func NewPlatformSettingsSecretAuthorizer(service *platformsettings.SecretReferen
 	return &PlatformSettingsSecretAuthorizer{service: service}
 }
 
+// attachVerifiedStudioConsumerContext derives a server-attested Platform Settings consumer context
+// strictly from a server-validated Studio AuthContext (never from untrusted SecretReferenceCheckRequest fields, SET-06 / P1-1).
+func attachVerifiedStudioConsumerContext(ctx context.Context, auth AuthContext, effectiveEnv string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	envID := strings.TrimSpace(auth.EnvironmentID)
+	if envID == "" {
+		envID = strings.TrimSpace(effectiveEnv)
+	}
+	return platformsettings.WithAuthenticatedConsumerContext(ctx, platformsettings.AuthenticatedConsumerContext{
+		PrincipalID:                    auth.PrincipalID,
+		TenantID:                       auth.TenantID,
+		EnvironmentID:                  envID,
+		AuthorizedTenants:              cloneStringsPreserveEmpty(auth.AuthorizedTenantSet),
+		AuthorizedEnvironments:         cloneStringsPreserveEmpty(auth.AuthorizedEnvironments),
+		ExplicitAuthorizedTenants:      auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil,
+		ExplicitAuthorizedEnvironments: auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil,
+		ConsumerProduct:                studioConsumerProduct,
+		Action:                         "validate-binding",
+	})
+}
+
 // VerifySecretReference verifies existence, caller authorization, revocation/expiry,
 // secret type, required scope, and tenant/environment isolation against Platform Settings.
+// SET-06 (P1-1): Strictly requires a server-attested AuthenticatedConsumerContext already on ctx;
+// untrusted SecretReferenceCheckRequest.Caller* fields are NEVER promoted to AuthenticatedConsumerContext.
 func (a *PlatformSettingsSecretAuthorizer) VerifySecretReference(
 	ctx context.Context,
 	req SecretReferenceCheckRequest,
@@ -42,22 +67,28 @@ func (a *PlatformSettingsSecretAuthorizer) VerifySecretReference(
 			Reason:     "secret reference owner must be Platform Settings (CAP-SET-009)",
 		}, nil
 	}
-	consumerCtx := ctx
-	if _, ok := platformsettings.AuthenticatedConsumerFromContext(ctx); !ok {
-		cc := platformsettings.AuthenticatedConsumerContext{
-			PrincipalID:                    req.CallerPrincipalID,
-			TenantID:                       req.CallerTenantID,
-			EnvironmentID:                  req.CallerEnvironmentID,
-			AuthorizedTenants:              cloneStringsPreserveEmpty(req.CallerAuthorizedTenants),
-			AuthorizedEnvironments:         cloneStringsPreserveEmpty(req.CallerAuthorizedEnvironments),
-			ExplicitAuthorizedTenants:      req.ExplicitAuthorizedTenants || req.CallerAuthorizedTenants != nil,
-			ExplicitAuthorizedEnvironments: req.ExplicitAuthorizedEnvironments || req.CallerAuthorizedEnvironments != nil,
-			ConsumerProduct:                studioConsumerProduct,
-			Action:                         "validate-binding",
-		}
-		consumerCtx = platformsettings.WithAuthenticatedConsumerContext(ctx, cc)
+	if ctx == nil {
+		return SecretReferenceCheckResult{
+			Exists:     false,
+			Authorized: false,
+			Reason:     "authenticated consumer context is required on ctx",
+		}, nil
 	}
-	res, err := a.service.ResolveSecretReferenceForConsumer(consumerCtx, platformsettings.ConsumerSecretCheckRequest{
+	if err := ctx.Err(); err != nil {
+		return SecretReferenceCheckResult{
+			Exists:     false,
+			Authorized: false,
+			Reason:     "secret reference verification failed",
+		}, err
+	}
+	if _, ok := platformsettings.AuthenticatedConsumerFromContext(ctx); !ok {
+		return SecretReferenceCheckResult{
+			Exists:     false,
+			Authorized: false,
+			Reason:     "authenticated consumer context is required on ctx",
+		}, nil
+	}
+	res, err := a.service.ResolveSecretReferenceForConsumer(ctx, platformsettings.ConsumerSecretCheckRequest{
 		RefID:                        req.RefID,
 		TenantID:                     req.TenantID,
 		EnvironmentID:                req.EnvironmentID,

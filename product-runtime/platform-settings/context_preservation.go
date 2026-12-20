@@ -421,16 +421,10 @@ func (s *ContextPreservationService) ListContextDiagnosticsForScope(auth AuthCon
 
 func (s *ContextPreservationService) recordAudit(ctx context.Context, rec ContextAuditRecord) {
 	s.mu.Lock()
-	const maxAuditRecords = 1024
-	if len(s.audit) >= maxAuditRecords {
-		s.audit = append(s.audit[1:], rec)
-	} else {
-		s.audit = append(s.audit, rec)
-	}
 	sink := s.auditSink
 	s.mu.Unlock()
 	if sink != nil {
-		_ = sink(ctx, AdministrativeAuditEvent{
+		if err := sink(ctx, AdministrativeAuditEvent{
 			CorrelationID:    rec.CorrelationID,
 			ActorPrincipalID: rec.ActorPrincipalID,
 			TenantID:         rec.TenantRef,
@@ -439,8 +433,18 @@ func (s *ContextPreservationService) recordAudit(ctx context.Context, rec Contex
 			Outcome:          rec.State,
 			Reason:           rec.Reason,
 			Timestamp:        rec.Timestamp,
-		})
+		}); err != nil {
+			rec.DiagnosticOnly = true
+		}
 	}
+	s.mu.Lock()
+	const maxAuditRecords = 1024
+	if len(s.audit) >= maxAuditRecords {
+		s.audit = append(s.audit[1:], rec)
+	} else {
+		s.audit = append(s.audit, rec)
+	}
+	s.mu.Unlock()
 }
 
 func sanitizeAuditActor(actor string) string {

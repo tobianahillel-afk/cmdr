@@ -178,6 +178,29 @@ func TestLot2_CTX05_VerifiedSessionResolverUnambiguousImmutableAndDurable(t *tes
 		t.Fatalf("CTX-05: tokB revocation must survive second restart, got %v", err)
 	}
 
+	// P2-5: Wildcard principal ("all", "ALL", "*") & path traversal ("a/b", "a..b") MUST be rejected;
+	// RotateSession MUST reject cross-principal and cross-tenant identity changes!
+	for _, badPrincipal := range []string{"all", "ALL", "*", "alice/evil", "alice\\evil", "alice..evil"} {
+		if err := reopened2.RegisterSession("tok-ctx05-bad-p-"+badPrincipal+"-12345", Session{
+			Principal: badPrincipal, Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"},
+		}, now.Add(time.Hour)); !errors.Is(err, ErrInspectionUnauthorized) {
+			t.Fatalf("P2-5: invalid/wildcard principal %q must fail RegisterSession, got %v", badPrincipal, err)
+		}
+		if validInspectionSessionScope(Session{Principal: badPrincipal, Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}, "tenant-a", "prod") {
+			t.Fatalf("P2-5: validInspectionSessionScope must reject principal %q", badPrincipal)
+		}
+	}
+	tokCross := "tok-ctx05-insp-cross-ident-1"
+	if err := reopened2.RegisterSession(tokCross, sessAlice, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register tokCross: %v", err)
+	}
+	if err := reopened2.RotateSession(tokCross, "tok-ctx05-insp-cross-prin-1", Session{Principal: "bob", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}, now.Add(2*time.Hour)); !errors.Is(err, ErrInspectionUnauthorized) {
+		t.Fatalf("P2-5: cross-principal RotateSession must fail closed, got %v", err)
+	}
+	if err := reopened2.RotateSession(tokCross, "tok-ctx05-insp-cross-ten-1", Session{Principal: "alice", Tenant: "tenant-b", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}, now.Add(2*time.Hour)); !errors.Is(err, ErrInspectionUnauthorized) {
+		t.Fatalf("P2-5: cross-tenant RotateSession must fail closed, got %v", err)
+	}
+
 	// 8. Corrupt / empty / invalid snapshots fail closed!
 	if _, err := NewDurableVerifiedSessionResolver(""); !errors.Is(err, ErrInspectionStoreCorrupt) {
 		t.Fatalf("empty path must fail closed, got %v", err)
@@ -190,6 +213,7 @@ func TestLot2_CTX05_VerifiedSessionResolverUnambiguousImmutableAndDurable(t *tes
 		"trailing.json":    `{"schema_version":1,"sessions":[]} {}`,
 		"bad_hex.json":     `{"schema_version":1,"sessions":[{"token_sha256":"zz","session":{"Principal":"a","Tenant":"t","Environment":"e","AuthorizedEnvironments":["e"]},"expires_at":"2026-12-20T18:00:00Z"}]}`,
 		"bad_scope.json":   `{"schema_version":1,"sessions":[{"token_sha256":"0000000000000000000000000000000000000000000000000000000000000000","session":{"Principal":"a","Tenant":"*","Environment":"e","AuthorizedEnvironments":["e"]},"expires_at":"2026-12-20T18:00:00Z"}]}`,
+		"wild_prin.json":   `{"schema_version":1,"sessions":[{"token_sha256":"0000000000000000000000000000000000000000000000000000000000000000","session":{"Principal":"all","Tenant":"t","Environment":"e","AuthorizedEnvironments":["e"]},"expires_at":"2026-12-20T18:00:00Z"}]}`,
 		"bad_envs.json":    `{"schema_version":1,"sessions":[{"token_sha256":"0000000000000000000000000000000000000000000000000000000000000000","session":{"Principal":"a","Tenant":"t","Environment":"e","AuthorizedEnvironments":[]},"expires_at":"2026-12-20T18:00:00Z"}]}`,
 		"dup_digest.json":  `{"schema_version":1,"sessions":[{"token_sha256":"0000000000000000000000000000000000000000000000000000000000000000","session":{"Principal":"a","Tenant":"t","Environment":"e","AuthorizedEnvironments":["e"]},"expires_at":"2026-12-20T18:00:00Z"},{"token_sha256":"0000000000000000000000000000000000000000000000000000000000000000","session":{"Principal":"b","Tenant":"t","Environment":"e","AuthorizedEnvironments":["e"]},"expires_at":"2026-12-20T18:00:00Z"}]}`,
 	} {

@@ -1788,6 +1788,23 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	if _, err := queueSvc.AcknowledgeStaleness(ctx, coordOnly, Incident, "same-inc", "no task perm", true); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("P1-3 AcknowledgeStaleness(createValidationTask=true) without PermTaskManage must fail, got %v", err)
 	}
+	// P1-2 (NEW-02): Bare PermCommandCoordinate principal (coordOnly) MUST be denied PauseSLA and ResumeSLA
+	// and MUST receive nil *AuthorizedSLA (no protected SLA projection disclosure).
+	if paused, err := slaSvc.PauseSLA(ctx, coordOnly, Incident, "same-inc", "UTC", "coord-only try"); !errors.Is(err, ErrCommandUnauthorized) || paused != nil {
+		t.Fatalf("P1-2 PauseSLA without PermSettingsTenantRead/Manage must fail with nil SLA, got %#v err=%v", paused, err)
+	}
+	if resumed, err := slaSvc.ResumeSLA(ctx, coordOnly, Incident, "same-inc", "coord-only try"); !errors.Is(err, ErrCommandUnauthorized) || resumed != nil {
+		t.Fatalf("P1-2 ResumeSLA without PermSettingsTenantRead/Manage must fail with nil SLA, got %#v err=%v", resumed, err)
+	}
+	// Dual-namespace canonical alias perm.settings.tenant.{read,manage} works alongside PermCommandCoordinate.
+	aliasCaller := aliceProd
+	aliasCaller.Permissions = []string{PermCommandCoordinate, "perm.settings.tenant.read", "perm.settings.tenant.manage"}
+	if paused, err := slaSvc.PauseSLA(ctx, aliasCaller, Incident, "same-inc", "UTC", "alias pause"); err != nil || paused == nil || paused.State != "paused" {
+		t.Fatalf("P1-2 dual-namespace alias PauseSLA failed: %#v err=%v", paused, err)
+	}
+	if resumed, err := slaSvc.ResumeSLA(ctx, aliasCaller, Incident, "same-inc", "alias resume"); err != nil || resumed == nil {
+		t.Fatalf("P1-2 dual-namespace alias ResumeSLA failed: %#v err=%v", resumed, err)
+	}
 	// CreateBreachFollowUp requires PermSettingsTenantRead & PermTaskManage and never leaks SLA details in error!
 	if _, err := slaSvc.CreateBreachFollowUp(ctx, coordOnly, Incident, "same-inc", "bob", "missing sla/task perms"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("P1-3 CreateBreachFollowUp without PermSettingsTenantRead/PermTaskManage must fail, got %v", err)

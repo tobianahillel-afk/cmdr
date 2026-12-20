@@ -282,6 +282,10 @@ func (r *WorkspaceSessionResolver) RotateSession(oldToken, newToken string, scop
 	if !r.now().UTC().Before(prev.expiresAt) {
 		return ErrSessionExpired
 	}
+	// CTX-05 (P2-5): Session rotation MUST preserve immutable (Principal, Tenant) identity binding.
+	if scope.Principal != prev.scope.Principal || scope.Tenant != prev.scope.Tenant {
+		return ErrSessionUnauthorized
+	}
 	if _, used := r.sessions[newDigest]; used {
 		return ErrSessionUnauthorized
 	}

@@ -410,7 +410,8 @@ func TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh(t *t
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-ok", Kind: StudioDepKindProvider, TargetAssetKind: AssetKindWorkflow}, StudioDepStateIncompatible)
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-ok", Kind: StudioDepKindRuntime, TargetAssetKind: AssetKindTool}, StudioDepStateIncompatible)
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "api-token", RequiredScope: "siem:read"}, StudioDepStateAvailable)
-	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "ssh-key"}, StudioDepStateIncompatible)
+	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "ssh-key", RequiredScope: "siem:read"}, StudioDepStateIncompatible)
+	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-ok", Kind: StudioDepKindSecretReference, ExpectedSecretType: "api-token"}, StudioDepStateUnauthorized)
 	checkState(ValidateDependencyRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-unauth", Kind: StudioDepKindSecretReference}, StudioDepStateUnauthorized)
 
 	// 3. Bind authorized provider & opaque Secret Reference; reject unauthorized, incompatible, unavailable, reader-only, and raw secrets.

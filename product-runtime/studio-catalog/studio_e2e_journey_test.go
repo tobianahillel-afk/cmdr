@@ -133,7 +133,11 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	toolSvc := NewDefaultToolService(unified.ToolStore()).WithRuntimeHealthAuthority(healthAuthority)
 	secretAuthorizer := NewPlatformSettingsSecretAuthorizer(secretSvc)
 	inputSvc := NewDefaultToolInputServiceWithAuthorizer(unified.ToolStore(), secretAuthorizer)
-	eligSvc := NewEligibilityService(unified.ToolStore(), boundarySvc).WithClock(func() time.Time { return now })
+	sensPolicy := NewDefaultSensitiveInvocationPolicy()
+	sensPolicy.AllowOperator("tenant-a", "analyst-1")
+	eligSvc := NewEligibilityService(unified.ToolStore(), boundarySvc).
+		WithClock(func() time.Time { return now }).
+		WithSensitiveInvocationPolicy(sensPolicy)
 	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).WithClock(func() time.Time { return now })
 
 	outContractStore := NewInMemoryToolOutputContractStore()
@@ -151,8 +155,7 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 		ReporterID: "health-ctrl", TenantID: "tenant-a", EnvironmentID: "env-prod",
 	})
 	operator := NewAuthContext("analyst-1", "tenant-a", []string{"tenant-a"},
-		PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioAssuranceApprove,
-		PermStudioControlRoomRead, PermCmdrStudioHumanGateManage).
+		PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead).
 		WithEnvironment("env-prod", "env-prod")
 	runtimeReconciler := NewAuthContext("runtime-owner-1", "tenant-a", []string{"tenant-a"},
 		PermStudioLibraryRead).
@@ -396,7 +399,9 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	// Codex P1 regression: recreating ToolCallService over a reopened FileToolCallStore AND sharing a store
 	// across multiple service instances MUST generate unique CallIDs without ErrToolCallAlreadyExists collisions!
 	reopenedInputSvc := NewDefaultToolInputServiceWithAuthorizer(reopenedUnified.ToolStore(), secretAuthorizer)
-	reopenedEligSvc := NewEligibilityService(reopenedUnified.ToolStore(), boundarySvc).WithClock(func() time.Time { return now })
+	reopenedEligSvc := NewEligibilityService(reopenedUnified.ToolStore(), boundarySvc).
+		WithClock(func() time.Time { return now }).
+		WithSensitiveInvocationPolicy(sensPolicy)
 	restartedCallSvcA := NewToolCallService(reopenedCalls, reopenedUnified.ToolStore(), reopenedInputSvc, reopenedEligSvc).WithClock(func() time.Time { return now })
 	restartedCallSvcB := NewToolCallService(reopenedCalls, reopenedUnified.ToolStore(), reopenedInputSvc, reopenedEligSvc).WithClock(func() time.Time { return now })
 	secondCall, errEnv := restartedCallSvcA.PrepareToolCall(ctx, operator, PrepareToolCallRequest{
@@ -494,8 +499,8 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 	putTool("tool-incompat-dep", ActionClass0Observation, RiskClassificationLow, ToolStateAvailableReference, true, []Dependency{{Kind: "provider", RefID: "prov-wf"}})
 
 	readerOnly := NewAuthContext("r1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
-	invoker := NewAuthContext("inv1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead, PermCmdrStudioHumanGateManage).WithEnvironment("env-prod", "env-prod")
-	sensInvoker := NewAuthContext("sinv1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioAssuranceApprove).WithEnvironment("env-prod", "env-prod")
+	invoker := NewAuthContext("inv1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead).WithEnvironment("env-prod", "env-prod")
+	sensInvoker := NewAuthContext("sinv1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage).WithEnvironment("env-prod", "env-prod")
 	devReader := NewAuthContext("dev1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioControlRoomRead).WithEnvironment("env-dev", "env-dev")
 	msspAuth := NewAuthContext("mssp1", "tenant-mssp", []string{"tenant-mssp", "tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage).WithEnvironment("env-prod", "env-prod")
 	noPerm := NewAuthContext("none", "tenant-a", []string{"tenant-a"}).WithEnvironment("env-prod", "env-prod")
@@ -503,8 +508,11 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 		ReconcilerID: "reconciler-rt-1", TenantID: "tenant-a", EnvironmentID: "env-prod", RuntimeSource: "rt-1",
 	})
 
+	sensPolicy := NewDefaultSensitiveInvocationPolicy()
+	sensPolicy.AllowOperator("tenant-a", "sinv1")
 	eligSvc := NewEligibilityService(unified.ToolStore(), boundarySvc).
 		WithClock(func() time.Time { return now }).
+		WithSensitiveInvocationPolicy(sensPolicy).
 		WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-gov-1", ExpiresAt: now.Add(time.Hour)}}).
 		WithOpen013Policy(stubOpen013Policy{allow: false, msg: "OPEN-013 blocks default Class 2"})
 
@@ -963,7 +971,9 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
 		})
 
-		elig := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now })
+		sensPol := NewDefaultSensitiveInvocationPolicy()
+		sensPol.AllowOperator("tenant-a", "op-multi")
+		elig := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).WithSensitiveInvocationPolicy(sensPol)
 		inWithAuth := NewDefaultToolInputServiceWithAuthorizer(ts, NewPlatformSettingsSecretAuthorizer(secretSvc))
 		inNoAuth := NewDefaultToolInputService(ts) // SecretAuthorityVerified == false
 		callStore := NewInMemoryToolCallStore()
@@ -971,8 +981,7 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 		csNoSecAuth := NewToolCallService(NewInMemoryToolCallStore(), ts, inNoAuth, elig).WithClock(func() time.Time { return now })
 
 		multiOp := NewAuthContext("op-multi", "tenant-a", []string{"tenant-a"},
-			PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioAssuranceApprove,
-			PermStudioControlRoomRead, PermCmdrStudioHumanGateManage).
+			PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead).
 			WithEnvironment("", "env-prod", "env-dev")
 		nonSensOp := NewAuthContext("op-nosens", "tenant-a", []string{"tenant-a"},
 			PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead).
@@ -1359,14 +1368,17 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
 		})
 
-		op := NewAuthContext("op", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioAssuranceApprove).WithEnvironment("env-prod", "env-prod")
+		op := NewAuthContext("op", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage).WithEnvironment("env-prod", "env-prod")
+		opSensPol := NewDefaultSensitiveInvocationPolicy()
+		opSensPol.AllowOperator("tenant-a", "op")
 		// 1. Fail-closed OPEN-013 when s.open013 == nil!
-		eligUnwired := NewEligibilityService(ts, boundarySvc).WithClock(func() time.Time { return now })
+		eligUnwired := NewEligibilityService(ts, boundarySvc).WithClock(func() time.Time { return now }).WithSensitiveInvocationPolicy(opSensPol)
 		if r, errEnv := eligUnwired.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: " tenant-a ", EnvironmentID: "env-prod", ToolID: "t-c2-unwired", ToolVersion: "1.0.0"}); errEnv != nil || r.State != EligibilityStateGovernanceRequired || r.RequiredExternalAuthority != "OPEN-013-Class2-Policy" {
 			t.Fatalf("P1-6: unwired OPEN-013 must fail closed governance-required: %#v err=%v", r, errEnv)
 		}
 		// 2. Expired Govern ExpiresAt & mismatched AuthorityRef -> governance-required AND rejected GovernAuthorityRef logged in audit (P3-1)!
 		eligExpGov := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+			WithSensitiveInvocationPolicy(opSensPol).
 			WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-expired", ExpiresAt: now.Add(-1 * time.Second)}})
 		if r, _ := eligExpGov.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-gov", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-expired"}); r.State != EligibilityStateGovernanceRequired {
 			t.Fatalf("P1-6: expired Govern ExpiresAt must fail governance-required: %#v", r)
@@ -1376,6 +1388,7 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 			t.Fatalf("P3-1: rejected GovernAuthorityRef must be preserved in audit: %#v", auds)
 		}
 		eligMismatchGov := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+			WithSensitiveInvocationPolicy(opSensPol).
 			WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-other", ExpiresAt: now.Add(time.Hour)}})
 		if r, _ := eligMismatchGov.EvaluateEligibility(ctx, op, EvaluateEligibilityRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "t-gov", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-requested"}); r.State != EligibilityStateGovernanceRequired {
 			t.Fatalf("P1-6: mismatched Govern AuthorityRef must fail governance-required: %#v", r)

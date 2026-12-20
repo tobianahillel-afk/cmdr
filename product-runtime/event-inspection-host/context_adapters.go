@@ -143,8 +143,8 @@ func (r *VerifiedSessionResolver) loadLocked() error {
 		if err != nil || len(rawDigest) != 32 {
 			return fmt.Errorf("%w: invalid token_sha256", ErrInspectionStoreCorrupt)
 		}
-		if !validRef(rec.Session.Principal) || !validRef(rec.Session.Tenant) || isWildcardScope(rec.Session.Tenant) ||
-			!validRef(rec.Session.Environment) || isWildcardScope(rec.Session.Environment) || rec.ExpiresAt.IsZero() {
+		if !validStrictSessionIdent(rec.Session.Principal) || !validStrictSessionIdent(rec.Session.Tenant) ||
+			!validStrictSessionIdent(rec.Session.Environment) || rec.ExpiresAt.IsZero() {
 			return fmt.Errorf("%w: invalid session scope or expiry", ErrInspectionStoreCorrupt)
 		}
 		authEnvs, ok := resolvedAuthorizedEnvironments(rec.Session)
@@ -257,14 +257,25 @@ func validOpaqueToken(tok string) bool {
 	return true
 }
 
+// validStrictSessionIdent validates a session Principal, Tenant, or Environment identifier,
+// rejecting wildcards ("all", "*", "%") and path-traversal tokens ("/", "\\", "..") (CTX-05 / P2-5).
+func validStrictSessionIdent(v string) bool {
+	if !validRef(v) || isWildcardScope(v) {
+		return false
+	}
+	if strings.ContainsAny(v, `/\`) || strings.Contains(v, "..") {
+		return false
+	}
+	return true
+}
+
 // RegisterSession binds an opaque server-side token to a strictly validated Session scope and expiry.
 // Session.AuthorizedEnvironments MUST be non-empty, valid, non-wildcard, and include Session.Environment.
 // Reassigning ANY already-registered token (active, expired, or revoked) is permanently forbidden (CTX-05);
 // use RotateSession for legitimate session rotation.
 func (r *VerifiedSessionResolver) RegisterSession(token string, session Session, expiresAt time.Time) error {
-	if r == nil || !validOpaqueToken(token) || !validRef(session.Principal) ||
-		!validRef(session.Tenant) || isWildcardScope(session.Tenant) ||
-		!validRef(session.Environment) || isWildcardScope(session.Environment) || expiresAt.IsZero() {
+	if r == nil || !validOpaqueToken(token) || !validStrictSessionIdent(session.Principal) ||
+		!validStrictSessionIdent(session.Tenant) || !validStrictSessionIdent(session.Environment) || expiresAt.IsZero() {
 		return ErrInspectionUnauthorized
 	}
 	authEnvs, ok := resolvedAuthorizedEnvironments(session)
@@ -295,8 +306,8 @@ func (r *VerifiedSessionResolver) RegisterSession(token string, session Session,
 // unused token with the strictly validated target Session scope and expiry (CTX-05).
 func (r *VerifiedSessionResolver) RotateSession(oldToken, newToken string, session Session, expiresAt time.Time) error {
 	if r == nil || !validOpaqueToken(oldToken) || !validOpaqueToken(newToken) || oldToken == newToken ||
-		!validRef(session.Principal) || !validRef(session.Tenant) || isWildcardScope(session.Tenant) ||
-		!validRef(session.Environment) || isWildcardScope(session.Environment) || expiresAt.IsZero() {
+		!validStrictSessionIdent(session.Principal) || !validStrictSessionIdent(session.Tenant) ||
+		!validStrictSessionIdent(session.Environment) || expiresAt.IsZero() {
 		return ErrInspectionUnauthorized
 	}
 	authEnvs, ok := resolvedAuthorizedEnvironments(session)
@@ -315,6 +326,10 @@ func (r *VerifiedSessionResolver) RotateSession(oldToken, newToken string, sessi
 	}
 	if !r.now().UTC().Before(prev.expiresAt) {
 		return ErrInspectionExpired
+	}
+	// CTX-05 (P2-5): Session rotation MUST preserve immutable (Principal, Tenant) identity binding.
+	if cp.Principal != prev.session.Principal || cp.Tenant != prev.session.Tenant {
+		return ErrInspectionUnauthorized
 	}
 	if _, used := r.sessions[newDigest]; used {
 		return ErrInspectionUnauthorized
@@ -734,8 +749,8 @@ func NewInspectionReturnRouteAuthorizer(session Session, policy *CanonicalInspec
 }
 
 func validInspectionSessionScope(session Session, tenantRef, envRef string) bool {
-	if !validRef(session.Principal) || !validRef(session.Tenant) || isWildcardScope(session.Tenant) ||
-		!validRef(session.Environment) || isWildcardScope(session.Environment) {
+	if !validStrictSessionIdent(session.Principal) || !validStrictSessionIdent(session.Tenant) ||
+		!validStrictSessionIdent(session.Environment) {
 		return false
 	}
 	if _, ok := resolvedAuthorizedEnvironments(session); !ok {

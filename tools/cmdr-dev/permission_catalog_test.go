@@ -51,4 +51,33 @@ func TestPermissionCatalogAuditRejectsInventedGoAndJSLiterals(t *testing.T) {
 	if err == nil || badJS.Status != "FAIL" || len(badJS.Violations) != 1 || !strings.Contains(err.Error(), "perm.studio.tool.invoke") {
 		t.Fatalf("expected invented JS permission literal to fail closed, got summary=%+v err=%v", badJS, err)
 	}
+	_ = os.Remove(filepath.Join(root, "product-runtime", "frontend", "invented.mjs"))
+
+	// P2-4 Regression 1: Multiline JS template literal with invented perm.* MUST fail closed.
+	writeFile("product-runtime/frontend/multiline.mjs", "export const bad = `\n  perm.invented.multiline.template\n`;\n")
+	if s, err := runPermissionCatalogAudit(root); err == nil || s.Status != "FAIL" || len(s.Violations) != 1 || s.Violations[0].Permission != "perm.invented.multiline.template" {
+		t.Fatalf("P2-4: multiline JS template literal must fail closed, got summary=%+v err=%v", s, err)
+	}
+	_ = os.Remove(filepath.Join(root, "product-runtime", "frontend", "multiline.mjs"))
+
+	// P2-4 Regression 2: JS regex literal containing quote MUST NOT desync subsequent string scanning.
+	writeFile("product-runtime/frontend/regex.mjs", "export const re = /['\"]/; export const bad = 'perm.after.regex.fake';\n")
+	if s, err := runPermissionCatalogAudit(root); err == nil || s.Status != "FAIL" || len(s.Violations) != 1 || s.Violations[0].Permission != "perm.after.regex.fake" {
+		t.Fatalf("P2-4: JS string after regex literal containing quotes must be scanned, got summary=%+v err=%v", s, err)
+	}
+	_ = os.Remove(filepath.Join(root, "product-runtime", "frontend", "regex.mjs"))
+
+	// P2-4 Regression 3: Go constant string concatenation + fmt.Sprintf dynamic perm.* + uppercase/underscore/2-segment tokens MUST fail closed.
+	writeFile("product-runtime/sample/evasions.go", `package sample
+import "fmt"
+const Concat = "perm.studio." + "fake.concat"
+const Upper = "perm.studio.Tool.Invoke"
+const Underscore = "perm.studio.tool_call.read"
+const TwoSeg = "perm.fake"
+func Dyn(k string) string { return fmt.Sprintf("perm.studio.%s.read", k) }
+`)
+	evSummary, err := runPermissionCatalogAudit(root)
+	if err == nil || evSummary.Status != "FAIL" || len(evSummary.Violations) != 5 {
+		t.Fatalf("P2-4: expected 5 Go evasion violations (concat, upper, underscore, 2-seg, sprintf), got summary=%+v err=%v", evSummary, err)
+	}
 }

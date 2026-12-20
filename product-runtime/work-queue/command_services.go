@@ -2016,6 +2016,11 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 	if _, tzErr := time.LoadLocation(timezone); timezone == "" || tzErr != nil {
 		return nil, ErrCommandInvalidInput
 	}
+	// CAP-CMD-105 §8, §21 (P1-2 / NEW-02): PauseSLA requires Command coordination AND Settings tenant policy
+	// read+manage authority so bare perm.command.coordinate holders cannot pause SLAs or exfiltrate *AuthorizedSLA.
+	if !cmdHasPerm(caller.Permissions, PermSettingsTenantRead) || !cmdHasPerm(caller.Permissions, PermSettingsTenantManage) {
+		return nil, ErrCommandUnauthorized
+	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.pause", targetID); err != nil {
 		return nil, err
 	}
@@ -2058,6 +2063,11 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, reason string) (*AuthorizedSLA, error) {
 	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
 		return nil, ErrCommandInvalidInput
+	}
+	// CAP-CMD-105 §8, §21 (P1-2 / NEW-02): ResumeSLA requires Command coordination AND Settings tenant policy
+	// read+manage authority so bare perm.command.coordinate holders cannot resume SLAs or exfiltrate *AuthorizedSLA.
+	if !cmdHasPerm(caller.Permissions, PermSettingsTenantRead) || !cmdHasPerm(caller.Permissions, PermSettingsTenantManage) {
+		return nil, ErrCommandUnauthorized
 	}
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-105", "sla.resume", targetID); err != nil {
 		return nil, err

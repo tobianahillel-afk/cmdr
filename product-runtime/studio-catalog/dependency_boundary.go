@@ -438,9 +438,11 @@ func (s *DependencyBoundaryService) DiscoverDependencies(
 					Message:             p.Message,
 				}
 				if state == StudioDepStateUnauthorized {
-					// CAP-STD-015 §15: restricted refs expose only authorized metadata.
+					// CAP-STD-015 §15 / SET-07 (P2-2): restricted refs expose only authorized metadata.
 					item.DisplayName = "[RESTRICTED]"
 					item.CompatibleAssetKinds = nil
+					item.AuthoritativeSource = ""
+					item.CheckedAt = time.Time{}
 					item.ExpiresAt = time.Time{}
 					item.EvidenceRef = ""
 					item.Message = "dependency reference is unauthorized for Studio consumer"

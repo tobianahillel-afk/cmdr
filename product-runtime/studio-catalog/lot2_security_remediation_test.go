@@ -6,6 +6,7 @@ import (
 	"time"
 
 	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
+	platformsettings "github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings"
 )
 
 func TestLot2_CTX04_StudioEmptyAuthorizedScopesAndLastRevocationFailClosed(t *testing.T) {
@@ -173,5 +174,178 @@ func TestLot2_NEW01_StudioServiceIdentityGuardsForHealthAndReconcile(t *testing.
 				t.Fatalf("expected ReconcileRuntimeStatus to reject %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestLot2_L2Round1_SecretBridgeFailClosedSoDAndCanonicalPerms(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+
+	// P1-1: PlatformSettingsSecretAuthorizer.VerifySecretReference MUST fail closed when ctx lacks
+	// server-attested AuthenticatedConsumerContext — never promoting untrusted req.Caller* fields!
+	secretStore := platformsettings.NewInMemorySecretReferenceStore()
+	cPolicy := platformsettings.NewDefaultConsumerAccessPolicy()
+	cPolicy.Allow("tenant-a", "env-prod", "cmdr-studio", "", "edr:read", "validate-binding")
+	govGate := platformsettings.NewDefaultClass2GovernanceGate()
+	govGate.AllowScope("tenant-a", "env-prod", platformsettings.ActionSecretRegister)
+	secretSvc := platformsettings.NewSecretReferenceService(secretStore).
+		WithClock(func() time.Time { return now }).
+		WithClass2GovernanceGate(govGate).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 15 * time.Minute}).
+		WithConsumerAccessPolicy(cPolicy)
+	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now.Add(-time.Minute), "su-1")
+	if _, err := secretSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
+		RefID: "sec-edr-p1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Purpose: "EDR key", SecretType: "api-token", OpaqueLocator: "vault://tenant-a/edr",
+		AllowedConsumers: []string{"cmdr-studio"}, AllowedScopes: []string{"edr:read"},
+		InitialState: platformsettings.SecretRefStateActive, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed secret: %v", err)
+	}
+	bridge := NewPlatformSettingsSecretAuthorizer(secretSvc)
+	forgedReq := SecretReferenceCheckRequest{
+		RefID: "sec-edr-p1", Owner: "Settings", SecretType: "api-token", RequiredScope: "edr:read",
+		TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "forged-caller", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
+		CallerAuthorizedTenants: []string{"tenant-a"}, CallerAuthorizedEnvironments: []string{"env-prod"},
+	}
+	if res, err := bridge.VerifySecretReference(context.Background(), forgedReq); err != nil || res.Exists || res.Authorized {
+		t.Fatalf("P1-1: VerifySecretReference without server-attested AuthenticatedConsumerContext must fail closed, got %#v err=%v", res, err)
+	}
+	if res, err := bridge.VerifySecretReference(nil, forgedReq); err != nil || res.Exists || res.Authorized {
+		t.Fatalf("P1-1: VerifySecretReference with nil ctx must fail closed, got %#v err=%v", res, err)
+	}
+	// Mismatched forged CallerPrincipalID against server-attested AuthContext ("op-1") MUST fail closed!
+	validAuth := NewAuthContext("op-1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+	attestedCtx := attachVerifiedStudioConsumerContext(ctx, validAuth, "env-prod")
+	if res, err := bridge.VerifySecretReference(attestedCtx, forgedReq); err != nil || res.Exists || res.Authorized {
+		t.Fatalf("P1-1: mismatched CallerPrincipalID vs attested ctx must fail closed, got %#v err=%v", res, err)
+	}
+	// Positive path with matching server-attested context derived from validated AuthContext succeeds.
+	matchingReq := forgedReq
+	matchingReq.CallerPrincipalID = "op-1"
+	if res, err := bridge.VerifySecretReference(attestedCtx, matchingReq); err != nil || !res.Exists || !res.Authorized {
+		t.Fatalf("P1-1: attested VerifySecretReference expected authorized, got %#v err=%v", res, err)
+	}
+
+	// P1-4: Sensitive invocation enforces SoD (Assurance Approvers DENIED; nil policy fails closed)
+	// and RequestCancel denies Human Gate authors without Control Room + Deployment authority!
+	ts := NewInMemoryToolStore()
+	_ = ts.Put(ctx, &ToolDefinition{
+		ID: "tool-sens", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "tool-sens", Purpose: "p",
+		Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+		Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now}, FunctionalState: ToolStateAvailableReference,
+		ActionClass: ActionClass1Assessment, RiskClassification: RiskClassificationHigh,
+		RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		Dependencies:        []Dependency{{RefID: "rt-1", Kind: "runtime"}},
+	})
+	sensPolicy := NewDefaultSensitiveInvocationPolicy()
+	sensPolicy.AllowOperator("*", "bad")      // ignored wildcard
+	sensPolicy.AllowOperator("tenant-a", "*") // ignored wildcard
+	sensPolicy.AllowOperator("tenant-a", "approver-1")
+	sensPolicy.AllowOperator("tenant-a", "op-clean")
+
+	// Nil sensitivePolicy fails closed!
+	eligNilPolicy := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+		WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-1", ExpiresAt: now.Add(time.Hour)}})
+	cleanOp := NewAuthContext("op-clean", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead).WithEnvironment("env-prod", "env-prod")
+	if r, _ := eligNilPolicy.EvaluateEligibility(ctx, cleanOp, EvaluateEligibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-sens", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-1",
+	}); r.Eligible || r.State != EligibilityStatePermissionBlocked {
+		t.Fatalf("P1-4: nil sensitive policy must fail closed, got %#v", r)
+	}
+
+	eligWithPolicy := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+		WithSensitiveInvocationPolicy(sensPolicy).
+		WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-1", ExpiresAt: now.Add(time.Hour)}})
+	// Assurance Approver holding PermStudioAssuranceApprove MUST be rejected by SoD even if AllowOperator was called!
+	approverAuth := NewAuthContext("approver-1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioAssuranceApprove).WithEnvironment("env-prod", "env-prod")
+	if r, _ := eligWithPolicy.EvaluateEligibility(ctx, approverAuth, EvaluateEligibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-sens", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-1",
+	}); r.Eligible || r.State != EligibilityStatePermissionBlocked {
+		t.Fatalf("P1-4 SoD: PermStudioAssuranceApprove holder must NEVER invoke sensitive tool, got %#v", r)
+	}
+	// Clean authorized operator passes; after RevokeOperator, fails closed!
+	if r, _ := eligWithPolicy.EvaluateEligibility(ctx, cleanOp, EvaluateEligibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-sens", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-1",
+	}); !r.Eligible {
+		t.Fatalf("P1-4: authorized non-approver operator expected eligible, got %#v", r)
+	}
+	sensPolicy.RevokeOperator("tenant-a", "op-clean")
+	if r, _ := eligWithPolicy.EvaluateEligibility(ctx, cleanOp, EvaluateEligibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-sens", ToolVersion: "1.0.0", GovernAuthorityRef: "dec-1",
+	}); r.Eligible || r.State != EligibilityStatePermissionBlocked {
+		t.Fatalf("P1-4: revoked operator must fail closed, got %#v", r)
+	}
+	sensPolicy.AllowOperator("tenant-a", "op-clean")
+
+	// RequestCancel: Human Gate author (PermCmdrStudioHumanGateManage only) and Deployment-only / ControlRoom-only callers MUST be denied!
+	callStore := NewInMemoryToolCallStore()
+	_ = callStore.Create(ctx, &ToolCallRecord{
+		CallID: "c-cancel-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		ToolID: "tool-sens", ToolVersion: "1.0.0", RuntimeSource: "rt-1",
+		ReturnOrigin: "/investigate/cases/c1", State: CallStateReady, Version: 1, CreatedAt: now,
+		RequiresSensitiveInvoke: true, GovernAuthorityRef: "dec-1",
+		FreshnessExpiresAt: now.Add(5 * time.Minute),
+	})
+	callSvc := NewToolCallService(callStore, ts, NewDefaultToolInputService(ts), eligWithPolicy).WithClock(func() time.Time { return now })
+	// MarkCallSubmitted rejects Assurance Approver by SoD!
+	if _, errEnv := callSvc.MarkCallSubmitted(ctx, approverAuth, "tenant-a", "env-prod", "c-cancel-1", ""); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+		t.Fatalf("P1-4 SoD: MarkCallSubmitted must reject Assurance Approver, got %v", errEnv)
+	}
+	humanGateOnly := NewAuthContext("hg-author", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermCmdrStudioHumanGateManage).WithEnvironment("env-prod", "env-prod")
+	controlRoomOnly := NewAuthContext("cr-only", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioControlRoomRead).WithEnvironment("env-prod", "env-prod")
+	deployOnly := NewAuthContext("dep-only", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage).WithEnvironment("env-prod", "env-prod")
+	for _, tc := range []struct {
+		name string
+		auth AuthContext
+	}{
+		{"human_gate_author", humanGateOnly},
+		{"control_room_only", controlRoomOnly},
+		{"deploy_only", deployOnly},
+	} {
+		if _, errEnv := callSvc.RequestCancel(ctx, tc.auth, CancelToolCallRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: "c-cancel-1", Reason: "unauthorized cancel",
+		}); errEnv == nil || errEnv.Code != ErrorCodePermissionDenied {
+			t.Fatalf("P1-4: %s must NOT cancel Tool Call, got %v", tc.name, errEnv)
+		}
+	}
+	if canceled, errEnv := callSvc.RequestCancel(ctx, cleanOp, CancelToolCallRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: "c-cancel-1", Reason: "authorized cancel",
+	}); errEnv != nil || canceled.State != CallStateCancelled {
+		t.Fatalf("P1-4: operator with ControlRoomRead+DeploymentManage expected cancel success, got %#v err=%v", canceled, errEnv)
+	}
+
+	// P2-2: DiscoverDependencies clears AuthoritativeSource & CheckedAt on unauthorized [RESTRICTED] deps.
+	depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).
+		WithClock(func() time.Time { return now })
+	depAdmin := platformsettings.NewAuthContext("da", "tenant-a", platformsettings.PermPlatformSettingsIntegrationManage).WithEnvironment("env-prod", "env-prod")
+	_, _ = depSvc.UpsertProjection(ctx, depAdmin, platformsettings.UpsertDependencyProjectionRequest{
+		RefID: "int-restricted", Kind: platformsettings.DependencyKindIntegration, TenantID: "tenant-a", EnvironmentID: "env-prod",
+		DisplayName: "Secret SIEM", HealthState: platformsettings.DependencyStateAvailable,
+		AllowedConsumers: []string{"other-product"}, CompatibleAssetKinds: []string{"tool"},
+		AuthoritativeSource: "private-probe", EvidenceRef: "ev-priv", CheckedAt: now, ExpiresAt: now.Add(time.Hour),
+	})
+	bndSvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+	disc, errEnv := bndSvc.DiscoverDependencies(ctx, cleanOp, DiscoverDependenciesRequest{TenantRef: "tenant-a", EnvironmentID: "env-prod", Kind: StudioDepKindIntegration})
+	if errEnv != nil || len(disc) != 1 || disc[0].State != StudioDepStateUnauthorized ||
+		disc[0].AuthoritativeSource != "" || !disc[0].CheckedAt.IsZero() || !disc[0].ExpiresAt.IsZero() || disc[0].EvidenceRef != "" {
+		t.Fatalf("P2-2: DiscoverDependencies leaked metadata on unauthorized ref: %#v err=%v", disc, errEnv)
+	}
+
+	// P2-4: canonicalAssetReadPermission returns strictly canonical catalog IDs (never perm.studio.tool.read).
+	for kind, want := range map[AssetKind]string{
+		AssetKindSkill:           PermStudioSkillRead,
+		AssetKindWorkflow:        PermStudioWorkflowRead,
+		AssetKindAutomationAgent: PermStudioAutomationAgentRead,
+		AssetKindAgentTeam:       PermStudioAgentTeamRead,
+		AssetKindTool:            PermStudioLibraryRead,
+	} {
+		if got := canonicalAssetReadPermission(kind); got != want {
+			t.Fatalf("P2-4: canonicalAssetReadPermission(%q) = %q, want %q", kind, got, want)
+		}
 	}
 }

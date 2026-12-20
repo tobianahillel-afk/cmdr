@@ -1082,11 +1082,7 @@ func (s *ToolCallService) MarkCallSubmitted(
 	if !cur.FreshnessExpiresAt.IsZero() && !now.Before(cur.FreshnessExpiresAt) {
 		return nil, NewError(ErrorCodeStaleReference, "prepared tool call eligibility has expired; re-prepare before submitting", corr, 409, false)
 	}
-	// Enforce sensitive invoke permission when call carries secret references or sensitive risk (P1-2 / NEW-01).
-	if (cur.RequiresSensitiveInvoke || len(cur.SecretRefIDs) > 0) && !auth.HasPermission(PermStudioAssuranceApprove) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.assurance.approve is required to submit sensitive tool calls", corr, 403, false)
-	}
-	// Re-verify CAP-STD-007 eligibility right before submission (P1-2).
+	// Re-verify CAP-STD-007 eligibility right before submission (P1-2 / P1-4).
 	if s.eligibility == nil {
 		return nil, NewError(ErrorCodeUnavailableRuntime, "CAP-STD-007 EligibilityService is unavailable", corr, 503, true)
 	}
@@ -1104,6 +1100,22 @@ func (s *ToolCallService) MarkCallSubmitted(
 	}
 	if !reElig.Eligible {
 		return nil, NewError(ErrorCodePermissionDenied, fmt.Sprintf("tool call is no longer eligible for submission (%s)", reElig.State), corr, 403, false)
+	}
+	// Enforce fail-closed server-side sensitive invocation policy when call carries secret references or sensitive risk (P1-4 / NEW-01).
+	if cur.RequiresSensitiveInvoke || len(cur.SecretRefIDs) > 0 {
+		allowed, denyReason := s.eligibility.authorizeSensitiveInvocation(ctx, auth, SensitiveInvocationPolicyRequest{
+			TenantID:         cur.TenantID,
+			EnvironmentID:    cur.EnvironmentID,
+			ActorPrincipalID: auth.PrincipalID,
+			ToolID:           cur.ToolID,
+			ToolVersion:      cur.ToolVersion,
+			ActionClass:      reElig.ActionClass,
+			RiskClass:        reElig.RiskClassification,
+			HasSecretRefs:    len(cur.SecretRefIDs) > 0,
+		})
+		if !allowed {
+			return nil, NewError(ErrorCodePermissionDenied, denyReason, corr, 403, false)
+		}
 	}
 
 	next := cur.Clone()
@@ -1313,9 +1325,9 @@ func (s *ToolCallService) RequestCancel(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(req.TenantRef)
-	// Strictly require canonical PermCmdrStudioHumanGateManage (no ArtifactManage fallback, P2-1 / NEW-01).
-	if !auth.HasPermission(PermCmdrStudioHumanGateManage) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.cmdr-studio.human-gate.manage is required to cancel a Tool Call", corr, 403, false)
+	// Strictly require operational Control Room + Deployment authority (never Human Gate authoring or ArtifactManage, P1-4 / NEW-01).
+	if !auth.HasPermission(PermStudioControlRoomRead) || !auth.HasPermission(PermStudioDeploymentManage) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.control-room.read and perm.studio.deployment.manage are required to cancel a Tool Call", corr, 403, false)
 	}
 	if strings.TrimSpace(req.Reason) == "" || len(req.Reason) > 1024 || hasControlRune(req.Reason) || looksLikeRawSecret(req.Reason) {
 		return nil, NewError(ErrorCodeInvalidInput, "cancel reason is required and must be secret-safe", corr, 400, false)

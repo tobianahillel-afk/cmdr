@@ -298,6 +298,13 @@ func (a AuthContext) CanManageDependencyKind(kind DependencyKind) bool {
 	}
 }
 
+// CanManageAnyDependency reports whether the caller holds at least one canonical Settings dependency manage permission (SET-05/SET-07).
+func (a AuthContext) CanManageAnyDependency() bool {
+	return a.CanManageDependencyKind(DependencyKindProvider) ||
+		a.CanManageDependencyKind(DependencyKindIntegration) ||
+		a.CanManageDependencyKind(DependencyKindRuntime)
+}
+
 // CanReadDependencyKind reports whether the caller holds the canonical read/manage permission for kind or settings health read (SET-04).
 func (a AuthContext) CanReadDependencyKind(kind DependencyKind) bool {
 	if a.HasPermission(PermSettingsHealthRead) {

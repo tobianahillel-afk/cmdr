@@ -471,7 +471,7 @@ func (s *SecretReferenceService) RegisterSecretReference(
 			TenantID:         req.TenantID,
 			EnvironmentID:    req.EnvironmentID,
 			RefID:            req.RefID,
-			Action:           "register-reference",
+			Action:           ActionSecretRegister,
 			Outcome:          "denied",
 			Reason:           reason,
 			Timestamp:        now,
@@ -588,7 +588,7 @@ func (s *SecretReferenceService) RegisterSecretReference(
 		TenantID:         ref.TenantID,
 		EnvironmentID:    ref.EnvironmentID,
 		RefID:            ref.RefID,
-		Action:           "register-reference",
+		Action:           ActionSecretRegister,
 		Outcome:          "allowed",
 		Reason:           strings.TrimSpace(req.Reason),
 		AfterState:       ref.State,
@@ -1059,7 +1059,7 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 			TenantID:         req.TenantID,
 			EnvironmentID:    auditEnv,
 			RefID:            req.RefID,
-			Action:           "record-external-outcome",
+			Action:           ActionSecretRecordExternalOutcome,
 			Outcome:          "denied",
 			Reason:           reason,
 			BeforeState:      beforeState,
@@ -1158,7 +1158,7 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 
 	auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 		CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: next.TenantID, EnvironmentID: next.EnvironmentID,
-		RefID: next.RefID, Action: "record-external-outcome", Outcome: "allowed",
+		RefID: next.RefID, Action: ActionSecretRecordExternalOutcome, Outcome: "allowed",
 		Reason: outcome.Summary, BeforeState: cur.State, AfterState: next.State,
 		BeforeVersion: cur.Version, AfterVersion: next.Version, Timestamp: now,
 	})
@@ -1262,8 +1262,17 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	if effectiveCallerEnv != "" && explicitAuthEnvs && !containsExact(authEnvs, effectiveCallerEnv) {
 		return failClosed("caller active environment is not authorized"), nil
 	}
-	if req.EnvironmentID != "" && effectiveCallerEnv != "" && req.EnvironmentID != effectiveCallerEnv {
-		return failClosed("caller environment mismatch"), nil
+	if req.EnvironmentID != "" {
+		if effectiveCallerEnv != "" && req.EnvironmentID != effectiveCallerEnv {
+			return failClosed("caller environment mismatch"), nil
+		}
+		if explicitAuthEnvs {
+			if !containsExact(authEnvs, req.EnvironmentID) {
+				return failClosed("requested environment is not authorized for consumer"), nil
+			}
+		} else if effectiveCallerEnv == "" {
+			return failClosed("requested environment requires explicit consumer environment scope"), nil
+		}
 	}
 	if req.Action != "" && (!validIdentifier(req.Action) || isWildcardScope(req.Action)) {
 		return failClosed("invalid consumer action"), nil
@@ -1300,6 +1309,9 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 
 	// SET-06: Empty AllowedConsumers MUST fail closed (never wildcard allow) and NEVER reveal Exists: true!
 	if len(ref.AllowedConsumers) == 0 || !containsExact(ref.AllowedConsumers, consumer.ConsumerProduct) {
+		return failClosed(uniformDeniedReason), nil
+	}
+	if len(ref.AllowedScopes) > 0 && (req.RequiredScope == "" || !containsExact(ref.AllowedScopes, req.RequiredScope)) {
 		return failClosed(uniformDeniedReason), nil
 	}
 	if req.RequiredScope != "" && !containsExact(ref.AllowedScopes, req.RequiredScope) {

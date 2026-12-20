@@ -182,6 +182,18 @@ func TestLot2_CTX05_WorkspaceSessionResolverUnambiguousImmutableAndDurable(t *te
 		t.Fatalf("CTX-05: tokB revocation must survive second restart, got %v", err)
 	}
 
+	// P2-5: RotateSession MUST reject cross-principal or cross-tenant identity reassignment!
+	tokCross := "tok-ctx05-cross-identity-check-1"
+	if err := reopened2.RegisterSession(tokCross, scopeAlice, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register tokCross: %v", err)
+	}
+	if err := reopened2.RotateSession(tokCross, "tok-ctx05-cross-principal-new-1", queue.SessionScope{Principal: "bob", Tenant: "tenant-a", Environment: "prod"}, now.Add(2*time.Hour)); !errors.Is(err, ErrSessionUnauthorized) {
+		t.Fatalf("P2-5: cross-principal RotateSession must fail closed, got %v", err)
+	}
+	if err := reopened2.RotateSession(tokCross, "tok-ctx05-cross-tenant-new-1", queue.SessionScope{Principal: "alice", Tenant: "tenant-b", Environment: "prod"}, now.Add(2*time.Hour)); !errors.Is(err, ErrSessionUnauthorized) {
+		t.Fatalf("P2-5: cross-tenant RotateSession must fail closed, got %v", err)
+	}
+
 	// 8. Corrupt / empty / empty-path / duplicate-digest / invalid-schema snapshots fail closed!
 	if _, err := NewDurableWorkspaceSessionResolver(""); !errors.Is(err, ErrSessionStoreCorrupt) {
 		t.Fatalf("empty path must fail closed, got %v", err)

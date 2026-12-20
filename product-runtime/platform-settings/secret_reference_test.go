@@ -367,7 +367,7 @@ func TestTenantIsolationSecretReferenceAndConsumerBoundary(t *testing.T) {
 	expRes, err := svc.ResolveSecretReferenceForConsumer(consumerCtx, ConsumerSecretCheckRequest{
 		RefID: "sec-prod", TenantID: "tenant-a", EnvironmentID: "env-prod",
 		CallerPrincipalID: "user-1", CallerTenantID: "tenant-a", CallerEnvironmentID: "env-prod",
-		ConsumerProduct: "cmdr-studio",
+		ConsumerProduct: "cmdr-studio", RequiredScope: "studio:invoke",
 	})
 	if err != nil || expRes.Authorized || !expRes.Expired || expRes.EffectiveState != SecretRefStateExpired {
 		t.Fatalf("expired secret reference must fail closed for consumer, got %#v err=%v", expRes, err)

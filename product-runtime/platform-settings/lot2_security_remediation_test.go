@@ -187,8 +187,8 @@ func TestLot2_SET04_SET05_DependencyAuthoritySeparationAndHealthProducer(t *test
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-new", ExpectedVersion: 1,
 		HealthState: DependencyStateAvailable, CheckedAt: now, ExpiresAt: now.Add(5 * time.Minute),
 		AuthoritativeSource: "probe-1", EvidenceRef: "ev-new",
-	}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("SET-05: health producer must never create a dependency, got %v", err)
+	}); !errors.Is(err, ErrUnauthorizedHealthReport) {
+		t.Fatalf("SET-05/P2-1: health producer must never create a dependency (uniform ErrUnauthorizedHealthReport), got %v", err)
 	}
 	if _, err := svc.ReportDependencyHealth(ctx, producer, ReportDependencyHealthRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "prov-1", ExpectedVersion: 1,
@@ -731,7 +731,7 @@ func TestLot2_PlatformSettingsNegativeGuardsAndCoverage(t *testing.T) {
 		{"bad_msg", ReportDependencyHealthRequest{TenantID: "tenant-a", RefID: "prov-neg", ExpectedVersion: 1, HealthState: DependencyStateAvailable, AuthoritativeSource: "s", EvidenceRef: "e", Message: "bad\x00msg"}, ErrInvalidIdentifier},
 		{"bad_ts", ReportDependencyHealthRequest{TenantID: "tenant-a", RefID: "prov-neg", ExpectedVersion: 1, HealthState: DependencyStateAvailable, AuthoritativeSource: "s", EvidenceRef: "e", CheckedAt: now, ExpiresAt: now}, ErrInvalidTimestamp},
 		{"future_ts", ReportDependencyHealthRequest{TenantID: "tenant-a", RefID: "prov-neg", ExpectedVersion: 1, HealthState: DependencyStateAvailable, AuthoritativeSource: "s", EvidenceRef: "e", CheckedAt: now.Add(5 * time.Minute), ExpiresAt: now.Add(10 * time.Minute)}, ErrInvalidTimestamp},
-		{"mismatch_env", ReportDependencyHealthRequest{TenantID: "tenant-a", EnvironmentID: "env-dev", RefID: "prov-neg", ExpectedVersion: 1, HealthState: DependencyStateAvailable, AuthoritativeSource: "s", EvidenceRef: "e", CheckedAt: now, ExpiresAt: now.Add(time.Minute)}, ErrNotFound},
+		{"mismatch_env", ReportDependencyHealthRequest{TenantID: "tenant-a", EnvironmentID: "env-dev", RefID: "prov-neg", ExpectedVersion: 1, HealthState: DependencyStateAvailable, AuthoritativeSource: "s", EvidenceRef: "e", CheckedAt: now, ExpiresAt: now.Add(time.Minute)}, ErrUnauthorizedHealthReport},
 	} {
 		t.Run("report_"+tc.name, func(t *testing.T) {
 			if _, err := depSvc.ReportDependencyHealth(ctx, validProd, tc.req); !errors.Is(err, tc.want) {
@@ -822,5 +822,168 @@ func TestLot2_PlatformSettingsNegativeGuardsAndCoverage(t *testing.T) {
 		ConsumerSecretCheckRequest{RefID: "r1", TenantID: "tenant-a", CallerTenantID: "tenant-a", CallerPrincipalID: "u", ConsumerProduct: "cmdr-studio", Action: "*"},
 	); r.Authorized {
 		t.Fatal("wildcard consumer action must fail closed")
+	}
+}
+
+func TestLot2_L2Round1_AntiOracleMetadataRedactionAndConsumerScope(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+
+	// P1-3: Zero-permission, read-only, and cross-kind callers MUST NOT distinguish existing vs missing RefID
+	// in UpdateDependencyConsumers or SetDependencyRevocation.
+	prodAuth := NewDefaultHealthProducerAuthorizer()
+	depSvc := NewDependencyProjectionService(NewInMemoryDependencyProjectionStore()).
+		WithClock(func() time.Time { return now }).
+		WithHealthProducerAuthorizer(prodAuth)
+	provAdmin := NewAuthContext("prov-admin", "tenant-a", PermPlatformSettingsModelProviderManage).WithEnvironment("env-prod", "env-prod")
+	intAdmin := NewAuthContext("int-admin", "tenant-a", PermPlatformSettingsIntegrationManage).WithEnvironment("env-prod", "env-prod")
+	healthReader := NewAuthContext("health-reader", "tenant-a", PermSettingsHealthRead).WithEnvironment("env-prod", "env-prod")
+	zeroPerm := NewAuthContext("zero-perm", "tenant-a").WithEnvironment("env-prod", "env-prod")
+
+	if _, err := depSvc.UpsertProjection(ctx, provAdmin, UpsertDependencyProjectionRequest{
+		RefID: "prov-secret-name", Kind: DependencyKindProvider, TenantID: "tenant-a", EnvironmentID: "env-prod",
+		DisplayName: "Primary Provider", HealthState: DependencyStateAvailable,
+		AllowedConsumers: []string{"cmdr-studio"}, CompatibleAssetKinds: []string{"tool"},
+		AuthoritativeSource: "settings-probe", EvidenceRef: "ev-prov-1",
+		CheckedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed prov-secret-name: %v", err)
+	}
+	if _, err := depSvc.UpsertProjection(ctx, provAdmin, UpsertDependencyProjectionRequest{
+		RefID: "prov-tenant-wide", Kind: DependencyKindProvider, TenantID: "tenant-a",
+		DisplayName: "Tenant Wide Provider", HealthState: DependencyStateAvailable,
+		AllowedConsumers: []string{"cmdr-studio"}, CompatibleAssetKinds: []string{"tool"},
+		AuthoritativeSource: "settings-probe", EvidenceRef: "ev-tw-1",
+		CheckedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed prov-tenant-wide: %v", err)
+	}
+
+	for _, actor := range []struct {
+		name string
+		auth AuthContext
+		want error
+	}{
+		{"zero_perm", zeroPerm, ErrPermissionDenied},
+		{"health_reader", healthReader, ErrPermissionDenied},
+		{"cross_kind_admin", intAdmin, ErrNotFound},
+	} {
+		for _, refID := range []string{"prov-secret-name", "prov-does-not-exist"} {
+			if _, err := depSvc.UpdateDependencyConsumers(ctx, actor.auth, UpdateDependencyConsumersRequest{
+				TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: refID, ExpectedVersion: 1,
+				AllowedConsumers: []string{"cmdr-studio"}, Reason: "probe",
+			}); !errors.Is(err, actor.want) {
+				t.Fatalf("P1-3 UpdateDependencyConsumers %s/%s: got %v want %v", actor.name, refID, err, actor.want)
+			}
+			if _, err := depSvc.SetDependencyRevocation(ctx, actor.auth, SetDependencyRevocationRequest{
+				TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: refID, ExpectedVersion: 1,
+				Revoked: true, Reason: "probe",
+			}); !errors.Is(err, actor.want) {
+				t.Fatalf("P1-3 SetDependencyRevocation %s/%s: got %v want %v", actor.name, refID, err, actor.want)
+			}
+		}
+	}
+
+	// P2-1: ReportDependencyHealth returns uniform ErrUnauthorizedHealthReport for missing, cross-env,
+	// unauthorized, and tenant-wide-with-mismatched-env probes.
+	devProd := AuthenticatedHealthProducer{
+		ProducerID: "hp-dev", TenantID: "tenant-a", EnvironmentID: "env-dev",
+		AllowedKinds: []DependencyKind{DependencyKindProvider},
+	}
+	for _, tc := range []struct {
+		name  string
+		refID string
+		envID string
+	}{
+		{"missing_ref", "prov-nonexistent", ""},
+		{"existing_other_env_empty_req_env", "prov-secret-name", ""},
+		{"tenant_wide_with_dev_req_env", "prov-tenant-wide", "env-dev"},
+	} {
+		if _, err := depSvc.ReportDependencyHealth(ctx, devProd, ReportDependencyHealthRequest{
+			TenantID: "tenant-a", EnvironmentID: tc.envID, RefID: tc.refID, ExpectedVersion: 1,
+			HealthState: DependencyStateAvailable, AuthoritativeSource: "probe", EvidenceRef: "ev-1",
+			CheckedAt: now, ExpiresAt: now.Add(time.Minute),
+		}); !errors.Is(err, ErrUnauthorizedHealthReport) {
+			t.Fatalf("P2-1 %s: expected uniform ErrUnauthorizedHealthReport, got %v", tc.name, err)
+		}
+	}
+
+	// P2-2: Unauthorized consumer projection clears ALL protected metadata in InspectProjection and ListProjections.
+	inspUnauth, err := depSvc.InspectProjection(ctx, healthReader, "tenant-a", "env-prod", "prov-secret-name", "unauthorized-product")
+	if err != nil {
+		t.Fatalf("InspectProjection unauthorized consumer: %v", err)
+	}
+	if inspUnauth.HealthState != DependencyStateUnauthorized || inspUnauth.DisplayName != "[RESTRICTED]" ||
+		len(inspUnauth.AllowedConsumers) != 0 || len(inspUnauth.CompatibleAssetKinds) != 0 ||
+		inspUnauth.AuthoritativeSource != "" || inspUnauth.EvidenceRef != "" || inspUnauth.Revoked ||
+		!inspUnauth.CheckedAt.IsZero() || !inspUnauth.ExpiresAt.IsZero() || inspUnauth.Version != 0 || !inspUnauth.UpdatedAt.IsZero() {
+		t.Fatalf("P2-2: unauthorized InspectProjection leaked metadata: %#v", inspUnauth)
+	}
+	listUnauth, err := depSvc.ListProjections(ctx, healthReader, "tenant-a", "env-prod", "unauthorized-product", DependencyKindProvider)
+	if err != nil || len(listUnauth) == 0 {
+		t.Fatalf("ListProjections unauthorized consumer: %#v err=%v", listUnauth, err)
+	}
+	for _, item := range listUnauth {
+		if item.HealthState != DependencyStateUnauthorized || len(item.AllowedConsumers) != 0 ||
+			len(item.CompatibleAssetKinds) != 0 || item.AuthoritativeSource != "" || item.EvidenceRef != "" ||
+			!item.CheckedAt.IsZero() || !item.ExpiresAt.IsZero() || item.Version != 0 || !item.UpdatedAt.IsZero() {
+			t.Fatalf("P2-2: unauthorized ListProjections leaked metadata: %#v", item)
+		}
+	}
+
+	// P2-3: ResolveSecretReferenceForConsumer fails closed on (a) tenant-wide secret when req.EnvironmentID is unauthorized
+	// or environments were revoked, and (b) empty RequiredScope when secret declares non-empty AllowedScopes.
+	secSvc, _, cPolicy := newTestConfiguredSecretService(NewInMemorySecretReferenceStore(), func() time.Time { return now })
+	cPolicy.Allow("tenant-a", "", "cmdr-studio", "", "", "")
+	secAdmin := NewAuthContext("sec-admin", "tenant-a", PermPlatformSettingsSecretRefManage).WithStepUp(now.Add(-time.Minute), "su-tw")
+	if _, err := secSvc.RegisterSecretReference(ctx, secAdmin, RegisterSecretReferenceRequest{
+		RefID: "sec-tw-scoped", TenantID: "tenant-a", Purpose: "tenant-wide scoped secret",
+		SecretType: "api-token", OpaqueLocator: "vault://tenant-a/tw",
+		AllowedConsumers: []string{"cmdr-studio"}, AllowedScopes: []string{"edr:read"},
+		InitialState: SecretRefStateActive, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed sec-tw-scoped: %v", err)
+	}
+	revokedEnvConsumerCtx := WithAuthenticatedConsumerContext(ctx, AuthenticatedConsumerContext{
+		PrincipalID: "svc-1", TenantID: "tenant-a", EnvironmentID: "",
+		AuthorizedEnvironments: []string{}, ExplicitAuthorizedEnvironments: true,
+		ConsumerProduct: "cmdr-studio", Action: "validate-binding",
+	})
+	if r, err := secSvc.ResolveSecretReferenceForConsumer(revokedEnvConsumerCtx, ConsumerSecretCheckRequest{
+		RefID: "sec-tw-scoped", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "svc-1", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio",
+		ExpectedSecretType: "api-token", RequiredScope: "edr:read",
+	}); err != nil || r.Exists || r.Authorized {
+		t.Fatalf("P2-3: revoked-env consumer requesting env-prod on tenant-wide secret must fail closed, got %#v err=%v", r, err)
+	}
+	noEnvConsumerCtx := WithAuthenticatedConsumerContext(ctx, AuthenticatedConsumerContext{
+		PrincipalID: "svc-1", TenantID: "tenant-a", ConsumerProduct: "cmdr-studio", Action: "validate-binding",
+	})
+	if r, err := secSvc.ResolveSecretReferenceForConsumer(noEnvConsumerCtx, ConsumerSecretCheckRequest{
+		RefID: "sec-tw-scoped", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		CallerPrincipalID: "svc-1", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio",
+		ExpectedSecretType: "api-token", RequiredScope: "edr:read",
+	}); err != nil || r.Exists || r.Authorized {
+		t.Fatalf("P2-3: consumer without env scope requesting env-prod must fail closed, got %#v err=%v", r, err)
+	}
+	if r, err := secSvc.ResolveSecretReferenceForConsumer(noEnvConsumerCtx, ConsumerSecretCheckRequest{
+		RefID: "sec-tw-scoped", TenantID: "tenant-a",
+		CallerPrincipalID: "svc-1", CallerTenantID: "tenant-a", ConsumerProduct: "cmdr-studio",
+		ExpectedSecretType: "api-token", RequiredScope: "", // Empty RequiredScope MUST fail closed when AllowedScopes is non-empty!
+	}); err != nil || r.Exists || r.Authorized {
+		t.Fatalf("P2-3: empty RequiredScope against non-empty AllowedScopes must fail closed, got %#v err=%v", r, err)
+	}
+
+	// Hygiene: Failing ContextPreservationService auditSink must mark DiagnosticOnly=true!
+	ctxSvc := NewContextPreservationService(NewInMemorySecretReferenceStore(), NewInMemoryDependencyProjectionStore()).WithAuditSink(func(context.Context, AdministrativeAuditEvent) error {
+		return errors.New("audit sink down")
+	})
+	ctxSvc.recordAudit(ctx, ContextAuditRecord{
+		CorrelationID: "c-fail", ActorPrincipalID: "a", TenantRef: "tenant-a",
+		Operation: "project", State: "context-valid", DiagnosticOnly: false, Timestamp: now,
+	})
+	diags, err := ctxSvc.ListContextDiagnosticsForScope(healthReader, "tenant-a")
+	if err != nil || len(diags) != 1 || !diags[0].DiagnosticOnly {
+		t.Fatalf("failed audit sink must downgrade DiagnosticOnly=true, got %#v err=%v", diags, err)
 	}
 }

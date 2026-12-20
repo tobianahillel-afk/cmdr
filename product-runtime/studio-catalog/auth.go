@@ -206,6 +206,22 @@ func resolvePermissionAlias(perm string) string {
 	}
 }
 
+// canonicalAssetReadPermission returns the canonical permission-catalog.md read permission for kind (SET-04 / P2-4).
+func canonicalAssetReadPermission(kind AssetKind) string {
+	switch kind {
+	case AssetKindSkill:
+		return PermStudioSkillRead
+	case AssetKindWorkflow:
+		return PermStudioWorkflowRead
+	case AssetKindAutomationAgent:
+		return PermStudioAutomationAgentRead
+	case AssetKindAgentTeam:
+		return PermStudioAgentTeamRead
+	default:
+		return PermStudioLibraryRead
+	}
+}
+
 // CanReadAssetKind checks whether the caller has the specific read permission for an asset kind.
 // Under canonical permission catalog, Tool has no dedicated atomic permission and is governed by PermStudioLibraryRead.
 func (ac *AuthContext) CanReadAssetKind(kind AssetKind) bool {

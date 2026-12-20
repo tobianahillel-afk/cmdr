@@ -728,11 +728,13 @@ func (s *DependencyProjectionService) ReportDependencyHealth(
 	}
 
 	return s.store.UpsertAtomic(ctx, req.TenantID, req.RefID, func(existing *DependencyProjection) (*DependencyProjection, error) {
+		// SET-07 (P2-1): Uniform ErrUnauthorizedHealthReport across missing, cross-env, and unauthorized targets
+		// so health producers cannot probe dependency existence across environments or unauthorized kinds.
 		if existing == nil {
-			return nil, ErrNotFound
+			return nil, ErrUnauthorizedHealthReport
 		}
-		if existing.EnvironmentID != "" && req.EnvironmentID != "" && existing.EnvironmentID != req.EnvironmentID {
-			return nil, ErrNotFound
+		if req.EnvironmentID != "" && existing.EnvironmentID != req.EnvironmentID {
+			return nil, ErrUnauthorizedHealthReport
 		}
 		allowed, _, err := s.healthProducerAuth.AuthorizeHealthProducer(ctx, producer, existing)
 		if err != nil || !allowed {
@@ -771,6 +773,10 @@ func (s *DependencyProjectionService) UpdateDependencyConsumers(
 	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
 		return nil, err
 	}
+	// SET-07 (P1-3): Pre-lookup permission gate prevents zero-permission/read-only existence oracles.
+	if !auth.CanManageAnyDependency() {
+		return nil, ErrPermissionDenied
+	}
 	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
 		return nil, err
 	}
@@ -807,7 +813,7 @@ func (s *DependencyProjectionService) UpdateDependencyConsumers(
 			}
 		}
 		if !auth.CanManageDependencyKind(existing.Kind) {
-			return nil, ErrPermissionDenied
+			return nil, ErrNotFound
 		}
 		if existing.Version != req.ExpectedVersion {
 			return nil, ErrVersionConflict
@@ -832,6 +838,10 @@ func (s *DependencyProjectionService) SetDependencyRevocation(
 	}
 	if err := validateCallerScope(auth, req.TenantID, req.EnvironmentID); err != nil {
 		return nil, err
+	}
+	// SET-07 (P1-3): Pre-lookup permission gate prevents zero-permission/read-only existence oracles.
+	if !auth.CanManageAnyDependency() {
+		return nil, ErrPermissionDenied
 	}
 	if err := validateIdentifierOrSecret(req.RefID, "ref_id"); err != nil {
 		return nil, err
@@ -858,7 +868,7 @@ func (s *DependencyProjectionService) SetDependencyRevocation(
 			}
 		}
 		if !auth.CanManageDependencyKind(existing.Kind) {
-			return nil, ErrPermissionDenied
+			return nil, ErrNotFound
 		}
 		if existing.Version != req.ExpectedVersion {
 			return nil, ErrVersionConflict
@@ -921,11 +931,25 @@ func (s *DependencyProjectionService) InspectProjection(
 	}
 	fresh := s.evaluateFreshness(proj, s.now().UTC())
 	if consumerProduct != "" && (len(fresh.AllowedConsumers) == 0 || !containsExact(fresh.AllowedConsumers, consumerProduct)) {
-		fresh.HealthState = DependencyStateUnauthorized
-		fresh.DisplayName = "[RESTRICTED]"
-		fresh.Message = "consumer is not authorized for this dependency"
+		redactUnauthorizedProjection(fresh)
 	}
 	return fresh, nil
+}
+
+// redactUnauthorizedProjection clears protected metadata when consumerProduct is unauthorized (CAP-STD-015 §15 / SET-07 P2-2).
+func redactUnauthorizedProjection(fresh *DependencyProjection) {
+	fresh.HealthState = DependencyStateUnauthorized
+	fresh.DisplayName = "[RESTRICTED]"
+	fresh.Message = "consumer is not authorized for this dependency"
+	fresh.AllowedConsumers = nil
+	fresh.CompatibleAssetKinds = nil
+	fresh.AuthoritativeSource = ""
+	fresh.EvidenceRef = ""
+	fresh.Revoked = false
+	fresh.CheckedAt = time.Time{}
+	fresh.ExpiresAt = time.Time{}
+	fresh.Version = 0
+	fresh.UpdatedAt = time.Time{}
 }
 
 // ListProjections discovers Settings projections visible in the caller's tenant and environment scope.
@@ -971,9 +995,7 @@ func (s *DependencyProjectionService) ListProjections(
 		}
 		fresh := s.evaluateFreshness(p, now)
 		if consumerProduct != "" && (len(fresh.AllowedConsumers) == 0 || !containsExact(fresh.AllowedConsumers, consumerProduct)) {
-			fresh.HealthState = DependencyStateUnauthorized
-			fresh.DisplayName = "[RESTRICTED]"
-			fresh.Message = "consumer is not authorized for this dependency"
+			redactUnauthorizedProjection(fresh)
 		}
 		out = append(out, fresh)
 	}
