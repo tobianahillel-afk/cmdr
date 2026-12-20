@@ -146,7 +146,13 @@ func TestT1_F15_4_ZeroPrematureImplementationFiles(t *testing.T) {
 	foundReadyNode := false
 	for _, n := range graph.Nodes {
 		if n.Status == "PLANNED" {
-			t.Fatalf("unreconciled PLANNED node %s remains in work/graph.json", n.ID)
+			if !strings.HasPrefix(n.ID, "E11-REMED-") {
+				t.Fatalf("unreconciled non-remediation PLANNED node %s remains in work/graph.json", n.ID)
+			}
+			manifestFile := filepath.Join(root, "work", "lots", n.ID, "manifest.json")
+			if _, statErr := os.Stat(manifestFile); statErr != nil {
+				t.Fatalf("planned remediation node %s missing manifest %s: %v", n.ID, manifestFile, statErr)
+			}
 		}
 		if n.ID == "E10-STD-005A-OUTPUT" {
 			if n.Status != "ACCEPTED" {
@@ -159,7 +165,7 @@ func TestT1_F15_4_ZeroPrematureImplementationFiles(t *testing.T) {
 		t.Fatal("work/graph.json missing E10-STD-005A-OUTPUT ACCEPTED node")
 	}
 
-	t.Log("T1.F15.4 PASS: E10-STD-005A-OUTPUT is ACCEPTED (schema v2, 0 PLANNED) with bounded runtime files and HANDOFF.json present")
+	t.Log("T1.F15.4 PASS: E10-STD-005A-OUTPUT is ACCEPTED (schema v2, 0 unreconciled non-remediation PLANNED nodes) with bounded runtime files and HANDOFF.json present")
 }
 
 // T1.F15.5: Verify roadmap explicitly requires certified healthy mainline before launch.

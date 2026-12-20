@@ -328,8 +328,10 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 	if err := json.Unmarshal(graphRaw, &graph); err != nil {
 		t.Fatalf("failed to parse work/graph.json: %v", err)
 	}
+	statusByID := make(map[string]string, len(graph.Nodes))
 	foundAccepted := false
 	for _, n := range graph.Nodes {
+		statusByID[n.ID] = n.Status
 		if n.ID == "E10-STD-005A-OUTPUT" {
 			if n.Status != "ACCEPTED" {
 				t.Fatalf("expected E10-STD-005A-OUTPUT status ACCEPTED, got %s", n.Status)
@@ -350,10 +352,16 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 		t.Fatalf("failed to parse current.json: %v", err)
 	}
 	if state.Execution.ActiveWorkUnit != "" {
-		t.Fatalf("expected empty active_work_unit after CAP-STD-005 acceptance, got %q", state.Execution.ActiveWorkUnit)
+		st, exists := statusByID[state.Execution.ActiveWorkUnit]
+		if !exists || st == "ACCEPTED" {
+			t.Fatalf("active_work_unit %q must reference a non-ACCEPTED graph node (exists=%t status=%q)", state.Execution.ActiveWorkUnit, exists, st)
+		}
 	}
 	if state.Execution.PreferredNextUnit != "" {
-		t.Fatalf("expected empty preferred_next_unit in quiescent post-CAP-STD-005 state, got %q", state.Execution.PreferredNextUnit)
+		st, exists := statusByID[state.Execution.PreferredNextUnit]
+		if !exists || st == "ACCEPTED" {
+			t.Fatalf("preferred_next_unit %q must reference a non-ACCEPTED graph node (exists=%t status=%q)", state.Execution.PreferredNextUnit, exists, st)
+		}
 	}
 
 	// 4. Execute cmdr-dev implementation-wave and verify multi-dimensional-v1 advances to CAP-STD-015

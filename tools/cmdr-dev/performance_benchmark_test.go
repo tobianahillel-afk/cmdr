@@ -30,7 +30,7 @@ func latencySamplesMS(values ...float64) []BenchmarkSample {
 
 func TestAggregateBenchmarkValues(t *testing.T) {
 	values := []float64{1, 2, 3, 4, 100}
-	cases := map[string]float64{"median": 3, "p95": 100, "p99": 100, "max": 100, "mean": 22}
+	cases := map[string]float64{"median": 3, "p95": 100, "batch-mean-p95": 100, "p99": 100, "max": 100, "mean": 22}
 	for aggregation, want := range cases {
 		got, err := aggregateBenchmarkValues(values, aggregation)
 		if err != nil {
@@ -246,12 +246,122 @@ func TestStudioCatalogProbeExecutesRealRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	observation, err := probe.run(200)
+	observation, err := probe.run(10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if observation.Operation != "browse" || observation.Operations != 200 || observation.NSPerOperation <= 0 {
+	if observation.Operation != "browse-multipage" || observation.Operations != 10 || observation.NSPerOperation <= 0 || len(observation.IndividualLatenciesNS) != 10 {
 		t.Fatalf("unexpected Studio Catalog observation: %#v", observation)
+	}
+}
+
+func TestENG07_IndividualP95VsBatchMeanP95Honesty(t *testing.T) {
+	env := validPerformanceEnvironment()
+	// Batch-mean-only samples with BatchOperations > 1 MUST NOT satisfy individual p95.
+	batchSamples := []BenchmarkSample{
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 2.0, BatchOperations: 1000}}},
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 2.1, BatchOperations: 1000}}},
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 2.2, BatchOperations: 1000}}},
+	}
+	targetIndividual := benchmarkTargetForTest()
+	targetIndividual.Metrics[0].Aggregation = "p95"
+	if _, err := evaluatePerformanceMetrics(targetIndividual, env, batchSamples, nil); err == nil || !strings.Contains(err.Error(), "ENG-07") {
+		t.Fatalf("expected multi-op batch means claiming individual p95 to fail closed, got: %v", err)
+	}
+
+	// Explicitly declaring batch-mean-p95 is transparent and accepted.
+	targetBatch := benchmarkTargetForTest()
+	targetBatch.Metrics[0].Aggregation = "batch-mean-p95"
+	res, err := evaluatePerformanceMetrics(targetBatch, env, batchSamples, nil)
+	if err != nil || len(res) != 1 || res[0].Aggregation != "batch-mean-p95" {
+		t.Fatalf("expected explicit batch-mean-p95 to succeed, got res=%#v err=%v", res, err)
+	}
+
+	// Individual latencies expose tail spikes hidden by batch means: 18 ops at 1ms + 2 tail ops at 50ms
+	// has mean 5.9ms (would pass 20ms budget if averaged!), but true individual p95 (rank 19 of 20) is 50ms -> FAILS 20ms budget!
+	indiv := make([]float64, 20)
+	for i := 0; i < 18; i++ {
+		indiv[i] = 1.0
+	}
+	indiv[18] = 50.0
+	indiv[19] = 50.0
+	tailSamples := []BenchmarkSample{
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 5.9, BatchOperations: 20, IndividualValues: indiv}}},
+	}
+	if _, err := evaluatePerformanceMetrics(targetIndividual, env, tailSamples, nil); err == nil || !strings.Contains(err.Error(), "50 ms") {
+		t.Fatalf("expected true individual p95 to catch 50ms tail spike hidden by 5.9ms batch mean, got: %v", err)
+	}
+}
+
+func TestENG08_TransitiveDependencyChangesTriggerDependentBenchmarks(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, registry, architecture, err := loadValidatedPerformanceConfiguration(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasTarget := func(targets []PerformanceTarget, id string) bool {
+		for _, tgt := range targets {
+			if tgt.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Changing event-search MUST trigger case-search-workbench, case-queue, hunt-management, saved-query-assets.
+	evSel := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, "pr", defaultCIEnvironment, []string{"product-runtime/event-search/engine.go"})
+	for _, want := range []string{
+		"PERF-TGT-EVENT-SEARCH-VALIDATION",
+		"PERF-TGT-SAVED-QUERY-ASSETS-PROJECTION",
+		"PERF-TGT-HUNT-MANAGEMENT-PROJECTION",
+		"PERF-TGT-CASE-QUEUE-PROJECTION",
+		"PERF-TGT-CASE-SEARCH-WORKBENCH",
+	} {
+		if !hasTarget(evSel, want) {
+			t.Fatalf("event-search change failed to trigger dependent target %s", want)
+		}
+	}
+
+	// 2. Changing case-queue or investigation-timeline MUST trigger case-search-workbench (and command-investigate-host on-demand).
+	cqSel := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, "pr", defaultCIEnvironment, []string{"product-runtime/case-queue/services.go"})
+	if !hasTarget(cqSel, "PERF-TGT-CASE-SEARCH-WORKBENCH") {
+		t.Fatal("case-queue change failed to trigger PERF-TGT-CASE-SEARCH-WORKBENCH")
+	}
+	tlSelPR := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, "pr", defaultCIEnvironment, []string{"product-runtime/investigation-timeline/projection.go"})
+	if !hasTarget(tlSelPR, "PERF-TGT-CASE-SEARCH-WORKBENCH") {
+		t.Fatal("investigation-timeline change failed to trigger PERF-TGT-CASE-SEARCH-WORKBENCH")
+	}
+	tlSelOD := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, "on-demand", defaultCIEnvironment, []string{"product-runtime/investigation-timeline/projection.go"})
+	if !hasTarget(tlSelOD, "PERF-TGT-COMMAND-INVESTIGATE-HOST") {
+		t.Fatal("investigation-timeline change failed to trigger PERF-TGT-COMMAND-INVESTIGATE-HOST")
+	}
+
+	// 3. Changing platform-settings MUST trigger studio-catalog.
+	psSel := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, "pr", defaultCIEnvironment, []string{"product-runtime/platform-settings/secret_reference_service.go"})
+	if !hasTarget(psSel, "PERF-TGT-STUDIO-CATALOG-BROWSE") {
+		t.Fatal("platform-settings change failed to trigger PERF-TGT-STUDIO-CATALOG-BROWSE")
+	}
+
+	// 4. Changing context-envelope MUST transitively trigger platform-settings, studio-catalog, and case-search-workbench.
+	ceSel := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, "pr", defaultCIEnvironment, []string{"product-runtime/context-envelope/envelope.go"})
+	for _, want := range []string{
+		"PERF-TGT-PILOT-CONTEXT-PROJECTION",
+		"PERF-TGT-PLATFORM-SETTINGS-SECRET-CHECK",
+		"PERF-TGT-STUDIO-CATALOG-BROWSE",
+		"PERF-TGT-CASE-SEARCH-WORKBENCH",
+	} {
+		if !hasTarget(ceSel, want) {
+			t.Fatalf("context-envelope change failed to transitively trigger %s", want)
+		}
+	}
+
+	// 5. Unrelated documentation change triggers zero runtime targets.
+	docSel := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, "pr", defaultCIEnvironment, []string{"README.md"})
+	if len(docSel) != 0 {
+		t.Fatalf("unrelated README.md change unexpectedly selected targets: %#v", docSel)
 	}
 }
 
@@ -271,5 +381,28 @@ func TestCaseSearchWorkbenchProbeExecutesRealRuntime(t *testing.T) {
 	}
 	if observation.Operation != "search" || observation.Operations != 1 || observation.NSPerOperation <= 0 {
 		t.Fatalf("unexpected Case Search Workbench observation: %#v", observation)
+	}
+}
+
+func TestENG07_MixedBatchMeanAndMismatchedIndividualLatenciesFailClosed(t *testing.T) {
+	target := benchmarkTargetForTest()
+	target.Metrics[0].Aggregation = "p95"
+	env := PerformanceEnvironment{ID: "ci-ubuntu-standard", Kind: "shared-ci"}
+
+	// Mixed sample 1 (individual latencies) + sample 2 (batch-mean-only) MUST fail closed instead of dropping sample 2.
+	mixedSamples := []BenchmarkSample{
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 1.0, BatchOperations: 4, IndividualValues: []float64{1.0, 1.0, 1.0, 1.0}}}},
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 2.0, BatchOperations: 4}}},
+	}
+	if _, err := evaluatePerformanceMetrics(target, env, mixedSamples, nil); err == nil {
+		t.Fatal("expected mixed batch-mean and individual-latency samples under p95 to fail closed")
+	}
+
+	// Individual latency count mismatching batch_operations MUST fail closed.
+	mismatchedCount := []BenchmarkSample{
+		{Measurements: []BenchmarkMeasurement{{Kind: "latency", Unit: "ms", Value: 1.0, BatchOperations: 4, IndividualValues: []float64{1.0, 1.0}}}},
+	}
+	if _, err := evaluatePerformanceMetrics(target, env, mismatchedCount, nil); err == nil {
+		t.Fatal("expected individual latency count != batch_operations to fail closed")
 	}
 }

@@ -1,0 +1,116 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-003B-REVERIFY",
+  "title": "Immutable runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) at PR #259",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Record an immutable schema_version=2 successor attestation binding product-runtime/studio-catalog at merged commit ad1aa422a195 (PR #259) to exact commit SHA, tree SHA, runtime tree digest, and real GitHub Actions CI runs without mutating historical E10-STD-003A-TOOL/HANDOFF.json.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-003",
+      "CAP-STD-004"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-OBJ-009",
+      "REQ-AI-002"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.studio.library.read",
+      "perm.studio.skill.read",
+      "perm.studio.workflow.read",
+      "perm.studio.automation-agent.read",
+      "perm.studio.agent-team.read",
+      "perm.cmdr-studio.version.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/capability.md",
+      "cmdr-product-spec/05-domain-model/objects/model-provider.md",
+      "cmdr-product-spec/05-domain-model/objects/version.md",
+      "cmdr-product-spec/05-domain-model/objects/skill.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-003A-TOOL"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "work/lots/E10-STD-003B-REVERIFY/**",
+    "work/lots/E10-STD-003A-TOOL/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-STD-003A-TOOL/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-STD-003A-TOOL/HANDOFF.json",
+    "Merged PR #259 commit ad1aa422a195f3cd5c3e735f0c642750b11e1082 and CI runs 50531126732/50528270902"
+  ],
+  "outputs": [
+    "work/lots/E10-STD-003B-REVERIFY/HANDOFF.json bound to exact commit, tree SHA, runtime tree digest, and CI runs",
+    "work/lots/E10-STD-003A-TOOL/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-STD-003A-TOOL/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-STD-003A-TOOL is ACCEPTED and PR #259 is merged on main"
+  ],
+  "definition_of_done": [
+    "E10-STD-003B-REVERIFY/HANDOFF.json settled against exact merged commit ad1aa422a195f3cd5c3e735f0c642750b11e1082",
+    "implementation-ledger-audit --require-settled returns PASS"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

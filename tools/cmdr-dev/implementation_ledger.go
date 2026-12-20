@@ -67,33 +67,43 @@ type ImplementationLedgerClaim struct {
 	RuntimeTreeDigest      string  `json:"runtime_tree_digest,omitempty"`
 	SuccessorWorkUnit      string  `json:"successor_work_unit,omitempty"`
 	SuccessorValidatedHead string  `json:"successor_validated_head,omitempty"`
+	SuccessorTreeSHA       string  `json:"successor_tree_sha,omitempty"`
+	AttestationState       string  `json:"attestation_state,omitempty"`
 	CoveragePercent        float64 `json:"coverage_percent"`
 	SASTFindings           int     `json:"sast_findings"`
 	SCAActionable          int     `json:"sca_actionable_findings"`
 }
 
 type ImplementationLedgerAuditSummary struct {
-	Entries             int                         `json:"entries"`
-	VerifiedClaims      int                         `json:"verified_claims"`
-	Capabilities        int                         `json:"capabilities"`
-	RuntimeBoundaries   int                         `json:"runtime_boundaries"`
-	ProductSpecBaseline string                      `json:"product_spec_baseline"`
-	SpecTreeDigest      string                      `json:"spec_tree_digest"`
-	Claims              []ImplementationLedgerClaim `json:"claims"`
-	Status              string                      `json:"status"`
+	Entries              int                         `json:"entries"`
+	VerifiedClaims       int                         `json:"verified_claims"`
+	InFlightAttestations int                         `json:"in_flight_attestations"`
+	Capabilities         int                         `json:"capabilities"`
+	RuntimeBoundaries    int                         `json:"runtime_boundaries"`
+	ProductSpecBaseline  string                      `json:"product_spec_baseline"`
+	SpecTreeDigest       string                      `json:"spec_tree_digest"`
+	Claims               []ImplementationLedgerClaim `json:"claims"`
+	Status               string                      `json:"status"`
 }
 
 func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGraph) (ImplementationLedgerAuditSummary, error) {
+	return runImplementationLedgerAuditWithOptions(root, state, graph, false)
+}
+
+func runImplementationLedgerAuditWithOptions(root string, state CurrentState, graph WorkGraph, requireSettled bool) (ImplementationLedgerAuditSummary, error) {
+	obligations, err := buildCurrentObligationSet(root, state)
+	if err != nil {
+		return ImplementationLedgerAuditSummary{}, err
+	}
+	return runImplementationLedgerAuditForObligations(root, state, graph, obligations, requireSettled)
+}
+
+func runImplementationLedgerAuditForObligations(root string, state CurrentState, graph WorkGraph, obligations ObligationSet, requireSettled bool) (ImplementationLedgerAuditSummary, error) {
 	var ledger ImplementationLedger
 	if err := decodeStrict(root, implementationLedgerPath, &ledger); err != nil {
 		return ImplementationLedgerAuditSummary{}, err
 	}
 	if err := validateImplementationLedgerShape(ledger, state); err != nil {
-		return ImplementationLedgerAuditSummary{}, err
-	}
-
-	obligations, err := buildCurrentObligationSet(root, state)
-	if err != nil {
 		return ImplementationLedgerAuditSummary{}, err
 	}
 	activeCapabilities := map[string]bool{}
@@ -161,19 +171,38 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 		if err != nil || finalHead != handoff.FinalValidatedHead {
 			return summary, fmt.Errorf("implementation handoff %s has invalid final validated head", entry.HandoffPath)
 		}
-		successorWorkUnit, successorHead, successorHandoff, err := resolveRuntimeSuccessorEvidence(root, graph, entry, manifest, finalHead)
+		resolvedSuccessor, err := resolveRuntimeSuccessorEvidence(root, graph, entry, manifest, finalHead)
 		if err != nil {
 			return summary, fmt.Errorf("implementation handoff %s successor evidence: %w", entry.HandoffPath, err)
 		}
 		validatedRootHead := finalHead
-		if successorHead != "" {
+		claimDigest := handoff.RuntimeTreeDigest
+		attestationState := "settled"
+		var successorWorkUnit, successorHead, successorTreeSHA string
+		if resolvedSuccessor != nil {
 			if handoff.RuntimeTreeDigest != "" {
 				return summary, fmt.Errorf("implementation handoff %s cannot combine runtime_tree_digest with successor handoff evidence", entry.HandoffPath)
 			}
+			successorWorkUnit = resolvedSuccessor.workUnit
+			successorHead = resolvedSuccessor.validatedHead
+			successorTreeSHA = resolvedSuccessor.attestedTreeSHA
+			attestationState = resolvedSuccessor.attestationState
+			if resolvedSuccessor.runtimeTreeDigest != "" {
+				claimDigest = resolvedSuccessor.runtimeTreeDigest
+			}
 			validatedRootHead = successorHead
+			if attestationState == "in_flight" {
+				summary.InFlightAttestations++
+			}
 		}
-		if err := verifyLedgerRuntimeEvidenceWithDigest(root, implementationCommit, finalHead, validatedRootHead, entry.RuntimeRoot, handoff.RuntimeTreeDigest); err != nil {
-			return summary, fmt.Errorf("implementation handoff %s has stale or invalid Git evidence: %w", entry.HandoffPath, err)
+		if resolvedSuccessor == nil || resolvedSuccessor.reverification == nil {
+			if err := verifyLedgerRuntimeEvidenceWithDigest(root, implementationCommit, finalHead, validatedRootHead, entry.RuntimeRoot, handoff.RuntimeTreeDigest); err != nil {
+				return summary, fmt.Errorf("implementation handoff %s has stale or invalid Git evidence: %w", entry.HandoffPath, err)
+			}
+		} else {
+			if err := ensureGitAncestor(root, implementationCommit, finalHead); err != nil {
+				return summary, fmt.Errorf("implementation handoff %s has stale or invalid Git evidence: implementation to original validation ancestry: %w", entry.HandoffPath, err)
+			}
 		}
 		if handoff.Evidence.PushRun < 1 || handoff.Evidence.PullRequestRun < 1 ||
 			handoff.Evidence.RuntimeFiles < 1 || handoff.Evidence.Fixtures < 1 ||
@@ -203,35 +232,57 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 		runtimeBoundaries[entry.RuntimeBoundary] = true
 		runClaims = append(runClaims, ledgerRunClaim{
 			workUnit:          entry.WorkUnit,
+			runtimeRoot:       entry.RuntimeRoot,
 			finalHead:         finalHead,
 			runtimeTreeDigest: handoff.RuntimeTreeDigest,
 			pushRun:           handoff.Evidence.PushRun,
 			pullRequestRun:    handoff.Evidence.PullRequestRun,
 		})
-		if successorHandoff != nil {
+		if resolvedSuccessor != nil && resolvedSuccessor.legacy != nil {
+			runClaims = append(runClaims, ledgerRunClaim{
+				workUnit:       successorWorkUnit,
+				runtimeRoot:    entry.RuntimeRoot,
+				finalHead:      successorHead,
+				pushRun:        resolvedSuccessor.legacy.Evidence.PushRun,
+				pullRequestRun: resolvedSuccessor.legacy.Evidence.PullRequestRun,
+			})
+		}
+		if resolvedSuccessor != nil && resolvedSuccessor.reverification != nil && resolvedSuccessor.attestationState == "settled" {
 			runClaims = append(runClaims, ledgerRunClaim{
 				workUnit:          successorWorkUnit,
+				runtimeRoot:       entry.RuntimeRoot,
 				finalHead:         successorHead,
-				runtimeTreeDigest: "",
-				pushRun:           successorHandoff.Evidence.PushRun,
-				pullRequestRun:    successorHandoff.Evidence.PullRequestRun,
+				attestedTreeSHA:   successorTreeSHA,
+				runtimeTreeDigest: resolvedSuccessor.runtimeTreeDigest,
+				pushRun:           resolvedSuccessor.reverification.Evidence.PushRun,
+				pullRequestRun:    resolvedSuccessor.reverification.Evidence.PullRequestRun,
 			})
+		}
+		coveragePct := handoff.Evidence.GlobalCoveragePercent
+		if resolvedSuccessor != nil {
+			coveragePct = resolvedSuccessor.effectiveCoverage(coveragePct)
 		}
 		summary.Claims = append(summary.Claims, ImplementationLedgerClaim{
 			Capability: entry.Capability, WorkUnit: entry.WorkUnit,
 			RuntimeBoundary: entry.RuntimeBoundary, RuntimeRoot: entry.RuntimeRoot,
 			ImplementationCommit:   handoff.ImplementationCommit,
 			FinalValidatedHead:     handoff.FinalValidatedHead,
-			RuntimeTreeDigest:      handoff.RuntimeTreeDigest,
+			RuntimeTreeDigest:      claimDigest,
 			SuccessorWorkUnit:      successorWorkUnit,
 			SuccessorValidatedHead: successorHead,
-			CoveragePercent:        effectiveLedgerCoverage(handoff.Evidence.GlobalCoveragePercent, successorHandoff),
+			SuccessorTreeSHA:       successorTreeSHA,
+			AttestationState:       attestationState,
+			CoveragePercent:        coveragePct,
 			SASTFindings:           handoff.Evidence.SASTFindings,
 			SCAActionable:          handoff.Evidence.SCAActionableFindings,
 		})
 	}
 	if err := validateLedgerRunIDUniqueness(runClaims); err != nil {
 		return summary, err
+	}
+	if requireSettled && summary.InFlightAttestations > 0 {
+		summary.Status = "FAIL"
+		return summary, fmt.Errorf("implementation ledger contains %d unsettled in-flight runtime attestation(s); settle post-merge SHAs and CI runs before certification", summary.InFlightAttestations)
 	}
 	sort.Slice(summary.Claims, func(i, j int) bool { return summary.Claims[i].Capability < summary.Claims[j].Capability })
 	summary.VerifiedClaims = len(summary.Claims)
@@ -245,20 +296,36 @@ func runImplementationLedgerAudit(root string, state CurrentState, graph WorkGra
 
 type ledgerRunClaim struct {
 	workUnit          string
+	runtimeRoot       string
 	finalHead         string
+	attestedTreeSHA   string
 	runtimeTreeDigest string
 	pushRun           int
 	pullRequestRun    int
 }
 
+func compatibleRunClaimState(a, b ledgerRunClaim) bool {
+	if a.finalHead != b.finalHead {
+		return false
+	}
+	if a.attestedTreeSHA != "" && b.attestedTreeSHA != "" && a.attestedTreeSHA != b.attestedTreeSHA {
+		return false
+	}
+	if a.runtimeRoot == b.runtimeRoot && a.runtimeTreeDigest != b.runtimeTreeDigest {
+		return false
+	}
+	return true
+}
+
 // validateLedgerRunIDUniqueness rejects reusing the same GitHub Actions run ID
-// across distinct (final_validated_head, runtime_tree_digest) states, invalid
-// non-positive run IDs or empty validated heads, or collisions across push_run
-// and pull_request_run roles, while permitting co-located capabilities
-// validated together at the exact same commit and runtime tree digest.
+// across distinct (final_validated_head, attested_tree_sha) commits or differing
+// runtime_tree_digest states on the same runtime root, invalid non-positive run
+// IDs or empty validated heads, or collisions across push_run and
+// pull_request_run roles, while permitting co-located or co-merged capabilities
+// validated together at the exact same commit and repository tree.
 func validateLedgerRunIDUniqueness(claims []ledgerRunClaim) error {
-	seenPush := make(map[int]ledgerRunClaim, len(claims))
-	seenPR := make(map[int]ledgerRunClaim, len(claims))
+	seenPush := make(map[int][]ledgerRunClaim, len(claims))
+	seenPR := make(map[int][]ledgerRunClaim, len(claims))
 	for _, c := range claims {
 		if c.pushRun < 1 || c.pullRequestRun < 1 || strings.TrimSpace(c.finalHead) == "" {
 			return fmt.Errorf("implementation handoff %s requires positive push_run, pull_request_run, and non-empty final_validated_head", c.workUnit)
@@ -266,24 +333,24 @@ func validateLedgerRunIDUniqueness(claims []ledgerRunClaim) error {
 		if c.pushRun == c.pullRequestRun {
 			return fmt.Errorf("implementation handoff %s reuses identical run id %d for both push_run and pull_request_run", c.workUnit, c.pushRun)
 		}
-		if prev, ok := seenPush[c.pushRun]; ok && (prev.finalHead != c.finalHead || prev.runtimeTreeDigest != c.runtimeTreeDigest) {
-			return fmt.Errorf("implementation handoff %s reuses push_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pushRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+		for _, prev := range seenPush[c.pushRun] {
+			if !compatibleRunClaimState(prev, c) {
+				return fmt.Errorf("implementation handoff %s reuses push_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pushRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+			}
 		}
-		if prev, ok := seenPR[c.pullRequestRun]; ok && (prev.finalHead != c.finalHead || prev.runtimeTreeDigest != c.runtimeTreeDigest) {
-			return fmt.Errorf("implementation handoff %s reuses pull_request_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pullRequestRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+		for _, prev := range seenPR[c.pullRequestRun] {
+			if !compatibleRunClaimState(prev, c) {
+				return fmt.Errorf("implementation handoff %s reuses pull_request_run %d recorded for %s at a different validated state (%s / %q)", c.workUnit, c.pullRequestRun, prev.workUnit, prev.finalHead, prev.runtimeTreeDigest)
+			}
 		}
-		if prev, ok := seenPR[c.pushRun]; ok {
-			return fmt.Errorf("implementation handoff %s push_run %d collides with pull_request_run recorded for %s", c.workUnit, c.pushRun, prev.workUnit)
+		if prevs := seenPR[c.pushRun]; len(prevs) > 0 {
+			return fmt.Errorf("implementation handoff %s push_run %d collides with pull_request_run recorded for %s", c.workUnit, c.pushRun, prevs[0].workUnit)
 		}
-		if prev, ok := seenPush[c.pullRequestRun]; ok {
-			return fmt.Errorf("implementation handoff %s pull_request_run %d collides with push_run recorded for %s", c.workUnit, c.pullRequestRun, prev.workUnit)
+		if prevs := seenPush[c.pullRequestRun]; len(prevs) > 0 {
+			return fmt.Errorf("implementation handoff %s pull_request_run %d collides with push_run recorded for %s", c.workUnit, c.pullRequestRun, prevs[0].workUnit)
 		}
-		if _, exists := seenPush[c.pushRun]; !exists {
-			seenPush[c.pushRun] = c
-		}
-		if _, exists := seenPR[c.pullRequestRun]; !exists {
-			seenPR[c.pullRequestRun] = c
-		}
+		seenPush[c.pushRun] = append(seenPush[c.pushRun], c)
+		seenPR[c.pullRequestRun] = append(seenPR[c.pullRequestRun], c)
 	}
 	return nil
 }
@@ -359,6 +426,13 @@ func verifyRuntimeClaimGitEvidenceWithDigest(root, implementationCommit, finalVa
 		}
 		if len(statusOut) > 0 {
 			return fmt.Errorf("runtime root %s changed after validated head %s: uncommitted changes present", baseRoot, finalValidatedHead)
+		}
+		validatedDigest, err := computeRuntimeRootTreeDigest(root, finalValidatedHead, filepath.ToSlash(baseRoot))
+		if err != nil {
+			return fmt.Errorf("compute validated head runtime tree digest for %s at %s: %w", baseRoot, finalValidatedHead, err)
+		}
+		if runtimeTreeDigest != validatedDigest {
+			return fmt.Errorf("runtime_tree_digest %s does not match validated head %s tree digest %s; cannot reuse old attestation for a new runtime tree (fresh successor attestation required)", runtimeTreeDigest, finalValidatedHead, validatedDigest)
 		}
 		headDigest, err := computeRuntimeRootTreeDigest(root, currentHead, filepath.ToSlash(baseRoot))
 		if err != nil {
@@ -446,13 +520,18 @@ func computeRuntimeRootTreeDigest(root, commit, baseRoot string) (string, error)
 
 // RuntimeSuccessorEvidence is an explicit additive proof beside the FROZEN
 // original handoff. An old validated SHA is NEVER silently moved or waived.
+// SchemaVersion 1 records strictly additive runtime paths (legacy pilot perf);
+// SchemaVersion 2 ("runtime-tree-reverification") binds an immutable successor
+// reverification handoff to the exact attested commit, tree SHA, runtime tree
+// digest, workflow, run IDs, trigger event, commands, test results, and artifacts.
 type RuntimeSuccessorEvidence struct {
 	SchemaVersion       int      `json:"schema_version"`
+	EvidenceKind        string   `json:"evidence_kind,omitempty"`
 	PredecessorWorkUnit string   `json:"predecessor_work_unit"`
 	SuccessorWorkUnit   string   `json:"successor_work_unit"`
 	ManifestPath        string   `json:"manifest_path"`
 	HandoffPath         string   `json:"handoff_path"`
-	AddedRuntimePaths   []string `json:"added_runtime_paths"`
+	AddedRuntimePaths   []string `json:"added_runtime_paths,omitempty"`
 }
 
 type RuntimeSuccessorHandoff struct {
@@ -477,26 +556,275 @@ type RuntimeSuccessorHandoff struct {
 	NextUnlocked       []string `json:"next_unlocked"`
 }
 
-func resolveRuntimeSuccessorEvidence(root string, graph WorkGraph, entry ImplementationLedgerEntry, original WorkManifestV2, validatedHead string) (string, string, *RuntimeSuccessorHandoff, error) {
+type RuntimeReverificationTestResults struct {
+	Passed                       int     `json:"passed"`
+	Failed                       int     `json:"failed"`
+	Skipped                      int     `json:"skipped"`
+	RuntimeGlobalCoveragePercent float64 `json:"runtime_global_coverage_percent"`
+	SASTFindings                 int     `json:"sast_findings"`
+	SCAActionableFindings        int     `json:"sca_actionable_findings"`
+}
+
+type RuntimeReverificationEvidence struct {
+	WorkflowName     string                           `json:"workflow_name"`
+	PushRun          int                              `json:"push_run"`
+	PullRequestRun   int                              `json:"pull_request_run"`
+	TriggerEvent     string                           `json:"trigger_event"`
+	Conclusion       string                           `json:"conclusion"`
+	CommandsExecuted []string                         `json:"commands_executed"`
+	TestResults      RuntimeReverificationTestResults `json:"test_results"`
+	Artifacts        []string                         `json:"artifacts"`
+}
+
+type RuntimeReverificationHandoff struct {
+	SchemaVersion       int                           `json:"schema_version"`
+	HandoffKind         string                        `json:"handoff_kind"`
+	WorkUnit            string                        `json:"work_unit"`
+	PredecessorWorkUnit string                        `json:"predecessor_work_unit"`
+	RuntimeBoundary     string                        `json:"runtime_boundary"`
+	RuntimeRoot         string                        `json:"runtime_root"`
+	Result              string                        `json:"result"`
+	AttestationState    string                        `json:"attestation_state"`
+	AttestedCommit      string                        `json:"attested_commit"`
+	AttestedTreeSHA     string                        `json:"attested_tree_sha"`
+	RuntimeTreeDigest   string                        `json:"runtime_tree_digest"`
+	PullRequest         int                           `json:"pull_request"`
+	Evidence            RuntimeReverificationEvidence `json:"evidence"`
+	Invariants          []string                      `json:"invariants"`
+	ProductSpecMutated  bool                          `json:"product_spec_mutated"`
+	NextUnlocked        []string                      `json:"next_unlocked"`
+}
+
+type resolvedRuntimeSuccessor struct {
+	workUnit          string
+	validatedHead     string
+	attestedTreeSHA   string
+	runtimeTreeDigest string
+	attestationState  string
+	legacy            *RuntimeSuccessorHandoff
+	reverification    *RuntimeReverificationHandoff
+}
+
+func (r *resolvedRuntimeSuccessor) effectiveCoverage(original float64) float64 {
+	if r == nil {
+		return original
+	}
+	if r.reverification != nil {
+		return r.reverification.Evidence.TestResults.RuntimeGlobalCoveragePercent
+	}
+	return effectiveLedgerCoverage(original, r.legacy)
+}
+
+func resolveGitCommitTreeSHA(root, commit string) (string, error) {
+	normalized, err := validateFullCommitID(commit)
+	if err != nil {
+		return "", fmt.Errorf("invalid commit for tree SHA resolution: %w", err)
+	}
+	out, err := exec.Command("git", "-C", root, "rev-parse", "--verify", normalized+"^{tree}").Output() // #nosec G204,G702 -- no shell, fixed git rev-parse with validated full-hex commit.
+	if err != nil {
+		return "", fmt.Errorf("resolve Git tree SHA for commit %s: %w", normalized, err)
+	}
+	treeSHA, err := validateFullCommitID(strings.TrimSpace(string(out)))
+	if err != nil {
+		return "", fmt.Errorf("invalid Git tree SHA for commit %s: %w", normalized, err)
+	}
+	return treeSHA, nil
+}
+
+func validateRuntimeReverificationHandoff(
+	root string,
+	entry ImplementationLedgerEntry,
+	predecessorValidatedHead string,
+	successorWorkUnit string,
+	handoff RuntimeReverificationHandoff,
+) (string, error) {
+	if handoff.SchemaVersion != 2 || handoff.HandoffKind != "runtime-tree-reverification" {
+		return "", fmt.Errorf("successor reverification handoff must use schema_version=2 and handoff_kind=runtime-tree-reverification")
+	}
+	if handoff.WorkUnit != successorWorkUnit || handoff.PredecessorWorkUnit != entry.WorkUnit ||
+		handoff.RuntimeBoundary != entry.RuntimeBoundary || handoff.RuntimeRoot != entry.RuntimeRoot ||
+		handoff.ProductSpecMutated {
+		return "", fmt.Errorf("successor reverification handoff %s ownership or spec-mutation invariant invalid", successorWorkUnit)
+	}
+	if len(handoff.Invariants) == 0 {
+		return "", fmt.Errorf("successor reverification handoff %s requires non-empty invariants", successorWorkUnit)
+	}
+	if strings.TrimSpace(handoff.Evidence.WorkflowName) == "" {
+		return "", fmt.Errorf("successor reverification handoff %s requires workflow_name", successorWorkUnit)
+	}
+	if len(handoff.Evidence.CommandsExecuted) == 0 {
+		return "", fmt.Errorf("successor reverification handoff %s requires commands_executed", successorWorkUnit)
+	}
+	for _, cmdLine := range handoff.Evidence.CommandsExecuted {
+		if strings.TrimSpace(cmdLine) == "" {
+			return "", fmt.Errorf("successor reverification handoff %s contains empty command entry", successorWorkUnit)
+		}
+	}
+	tr := handoff.Evidence.TestResults
+	if tr.Passed < 1 || tr.Failed != 0 || tr.Skipped != 0 ||
+		tr.RuntimeGlobalCoveragePercent < 80 || tr.RuntimeGlobalCoveragePercent > 100 ||
+		tr.SASTFindings != 0 || tr.SCAActionableFindings != 0 {
+		return "", fmt.Errorf("successor reverification handoff %s test_results fail verification floors (passed=%d failed=%d skipped=%d cov=%.2f sast=%d sca=%d)",
+			successorWorkUnit, tr.Passed, tr.Failed, tr.Skipped, tr.RuntimeGlobalCoveragePercent, tr.SASTFindings, tr.SCAActionableFindings)
+	}
+	if len(handoff.Evidence.Artifacts) == 0 {
+		return "", fmt.Errorf("successor reverification handoff %s requires non-empty artifacts", successorWorkUnit)
+	}
+	for _, art := range handoff.Evidence.Artifacts {
+		if strings.TrimSpace(art) == "" {
+			return "", fmt.Errorf("successor reverification handoff %s contains empty artifact reference", successorWorkUnit)
+		}
+	}
+	if !watchedTreeDigestPattern.MatchString(handoff.RuntimeTreeDigest) {
+		return "", fmt.Errorf("successor reverification handoff %s runtime_tree_digest must match sha256:<64-hex>", successorWorkUnit)
+	}
+
+	baseRoot := strings.TrimSuffix(entry.RuntimeRoot, "/**")
+	paths, err := normalizeChangedPaths([]string{baseRoot})
+	if err != nil || len(paths) != 1 || paths[0] != baseRoot ||
+		!strings.HasPrefix(baseRoot, "product-runtime/") || !strings.HasSuffix(entry.RuntimeRoot, "/**") {
+		return "", fmt.Errorf("invalid runtime claim root %q", entry.RuntimeRoot)
+	}
+	statusOut, err := exec.Command("git", "--literal-pathspecs", "-C", root, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", filepath.ToSlash(baseRoot)).Output() // #nosec G204,G702 -- no shell, fixed Git flags and normalized product-runtime path.
+	if err != nil {
+		return "", fmt.Errorf("check working tree status for runtime root %s: %w", baseRoot, err)
+	}
+	if len(statusOut) > 0 {
+		return "", fmt.Errorf("runtime root %s changed after validated head %s: uncommitted changes present", baseRoot, predecessorValidatedHead)
+	}
+	headOut, err := exec.Command("git", "-C", root, "rev-parse", "--verify", "HEAD").Output() // #nosec G204,G702 -- no shell, fixed Git command and repository root.
+	if err != nil {
+		return "", fmt.Errorf("resolve current Git HEAD: %w", err)
+	}
+	currentHead, err := validateFullCommitID(strings.TrimSpace(string(headOut)))
+	if err != nil {
+		return "", fmt.Errorf("current Git HEAD: %w", err)
+	}
+	headDigest, err := computeRuntimeRootTreeDigest(root, currentHead, filepath.ToSlash(baseRoot))
+	if err != nil {
+		return "", fmt.Errorf("compute current HEAD runtime tree digest for %s: %w", baseRoot, err)
+	}
+
+	switch handoff.AttestationState {
+	case "settled":
+		if handoff.Result != "VERIFIED" && handoff.Result != "ACCEPTED" {
+			return "", fmt.Errorf("settled successor reverification %s must have result VERIFIED or ACCEPTED", successorWorkUnit)
+		}
+		if handoff.PullRequest < 1 || handoff.Evidence.PushRun < 1 || handoff.Evidence.PullRequestRun < 1 {
+			return "", fmt.Errorf("settled successor reverification %s requires positive pull_request, push_run, and pull_request_run", successorWorkUnit)
+		}
+		if handoff.Evidence.PushRun == handoff.Evidence.PullRequestRun {
+			return "", fmt.Errorf("settled successor reverification %s cannot reuse identical push_run and pull_request_run", successorWorkUnit)
+		}
+		switch handoff.Evidence.TriggerEvent {
+		case "push", "pull_request", "workflow_dispatch":
+		default:
+			return "", fmt.Errorf("settled successor reverification %s has invalid trigger_event %q", successorWorkUnit, handoff.Evidence.TriggerEvent)
+		}
+		if handoff.Evidence.Conclusion != "success" {
+			return "", fmt.Errorf("settled successor reverification %s requires conclusion=success, got %q", successorWorkUnit, handoff.Evidence.Conclusion)
+		}
+		pushRunToken := fmt.Sprintf("%d", handoff.Evidence.PushRun)
+		prRunToken := fmt.Sprintf("%d", handoff.Evidence.PullRequestRun)
+		var sawPushArt, sawPRArt bool
+		for _, art := range handoff.Evidence.Artifacts {
+			if strings.Contains(art, pushRunToken) {
+				sawPushArt = true
+			}
+			if strings.Contains(art, prRunToken) {
+				sawPRArt = true
+			}
+		}
+		if !sawPushArt || !sawPRArt {
+			return "", fmt.Errorf("settled successor reverification %s artifacts must reference both push_run %d and pull_request_run %d", successorWorkUnit, handoff.Evidence.PushRun, handoff.Evidence.PullRequestRun)
+		}
+		attestedCommit, err := validateFullCommitID(handoff.AttestedCommit)
+		if err != nil || attestedCommit != handoff.AttestedCommit {
+			return "", fmt.Errorf("settled successor reverification %s has invalid attested_commit", successorWorkUnit)
+		}
+		if attestedCommit == predecessorValidatedHead {
+			return "", fmt.Errorf("settled successor reverification %s attested_commit must advance beyond predecessor head %s", successorWorkUnit, predecessorValidatedHead)
+		}
+		if err := ensureGitAncestor(root, predecessorValidatedHead, attestedCommit); err != nil {
+			return "", fmt.Errorf("settled successor reverification %s is not a descendant of predecessor head %s: %w", successorWorkUnit, predecessorValidatedHead, err)
+		}
+		if err := ensureGitAncestor(root, attestedCommit, currentHead); err != nil {
+			return "", fmt.Errorf("settled successor reverification %s attested_commit %s is not an ancestor of current HEAD %s (foreign branch/tree rejected): %w", successorWorkUnit, attestedCommit, currentHead, err)
+		}
+		attestedTree, err := validateFullCommitID(handoff.AttestedTreeSHA)
+		if err != nil || attestedTree != handoff.AttestedTreeSHA {
+			return "", fmt.Errorf("settled successor reverification %s has invalid attested_tree_sha", successorWorkUnit)
+		}
+		actualTree, err := resolveGitCommitTreeSHA(root, attestedCommit)
+		if err != nil {
+			return "", err
+		}
+		if attestedTree != actualTree {
+			return "", fmt.Errorf("settled successor reverification %s attested_tree_sha %s does not match commit %s tree %s", successorWorkUnit, attestedTree, attestedCommit, actualTree)
+		}
+		attestedDigest, err := computeRuntimeRootTreeDigest(root, attestedCommit, filepath.ToSlash(baseRoot))
+		if err != nil {
+			return "", fmt.Errorf("compute attested commit runtime tree digest for %s at %s: %w", baseRoot, attestedCommit, err)
+		}
+		if handoff.RuntimeTreeDigest != attestedDigest {
+			return "", fmt.Errorf("settled successor reverification %s runtime_tree_digest %s does not match attested commit %s tree digest %s", successorWorkUnit, handoff.RuntimeTreeDigest, attestedCommit, attestedDigest)
+		}
+		if headDigest != handoff.RuntimeTreeDigest {
+			return "", fmt.Errorf("runtime root %s changed after validated head %s (tree digest %s != recorded %s); fresh runtime evidence is required", baseRoot, attestedCommit, headDigest, handoff.RuntimeTreeDigest)
+		}
+		return attestedCommit, nil
+
+	case "in_flight":
+		if handoff.Result != "IN_FLIGHT" {
+			return "", fmt.Errorf("in-flight successor reverification %s must have result IN_FLIGHT", successorWorkUnit)
+		}
+		if handoff.AttestedCommit != "" || handoff.AttestedTreeSHA != "" ||
+			handoff.Evidence.PushRun != 0 || handoff.Evidence.PullRequestRun != 0 {
+			return "", fmt.Errorf("in-flight successor reverification %s must not borrow prior attested_commit, attested_tree_sha, or CI run IDs", successorWorkUnit)
+		}
+		if handoff.Evidence.TriggerEvent != "pull_request" || handoff.Evidence.Conclusion != "in_flight_local_verified" {
+			return "", fmt.Errorf("in-flight successor reverification %s requires trigger_event=pull_request and conclusion=in_flight_local_verified", successorWorkUnit)
+		}
+		if err := ensureGitAncestor(root, predecessorValidatedHead, currentHead); err != nil {
+			return "", fmt.Errorf("in-flight successor reverification %s predecessor head %s is not an ancestor of HEAD %s: %w", successorWorkUnit, predecessorValidatedHead, currentHead, err)
+		}
+		predecessorDigest, err := computeRuntimeRootTreeDigest(root, predecessorValidatedHead, filepath.ToSlash(baseRoot))
+		if err != nil {
+			return "", fmt.Errorf("compute predecessor runtime tree digest for %s at %s: %w", baseRoot, predecessorValidatedHead, err)
+		}
+		if handoff.RuntimeTreeDigest == predecessorDigest {
+			return "", fmt.Errorf("in-flight successor reverification %s runtime_tree_digest matches unchanged predecessor tree", successorWorkUnit)
+		}
+		if headDigest != handoff.RuntimeTreeDigest {
+			return "", fmt.Errorf("runtime root %s changed after validated head %s (in-flight tree digest %s != recorded %s); fresh runtime evidence is required", baseRoot, predecessorValidatedHead, headDigest, handoff.RuntimeTreeDigest)
+		}
+		return currentHead, nil
+
+	default:
+		return "", fmt.Errorf("successor reverification handoff %s has unsupported attestation_state %q", successorWorkUnit, handoff.AttestationState)
+	}
+}
+
+func resolveRuntimeSuccessorEvidence(root string, graph WorkGraph, entry ImplementationLedgerEntry, original WorkManifestV2, validatedHead string) (*resolvedRuntimeSuccessor, error) {
 	sidecar := filepath.ToSlash(filepath.Join(filepath.Dir(entry.ManifestPath), "RUNTIME-EVIDENCE-SUCCESSOR.json"))
 	if _, err := statRepoPath(root, filepath.FromSlash(sidecar)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", "", nil, nil
+			return nil, nil
 		}
-		return "", "", nil, fmt.Errorf("inspect successor sidecar: %w", err)
+		return nil, fmt.Errorf("inspect successor sidecar: %w", err)
 	}
 	var proof RuntimeSuccessorEvidence
 	if err := decodeStrict(root, sidecar, &proof); err != nil {
-		return "", "", nil, err
+		return nil, err
 	}
-	if proof.SchemaVersion != 1 || proof.PredecessorWorkUnit != entry.WorkUnit ||
+	if (proof.SchemaVersion != 1 && proof.SchemaVersion != 2) || proof.PredecessorWorkUnit != entry.WorkUnit ||
 		proof.SuccessorWorkUnit == "" || proof.SuccessorWorkUnit == entry.WorkUnit {
-		return "", "", nil, fmt.Errorf("invalid predecessor/successor for %s", sidecar)
+		return nil, fmt.Errorf("invalid predecessor/successor for %s", sidecar)
 	}
 	for _, p := range []string{proof.ManifestPath, proof.HandoffPath} {
 		norm, err := normalizeChangedPaths([]string{p})
 		if err != nil || len(norm) != 1 || norm[0] != p || !strings.HasPrefix(p, "work/lots/"+proof.SuccessorWorkUnit+"/") {
-			return "", "", nil, fmt.Errorf("invalid successor evidence path %q", p)
+			return nil, fmt.Errorf("invalid successor evidence path %q", p)
 		}
 	}
 	nodes := map[string]WorkNode{}
@@ -504,8 +832,8 @@ func resolveRuntimeSuccessorEvidence(root string, graph WorkGraph, entry Impleme
 		nodes[node.ID] = node
 	}
 	node, ok := nodes[proof.SuccessorWorkUnit]
-	if !ok || (node.Status != "VERIFIED" && node.Status != "ACCEPTED") {
-		return "", "", nil, fmt.Errorf("successor %s is not VERIFIED or ACCEPTED", proof.SuccessorWorkUnit)
+	if !ok {
+		return nil, fmt.Errorf("successor %s is absent from work graph", proof.SuccessorWorkUnit)
 	}
 	stack := append([]string(nil), node.DependsOn...)
 	visited := map[string]bool{}
@@ -524,25 +852,68 @@ func resolveRuntimeSuccessorEvidence(root string, graph WorkGraph, entry Impleme
 		visited[id] = true
 		dep, ok := nodes[id]
 		if !ok {
-			return "", "", nil, fmt.Errorf("unknown successor dependency %s", id)
+			return nil, fmt.Errorf("unknown successor dependency %s", id)
 		}
 		stack = append(stack, dep.DependsOn...)
 	}
 	if !found {
-		return "", "", nil, fmt.Errorf("successor lacks recorded runtime dependency")
+		return nil, fmt.Errorf("successor lacks recorded runtime dependency")
 	}
 	manifest, err := decodeWorkManifestV2(root, proof.ManifestPath)
 	if err != nil {
-		return "", "", nil, err
+		return nil, err
 	}
 	if manifest.ID != proof.SuccessorWorkUnit || manifest.Parent != original.Parent ||
 		!containsString(manifest.ProductRefs.Capabilities, entry.Capability) ||
 		!containsString(manifest.AllowedPaths, entry.RuntimeRoot) {
-		return "", "", nil, fmt.Errorf("successor capability, parent or runtime ownership mismatch")
+		return nil, fmt.Errorf("successor capability, parent or runtime ownership mismatch")
+	}
+
+	if proof.SchemaVersion == 2 {
+		if proof.EvidenceKind != "runtime-tree-reverification" || len(proof.AddedRuntimePaths) != 0 {
+			return nil, fmt.Errorf("schema_version=2 successor sidecar %s must use evidence_kind=runtime-tree-reverification with no added_runtime_paths", sidecar)
+		}
+		var handoff RuntimeReverificationHandoff
+		if err := decodeStrict(root, proof.HandoffPath, &handoff); err != nil {
+			return nil, err
+		}
+		switch handoff.AttestationState {
+		case "settled":
+			if node.Status != "VERIFIED" && node.Status != "ACCEPTED" {
+				return nil, fmt.Errorf("settled successor %s is not VERIFIED or ACCEPTED", proof.SuccessorWorkUnit)
+			}
+		case "in_flight":
+			switch node.Status {
+			case "IN_PROGRESS", "IMPLEMENTED", "TESTED", "REVIEWED":
+			default:
+				return nil, fmt.Errorf("in-flight successor %s must not have terminal/invalid graph status %q", proof.SuccessorWorkUnit, node.Status)
+			}
+		default:
+			return nil, fmt.Errorf("successor %s has unsupported attestation_state %q", proof.SuccessorWorkUnit, handoff.AttestationState)
+		}
+		head, err := validateRuntimeReverificationHandoff(root, entry, validatedHead, proof.SuccessorWorkUnit, handoff)
+		if err != nil {
+			return nil, err
+		}
+		return &resolvedRuntimeSuccessor{
+			workUnit:          proof.SuccessorWorkUnit,
+			validatedHead:     head,
+			attestedTreeSHA:   handoff.AttestedTreeSHA,
+			runtimeTreeDigest: handoff.RuntimeTreeDigest,
+			attestationState:  handoff.AttestationState,
+			reverification:    &handoff,
+		}, nil
+	}
+
+	if proof.EvidenceKind != "" {
+		return nil, fmt.Errorf("schema_version=1 successor sidecar %s must not set evidence_kind", sidecar)
+	}
+	if node.Status != "VERIFIED" && node.Status != "ACCEPTED" {
+		return nil, fmt.Errorf("successor %s is not VERIFIED or ACCEPTED", proof.SuccessorWorkUnit)
 	}
 	var handoff RuntimeSuccessorHandoff
 	if err := decodeStrict(root, proof.HandoffPath, &handoff); err != nil {
-		return "", "", nil, err
+		return nil, err
 	}
 	head, err := validateFullCommitID(handoff.FinalValidatedHead)
 	if err != nil || head != handoff.FinalValidatedHead || handoff.SchemaVersion != 1 ||
@@ -554,15 +925,20 @@ func resolveRuntimeSuccessorEvidence(root string, graph WorkGraph, entry Impleme
 		handoff.Evidence.PushP95MS <= 0 || handoff.Evidence.PushP95MS > handoff.Evidence.AbsoluteBudgetMS ||
 		handoff.Evidence.PullRequestP95MS <= 0 || handoff.Evidence.PullRequestP95MS > handoff.Evidence.AbsoluteBudgetMS ||
 		handoff.Evidence.SASTFindings != 0 || handoff.Evidence.SCAActionableFindings != 0 {
-		return "", "", nil, fmt.Errorf("successor handoff has insufficient verified run evidence")
+		return nil, fmt.Errorf("successor handoff has insufficient verified run evidence")
 	}
 	if err := ensureGitAncestor(root, validatedHead, head); err != nil {
-		return "", "", nil, fmt.Errorf("successor is not a descendant of original validation: %w", err)
+		return nil, fmt.Errorf("successor is not a descendant of original validation: %w", err)
 	}
 	if err := verifyOnlyRecordedRuntimeAdditions(root, validatedHead, head, entry.RuntimeRoot, proof.AddedRuntimePaths); err != nil {
-		return "", "", nil, err
+		return nil, err
 	}
-	return proof.SuccessorWorkUnit, head, &handoff, nil
+	return &resolvedRuntimeSuccessor{
+		workUnit:         proof.SuccessorWorkUnit,
+		validatedHead:    head,
+		attestationState: "settled",
+		legacy:           &handoff,
+	}, nil
 }
 
 // No changed/deleted original runtime file can be excused by this proof.

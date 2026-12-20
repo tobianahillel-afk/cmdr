@@ -17,9 +17,9 @@
     "phase_title": "Restructured permanent engineering governance and taxonomy on main"
   },
   "execution": {
-    "active_work_unit": "",
+    "active_work_unit": "E11-REMED-001A-ENG",
     "preferred_next_unit": "",
-    "selection_rule": "Post-audit conformance remediation complete across PR #241 (CAP-STD-003, 5f345069), PR #242 (CAP-STD-004, e995d3d0), PR #243 (ledger run-ID uniqueness and conformance matrix, ac791d30), PR #244 (CAP-STD-005 / E10-STD-005A-OUTPUT, 71185235f85d8550b0bd8f035ecff99f1fb544ef), and PR #245 (CAP-INV-002 / CAP-INV-004 bounded hardening, 733cf28051ff6ca431de778bf30b4755d6aab4bd); all 9 ledgered HANDOFF.json entries are settled to exact main SHAs with zero temporary runtime_tree_digest fields. Work graph holds 206 units (199 ACCEPTED, 6 DECOMPOSED, 1 IN_PROGRESS E10-SCALE-007, 0 READY, 0 PLANNED) and 9 ledgered VERIFIED_BOUNDED capabilities across 7 distinct runtime boundaries (498 specified). Under multi-dimensional-v1, top-scored next planned specification candidate is CAP-STD-015."
+    "selection_rule": "Post-PR-#260 independent audit remediation campaign E11-REMED-000 active (baseline main e359af88c269b289f36e5c6bfc1591c337aac79c). Functional certification is REOPENED pending sequential closure of E11-REMED-001A-ENG through E11-REMED-008A-CERT (64 audit finding families + 2 preflight permission-catalog findings NEW-01/NEW-02 + 15 historical reserves R-01..R-15). All 9 ledgered capabilities preserve immutable historical HANDOFF.json files with 8 settled schema_version=2 runtime-tree-reverification successors (E10-INV-002H..101G, E10-STD-003B..005B) plus legacy E9-PILOT-001C-PERF; 0 unsettled in-flight attestations. Work graph holds 223 units (207 ACCEPTED, 7 DECOMPOSED, 2 IN_PROGRESS [E10-SCALE-007, E11-REMED-001A-ENG], 7 PLANNED [E11-REMED-002A-SEC..008A-CERT], 0 prematurely accepted remediation lots). Under multi-dimensional-v1, next planned net-new capability wave remains deferred until E11-REMED-008A-CERT atomic recertification passes."
   },
   "reconciliation": {
     "required_on_resume": true,

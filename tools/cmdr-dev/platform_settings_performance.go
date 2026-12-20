@@ -61,7 +61,7 @@ func preparePlatformSettingsProbeContext(ctx context.Context, root string) (plat
 	return platformSettingsProbe{moduleRoot: tempDir, binaryPath: binaryPath}, cleanup, nil
 }
 
-func (probe platformSettingsProbe) run(iterations int) (pilotProjectionProbeObservation, error) {
+func (probe platformSettingsProbe) run(iterations int) (individualLatencyProbeObservation, error) {
 	return probe.runMode(context.Background(), iterations, "latency", 0)
 }
 
@@ -89,12 +89,12 @@ func (probe platformSettingsProbe) runResource(ctx context.Context, iterations, 
 	return result, nil
 }
 
-func (probe platformSettingsProbe) runMode(ctx context.Context, iterations int, mode string, memoryLimitMiB int) (pilotProjectionProbeObservation, error) {
+func (probe platformSettingsProbe) runMode(ctx context.Context, iterations int, mode string, memoryLimitMiB int) (individualLatencyProbeObservation, error) {
 	if iterations < 1 || iterations > 10_000_000 {
-		return pilotProjectionProbeObservation{}, fmt.Errorf("Platform Settings iterations must be within 1..10000000")
+		return individualLatencyProbeObservation{}, fmt.Errorf("Platform Settings iterations must be within 1..10000000")
 	}
 	if mode != "latency" && mode != "resource" {
-		return pilotProjectionProbeObservation{}, fmt.Errorf("unknown Platform Settings probe mode %q", mode)
+		return individualLatencyProbeObservation{}, fmt.Errorf("unknown Platform Settings probe mode %q", mode)
 	}
 	args := []string{"-iterations", strconv.Itoa(iterations), "-mode", mode}
 	if mode == "resource" {
@@ -102,9 +102,9 @@ func (probe platformSettingsProbe) runMode(ctx context.Context, iterations int, 
 	}
 	output, err := runPerformanceProcessContext(ctx, probe.moduleRoot, probe.binaryPath, args...)
 	if err != nil {
-		return pilotProjectionProbeObservation{}, err
+		return individualLatencyProbeObservation{}, err
 	}
-	var observation pilotProjectionProbeObservation
+	var observation individualLatencyProbeObservation
 	if err := json.Unmarshal([]byte(output), &observation); err != nil {
 		return observation, fmt.Errorf("decode Platform Settings secret-check probe: %w", err)
 	}
@@ -113,6 +113,9 @@ func (probe platformSettingsProbe) runMode(ctx context.Context, iterations int, 
 		observation.NSPerOperation <= 0 || math.IsNaN(observation.NSPerOperation) ||
 		math.IsInf(observation.NSPerOperation, 0) {
 		return observation, fmt.Errorf("invalid Platform Settings secret-check observation")
+	}
+	if mode == "latency" && len(observation.IndividualLatenciesNS) != iterations {
+		return observation, fmt.Errorf("Platform Settings latency probe must report %d individual operation latencies, got %d", iterations, len(observation.IndividualLatenciesNS))
 	}
 	return observation, nil
 }
@@ -187,11 +190,26 @@ func main() {
 	runtime.ReadMemStats(&before)
 	peak := before.HeapAlloc
 
+	var individualLatencies []int64
+	if *mode == "latency" {
+		individualLatencies = make([]int64, *iterations)
+	}
 	started := time.Now()
 	for i := 0; i < *iterations; i++ {
+		var opStart time.Time
+		if *mode == "latency" {
+			opStart = time.Now()
+		}
 		res, err := svc.ResolveSecretReferenceForConsumer(ctx, req)
 		if err != nil || !res.Authorized {
 			fatal("secret-check iteration failed")
+		}
+		if *mode == "latency" {
+			d := time.Since(opStart).Nanoseconds()
+			if d <= 0 {
+				d = 1
+			}
+			individualLatencies[i] = d
 		}
 		secretCheckSink = res
 		if *mode == "resource" && i%64 == 0 {
@@ -219,6 +237,9 @@ func main() {
 		"ns_per_operation":       float64(elapsed.Nanoseconds()) / float64(*iterations),
 		"peak_heap_bytes":        peak,
 		"total_allocation_bytes": after.TotalAlloc - before.TotalAlloc,
+	}
+	if len(individualLatencies) > 0 {
+		result["individual_latencies_ns"] = individualLatencies
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fatal(err.Error())

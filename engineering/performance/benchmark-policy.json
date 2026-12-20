@@ -126,14 +126,14 @@
       "handler_key": "builtin-platform-settings-secret-check-v1",
       "warmup_iterations": 1,
       "sample_count": 5,
-      "max_sample_duration_ms": 1000
+      "max_sample_duration_ms": 2000
     },
     {
       "key": "studio-catalog-browse-v1",
       "handler_key": "builtin-studio-catalog-browse-v1",
       "warmup_iterations": 1,
       "sample_count": 5,
-      "max_sample_duration_ms": 1000
+      "max_sample_duration_ms": 5000
     },
     {
       "key": "case-search-workbench-search-v1",

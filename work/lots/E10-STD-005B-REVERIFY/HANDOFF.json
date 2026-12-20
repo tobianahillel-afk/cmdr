@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "handoff_kind": "runtime-tree-reverification",
+  "work_unit": "E10-STD-005B-REVERIFY",
+  "predecessor_work_unit": "E10-STD-005A-OUTPUT",
+  "runtime_boundary": "studio-catalog-runtime",
+  "runtime_root": "product-runtime/studio-catalog/**",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "ad1aa422a195f3cd5c3e735f0c642750b11e1082",
+  "attested_tree_sha": "c735c63e3471c3645af2bb18b3b004d1c2ee6d03",
+  "runtime_tree_digest": "sha256:d9061f96a453a446535fe8ff5704657ff138d95c4859e78013efe408459d1638",
+  "pull_request": 259,
+  "evidence": {
+    "workflow_name": "engineering-kernel-full",
+    "push_run": 50531126732,
+    "pull_request_run": 50528270902,
+    "trigger_event": "push",
+    "conclusion": "success",
+    "commands_executed": [
+      "go -C product-runtime/studio-catalog test -count=1 ./...",
+      "go -C product-runtime/studio-catalog vet ./...",
+      "go -C tools/cmdr-dev run . mainline-health-gate --root ../.."
+    ],
+    "test_results": {
+      "passed": 245,
+      "failed": 0,
+      "skipped": 0,
+      "runtime_global_coverage_percent": 92.15,
+      "sast_findings": 0,
+      "sca_actionable_findings": 0
+    },
+    "artifacts": [
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50531126732",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50528270902"
+    ]
+  },
+  "invariants": [
+    "historical E10-STD-005A-OUTPUT/HANDOFF.json preserved untouched from pre-mutation baseline",
+    "attested_commit ad1aa422a195f3cd5c3e735f0c642750b11e1082 is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha c735c63e3471c3645af2bb18b3b004d1c2ee6d03 matches git rev-parse ad1aa422a195f3cd5c3e735f0c642750b11e1082^{tree}",
+    "runtime_tree_digest sha256:d9061f96a453a446535fe8ff5704657ff138d95c4859e78013efe408459d1638 matches both attested_commit and HEAD for product-runtime/studio-catalog"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}

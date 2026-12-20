@@ -1,0 +1,118 @@
+{
+  "schema_version": 2,
+  "id": "E10-INV-004F-REVERIFY",
+  "title": "Immutable runtime-tree reverification for CAP-INV-004 (event-inspection-runtime) at PR #256",
+  "type": "task",
+  "parent": "E10-INV-004",
+  "goal": "Record an immutable schema_version=2 successor attestation binding product-runtime/event-inspection at merged commit 1d3fe840dd3b (PR #256) to exact commit SHA, tree SHA, runtime tree digest, and real GitHub Actions CI runs without mutating historical E10-INV-004E/HANDOFF.json.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-INV-004"
+    ],
+    "requirements": [
+      "REQ-PROD-002",
+      "REQ-PROD-005",
+      "REQ-PROD-008",
+      "REQ-PROD-014",
+      "REQ-PROD-045"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.shared-capabilities.telemetry-event.read"
+    ],
+    "open_decisions": [
+      "OPEN-013",
+      "OPEN-014"
+    ],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/audit-event-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/correlation-identifiers.md",
+      "cmdr-product-spec/17-implementation-contracts/search-query-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/telemetry-event.md",
+      "cmdr-product-spec/05-domain-model/objects/parser.md",
+      "cmdr-product-spec/05-domain-model/objects/data-source.md",
+      "cmdr-product-spec/05-domain-model/objects/entity.md",
+      "cmdr-product-spec/05-domain-model/objects/query.md"
+    ]
+  },
+  "depends_on": [
+    "E10-INV-004E"
+  ],
+  "allowed_paths": [
+    "product-runtime/event-inspection/**",
+    "work/lots/E10-INV-004F-REVERIFY/**",
+    "work/lots/E10-INV-004E/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-INV-004E/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-INV-004E/HANDOFF.json",
+    "Merged PR #256 commit 1d3fe840dd3b3efc39fbeb872d56da581cd022d5 and CI runs 50119154157/50113598879"
+  ],
+  "outputs": [
+    "work/lots/E10-INV-004F-REVERIFY/HANDOFF.json bound to exact commit, tree SHA, runtime tree digest, and CI runs",
+    "work/lots/E10-INV-004E/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-INV-004E/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-INV-004E is ACCEPTED and PR #256 is merged on main"
+  ],
+  "definition_of_done": [
+    "E10-INV-004F-REVERIFY/HANDOFF.json settled against exact merged commit 1d3fe840dd3b3efc39fbeb872d56da581cd022d5",
+    "implementation-ledger-audit --require-settled returns PASS"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

@@ -180,7 +180,7 @@ func runDeepPerformanceAuditWithGroup(root, stage, changesFile, requestedTarget 
 			return summary, err
 		}
 	}
-	summary.RiskSensitiveChange = deepPerformanceSensitiveChange(changed, policy)
+	summary.RiskSensitiveChange = deepPerformanceSensitiveChangeWithArchitecture(changed, policy, registry, architecture)
 
 	if stage == "pr" {
 		if len(policy.Targets) == 0 && summary.RuntimeBoundaries == 0 {
@@ -340,8 +340,22 @@ func validateDeepPerformancePolicy(policy DeepPerformancePolicy, registry Perfor
 			return fmt.Errorf("deep performance target %s requires rationale", target.ID)
 		}
 		deepByPerformanceTarget[target.PerformanceTargetID]++
-		if performanceTarget.ScopeKind == "product-runtime" && !runtimeBoundaries[performanceTarget.BoundaryID] {
-			return fmt.Errorf("deep performance target %s references performance target outside current runtime boundaries", target.ID)
+		if performanceTarget.ScopeKind == "product-runtime" {
+			if !runtimeBoundaries[performanceTarget.BoundaryID] {
+				return fmt.Errorf("deep performance target %s references performance target outside current runtime boundaries", target.ID)
+			}
+			for _, depRoot := range transitiveRuntimeDependencyRoots(performanceTarget.BoundaryID, architecture) {
+				matchedDep := false
+				for _, pat := range target.TriggerPaths {
+					if patternCovers(pat, depRoot) {
+						matchedDep = true
+						break
+					}
+				}
+				if !matchedDep {
+					return fmt.Errorf("deep performance target %s for %s must include transitive runtime dependency trigger root %s (ENG-08)", target.ID, performanceTarget.BoundaryID, depRoot)
+				}
+			}
 		}
 	}
 
@@ -401,6 +415,14 @@ func selectDeepPerformanceTargetGroup(selected []DeepPerformanceTarget, maxTarge
 }
 
 func deepPerformanceSensitiveChange(changed []string, policy DeepPerformancePolicy) bool {
+	return deepPerformanceSensitiveChangeWithArchitecture(changed, policy, PerformanceRegistry{}, ArchitectureRegistry{})
+}
+
+func deepPerformanceSensitiveChangeWithArchitecture(changed []string, policy DeepPerformancePolicy, registry PerformanceRegistry, architecture ArchitectureRegistry) bool {
+	perfTargetByID := make(map[string]PerformanceTarget, len(registry.Targets))
+	for _, pt := range registry.Targets {
+		perfTargetByID[pt.ID] = pt
+	}
 	for _, path := range changed {
 		for _, pattern := range policy.ControlPlanePaths {
 			if triggerPatternMatches(pattern, path) {
@@ -411,6 +433,13 @@ func deepPerformanceSensitiveChange(changed []string, policy DeepPerformancePoli
 			for _, pattern := range target.TriggerPaths {
 				if triggerPatternMatches(pattern, path) {
 					return true
+				}
+			}
+			if pt, ok := perfTargetByID[target.PerformanceTargetID]; ok && pt.ScopeKind == "product-runtime" {
+				for _, depRoot := range transitiveRuntimeDependencyRoots(pt.BoundaryID, architecture) {
+					if triggerPatternMatches(depRoot, path) {
+						return true
+					}
 				}
 			}
 		}
@@ -688,7 +717,7 @@ func runDeepPerformanceHandler(ctx context.Context, root string, target DeepPerf
 			return DeepPerformanceObservation{}, err
 		}
 		defer cleanup()
-		observation, err := probe.runResource(ctx, target.Iterations, target.MemoryLimitMiB)
+		observation, err := probe.runResourceConcurrent(ctx, target.Iterations, target.MemoryLimitMiB, target.Concurrency)
 		if err != nil {
 			return DeepPerformanceObservation{}, err
 		}

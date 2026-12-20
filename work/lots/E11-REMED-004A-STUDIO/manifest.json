@@ -1,0 +1,108 @@
+{
+  "schema_version": 2,
+  "id": "E11-REMED-004A-STUDIO",
+  "title": "Lot 4 \u2014 Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
+  "type": "task",
+  "parent": "E11-REMED-000",
+  "goal": "Execute Lot 4 \u2014 Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13) with real root-cause fixes, regression tests, and independent L2 verification without inflating acceptance counters prematurely.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-001",
+      "CAP-STD-002",
+      "CAP-STD-003",
+      "CAP-STD-004",
+      "CAP-STD-005",
+      "CAP-STD-007",
+      "CAP-STD-008",
+      "CAP-STD-009",
+      "CAP-STD-015",
+      "CAP-STD-016",
+      "CAP-SET-009"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-006",
+      "REQ-PROD-008",
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E11-REMED-003A-PERSIST"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "product-runtime/platform-settings/**",
+    "work/lots/E11-REMED-004A-STUDIO/**",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Canonical Product Spec",
+    "Post-PR-#260 remediation register"
+  ],
+  "outputs": [
+    "Verified code and regression tests for E11-REMED-004A-STUDIO"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "No --admin merge bypass"
+  ],
+  "security_properties": [
+    "Fail-closed enforcement with positive and adversarial negative tests"
+  ],
+  "acceptance_tests": [
+    "Full Go/Node test suites pass without cache",
+    "engineering-kernel and engineering-kernel-full pass on PR and post-merge main"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "governed by registered performance targets",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "controlled within lot scope",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert lot PR commit cleanly",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "Upstream dependencies satisfied: E11-REMED-003A-PERSIST"
+  ],
+  "definition_of_done": [
+    "All assigned findings for E11-REMED-004A-STUDIO fixed, tested, L2-reviewed, and merged on main"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

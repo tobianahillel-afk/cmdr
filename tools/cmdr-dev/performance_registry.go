@@ -98,11 +98,12 @@ var knownPerformanceMetricUnits = map[string][]string{
 }
 
 var knownPerformanceAggregations = map[string]bool{
-	"median": true,
-	"p95":    true,
-	"p99":    true,
-	"max":    true,
-	"mean":   true,
+	"median":         true,
+	"p95":            true,
+	"batch-mean-p95": true,
+	"p99":            true,
+	"max":            true,
+	"mean":           true,
 }
 
 var knownPerformanceComparators = map[string]bool{
@@ -326,6 +327,20 @@ func validatePerformanceRegistry(policy PerformancePolicy, registry PerformanceR
 				return summary, fmt.Errorf("performance target %s duplicates trigger %s", target.ID, trigger)
 			}
 			seenTriggers[trigger] = true
+		}
+		if target.ScopeKind == "product-runtime" {
+			for _, depRoot := range transitiveRuntimeDependencyRoots(target.BoundaryID, architecture) {
+				covered := false
+				for _, trigger := range target.TriggerPaths {
+					if patternCovers(trigger, depRoot) {
+						covered = true
+						break
+					}
+				}
+				if !covered {
+					return summary, fmt.Errorf("performance target %s trigger_paths missing transitive runtime dependency root %s (ENG-08)", target.ID, depRoot)
+				}
+			}
 		}
 		if len(target.Metrics) == 0 {
 			return summary, fmt.Errorf("performance target %s requires metrics", target.ID)

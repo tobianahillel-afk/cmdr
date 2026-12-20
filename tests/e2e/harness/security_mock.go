@@ -61,13 +61,16 @@ func SetupMockSecurityRepo(t *testing.T, syncSourceCommit bool) string {
 		}
 	}
 
-	// Create event-search-frontend runtime boundary directory and stub file
+	// Create event-search-frontend runtime boundary directory with the canonical covered .mjs modules
+	// so ENG-04 node coverage completeness validation passes on the mock repository.
 	frontendDir := filepath.Join(mockRoot, "product-runtime", "event-search-frontend")
 	if err := os.MkdirAll(frontendDir, 0755); err != nil {
 		t.Fatalf("failed to create event-search-frontend dir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(frontendDir, "stub.js"), []byte("// stub\n"), 0644); err != nil {
-		t.Fatalf("failed to write stub.js in %s: %v", frontendDir, err)
+	for _, moduleFile := range []string{"state.mjs", "shell.mjs", "results.mjs", "integration.mjs", "inspection.mjs", "inspection-http.mjs"} {
+		if err := os.WriteFile(filepath.Join(frontendDir, moduleFile), []byte("// stub\n"), 0644); err != nil {
+			t.Fatalf("failed to write %s in %s: %v", moduleFile, frontendDir, err)
+		}
 	}
 
 	// Initialize an isolated git repository so currentRepositoryCommit(mockRoot) never escapes to parent .git
