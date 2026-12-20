@@ -221,7 +221,11 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 		t.Fatalf("stale lock recovery failed: %v", err)
 	}
 	heldPath := filepath.Join(tmp, "held-es.json")
-	_ = os.WriteFile(heldPath+".lock", []byte(`{"pid":1}`), 0o600)
+	holdHeld, err := acquireEventSearchFileLock(ctx, heldPath)
+	if err != nil {
+		t.Fatalf("acquire held-es lock: %v", err)
+	}
+	defer holdHeld()
 	atomic.StoreInt64(&esFileLockTimeoutOverride, int64(25*time.Millisecond))
 	t.Cleanup(func() { atomic.StoreInt64(&esFileLockTimeoutOverride, 0) })
 	if _, err := acquireEventSearchFileLock(ctx, heldPath); !errors.Is(err, ErrStoreLockTimeout) {
@@ -230,10 +234,6 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 	if _, err := acquireEventSearchFileLock(nil, heldPath); !errors.Is(err, ErrStoreLockTimeout) {
 		t.Fatalf("expected ErrStoreLockTimeout with nil ctx, got %v", err)
 	}
-	atomic.StoreInt64(&esStaleFileLockTTLOverride, int64(20*time.Millisecond))
-	t.Cleanup(func() { atomic.StoreInt64(&esStaleFileLockTTLOverride, 0) })
-	_ = effectiveESStaleLockTTL()
-	atomic.StoreInt64(&esStaleFileLockTTLOverride, int64(10*time.Second))
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := acquireEventSearchFileLock(canceledCtx, heldPath); !errors.Is(err, context.Canceled) {
@@ -255,6 +255,7 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 	if _, err := NewFileQueryExecutionStore(heldPath); err == nil {
 		t.Fatal("expected lock timeout on NewFileQueryExecutionStore")
 	}
+	holdHeld()
 	hJob, err := acquireEventSearchFileLock(ctx, jobPath)
 	if err != nil {
 		t.Fatalf("hJob: %v", err)
@@ -306,20 +307,6 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 
 	// Lot 3 P1-2 regression: verified unlock ownership & stale .reclaim contention mutual exclusion.
 	racePath := filepath.Join(tmp, "es-race.json")
-	u1, err := acquireEventSearchFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u1: %v", err)
-	}
-	_ = os.Remove(racePath + ".lock")
-	u2, err := acquireEventSearchFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u2: %v", err)
-	}
-	u1()
-	if _, statErr := os.Lstat(racePath + ".lock"); statErr != nil {
-		t.Fatalf("P1-2: stale holder deleted active event-search lock: %v", statErr)
-	}
-	u2()
 	_ = os.WriteFile(racePath+".lock", []byte(`{"pid":99999,"token":"dead"}`), 0o600)
 	_ = os.WriteFile(racePath+".lock.reclaim", []byte("stale"), 0o600)
 	staleTime := time.Now().Add(-2 * time.Minute)
@@ -351,4 +338,87 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 		}()
 	}
 	rWG.Wait()
+}
+
+func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "codex-p1-live-ttl.json")
+	lockPath := storePath + ".lock"
+	atomic.StoreInt64(&esStaleFileLockTTLOverride, int64(15*time.Millisecond))
+	atomic.StoreInt64(&esFileLockTimeoutOverride, int64(45*time.Millisecond))
+	t.Cleanup(func() {
+		atomic.StoreInt64(&esStaleFileLockTTLOverride, 0)
+		atomic.StoreInt64(&esFileLockTimeoutOverride, 0)
+	})
+
+	// Kernel-enforced lock: live holder is NEVER evicted even when ModTime is backdated far past any TTL!
+	uLive, err := acquireEventSearchFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire live lock: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockPath, old, old)
+
+	if _, err := acquireEventSearchFileLock(context.Background(), storePath); !errors.Is(err, ErrStoreLockTimeout) {
+		uLive()
+		t.Fatalf("Codex P1: live kernel lock exceeding TTL admitted a second writer: %v", err)
+	}
+	uLive()
+
+	// After live holder releases, acquisition succeeds immediately even though the lockfile anchor remains on disk.
+	uNext, err := acquireEventSearchFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("expected acquisition after live unlock, got %v", err)
+	}
+	uNext()
+
+	// Directory at lockPath is rejected fail-closed.
+	dirStore := filepath.Join(t.TempDir(), "dir-lock-store.json")
+	if err := os.Mkdir(dirStore+".lock", 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
+	if _, err := acquireEventSearchFileLock(context.Background(), dirStore); err == nil {
+		t.Fatal("expected error when lockPath is a directory")
+	}
+
+	// Context cancellation mid-wait while lock is held returns context.DeadlineExceeded cleanly.
+	atomic.StoreInt64(&esFileLockTimeoutOverride, int64(2*time.Second))
+	uHold2, err := acquireEventSearchFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire hold2: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer waitCancel()
+	if _, err := acquireEventSearchFileLock(waitCtx, storePath); !errors.Is(err, context.DeadlineExceeded) {
+		uHold2()
+		t.Fatalf("expected context.DeadlineExceeded while waiting on held lock, got %v", err)
+	}
+	uHold2()
+
+	// Parent path blocked by a regular file fails closed on os.MkdirAll.
+	blocker := filepath.Join(t.TempDir(), "file-blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	if _, err := acquireEventSearchFileLock(context.Background(), filepath.Join(blocker, "nested.json")); err == nil {
+		t.Fatal("expected error when lock parent path is a regular file")
+	}
+
+	// tryLockFileHandle on closed file returns an OS error.
+	closedF, err := os.CreateTemp(t.TempDir(), "closed-*")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	_ = closedF.Close()
+	if locked, err := tryLockFileHandle(closedF); locked || err == nil {
+		t.Fatalf("expected error locking closed file handle, got locked=%v err=%v", locked, err)
+	}
+
+	// writeSnapshotAtomic fails closed when target is a directory or parent is blocked by a regular file.
+	if err := (&FileSearchJobStore{path: t.TempDir()}).writeSnapshotAtomic(nil); err == nil {
+		t.Fatal("expected error writing search job snapshot onto directory")
+	}
+	if err := (&FileSearchJobStore{path: filepath.Join(blocker, "jobs.json")}).writeSnapshotAtomic(nil); err == nil {
+		t.Fatal("expected error writing search job snapshot under file parent")
+	}
 }

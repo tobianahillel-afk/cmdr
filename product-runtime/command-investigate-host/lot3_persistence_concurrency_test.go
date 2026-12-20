@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -181,7 +182,7 @@ func TestLot3HostCaseBridgeMultiInstanceConcurrency(t *testing.T) {
 
 	if fi, err := os.Stat(bridgePath); err != nil {
 		t.Fatalf("stat bridge: %v", err)
-	} else if fi.Mode().Perm()&0o077 != 0 {
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("expected 0o600 permissions, got %o", fi.Mode().Perm())
 	}
 }
@@ -302,27 +303,21 @@ func TestLot3HostStaleLockRecoveryAndTimeout(t *testing.T) {
 		t.Fatalf("P1-1: rotating locally revoked token must fail, got %v", err)
 	}
 
-	// Lot 3 P1-2 regression: verified unlock ownership & concurrent stale-lock reclaim mutual exclusion.
+	// Lot 3 P1-2 regression: nil-ctx timeout + multi-contender kernel lock mutual exclusion.
 	lockRacePath := filepath.Join(t.TempDir(), "race-host.json")
 	u1, err := acquireHostFileLock(context.Background(), lockRacePath)
 	if err != nil {
 		t.Fatalf("u1: %v", err)
 	}
 	if _, err := acquireHostFileLock(nil, lockRacePath); !errors.Is(err, ErrHostStoreLockTimeout) { //nolint:staticcheck // intentional nil-context check
+		u1()
 		t.Fatalf("expected ErrHostStoreLockTimeout with nil ctx, got %v", err)
 	}
-	// Simulate stalled holder whose lockfile was replaced by another holder.
-	_ = os.Remove(lockRacePath + ".lock")
-	u2, err := acquireHostFileLock(context.Background(), lockRacePath)
-	if err != nil {
-		t.Fatalf("u2: %v", err)
-	}
-	u1() // MUST NOT delete u2's live lock!
+	u1()
 	if _, statErr := os.Lstat(lockRacePath + ".lock"); statErr != nil {
-		t.Fatalf("P1-2: stale holder unlock deleted active holder lockfile: %v", statErr)
+		t.Fatalf("kernel lock anchor expected: %v", statErr)
 	}
-	u2()
-	// Stale lock + stale .reclaim recovery under 8 concurrent contenders.
+	// Pre-existing dead lockfile under 8 concurrent contenders.
 	_ = os.WriteFile(lockRacePath+".lock", []byte(`{"pid":99999,"token":"dead"}`), 0o600)
 	_ = os.WriteFile(lockRacePath+".lock.reclaim", []byte("stale"), 0o600)
 	oldTime := time.Now().Add(-2 * time.Minute)
@@ -408,5 +403,80 @@ func TestLot3HostStaleLockRecoveryAndTimeout(t *testing.T) {
 	retNil := NewCommandInvestigateReturnAuthorizer("alice", "tenant-a", "prod", nil, nil, nil, nil)
 	if retNil.canReadWorkQueue(context.Background(), "tenant-a", "prod") {
 		t.Fatal("expected false for nil auth")
+	}
+}
+
+func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "codex-p1-live-ttl.json")
+	lockPath := storePath + ".lock"
+	atomic.StoreInt64(&hostStaleFileLockTTLOverride, int64(15*time.Millisecond))
+	atomic.StoreInt64(&hostFileLockTimeoutOverride, int64(45*time.Millisecond))
+	t.Cleanup(func() {
+		atomic.StoreInt64(&hostStaleFileLockTTLOverride, 0)
+		atomic.StoreInt64(&hostFileLockTimeoutOverride, 0)
+	})
+
+	// Kernel-enforced lock: live holder is NEVER evicted even when ModTime is backdated far past any TTL!
+	uLive, err := acquireHostFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire live lock: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockPath, old, old)
+
+	if _, err := acquireHostFileLock(context.Background(), storePath); !errors.Is(err, ErrHostStoreLockTimeout) {
+		uLive()
+		t.Fatalf("Codex P1: live kernel lock exceeding TTL admitted a second writer: %v", err)
+	}
+	uLive()
+
+	// After live holder releases, acquisition succeeds immediately even though the lockfile anchor remains on disk.
+	uNext, err := acquireHostFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("expected acquisition after live unlock, got %v", err)
+	}
+	uNext()
+
+	// Directory at lockPath is rejected fail-closed.
+	dirStore := filepath.Join(t.TempDir(), "dir-lock-store.json")
+	if err := os.Mkdir(dirStore+".lock", 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
+	if _, err := acquireHostFileLock(context.Background(), dirStore); err == nil {
+		t.Fatal("expected error when lockPath is a directory")
+	}
+
+	// Context cancellation mid-wait while lock is held returns context.Canceled cleanly.
+	atomic.StoreInt64(&hostFileLockTimeoutOverride, int64(2*time.Second))
+	uHold2, err := acquireHostFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire hold2: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer waitCancel()
+	if _, err := acquireHostFileLock(waitCtx, storePath); !errors.Is(err, context.DeadlineExceeded) {
+		uHold2()
+		t.Fatalf("expected context.DeadlineExceeded while waiting on held lock, got %v", err)
+	}
+	uHold2()
+
+	// Parent path blocked by a regular file fails closed on os.MkdirAll.
+	blocker := filepath.Join(t.TempDir(), "file-blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	if _, err := acquireHostFileLock(context.Background(), filepath.Join(blocker, "nested.json")); err == nil {
+		t.Fatal("expected error when lock parent path is a regular file")
+	}
+
+	// tryLockFileHandle on closed file returns an OS error.
+	closedF, err := os.CreateTemp(t.TempDir(), "closed-*")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	_ = closedF.Close()
+	if locked, err := tryLockFileHandle(closedF); locked || err == nil {
+		t.Fatalf("expected error locking closed file handle, got locked=%v err=%v", locked, err)
 	}
 }

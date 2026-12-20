@@ -2,29 +2,25 @@ package huntmanagement
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultHuntFileLockTimeout  = 10 * time.Second
-	defaultHuntStaleFileLockTTL = 30 * time.Second
-	maxHuntFileLockBackoff      = 10 * time.Millisecond
+	defaultHuntFileLockTimeout = 10 * time.Second
+	maxHuntFileLockBackoff     = 10 * time.Millisecond
 )
 
 var (
 	ErrHuntStoreLockTimeout = errors.New("hunt-management: store lock timeout")
 
 	huntFileLockTimeoutOverride  int64
-	huntStaleFileLockTTLOverride int64
+	huntStaleFileLockTTLOverride int64 // retained for API compatibility; kernel locks never evict live holders
 )
 
 func effectiveHuntLockTimeout() time.Duration {
@@ -32,13 +28,6 @@ func effectiveHuntLockTimeout() time.Duration {
 		return time.Duration(v)
 	}
 	return defaultHuntFileLockTimeout
-}
-
-func effectiveHuntStaleLockTTL() time.Duration {
-	if v := atomic.LoadInt64(&huntStaleFileLockTTLOverride); v > 0 {
-		return time.Duration(v)
-	}
-	return defaultHuntStaleFileLockTTL
 }
 
 func acquireHuntFileLock(ctx context.Context, storePath string) (func(), error) {
@@ -51,40 +40,44 @@ func acquireHuntFileLock(ctx context.Context, storePath string) (func(), error) 
 	}
 	dir := filepath.Dir(cleanPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: create lock dir: %v", ErrHuntStoreInvalid, err)
 	}
 	lockPath := cleanPath + ".lock"
 	deadline := time.Now().Add(effectiveHuntLockTimeout())
-	staleTTL := effectiveHuntStaleLockTTL()
 	backoff := time.Millisecond
 
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// #nosec G304 -- lockfile path derived strictly from validated absolute local store path
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			var tokBuf [16]byte
-			_, _ = rand.Read(tokBuf[:])
-			token := hex.EncodeToString(tokBuf[:])
-			_, _ = fmt.Fprintf(f, "{\"pid\":%d,\"token\":%q,\"created_at\":%q}\n", os.Getpid(), token, time.Now().UTC().Format(time.RFC3339Nano))
-			_ = f.Sync()
-			ownedInfo, _ := f.Stat()
-			_ = f.Close()
-			released := uint32(0)
-			return func() {
-				if atomic.CompareAndSwapUint32(&released, 0, 1) {
-					releaseOwnedLockfile(lockPath, token, ownedInfo)
-				}
-			}, nil
+		if info, statErr := os.Lstat(lockPath); statErr == nil && !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: lock path is not a regular file", ErrHuntStoreInvalid)
 		}
-		if !errors.Is(err, os.ErrExist) {
+		// #nosec G304 -- lockfile path derived strictly from validated local durable store path
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
 			return nil, err
 		}
-		if tryReclaimStaleLockfile(lockPath, staleTTL) {
+		locked, lockErr := tryLockFileHandle(f)
+		if lockErr != nil {
+			_ = f.Close()
+			return nil, lockErr
+		}
+		if locked {
+			curInfo, sErr := os.Lstat(lockPath)
+			fdInfo, fErr := f.Stat()
+			if sErr == nil && fErr == nil && curInfo.Mode().IsRegular() && os.SameFile(curInfo, fdInfo) {
+				released := uint32(0)
+				return func() {
+					if atomic.CompareAndSwapUint32(&released, 0, 1) {
+						unlockFileHandle(f)
+					}
+				}, nil
+			}
+			unlockFileHandle(f)
 			continue
 		}
+		_ = f.Close()
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("%w: %s", ErrHuntStoreLockTimeout, filepath.Base(cleanPath))
 		}
@@ -121,43 +114,4 @@ func syncHuntDir(dir string) error {
 		return syncErr
 	}
 	return closeErr
-}
-
-func releaseOwnedLockfile(lockPath, token string, ownedInfo os.FileInfo) {
-	curInfo, err := os.Lstat(lockPath)
-	if err != nil || !curInfo.Mode().IsRegular() {
-		return
-	}
-	if ownedInfo != nil && !os.SameFile(ownedInfo, curInfo) {
-		return
-	}
-	// #nosec G304 -- lockfile path derived strictly from validated local durable store path
-	raw, err := os.ReadFile(lockPath)
-	if err != nil || !strings.Contains(string(raw), fmt.Sprintf("\"token\":%q", token)) {
-		return
-	}
-	_ = os.Remove(lockPath)
-}
-
-func tryReclaimStaleLockfile(lockPath string, staleTTL time.Duration) bool {
-	info, err := os.Lstat(lockPath)
-	if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) <= staleTTL {
-		return false
-	}
-	reclaimPath := lockPath + ".reclaim"
-	// #nosec G304 -- reclaim guard path derived strictly from validated local durable store lockfile path
-	rf, err := os.OpenFile(reclaimPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		if rInfo, sErr := os.Lstat(reclaimPath); sErr == nil && rInfo.Mode().IsRegular() && time.Since(rInfo.ModTime()) > staleTTL {
-			_ = os.Remove(reclaimPath)
-		}
-		return false
-	}
-	_ = rf.Close()
-	defer func() { _ = os.Remove(reclaimPath) }()
-	recheck, err := os.Lstat(lockPath)
-	if err != nil || !recheck.Mode().IsRegular() || time.Since(recheck.ModTime()) <= staleTTL {
-		return false
-	}
-	return os.Remove(lockPath) == nil
 }

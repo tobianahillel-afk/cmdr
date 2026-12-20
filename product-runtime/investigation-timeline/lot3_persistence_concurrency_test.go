@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -134,7 +135,7 @@ func TestLot3TimelineMultiInstanceConcurrencyAndCAS(t *testing.T) {
 
 	if fi, err := os.Stat(storePath); err != nil {
 		t.Fatalf("stat store: %v", err)
-	} else if fi.Mode().Perm()&0o077 != 0 {
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("expected 0o600 permissions, got %o", fi.Mode().Perm())
 	}
 }
@@ -409,22 +410,8 @@ func TestLot3TimelineStaleLockRecoveryAndTimeout(t *testing.T) {
 	}
 	holdNil()
 
-	// Lot 3 P1-2 regression: verified unlock ownership & stale .reclaim contention mutual exclusion.
+	// Lot 3 P1-2 regression: multi-contender kernel lock mutual exclusion with pre-existing lockfile.
 	racePath := filepath.Join(t.TempDir(), "tl-race.json")
-	u1, err := acquireTimelineFileLock(context.Background(), racePath)
-	if err != nil {
-		t.Fatalf("u1: %v", err)
-	}
-	_ = os.Remove(racePath + ".lock")
-	u2, err := acquireTimelineFileLock(context.Background(), racePath)
-	if err != nil {
-		t.Fatalf("u2: %v", err)
-	}
-	u1()
-	if _, statErr := os.Lstat(racePath + ".lock"); statErr != nil {
-		t.Fatalf("P1-2: stale holder deleted active timeline lock: %v", statErr)
-	}
-	u2()
 	_ = os.WriteFile(racePath+".lock", []byte(`{"pid":99999,"token":"dead"}`), 0o600)
 	_ = os.WriteFile(racePath+".lock.reclaim", []byte("stale"), 0o600)
 	staleTime := time.Now().Add(-2 * time.Minute)
@@ -452,4 +439,99 @@ func TestLot3TimelineStaleLockRecoveryAndTimeout(t *testing.T) {
 		}()
 	}
 	rWG.Wait()
+}
+
+func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "codex-p1-live-ttl.json")
+	lockPath := storePath + ".lock"
+	atomic.StoreInt64(&tlStaleFileLockTTLOverride, int64(15*time.Millisecond))
+	atomic.StoreInt64(&tlFileLockTimeoutOverride, int64(45*time.Millisecond))
+	t.Cleanup(func() {
+		atomic.StoreInt64(&tlStaleFileLockTTLOverride, 0)
+		atomic.StoreInt64(&tlFileLockTimeoutOverride, 0)
+	})
+
+	// Kernel-enforced lock: live holder is NEVER evicted even when ModTime is backdated far past any TTL!
+	uLive, err := acquireTimelineFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire live lock: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockPath, old, old)
+
+	if _, err := acquireTimelineFileLock(context.Background(), storePath); !errors.Is(err, ErrTimelineLockTimeout) {
+		uLive()
+		t.Fatalf("Codex P1: live kernel lock exceeding TTL admitted a second writer: %v", err)
+	}
+	uLive()
+
+	// After live holder releases, acquisition succeeds immediately even though the lockfile anchor remains on disk.
+	uNext, err := acquireTimelineFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("expected acquisition after live unlock, got %v", err)
+	}
+	uNext()
+
+	// Directory at lockPath is rejected fail-closed.
+	dirStore := filepath.Join(t.TempDir(), "dir-lock-store.json")
+	if err := os.Mkdir(dirStore+".lock", 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
+	if _, err := acquireTimelineFileLock(context.Background(), dirStore); err == nil {
+		t.Fatal("expected error when lockPath is a directory")
+	}
+
+	// Context cancellation mid-wait and nil-ctx timeout while lock is held.
+	atomic.StoreInt64(&tlFileLockTimeoutOverride, int64(2*time.Second))
+	uHold2, err := acquireTimelineFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire hold2: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer waitCancel()
+	if _, err := acquireTimelineFileLock(waitCtx, storePath); !errors.Is(err, context.DeadlineExceeded) {
+		uHold2()
+		t.Fatalf("expected context.DeadlineExceeded while waiting on held lock, got %v", err)
+	}
+	atomic.StoreInt64(&tlFileLockTimeoutOverride, int64(20*time.Millisecond))
+	if _, err := acquireTimelineFileLock(nil, storePath); !errors.Is(err, ErrTimelineLockTimeout) {
+		uHold2()
+		t.Fatalf("expected ErrTimelineLockTimeout with nil ctx while waiting on held lock, got %v", err)
+	}
+	uHold2()
+
+	// Parent path blocked by a regular file fails closed on os.MkdirAll.
+	blocker := filepath.Join(t.TempDir(), "file-blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	if _, err := acquireTimelineFileLock(context.Background(), filepath.Join(blocker, "nested.json")); err == nil {
+		t.Fatal("expected error when lock parent path is a regular file")
+	}
+
+	// tryLockFileHandle on closed file returns an OS error.
+	closedF, err := os.CreateTemp(t.TempDir(), "closed-*")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	_ = closedF.Close()
+	if locked, err := tryLockFileHandle(closedF); locked || err == nil {
+		t.Fatalf("expected error locking closed file handle, got locked=%v err=%v", locked, err)
+	}
+
+	// readBoundedTimelineFile guards: empty path, directory path, oversized file.
+	if _, _, err := readBoundedTimelineFile("", 1024); !errors.Is(err, ErrTimelineStoreInvalid) {
+		t.Fatalf("expected ErrTimelineStoreInvalid for empty snapshot path, got %v", err)
+	}
+	if _, _, err := readBoundedTimelineFile(t.TempDir(), 1024); !errors.Is(err, ErrTimelineStoreInvalid) {
+		t.Fatalf("expected ErrTimelineStoreInvalid for directory snapshot path, got %v", err)
+	}
+	bigFile := filepath.Join(t.TempDir(), "big.json")
+	if err := os.WriteFile(bigFile, []byte("0123456789abcdef"), 0o600); err != nil {
+		t.Fatalf("write bigFile: %v", err)
+	}
+	if _, _, err := readBoundedTimelineFile(bigFile, 8); !errors.Is(err, ErrTimelineStoreInvalid) {
+		t.Fatalf("expected ErrTimelineStoreInvalid for oversized snapshot, got %v", err)
+	}
 }

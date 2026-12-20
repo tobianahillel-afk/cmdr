@@ -1615,7 +1615,11 @@ func cloneBulkJobRecord(b BulkJobRecord) BulkJobRecord {
 }
 
 func cmdReadBoundedRegularSnapshot(path string, maxBytes int) ([]byte, bool, error) {
-	info, err := os.Lstat(path)
+	cleanPath := filepath.Clean(path)
+	if cleanPath == "" || cleanPath == "." {
+		return nil, false, fmt.Errorf("%w: invalid snapshot path", ErrCommandStoreInvalid)
+	}
+	info, err := os.Lstat(cleanPath) // #nosec G703 -- validated local durable command snapshot path
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
@@ -1625,7 +1629,7 @@ func cmdReadBoundedRegularSnapshot(path string, maxBytes int) ([]byte, bool, err
 	if !info.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("%w: snapshot must be a regular file", ErrCommandStoreInvalid)
 	}
-	f, err := os.Open(path) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
+	f, err := os.Open(cleanPath) // #nosec G304,G703 -- validated local durable regular-file snapshot path checked via Lstat + SameFile
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: open: %v", ErrCommandStoreInvalid, err)
 	}

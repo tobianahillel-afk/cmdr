@@ -1054,7 +1054,11 @@ func tlValidOptionalText(s string, maxLen int) bool {
 }
 
 func readBoundedTimelineFile(path string, maxBytes int) ([]byte, bool, error) {
-	info, err := os.Lstat(path)
+	cleanPath := filepath.Clean(path)
+	if cleanPath == "" || cleanPath == "." {
+		return nil, false, fmt.Errorf("%w: invalid snapshot path", ErrTimelineStoreInvalid)
+	}
+	info, err := os.Lstat(cleanPath) // #nosec G703 -- validated local durable timeline snapshot path
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
@@ -1064,7 +1068,7 @@ func readBoundedTimelineFile(path string, maxBytes int) ([]byte, bool, error) {
 	if !info.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("%w: non-regular snapshot", ErrTimelineStoreInvalid)
 	}
-	f, err := os.Open(path) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
+	f, err := os.Open(cleanPath) // #nosec G304,G703 -- validated local durable regular-file snapshot path checked via Lstat + SameFile
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: open: %v", ErrTimelineStoreInvalid, err)
 	}

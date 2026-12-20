@@ -166,12 +166,17 @@ func TestLot3_INV_C10_FileSavedQueryAssetStoreMultiInstanceAndGraphCorruption(t 
 		t.Fatalf("stale sqa lock recovery failed: %v", err)
 	}
 	heldPath := filepath.Join(tmp, "held-sqa.json")
-	_ = os.WriteFile(heldPath+".lock", []byte(`{"pid":1}`), 0o600)
+	holdHeld, err := acquireSavedQueryFileLock(ctx, heldPath)
+	if err != nil {
+		t.Fatalf("acquire held-sqa lock: %v", err)
+	}
+	defer holdHeld()
 	atomic.StoreInt64(&sqaFileLockTimeoutOverride, int64(25*time.Millisecond))
 	t.Cleanup(func() { atomic.StoreInt64(&sqaFileLockTimeoutOverride, 0) })
 	if _, err := acquireSavedQueryFileLock(ctx, heldPath); !errors.Is(err, ErrAssetStoreLockTimeout) {
 		t.Fatalf("expected ErrAssetStoreLockTimeout, got %v", err)
 	}
+	holdHeld()
 	atomic.StoreInt64(&sqaFileLockTimeoutOverride, 0)
 
 	canceledCtx, cancel := context.WithCancel(ctx)
@@ -193,11 +198,7 @@ func TestLot3_INV_C10_FileSavedQueryAssetStoreMultiInstanceAndGraphCorruption(t 
 		t.Fatal("canceled ctx Create must fail")
 	}
 
-	// Held lock fails closed across all 10 FileSavedQueryAssetStore methods + stale TTL override + dir sync guard.
-	atomic.StoreInt64(&sqaStaleFileLockTTLOverride, int64(20*time.Millisecond))
-	t.Cleanup(func() { atomic.StoreInt64(&sqaStaleFileLockTTLOverride, 0) })
-	_ = effectiveSQAStaleLockTTL()
-	atomic.StoreInt64(&sqaStaleFileLockTTLOverride, int64(10*time.Second))
+	// Held lock fails closed across all 10 FileSavedQueryAssetStore methods + dir sync guard.
 	if err := syncSavedQueryDir(filepath.Join(tmp, "missing-dir")); err == nil {
 		t.Fatal("expected syncSavedQueryDir error")
 	}
@@ -380,20 +381,6 @@ func TestLot3_INV_C10_FileSavedQueryAssetStoreMultiInstanceAndGraphCorruption(t 
 
 	// Lot 3 P1-2 regression: verified unlock ownership & stale .reclaim contention mutual exclusion.
 	racePath := filepath.Join(tmp, "sqa-race.json")
-	u1, err := acquireSavedQueryFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u1: %v", err)
-	}
-	_ = os.Remove(racePath + ".lock")
-	u2, err := acquireSavedQueryFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u2: %v", err)
-	}
-	u1()
-	if _, statErr := os.Lstat(racePath + ".lock"); statErr != nil {
-		t.Fatalf("P1-2: stale holder deleted active lock: %v", statErr)
-	}
-	u2()
 	_ = os.WriteFile(racePath+".lock", []byte(`{"pid":99999,"token":"dead"}`), 0o600)
 	_ = os.WriteFile(racePath+".lock.reclaim", []byte("stale"), 0o600)
 	staleTime := time.Now().Add(-2 * time.Minute)
@@ -421,4 +408,84 @@ func TestLot3_INV_C10_FileSavedQueryAssetStoreMultiInstanceAndGraphCorruption(t 
 		}()
 	}
 	rWG.Wait()
+}
+
+func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "codex-p1-live-ttl.json")
+	lockPath := storePath + ".lock"
+	atomic.StoreInt64(&sqaStaleFileLockTTLOverride, int64(15*time.Millisecond))
+	atomic.StoreInt64(&sqaFileLockTimeoutOverride, int64(45*time.Millisecond))
+	t.Cleanup(func() {
+		atomic.StoreInt64(&sqaStaleFileLockTTLOverride, 0)
+		atomic.StoreInt64(&sqaFileLockTimeoutOverride, 0)
+	})
+
+	// Kernel-enforced lock: live holder is NEVER evicted even when ModTime is backdated far past any TTL!
+	uLive, err := acquireSavedQueryFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire live lock: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockPath, old, old)
+
+	if _, err := acquireSavedQueryFileLock(context.Background(), storePath); !errors.Is(err, ErrAssetStoreLockTimeout) {
+		uLive()
+		t.Fatalf("Codex P1: live kernel lock exceeding TTL admitted a second writer: %v", err)
+	}
+	uLive()
+
+	// After live holder releases, acquisition succeeds immediately even though the lockfile anchor remains on disk.
+	uNext, err := acquireSavedQueryFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("expected acquisition after live unlock, got %v", err)
+	}
+	uNext()
+
+	// Directory at lockPath is rejected fail-closed.
+	dirStore := filepath.Join(t.TempDir(), "dir-lock-store.json")
+	if err := os.Mkdir(dirStore+".lock", 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
+	if _, err := acquireSavedQueryFileLock(context.Background(), dirStore); err == nil {
+		t.Fatal("expected error when lockPath is a directory")
+	}
+
+	// Context cancellation mid-wait while lock is held returns context.DeadlineExceeded cleanly.
+	atomic.StoreInt64(&sqaFileLockTimeoutOverride, int64(2*time.Second))
+	uHold2, err := acquireSavedQueryFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire hold2: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer waitCancel()
+	if _, err := acquireSavedQueryFileLock(waitCtx, storePath); !errors.Is(err, context.DeadlineExceeded) {
+		uHold2()
+		t.Fatalf("expected context.DeadlineExceeded while waiting on held lock, got %v", err)
+	}
+	atomic.StoreInt64(&sqaFileLockTimeoutOverride, int64(20*time.Millisecond))
+	if _, err := acquireSavedQueryFileLock(nil, storePath); !errors.Is(err, ErrAssetStoreLockTimeout) {
+		uHold2()
+		t.Fatalf("expected ErrAssetStoreLockTimeout with nil ctx while waiting on held lock, got %v", err)
+	}
+	uHold2()
+
+	// Parent path blocked by a regular file fails closed on os.MkdirAll.
+	blocker := filepath.Join(t.TempDir(), "file-blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	if _, err := acquireSavedQueryFileLock(context.Background(), filepath.Join(blocker, "nested.json")); err == nil {
+		t.Fatal("expected error when lock parent path is a regular file")
+	}
+
+	// tryLockFileHandle on closed file returns an OS error.
+	closedF, err := os.CreateTemp(t.TempDir(), "closed-*")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	_ = closedF.Close()
+	if locked, err := tryLockFileHandle(closedF); locked || err == nil {
+		t.Fatalf("expected error locking closed file handle, got locked=%v err=%v", locked, err)
+	}
 }

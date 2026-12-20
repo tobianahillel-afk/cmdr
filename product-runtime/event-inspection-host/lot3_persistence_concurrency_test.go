@@ -171,22 +171,8 @@ func TestLot3InspectionStaleLockRecoveryAndTimeout(t *testing.T) {
 		}
 	}
 
-	// Lot 3 P1-2 regression: verified unlock ownership + stale .reclaim contention mutual exclusion.
+	// Lot 3 P1-2 regression: multi-contender kernel lock mutual exclusion with pre-existing lockfile.
 	racePath := filepath.Join(t.TempDir(), "insp-race.json")
-	u1, err := acquireInspectionFileLock(context.Background(), racePath)
-	if err != nil {
-		t.Fatalf("u1: %v", err)
-	}
-	_ = os.Remove(racePath + ".lock")
-	u2, err := acquireInspectionFileLock(context.Background(), racePath)
-	if err != nil {
-		t.Fatalf("u2: %v", err)
-	}
-	u1()
-	if _, statErr := os.Lstat(racePath + ".lock"); statErr != nil {
-		t.Fatalf("P1-2: stale holder deleted active inspection lock: %v", statErr)
-	}
-	u2()
 	_ = os.WriteFile(racePath+".lock", []byte(`{"pid":99999,"token":"dead"}`), 0o600)
 	_ = os.WriteFile(racePath+".lock.reclaim", []byte("stale"), 0o600)
 	_ = os.Chtimes(racePath+".lock", old, old)
@@ -213,4 +199,79 @@ func TestLot3InspectionStaleLockRecoveryAndTimeout(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "codex-p1-live-ttl.json")
+	lockPath := storePath + ".lock"
+	atomic.StoreInt64(&inspStaleFileLockTTLOverride, int64(15*time.Millisecond))
+	atomic.StoreInt64(&inspFileLockTimeoutOverride, int64(45*time.Millisecond))
+	t.Cleanup(func() {
+		atomic.StoreInt64(&inspStaleFileLockTTLOverride, 0)
+		atomic.StoreInt64(&inspFileLockTimeoutOverride, 0)
+	})
+
+	// Kernel-enforced lock: live holder is NEVER evicted even when ModTime is backdated far past any TTL!
+	uLive, err := acquireInspectionFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire live lock: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockPath, old, old)
+
+	if _, err := acquireInspectionFileLock(context.Background(), storePath); !errors.Is(err, ErrInspectionStoreLockTimeout) {
+		uLive()
+		t.Fatalf("Codex P1: live kernel lock exceeding TTL admitted a second writer: %v", err)
+	}
+	uLive()
+
+	// After live holder releases, acquisition succeeds immediately even though the lockfile anchor remains on disk.
+	uNext, err := acquireInspectionFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("expected acquisition after live unlock, got %v", err)
+	}
+	uNext()
+
+	// Directory at lockPath is rejected fail-closed.
+	dirStore := filepath.Join(t.TempDir(), "dir-lock-store.json")
+	if err := os.Mkdir(dirStore+".lock", 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
+	if _, err := acquireInspectionFileLock(context.Background(), dirStore); err == nil {
+		t.Fatal("expected error when lockPath is a directory")
+	}
+
+	// Context cancellation mid-wait while lock is held returns context.DeadlineExceeded cleanly.
+	atomic.StoreInt64(&inspFileLockTimeoutOverride, int64(2*time.Second))
+	uHold2, err := acquireInspectionFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire hold2: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer waitCancel()
+	if _, err := acquireInspectionFileLock(waitCtx, storePath); !errors.Is(err, context.DeadlineExceeded) {
+		uHold2()
+		t.Fatalf("expected context.DeadlineExceeded while waiting on held lock, got %v", err)
+	}
+	uHold2()
+
+	// Parent path blocked by a regular file fails closed on os.MkdirAll.
+	blocker := filepath.Join(t.TempDir(), "file-blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	if _, err := acquireInspectionFileLock(context.Background(), filepath.Join(blocker, "nested.json")); err == nil {
+		t.Fatal("expected error when lock parent path is a regular file")
+	}
+
+	// tryLockFileHandle on closed file returns an OS error.
+	closedF, err := os.CreateTemp(t.TempDir(), "closed-*")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	_ = closedF.Close()
+	if locked, err := tryLockFileHandle(closedF); locked || err == nil {
+		t.Fatalf("expected error locking closed file handle, got locked=%v err=%v", locked, err)
+	}
 }

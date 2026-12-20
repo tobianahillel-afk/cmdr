@@ -45,6 +45,8 @@ type FileCatalogStore struct {
 	path             string
 	maxSnapshotBytes int
 	mem              *InMemoryStore
+	loaded           bool
+	lastDigest       [32]byte
 }
 
 // NewFileCatalogStore opens or initializes a durable FileCatalogStore at path.
@@ -83,10 +85,15 @@ func (s *FileCatalogStore) loadLocked() error {
 	}
 	if !exists {
 		s.mem = NewInMemoryStore()
+		s.loaded = false
 		return nil
 	}
 	if len(data) == 0 {
 		return fmt.Errorf("%w: truncated empty catalog snapshot", ErrStudioCorruptSnapshot)
+	}
+	sum := sha256.Sum256(data)
+	if s.loaded && sum == s.lastDigest {
+		return nil
 	}
 	var snap catalogFileSnapshot
 	if err := unmarshalStrictStudioJSON(data, &snap); err != nil {
@@ -137,6 +144,8 @@ func (s *FileCatalogStore) loadLocked() error {
 		nextMem.versions[key] = vClone
 	}
 	s.mem = nextMem
+	s.lastDigest = sum
+	s.loaded = true
 	return nil
 }
 
@@ -203,7 +212,12 @@ func (s *FileCatalogStore) persistCandidateLocked(candidate *InMemoryStore) erro
 	if err != nil {
 		return err
 	}
-	return writeStudioSnapshotAtomic(s.path, payload, s.snapshotLimit())
+	if err := writeStudioSnapshotAtomic(s.path, payload, s.snapshotLimit()); err != nil {
+		return err
+	}
+	s.lastDigest = sha256.Sum256(payload)
+	s.loaded = true
+	return nil
 }
 
 func (s *FileCatalogStore) withReadReload(ctx context.Context, fn func(mem *InMemoryStore) error) error {
@@ -404,6 +418,8 @@ type FileToolStore struct {
 	path             string
 	maxSnapshotBytes int
 	mem              *InMemoryToolStore
+	loaded           bool
+	lastDigest       [32]byte
 }
 
 // NewFileToolStore opens or initializes a durable FileToolStore at path.
@@ -442,10 +458,15 @@ func (s *FileToolStore) loadLocked() error {
 	}
 	if !exists {
 		s.mem = NewInMemoryToolStore()
+		s.loaded = false
 		return nil
 	}
 	if len(data) == 0 {
 		return fmt.Errorf("%w: truncated empty tool snapshot", ErrStudioCorruptSnapshot)
+	}
+	sum := sha256.Sum256(data)
+	if s.loaded && sum == s.lastDigest {
+		return nil
 	}
 	var snap toolFileSnapshot
 	if err := unmarshalStrictStudioJSON(data, &snap); err != nil {
@@ -496,6 +517,8 @@ func (s *FileToolStore) loadLocked() error {
 		nextMem.versions[key] = vClone
 	}
 	s.mem = nextMem
+	s.lastDigest = sum
+	s.loaded = true
 	return nil
 }
 
@@ -562,7 +585,12 @@ func (s *FileToolStore) persistCandidateLocked(candidate *InMemoryToolStore) err
 	if err != nil {
 		return err
 	}
-	return writeStudioSnapshotAtomic(s.path, payload, s.snapshotLimit())
+	if err := writeStudioSnapshotAtomic(s.path, payload, s.snapshotLimit()); err != nil {
+		return err
+	}
+	s.lastDigest = sha256.Sum256(payload)
+	s.loaded = true
+	return nil
 }
 
 func (s *FileToolStore) withReadReload(ctx context.Context, fn func(mem *InMemoryToolStore) error) error {
@@ -1078,7 +1106,11 @@ func (u *UnifiedStudioStore) withUnifiedTxn(ctx context.Context, mutate func(can
 		return err
 	}
 	u.fileTools.mem = candTools
+	u.fileTools.lastDigest = sha256.Sum256(toolPayloadCanonical)
+	u.fileTools.loaded = true
 	u.fileCatalog.mem = candCat
+	u.fileCatalog.lastDigest = sha256.Sum256(catPayloadCanonical)
+	u.fileCatalog.loaded = true
 	return nil
 }
 

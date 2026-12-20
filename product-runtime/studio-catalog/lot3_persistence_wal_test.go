@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -530,12 +531,17 @@ func TestLot3_STD10_CentralValidationLatestPointersAndRestartSafeIDs(t *testing.
 		t.Fatalf("stale studio lock should be recovered cleanly, got %v", err)
 	}
 	heldPath := filepath.Join(tmp, "held-studio.json")
-	_ = os.WriteFile(heldPath+".lock", []byte(`{"pid":1}`), 0o600)
+	holdHeld, err := acquireStudioFileLock(ctx, heldPath)
+	if err != nil {
+		t.Fatalf("acquire held-studio lock: %v", err)
+	}
+	defer holdHeld()
 	atomic.StoreInt64(&studioFileLockTimeoutOverride, int64(25*time.Millisecond))
 	t.Cleanup(func() { atomic.StoreInt64(&studioFileLockTimeoutOverride, 0) })
 	if _, err := acquireStudioFileLock(ctx, heldPath); !errors.Is(err, ErrStudioLockTimeout) {
 		t.Fatalf("expected ErrStudioLockTimeout, got %v", err)
 	}
+	holdHeld()
 	atomic.StoreInt64(&studioFileLockTimeoutOverride, 0)
 	dirPath := filepath.Join(tmp, "not-a-file")
 	_ = os.MkdirAll(dirPath, 0o750)
@@ -546,7 +552,6 @@ func TestLot3_STD10_CentralValidationLatestPointersAndRestartSafeIDs(t *testing.
 	// 6. Exercise UnifiedStudioStore catalog/tool versioned views, UpdateDraft, UpdateRuntimeAvailability, Delete, and held-lock timeouts.
 	atomic.StoreInt64(&studioStaleFileLockTTLOverride, int64(20*time.Millisecond))
 	t.Cleanup(func() { atomic.StoreInt64(&studioStaleFileLockTTLOverride, 0) })
-	_ = effectiveStudioStaleLockTTL()
 	atomic.StoreInt64(&studioStaleFileLockTTLOverride, int64(10*time.Second))
 	if err := syncStudioDirectory(filepath.Join(tmp, "missing-dir")); err == nil {
 		t.Fatal("expected syncStudioDirectory error")
@@ -826,7 +831,7 @@ func TestLot3_STD10_CentralValidationLatestPointersAndRestartSafeIDs(t *testing.
 		t.Fatalf("NewFileUnifiedStudioStore p23: %v", err)
 	}
 	// Trigger deterministic pre-rename Step 2 failure by setting toolDir read-only (non-root Unix).
-	if os.Geteuid() != 0 {
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		if err := os.Chmod(toolDir, 0o500); err != nil {
 			t.Fatalf("chmod toolDir 0500: %v", err)
 		}
@@ -866,20 +871,6 @@ func TestLot3_STD10_CentralValidationLatestPointersAndRestartSafeIDs(t *testing.
 
 	// Lot 3 P1-2 regression: verified unlock ownership + stale .reclaim contention mutual exclusion.
 	racePath := filepath.Join(tmp, "studio-race.json")
-	u1, err := acquireStudioFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u1: %v", err)
-	}
-	_ = os.Remove(racePath + ".lock")
-	u2, err := acquireStudioFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u2: %v", err)
-	}
-	u1()
-	if _, statErr := os.Lstat(racePath + ".lock"); statErr != nil {
-		t.Fatalf("P1-2: stale holder deleted active studio lock: %v", statErr)
-	}
-	u2()
 	_ = os.WriteFile(racePath+".lock", []byte(`{"pid":99999,"token":"dead"}`), 0o600)
 	_ = os.WriteFile(racePath+".lock.reclaim", []byte("stale"), 0o600)
 	staleTime := time.Now().Add(-2 * time.Minute)
@@ -907,4 +898,84 @@ func TestLot3_STD10_CentralValidationLatestPointersAndRestartSafeIDs(t *testing.
 		}()
 	}
 	rWG.Wait()
+}
+
+func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "codex-p1-live-ttl.json")
+	lockPath := storePath + ".lock"
+	atomic.StoreInt64(&studioStaleFileLockTTLOverride, int64(15*time.Millisecond))
+	atomic.StoreInt64(&studioFileLockTimeoutOverride, int64(45*time.Millisecond))
+	t.Cleanup(func() {
+		atomic.StoreInt64(&studioStaleFileLockTTLOverride, 0)
+		atomic.StoreInt64(&studioFileLockTimeoutOverride, 0)
+	})
+
+	// Kernel-enforced lock: live holder is NEVER evicted even when ModTime is backdated far past any TTL!
+	uLive, err := acquireStudioFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire live lock: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockPath, old, old)
+
+	if _, err := acquireStudioFileLock(context.Background(), storePath); !errors.Is(err, ErrStudioLockTimeout) {
+		uLive()
+		t.Fatalf("Codex P1: live kernel lock exceeding TTL admitted a second writer: %v", err)
+	}
+	uLive()
+
+	// After live holder releases, acquisition succeeds immediately even though the lockfile anchor remains on disk.
+	uNext, err := acquireStudioFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("expected acquisition after live unlock, got %v", err)
+	}
+	uNext()
+
+	// Directory at lockPath is rejected fail-closed.
+	dirStore := filepath.Join(t.TempDir(), "dir-lock-store.json")
+	if err := os.Mkdir(dirStore+".lock", 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
+	if _, err := acquireStudioFileLock(context.Background(), dirStore); err == nil {
+		t.Fatal("expected error when lockPath is a directory")
+	}
+
+	// Context cancellation mid-wait and nil-ctx timeout while lock is held.
+	atomic.StoreInt64(&studioFileLockTimeoutOverride, int64(2*time.Second))
+	uHold2, err := acquireStudioFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire hold2: %v", err)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer waitCancel()
+	if _, err := acquireStudioFileLock(waitCtx, storePath); !errors.Is(err, context.DeadlineExceeded) {
+		uHold2()
+		t.Fatalf("expected context.DeadlineExceeded while waiting on held lock, got %v", err)
+	}
+	atomic.StoreInt64(&studioFileLockTimeoutOverride, int64(20*time.Millisecond))
+	if _, err := acquireStudioFileLock(nil, storePath); !errors.Is(err, ErrStudioLockTimeout) {
+		uHold2()
+		t.Fatalf("expected ErrStudioLockTimeout with nil ctx while waiting on held lock, got %v", err)
+	}
+	uHold2()
+
+	// Parent path blocked by a regular file fails closed on os.MkdirAll.
+	blocker := filepath.Join(t.TempDir(), "file-blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	if _, err := acquireStudioFileLock(context.Background(), filepath.Join(blocker, "nested.json")); err == nil {
+		t.Fatal("expected error when lock parent path is a regular file")
+	}
+
+	// tryLockFileHandle on closed file returns an OS error.
+	closedF, err := os.CreateTemp(t.TempDir(), "closed-*")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	_ = closedF.Close()
+	if locked, err := tryLockFileHandle(closedF); locked || err == nil {
+		t.Fatalf("expected error locking closed file handle, got locked=%v err=%v", locked, err)
+	}
 }

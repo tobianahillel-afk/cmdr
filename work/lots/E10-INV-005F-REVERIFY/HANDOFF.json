@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:67369c901666bd2c8849721bf5591f3fb215b9aae28ad5e56d82e0f09f03485e",
+  "runtime_tree_digest": "sha256:67d0db94221d85e1756dfe31a509f7105c2b9e120e92e4b23cc6746f66177d52",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -25,10 +25,10 @@
       "go -C tools/cmdr-dev run . mainline-health-gate --root ../.. --json"
     ],
     "test_results": {
-      "passed": 9,
+      "passed": 10,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 91.67,
+      "runtime_global_coverage_percent": 91.64,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },

@@ -452,14 +452,17 @@ func TestLot3_FileLockRecoveryAndStrictSnapshotValidation(t *testing.T) {
 
 	// 2. Active lock held past timeout fails closed with ErrLockTimeout.
 	lockedPath := filepath.Join(tmp, "locked-test.json")
-	if err := os.WriteFile(lockedPath+".lock", []byte(`{"pid":1}`), 0o600); err != nil {
-		t.Fatal(err)
+	holdLocked, err := acquireFileLock(ctx, lockedPath)
+	if err != nil {
+		t.Fatalf("acquire locked-test lock: %v", err)
 	}
+	defer holdLocked()
 	atomic.StoreInt64(&fileLockTimeoutOverride, int64(25*time.Millisecond))
 	t.Cleanup(func() { atomic.StoreInt64(&fileLockTimeoutOverride, 0) })
 	if _, err := acquireFileLock(ctx, lockedPath); !errors.Is(err, ErrLockTimeout) {
 		t.Fatalf("expected ErrLockTimeout on held lock, got %v", err)
 	}
+	holdLocked()
 	atomic.StoreInt64(&fileLockTimeoutOverride, 0)
 
 	// 3. Unknown JSON fields, trailing JSON tokens, orphan handoffs, duplicate audit EventIDs, invalid dependency timestamps -> ErrCorruptSnapshot!
@@ -967,20 +970,6 @@ func TestLot3_PlatformSettingsStoreAndValidatorEdgeCoverage(t *testing.T) {
 
 	// Lot 3 P1-2 regression: verified unlock ownership + stale .reclaim contention mutual exclusion.
 	racePath := filepath.Join(tmp, "settings-race.json")
-	u1, err := acquireFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u1: %v", err)
-	}
-	_ = os.Remove(racePath + ".lock")
-	u2, err := acquireFileLock(ctx, racePath)
-	if err != nil {
-		t.Fatalf("u2: %v", err)
-	}
-	u1()
-	if _, statErr := os.Lstat(racePath + ".lock"); statErr != nil {
-		t.Fatalf("P1-2: stale holder deleted active settings lock: %v", statErr)
-	}
-	u2()
 	_ = os.WriteFile(racePath+".lock", []byte(`{"pid":99999,"token":"dead"}`), 0o600)
 	_ = os.WriteFile(racePath+".lock.reclaim", []byte("stale"), 0o600)
 	staleTime := time.Now().Add(-2 * time.Minute)
@@ -1012,4 +1001,46 @@ func TestLot3_PlatformSettingsStoreAndValidatorEdgeCoverage(t *testing.T) {
 		}()
 	}
 	rWG.Wait()
+}
+
+func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "codex-p1-live-ttl.json")
+	lockPath := storePath + ".lock"
+	atomic.StoreInt64(&staleFileLockTTLOverride, int64(15*time.Millisecond))
+	atomic.StoreInt64(&fileLockTimeoutOverride, int64(45*time.Millisecond))
+	t.Cleanup(func() {
+		atomic.StoreInt64(&staleFileLockTTLOverride, 0)
+		atomic.StoreInt64(&fileLockTimeoutOverride, 0)
+	})
+
+	// Kernel-enforced lock: live holder is NEVER evicted even when ModTime is backdated far past any TTL!
+	uLive, err := acquireFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("acquire live lock: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(lockPath, old, old)
+
+	if _, err := acquireFileLock(context.Background(), storePath); !errors.Is(err, ErrLockTimeout) {
+		uLive()
+		t.Fatalf("Codex P1: live kernel lock exceeding TTL admitted a second writer: %v", err)
+	}
+	uLive()
+
+	// After live holder releases, acquisition succeeds immediately even though the lockfile anchor remains on disk.
+	uNext, err := acquireFileLock(context.Background(), storePath)
+	if err != nil {
+		t.Fatalf("expected acquisition after live unlock, got %v", err)
+	}
+	uNext()
+
+	// Directory at lockPath is rejected fail-closed.
+	dirStore := filepath.Join(t.TempDir(), "dir-lock-store.json")
+	if err := os.Mkdir(dirStore+".lock", 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
+	if _, err := acquireFileLock(context.Background(), dirStore); err == nil {
+		t.Fatal("expected error when lockPath is a directory")
+	}
 }
