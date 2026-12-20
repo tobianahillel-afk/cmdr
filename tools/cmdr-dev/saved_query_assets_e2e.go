@@ -456,7 +456,11 @@ func validateSavedQueryAssetsRuntimeUnchangedOrReverified(root, evidenceHead, cu
 	if followupErr := validateSavedQueryAssetsHardeningFollowupProof(root, evidenceHead, currentHead); followupErr == nil {
 		return false, nil
 	}
-	return false, err
+	if succErr := validateRuntimeSuccessorReverificationProof(root, currentHead, savedQueryAssetsRuntimeDirectory, "E10-INV-006E"); succErr == nil {
+		return false, nil
+	} else {
+		return false, fmt.Errorf("%w; successor reverification rejected: %v", err, succErr)
+	}
 }
 
 // validateSavedQueryAssetsHardeningFollowupProof accepts only the exact L2-approved

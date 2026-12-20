@@ -1046,16 +1046,23 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 	}
 
 	// SET-02: Idempotent handoff preparation when IdempotencyKey is supplied.
+	// Codex P2: preserve ErrExternalOwnerUnassigned whenever replaying a blocked-no-canonical-owner handoff.
+	replayExistingHandoff := func(existingHandoff *ExternalOperationHandoff) (*ExternalOperationHandoff, error) {
+		if existingHandoff.RefID == cur.RefID &&
+			existingHandoff.EnvironmentID == cur.EnvironmentID &&
+			existingHandoff.Operation == req.Operation &&
+			existingHandoff.TargetTechnicalOwner == strings.TrimSpace(req.TargetTechnicalOwner) {
+			if existingHandoff.Status == HandoffStatusBlockedNoOwner {
+				return existingHandoff.Clone(), ErrExternalOwnerUnassigned
+			}
+			return existingHandoff.Clone(), nil
+		}
+		return recordDeny(cur.State, cur.Version, "conflicting idempotency_key reuse", ErrAlreadyExists)
+	}
 	if req.IdempotencyKey != "" {
 		existingHandoff, lookupErr := s.store.GetHandoffByIdempotencyKey(ctx, cur.TenantID, req.IdempotencyKey)
 		if lookupErr == nil && existingHandoff != nil {
-			if existingHandoff.RefID == cur.RefID &&
-				existingHandoff.EnvironmentID == cur.EnvironmentID &&
-				existingHandoff.Operation == req.Operation &&
-				existingHandoff.TargetTechnicalOwner == strings.TrimSpace(req.TargetTechnicalOwner) {
-				return existingHandoff.Clone(), nil
-			}
-			return recordDeny(cur.State, cur.Version, "conflicting idempotency_key reuse", ErrAlreadyExists)
+			return replayExistingHandoff(existingHandoff)
 		}
 		if lookupErr != nil && !errors.Is(lookupErr, ErrHandoffNotFound) {
 			return recordDeny(cur.State, cur.Version, lookupErr.Error(), lookupErr)
@@ -1095,6 +1102,11 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 			Reason: "no canonical external technical owner assigned", BeforeState: cur.State, BeforeVersion: cur.Version, Timestamp: now,
 		})
 		if err := s.store.SaveHandoffWithAudit(ctx, handoff, auditEv); err != nil {
+			if req.IdempotencyKey != "" && errors.Is(err, ErrAlreadyExists) {
+				if existingHandoff, lookupErr := s.store.GetHandoffByIdempotencyKey(ctx, cur.TenantID, req.IdempotencyKey); lookupErr == nil && existingHandoff != nil {
+					return replayExistingHandoff(existingHandoff)
+				}
+			}
 			return nil, fmt.Errorf("%w: %v", ErrAuditPersistenceFailed, err)
 		}
 		return handoff.Clone(), ErrExternalOwnerUnassigned
@@ -1111,13 +1123,7 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 	if err := s.store.SaveHandoffWithAudit(ctx, handoff, auditEv); err != nil {
 		if req.IdempotencyKey != "" && errors.Is(err, ErrAlreadyExists) {
 			if existingHandoff, lookupErr := s.store.GetHandoffByIdempotencyKey(ctx, cur.TenantID, req.IdempotencyKey); lookupErr == nil && existingHandoff != nil {
-				if existingHandoff.RefID == cur.RefID &&
-					existingHandoff.EnvironmentID == cur.EnvironmentID &&
-					existingHandoff.Operation == req.Operation &&
-					existingHandoff.TargetTechnicalOwner == strings.TrimSpace(req.TargetTechnicalOwner) {
-					return existingHandoff.Clone(), nil
-				}
-				return recordDeny(cur.State, cur.Version, "conflicting idempotency_key reuse", ErrAlreadyExists)
+				return replayExistingHandoff(existingHandoff)
 			}
 		}
 		return nil, fmt.Errorf("%w: %v", ErrAuditPersistenceFailed, err)

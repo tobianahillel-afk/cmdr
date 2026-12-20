@@ -346,7 +346,11 @@ func validateEventInspectionRuntimeUnchangedOrReverified(root, evidenceHead, cur
 		return false, fmt.Errorf("compare Event Inspection runtime against pivot evidence: %w", err)
 	}
 	if err := validateEventInspectionPivotFollowupProof(root, evidenceHead, currentHead); err != nil {
-		return false, fmt.Errorf("Event Inspection runtime changed after verified pivot evidence; fresh runtime proof is required: %w", err)
+		if succErr := validateRuntimeSuccessorReverificationProof(root, currentHead, eventInspectionRuntimeDirectory, "E10-INV-004E"); succErr == nil {
+			return false, nil
+		} else {
+			return false, fmt.Errorf("Event Inspection runtime changed after verified pivot evidence; fresh runtime proof is required: %w; successor reverification rejected: %v", err, succErr)
+		}
 	}
 	return false, nil // History stays VERIFIED at the old source; new patch is a separate reverified candidate.
 }

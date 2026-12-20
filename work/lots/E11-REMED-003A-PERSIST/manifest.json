@@ -42,6 +42,7 @@
     "product-runtime/work-queue/**",
     "product-runtime/command-investigate-host/**",
     "product-runtime/event-inspection-host/**",
+    "tools/cmdr-dev/**",
     "engineering/architecture/**",
     "engineering/implementation/**",
     "engineering/testing/**",

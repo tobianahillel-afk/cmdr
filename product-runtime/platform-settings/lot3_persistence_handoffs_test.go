@@ -1044,3 +1044,84 @@ func TestLot3_CodexP1_LiveLockExceedingTTLNeverReclaimed(t *testing.T) {
 		t.Fatal("expected error when lockPath is a directory")
 	}
 }
+
+func TestLot3_CodexP2_BlockedHandoffIdempotentRetryPreservesError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC)
+	admin := NewAuthContext("adm-codex-p2", "tenant-a", PermPlatformSettingsSecretRefManage, PermPlatformSettingsSecretRefRead).
+		WithStepUp(now.Add(-time.Minute), "su-codex-p2")
+
+	runScenario := func(t *testing.T, name string, store SecretReferenceStore) {
+		t.Helper()
+		svc, _, _ := newTestConfiguredSecretService(store, func() time.Time { return now })
+		if _, err := svc.RegisterSecretReference(ctx, admin, RegisterSecretReferenceRequest{
+			TenantID: "tenant-a", RefID: "sec-blocked-retry", Purpose: "codex-p2", SecretType: "api-token",
+			OpaqueLocator: "opaque:codex-p2", InitialState: SecretRefStateActive,
+		}); err != nil {
+			t.Fatalf("%s register: %v", name, err)
+		}
+		req := ExternalOperationHandoffRequest{
+			TenantID: "tenant-a", RefID: "sec-blocked-retry", Operation: "rotate-underlying-secret",
+			TargetTechnicalOwner: "", IdempotencyKey: "idem-blocked-owner-01", Reason: "missing owner",
+		}
+		first, err1 := svc.PrepareExternalOperationHandoff(ctx, admin, req)
+		if !errors.Is(err1, ErrExternalOwnerUnassigned) || first == nil || first.Status != HandoffStatusBlockedNoOwner {
+			t.Fatalf("%s first call: want blocked + ErrExternalOwnerUnassigned, got handoff=%#v err=%v", name, first, err1)
+		}
+		// Identical sequential retry MUST preserve ErrExternalOwnerUnassigned and return the exact same blocked handoff!
+		retry, err2 := svc.PrepareExternalOperationHandoff(ctx, admin, req)
+		if !errors.Is(err2, ErrExternalOwnerUnassigned) || retry == nil || retry.Status != HandoffStatusBlockedNoOwner || retry.HandoffID != first.HandoffID {
+			t.Fatalf("%s retry call: Codex P2 violated — want same blocked handoff %s + ErrExternalOwnerUnassigned, got handoff=%#v err=%v", name, first.HandoffID, retry, err2)
+		}
+		// Reusing the same idempotency key with a different owner MUST still fail with ErrAlreadyExists!
+		conflictReq := req
+		conflictReq.TargetTechnicalOwner = "vault-ops"
+		if _, err3 := svc.PrepareExternalOperationHandoff(ctx, admin, conflictReq); !errors.Is(err3, ErrAlreadyExists) {
+			t.Fatalf("%s conflicting retry: want ErrAlreadyExists, got %v", name, err3)
+		}
+	}
+
+	runScenario(t, "in-memory", NewInMemorySecretReferenceStore())
+
+	filePath := filepath.Join(t.TempDir(), "codex-p2-blocked.json")
+	fs1, err := NewFileSecretReferenceStore(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runScenario(t, "durable-file", fs1)
+
+	// Concurrent blocked retries with same IdempotencyKey across two store instances MUST all return ErrExternalOwnerUnassigned!
+	fs2, err := NewFileSecretReferenceStore(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc1, _, _ := newTestConfiguredSecretService(fs1, func() time.Time { return now })
+	svc2, _, _ := newTestConfiguredSecretService(fs2, func() time.Time { return now })
+	var wg sync.WaitGroup
+	ids := make([]string, 6)
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			target := svc1
+			if idx%2 == 1 {
+				target = svc2
+			}
+			h, e := target.PrepareExternalOperationHandoff(ctx, admin, ExternalOperationHandoffRequest{
+				TenantID: "tenant-a", RefID: "sec-blocked-retry", Operation: "rotate-underlying-secret",
+				TargetTechnicalOwner: "", IdempotencyKey: "idem-blocked-concurrent-01", Reason: "concurrent missing owner",
+			})
+			if !errors.Is(e, ErrExternalOwnerUnassigned) || h == nil || h.Status != HandoffStatusBlockedNoOwner {
+				t.Errorf("concurrent blocked retry %d: want blocked + ErrExternalOwnerUnassigned, got h=%#v err=%v", idx, h, e)
+				return
+			}
+			ids[idx] = h.HandoffID
+		}(i)
+	}
+	wg.Wait()
+	for i := 1; i < len(ids); i++ {
+		if ids[i] == "" || ids[i] != ids[0] {
+			t.Fatalf("concurrent blocked retries returned divergent HandoffIDs: %v", ids)
+		}
+	}
+}
