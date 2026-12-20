@@ -285,13 +285,20 @@ func TestRuntimeSecurityAdaptersAreExplicitForKnownRuntimes(t *testing.T) {
 		t.Fatal("missing explicit Event Search frontend runtime security adapter")
 	}
 	if frontend.RuntimeKind != "node" || frontend.RuntimeRoot != eventSearchFrontendSecurityRuntimeRoot ||
-		len(frontend.TestFiles) != 5 || len(frontend.CoverageIncludes) != 4 ||
+		len(frontend.TestFiles) != 7 || len(frontend.CoverageIncludes) != 6 ||
 		frontend.AuthorizationTestRegex == "" || frontend.TenantTestRegex == "" ||
-		!containsString(frontend.TestFiles, "e2e.test.mjs") {
+		!containsString(frontend.TestFiles, "e2e.test.mjs") ||
+		!containsString(frontend.TestFiles, "inspection.test.mjs") ||
+		!containsString(frontend.TestFiles, "inspection-http.test.mjs") ||
+		!containsString(frontend.CoverageIncludes, "inspection.mjs") ||
+		!containsString(frontend.CoverageIncludes, "inspection-http.mjs") {
 		t.Fatalf("incomplete frontend runtime security adapter: %#v", frontend)
 	}
 	if len(adapters) != 14 {
 		t.Fatalf("unexpected implicit runtime security adapters: %#v", adapters)
+	}
+	if err := validateAllRuntimeSecurityAdapters(adapters); err != nil {
+		t.Fatalf("runtime security adapter manifests failed ENG-05 validation: %v", err)
 	}
 }
 
@@ -682,5 +689,94 @@ func TestComputeWatchedTreeDigestAndPolicyValidation(t *testing.T) {
 		baseRuntimePolicy(scope), badEv, []string{"README.md"}, commit,
 	); err == nil {
 		t.Fatal("expected malformed watched_tree_digest in evaluateSecurityTestPolicy to fail")
+	}
+}
+
+func TestENG05_SecurityManifestRejectsWildcardAndGenericSingleTestReuse(t *testing.T) {
+	validManifest := func() runtimeSecurityAdapter {
+		return runtimeSecurityAdapter{
+			BoundaryID:             "sample-runtime",
+			RuntimeRoot:            "product-runtime/sample",
+			RuntimeKind:            "go",
+			ModuleIdentity:         "example.invalid/sample",
+			AuthorizationTestRegex: "^TestAuthDenied$",
+			TenantTestRegex:        "^TestCrossTenantDenied$",
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: true, RequiredTests: []string{"TestSessionInvalidRejected"}},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestAuthDenied"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestCrossTenantDenied"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestCrossEnvDenied"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestRevokedPrincipalDenied"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestSecretsRedacted"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestForgedTokenRejected"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestConcurrentWritesSafe"}},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestDurableReloadSafe"}},
+			},
+		}
+	}
+
+	if err := validateRuntimeSecurityAdapterManifest(validManifest()); err != nil {
+		t.Fatalf("expected valid explicit manifest to pass: %v", err)
+	}
+
+	// 1. Permissive wildcard regex in AuthorizationTestRegex or TenantTestRegex must fail closed.
+	wildAuth := validManifest()
+	wildAuth.AuthorizationTestRegex = "^Test.*Authorization.*"
+	if err := validateRuntimeSecurityAdapterManifest(wildAuth); err == nil {
+		t.Fatal("expected wildcard AuthorizationTestRegex to fail closed")
+	}
+	wildTenant := validManifest()
+	wildTenant.TenantTestRegex = "^TestTenant.+"
+	if err := validateRuntimeSecurityAdapterManifest(wildTenant); err == nil {
+		t.Fatal("expected wildcard TenantTestRegex to fail closed")
+	}
+
+	// 2. Wildcard inside RequiredTests must fail closed.
+	wildGuarantee := validManifest()
+	wildGuarantee.SecurityGuarantees[1].RequiredTests = []string{"TestAuth.*"}
+	if err := validateRuntimeSecurityAdapterManifest(wildGuarantee); err == nil {
+		t.Fatal("expected wildcard in SecurityGuarantees to fail closed")
+	}
+
+	// 3. Generic single authorization test reused across all categories MUST fail closed.
+	genericAll := validManifest()
+	for i := range genericAll.SecurityGuarantees {
+		genericAll.SecurityGuarantees[i].Required = true
+		genericAll.SecurityGuarantees[i].RequiredTests = []string{"TestGenericAuthorization"}
+	}
+	if err := validateRuntimeSecurityAdapterManifest(genericAll); err == nil {
+		t.Fatal("expected single generic authorization test reused across all guarantees to fail closed")
+	}
+
+	// 4. Identical authorization and tenant_isolation sets must fail closed.
+	sameAuthTenant := validManifest()
+	sameAuthTenant.SecurityGuarantees[2].RequiredTests = []string{"TestAuthDenied"}
+	if err := validateRuntimeSecurityAdapterManifest(sameAuthTenant); err == nil {
+		t.Fatal("expected identical authorization and tenant_isolation test sets to fail closed")
+	}
+
+	// 5. Missing canonical guarantee fails closed.
+	missingGuarantee := validManifest()
+	missingGuarantee.SecurityGuarantees = missingGuarantee.SecurityGuarantees[:8]
+	if err := validateRuntimeSecurityAdapterManifest(missingGuarantee); err == nil {
+		t.Fatal("expected missing canonical guarantee to fail closed")
+	}
+
+	// 6. verifyGoExactMandatoryTests enforces exact run+pass in exact module and rejects skip/fail/missing.
+	pkg := "example.invalid/sample"
+	line := func(action, p, test string) string {
+		return `{"Action":"` + action + `","Package":"` + p + `","Test":"` + test + `"}` + "\n"
+	}
+	okStream := line("run", pkg, "TestAuthDenied") + line("pass", pkg, "TestAuthDenied") +
+		line("run", pkg, "TestCrossTenantDenied") + line("pass", pkg, "TestCrossTenantDenied")
+	if err := verifyGoExactMandatoryTests([]byte(okStream), []string{"TestAuthDenied", "TestCrossTenantDenied"}, pkg); err != nil {
+		t.Fatalf("expected valid Go mandatory test stream to pass: %v", err)
+	}
+	skipStream := line("run", pkg, "TestAuthDenied") + line("skip", pkg, "TestAuthDenied")
+	if err := verifyGoExactMandatoryTests([]byte(skipStream), []string{"TestAuthDenied"}, pkg); err == nil {
+		t.Fatal("expected skipped mandatory Go test to fail closed")
+	}
+	if err := verifyGoExactMandatoryTests([]byte(line("run", pkg, "TestGenericAuthorization")+line("pass", pkg, "TestGenericAuthorization")), []string{"TestCrossTenantDenied"}, pkg); err == nil {
+		t.Fatal("expected generic auth test to fail when distinct tenant isolation test is required")
 	}
 }

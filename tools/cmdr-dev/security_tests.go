@@ -98,8 +98,8 @@ const (
 	savedQueryAssetsTenantTestRegexp             = "^TestProjectMatchesPredeclaredContractFixtures$/(^missing-tenant-is-rejected$|^wildcard-tenant-is-rejected$|^cross-tenant-asset-is-rejected$|^cross-tenant-query-is-rejected$|^cross-tenant-source-is-rejected$)"
 	commandWorkQueueSecurityRuntimeRoot          = "product-runtime/work-queue"
 	commandWorkQueueSecurityModuleIdentity       = "github.com/tobianahillel-afk/cmdr/product-runtime/work-queue"
-	commandWorkQueueAuthorizationTestRegexp      = "^TestCanonicalSixViewsWithRealAuthorization$|^TestReadOnlyQueueFailsClosedForMissingScopeViewAndProvider$"
-	commandWorkQueueTenantTestRegexp             = "^TestReadOnlyQueueFailsClosedForMissingScopeViewAndProvider$|^TestCanonicalSixViewsWithRealAuthorization$"
+	commandWorkQueueAuthorizationTestRegexp      = "^(TestSingleCommandRouteRendersCanonicalSixViewsWithIndependentOwnerACL|TestCommandHTTPRejectsMissingHostAuthRevocationAndOwnerFailure)$"
+	commandWorkQueueTenantTestRegexp             = "^(TestCommandRouteNeverTrustsClientScopeOrUnrecognizedView|TestCommandAdversarialGuardsMSSPPolicyRevocationAndCorruptSnapshots)$"
 	caseQueueSecurityRuntimeRoot                 = "product-runtime/case-queue"
 	caseQueueSecurityModuleIdentity              = "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
 	caseQueueAuthorizationTestRegexp             = "^TestProjectMatchesPredeclaredContractFixtures$/^permission-filtered-case-is-hidden$"
@@ -115,8 +115,27 @@ const (
 
 const eventInspectionHostSecurityRuntimeRoot = "product-runtime/event-inspection-host"
 const eventInspectionHostSecurityModuleIdentity = "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host"
-const eventInspectionHostAuthorizationTestRegexp = "^TestDeniedSearchNeverCallsTelemetryAndDenialsAreGeneric$"
-const eventInspectionHostTenantTestRegexp = "^TestSessionScopeIsNeverTakenFromClient$"
+const eventInspectionHostAuthorizationTestRegexp = "^(TestDeniedSearchNeverCallsTelemetryAndDenialsAreGeneric|TestHTTPPivotRequiresDistinctHostActionGrant)$"
+const eventInspectionHostTenantTestRegexp = "^(TestSessionScopeIsNeverTakenFromClient|TestAUDIT_H_StrictEnvironmentAndWildcardHardening)$"
+
+var canonicalSecurityGuarantees = []string{
+	"authentication",
+	"authorization",
+	"tenant_isolation",
+	"environment_isolation",
+	"revocation",
+	"redaction",
+	"integrity",
+	"concurrency",
+	"persistence",
+}
+
+type SecurityGuaranteeRequirement struct {
+	Guarantee     string
+	Required      bool
+	NotApplicable string
+	RequiredTests []string
+}
 
 type runtimeSecurityAdapter struct {
 	BoundaryID             string
@@ -127,6 +146,7 @@ type runtimeSecurityAdapter struct {
 	CoverageIncludes       []string
 	AuthorizationTestRegex string
 	TenantTestRegex        string
+	SecurityGuarantees     []SecurityGuaranteeRequirement
 }
 
 func runtimeSecurityAdapters() map[string]runtimeSecurityAdapter {
@@ -136,94 +156,375 @@ func runtimeSecurityAdapters() map[string]runtimeSecurityAdapter {
 			ModuleIdentity:         pilotSecurityModuleIdentity,
 			AuthorizationTestRegex: pilotAuthorizationTestRegexp,
 			TenantTestRegex:        pilotTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "pure in-process envelope projector; session authentication owned by HTTP hosts"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/permission-denied-masks-protected-refs", "TestProjectUnknownAuthorizationFailsClosed"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/tenant-change-clears-inherited-environment", "TestProjectRejectsInvalidTenantReferences"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/environment-tenant-mismatch-is-cleared"}},
+				{Guarantee: "revocation", Required: false, NotApplicable: "stateless projector; live revocation enforced by host ReturnRouteAuthorizer implementations"},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/permission-denied-masks-protected-refs", "TestAUDIT_L_ReturnContextHardening"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestProjectRejectsUnsafeReturnOrigins"}},
+				{Guarantee: "concurrency", Required: false, NotApplicable: "pure stateless value projection with zero shared mutable state"},
+				{Guarantee: "persistence", Required: false, NotApplicable: "pure stateless context envelope projector with no durable store"},
+			},
 		},
 		eventSearchRuntimeBoundaryID: {
 			BoundaryID: eventSearchRuntimeBoundaryID, RuntimeRoot: eventSearchSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         eventSearchSecurityModuleIdentity,
 			AuthorizationTestRegex: eventSearchAuthorizationTestRegexp,
 			TenantTestRegex:        eventSearchTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "domain search engine receives pre-authenticated actor scope from HTTP/CLI hosts"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestValidateContractFixtures/permission-denied-masks-protected-data", "TestOrchestratorOperationAuthorizerAndProvenance"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestValidateContractFixtures/missing-tenant-is-rejected", "TestValidateContractFixtures/wildcard-tenant-is-rejected", "TestValidateContractFixtures/cross-tenant-is-rejected", "TestSearchJobRejectsCrossTenantBackendResultWithoutLeakingReferences"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestValidateHardeningEnvironmentAndQueryStructure", "TestAUDIT_H_CreateAuthorizedAndStrictBackendEnvironment"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestAUDIT_I_L2Round1AdversarialRegressions"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestSearchJobBackendErrorFailsWithoutPersistingErrorText"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestSearchJobTerminalStateCannotRestartInPlace", "TestValidateBackendResultRejectsMalformedEvidence"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency"}},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestPhase3EventSearchEnginePersistenceAndCaseLink", "TestAUDIT_I_StoreAndCoordinatorEdgeCases"}},
+			},
 		},
 		eventInspectionRuntimeBoundaryID: {
 			BoundaryID: eventInspectionRuntimeBoundaryID, RuntimeRoot: eventInspectionSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         eventInspectionSecurityModuleIdentity,
 			AuthorizationTestRegex: eventInspectionAuthorizationTestRegexp,
 			TenantTestRegex:        eventInspectionTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "stateless domain inspector; authentication verified by event-inspection-http-host-runtime"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/permission-denied-masks-projection", "TestPhase3EventInspectionActionsAndOpen013Open014"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/missing-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/wildcard-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/event-tenant-mismatch-is-rejected"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestProjectHardeningEnvironmentAndTimestamps"}},
+				{Guarantee: "revocation", Required: false, NotApplicable: "stateless domain projection; live revocation verified by event-inspection-http-host-runtime"},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestRawDeniedNeverLeaksOrSynthesizesRawContent", "TestPreparePivotRejectsRestrictedValueBeforeLookup"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestProjectionDeepCopiesCallerOwnedData", "TestPreparePivotRequiresValueFromVisibleProjection"}},
+				{Guarantee: "concurrency", Required: false, NotApplicable: "pure stateless projection/pivot functions with deep-copied outputs"},
+				{Guarantee: "persistence", Required: false, NotApplicable: "pure stateless inspection and pivot builder with no durable store"},
+			},
 		},
 		"event-inspection-http-host-runtime": {
 			BoundaryID: "event-inspection-http-host-runtime", RuntimeRoot: eventInspectionHostSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         eventInspectionHostSecurityModuleIdentity,
 			AuthorizationTestRegex: eventInspectionHostAuthorizationTestRegexp,
 			TenantTestRegex:        eventInspectionHostTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: true, RequiredTests: []string{"TestVerifiedSessionResolverFailClosedExpiryAndRevocation"}},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestDeniedSearchNeverCallsTelemetryAndDenialsAreGeneric", "TestHTTPPivotRequiresDistinctHostActionGrant"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestSessionScopeIsNeverTakenFromClient", "TestHTTPPivotMalformedAndCrossScopeRequestsFailWithoutOwnerOrSensitiveBytes"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestAUDIT_H_StrictEnvironmentAndWildcardHardening"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestMalformedAndRevokedSourceNeverPublishesPreviousData", "TestHTTPPivotDraftIndependentlyReauthorizesSelectedSearchAndEvent"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestInvalidProviderFieldsAndPayloadCannotEscapeInError", "TestHTTPPivotNeverCopiesDeniedRawDerivedOrForgedScope"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestUnknownUnboundedAndNonPostRequestsAreRejectedPreAuth", "TestDAST_EventInspectionHost"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestHTTPPivotCancellationAndOwnerFailureNeverReturnDraft"}},
+				{Guarantee: "persistence", Required: false, NotApplicable: "HTTP host delegates durable storage to event-search and case-queue owners"},
+			},
 		},
 		huntManagementRuntimeBoundaryID: {
 			BoundaryID: huntManagementRuntimeBoundaryID, RuntimeRoot: huntManagementSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         huntManagementSecurityModuleIdentity,
 			AuthorizationTestRegex: huntManagementAuthorizationTestRegexp,
 			TenantTestRegex:        huntManagementTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "domain hunt service receives authenticated actor scope from workspace host"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/denied-reference-is-rejected", "TestAUDIT_J_HuntScopeAndOwnerResolution"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/missing-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/wildcard-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-workspace-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-reference-is-rejected"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestPhase3HuntManagementNegativeAndStoreCoverage"}},
+				{Guarantee: "revocation", Required: false, NotApplicable: "delegates live source/query revocation to injected workspace resolvers tested in case-search-workbench-runtime"},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestProjectionDoesNotSynthesizeOptionalCorrelationOrProvenance"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestProjectionDeepCopiesCallerOwnedWorkspace", "TestProjectionPreservesCanonicalOwnershipVersionAndProvenance"}},
+				{Guarantee: "concurrency", Required: false, NotApplicable: "single-store mutex-guarded service; multi-instance concurrency hardening tracked in Lot 3"},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion"}},
+			},
 		},
 		savedQueryAssetsRuntimeBoundaryID: {
 			BoundaryID: savedQueryAssetsRuntimeBoundaryID, RuntimeRoot: savedQueryAssetsSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         savedQueryAssetsSecurityModuleIdentity,
 			AuthorizationTestRegex: savedQueryAssetsAuthorizationTestRegexp,
 			TenantTestRegex:        savedQueryAssetsTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "domain saved query service receives authenticated actor scope from workspace host"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/asset-access-denied-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/query-access-denied-is-rejected"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/missing-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/wildcard-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-asset-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-query-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-source-is-rejected"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestAUDIT_J_SavedQueryAssetsScopeAndOwnerResolution"}},
+				{Guarantee: "revocation", Required: false, NotApplicable: "delegates live execution revocation to event-search and workspace operation authorizer"},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestProjectionDoesNotSynthesizeOptionalMetadata"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestBuildExecutionHandoffDeepCopiesProjectionAndParameterValues", "TestBuildExecutionHandoffRejectsIneligibleProjection"}},
+				{Guarantee: "concurrency", Required: false, NotApplicable: "single-store mutex-guarded service; multi-instance concurrency hardening tracked in Lot 3"},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestPhase3SavedQueryAssetsLifecycleVersioningAndEventSearchExecution", "TestPhase3SavedQueryAssetsNegativeAndStoreCoverage"}},
+			},
 		},
 		"command-work-queue-runtime": {
 			BoundaryID: "command-work-queue-runtime", RuntimeRoot: commandWorkQueueSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         commandWorkQueueSecurityModuleIdentity,
 			AuthorizationTestRegex: commandWorkQueueAuthorizationTestRegexp,
 			TenantTestRegex:        commandWorkQueueTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: true, RequiredTests: []string{"TestIncidentDetailRejectsNonHTMLMethodAndUnavailableSession"}},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestSingleCommandRouteRendersCanonicalSixViewsWithIndependentOwnerACL", "TestCommandHTTPRejectsMissingHostAuthRevocationAndOwnerFailure"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestCommandRouteNeverTrustsClientScopeOrUnrecognizedView", "TestCommandAdversarialGuardsMSSPPolicyRevocationAndCorruptSnapshots"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestMyWorkOperationalRelationsPreserveExistingRouteAndRevocation"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestFactorSourceDenialAndProviderErrorNeverRevealPartialSelectedRow", "TestCanonicalOwnershipViewEscapesUntrustedRegistryText"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestDAST_CommandWorkQueue", "TestCommandL2Round1All12FindingsRegressions"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestCommandConcurrentRaceHardening"}},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestCommandCapabilitiesFullLifecycleAndPersistence", "TestCommandNegativeMatrixAndPersistenceRollback"}},
+			},
 		},
 		caseQueueRuntimeBoundaryID: {
 			BoundaryID: caseQueueRuntimeBoundaryID, RuntimeRoot: caseQueueSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         caseQueueSecurityModuleIdentity,
 			AuthorizationTestRegex: caseQueueAuthorizationTestRegexp,
 			TenantTestRegex:        caseQueueTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "domain case queue and investigation store receives authenticated actor scope from hosts"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/permission-filtered-case-is-hidden", "TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesPredeclaredContractFixtures/missing-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/wildcard-tenant-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-case-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-incident-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-finding-is-rejected", "TestProjectMatchesPredeclaredContractFixtures/cross-tenant-saved-view-is-rejected"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestAUDIT_J_CaseQueueScopeAndOwnerResolution"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestCaseWorkspaceRestoreRevalidatesAuthorityAndVersion"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestApplySavedViewFallsBackWithoutLeakingDeniedConfiguration"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestCaseWorkspaceRestoreRejectsMalformedOrForgedTokens", "TestL2Round1SnapshotIntegrityAndLinkKinds"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestL2Round1AdversarialRegressionsP1P2"}},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestInvestigateCaseLifecycleSavedViewsResolverAndPersistence", "TestEvidenceFindingInvariantsAndPersistenceRollback"}},
+			},
 		},
 		"command-investigate-host-runtime": {
-			BoundaryID:  "command-investigate-host-runtime",
-			RuntimeRoot: "product-runtime/command-investigate-host", RuntimeKind: "go",
+			BoundaryID:             "command-investigate-host-runtime",
+			RuntimeRoot:            "product-runtime/command-investigate-host",
+			RuntimeKind:            "go",
 			ModuleIdentity:         "github.com/tobianahillel-afk/cmdr/product-runtime/command-investigate-host",
-			AuthorizationTestRegex: "^TestRealSameOriginCommandToInvestigateNavigationIndependentlyReauthorizes$|^TestSameOriginHostRoutesFailClosedWithoutGrantingOrRedirecting$",
-			TenantTestRegex:        "^TestRealSameOriginCommandToInvestigateNavigationIndependentlyReauthorizes$|^TestSameOriginHostRoutesFailClosedWithoutGrantingOrRedirecting$",
+			AuthorizationTestRegex: "^(TestRealSameOriginCommandToInvestigateNavigationIndependentlyReauthorizes|TestSameOriginHostRoutesFailClosedWithoutGrantingOrRedirecting)$",
+			TenantTestRegex:        "^(TestCommandInvestigateContextPreservationAndReturnScrubbing|TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards)$",
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: true, RequiredTests: []string{"TestWorkspaceSessionResolverFailClosedExpiryAndRevocation"}},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestRealSameOriginCommandToInvestigateNavigationIndependentlyReauthorizes", "TestSameOriginHostRoutesFailClosedWithoutGrantingOrRedirecting"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestCommandInvestigateContextPreservationAndReturnScrubbing"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestWorkspaceSessionResolverFailClosedExpiryAndRevocation", "TestCommandInvestigateContextPreservationAndReturnScrubbing"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestCommandCaseNavigationRendersOnlyAuthorizedTimelineCorrectionState"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestDAST_CommandInvestigateHost", "TestHostRejectsNilOrUnroutableRequestWithoutInvokingOwners"}},
+				{Guarantee: "concurrency", Required: false, NotApplicable: "composition host delegates concurrent store access to work-queue and case-queue"},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestCommandLinkedCaseOpensActualOwnerAuthorizedHTMLTimeline"}},
+			},
 		},
 		"investigation-timeline-runtime": {
 			BoundaryID: "investigation-timeline-runtime", RuntimeRoot: investigationTimelineSecurityRuntimeRoot, RuntimeKind: "go",
 			ModuleIdentity:         investigationTimelineSecurityModuleIdentity,
 			AuthorizationTestRegex: investigationTimelineAuthorizationTestRegexp,
 			TenantTestRegex:        investigationTimelineTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: true, RequiredTests: []string{"TestCaseTimelineHTTPRejectsMalformedAuthenticatedSession"}},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestProjectMatchesContractFixtures/case-denied", "TestProjectMatchesContractFixtures/timeline-denied", "TestProjectMatchesContractFixtures/unknown-case-access-denied", "TestProjectMatchesContractFixtures/hidden-source-masked"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesContractFixtures/no-tenant-denied", "TestProjectMatchesContractFixtures/wildcard-tenant-denied", "TestProjectMatchesContractFixtures/cross-tenant-entry-masked"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestProjectMatchesContractFixtures/no-environment-denied"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestCaseDiscoveryRevocationDuringEnumerationFailsClosed", "TestCaseSourceNavigationRejectsRevokedDestination"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestProjectMasksInaccessibleSupersessionReferences", "TestCaseHTMLTemplateEscapesAllSourceControlledFields"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestDAST_InvestigationTimeline", "TestCaseTimelineHTTPRejectsMutationOrBody"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestMemoryOwnerInputImmutabilityAndConcurrentReads"}},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestDurableTimelineMutationsHTTPAndPersistence", "TestDurableTimelineStoreErrorsAndGuards"}},
+			},
 		},
 		"event-search-frontend-runtime": {
 			BoundaryID: "event-search-frontend-runtime", RuntimeRoot: eventSearchFrontendSecurityRuntimeRoot, RuntimeKind: "node",
-			TestFiles:              []string{"state.test.mjs", "shell.test.mjs", "results.test.mjs", "integration.test.mjs", "e2e.test.mjs"},
-			CoverageIncludes:       []string{"state.mjs", "shell.mjs", "results.mjs", "integration.mjs"},
+			TestFiles:              []string{"state.test.mjs", "shell.test.mjs", "results.test.mjs", "integration.test.mjs", "inspection.test.mjs", "inspection-http.test.mjs", "e2e.test.mjs"},
+			CoverageIncludes:       []string{"state.mjs", "shell.mjs", "results.mjs", "integration.mjs", "inspection.mjs", "inspection-http.mjs"},
 			AuthorizationTestRegex: eventSearchFrontendAuthorizationTestRegexp,
 			TenantTestRegex:        eventSearchFrontendTenantTestRegexp,
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "client-side ES modules never hold or verify server credentials; host sessions are server-owned"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"authorization-state-cannot-be-deeplinked", "permission-denied-reveals-no-protected-content", "permission-denied-outcome-clears-results-and-exposes-no-protected-projection"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"tenant-mismatch-is-rejected", "tenant-wildcard-is-rejected", "transport-tenant-mismatch-fails-closed"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"environment-mismatch-is-rejected", "scope-change-scrubs-active-object-and-incompatible-return-path"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"revocation during slow inspection prevents publication and back cannot restore revoked context", "ambiguous host denial cannot republish cached Search results after owner revocation"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"raw denial strips raw-derived content, rejects forged raw and keeps rendered accessible", "e2e-permission-denial-clears-previous-results-and-masks-query"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"browser refuses forged pivot draft provenance and keeps Inspector available", "same-origin transport never sends draft on a client-chosen URL"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"new-execution-supersedes-stale-response", "e2e-cancellation-prevents-stale-result-publication"}},
+				{Guarantee: "persistence", Required: false, NotApplicable: "browser-side stateless view/controller ES modules with zero durable storage"},
+			},
 		},
 		"platform-settings-runtime": {
 			BoundaryID:             "platform-settings-runtime",
 			RuntimeRoot:            "product-runtime/platform-settings",
 			RuntimeKind:            "go",
 			ModuleIdentity:         "github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings",
-			AuthorizationTestRegex: "^TestAuthorization.*",
-			TenantTestRegex:        "^TestTenantIsolation.*|^TestAuthorizationAndTenantIsolation.*",
+			AuthorizationTestRegex: "^(TestAuthorizationSecretReferenceDeniedAndSoDStepUp|TestDefaultClass2GovernanceGateFailClosedAndRevocation)$",
+			TenantTestRegex:        "^(TestTenantIsolationSecretReferenceAndConsumerBoundary|TestAuthorizationAndTenantIsolationDependencyProjection)$",
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "settings service receives pre-authenticated AuthContext from host middleware"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestAuthorizationSecretReferenceDeniedAndSoDStepUp", "TestDefaultClass2GovernanceGateFailClosedAndRevocation"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestTenantIsolationSecretReferenceAndConsumerBoundary", "TestAuthorizationAndTenantIsolationDependencyProjection"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestContextPreservationServiceAndSettingsReturnRouteAuthorizer"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestSecretReferenceLifecycleExternalHandoffAndAudit"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestL2Round1SecretReferenceSecurityRegressions"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestL2Round1DependencyProjectionSecurityRegressions"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestSecretReferenceConcurrencyRace"}},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestFileSecretReferenceStoreDurabilityAndLimits", "TestFileDependencyProjectionStoreDurabilityAndRace"}},
+			},
 		},
 		"studio-catalog-runtime": {
 			BoundaryID:             "studio-catalog-runtime",
 			RuntimeRoot:            "product-runtime/studio-catalog",
 			RuntimeKind:            "go",
 			ModuleIdentity:         "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
-			AuthorizationTestRegex: "^Test.*Authorization.*|^Test.*Permission.*|^Test.*Access.*",
-			TenantTestRegex:        "^Test.*Tenant.*",
+			AuthorizationTestRegex: "^(TestTool_Inspect_PermissionDenied|TestTool_CreateDraft_PermissionDenied|TestChallenger_DefectB_ToolRBACMutations_ReadOnlyRejected|TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation)$",
+			TenantTestRegex:        "^(TestAdversarial_CrossTenant_OpenForeignAsset_ReturnsUniform404|TestToolInput_CrossTenantIsolation_Enforced|TestChallenger_DefectA_TenantIsolationEnforcement)$",
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "domain studio service receives authenticated AuthContext from Studio host"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestTool_Inspect_PermissionDenied", "TestTool_CreateDraft_PermissionDenied", "TestChallenger_DefectB_ToolRBACMutations_ReadOnlyRejected", "TestREM04_AuditE_RuntimeAvailabilityAuthoritySeparation"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestAdversarial_CrossTenant_OpenForeignAsset_ReturnsUniform404", "TestToolInput_CrossTenantIsolation_Enforced", "TestChallenger_DefectA_TenantIsolationEnforcement"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestREM01_StudioEnvironmentIsolationMatrix", "TestCAPSTD004_A_EnvironmentIsolationAndScopePropagation"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestDefaultOpen013PolicyPortFailClosedAndRevocation", "TestCAP_SET_009_WiredIntoCAP_STD_004_ToolInputValidation"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestChallenge_DraftBindings_SecretNonDisclosure", "TestCAPSTD005_Adversarial_SecretRedactionAndValueReceivers"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestChallenger_DefectF_SignedCursor_TamperResistanceFailsClosed", "TestREM09_AuditK_AuthoritativeToolCallProvenanceAndHardening"}},
+				{Guarantee: "concurrency", Required: true, RequiredTests: []string{"TestAdversarial_ConcurrentStoreStress", "TestChallenge_Concurrency_HighContentionHarness"}},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestFileCatalogToolAndUnifiedStoreFullLifecycleAndGuards", "TestFileToolOutputContractStoreDurabilityAndImmutability"}},
+			},
 		},
 		"case-search-workbench-runtime": {
 			BoundaryID:             "case-search-workbench-runtime",
 			RuntimeRoot:            "product-runtime/case-search-workbench",
 			RuntimeKind:            "go",
 			ModuleIdentity:         "github.com/tobianahillel-afk/cmdr/product-runtime/case-search-workbench",
-			AuthorizationTestRegex: "^TestCaseSearch.*|^TestAuthorized.*",
-			TenantTestRegex:        "^TestCaseSearch.*|^TestAuthorized.*",
+			AuthorizationTestRegex: "^(TestAuthorizedCaseSearchBoundsAndLeastPrivilege|TestWorkspaceOperationAuthorizerFailClosedAndRevocable)$",
+			TenantTestRegex:        "^(TestCaseSearchBackendRevocationAndTrustBoundaries|TestAUDIT_H_CaseSearchWorkbenchStrictAuthorizerAndEnvironment)$",
+			SecurityGuarantees: []SecurityGuaranteeRequirement{
+				{Guarantee: "authentication", Required: false, NotApplicable: "workspace integration and CLI runner receives verified principal scope from caller/host"},
+				{Guarantee: "authorization", Required: true, RequiredTests: []string{"TestAuthorizedCaseSearchBoundsAndLeastPrivilege", "TestWorkspaceOperationAuthorizerFailClosedAndRevocable"}},
+				{Guarantee: "tenant_isolation", Required: true, RequiredTests: []string{"TestCaseSearchBackendRevocationAndTrustBoundaries", "TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope"}},
+				{Guarantee: "environment_isolation", Required: true, RequiredTests: []string{"TestAUDIT_H_CaseSearchWorkbenchStrictAuthorizerAndEnvironment"}},
+				{Guarantee: "revocation", Required: true, RequiredTests: []string{"TestCaseSearchFullPaginationAndSecondPageRevocation"}},
+				{Guarantee: "redaction", Required: true, RequiredTests: []string{"TestCaseSearchJobCLIReadsActualSnapshotAndWritesNoPartialDenials"}},
+				{Guarantee: "integrity", Required: true, RequiredTests: []string{"TestDAST_CaseSearchWorkbenchHTTPBoundary", "TestCaseSearchOwnerSnapshotRejectsUnsafeFiles"}},
+				{Guarantee: "concurrency", Required: false, NotApplicable: "delegates concurrent search/case storage to event-search and case-queue owners"},
+				{Guarantee: "persistence", Required: true, RequiredTests: []string{"TestFileSourceSchemaCatalogDurabilityAndResolution", "TestAuthorizedInvestigateJourneysAtoEAndAdversarial"}},
+			},
 		},
 	}
+}
+
+func validateExactMandatoryTestName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed != name {
+		return fmt.Errorf("mandatory test name %q must be non-empty without surrounding whitespace", name)
+	}
+	if strings.ContainsAny(name, "*+?|()[]^$\\{}") {
+		return fmt.Errorf("mandatory test name %q must be an exact literal without regex metacharacters", name)
+	}
+	segments := strings.Split(name, "/")
+	if len(segments) < 1 || len(segments) > 3 {
+		return fmt.Errorf("mandatory test name %q has invalid subtest depth", name)
+	}
+	for _, seg := range segments {
+		if strings.TrimSpace(seg) == "" {
+			return fmt.Errorf("mandatory test name %q contains empty path segment", name)
+		}
+	}
+	return nil
+}
+
+func equalStringSets(a, b []string) bool {
+	sa := sortedUniqueStrings(a)
+	sb := sortedUniqueStrings(b)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// validateRuntimeSecurityAdapterManifest enforces ENG-05: every runtime adapter
+// must declare explicit, literal, non-wildcard test manifests across all 9
+// canonical security guarantees, forbid identical auth/tenant selectors, and
+// prevent a single generic test from artificially satisfying multiple guarantees.
+func validateRuntimeSecurityAdapterManifest(adapter runtimeSecurityAdapter) error {
+	for label, rx := range map[string]string{
+		"authorization": adapter.AuthorizationTestRegex,
+		"tenant":        adapter.TenantTestRegex,
+	} {
+		if strings.TrimSpace(rx) == "" {
+			return fmt.Errorf("adapter %s missing %s selector", adapter.BoundaryID, label)
+		}
+		if strings.Contains(rx, ".*") || strings.Contains(rx, ".+") {
+			return fmt.Errorf("adapter %s %s selector %q must not use permissive wildcard regexes", adapter.BoundaryID, label, rx)
+		}
+	}
+	if adapter.AuthorizationTestRegex == adapter.TenantTestRegex {
+		return fmt.Errorf("adapter %s reuses identical regex for authorization and tenant isolation", adapter.BoundaryID)
+	}
+	byGuarantee := make(map[string]SecurityGuaranteeRequirement, len(adapter.SecurityGuarantees))
+	for _, req := range adapter.SecurityGuarantees {
+		if _, dup := byGuarantee[req.Guarantee]; dup {
+			return fmt.Errorf("adapter %s duplicates security guarantee %q", adapter.BoundaryID, req.Guarantee)
+		}
+		byGuarantee[req.Guarantee] = req
+	}
+	for _, canonical := range canonicalSecurityGuarantees {
+		req, ok := byGuarantee[canonical]
+		if !ok {
+			return fmt.Errorf("adapter %s missing canonical security guarantee %q", adapter.BoundaryID, canonical)
+		}
+		if req.Required {
+			if len(req.RequiredTests) == 0 {
+				return fmt.Errorf("adapter %s required security guarantee %q has no mandatory tests", adapter.BoundaryID, canonical)
+			}
+			seen := map[string]bool{}
+			for _, tn := range req.RequiredTests {
+				if err := validateExactMandatoryTestName(tn); err != nil {
+					return fmt.Errorf("adapter %s guarantee %q: %w", adapter.BoundaryID, canonical, err)
+				}
+				if seen[tn] {
+					return fmt.Errorf("adapter %s guarantee %q duplicates test %q", adapter.BoundaryID, canonical, tn)
+				}
+				seen[tn] = true
+			}
+		} else if strings.TrimSpace(req.NotApplicable) == "" {
+			return fmt.Errorf("adapter %s non-required guarantee %q requires explicit rationale", adapter.BoundaryID, canonical)
+		}
+	}
+	if len(byGuarantee) != len(canonicalSecurityGuarantees) {
+		return fmt.Errorf("adapter %s contains unknown security guarantee entries", adapter.BoundaryID)
+	}
+
+	authReq := byGuarantee["authorization"]
+	tenantReq := byGuarantee["tenant_isolation"]
+	if authReq.Required && tenantReq.Required && equalStringSets(authReq.RequiredTests, tenantReq.RequiredTests) {
+		return fmt.Errorf("adapter %s reuses identical mandatory test set for authorization and tenant_isolation", adapter.BoundaryID)
+	}
+
+	// Anti-cheat: forbid reusing the exact same test set across any two required
+	// guarantees (so one generic auth test cannot satisfy multiple categories).
+	var requiredList []SecurityGuaranteeRequirement
+	for _, canonical := range canonicalSecurityGuarantees {
+		if req := byGuarantee[canonical]; req.Required {
+			requiredList = append(requiredList, req)
+		}
+	}
+	for i := 0; i < len(requiredList); i++ {
+		for j := i + 1; j < len(requiredList); j++ {
+			if equalStringSets(requiredList[i].RequiredTests, requiredList[j].RequiredTests) {
+				return fmt.Errorf("adapter %s reuses identical mandatory test set across distinct guarantees %q and %q",
+					adapter.BoundaryID, requiredList[i].Guarantee, requiredList[j].Guarantee)
+			}
+		}
+	}
+	return nil
+}
+
+func validateAllRuntimeSecurityAdapters(adapters map[string]runtimeSecurityAdapter) error {
+	ids := make([]string, 0, len(adapters))
+	for id := range adapters {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if err := validateRuntimeSecurityAdapterManifest(adapters[id]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type RuntimeCoverageMeasurement struct {
@@ -266,6 +567,9 @@ func generateMeasuredRuntimeSecurityEvidence(root, tempDir, changesFile string) 
 		scopeByBoundary[scope.BoundaryID] = scope
 	}
 	adapters := runtimeSecurityAdapters()
+	if err := validateAllRuntimeSecurityAdapters(adapters); err != nil {
+		return RuntimeSecurityEvidence{}, false, fmt.Errorf("runtime security adapter manifest invalid: %w", err)
+	}
 	measurements := map[string]RuntimeCoverageMeasurement{}
 	authorizationPassed := map[string]bool{}
 	tenantPassed := map[string]bool{}
@@ -307,16 +611,13 @@ func generateMeasuredRuntimeSecurityEvidence(root, tempDir, changesFile string) 
 		totalStatements += coverage.TotalStatements
 		coveredStatements += coverage.CoveredStatements
 
+		if err := runRuntimeSecurityGuaranteeManifest(root, adapter, scope); err != nil {
+			return RuntimeSecurityEvidence{}, false, err
+		}
 		if scope.AuthorizationRequired {
-			if err := runRuntimeNegativeTest(root, adapter, adapter.AuthorizationTestRegex, "authorization"); err != nil {
-				return RuntimeSecurityEvidence{}, false, err
-			}
 			authorizationPassed[boundaryID] = true
 		}
 		if scope.TenantIsolationRequired {
-			if err := runRuntimeNegativeTest(root, adapter, adapter.TenantTestRegex, "tenant isolation"); err != nil {
-				return RuntimeSecurityEvidence{}, false, err
-			}
 			tenantPassed[boundaryID] = true
 		}
 	}
@@ -423,6 +724,177 @@ func measureRuntimeCoverage(root, tempDir string, changedPaths []string, adapter
 		return RuntimeCoverageMeasurement{}, err
 	}
 	return parseRuntimeCoverageProfile(data, changedPaths, adapter)
+}
+
+func runRuntimeSecurityGuaranteeManifest(root string, adapter runtimeSecurityAdapter, scope RuntimeSecurityScope) error {
+	if err := validateRuntimeSecurityAdapterManifest(adapter); err != nil {
+		return err
+	}
+	byGuarantee := make(map[string]SecurityGuaranteeRequirement, len(adapter.SecurityGuarantees))
+	var allRequired []string
+	seen := map[string]bool{}
+	for _, req := range adapter.SecurityGuarantees {
+		byGuarantee[req.Guarantee] = req
+		if !req.Required {
+			continue
+		}
+		for _, tn := range req.RequiredTests {
+			if !seen[tn] {
+				seen[tn] = true
+				allRequired = append(allRequired, tn)
+			}
+		}
+	}
+	if scope.AuthorizationRequired && !byGuarantee["authorization"].Required {
+		return fmt.Errorf("%s security scope requires authorization but manifest marked it not-required", adapter.BoundaryID)
+	}
+	if scope.TenantIsolationRequired && !byGuarantee["tenant_isolation"].Required {
+		return fmt.Errorf("%s security scope requires tenant_isolation but manifest marked it not-required", adapter.BoundaryID)
+	}
+	if len(allRequired) == 0 {
+		return fmt.Errorf("%s security manifest defines zero required tests", adapter.BoundaryID)
+	}
+	sort.Strings(allRequired)
+	if adapter.RuntimeKind == "node" {
+		return runNodeRuntimeMandatoryTests(root, adapter, allRequired, "security-manifest")
+	}
+	return runGoRuntimeMandatoryTests(root, adapter, allRequired, "security-manifest")
+}
+
+func runGoRuntimeMandatoryTests(root string, adapter runtimeSecurityAdapter, requiredTests []string, label string) error {
+	if adapter.RuntimeKind != "" && adapter.RuntimeKind != "go" {
+		return fmt.Errorf("unsupported runtime security adapter kind %q", adapter.RuntimeKind)
+	}
+	if len(requiredTests) == 0 {
+		return fmt.Errorf("%s %s requires at least one mandatory Go test", adapter.BoundaryID, label)
+	}
+	moduleRoot, err := resolveRepoPath(root, adapter.RuntimeRoot, false)
+	if err != nil {
+		return err
+	}
+
+	var topLevel []string
+	subtestsByParent := map[string][]string{}
+	for _, tn := range requiredTests {
+		if err := validateExactMandatoryTestName(tn); err != nil {
+			return fmt.Errorf("%s %s mandatory test invalid: %w", adapter.BoundaryID, label, err)
+		}
+		if parent, sub, hasSub := strings.Cut(tn, "/"); hasSub {
+			subtestsByParent[parent] = append(subtestsByParent[parent], sub)
+		} else {
+			topLevel = append(topLevel, tn)
+		}
+	}
+	sort.Strings(topLevel)
+	if len(topLevel) > 0 {
+		quoted := make([]string, len(topLevel))
+		for i, name := range topLevel {
+			quoted[i] = regexp.QuoteMeta(name)
+		}
+		pattern := "^(" + strings.Join(quoted, "|") + ")$"
+		// #nosec G204,G702 -- fixed Go executable; pattern is exact quoted union of validated test identifiers.
+		cmd := exec.Command("go", "test", "-json", "-count=1", "-run", pattern, "./...")
+		cmd.Dir = moduleRoot
+		cmd.Env = withGoWorkOff(os.Environ())
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s %s mandatory Go tests failed: %w; %s", adapter.BoundaryID, label, err, strings.TrimSpace(stderr.String()))
+		}
+		if err := verifyGoExactMandatoryTests(stdout.Bytes(), topLevel, adapter.ModuleIdentity); err != nil {
+			return fmt.Errorf("%s %s mandatory Go test evidence invalid: %w", adapter.BoundaryID, label, err)
+		}
+	}
+
+	parents := make([]string, 0, len(subtestsByParent))
+	for p := range subtestsByParent {
+		parents = append(parents, p)
+	}
+	sort.Strings(parents)
+	for _, parent := range parents {
+		subs := sortedUniqueStrings(subtestsByParent[parent])
+		quotedSubs := make([]string, len(subs))
+		expectedFull := make([]string, len(subs))
+		for i, sub := range subs {
+			quotedSubs[i] = regexp.QuoteMeta(sub)
+			expectedFull[i] = parent + "/" + sub
+		}
+		pattern := "^" + regexp.QuoteMeta(parent) + "$/^(" + strings.Join(quotedSubs, "|") + ")$"
+		// #nosec G204,G702 -- fixed Go executable; pattern is exact quoted parent and subtest union.
+		cmd := exec.Command("go", "test", "-json", "-count=1", "-run", pattern, "./...")
+		cmd.Dir = moduleRoot
+		cmd.Env = withGoWorkOff(os.Environ())
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s %s mandatory Go subtests (%s) failed: %w; %s", adapter.BoundaryID, label, parent, err, strings.TrimSpace(stderr.String()))
+		}
+		if err := verifyGoExactMandatoryTests(stdout.Bytes(), expectedFull, adapter.ModuleIdentity); err != nil {
+			return fmt.Errorf("%s %s mandatory Go subtest evidence invalid: %w", adapter.BoundaryID, label, err)
+		}
+	}
+	return nil
+}
+
+// verifyGoExactMandatoryTests verifies that every exact required Go test name
+// (top-level or parent/subtest) actually started ("run") and passed ("pass")
+// without failing or skipping in the adapter's exact module package.
+func verifyGoExactMandatoryTests(output []byte, requiredTests []string, expectedPackage string) error {
+	if strings.TrimSpace(expectedPackage) == "" {
+		return fmt.Errorf("missing expected Go module identity for mandatory test evidence")
+	}
+	if len(requiredTests) == 0 {
+		return fmt.Errorf("required Go test list is empty")
+	}
+	const (
+		stateRun uint8 = 1 << iota
+		statePass
+		stateSkip
+		stateFail
+	)
+	observed := map[string]uint8{}
+	decoder := json.NewDecoder(bytes.NewReader(output))
+	for {
+		var event struct {
+			Action  string `json:"Action"`
+			Package string `json:"Package"`
+			Test    string `json:"Test"`
+		}
+		if err := decoder.Decode(&event); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("invalid Go test JSON event: %w", err)
+		}
+		if event.Package != expectedPackage || event.Test == "" {
+			continue
+		}
+		switch event.Action {
+		case "run":
+			observed[event.Test] |= stateRun
+		case "pass":
+			if observed[event.Test]&stateRun != 0 {
+				observed[event.Test] |= statePass
+			}
+		case "skip":
+			observed[event.Test] |= stateSkip
+		case "fail":
+			observed[event.Test] |= stateFail
+		}
+	}
+	for _, req := range requiredTests {
+		state := observed[req]
+		if state&stateFail != 0 {
+			return fmt.Errorf("required Go test %q failed in module %q", req, expectedPackage)
+		}
+		if state&stateSkip != 0 {
+			return fmt.Errorf("required Go test %q was skipped in module %q", req, expectedPackage)
+		}
+		if state&(stateRun|statePass) != (stateRun | statePass) {
+			return fmt.Errorf("required Go test %q did not run and pass in module %q", req, expectedPackage)
+		}
+	}
+	return nil
 }
 
 func runRuntimeNegativeTest(root string, adapter runtimeSecurityAdapter, pattern, label string) error {
@@ -653,6 +1125,9 @@ func runSecurityTestAudit(root, changesFile string) (SecurityTestAuditSummary, e
 	if err != nil {
 		return SecurityTestAuditSummary{}, err
 	}
+	if err := validateAllRuntimeSecurityAdapters(runtimeSecurityAdapters()); err != nil {
+		return SecurityTestAuditSummary{}, fmt.Errorf("runtime security adapter manifest invalid: %w", err)
+	}
 	implementationStates, err := detectRuntimeImplementationStates(root, architecture)
 	if err != nil {
 		return SecurityTestAuditSummary{}, err
@@ -681,6 +1156,9 @@ func runCommittedRuntimeSecurityEvidenceAudit(root string) (SecurityTestAuditSum
 	var evidence RuntimeSecurityEvidence
 	if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), &evidence); err != nil {
 		return SecurityTestAuditSummary{}, err
+	}
+	if err := validateAllRuntimeSecurityAdapters(runtimeSecurityAdapters()); err != nil {
+		return SecurityTestAuditSummary{}, fmt.Errorf("runtime security adapter manifest invalid: %w", err)
 	}
 	implementationStates, err := detectRuntimeImplementationStates(root, architecture)
 	if err != nil {

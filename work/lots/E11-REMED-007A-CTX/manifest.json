@@ -1,0 +1,107 @@
+{
+  "schema_version": 2,
+  "id": "E11-REMED-007A-CTX",
+  "title": "Lot 7 \u2014 Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
+  "type": "task",
+  "parent": "E11-REMED-000",
+  "goal": "Execute Lot 7 \u2014 Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15) with real root-cause fixes, regression tests, and independent L2 verification without inflating acceptance counters prematurely.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-SET-004",
+      "CAP-CMD-101",
+      "CAP-INV-002",
+      "CAP-INV-004",
+      "CAP-INV-110"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-006",
+      "REQ-PROD-008",
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E11-REMED-006A-CMD"
+  ],
+  "allowed_paths": [
+    "product-runtime/context-envelope/**",
+    "product-runtime/command-investigate-host/**",
+    "product-runtime/event-inspection-host/**",
+    "product-runtime/event-search-frontend/**",
+    "product-runtime/work-queue/**",
+    "product-runtime/investigation-timeline/**",
+    "engineering/implementation/**",
+    "work/lots/E11-REMED-007A-CTX/**",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Canonical Product Spec",
+    "Post-PR-#260 remediation register"
+  ],
+  "outputs": [
+    "Verified code and regression tests for E11-REMED-007A-CTX"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "No --admin merge bypass"
+  ],
+  "security_properties": [
+    "Fail-closed enforcement with positive and adversarial negative tests"
+  ],
+  "acceptance_tests": [
+    "Full Go/Node test suites pass without cache",
+    "engineering-kernel and engineering-kernel-full pass on PR and post-merge main"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "governed by registered performance targets",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "controlled within lot scope",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert lot PR commit cleanly",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "Upstream dependencies satisfied: E11-REMED-006A-CMD"
+  ],
+  "definition_of_done": [
+    "All assigned findings for E11-REMED-007A-CTX fixed, tested, L2-reviewed, and merged on main"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

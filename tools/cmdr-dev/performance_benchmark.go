@@ -56,9 +56,11 @@ type PerformanceBaselineRegistry struct {
 }
 
 type BenchmarkMeasurement struct {
-	Kind  string  `json:"kind"`
-	Unit  string  `json:"unit"`
-	Value float64 `json:"value"`
+	Kind             string    `json:"kind"`
+	Unit             string    `json:"unit"`
+	Value            float64   `json:"value"`
+	BatchOperations  int       `json:"batch_operations,omitempty"`
+	IndividualValues []float64 `json:"individual_values,omitempty"`
 }
 
 type BenchmarkSample struct {
@@ -100,6 +102,11 @@ type pilotProjectionProbeObservation struct {
 	NSPerOperation       float64 `json:"ns_per_operation"`
 	PeakHeapBytes        uint64  `json:"peak_heap_bytes"`
 	TotalAllocationBytes uint64  `json:"total_allocation_bytes"`
+}
+
+type individualLatencyProbeObservation struct {
+	pilotProjectionProbeObservation
+	IndividualLatenciesNS []int64 `json:"individual_latencies_ns,omitempty"`
 }
 
 type pilotProjectionProbe struct {
@@ -176,7 +183,7 @@ func runPerformanceBenchmarkAudit(root, stage, environmentID, changesFile string
 		}
 	}
 
-	selected := selectPerformanceTargets(registry.Targets, stage, environmentID, changed)
+	selected := selectPerformanceTargetsWithArchitecture(registry.Targets, architecture, stage, environmentID, changed)
 	return executePerformanceBenchmarkSelection(root, stage, environmentID, registry, env, benchmarkPolicy, baselines, selected)
 }
 
@@ -482,7 +489,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 					return BenchmarkSample{}, fmt.Errorf("invalid same-origin routing benchmark measurement")
 				}
 				return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-					Kind: "latency", Unit: "ns", Value: ns,
+					Kind: "latency", Unit: "ns", Value: ns, BatchOperations: 200,
 				}}}, nil
 			}
 			return BenchmarkSample{}, fmt.Errorf("real same-origin routing benchmark missing from Go output")
@@ -498,7 +505,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 
@@ -514,7 +521,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-investigation-timeline-projection-v1":
@@ -528,7 +535,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-investigation-timeline-navigation-v1":
@@ -542,7 +549,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-cmdr-dev-metadata-audit-v1":
@@ -552,7 +559,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: float64(time.Since(started).Nanoseconds()),
+				Kind: "latency", Unit: "ns", Value: float64(time.Since(started).Nanoseconds()), BatchOperations: 1,
 			}}}, nil
 		}, func() {}, nil
 	case "builtin-pilot-context-projection-v1":
@@ -566,7 +573,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-event-search-validation-v1":
@@ -580,7 +587,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-event-search-orchestration-v1":
@@ -594,7 +601,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-event-search-frontend-state-v1":
@@ -608,7 +615,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-event-inspection-projection-v1":
@@ -622,7 +629,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-event-inspection-pivot-v1":
@@ -636,7 +643,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-hunt-management-projection-v1":
@@ -650,7 +657,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-saved-query-assets-projection-v1":
@@ -664,7 +671,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-saved-query-assets-handoff-v1":
@@ -678,7 +685,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: observation.Operations,
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-platform-settings-secret-check-v1":
@@ -687,12 +694,16 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 			return nil, func() {}, err
 		}
 		return func() (BenchmarkSample, error) {
-			observation, err := probe.run(10_000)
+			observation, err := probe.run(500)
 			if err != nil {
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind:             "latency",
+				Unit:             "ns",
+				Value:            observation.NSPerOperation,
+				BatchOperations:  observation.Operations,
+				IndividualValues: int64SliceToFloat64(observation.IndividualLatenciesNS),
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-studio-catalog-browse-v1":
@@ -701,12 +712,16 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 			return nil, func() {}, err
 		}
 		return func() (BenchmarkSample, error) {
-			observation, err := probe.run(2_000)
+			observation, err := probe.run(40)
 			if err != nil {
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind:             "latency",
+				Unit:             "ns",
+				Value:            observation.NSPerOperation,
+				BatchOperations:  observation.Operations,
+				IndividualValues: int64SliceToFloat64(observation.IndividualLatenciesNS),
 			}}}, nil
 		}, cleanup, nil
 	case "builtin-case-search-workbench-search-v1":
@@ -720,7 +735,7 @@ func prepareBenchmarkHandler(root string, workload BenchmarkWorkloadDefinition) 
 				return BenchmarkSample{}, err
 			}
 			return BenchmarkSample{Measurements: []BenchmarkMeasurement{{
-				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation,
+				Kind: "latency", Unit: "ns", Value: observation.NSPerOperation, BatchOperations: 1,
 			}}}, nil
 		}, cleanup, nil
 	default:
@@ -949,6 +964,17 @@ func (probe pilotProjectionProbe) run(iterations int, mode string, memoryLimitMi
 	return observation, nil
 }
 
+func int64SliceToFloat64(items []int64) []float64 {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]float64, len(items))
+	for i, v := range items {
+		out[i] = float64(v)
+	}
+	return out
+}
+
 func evaluatePerformanceMetrics(target PerformanceTarget, env PerformanceEnvironment, samples []BenchmarkSample, baseline *PerformanceBaseline) ([]BenchmarkMetricResult, error) {
 	if len(samples) == 0 {
 		return nil, fmt.Errorf("performance target %s has no samples", target.ID)
@@ -956,14 +982,28 @@ func evaluatePerformanceMetrics(target PerformanceTarget, env PerformanceEnviron
 	var results []BenchmarkMetricResult
 	for _, metric := range target.Metrics {
 		values := make([]float64, 0, len(samples))
+		var pooledIndividual []float64
+		hasBatchMeanOnly := false
 		for i, sample := range samples {
-			value, err := measurementForMetric(sample, metric)
+			value, individual, batchOps, err := measurementDetailsForMetric(sample, metric)
 			if err != nil {
 				return nil, fmt.Errorf("performance target %s metric %s sample %d: %w", target.ID, metric.ID, i+1, err)
 			}
 			values = append(values, value)
+			if len(individual) > 0 {
+				pooledIndividual = append(pooledIndividual, individual...)
+			} else if batchOps > 1 {
+				hasBatchMeanOnly = true
+			}
 		}
-		observed, err := aggregateBenchmarkValues(values, metric.Aggregation)
+		if (metric.Aggregation == "p95" || metric.Aggregation == "p99") && hasBatchMeanOnly && len(pooledIndividual) == 0 {
+			return nil, fmt.Errorf("performance target %s metric %s claims individual %s over multi-operation batch means without per-operation latencies (ENG-07: use batch-mean-p95 or emit individual latencies)", target.ID, metric.ID, metric.Aggregation)
+		}
+		aggInput := values
+		if (metric.Aggregation == "p95" || metric.Aggregation == "p99") && len(pooledIndividual) > 0 {
+			aggInput = pooledIndividual
+		}
+		observed, err := aggregateBenchmarkValues(aggInput, metric.Aggregation)
 		if err != nil {
 			return nil, err
 		}
@@ -1015,16 +1055,33 @@ func evaluatePerformanceMetrics(target PerformanceTarget, env PerformanceEnviron
 }
 
 func measurementForMetric(sample BenchmarkSample, metric PerformanceMetricBudget) (float64, error) {
+	val, _, _, err := measurementDetailsForMetric(sample, metric)
+	return val, err
+}
+
+func measurementDetailsForMetric(sample BenchmarkSample, metric PerformanceMetricBudget) (float64, []float64, int, error) {
 	for _, measurement := range sample.Measurements {
 		if measurement.Kind != metric.Kind {
 			continue
 		}
 		value, ok := convertPerformanceMeasurement(metric.Kind, measurement.Unit, metric.Unit, measurement.Value)
-		if ok {
-			return value, nil
+		if !ok {
+			continue
 		}
+		var individual []float64
+		if len(measurement.IndividualValues) > 0 {
+			individual = make([]float64, len(measurement.IndividualValues))
+			for i, raw := range measurement.IndividualValues {
+				conv, ok := convertPerformanceMeasurement(metric.Kind, measurement.Unit, metric.Unit, raw)
+				if !ok {
+					return 0, nil, 0, fmt.Errorf("cannot convert individual measurement from %s to %s", measurement.Unit, metric.Unit)
+				}
+				individual[i] = conv
+			}
+		}
+		return value, individual, measurement.BatchOperations, nil
 	}
-	return 0, fmt.Errorf("no measurement convertible to %s/%s", metric.Kind, metric.Unit)
+	return 0, nil, 0, fmt.Errorf("no measurement convertible to %s/%s", metric.Kind, metric.Unit)
 }
 
 func convertPerformanceMeasurement(kind, from, to string, value float64) (float64, bool) {
@@ -1070,7 +1127,7 @@ func aggregateBenchmarkValues(values []float64, aggregation string) (float64, er
 			return sorted[mid], nil
 		}
 		return (sorted[mid-1] + sorted[mid]) / 2, nil
-	case "p95":
+	case "p95", "batch-mean-p95":
 		return nearestRank(sorted, 0.95), nil
 	case "p99":
 		return nearestRank(sorted, 0.99), nil
@@ -1098,16 +1155,63 @@ func nearestRank(sorted []float64, percentile float64) float64 {
 	return sorted[index]
 }
 
+// transitiveRuntimeDependencyRoots resolves the transitive closure of
+// product-runtime/product-module dependency roots declared in
+// engineering/architecture/boundaries.json for a given boundary (ENG-08).
+func transitiveRuntimeDependencyRoots(boundaryID string, architecture ArchitectureRegistry) []string {
+	byID := make(map[string]ArchitectureBoundary, len(architecture.Boundaries))
+	for _, b := range architecture.Boundaries {
+		byID[b.ID] = b
+	}
+	start, ok := byID[boundaryID]
+	if !ok {
+		return nil
+	}
+	visited := map[string]bool{boundaryID: true}
+	queue := append([]string(nil), start.MayDependOn...)
+	rootSet := map[string]bool{}
+	var roots []string
+	for len(queue) > 0 {
+		depID := queue[0]
+		queue = queue[1:]
+		if visited[depID] {
+			continue
+		}
+		visited[depID] = true
+		dep, ok := byID[depID]
+		if !ok || !isProductRuntimeBoundary(dep.Kind) {
+			continue
+		}
+		for _, r := range dep.Roots {
+			if !rootSet[r] {
+				rootSet[r] = true
+				roots = append(roots, r)
+			}
+		}
+		queue = append(queue, dep.MayDependOn...)
+	}
+	sort.Strings(roots)
+	return roots
+}
+
 func selectPerformanceTargets(targets []PerformanceTarget, stage, environmentID string, changed []string) []PerformanceTarget {
+	return selectPerformanceTargetsWithArchitecture(targets, ArchitectureRegistry{}, stage, environmentID, changed)
+}
+
+func selectPerformanceTargetsWithArchitecture(targets []PerformanceTarget, architecture ArchitectureRegistry, stage, environmentID string, changed []string) []PerformanceTarget {
 	var selected []PerformanceTarget
 	for _, target := range targets {
 		if target.EnvironmentID != environmentID || !containsString(target.Stages, stage) {
 			continue
 		}
 		if len(changed) > 0 {
+			patterns := append([]string(nil), target.TriggerPaths...)
+			if target.ScopeKind == "product-runtime" {
+				patterns = append(patterns, transitiveRuntimeDependencyRoots(target.BoundaryID, architecture)...)
+			}
 			matched := false
 			for _, path := range changed {
-				for _, pattern := range target.TriggerPaths {
+				for _, pattern := range patterns {
 					if triggerPatternMatches(pattern, path) {
 						matched = true
 						break

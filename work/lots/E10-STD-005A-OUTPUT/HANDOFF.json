@@ -4,7 +4,6 @@
   "result": "VERIFIED",
   "implementation_commit": "71185235f85d8550b0bd8f035ecff99f1fb544ef",
   "final_validated_head": "71185235f85d8550b0bd8f035ecff99f1fb544ef",
-  "runtime_tree_digest": "sha256:d9061f96a453a446535fe8ff5704657ff138d95c4859e78013efe408459d1638",
   "pull_request": 244,
   "evidence": {
     "push_run": 48399277306,
@@ -15,7 +14,7 @@
     "runtime_files": 8,
     "runtime_dependencies": 0,
     "cross_boundary_edges": 0,
-    "global_coverage_percent": 91.96,
+    "global_coverage_percent": 91.19,
     "sast_findings": 0,
     "sca_actionable_findings": 0
   },

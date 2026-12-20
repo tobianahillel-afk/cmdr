@@ -1123,7 +1123,8 @@
       ],
       "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
-        "E10-SCALE-002A"
+        "E10-SCALE-002A",
+        "E10-INV-002H-REVERIFY"
       ]
     },
     {
@@ -1250,7 +1251,9 @@
         "E10-INV-004D-CLOSURE"
       ],
       "dependency_terminal_state": "ACCEPTED",
-      "unlocks": []
+      "unlocks": [
+        "E10-INV-004F-REVERIFY"
+      ]
     },
     {
       "id": "E10-SCALE-003",
@@ -1364,7 +1367,8 @@
       ],
       "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
-        "E10-SCALE-004A"
+        "E10-SCALE-004A",
+        "E10-INV-005E-REVERIFY"
       ]
     },
     {
@@ -1494,7 +1498,8 @@
       ],
       "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
-        "E10-SCALE-005A"
+        "E10-SCALE-005A",
+        "E10-INV-006F-REVERIFY"
       ]
     },
     {
@@ -1637,7 +1642,8 @@
       ],
       "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
-        "E10-SCALE-006A"
+        "E10-SCALE-006A",
+        "E10-INV-101G-REVERIFY"
       ]
     },
     {
@@ -2603,7 +2609,8 @@
       ],
       "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
-        "E10-STD-004A-INPUT"
+        "E10-STD-004A-INPUT",
+        "E10-STD-003B-REVERIFY"
       ]
     },
     {
@@ -2616,7 +2623,8 @@
       ],
       "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
-        "E10-STD-005A-OUTPUT"
+        "E10-STD-005A-OUTPUT",
+        "E10-STD-004B-REVERIFY"
       ]
     },
     {
@@ -2628,6 +2636,197 @@
         "E10-STD-004A-INPUT"
       ],
       "dependency_terminal_state": "ACCEPTED",
+      "unlocks": [
+        "E10-STD-005B-REVERIFY"
+      ]
+    },
+    {
+      "id": "E10-INV-002H-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-INV-002 (event-search-runtime) at PR #256",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-INV-002G"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-004F-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-INV-004 (event-inspection-runtime) at PR #256",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-INV-004E"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-005E-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) at PR #257",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-INV-005D"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-006F-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-INV-006 (saved-query-assets-runtime) at PR #256",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-INV-006E"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-101G-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-INV-101 (case-queue-runtime) at PR #257",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-INV-101F"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-003B-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) at PR #259",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-STD-003A-TOOL"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-004B-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) at PR #259",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-STD-004A-INPUT"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-005B-REVERIFY",
+      "title": "Immutable runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) at PR #259",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-STD-005A-OUTPUT"
+      ],
+      "unlocks": [
+        "E11-REMED-000",
+        "E11-REMED-001A-ENG"
+      ]
+    },
+    {
+      "id": "E11-REMED-000",
+      "title": "Post-PR-#260 Independent Audit Functional Remediation and Atomic Recertification",
+      "type": "epic",
+      "status": "DECOMPOSED",
+      "depends_on": [
+        "E10-STD-005B-REVERIFY"
+      ],
+      "unlocks": [
+        "E11-REMED-001A-ENG"
+      ]
+    },
+    {
+      "id": "E11-REMED-001A-ENG",
+      "title": "Lot 1 \u2014 Engineering Proof Integrity (ENG-01..08)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-005B-REVERIFY"
+      ],
+      "unlocks": [
+        "E11-REMED-002A-SEC"
+      ]
+    },
+    {
+      "id": "E11-REMED-002A-SEC",
+      "title": "Lot 2 \u2014 Transversal Security, Governance and Permission Catalog (SET-01, SET-04..07, NEW-01..02, CTX-04..05)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E11-REMED-001A-ENG"
+      ],
+      "unlocks": [
+        "E11-REMED-003A-PERSIST"
+      ]
+    },
+    {
+      "id": "E11-REMED-003A-PERSIST",
+      "title": "Lot 3 \u2014 Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E11-REMED-002A-SEC"
+      ],
+      "unlocks": [
+        "E11-REMED-004A-STUDIO"
+      ]
+    },
+    {
+      "id": "E11-REMED-004A-STUDIO",
+      "title": "Lot 4 \u2014 Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E11-REMED-003A-PERSIST"
+      ],
+      "unlocks": [
+        "E11-REMED-005A-INV"
+      ]
+    },
+    {
+      "id": "E11-REMED-005A-INV",
+      "title": "Lot 5 \u2014 Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E11-REMED-004A-STUDIO"
+      ],
+      "unlocks": [
+        "E11-REMED-006A-CMD"
+      ]
+    },
+    {
+      "id": "E11-REMED-006A-CMD",
+      "title": "Lot 6 \u2014 Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E11-REMED-005A-INV"
+      ],
+      "unlocks": [
+        "E11-REMED-007A-CTX"
+      ]
+    },
+    {
+      "id": "E11-REMED-007A-CTX",
+      "title": "Lot 7 \u2014 Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E11-REMED-006A-CMD"
+      ],
+      "unlocks": [
+        "E11-REMED-008A-CERT"
+      ]
+    },
+    {
+      "id": "E11-REMED-008A-CERT",
+      "title": "Lot 8 \u2014 Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E11-REMED-007A-CTX"
+      ],
       "unlocks": []
     }
   ]

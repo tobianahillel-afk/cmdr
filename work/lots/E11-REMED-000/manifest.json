@@ -1,0 +1,113 @@
+{
+  "schema_version": 2,
+  "id": "E11-REMED-000",
+  "title": "Post-PR-#260 Independent Audit Functional Remediation and Atomic Recertification",
+  "type": "epic",
+  "parent": "",
+  "goal": "Reopen functional certification after independent post-PR-#260 audit, remediate all 64 audit finding families plus 2 preflight permission-catalog findings and R-01..R-15 reserves across 8 sequential PR lots, and perform atomic spec-backed recertification.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-SET-004",
+      "CAP-SET-009",
+      "CAP-STD-003",
+      "CAP-STD-004",
+      "CAP-STD-005",
+      "CAP-INV-002",
+      "CAP-INV-004",
+      "CAP-INV-005",
+      "CAP-INV-006",
+      "CAP-INV-101",
+      "CAP-CMD-101"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-006",
+      "REQ-PROD-008",
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [
+      "OPEN-007",
+      "OPEN-008",
+      "OPEN-013",
+      "OPEN-014",
+      "OPEN-015",
+      "OPEN-019"
+    ],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E10-STD-005B-REVERIFY"
+  ],
+  "allowed_paths": [
+    "engineering/**",
+    "work/**",
+    "tools/cmdr-dev/**",
+    "tests/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Post-PR-#260 independent audit findings (64 families + 2 preflight findings + R-01..R-15)",
+    "Canonical read-only Product Spec"
+  ],
+  "outputs": [
+    "8 sequential remediation PR lots",
+    "Atomic recertification matrix and closing audit report"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only",
+    "No premature acceptance or unverified delivery claims",
+    "OPEN-007/008/013/014/015/019 remain open"
+  ],
+  "security_properties": [
+    "Fail-closed authorization, tenant/environment isolation, and canonical permission catalog enforcement"
+  ],
+  "acceptance_tests": [
+    "All 8 remediation lots pass CI, L2 review, and post-merge mainline verification"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "umbrella remediation epic decomposed into bounded task lots",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "umbrella epic metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert individual lot PRs without mutating historical handoffs",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY"
+  ],
+  "definition_of_ready": [
+    "Post-PR-#260 baseline verified on main (e359af88)"
+  ],
+  "definition_of_done": [
+    "E11-REMED-001A-ENG through E11-REMED-008A-CERT verified and merged on main"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 5,
+    "estimated_net_loc": 200,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

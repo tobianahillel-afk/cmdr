@@ -226,7 +226,13 @@ func TestT2_F15_5_RoadmapAlignmentValidatorAssertsCAPSTD005Planned(t *testing.T)
 	foundAccepted := false
 	for _, n := range graph.Nodes {
 		if n.Status == "PLANNED" {
-			t.Fatalf("T2.F15.5 FAIL: unreconciled PLANNED node %s in work/graph.json", n.ID)
+			if !strings.HasPrefix(n.ID, "E11-REMED-") {
+				t.Fatalf("T2.F15.5 FAIL: unreconciled non-remediation PLANNED node %s in work/graph.json", n.ID)
+			}
+			manifestFile := filepath.Join(root, "work", "lots", n.ID, "manifest.json")
+			if _, statErr := os.Stat(manifestFile); statErr != nil {
+				t.Fatalf("T2.F15.5 FAIL: planned remediation node %s missing manifest %s: %v", n.ID, manifestFile, statErr)
+			}
 		}
 		if n.ID == "E10-STD-005A-OUTPUT" {
 			if n.Status != "ACCEPTED" {
@@ -250,5 +256,5 @@ func TestT2_F15_5_RoadmapAlignmentValidatorAssertsCAPSTD005Planned(t *testing.T)
 		t.Fatalf("T2.F15.5 FAIL: roadmap must explicitly defer next branch creation until authorization")
 	}
 
-	t.Log("T2.F15.5 PASS: CAP-STD-005 (E10-STD-005A-OUTPUT) is ACCEPTED with 0 PLANNED nodes and complete bounded runtime artifacts")
+	t.Log("T2.F15.5 PASS: CAP-STD-005 (E10-STD-005A-OUTPUT) is ACCEPTED with 0 unreconciled non-remediation PLANNED nodes and complete bounded runtime artifacts")
 }

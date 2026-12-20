@@ -151,7 +151,9 @@
       ],
       "trigger_paths": [
         "product-runtime/hunt-management/**",
-        "engineering/implementation/hunt-management/**"
+        "engineering/implementation/hunt-management/**",
+        "product-runtime/event-search/**",
+        "product-runtime/saved-query-assets/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 30,
@@ -172,7 +174,8 @@
       ],
       "trigger_paths": [
         "product-runtime/saved-query-assets/**",
-        "engineering/implementation/saved-query-assets/**"
+        "engineering/implementation/saved-query-assets/**",
+        "product-runtime/event-search/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 30,
@@ -193,7 +196,8 @@
       ],
       "trigger_paths": [
         "product-runtime/saved-query-assets/**",
-        "engineering/implementation/saved-query-assets/**"
+        "engineering/implementation/saved-query-assets/**",
+        "product-runtime/event-search/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 30,
@@ -214,7 +218,11 @@
       ],
       "trigger_paths": [
         "product-runtime/case-queue/**",
-        "engineering/implementation/case-queue/**"
+        "engineering/implementation/case-queue/**",
+        "product-runtime/event-inspection/**",
+        "product-runtime/event-search/**",
+        "product-runtime/hunt-management/**",
+        "product-runtime/saved-query-assets/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 30,
@@ -235,7 +243,11 @@
       ],
       "trigger_paths": [
         "product-runtime/case-queue/**",
-        "engineering/implementation/case-queue/**"
+        "engineering/implementation/case-queue/**",
+        "product-runtime/event-inspection/**",
+        "product-runtime/event-search/**",
+        "product-runtime/hunt-management/**",
+        "product-runtime/saved-query-assets/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 30,
@@ -256,7 +268,11 @@
       ],
       "trigger_paths": [
         "product-runtime/case-queue/**",
-        "engineering/implementation/case-queue/**"
+        "engineering/implementation/case-queue/**",
+        "product-runtime/event-inspection/**",
+        "product-runtime/event-search/**",
+        "product-runtime/hunt-management/**",
+        "product-runtime/saved-query-assets/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 30,
@@ -340,7 +356,10 @@
       ],
       "trigger_paths": [
         "product-runtime/command-investigate-host/**",
-        "tools/cmdr-dev/performance_command_investigate_deep.go"
+        "tools/cmdr-dev/performance_command_investigate_deep.go",
+        "product-runtime/context-envelope/**",
+        "product-runtime/investigation-timeline/**",
+        "product-runtime/work-queue/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 180,
@@ -360,7 +379,10 @@
         "on-demand"
       ],
       "trigger_paths": [
-        "product-runtime/event-inspection-host/**"
+        "product-runtime/event-inspection-host/**",
+        "product-runtime/context-envelope/**",
+        "product-runtime/event-inspection/**",
+        "product-runtime/event-search/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 90,
@@ -381,7 +403,8 @@
       ],
       "trigger_paths": [
         "product-runtime/platform-settings/**",
-        "tools/cmdr-dev/platform_settings_performance.go"
+        "tools/cmdr-dev/platform_settings_performance.go",
+        "product-runtime/context-envelope/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 30,
@@ -402,14 +425,16 @@
       ],
       "trigger_paths": [
         "product-runtime/studio-catalog/**",
-        "tools/cmdr-dev/studio_catalog_performance.go"
+        "tools/cmdr-dev/studio_catalog_performance.go",
+        "product-runtime/context-envelope/**",
+        "product-runtime/platform-settings/**"
       ],
       "duration_seconds": 0,
-      "timeout_seconds": 30,
-      "memory_limit_mib": 128,
-      "concurrency": 1,
-      "iterations": 10000,
-      "rationale": "Bounded resource validation of the implemented Studio Catalog Browse projection over 25 synthetic tenant-scoped assets using a standalone standard-library probe with debug.SetMemoryLimit and runtime.MemStats sampling; excludes durable storage and production SLOs."
+      "timeout_seconds": 60,
+      "memory_limit_mib": 256,
+      "concurrency": 4,
+      "iterations": 200,
+      "rationale": "Bounded concurrent (4 workers) resource validation of the representative 240-asset multi-tenant/multi-env/multi-kind hidden-filtered 3-page cursor Studio Catalog Browse workload reloaded from durable FileCatalogStore under 256 MiB GOMEMLIMIT; synthetic engineering guard only, not a production SLO."
     },
     {
       "id": "PERF-DEEP-CASE-SEARCH-WORKBENCH",
@@ -423,7 +448,16 @@
       ],
       "trigger_paths": [
         "product-runtime/case-search-workbench/**",
-        "tools/cmdr-dev/case_search_workbench_performance.go"
+        "tools/cmdr-dev/case_search_workbench_performance.go",
+        "product-runtime/case-queue/**",
+        "product-runtime/context-envelope/**",
+        "product-runtime/event-inspection-host/**",
+        "product-runtime/event-inspection/**",
+        "product-runtime/event-search/**",
+        "product-runtime/hunt-management/**",
+        "product-runtime/investigation-timeline/**",
+        "product-runtime/saved-query-assets/**",
+        "product-runtime/work-queue/**"
       ],
       "duration_seconds": 0,
       "timeout_seconds": 120,

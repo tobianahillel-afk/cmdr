@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "handoff_kind": "runtime-tree-reverification",
+  "work_unit": "E10-INV-004F-REVERIFY",
+  "predecessor_work_unit": "E10-INV-004E",
+  "runtime_boundary": "event-inspection-runtime",
+  "runtime_root": "product-runtime/event-inspection/**",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "1d3fe840dd3b3efc39fbeb872d56da581cd022d5",
+  "attested_tree_sha": "dee083f4b97b3073fc1e5f32157022010a05dbd8",
+  "runtime_tree_digest": "sha256:bdf8c5ba9d73dca3a7efae19bf68b67ec9d0fe4dbd681d0bb6c42072bb735687",
+  "pull_request": 256,
+  "evidence": {
+    "workflow_name": "engineering-kernel-full",
+    "push_run": 50119154157,
+    "pull_request_run": 50113598879,
+    "trigger_event": "push",
+    "conclusion": "success",
+    "commands_executed": [
+      "go -C product-runtime/event-inspection test -count=1 ./...",
+      "go -C product-runtime/event-inspection vet ./...",
+      "go -C tools/cmdr-dev run . mainline-health-gate --root ../.."
+    ],
+    "test_results": {
+      "passed": 21,
+      "failed": 0,
+      "skipped": 0,
+      "runtime_global_coverage_percent": 92.15,
+      "sast_findings": 0,
+      "sca_actionable_findings": 0
+    },
+    "artifacts": [
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50119154157",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50113598879"
+    ]
+  },
+  "invariants": [
+    "historical E10-INV-004E/HANDOFF.json preserved untouched from pre-mutation baseline",
+    "attested_commit 1d3fe840dd3b3efc39fbeb872d56da581cd022d5 is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha dee083f4b97b3073fc1e5f32157022010a05dbd8 matches git rev-parse 1d3fe840dd3b3efc39fbeb872d56da581cd022d5^{tree}",
+    "runtime_tree_digest sha256:bdf8c5ba9d73dca3a7efae19bf68b67ec9d0fe4dbd681d0bb6c42072bb735687 matches both attested_commit and HEAD for product-runtime/event-inspection"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}

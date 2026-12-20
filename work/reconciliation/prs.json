@@ -5451,5 +5451,22 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "CAP-SET-004 4-host Context Preservation wiring (0 invented perm.* IDs), all 10 actionable §49 first-party fail-closed adapters + durable FileToolOutputContractStore, §50 7-state UX & WCAG 2.2 AA across event-search-frontend/work-queue/investigation-timeline, and PR #258 reconciliation."
+  },
+  {
+    "pr_number": 260,
+    "title": "docs(certification): finalize Phase 6 functional certification matrix & reconcile PR #259",
+    "head_branch": "docs/phase6-final-certification-and-reconciliation",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED_IN_MAIN",
+    "disposition_rationale": "Phase 6 Certification & Reconciliation PR #260 merged at e359af88c269b289f36e5c6bfc1591c337aac79c (PR head 102e709ed6c30d6f5afda40be24de2b0c2f23354; PR kernel 50536210208 + full-kernel 50536210207 PASS; post-merge main 4/4 workflows PASS: engineering-kernel 50538709723, engineering-kernel-full 50538709646, security-deep 50538713692, performance-deep 50538716254). Subsequent independent post-PR-#260 source audit reopened functional certification under E11-REMED-000.",
+    "commit": "e359af88c269b289f36e5c6bfc1591c337aac79c",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/testing/runtime-security-evidence.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Reconciled PR #259 (ad1aa422), anchored runtime-security-evidence.json on ad1aa422, and published Phase 6 certification matrix (subsequently reopened by independent post-PR-#260 audit under E11-REMED-000)."
   }
 ]

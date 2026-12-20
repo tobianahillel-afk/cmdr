@@ -16,7 +16,7 @@ func validPerformancePolicy() PerformancePolicy {
 			"allocation":  {"bytes/op", "allocs/op"},
 			"utilization": {"percent"},
 		},
-		Aggregations:     []string{"median", "p95", "p99", "max", "mean"},
+		Aggregations:     []string{"median", "p95", "batch-mean-p95", "p99", "max", "mean"},
 		Comparators:      []string{"upper-bound", "lower-bound"},
 		EnvironmentKinds: []string{"shared-ci", "dedicated", "local-calibrated"},
 		Stages:           []string{"pr", "nightly", "release", "on-demand"},
@@ -187,5 +187,32 @@ func TestPerformanceRegistryIncludesAndEnforcesProductModuleBoundaries(t *testin
 	}
 	if summary.RuntimeBoundaries != 2 || summary.RuntimeTargetedBoundaries != 2 || summary.RuntimeCoverageStatus != "complete" {
 		t.Fatalf("unexpected product-module coverage summary: %#v", summary)
+	}
+}
+
+func TestENG08_PerformanceRegistryRequiresTransitiveDependencyTriggers(t *testing.T) {
+	arch := performanceArchitecture(true)
+	arch.Boundaries = append(arch.Boundaries, ArchitectureBoundary{
+		ID: "module-composite", Kind: "product-module", Roots: []string{"module/composite/**"},
+		MutableByImplementation: true, MayDependOn: []string{"runtime-a"},
+	})
+	compositeTarget := validRuntimePerformanceTarget()
+	compositeTarget.ID = "PERF-TGT-COMPOSITE"
+	compositeTarget.BoundaryID = "module-composite"
+	compositeTarget.OwnerPath = "module/composite/**"
+	compositeTarget.TriggerPaths = []string{"module/composite/**"} // missing runtime/a/**
+
+	reg := PerformanceRegistry{
+		SchemaVersion: 1, RegistryKind: "performance-targets",
+		Environments: []PerformanceEnvironment{validPerformanceEnvironment()},
+		Targets:      []PerformanceTarget{validRuntimePerformanceTarget(), compositeTarget},
+	}
+	if _, err := validatePerformanceRegistry(validPerformancePolicy(), reg, arch); err == nil {
+		t.Fatal("expected missing transitive runtime dependency trigger root to fail closed")
+	}
+	compositeTarget.TriggerPaths = append(compositeTarget.TriggerPaths, "runtime/a/**")
+	reg.Targets[1] = compositeTarget
+	if _, err := validatePerformanceRegistry(validPerformancePolicy(), reg, arch); err != nil {
+		t.Fatalf("expected target covering transitive dependency root to pass: %v", err)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -65,8 +64,9 @@ func TestT1_F6_2_HandoffCommitValid(t *testing.T) {
 	t.Logf("T1.F6.2 PASS: validated commit %s exists in Git storage", handoff.FinalValidatedHead)
 }
 
-// T1.F6.3: Verify zero diff between validated head and HEAD for product-runtime/event-search
-// (or exact verified runtime_tree_digest match while a squash-pending PR awaits post-merge backfill).
+// T1.F6.3: Verify zero diff between the effective validated head (original or immutable
+// successor reverification) and HEAD for product-runtime/event-search, while historical
+// E10-INV-002G/HANDOFF.json remains untouched.
 func TestT1_F6_3_ZeroDiffEventSearchValidatedHead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -87,38 +87,56 @@ func TestT1_F6_3_ZeroDiffEventSearchValidatedHead(t *testing.T) {
 		t.Fatalf("failed to parse HANDOFF.json: %v", err)
 	}
 
-	if handoff.RuntimeTreeDigest != "" {
+	head, err := harness.GitHeadCommit(ctx)
+	if err != nil {
+		t.Fatalf("failed to get HEAD commit: %v", err)
+	}
+
+	successorSidecarPath := filepath.Join(root, "work", "lots", "E10-INV-002G", "RUNTIME-EVIDENCE-SUCCESSOR.json")
+	if _, statErr := os.Stat(successorSidecarPath); statErr == nil {
+		if handoff.RuntimeTreeDigest != "" {
+			t.Fatalf("T1.F6.3 FAIL: historical E10-INV-002G/HANDOFF.json must remain untouched (no runtime_tree_digest) when successor sidecar exists")
+		}
 		res := harness.RunCmdrDev(ctx, "implementation-ledger-audit", "--json")
 		if res.ExitCode != 0 {
-			t.Fatalf("T1.F6.3 FAIL: implementation-ledger-audit rejected runtime_tree_digest %s (exit %d): %s", handoff.RuntimeTreeDigest, res.ExitCode, res.Stderr)
+			t.Fatalf("T1.F6.3 FAIL: implementation-ledger-audit rejected E10-INV-002G successor evidence (exit %d): %s", res.ExitCode, res.Stderr)
 		}
 		var audit struct {
 			Status string `json:"status"`
 			Claims []struct {
-				WorkUnit          string `json:"work_unit"`
-				RuntimeTreeDigest string `json:"runtime_tree_digest"`
+				WorkUnit               string `json:"work_unit"`
+				SuccessorWorkUnit      string `json:"successor_work_unit"`
+				SuccessorValidatedHead string `json:"successor_validated_head"`
+				AttestationState       string `json:"attestation_state"`
+				RuntimeTreeDigest      string `json:"runtime_tree_digest"`
 			} `json:"claims"`
 		}
 		if err := harness.ParseJSON(res.Stdout, &audit); err != nil {
 			t.Fatalf("T1.F6.3 FAIL: failed to parse implementation-ledger-audit JSON: %v", err)
 		}
-		matched := false
+		var claimFound bool
+		var succHead, succUnit, attState string
 		for _, c := range audit.Claims {
-			if c.WorkUnit == "E10-INV-002G" && c.RuntimeTreeDigest == handoff.RuntimeTreeDigest {
-				matched = true
+			if c.WorkUnit == "E10-INV-002G" && c.SuccessorWorkUnit != "" && c.SuccessorValidatedHead != "" {
+				claimFound = true
+				succUnit = c.SuccessorWorkUnit
+				succHead = c.SuccessorValidatedHead
+				attState = c.AttestationState
 				break
 			}
 		}
-		if audit.Status != "PASS" || !matched {
-			t.Fatalf("T1.F6.3 FAIL: E10-INV-002G runtime_tree_digest %s not confirmed in passing ledger audit (status=%s)", handoff.RuntimeTreeDigest, audit.Status)
+		if audit.Status != "PASS" || !claimFound {
+			t.Fatalf("T1.F6.3 FAIL: E10-INV-002G immutable successor attestation not confirmed in passing ledger audit (status=%s)", audit.Status)
 		}
-		t.Logf("T1.F6.3 PASS: verified exact product-runtime/event-search runtime_tree_digest %s against anchor %s", handoff.RuntimeTreeDigest, handoff.FinalValidatedHead)
+		diff, err := harness.GitDiffPath(ctx, succHead, head, "product-runtime/event-search")
+		if err != nil {
+			t.Fatalf("failed to compute git diff against successor head %s: %v", succHead, err)
+		}
+		if diff != "" {
+			t.Fatalf("T1.F6.3 FAIL: product-runtime/event-search changed after successor head %s (%s):\n%s", succHead, succUnit, diff)
+		}
+		t.Logf("T1.F6.3 PASS: verified immutable successor %s (%s, state=%s) with 0 diff in product-runtime/event-search while historical E10-INV-002G/HANDOFF.json remains untouched", succUnit, succHead, attState)
 		return
-	}
-
-	head, err := harness.GitHeadCommit(ctx)
-	if err != nil {
-		t.Fatalf("failed to get HEAD commit: %v", err)
 	}
 
 	diff, err := harness.GitDiffPath(ctx, handoff.FinalValidatedHead, head, "product-runtime/event-search")
@@ -127,46 +145,7 @@ func TestT1_F6_3_ZeroDiffEventSearchValidatedHead(t *testing.T) {
 	}
 
 	if diff != "" {
-		// Fail closed unless the sole delta is the exact byte-reviewed Go 1.26.12
-		// security toolchain upgrade go.mod blob (GO-2026-7052 / PR #248), backed
-		// by a fresh passing implementation-ledger-audit.
-		nameRes := harness.RunCmd(ctx, root, nil, "git", "diff", "--name-only", handoff.FinalValidatedHead, head, "--", "product-runtime/event-search")
-		if nameRes.ExitCode != 0 {
-			t.Fatalf("T1.F6.3 FAIL: failed to inspect event-search diff names against %s: %s", handoff.FinalValidatedHead, nameRes.Stderr)
-		}
-		changed := strings.Fields(strings.TrimSpace(nameRes.Stdout))
-		if len(changed) != 1 || changed[0] != "product-runtime/event-search/go.mod" {
-			t.Fatalf("T1.F6.3 FAIL: event-search diff detected against %s (files=%v):\n%s", handoff.FinalValidatedHead, changed, diff)
-		}
-		blobRes := harness.RunCmd(ctx, root, nil, "git", "rev-parse", "--verify", head+":product-runtime/event-search/go.mod")
-		if blobRes.ExitCode != 0 || strings.TrimSpace(blobRes.Stdout) != "40fbf6b9196f950c508c85bf18582aa66d01efde" {
-			t.Fatalf("T1.F6.3 FAIL: event-search go.mod blob %q does not match byte-reviewed Go 1.26.12 security transition", strings.TrimSpace(blobRes.Stdout))
-		}
-		res := harness.RunCmdrDev(ctx, "implementation-ledger-audit", "--json")
-		if res.ExitCode != 0 {
-			t.Fatalf("T1.F6.3 FAIL: implementation-ledger-audit rejected Go 1.26.12 toolchain transition (exit %d): %s", res.ExitCode, res.Stderr)
-		}
-		var audit struct {
-			Status string `json:"status"`
-			Claims []struct {
-				WorkUnit string `json:"work_unit"`
-			} `json:"claims"`
-		}
-		if err := harness.ParseJSON(res.Stdout, &audit); err != nil {
-			t.Fatalf("T1.F6.3 FAIL: failed to parse implementation-ledger-audit JSON: %v", err)
-		}
-		matched := false
-		for _, c := range audit.Claims {
-			if c.WorkUnit == "E10-INV-002G" {
-				matched = true
-				break
-			}
-		}
-		if audit.Status != "PASS" || !matched {
-			t.Fatalf("T1.F6.3 FAIL: E10-INV-002G not confirmed in passing ledger audit (status=%s)", audit.Status)
-		}
-		t.Logf("T1.F6.3 PASS: verified exact Go 1.26.12 go.mod-only security transition in product-runtime/event-search against %s", handoff.FinalValidatedHead)
-		return
+		t.Fatalf("T1.F6.3 FAIL: product-runtime/event-search diff detected against %s without immutable successor attestation:\n%s", handoff.FinalValidatedHead, diff)
 	}
 	t.Log("T1.F6.3 PASS: exactly 0 diff in product-runtime/event-search between validated head and HEAD")
 }

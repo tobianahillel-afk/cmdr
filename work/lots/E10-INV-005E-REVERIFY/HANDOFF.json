@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "handoff_kind": "runtime-tree-reverification",
+  "work_unit": "E10-INV-005E-REVERIFY",
+  "predecessor_work_unit": "E10-INV-005D",
+  "runtime_boundary": "hunt-management-runtime",
+  "runtime_root": "product-runtime/hunt-management/**",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "b0cfaa690d78c64782504c85515e208eeea52482",
+  "attested_tree_sha": "2f8a917dd9e5b2622e39c685e803e4ffad2698ec",
+  "runtime_tree_digest": "sha256:9309f36238b6664e74cdd78068ee90be9722c1a8e34b6ab63a03c4dc25242f8a",
+  "pull_request": 257,
+  "evidence": {
+    "workflow_name": "engineering-kernel-full",
+    "push_run": 50189134906,
+    "pull_request_run": 50185227872,
+    "trigger_event": "push",
+    "conclusion": "success",
+    "commands_executed": [
+      "go -C product-runtime/hunt-management test -count=1 ./...",
+      "go -C product-runtime/hunt-management vet ./...",
+      "go -C tools/cmdr-dev run . mainline-health-gate --root ../.."
+    ],
+    "test_results": {
+      "passed": 8,
+      "failed": 0,
+      "skipped": 0,
+      "runtime_global_coverage_percent": 92.15,
+      "sast_findings": 0,
+      "sca_actionable_findings": 0
+    },
+    "artifacts": [
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50189134906",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50185227872"
+    ]
+  },
+  "invariants": [
+    "historical E10-INV-005D/HANDOFF.json preserved untouched from pre-mutation baseline",
+    "attested_commit b0cfaa690d78c64782504c85515e208eeea52482 is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha 2f8a917dd9e5b2622e39c685e803e4ffad2698ec matches git rev-parse b0cfaa690d78c64782504c85515e208eeea52482^{tree}",
+    "runtime_tree_digest sha256:9309f36238b6664e74cdd78068ee90be9722c1a8e34b6ab63a03c4dc25242f8a matches both attested_commit and HEAD for product-runtime/hunt-management"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}
