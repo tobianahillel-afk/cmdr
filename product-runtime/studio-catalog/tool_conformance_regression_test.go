@@ -338,8 +338,10 @@ func TestCAPSTD003_C_StateTransition_ValidationAndImmutabilityAndConcurrency(t *
 		t.Fatal("expected Version.IsImmutable=true after leaving draft state")
 	}
 	lastAudit := promoted.AuditTrail[len(promoted.AuditTrail)-1]
-	if lastAudit.Action != "transition_state" || !strings.Contains(lastAudit.NewMetadata, "functional_state:draft->review-ready") {
-		t.Fatalf("expected structured transition audit entry, got %+v", lastAudit)
+	if lastAudit.Action != "transition_state" ||
+		!strings.Contains(lastAudit.OldMetadata, `"functional_state":"draft"`) ||
+		!strings.Contains(lastAudit.NewMetadata, `"functional_state":"review-ready"`) {
+		t.Fatalf("expected structured JSON transition audit entry, got %+v", lastAudit)
 	}
 	if !strings.Contains(strings.Join(promoted.Provenance.ProvenanceChain, ","), "state:draft->review-ready") {
 		t.Fatalf("expected provenance chain transition entry, got %+v", promoted.Provenance.ProvenanceChain)

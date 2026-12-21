@@ -55,18 +55,24 @@ type echoToolCallVerifier struct{}
 
 func (echoToolCallVerifier) VerifyToolCall(_ context.Context, req ToolCallVerificationRequest) (ToolCallVerificationResult, error) {
 	return ToolCallVerificationResult{
-		Verified:          true,
-		CallExists:        true,
-		CallID:            req.CallID,
-		ToolID:            req.ToolID,
-		ToolVersion:       req.ToolVersion,
-		TenantID:          req.TenantID,
-		EnvironmentID:     req.EnvironmentID,
-		CallerPrincipalID: req.CallerPrincipalID,
-		RuntimeSource:     req.RuntimeSource,
-		CorrelationID:     req.CorrelationID,
-		InputRefs:         cloneStrings(req.InputRefs),
-		TraceRef:          "trace-" + req.CallID,
+		Verified:             true,
+		CallExists:           true,
+		ResultAttested:       true,
+		AttestedOutputDigest: req.OutputDigest,
+		AttestedProducedRefs: cloneStrings(req.ProducedRefs),
+		ReceiptID:            "rcpt-" + req.CallID,
+		RunID:                req.RunID,
+		CallID:               req.CallID,
+		ToolID:               req.ToolID,
+		ToolVersion:          req.ToolVersion,
+		TenantID:             req.TenantID,
+		EnvironmentID:        req.EnvironmentID,
+		CallerPrincipalID:    req.CallerPrincipalID,
+		RuntimeSource:        req.RuntimeSource,
+		CorrelationID:        req.CorrelationID,
+		InputRefs:            cloneStrings(req.InputRefs),
+		TraceRef:             "trace-" + req.CallID,
+		ObservedAt:           req.ObservedAt,
 	}, nil
 }
 
@@ -179,11 +185,21 @@ func TestCAPSTD005_AllEightCanonicalExecutionStates(t *testing.T) {
 			if !st.IsValid() {
 				t.Fatalf("expected state %q to be valid", st)
 			}
+			prov := sampleProvenance("tenant-alpha", "env-dev", "corr-state-"+string(st))
+			switch st {
+			case ToolExecStatePartial:
+				prov.ObservedAt = prov.CompletedAt
+				prov.CompletedAt = time.Time{}
+			case ToolExecStateUnsupported, ToolExecStatePermissionBlocked, ToolExecStateRuntimeUnavailable:
+				prov.ObservedAt = prov.CompletedAt
+				prov.StartedAt = time.Time{}
+				prov.CompletedAt = time.Time{}
+			}
 			in := RawTechnicalOutputInput{
 				State:          st,
 				StructuredData: map[string]any{"records": []any{"93.184.216.34"}, "resolver_note": "ok", "internal_trace": "trace-secret-path"},
 				HumanSummary:   "Completed call in state " + string(st),
-				Provenance:     sampleProvenance("tenant-alpha", "env-dev", "corr-state-"+string(st)),
+				Provenance:     prov,
 			}
 			out, errEnv := svc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", in, nil)
 			if errEnv != nil {
@@ -192,8 +208,19 @@ func TestCAPSTD005_AllEightCanonicalExecutionStates(t *testing.T) {
 			if out.State != st || out.AutoPromoted || out.BusinessOutcomeClaimed || !out.ConsumerQualificationRequired || out.QualificationStatus != TechnicalQualificationUnqualified {
 				t.Fatalf("unexpected semantic outcome for %s: %+v", st, out)
 			}
-			if out.Provenance.StartedAt.Location() != time.UTC || out.Provenance.CompletedAt.Location() != time.UTC {
-				t.Fatalf("expected UTC provenance timestamps for %s", st)
+			switch st {
+			case ToolExecStatePartial:
+				if out.Provenance.StartedAt.Location() != time.UTC || out.Provenance.ObservedAt.Location() != time.UTC || !out.Provenance.CompletedAt.IsZero() {
+					t.Fatalf("expected UTC started_at/observed_at and zero completed_at for %s", st)
+				}
+			case ToolExecStateUnsupported, ToolExecStatePermissionBlocked, ToolExecStateRuntimeUnavailable:
+				if out.Provenance.ObservedAt.Location() != time.UTC || !out.Provenance.CompletedAt.IsZero() {
+					t.Fatalf("expected UTC observed_at and zero completed_at for %s", st)
+				}
+			default:
+				if out.Provenance.StartedAt.Location() != time.UTC || out.Provenance.CompletedAt.Location() != time.UTC {
+					t.Fatalf("expected UTC provenance timestamps for %s", st)
+				}
 			}
 			if !outputDigestPattern.MatchString(out.Provenance.OutputDigest) {
 				t.Fatalf("expected sha256 output_digest, got %q", out.Provenance.OutputDigest)
@@ -223,6 +250,9 @@ func TestCAPSTD005_PartialWarningStaleAndDowngradePreservation(t *testing.T) {
 	}
 
 	// Partial output + warning preserved verbatim; correlation preserved; NEVER upgraded to complete.
+	partialProv := sampleProvenance("tenant-alpha", "env-dev", "corr-partial-1")
+	partialProv.ObservedAt = partialProv.CompletedAt
+	partialProv.CompletedAt = time.Time{}
 	out, errEnv := svc.EvaluateTechnicalOutcome(ctx, &mgr, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
 		State:             ToolExecStatePartial,
 		StructuredData:    map[string]any{"records": []string{"1.1.1.1"}, "internal_trace": "visible-to-version-reader"},
@@ -232,7 +262,7 @@ func TestCAPSTD005_PartialWarningStaleAndDowngradePreservation(t *testing.T) {
 		ArtifactRefs: []OutputArtifactRef{
 			{RefID: "art-1", Kind: "raw-dns-packet", TenantID: "tenant-alpha", EnvironmentID: "env-dev", Owner: "", SHA256: "abc", Restricted: true, ReadOnly: false},
 		},
-		Provenance: sampleProvenance("tenant-alpha", "env-dev", "corr-partial-1"),
+		Provenance: partialProv,
 	}, nil)
 	if errEnv != nil {
 		t.Fatalf("unexpected error: %v", errEnv)

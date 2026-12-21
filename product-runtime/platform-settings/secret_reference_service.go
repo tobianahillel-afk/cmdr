@@ -285,6 +285,8 @@ type ConsumerSecretCheckResult struct {
 	TenantID       string               `json:"tenant_id,omitempty"`
 	EnvironmentID  string               `json:"environment_id,omitempty"`
 	SecretType     string               `json:"secret_type,omitempty"`
+	Version        uint64               `json:"version,omitempty"`
+	ExpiresAt      time.Time            `json:"expires_at,omitempty"`
 	Owner          string               `json:"owner"` // Always "Settings"
 	MaskedValue    string               `json:"masked_value"`
 	Reason         string               `json:"reason,omitempty"`
@@ -1581,11 +1583,11 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 	if policyErr != nil || !policyOK {
 		return failClosed(uniformDeniedReason), nil
 	}
+	effState, expired := s.effectiveStateAt(ref, s.now().UTC())
 	if req.ExpectedVersion > 0 && ref.Version != req.ExpectedVersion {
 		return failClosed("secret reference version mismatch"), nil
 	}
 
-	effState, expired := s.effectiveStateAt(ref, s.now().UTC())
 	res := ConsumerSecretCheckResult{
 		Exists:         true,
 		Authorized:     false,
@@ -1595,6 +1597,8 @@ func (s *SecretReferenceService) ResolveSecretReferenceForConsumer(
 		TenantID:       ref.TenantID,
 		EnvironmentID:  ref.EnvironmentID,
 		SecretType:     ref.SecretType,
+		Version:        ref.Version,
+		ExpiresAt:      ref.ExpiresAt,
 		Owner:          CanonicalOwnerSettings,
 		MaskedValue:    MaskedSecretMarker,
 	}

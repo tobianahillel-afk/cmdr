@@ -33,8 +33,8 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
 | `SET-01` | P1 | `platform-settings/secret_reference_service.go` — fail-open when governance/SoD/step-up port is nil; test/action-ID gaps. | Lot 2 | `FIXED_AND_MERGED (PR #262 / e72b7a65)` |
-| `SET-02` | P1 | `platform-settings/secret_reference_service.go` — unverified/non-durable external secret handoffs. | Lot 3 | `IN_PROGRESS (Lot 3)` |
-| `SET-03` | P1 | `platform-settings/{secret_reference_store,dependency_projection}.go` — cross-instance lock/CAS/durability & restart-unsafe IDs. | Lot 3 | `IN_PROGRESS (Lot 3)` |
+| `SET-02` | P1 | `platform-settings/secret_reference_service.go` — unverified/non-durable external secret handoffs. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
+| `SET-03` | P1 | `platform-settings/{secret_reference_store,dependency_projection}.go` — cross-instance lock/CAS/durability & restart-unsafe IDs. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 | `SET-04` | P1 | `platform-settings/types.go` — 3 invented `perm.platform-settings.{dependency.read,dependency.manage,health.report}` IDs. | Lot 2 | `FIXED_AND_MERGED (PR #262 / e72b7a65)` |
 | `SET-05` | P1 | `platform-settings/dependency_projection.go` — conflated health reporting and dependency admin authority. | Lot 2 | `FIXED_AND_MERGED (PR #262 / e72b7a65)` |
 | `SET-06` | P1 | `platform-settings/secret_reference_service.go` — fail-open consumer/secret resolution & empty `AllowedConsumers`. | Lot 2 | `FIXED_AND_MERGED (PR #262 / e72b7a65)` |
@@ -44,16 +44,16 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
-| `STD-01` | P1 | `studio-catalog/tool_output.go` — caller-supplied `OutputDigest`/`ProducedRefs` not bound to execution authority. | Lot 4 | `OPEN` |
-| `STD-02` | P1 | `studio-catalog/{catalog,tool,unified_store}.go` — multi-file `UnifiedStudioStore` non-atomic commit/recovery & cross-instance locking. | Lot 3 | `IN_PROGRESS (Lot 3)` |
-| `STD-03` | P1 | `studio-catalog/{tool_call,dependency_boundary,context_bridge}.go` — cross-instance persistence, locking, fsync, reload validation. | Lot 3 | `IN_PROGRESS (Lot 3)` |
-| `STD-04` | P1 | `studio-catalog/dependency_boundary.go` — mandatory dependency validation bypassed when port nil / duplicate normalization. | Lot 4 | `OPEN` |
-| `STD-05` | P1 | `studio-catalog/{dependency_boundary,eligibility}.go` — Asset/version/env/perm validation in bindings not wired to eligibility. | Lot 4 | `OPEN` |
-| `STD-06` | P1 | `studio-catalog/tool_call.go` — secret references not re-verified at `Ready -> Queued`. | Lot 4 | `OPEN` |
-| `STD-07` | P1 | `studio-catalog/tool_call.go` — unauthenticated runtime transitions / `Reconcile` bypass. | Lot 4 | `OPEN` |
-| `STD-08` | P2 | `studio-catalog/tool_call.go` — `CompletedAt` vs `ObservedAt` contradiction on partial results. | Lot 4 | `OPEN` |
-| `STD-09` | P2 | `studio-catalog/{tool,dependency_boundary}.go` — runtime health proof version/dependency binding & fake expiry extension. | Lot 4 | `OPEN` |
-| `STD-10` | P2 | `studio-catalog/*` — store reload invariant validation & durable corruption guards. | Lot 3 | `IN_PROGRESS (Lot 3)` |
+| `STD-01` | P1 | `studio-catalog/tool_output.go` — caller-supplied `OutputDigest`/`ProducedRefs` not bound to execution authority. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-02` | P1 | `studio-catalog/{catalog,tool,unified_store}.go` — multi-file `UnifiedStudioStore` non-atomic commit/recovery & cross-instance locking. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
+| `STD-03` | P1 | `studio-catalog/{tool_call,dependency_boundary,context_bridge}.go` — cross-instance persistence, locking, fsync, reload validation. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
+| `STD-04` | P1 | `studio-catalog/dependency_boundary.go` — mandatory dependency validation bypassed when port nil / duplicate normalization. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-05` | P1 | `studio-catalog/{dependency_boundary,eligibility}.go` — Asset/version/env/perm validation in bindings not wired to eligibility. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-06` | P1 | `studio-catalog/tool_call.go` — secret references not re-verified at `Ready -> Queued`. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-07` | P1 | `studio-catalog/tool_call.go` — unauthenticated runtime transitions / `Reconcile` bypass. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-08` | P2 | `studio-catalog/tool_call.go` — `CompletedAt` vs `ObservedAt` contradiction on partial results. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-09` | P2 | `studio-catalog/{tool,dependency_boundary}.go` — runtime health proof version/dependency binding & fake expiry extension. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-10` | P2 | `studio-catalog/*` — store reload invariant validation & durable corruption guards. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 
 ## 5. Investigate Search & Inspection Findings (`INV-S01`..`INV-S12` — Lots 5 & 7)
 
@@ -85,7 +85,7 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 | `INV-C07` | P2 | `case-search-workbench/context_and_adapters.go` — env-aware `FileSourceSchemaCatalog` key respecting `CAP-SET-012`. | Lot 5 | `OPEN` |
 | `INV-C08` | P2 | `investigation-timeline/*` — explicit Timeline uncertainty/omission vs temporal gap. | Lot 5 | `OPEN` |
 | `INV-C09` | P2 | `case-queue/*` — exact Saved View versioning & revalidation. | Lot 5 | `OPEN` |
-| `INV-C10` | P1 | `case-queue/*`, `hunt-management/*`, `saved-query-assets/*`, `investigation-timeline/*`, `event-search/*` — cross-instance store locking/durability. | Lot 3 | `IN_PROGRESS (Lot 3)` |
+| `INV-C10` | P1 | `case-queue/*`, `hunt-management/*`, `saved-query-assets/*`, `investigation-timeline/*`, `event-search/*` — cross-instance store locking/durability. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 
 ## 7. Command Findings (`CMD-01`..`CMD-12` — Lots 3, 6 & 7)
 
@@ -101,7 +101,7 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 | `CMD-08` | P2 | `work-queue/*` — versioned SLA policies, calendar/timezone/closure/overflow. | Lot 6 | `OPEN` |
 | `CMD-09` | P1 | `work-queue/*` — authenticated escalation recipients, deadlines, transitions, honest delivery. | Lot 6 | `OPEN` |
 | `CMD-10` | P2 | `work-queue/*` — canonical Task/Incident/Result/SLA link verification & backlinks. | Lot 6 | `OPEN` |
-| `CMD-11` | P1 | `work-queue/command_store.go` — cross-instance file locking, CAS, fsync, reload invariants. | Lot 3 | `IN_PROGRESS (Lot 3)` |
+| `CMD-11` | P1 | `work-queue/command_store.go` — cross-instance file locking, CAS, fsync, reload invariants. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 | `CMD-12` | P2 | `work-queue/*`, `command-investigate-host/*` — real HTTP wiring & filter/pagination/selection/focus restore without GET mutations. | Lot 7 | `OPEN` |
 
 ## 8. Context Envelope & Cross-Product Integration Findings (`CTX-01`..`CTX-05` — Lots 2 & 7)
@@ -118,18 +118,18 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 
 | Reserve | Description | Target Lot | Status |
 |---|---|---|---|
-| `R-01` | Cross-instance file store locking & crash durability | Lot 3 | `IN_PROGRESS (Lot 3)` |
-| `R-02` | Multi-file store atomicity & recovery (`UnifiedStudioStore`) | Lot 3 | `IN_PROGRESS (Lot 3)` |
-| `R-03` | Lossless structured audit diffs (`OwnerType`, `DisplayName`, lists, explicit errors) | Lot 4 | `OPEN` |
-| `R-04` | Runtime health proof version/dependency binding & honest expiry | Lot 4 | `OPEN` |
-| `R-05` | Restart-safe unique IDs & monotonic versioning across durable stores | Lot 3 | `IN_PROGRESS (Lot 3)` |
+| `R-01` | Cross-instance file store locking & crash durability | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
+| `R-02` | Multi-file store atomicity & recovery (`UnifiedStudioStore`) | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
+| `R-03` | Lossless structured audit diffs (`OwnerType`, `DisplayName`, lists, explicit errors) | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `R-04` | Runtime health proof version/dependency binding & honest expiry | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `R-05` | Restart-safe unique IDs & monotonic versioning across durable stores | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 | `R-06` | Composite `(source, eventRef)` identity across Investigate | Lot 5 | `OPEN` |
-| `R-07` | Durable server-verified cross-product handoff registries | Lot 3 | `IN_PROGRESS (Lot 3)` |
+| `R-07` | Durable server-verified cross-product handoff registries | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 | `R-08` | Go/JS Event Search & Inspection contract parity + live durable tests | Lot 5 | `OPEN` |
 | `R-09` | Artifact withdrawal propagation & pre-ActionRequest re-check | Lot 5 | `OPEN` |
 | `R-10` | Unified per-actor source revocation enforcement | Lot 5 | `OPEN` |
 | `R-11` | Canonical Case–Incident bidirectional link validation | Lot 5 | `OPEN` |
 | `R-12` | Exact Saved View version pinning & re-evaluation | Lot 5 | `OPEN` |
-| `R-13` | Execution-authority-bound `OutputDigest` & `ProducedRefs` | Lot 4 | `OPEN` |
+| `R-13` | Execution-authority-bound `OutputDigest` & `ProducedRefs` | Lot 4 | `IN_PROGRESS (Lot 4)` |
 | `R-14` | Honest scoped UX/accessibility claims (no blanket WCAG 2.2 AA claim) | Lot 7 | `OPEN` |
 | `R-15` | Route registry bound to real mounted HTTP handlers | Lot 7 | `OPEN` |

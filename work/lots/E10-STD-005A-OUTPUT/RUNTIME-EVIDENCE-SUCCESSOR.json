@@ -2,7 +2,7 @@
   "schema_version": 2,
   "evidence_kind": "runtime-tree-reverification",
   "predecessor_work_unit": "E10-STD-005A-OUTPUT",
-  "successor_work_unit": "E10-STD-005D-REVERIFY",
-  "manifest_path": "work/lots/E10-STD-005D-REVERIFY/manifest.json",
-  "handoff_path": "work/lots/E10-STD-005D-REVERIFY/HANDOFF.json"
+  "successor_work_unit": "E10-STD-005E-REVERIFY",
+  "manifest_path": "work/lots/E10-STD-005E-REVERIFY/manifest.json",
+  "handoff_path": "work/lots/E10-STD-005E-REVERIFY/HANDOFF.json"
 }

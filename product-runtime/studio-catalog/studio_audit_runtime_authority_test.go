@@ -77,24 +77,24 @@ func TestREM03_AuditD_ExactMetadataAndToolAuditDiffs(t *testing.T) {
 			t.Fatalf("AUDIT-D regression: placeholder 'draft-prior' must never appear in OldMetadata: %q", rec.OldMetadata)
 		}
 		for _, wantOld := range []string{
-			"display_name=Original Display",
-			"risk_classification=low",
-			"delivery_mode=planned",
-			"tags=[alpha,beta]",
-			"is_ai_powered=false",
-			"has_non_ai_fallback=false",
+			`"display_name":"Original Display"`,
+			`"risk_classification":"low"`,
+			`"delivery_mode":"planned"`,
+			`"tags":["alpha","beta"]`,
+			`"is_ai_powered":false`,
+			`"has_non_ai_fallback":false`,
 		} {
 			if !strings.Contains(rec.OldMetadata, wantOld) {
 				t.Fatalf("OldMetadata missing pre-mutation value %q: got %q", wantOld, rec.OldMetadata)
 			}
 		}
 		for _, wantNew := range []string{
-			"display_name=Updated Display",
-			"risk_classification=high",
-			"delivery_mode=preview",
-			"tags=[alpha,gamma]",
-			"is_ai_powered=true",
-			"has_non_ai_fallback=true",
+			`"display_name":"Updated Display"`,
+			`"risk_classification":"high"`,
+			`"delivery_mode":"preview"`,
+			`"tags":["alpha","gamma"]`,
+			`"is_ai_powered":true`,
+			`"has_non_ai_fallback":true`,
 		} {
 			if !strings.Contains(rec.NewMetadata, wantNew) {
 				t.Fatalf("NewMetadata missing post-mutation value %q: got %q", wantNew, rec.NewMetadata)
@@ -124,8 +124,8 @@ func TestREM03_AuditD_ExactMetadataAndToolAuditDiffs(t *testing.T) {
 			t.Fatalf("no-op UpdateDraftMetadata failed: %v", err)
 		}
 		lastNoop := respNoop.Asset.AuditTrail[len(respNoop.Asset.AuditTrail)-1]
-		if lastNoop.OldMetadata != "no_field_change" || lastNoop.NewMetadata != "no_field_change" {
-			t.Fatalf("expected no_field_change diff on no-op update, got old=%q new=%q", lastNoop.OldMetadata, lastNoop.NewMetadata)
+		if lastNoop.OldMetadata != `{"changed":false}` || lastNoop.NewMetadata != `{"changed":false}` {
+			t.Fatalf("expected structured no-op JSON diff on no-op update, got old=%q new=%q", lastNoop.OldMetadata, lastNoop.NewMetadata)
 		}
 	})
 
@@ -161,16 +161,16 @@ func TestREM03_AuditD_ExactMetadataAndToolAuditDiffs(t *testing.T) {
 		if strings.Contains(rec1.OldMetadata, "sup-audit-v2") {
 			t.Fatalf("AUDIT-D regression: older asset OldMetadata captured post-mutation state: %q", rec1.OldMetadata)
 		}
-		if !strings.Contains(rec1.OldMetadata, "is_superseded=false") || !strings.Contains(rec1.OldMetadata, "lifecycle=published") {
+		if !strings.Contains(rec1.OldMetadata, `"is_superseded":false`) || !strings.Contains(rec1.OldMetadata, `"lifecycle":"published"`) {
 			t.Fatalf("older asset OldMetadata missing pre-mutation state: %q", rec1.OldMetadata)
 		}
-		if !strings.Contains(rec1.NewMetadata, "superseded_by=sup-audit-v2") || rec1.CorrelationID != "corr-sup-audit-01" {
+		if !strings.Contains(rec1.NewMetadata, `"superseded_by":"sup-audit-v2"`) || rec1.CorrelationID != "corr-sup-audit-01" {
 			t.Fatalf("older asset NewMetadata/CorrelationID invalid: %+v", rec1)
 		}
-		if strings.Contains(rec2.OldMetadata, "sup-audit-v1") || rec2.OldMetadata != "supersedes=" {
+		if strings.Contains(rec2.OldMetadata, "sup-audit-v1") || rec2.OldMetadata != `{"supersedes":""}` {
 			t.Fatalf("AUDIT-D regression: newer asset OldMetadata captured post-mutation state: %q", rec2.OldMetadata)
 		}
-		if rec2.NewMetadata != "supersedes=sup-audit-v1" || rec2.CorrelationID != "corr-sup-audit-01" {
+		if rec2.NewMetadata != `{"supersedes":"sup-audit-v1"}` || rec2.CorrelationID != "corr-sup-audit-01" {
 			t.Fatalf("newer asset NewMetadata/CorrelationID invalid: %+v", rec2)
 		}
 		if strings.Contains(rec1.Reason, "secret_jwt_token_value") || !strings.Contains(rec1.Reason, "[REDACTED]") {
@@ -627,8 +627,8 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 		if strings.Contains(a1.Actor, "pwnedsecret") || strings.ContainsAny(a1.Actor, "\n\r") {
 			t.Fatalf("actor leaked secret or control char: %q", a1.Actor)
 		}
-		if a1.OldMetadata != "no_field_change" || a1.NewMetadata != "no_field_change" {
-			t.Fatalf("P3-1: nil-vs-empty tags should be no_field_change, got old=%q new=%q", a1.OldMetadata, a1.NewMetadata)
+		if a1.OldMetadata != `{"changed":false}` || a1.NewMetadata != `{"changed":false}` {
+			t.Fatalf("P3-1: nil-vs-empty tags should be structured no-op JSON, got old=%q new=%q", a1.OldMetadata, a1.NewMetadata)
 		}
 
 		// Secret-injected CorrelationID is scrubbed before persisting.
@@ -749,8 +749,8 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 			t.Fatalf("UpdateDraftTool no-op failed: %v", err)
 		}
 		aNoOp := noOp.AuditTrail[len(noOp.AuditTrail)-1]
-		if aNoOp.OldMetadata != "no_field_change" || aNoOp.NewMetadata != "no_field_change" {
-			t.Fatalf("expected no_field_change on unchanged re-submission, got old=%q new=%q", aNoOp.OldMetadata, aNoOp.NewMetadata)
+		if aNoOp.OldMetadata != `{"changed":false}` || aNoOp.NewMetadata != `{"changed":false}` {
+			t.Fatalf("expected structured no-op JSON on unchanged re-submission, got old=%q new=%q", aNoOp.OldMetadata, aNoOp.NewMetadata)
 		}
 
 		// Escalating security-critical fields MUST capture exact pre and post values!
@@ -777,12 +777,12 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 			t.Fatalf("UpdateDraftTool escalation failed: %v", err)
 		}
 		aEsc := esc.AuditTrail[len(esc.AuditTrail)-1]
-		for _, wantOld := range []string{"action_class=0", "execution_nature=deterministic", "owner=unknown", "side_effects={has=false", "supported_operations=[read]"} {
+		for _, wantOld := range []string{`"action_class":0`, `"execution_nature":"deterministic"`, `"owner_id":"unknown"`, `"has_side_effects":false`, `"supported_operations":["read"]`} {
 			if !strings.Contains(aEsc.OldMetadata, wantOld) {
 				t.Errorf("OldMetadata missing %q: %q", wantOld, aEsc.OldMetadata)
 			}
 		}
-		for _, wantNew := range []string{"action_class=4", "execution_nature=ai-capable", "owner=owner-sec", "side_effects={has=true", "supported_operations=[read,isolate]", `"operation_id":"op-1"`, `"name":"host_id"`, `"name":"status"`, `"ref_id":"sec-1"`, `"provider_id":"edr-host"`, `"consumer_ref":"wf-ir"`, "limitations=[single-host-only]"} {
+		for _, wantNew := range []string{`"action_class":4`, `"execution_nature":"ai-capable"`, `"owner_id":"owner-sec"`, `"owner_type":"team"`, `"has_side_effects":true`, `"supported_operations":["read","isolate"]`, `"operation_id":"op-1"`, `"name":"host_id"`, `"name":"status"`, `"ref_id":"sec-1"`, `"provider_id":"edr-host"`, `"consumer_ref":"wf-ir"`, `"limitations":["single-host-only"]`} {
 			if !strings.Contains(aEsc.NewMetadata, wantNew) {
 				t.Errorf("NewMetadata missing %q: %q", wantNew, aEsc.NewMetadata)
 			}
@@ -790,7 +790,7 @@ func TestREM0304_L2AdversarialRegressions(t *testing.T) {
 		if strings.Contains(aEsc.NewMetadata, "secret999") || strings.Contains(aEsc.NewMetadata, "[REDACTED]]") {
 			t.Fatalf("UpdateDraftTool audit leaked secret or malformed marker in NewMetadata: %q", aEsc.NewMetadata)
 		}
-		if strings.Contains(aEsc.NewMetadata, "name=") {
+		if strings.Contains(aEsc.NewMetadata, `"name":"Tool Diff"`) {
 			t.Fatalf("unchanged field 'name' should not appear in diff: %q", aEsc.NewMetadata)
 		}
 

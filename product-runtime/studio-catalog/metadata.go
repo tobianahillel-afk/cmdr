@@ -58,41 +58,10 @@ func equalStringSlicesIgnoreNil(a, b []string) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-// buildDraftMetadataAuditDiff computes exact pre-mutation vs post-mutation diffs for every
-// changed draft metadata field, eliminating placeholder values like "draft-prior" (AUDIT-D).
-func buildDraftMetadataAuditDiff(before, after *Asset) (string, string) {
-	if before == nil || after == nil {
-		return "", ""
-	}
-	var oldParts, newParts []string
-	add := func(field, oldVal, newVal string) {
-		if oldVal != newVal {
-			oldParts = append(oldParts, fmt.Sprintf("%s=%s", field, scrubAuditText(oldVal)))
-			newParts = append(newParts, fmt.Sprintf("%s=%s", field, scrubAuditText(newVal)))
-		}
-	}
-	add("display_name", before.DisplayName, after.DisplayName)
-	add("description", before.Description, after.Description)
-	if !equalStringSlicesIgnoreNil(before.Tags, after.Tags) {
-		oldParts = append(oldParts, fmt.Sprintf("tags=[%s]", scrubAuditText(strings.Join(before.Tags, ","))))
-		newParts = append(newParts, fmt.Sprintf("tags=[%s]", scrubAuditText(strings.Join(after.Tags, ","))))
-	}
-	add("risk_classification", string(before.RiskClassification), string(after.RiskClassification))
-	add("delivery_mode", string(before.DeliveryMode), string(after.DeliveryMode))
-	add("execution_class", before.ExecutionClass, after.ExecutionClass)
-	if before.IsAIPowered != after.IsAIPowered {
-		oldParts = append(oldParts, fmt.Sprintf("is_ai_powered=%t", before.IsAIPowered))
-		newParts = append(newParts, fmt.Sprintf("is_ai_powered=%t", after.IsAIPowered))
-	}
-	if before.HasNonAIFallback != after.HasNonAIFallback {
-		oldParts = append(oldParts, fmt.Sprintf("has_non_ai_fallback=%t", before.HasNonAIFallback))
-		newParts = append(newParts, fmt.Sprintf("has_non_ai_fallback=%t", after.HasNonAIFallback))
-	}
-	add("functional_state", string(before.FunctionalState), string(after.FunctionalState))
-	if len(oldParts) == 0 {
-		return "no_field_change", "no_field_change"
-	}
-	return strings.Join(oldParts, "; "), strings.Join(newParts, "; ")
+// buildDraftMetadataAuditDiff computes exact lossless structured JSON pre-mutation vs post-mutation diffs
+// for every changed draft metadata field (§71 / R-03).
+func buildDraftMetadataAuditDiff(before, after *Asset) (string, string, error) {
+	return buildStructuredMetadataAuditDiff(before, after)
 }
 
 // MetadataService defines the Class 0 metadata inspection and Class 2 draft metadata management operations (CAP-STD-002).
@@ -640,12 +609,20 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 			}
 			prevOwner = asset.Owner
 			prevOwner.Normalize()
+			oldOwnerJSON, encErr := encodeOwnerAuditObject(prevOwner)
+			if encErr != nil {
+				return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize owner audit diff: %v", encErr), corrID, 500, false)
+			}
+			newOwnerJSON, encErr := encodeOwnerAuditObject(newOwner)
+			if encErr != nil {
+				return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize owner audit diff: %v", encErr), corrID, 500, false)
+			}
 			auditEntry := AuditRecord{
 				Timestamp:     now,
 				Actor:         actor,
 				Reason:        reason,
-				OldMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", prevOwner.OwnerID, prevOwner.OwnerName, prevOwner.IsUnknown)),
-				NewMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", newOwner.OwnerID, newOwner.OwnerName, newOwner.IsUnknown)),
+				OldMetadata:   oldOwnerJSON,
+				NewMetadata:   newOwnerJSON,
 				Version:       asset.Version.SemVer,
 				TenantID:      asset.TenantID,
 				EnvironmentID: asset.EnvironmentID,
@@ -694,12 +671,20 @@ func (s *DefaultCatalogService) AssignOwner(ctx context.Context, auth AuthContex
 	}
 	prevOwner := asset.Owner
 	prevOwner.Normalize()
+	oldOwnerJSON, encErr := encodeOwnerAuditObject(prevOwner)
+	if encErr != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize owner audit diff: %v", encErr), corrID, 500, false)
+	}
+	newOwnerJSON, encErr := encodeOwnerAuditObject(newOwner)
+	if encErr != nil {
+		return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize owner audit diff: %v", encErr), corrID, 500, false)
+	}
 	auditEntry := AuditRecord{
 		Timestamp:     now,
 		Actor:         actor,
 		Reason:        reason,
-		OldMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", prevOwner.OwnerID, prevOwner.OwnerName, prevOwner.IsUnknown)),
-		NewMetadata:   scrubAuditText(fmt.Sprintf("owner_id=%s, owner_name=%s, is_unknown=%t", newOwner.OwnerID, newOwner.OwnerName, newOwner.IsUnknown)),
+		OldMetadata:   oldOwnerJSON,
+		NewMetadata:   newOwnerJSON,
 		Version:       asset.Version.SemVer,
 		TenantID:      asset.TenantID,
 		EnvironmentID: asset.EnvironmentID,
@@ -792,7 +777,10 @@ func (s *DefaultCatalogService) UpdateDraftMetadata(ctx context.Context, auth Au
 		}
 		valResult := ValidateAssetMetadata(asset)
 		asset.FunctionalState = valResult.State
-		oldDiff, newDiff := buildDraftMetadataAuditDiff(beforeSnapshot, asset)
+		oldDiff, newDiff, diffErr := buildDraftMetadataAuditDiff(beforeSnapshot, asset)
+		if diffErr != nil {
+			return MetadataValidationResult{}, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize draft metadata audit diff: %v", diffErr), corrID, 500, false)
+		}
 		auditEntry := AuditRecord{
 			Timestamp:     now,
 			Actor:         actor,
@@ -1194,12 +1182,30 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 		olderAsset.UpdatedAt = now
 		olderAsset.Provenance.UpdatedBy = actor
 		olderAsset.Provenance.UpdatedAt = now
+		olderOldJSON, encErr := encodeCanonicalAuditJSON(map[string]any{
+			"is_superseded": prevOlderIsSuperseded,
+			"superseded_by": scrubAuditValue(prevOlderSupersededBy),
+			"lifecycle":     string(prevOlderLifecycle),
+			"functional":    string(prevOlderFunctional),
+		})
+		if encErr != nil {
+			return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize supersession audit diff: %v", encErr), corrID, 500, false)
+		}
+		olderNewJSON, encErr := encodeCanonicalAuditJSON(map[string]any{
+			"is_superseded": true,
+			"superseded_by": scrubAuditValue(newerID),
+			"lifecycle":     string(olderAsset.LifecycleState),
+			"functional":    string(olderAsset.FunctionalState),
+		})
+		if encErr != nil {
+			return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize supersession audit diff: %v", encErr), corrID, 500, false)
+		}
 		olderAsset.AuditTrail = append(olderAsset.AuditTrail, AuditRecord{
 			Timestamp:       now,
 			Actor:           actor,
 			Reason:          reason,
-			OldMetadata:     scrubAuditText(fmt.Sprintf("is_superseded=%t, superseded_by=%s, lifecycle=%s, functional=%s", prevOlderIsSuperseded, prevOlderSupersededBy, prevOlderLifecycle, prevOlderFunctional)),
-			NewMetadata:     scrubAuditText(fmt.Sprintf("is_superseded=true, superseded_by=%s, lifecycle=%s, functional=%s", newerID, olderAsset.LifecycleState, olderAsset.FunctionalState)),
+			OldMetadata:     olderOldJSON,
+			NewMetadata:     olderNewJSON,
 			Version:         olderAsset.Version.SemVer,
 			TenantID:        olderAsset.TenantID,
 			EnvironmentID:   olderAsset.EnvironmentID,
@@ -1212,12 +1218,20 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 		newerAsset.UpdatedAt = now
 		newerAsset.Provenance.UpdatedBy = actor
 		newerAsset.Provenance.UpdatedAt = now
+		newerOldJSON, encErr := encodeCanonicalAuditJSON(map[string]any{"supersedes": scrubAuditValue(prevNewerSupersedes)})
+		if encErr != nil {
+			return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize supersession audit diff: %v", encErr), corrID, 500, false)
+		}
+		newerNewJSON, encErr := encodeCanonicalAuditJSON(map[string]any{"supersedes": scrubAuditValue(olderID)})
+		if encErr != nil {
+			return NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to serialize supersession audit diff: %v", encErr), corrID, 500, false)
+		}
 		newerAsset.AuditTrail = append(newerAsset.AuditTrail, AuditRecord{
 			Timestamp:       now,
 			Actor:           actor,
 			Reason:          reason,
-			OldMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", prevNewerSupersedes)),
-			NewMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", olderID)),
+			OldMetadata:     newerOldJSON,
+			NewMetadata:     newerNewJSON,
 			Version:         newerAsset.Version.SemVer,
 			TenantID:        newerAsset.TenantID,
 			EnvironmentID:   newerAsset.EnvironmentID,
@@ -1301,12 +1315,17 @@ func (s *DefaultCatalogService) RecordSupersession(ctx context.Context, auth Aut
 			compensating.UpdatedAt = rollbackAt
 			compensating.Provenance.UpdatedBy = actor
 			compensating.Provenance.UpdatedAt = rollbackAt
+			rbOldJSON, encOldErr := encodeCanonicalAuditJSON(map[string]any{"supersedes": scrubAuditValue(olderID)})
+			rbNewJSON, encNewErr := encodeCanonicalAuditJSON(map[string]any{"supersedes": scrubAuditValue(originalNewer.Supersession.Supersedes)})
+			if encOldErr != nil || encNewErr != nil {
+				return nil, NewError(ErrorCodeInternalError, fmt.Sprintf("Failed to update older asset (%v) and failed to serialize rollback audit diff: %v / %v", err, encOldErr, encNewErr), corrID, 500, false)
+			}
 			compensating.AuditTrail = append(compensating.AuditTrail, AuditRecord{
 				Timestamp:       rollbackAt,
 				Actor:           actor,
 				Reason:          "Compensating rollback after failed older-asset supersession write",
-				OldMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", olderID)),
-				NewMetadata:     scrubAuditText(fmt.Sprintf("supersedes=%s", originalNewer.Supersession.Supersedes)),
+				OldMetadata:     rbOldJSON,
+				NewMetadata:     rbNewJSON,
 				Version:         compensating.Version.SemVer,
 				TenantID:        compensating.TenantID,
 				EnvironmentID:   compensating.EnvironmentID,

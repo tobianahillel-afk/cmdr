@@ -2,6 +2,7 @@ package studiocatalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -152,6 +153,7 @@ type DependencyBindingAuditRecord struct {
 	TenantID         string                `json:"tenant_id"`
 	EnvironmentID    string                `json:"environment_id,omitempty"`
 	AssetID          string                `json:"asset_id"`
+	AssetKind        AssetKind             `json:"asset_kind,omitempty"`
 	BindingID        string                `json:"binding_id,omitempty"`
 	RefID            string                `json:"ref_id"`
 	Kind             StudioDependencyKind  `json:"kind"`
@@ -326,6 +328,8 @@ type DependencyBoundaryService struct {
 	store        *DependencyBindingStore
 	dependencies *platformsettings.DependencyProjectionService
 	secrets      *platformsettings.SecretReferenceService
+	catalog      Store
+	tools        ToolStore
 	now          func() time.Time
 	seq          uint64
 }
@@ -345,6 +349,191 @@ func NewDependencyBoundaryService(
 		secrets:      secrets,
 		now:          func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// WithAssetOwners wires canonical Studio Catalog and Tool stores so BindDependencyReference
+// and RefreshDependencyHealth verify real asset existence, kind, pinned version, tenant, environment,
+// lifecycle status, and asset-kind permissions (STD-05).
+func (s *DependencyBoundaryService) WithAssetOwners(catalog Store, tools ToolStore) *DependencyBoundaryService {
+	s.catalog = catalog
+	s.tools = tools
+	return s
+}
+
+// WithUnifiedStore wires canonical Studio catalog & tool owner views from a UnifiedStudioStore (STD-05).
+func (s *DependencyBoundaryService) WithUnifiedStore(u *UnifiedStudioStore) *DependencyBoundaryService {
+	if u != nil {
+		s.catalog = u.CatalogStore()
+		s.tools = u.ToolStore()
+	}
+	return s
+}
+
+func isBindableAssetStatus(lifecycle LifecycleState, functional FunctionalState) bool {
+	// P2-2: Strict allowlist (fail closed on unknown/blank/stale/permission-filtered/deprecated/archived/retired/superseded states).
+	switch lifecycle {
+	case LifecycleStateDraft, LifecycleStateReview, LifecycleStateApproved, LifecycleStatePublished:
+	default:
+		return false
+	}
+	switch functional {
+	case FunctionalStateDraft, FunctionalStateReady, FunctionalStateComplete, FunctionalStatePartial:
+		return true
+	default:
+		return false
+	}
+}
+
+func isBindableToolStatus(state ToolFunctionalState) bool {
+	// P2-2: Strict allowlist (fail closed on disabled/superseded/deprecated/unknown states).
+	switch state {
+	case ToolStateDraft, ToolStateReviewReady, ToolStateAvailableReference:
+		return true
+	default:
+		return false
+	}
+}
+
+type verifiedBoundAsset struct {
+	kind          AssetKind
+	version       string
+	environmentID string
+}
+
+// verifyCanonicalTargetAsset resolves and verifies the real canonical Studio Asset/Tool owner
+// before binding or refreshing dependencies (STD-05 / P1-3 / P2-2). Fails closed when owner store is missing,
+// asset does not exist, kind/version/tenant/environment mismatches, status is inactive, or actor lacks permissions.
+func (s *DependencyBoundaryService) verifyCanonicalTargetAsset(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, requestedEnv, assetID string,
+	requestedKind AssetKind,
+	assetVersion string,
+	requireManage bool,
+	corr string,
+) (verifiedBoundAsset, *ErrorEnvelope) {
+	if requestedKind == AssetKindTool {
+		if s.tools == nil || isNilLiteral(s.tools) {
+			return verifiedBoundAsset{}, NewError(ErrorCodeUnavailableRuntime, "canonical Studio ToolStore owner is not wired to verify target asset (STD-05)", corr, 503, false)
+		}
+		var td *ToolDefinition
+		var err error
+		if vts, ok := s.tools.(VersionedToolStore); ok {
+			td, err = vts.GetByVersion(ctx, tenantID, assetID, assetVersion)
+		} else {
+			td, err = s.tools.Get(ctx, tenantID, assetID)
+			if err == nil && td != nil && strings.TrimSpace(td.Version.SemVer) != assetVersion && strings.TrimSpace(td.Version.VersionID) != assetVersion {
+				td = nil
+			}
+		}
+		if err != nil {
+			if errors.Is(err, ErrAssetNotFound) {
+				return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio tool version not found", corr, 404, false)
+			}
+			return verifiedBoundAsset{}, NewError(ErrorCodeInternalError, fmt.Sprintf("failed to resolve canonical Studio tool: %v", err), corr, 500, true)
+		}
+		if td == nil || strings.TrimSpace(td.TenantID) != tenantID {
+			return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio tool version not found", corr, 404, false)
+		}
+		if td.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, td.EnvironmentID) {
+			return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio tool version not found", corr, 404, false)
+		}
+		if !auth.CanReadAssetKind(AssetKindTool) {
+			return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio tool version not found", corr, 404, false)
+		}
+		if requestedEnv != "" && td.EnvironmentID != "" && requestedEnv != td.EnvironmentID {
+			return verifiedBoundAsset{}, NewError(ErrorCodeCrossScopeBlocked, "binding environment does not match canonical Studio tool environment", corr, 403, false)
+		}
+		if requireManage && !auth.CanManageAssetKind(AssetKindTool) {
+			return verifiedBoundAsset{}, NewError(ErrorCodePermissionDenied, "manage permission for target asset kind tool is required", corr, 403, false)
+		}
+		if !isBindableToolStatus(td.FunctionalState) {
+			return verifiedBoundAsset{}, NewError(ErrorCodeIncompatibleDependency, fmt.Sprintf("cannot bind dependency to tool %q in status %q", assetID, td.FunctionalState), corr, 400, false)
+		}
+		canonVer := strings.TrimSpace(td.Version.SemVer)
+		if canonVer == "" {
+			canonVer = strings.TrimSpace(td.Version.VersionID)
+		}
+		return verifiedBoundAsset{kind: AssetKindTool, version: canonVer, environmentID: td.EnvironmentID}, nil
+	}
+
+	if s.catalog == nil || isNilLiteral(s.catalog) {
+		return verifiedBoundAsset{}, NewError(ErrorCodeUnavailableRuntime, "canonical Studio Catalog Store owner is not wired to verify target asset (STD-05)", corr, 503, false)
+	}
+	var asset *Asset
+	var err error
+	if vas, ok := s.catalog.(VersionedAssetStore); ok {
+		asset, err = vas.GetByVersion(ctx, tenantID, assetID, assetVersion)
+	} else {
+		asset, err = s.catalog.Get(ctx, tenantID, assetID)
+		if err == nil && asset != nil && strings.TrimSpace(asset.Version.SemVer) != assetVersion && strings.TrimSpace(asset.Version.VersionID) != assetVersion {
+			asset = nil
+		}
+	}
+	if err != nil {
+		if errors.Is(err, ErrAssetNotFound) {
+			return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio asset version not found", corr, 404, false)
+		}
+		return verifiedBoundAsset{}, NewError(ErrorCodeInternalError, fmt.Sprintf("failed to resolve canonical Studio asset: %v", err), corr, 500, true)
+	}
+	if asset == nil || strings.TrimSpace(asset.TenantID) != tenantID {
+		return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio asset version not found", corr, 404, false)
+	}
+	if asset.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, asset.EnvironmentID) {
+		return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio asset version not found", corr, 404, false)
+	}
+	// P2-2: Check caller's read permission for the REAL canonical asset kind BEFORE revealing environment or kind mismatch (eliminates cross-kind oracle).
+	if !auth.CanReadAssetKind(asset.Type) {
+		return verifiedBoundAsset{}, NewError(ErrorCodeAssetNotFound, "target Studio asset version not found", corr, 404, false)
+	}
+	if requestedEnv != "" && asset.EnvironmentID != "" && requestedEnv != asset.EnvironmentID {
+		return verifiedBoundAsset{}, NewError(ErrorCodeCrossScopeBlocked, "binding environment does not match canonical Studio asset environment", corr, 403, false)
+	}
+	// Verify real asset kind matches caller declaration BEFORE authorizing/binding (STD-05).
+	if asset.Type != requestedKind {
+		return verifiedBoundAsset{}, NewError(ErrorCodeIncompatibleDependency, fmt.Sprintf("declared asset_kind %q does not match canonical asset kind %q", requestedKind, asset.Type), corr, 400, false)
+	}
+	if requireManage && !auth.CanManageAssetKind(asset.Type) {
+		return verifiedBoundAsset{}, NewError(ErrorCodePermissionDenied, fmt.Sprintf("manage permission for target asset kind %s is required", asset.Type), corr, 403, false)
+	}
+	if !isBindableAssetStatus(asset.LifecycleState, asset.FunctionalState) {
+		return verifiedBoundAsset{}, NewError(ErrorCodeIncompatibleDependency, fmt.Sprintf("cannot bind dependency to asset %q in lifecycle=%q functional=%q", assetID, asset.LifecycleState, asset.FunctionalState), corr, 400, false)
+	}
+	canonVer := strings.TrimSpace(asset.Version.SemVer)
+	if canonVer == "" {
+		canonVer = strings.TrimSpace(asset.Version.VersionID)
+	}
+	return verifiedBoundAsset{kind: asset.Type, version: canonVer, environmentID: asset.EnvironmentID}, nil
+}
+
+// listBindingsForAssetVersion returns active Studio bindings matching (tenantID, assetID, assetKind, canonical SemVer or VersionID, envID)
+// for live EligibilityService evaluation (STD-05 / P1-3).
+func (s *DependencyBoundaryService) listBindingsForAssetVersion(
+	tenantID, assetID string,
+	assetKind AssetKind,
+	semVer, versionID, envID string,
+) []*StudioDependencyBinding {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	all := s.store.list(tenantID, assetID)
+	out := make([]*StudioDependencyBinding, 0, len(all))
+	sv := strings.TrimSpace(semVer)
+	vid := strings.TrimSpace(versionID)
+	for _, b := range all {
+		if b.AssetKind != assetKind {
+			continue
+		}
+		bv := strings.TrimSpace(b.AssetVersion)
+		if (sv == "" || bv != sv) && (vid == "" || bv != vid) {
+			continue
+		}
+		if b.EnvironmentID != "" && envID != "" && b.EnvironmentID != envID {
+			continue
+		}
+		out = append(out, b.Clone())
+	}
+	return out
 }
 
 // WithClock overrides the clock for deterministic freshness tests.
@@ -763,8 +952,8 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 	if errEnv := RequireActiveTenantMutation(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
-	if !auth.CanManageAssetKind(req.AssetKind) {
-		return nil, NewError(ErrorCodePermissionDenied, "manage permission for asset kind is required to bind dependencies", corr, 403, false)
+	if !auth.CanReadAssetKind(req.AssetKind) || !auth.CanManageAssetKind(req.AssetKind) {
+		return nil, NewError(ErrorCodePermissionDenied, "read and manage permissions for asset kind are required to bind dependencies", corr, 403, false)
 	}
 	if err := validateStoreIdentifier(req.AssetID, "asset_id"); err != nil || looksLikeRawSecret(req.AssetID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid asset_id", corr, 400, false)
@@ -792,12 +981,23 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 		return nil, envErr
 	}
 
+	// STD-05: Verify real canonical Studio asset/tool existence, kind, pinned version, tenant, environment, status, and permissions.
+	verifiedAsset, assetErr := s.verifyCanonicalTargetAsset(
+		ctx, auth, req.TenantRef, resolvedEnv, req.AssetID, req.AssetKind, req.AssetVersion, true, corr,
+	)
+	if assetErr != nil {
+		return nil, assetErr
+	}
+	if resolvedEnv == "" && verifiedAsset.environmentID != "" {
+		resolvedEnv = verifiedAsset.environmentID
+	}
+
 	assessment, valErr := s.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
 		TenantRef:          req.TenantRef,
 		EnvironmentID:      resolvedEnv,
 		RefID:              req.RefID,
 		Kind:               req.Kind,
-		TargetAssetKind:    req.AssetKind,
+		TargetAssetKind:    verifiedAsset.kind,
 		ExpectedSecretType: req.ExpectedSecretType,
 		RequiredScope:      req.RequiredScope,
 		CorrelationID:      corr,
@@ -823,7 +1023,7 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 	if assessment.State != StudioDepStateAvailable && assessment.State != StudioDepStateDegraded {
 		s.store.appendAudit(DependencyBindingAuditRecord{
 			EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
-			TenantID: req.TenantRef, EnvironmentID: effectiveBindingEnv, AssetID: req.AssetID, RefID: req.RefID,
+			TenantID: req.TenantRef, EnvironmentID: effectiveBindingEnv, AssetID: req.AssetID, AssetKind: verifiedAsset.kind, RefID: req.RefID,
 			Kind: req.Kind, Purpose: strings.TrimSpace(req.Purpose), Action: "bind-denied",
 			HealthSnapshot: assessment.State, Outcome: "denied", Reason: assessment.Reason, Timestamp: now,
 		})
@@ -844,11 +1044,15 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 		expectedType = strings.TrimSpace(req.ExpectedSecretType)
 		reqScope = strings.TrimSpace(req.RequiredScope)
 	}
+	persistedVer := verifiedAsset.version
+	if persistedVer == "" {
+		persistedVer = strings.TrimSpace(req.AssetVersion)
+	}
 	binding := &StudioDependencyBinding{
 		BindingID:                    s.nextID("bind-std015"),
 		AssetID:                      req.AssetID,
-		AssetKind:                    req.AssetKind,
-		AssetVersion:                 req.AssetVersion,
+		AssetKind:                    verifiedAsset.kind,
+		AssetVersion:                 persistedVer,
 		TenantID:                     req.TenantRef,
 		EnvironmentID:                effectiveBindingEnv,
 		RefID:                        req.RefID,
@@ -871,7 +1075,7 @@ func (s *DependencyBoundaryService) BindDependencyReference(
 	}
 	if err := s.store.createWithAudit(binding, DependencyBindingAuditRecord{
 		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
-		TenantID: binding.TenantID, EnvironmentID: binding.EnvironmentID, AssetID: binding.AssetID,
+		TenantID: binding.TenantID, EnvironmentID: binding.EnvironmentID, AssetID: binding.AssetID, AssetKind: binding.AssetKind,
 		BindingID: binding.BindingID, RefID: binding.RefID, Kind: binding.Kind, Purpose: binding.Purpose,
 		Action: "bind-dependency", HealthSnapshot: binding.HealthState, Outcome: "allowed", Timestamp: now,
 	}); err != nil {
@@ -919,6 +1123,9 @@ func (s *DependencyBoundaryService) RefreshDependencyHealth(
 			return nil, NewError(ErrorCodeCrossScopeBlocked, "requested refresh environment does not match binding environment", corr, 403, false)
 		}
 	}
+	if !auth.CanReadAssetKind(existing.AssetKind) {
+		return nil, NewError(ErrorCodePermissionDenied, fmt.Sprintf("read permission for bound asset kind %s is required to refresh dependency health", existing.AssetKind), corr, 403, false)
+	}
 
 	assessment, valErr := s.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
 		TenantRef:          existing.TenantID,
@@ -944,7 +1151,7 @@ func (s *DependencyBoundaryService) RefreshDependencyHealth(
 	updated.HealthRefreshedAt = now
 	if err := s.store.updateWithAudit(updated, DependencyBindingAuditRecord{
 		EventID: s.nextID("aud-std015"), CorrelationID: corr, ActorPrincipalID: sanitizeAuditActor(auth.PrincipalID),
-		TenantID: updated.TenantID, EnvironmentID: updated.EnvironmentID, AssetID: updated.AssetID,
+		TenantID: updated.TenantID, EnvironmentID: updated.EnvironmentID, AssetID: updated.AssetID, AssetKind: updated.AssetKind,
 		BindingID: updated.BindingID, RefID: updated.RefID, Kind: updated.Kind, Purpose: updated.Purpose,
 		Action: "refresh-health", HealthSnapshot: updated.HealthState, Outcome: "allowed", Timestamp: now,
 	}); err != nil {
@@ -953,7 +1160,7 @@ func (s *DependencyBoundaryService) RefreshDependencyHealth(
 	return updated.Clone(), nil
 }
 
-// ListBindings returns Studio dependency bindings scoped to the caller's tenant and environment.
+// ListBindings returns Studio dependency bindings scoped to the caller's tenant, environment, and asset-kind permissions (STD-05).
 func (s *DependencyBoundaryService) ListBindings(
 	ctx context.Context,
 	auth AuthContext,
@@ -972,13 +1179,16 @@ func (s *DependencyBoundaryService) ListBindings(
 		if b.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, b.EnvironmentID) {
 			continue
 		}
+		if !auth.CanReadAssetKind(b.AssetKind) {
+			continue
+		}
 		out = append(out, b.Clone())
 	}
 	return out, nil
 }
 
 // ListBindingAudit returns immutable CAP-STD-015 provenance records filtered by the caller's
-// tenant AND environment visibility (P1-2).
+// tenant, environment visibility, and asset-kind permissions (STD-05).
 func (s *DependencyBoundaryService) ListBindingAudit(
 	ctx context.Context,
 	auth AuthContext,
@@ -995,6 +1205,9 @@ func (s *DependencyBoundaryService) ListBindingAudit(
 	out := make([]DependencyBindingAuditRecord, 0, len(raw))
 	for _, rec := range raw {
 		if rec.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, rec.EnvironmentID) {
+			continue
+		}
+		if !auth.CanReadAssetKind(rec.AssetKind) {
 			continue
 		}
 		out = append(out, rec)

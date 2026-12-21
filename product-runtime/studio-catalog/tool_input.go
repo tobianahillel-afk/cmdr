@@ -619,6 +619,10 @@ type ValidatedBinding struct {
 	Owner           string            `json:"owner,omitempty"` // Strictly "Settings" for secret-ref (CAP-SET-009, §25 AC-2)
 	TenantID        string            `json:"tenant_id,omitempty"`
 	EnvironmentID   string            `json:"environment_id,omitempty"`
+	SecretType      string            `json:"secret_type,omitempty"`
+	RequiredScope   string            `json:"required_scope,omitempty"`
+	SecretVersion   uint64            `json:"secret_version,omitempty"`
+	SecretExpiresAt time.Time         `json:"secret_expires_at,omitempty"`
 	ValidationState ValidationState   `json:"validation_state"`
 	IsMasked        bool              `json:"is_masked"`
 }
@@ -2388,6 +2392,7 @@ type SecretReferenceCheckRequest struct {
 	Owner                          string   `json:"owner"`
 	SecretType                     string   `json:"secret_type,omitempty"`
 	RequiredScope                  string   `json:"required_scope,omitempty"`
+	ExpectedVersion                uint64   `json:"expected_version,omitempty"`
 	TenantID                       string   `json:"tenant_id"`
 	EnvironmentID                  string   `json:"environment_id,omitempty"`
 	CallerPrincipalID              string   `json:"caller_principal_id"`
@@ -2401,14 +2406,16 @@ type SecretReferenceCheckRequest struct {
 
 // SecretReferenceCheckResult carries the authoritative non-secret verification outcome from Platform Settings.
 type SecretReferenceCheckResult struct {
-	Exists        bool   `json:"exists"`
-	Authorized    bool   `json:"authorized"`
-	Revoked       bool   `json:"revoked"`
-	Expired       bool   `json:"expired"`
-	TenantID      string `json:"tenant_id"`
-	EnvironmentID string `json:"environment_id,omitempty"`
-	SecretType    string `json:"secret_type,omitempty"`
-	Reason        string `json:"reason,omitempty"`
+	Exists        bool      `json:"exists"`
+	Authorized    bool      `json:"authorized"`
+	Revoked       bool      `json:"revoked"`
+	Expired       bool      `json:"expired"`
+	TenantID      string    `json:"tenant_id"`
+	EnvironmentID string    `json:"environment_id,omitempty"`
+	SecretType    string    `json:"secret_type,omitempty"`
+	Version       uint64    `json:"version,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
 }
 
 // SecretReferenceAuthorizer defines the integration port to Platform Settings (CAP-SET-009).
@@ -2423,6 +2430,19 @@ type DefaultToolInputService struct {
 	mu               sync.RWMutex
 	store            ToolStore
 	secretAuthorizer SecretReferenceAuthorizer
+}
+
+func (s *DefaultToolInputService) secretReferenceAuthorizer() SecretReferenceAuthorizer {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	a := s.secretAuthorizer
+	s.mu.RUnlock()
+	if isNilLiteral(a) {
+		return nil
+	}
+	return a
 }
 
 // NewDefaultToolInputService constructs a DefaultToolInputService without an external Platform Settings authorizer.
@@ -2640,6 +2660,14 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 	}
 	sawEmptyResEnv := false
 	verifiedSecretEnvs := make(map[string]string)
+	type verifiedSecretMeta struct {
+		envID         string
+		secretType    string
+		requiredScope string
+		version       uint64
+		expiresAt     time.Time
+	}
+	verifiedSecrets := make(map[string]verifiedSecretMeta)
 
 	seen := make(map[string]bool, len(contract.Parameters))
 	for _, param := range contract.Parameters {
@@ -2769,12 +2797,23 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 				"error", ValidationStateCrossScopeBlocked)
 			continue
 		}
-		// Latch verified authoritative environment only after scope, existence, and authorization succeed.
+		// Latch verified authoritative environment & non-secret binding metadata only after scope, existence, and authorization succeed (STD-06).
 		if resEnv != "" {
 			observedResEnv = resEnv
 			verifiedSecretEnvs[pName] = resEnv
 		} else {
 			sawEmptyResEnv = true
+		}
+		metaSecretType := strings.TrimSpace(res.SecretType)
+		if metaSecretType == "" {
+			metaSecretType = strings.TrimSpace(sec.SecretType)
+		}
+		verifiedSecrets[pName] = verifiedSecretMeta{
+			envID:         resEnv,
+			secretType:    metaSecretType,
+			requiredScope: requiredScope,
+			version:       res.Version,
+			expiresAt:     res.ExpiresAt,
 		}
 		// 3. Only after scope, existence, and authorization pass, check lifecycle freshness and policy secret type.
 		if res.Revoked || res.Expired {
@@ -2799,6 +2838,20 @@ func (s *DefaultToolInputService) verifySecretAuthority(
 		}
 	}
 
+	for i := range outcome.ValidatedBindings {
+		name := strings.TrimSpace(outcome.ValidatedBindings[i].ParameterName)
+		if outcome.ValidatedBindings[i].FunctionalType == FunctionalTypeSecretRef {
+			if meta, ok := verifiedSecrets[name]; ok {
+				if strings.TrimSpace(outcome.ValidatedBindings[i].EnvironmentID) == "" && meta.envID != "" {
+					outcome.ValidatedBindings[i].EnvironmentID = meta.envID
+				}
+				outcome.ValidatedBindings[i].SecretType = meta.secretType
+				outcome.ValidatedBindings[i].RequiredScope = meta.requiredScope
+				outcome.ValidatedBindings[i].SecretVersion = meta.version
+				outcome.ValidatedBindings[i].SecretExpiresAt = meta.expiresAt
+			}
+		}
+	}
 	if observedResEnv != "" {
 		for i := range outcome.ValidatedBindings {
 			name := strings.TrimSpace(outcome.ValidatedBindings[i].ParameterName)

@@ -98,6 +98,7 @@ func (a *PlatformSettingsSecretAuthorizer) VerifySecretReference(
 		CallerAuthorizedEnvironments: cloneStringsPreserveEmpty(req.CallerAuthorizedEnvironments),
 		ConsumerProduct:              studioConsumerProduct,
 		Action:                       "validate-binding",
+		ExpectedVersion:              req.ExpectedVersion,
 		ExpectedSecretType:           req.SecretType,
 		RequiredScope:                req.RequiredScope,
 	})
@@ -116,6 +117,8 @@ func (a *PlatformSettingsSecretAuthorizer) VerifySecretReference(
 		TenantID:      res.TenantID,
 		EnvironmentID: res.EnvironmentID,
 		SecretType:    res.SecretType,
+		Version:       res.Version,
+		ExpiresAt:     res.ExpiresAt,
 		Reason:        res.Reason,
 	}, nil
 }
@@ -175,12 +178,34 @@ func (a *PlatformSettingsRuntimeHealthAuthority) VerifyRuntimeHealthReport(
 		}, nil
 	}
 	reqTenant := strings.TrimSpace(req.TenantID)
-	tool, err := a.tools.Get(ctx, reqTenant, req.ToolID)
+	reqVersion := strings.TrimSpace(req.ToolVersion)
+	var tool *ToolDefinition
+	var err error
+	if reqVersion != "" {
+		if vts, ok := a.tools.(VersionedToolStore); ok {
+			tool, err = vts.GetByVersion(ctx, reqTenant, req.ToolID, reqVersion)
+		} else {
+			tool, err = a.tools.Get(ctx, reqTenant, req.ToolID)
+			if err == nil && tool != nil && strings.TrimSpace(tool.Version.SemVer) != reqVersion {
+				tool = nil
+			}
+		}
+	} else {
+		tool, err = a.tools.Get(ctx, reqTenant, req.ToolID)
+	}
 	if err != nil || tool == nil {
 		return RuntimeHealthVerificationResult{
 			Authorized: false,
-			Reason:     fmt.Sprintf("tool %q not found in canonical ToolStore", req.ToolID),
+			Reason:     fmt.Sprintf("tool %q (version %q) not found in canonical ToolStore", req.ToolID, reqVersion),
 		}, nil
+	}
+	if reqVersion == "" {
+		if stVer := strings.TrimSpace(req.Status.ToolVersion); stVer != "" && strings.TrimSpace(tool.Version.SemVer) != "" && stVer != strings.TrimSpace(tool.Version.SemVer) {
+			return RuntimeHealthVerificationResult{
+				Authorized: false,
+				Reason:     "reported status tool_version does not match canonical tool version (STD-09)",
+			}, nil
+		}
 	}
 	if strings.TrimSpace(tool.TenantID) != reqTenant {
 		return RuntimeHealthVerificationResult{
@@ -196,6 +221,13 @@ func (a *PlatformSettingsRuntimeHealthAuthority) VerifyRuntimeHealthReport(
 			Reason:     "reported runtime health environment must strictly match canonical tool environment",
 		}, nil
 	}
+	depsDigest := computeToolDependenciesDigest(tool)
+	if reqDigest := strings.TrimSpace(req.DependenciesDigest); reqDigest != "" && reqDigest != depsDigest {
+		return RuntimeHealthVerificationResult{
+			Authorized: false,
+			Reason:     "reported runtime health dependencies_digest does not match canonical pinned tool dependencies (STD-09)",
+		}, nil
+	}
 	mappedState, ok := mapStudioHealthToSettingsState(req.Status)
 	if !ok {
 		return RuntimeHealthVerificationResult{
@@ -209,6 +241,29 @@ func (a *PlatformSettingsRuntimeHealthAuthority) VerifyRuntimeHealthReport(
 			Authorized: false,
 			Reason:     "tool declares no bound Platform Settings provider, runtime, or integration references",
 		}, nil
+	}
+	// STD-09: Bind runtime_id strictly to declared runtime/provider refs of this exact pinned tool version.
+	runtimeID := strings.TrimSpace(req.RuntimeID)
+	if runtimeID == "" {
+		runtimeID = strings.TrimSpace(req.Status.RuntimeID)
+	}
+	if runtimeID != "" {
+		if _, declared := expectedKinds[runtimeID]; !declared {
+			return RuntimeHealthVerificationResult{
+				Authorized: false,
+				Reason:     fmt.Sprintf("reported runtime_id %q is not bound to tool %q version %q (STD-09)", runtimeID, tool.ID, tool.Version.SemVer),
+			}, nil
+		}
+	} else {
+		for _, id := range refIDs {
+			if expectedKinds[id] == platformsettings.DependencyKindRuntime {
+				runtimeID = id
+				break
+			}
+		}
+		if runtimeID == "" && len(refIDs) > 0 {
+			runtimeID = refIDs[0]
+		}
 	}
 	res, err := a.dependencies.VerifyRuntimeHealthEvidence(ctx, platformsettings.RuntimeHealthCheckRequest{
 		TenantID:           reqTenant,
@@ -231,6 +286,11 @@ func (a *PlatformSettingsRuntimeHealthAuthority) VerifyRuntimeHealthReport(
 		AuthoritativeSource: res.AuthoritativeSource,
 		EvidenceRef:         res.EvidenceRef,
 		FreshnessTTL:        res.FreshnessTTL,
+		CheckedAt:           res.CheckedAt,
+		ExpiresAt:           res.ExpiresAt,
+		RuntimeID:           runtimeID,
+		DependenciesDigest:  depsDigest,
+		ProofVersion:        res.ProofVersion,
 		Reason:              res.Reason,
 	}, nil
 }
@@ -265,10 +325,13 @@ func collectToolSettingsDependencyRefs(tool *ToolDefinition) ([]string, map[stri
 		add(pr.ProviderID, k)
 	}
 	for _, dep := range tool.Dependencies {
+		if dep.IsOptional {
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(dep.Kind)) {
-		case "provider":
+		case "provider", "model-provider":
 			add(dep.RefID, platformsettings.DependencyKindProvider)
-		case "runtime":
+		case "runtime", "runtime-host":
 			add(dep.RefID, platformsettings.DependencyKindRuntime)
 		case "integration":
 			add(dep.RefID, platformsettings.DependencyKindIntegration)

@@ -241,13 +241,19 @@ func TestCAPSTD005_Adversarial_IsolationProvenanceAndAntiOracle(t *testing.T) {
 	inlineUnscoped := sampleOutputContract("tenant-alpha", "")
 	inlineUnscoped.SupportsPartial = false
 	unscopedReader := NewAuthContext("u", "tenant-alpha", []string{"tenant-alpha"}, PermStudioLibraryRead)
+	partialUnscopedProv := func(corr string) ToolCallProvenance {
+		p := sampleProvenance("tenant-alpha", "", corr)
+		p.ObservedAt = p.CompletedAt
+		p.CompletedAt = time.Time{}
+		return p
+	}
 	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &unscopedReader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
 		State: ToolExecStatePartial,
 		ArtifactRefs: []OutputArtifactRef{
 			{RefID: "a1", Kind: "log", TenantID: "tenant-alpha", EnvironmentID: "env-dev"},
 			{RefID: "a2", Kind: "log", TenantID: "tenant-alpha", EnvironmentID: "env-prod"},
 		},
-		Provenance: sampleProvenance("tenant-alpha", "", "c-art-mix"),
+		Provenance: partialUnscopedProv("c-art-mix"),
 	}, &inlineUnscoped); errEnv == nil || errEnv.Code != ErrorCodeCrossScopeBlocked {
 		t.Fatalf("expected cross-scope-blocked for mixed unscoped artifact envs, got %v", errEnv)
 	}
@@ -260,7 +266,7 @@ func TestCAPSTD005_Adversarial_IsolationProvenanceAndAntiOracle(t *testing.T) {
 	}
 	// Inline contract toolID mismatch and SupportsArtifacts=false.
 	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &unscopedReader, "tenant-alpha", "other-tool", RawTechnicalOutputInput{
-		State: ToolExecStatePartial, Provenance: sampleProvenance("tenant-alpha", "", "c-id-mis"),
+		State: ToolExecStatePartial, Provenance: partialUnscopedProv("c-id-mis"),
 	}, &inlineUnscoped); errEnv == nil || errEnv.Code != ErrorCodeInvalidOutputContract {
 		t.Fatalf("expected invalid-output-contract for inline toolID mismatch, got %v", errEnv)
 	}
@@ -269,13 +275,13 @@ func TestCAPSTD005_Adversarial_IsolationProvenanceAndAntiOracle(t *testing.T) {
 	if _, errEnv := svc.EvaluateTechnicalOutcome(ctx, &unscopedReader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
 		State:        ToolExecStatePartial,
 		ArtifactRefs: []OutputArtifactRef{{RefID: "a1", Kind: "log", TenantID: "tenant-alpha"}},
-		Provenance:   sampleProvenance("tenant-alpha", "", "c-no-art"),
+		Provenance:   partialUnscopedProv("c-no-art"),
 	}, &noArt); errEnv == nil || errEnv.Code != ErrorCodeInvalidInput {
 		t.Fatalf("expected invalid-input when supports_artifacts=false, got %v", errEnv)
 	}
 
 	// Undeclared partial output still preserves payload with warning issue.
-	pProv := sampleProvenance("tenant-alpha", "", "c-undec-part")
+	pProv := partialUnscopedProv("c-undec-part")
 	pProv.FreshnessStatus = ""
 	undecOut, errEnv := svc.EvaluateTechnicalOutcome(ctx, &unscopedReader, "tenant-alpha", "tool-dns-lookup", RawTechnicalOutputInput{
 		State: ToolExecStatePartial, StructuredData: map[string]any{"resolver_note": "partial"}, Provenance: pProv,

@@ -1,0 +1,123 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-005E-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 4 (E11-REMED-004A-STUDIO)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/studio-catalog modifications in Lot 4 (E11-REMED-004A-STUDIO: STD-01 execution result attestation, STD-04/05/06/07/08/09 canonical bindings/secrets/reconciliation/partial-lifecycle/versioned-health, section 71 structured audit diffs, section 75 durable Studio+Settings journey, R-03/R-04/R-13) without borrowing prior CI runs or mutating historical E10-STD-005A-OUTPUT/HANDOFF.json; settle post-merge in Lot 5.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-005"
+    ],
+    "requirements": [
+      "REQ-PROD-002",
+      "REQ-PROD-005",
+      "REQ-PROD-016",
+      "REQ-OBJ-009"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.studio.library.read",
+      "perm.studio.skill.read",
+      "perm.studio.workflow.read",
+      "perm.studio.automation-agent.read",
+      "perm.studio.agent-team.read",
+      "perm.cmdr-studio.version.read",
+      "perm.govern.result.read",
+      "perm.investigate.artifact.read",
+      "perm.command.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/correlation-identifiers.md",
+      "cmdr-product-spec/17-implementation-contracts/object-reference-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/capability.md",
+      "cmdr-product-spec/05-domain-model/objects/version.md",
+      "cmdr-product-spec/05-domain-model/objects/skill.md",
+      "cmdr-product-spec/05-domain-model/objects/artifact.md",
+      "cmdr-product-spec/05-domain-model/objects/result.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-005D-REVERIFY",
+    "E11-REMED-003A-PERSIST"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "work/lots/E10-STD-005E-REVERIFY/**",
+    "work/lots/E10-STD-005A-OUTPUT/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-STD-005A-OUTPUT/HANDOFF.json",
+    "work/lots/E10-STD-005C-REVERIFY/HANDOFF.json",
+    "work/lots/E10-STD-005D-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-STD-005A-OUTPUT/HANDOFF.json and settled E10-STD-005D-REVERIFY/HANDOFF.json",
+    "Lot 4 (E11-REMED-004A-STUDIO) Studio and Settings functional remediation on product-runtime/studio-catalog"
+  ],
+  "outputs": [
+    "work/lots/E10-STD-005E-REVERIFY/HANDOFF.json (in_flight during Lot 4 PR, settled post-merge in Lot 5)",
+    "work/lots/E10-STD-005A-OUTPUT/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-STD-005A-OUTPUT/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-STD-005D-REVERIFY and E11-REMED-003A-PERSIST are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E10-STD-005E-REVERIFY/HANDOFF.json matches exact Lot 4 product-runtime/studio-catalog runtime_tree_digest (in_flight) and is settled against post-merge main SHA and CI runs in Lot 5"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

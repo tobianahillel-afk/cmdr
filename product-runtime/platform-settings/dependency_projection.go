@@ -456,6 +456,9 @@ type RuntimeHealthCheckResult struct {
 	AuthoritativeSource string
 	EvidenceRef         string
 	FreshnessTTL        time.Duration
+	CheckedAt           time.Time
+	ExpiresAt           time.Time
+	ProofVersion        uint64
 	Reason              string
 }
 
@@ -1119,6 +1122,9 @@ func (s *DependencyProjectionService) VerifyRuntimeHealthEvidence(
 	}
 	now := s.now().UTC()
 	var minTTL time.Duration
+	var oldestCheckedAt time.Time
+	var earliestExpiresAt time.Time
+	var proofVersion uint64
 	sourceSet := make(map[string]bool)
 	evidenceSet := make(map[string]bool)
 	worstState := DependencyStateAvailable
@@ -1156,6 +1162,17 @@ func (s *DependencyProjectionService) VerifyRuntimeHealthEvidence(
 		ttl := fresh.ExpiresAt.Sub(now)
 		if minTTL == 0 || ttl < minTTL {
 			minTTL = ttl
+		}
+		if oldestCheckedAt.IsZero() || fresh.CheckedAt.Before(oldestCheckedAt) {
+			oldestCheckedAt = fresh.CheckedAt.UTC()
+		}
+		if earliestExpiresAt.IsZero() || fresh.ExpiresAt.Before(earliestExpiresAt) {
+			earliestExpiresAt = fresh.ExpiresAt.UTC()
+		}
+		if fresh.Version > 0 {
+			proofVersion += fresh.Version
+		} else {
+			proofVersion++
 		}
 		sourceSet[fresh.AuthoritativeSource] = true
 		evidenceSet[fresh.EvidenceRef] = true
@@ -1197,5 +1214,8 @@ func (s *DependencyProjectionService) VerifyRuntimeHealthEvidence(
 		AuthoritativeSource: "platform-settings:" + strings.Join(sources, ","),
 		EvidenceRef:         canonicalEvidence,
 		FreshnessTTL:        minTTL,
+		CheckedAt:           oldestCheckedAt,
+		ExpiresAt:           earliestExpiresAt,
+		ProofVersion:        proofVersion,
 	}, nil
 }

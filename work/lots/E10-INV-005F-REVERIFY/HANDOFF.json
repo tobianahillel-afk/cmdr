@@ -5,18 +5,18 @@
   "predecessor_work_unit": "E10-INV-005D",
   "runtime_boundary": "hunt-management-runtime",
   "runtime_root": "product-runtime/hunt-management/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "74d27b157bca2677bfb3dcbc445a2898634b1b52",
+  "attested_tree_sha": "ebdbcb1fc3a6f4f97be0bf069a6ef30ab9263434",
   "runtime_tree_digest": "sha256:67d0db94221d85e1756dfe31a509f7105c2b9e120e92e4b23cc6746f66177d52",
-  "pull_request": 0,
+  "pull_request": 263,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 50699756708,
+    "pull_request_run": 50697253788,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/hunt-management test -race -count=1 -cover ./...",
       "go -C product-runtime/hunt-management vet ./...",
@@ -33,14 +33,15 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
-      "local:go-test-race-hunt-management-runtime-lot3",
-      "branch:fix/post-pr260-lot3-persistence-concurrency-handoffs"
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50699756708",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50697253788"
     ]
   },
   "invariants": [
-    "historical E10-INV-005D/HANDOFF.json and prior settled E10-INV-005E-REVERIFY/HANDOFF.json preserved untouched",
-    "in_flight attestation borrows zero prior attested_commit, attested_tree_sha, or CI run IDs",
-    "must be settled with exact post-merge main SHA, tree SHA, and GitHub Actions run IDs before E11-REMED-008A-CERT"
+    "historical E10-INV-005A-HUNTS/HANDOFF.json and prior settled E10-INV-005E-REVERIFY/HANDOFF.json preserved untouched",
+    "attested_commit 74d27b157bca2677bfb3dcbc445a2898634b1b52 is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha ebdbcb1fc3a6f4f97be0bf069a6ef30ab9263434 matches git rev-parse 74d27b157bca2677bfb3dcbc445a2898634b1b52^{tree}",
+    "runtime_tree_digest sha256:67d0db94221d85e1756dfe31a509f7105c2b9e120e92e4b23cc6746f66177d52 matches attested_commit for product-runtime/hunt-management"
   ],
   "product_spec_mutated": false,
   "next_unlocked": []
