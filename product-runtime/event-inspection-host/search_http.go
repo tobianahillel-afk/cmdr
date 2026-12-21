@@ -42,6 +42,8 @@ type searchHandler struct {
 	baseCtx      context.Context
 	cancel       context.CancelFunc
 	asyncTimeout time.Duration
+	asyncMu      sync.Mutex
+	closed       bool
 	asyncWg      sync.WaitGroup
 }
 
@@ -72,19 +74,29 @@ func NewSearchHandler(cfg SearchHTTPConfig) (http.Handler, error) {
 	}, nil
 }
 
-// Close cancels lifecycle-managed background search executions and waits for completion.
+// Close cancels lifecycle-managed background search executions and waits for completion
+// without racing against concurrent dispatchAsync WaitGroup.Add calls (R4-P2-01).
 func (h *searchHandler) Close() {
 	if h == nil {
 		return
 	}
+	h.asyncMu.Lock()
+	h.closed = true
 	h.cancel()
+	h.asyncMu.Unlock()
 	h.asyncWg.Wait()
 }
 
 // dispatchAsync schedules Coordinator.Execute under a lifecycle-managed bounded context
 // so async:true execute/retry requests genuinely advance queued -> running -> terminal (Codex P2).
 func (h *searchHandler) dispatchAsync(tenantRef, jobID string, audit eventsearch.AuditContext) {
+	h.asyncMu.Lock()
+	if h.closed || h.baseCtx.Err() != nil {
+		h.asyncMu.Unlock()
+		return
+	}
 	h.asyncWg.Add(1)
+	h.asyncMu.Unlock()
 	go func() {
 		defer h.asyncWg.Done()
 		execCtx, cancel := context.WithTimeout(h.baseCtx, h.asyncTimeout)

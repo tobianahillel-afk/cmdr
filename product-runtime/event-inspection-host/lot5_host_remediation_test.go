@@ -853,16 +853,39 @@ func TestLot5_HTTPNegativeAndEdgeBranches(t *testing.T) {
 	if ok, _ := inter.CanDraftPivot(ctx, sessA, pivReq, "host", "ws-1"); ok {
 		t.Fatal("CanDraftPivot must deny when readPolicy revokes source")
 	}
-	// Raw-only base policy with readPolicy redaction keeps field-only restricted inspection while stripping raw bytes in owner.
+	// R4-P1-02: Disjoint surfaces (raw-only base + rendered-only readPolicy with redaction) MUST fail
+	// closed with BOTH RawDecision=Deny and RenderDecision=Deny (never escalating to RawDecision=Allow
+	// and leaking RawDerivedSensitive)!
 	rawOnlyBase := NewCanonicalInspectionAccessPolicy()
 	rawOnlyBase.Grant("analyst-1", "tenant-a", "env-prod", eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead)
 	rawOnlyBase.AllowRawAccess("analyst-1", "tenant-a", "env-prod")
 	rawOnlyBase.AllowSource("analyst-1", "tenant-a", "env-prod", "src-edr")
 	strictRP.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
-	interRawOnly, _ := NewIntersectedInspectionAccessPolicy(rawOnlyBase, strictRP)
-	if d, err := interRawOnly.EvaluateTelemetryAccess(ctx, sessA, "src-edr", "ev-1"); err != nil || !d.Allowed || d.RawDecision != inspection.AccessAllow || !d.RedactedFields["pii_field"] {
-		t.Fatalf("raw-only base with redaction expected Allowed+Redacted, got %+v err=%v", d, err)
+	interDisjoint, _ := NewIntersectedInspectionAccessPolicy(rawOnlyBase, strictRP)
+	if d, err := interDisjoint.EvaluateTelemetryAccess(ctx, sessA, "src-edr", "ev-1"); err != nil || d.RawDecision != inspection.AccessDeny || d.RenderDecision != inspection.AccessDeny {
+		t.Fatalf("R4-P1-02: disjoint raw-only base + rendered-only readPolicy MUST deny both surfaces, got %+v err=%v", d, err)
 	}
+	// Conversely, when BOTH base and readPolicy explicitly grant raw (raw-only + redaction), restricted raw surface is allowed (bytes withheld by owner).
+	rawOnlyRP := eventsearch.NewCanonicalTelemetryReadPolicy()
+	rawOnlyRP.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, true, false, true, "pii_field")
+	rawOnlyRP.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	interBothRaw, _ := NewIntersectedInspectionAccessPolicy(rawOnlyBase, rawOnlyRP)
+	if d, err := interBothRaw.EvaluateTelemetryAccess(ctx, sessA, "src-edr", "ev-1"); err != nil || !d.Allowed || d.RawDecision != inspection.AccessAllow || d.RenderDecision != inspection.AccessDeny || !d.RedactedFields["pii_field"] {
+		t.Fatalf("R4-P1-02: matching raw-only policies with redaction expected RawAllow+Redacted, got %+v err=%v", d, err)
+	}
+	// Symmetrically, rendered-only base + raw-only readPolicy MUST deny both surfaces!
+	renderOnlyBase := NewCanonicalInspectionAccessPolicy()
+	renderOnlyBase.Grant("analyst-1", "tenant-a", "env-prod", eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead)
+	renderOnlyBase.AllowRenderedAccess("analyst-1", "tenant-a", "env-prod")
+	renderOnlyBase.AllowSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	interDisjoint2, _ := NewIntersectedInspectionAccessPolicy(renderOnlyBase, rawOnlyRP)
+	if d, err := interDisjoint2.EvaluateTelemetryAccess(ctx, sessA, "src-edr", "ev-1"); err != nil || d.RawDecision != inspection.AccessDeny || d.RenderDecision != inspection.AccessDeny {
+		t.Fatalf("R4-P1-02: disjoint rendered-only base + raw-only readPolicy MUST deny both surfaces, got %+v err=%v", d, err)
+	}
+	// R4-P2-01: Concurrent Close() + dispatchAsync() must never race or panic under -race!
+	raceSH := asyncH.(*searchHandler)
+	raceSH.Close()
+	raceSH.dispatchAsync("tenant-a", doneAsync.JobID, eventsearch.AuditContext{ActorRef: "analyst-1", Rationale: "post-close"})
 	var nilInter *IntersectedInspectionAccessPolicy
 	if ok, _ := nilInter.CanReadSearchJobSource(ctx, sessA, "j", "s"); ok {
 		t.Fatal("nil IntersectedInspectionAccessPolicy must fail closed")

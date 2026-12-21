@@ -41,6 +41,8 @@ type TelemetryReadDecision struct {
 	TelemetryReadAllowed bool
 	RawAllowed           bool
 	RenderedAllowed      bool
+	RawGranted           bool
+	RenderedGranted      bool
 	AggregateAllowed     bool
 	RedactedFields       map[string]bool
 }
@@ -293,6 +295,8 @@ func (p *CanonicalTelemetryReadPolicy) EvaluateTelemetryRead(ctx context.Context
 		TelemetryReadAllowed: grant.telemetryRead,
 		RawAllowed:           grant.rawAllowed && grant.telemetryRead && !redactionsActive,
 		RenderedAllowed:      grant.renderedAllow && grant.telemetryRead && !redactionsActive,
+		RawGranted:           grant.rawAllowed && grant.telemetryRead,
+		RenderedGranted:      grant.renderedAllow && grant.telemetryRead,
 		AggregateAllowed:     aggAllowed,
 		RedactedFields:       redacted,
 	}, nil

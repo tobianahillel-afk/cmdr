@@ -912,6 +912,8 @@ func (p *CanonicalInspectionAccessPolicy) EvaluateTelemetryRead(ctx context.Cont
 		TelemetryReadAllowed: true,
 		RawAllowed:           p.rawAccess[pk] && !redactionsActive,
 		RenderedAllowed:      p.renderAccess[pk] && !redactionsActive,
+		RawGranted:           p.rawAccess[pk],
+		RenderedGranted:      p.renderAccess[pk],
 		AggregateAllowed:     aggAllowed,
 		RedactedFields:       redacted,
 	}, nil
@@ -1045,19 +1047,20 @@ func (p *IntersectedInspectionAccessPolicy) EvaluateTelemetryAccess(ctx context.
 			mergedRedacted = nil
 		}
 	}
-	readRedactionsActive := hasActiveRedactions(readDec.RedactedFields)
+	// R4-P1-02 / INV-S01: Strict surface intersection without privilege escalation.
+	// RawGranted/RenderedGranted carry whether readPolicy granted the inspection surface before
+	// opaque payload-byte suppression for active redactions; custom policies leaving them false
+	// fall back strictly to RawAllowed/RenderedAllowed.
+	readRawSurface := readDec.RawAllowed || readDec.RawGranted
+	readRenderSurface := readDec.RenderedAllowed || readDec.RenderedGranted
 	rawDec := inspection.AccessDeny
-	if baseDec.RawDecision == inspection.AccessAllow {
-		if readDec.RawAllowed && !hasActiveRedactions(mergedRedacted) {
-			rawDec = inspection.AccessAllow
-		} else if readRedactionsActive && baseDec.RenderDecision == inspection.AccessDeny {
-			// Preserve restricted field-only inspection when raw was the only base surface;
-			// TelemetryStoreOwner still withholds rawPayload bytes because mergedRedacted is active.
+	if baseDec.RawDecision == inspection.AccessAllow && readRawSurface {
+		if !hasActiveRedactions(mergedRedacted) || baseDec.RenderDecision == inspection.AccessDeny || !readRenderSurface {
 			rawDec = inspection.AccessAllow
 		}
 	}
 	renderDec := inspection.AccessDeny
-	if baseDec.RenderDecision == inspection.AccessAllow && (readDec.RenderedAllowed || readRedactionsActive) {
+	if baseDec.RenderDecision == inspection.AccessAllow && readRenderSurface {
 		renderDec = inspection.AccessAllow
 	}
 	return TelemetryAccessDecision{
