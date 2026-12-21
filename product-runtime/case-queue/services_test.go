@@ -14,6 +14,24 @@ import (
 	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
 )
 
+type stubPassHandoffVerifier struct{}
+
+func (stubPassHandoffVerifier) VerifyHuntPromotion(_ context.Context, _ CallerContext, pkg *hunt.CasePromotionPackage) (*hunt.CasePromotionPackage, error) {
+	return pkg, nil
+}
+func (stubPassHandoffVerifier) VerifyEventSearchLink(_ context.Context, _ CallerContext, draft *search.CaseResultLinkDraft) (*search.CaseResultLinkDraft, error) {
+	return draft, nil
+}
+func (stubPassHandoffVerifier) VerifyEventInspectionLink(_ context.Context, _ CallerContext, draft *inspection.CaseEventLinkDraft) (*inspection.CaseEventLinkDraft, error) {
+	return draft, nil
+}
+func (stubPassHandoffVerifier) VerifyArtifactProposal(_ context.Context, _ CallerContext, draft *inspection.ArtifactProposalDraft) (*inspection.ArtifactProposalDraft, error) {
+	return draft, nil
+}
+func (stubPassHandoffVerifier) VerifyEvidenceCandidate(_ context.Context, _ CallerContext, draft *inspection.EvidenceCandidateDraft) (*inspection.EvidenceCandidateDraft, error) {
+	return draft, nil
+}
+
 type allowAllClass2 struct{ deny bool }
 
 func (a allowAllClass2) CheckClass2Authority(_ context.Context, _ Class2PolicyRequest) (bool, string, error) {
@@ -92,6 +110,7 @@ func TestInvestigateCaseLifecycleSavedViewsResolverAndPersistence(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewCaseService: %v", err)
 	}
+	caseSvc.WithHandoffVerifier(stubPassHandoffVerifier{})
 	viewSvc, err := NewSavedViewService(store, allowAllClass2{})
 	if err != nil {
 		t.Fatalf("NewSavedViewService: %v", err)
@@ -320,11 +339,12 @@ func TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD(t *testing.T) {
 	hypSvc, _ := NewHypothesisService(store, policy)
 	linkSvc, _ := NewObjectLinkService(store, policy)
 	artSvc, _ := NewArtifactService(store, policy)
+	artSvc.WithHandoffVerifier(stubPassHandoffVerifier{})
 	evSrcRes := &stubEvidenceSourceResolver{sources: map[string]ResolvedEvidenceSource{
 		"tenant-a|prod|telemetry-event|ev-99": {Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
 	}}
 	evSvc, _ := NewEvidenceService(store, policy)
-	evSvc.WithSourceResolver(evSrcRes)
+	evSvc.WithSourceResolver(evSrcRes).WithHandoffVerifier(stubPassHandoffVerifier{})
 	fndSvc, _ := NewFindingService(store, policy)
 	fndSvc.WithSourceResolver(evSrcRes)
 
@@ -724,7 +744,7 @@ func TestExhaustiveNegativePathsAndCorruptSnapshots(t *testing.T) {
 		t.Fatalf("expected nil search link rejected, got %v", err)
 	}
 	if _, err := caseSvc.AcceptEventSearchLink(ctx, noPerm, 0, &search.CaseResultLinkDraft{
-		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", Rationale: "r",
+		DraftID: "d-neg-1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", Rationale: "r",
 		SelectedResults: []search.ResultReference{{Source: "s1", Ref: "e1"}},
 	}); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected unauth search link rejected, got %v", err)
@@ -733,7 +753,7 @@ func TestExhaustiveNegativePathsAndCorruptSnapshots(t *testing.T) {
 		t.Fatalf("expected nil inspection link rejected, got %v", err)
 	}
 	if _, err := caseSvc.AcceptEventInspectionLink(ctx, noPerm, 0, &inspection.CaseEventLinkDraft{
-		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", EventRef: "e1", SourceRef: "s1",
+		DraftID: "d-neg-2", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", EventRef: "e1", SourceRef: "s1",
 		Rationale: "r", Open014RefOnly: true,
 	}); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected unauth inspection link rejected, got %v", err)
@@ -906,7 +926,7 @@ func TestExhaustiveNegativePathsAndCorruptSnapshots(t *testing.T) {
 		t.Fatalf("expected invalid AcceptArtifactProposal, got %v", err)
 	}
 	if _, err := artSvc.AcceptArtifactProposal(ctx, noPerm, &inspection.ArtifactProposalDraft{
-		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", EventRef: "e1", SourceRef: "s1", Open014ReferenceOnly: true,
+		DraftID: "d-neg-3", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1", EventRef: "e1", SourceRef: "s1", Open014ReferenceOnly: true,
 	}, "dump", "edr"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected unauth AcceptArtifactProposal, got %v", err)
 	}
@@ -1051,6 +1071,7 @@ func TestEvidenceFindingInvariantsAndPersistenceRollback(t *testing.T) {
 	store := NewInMemoryInvestigateCaseStore()
 	pol := allowAllClass2{}
 	caseSvc, _ := NewCaseService(store, pol, nil)
+	caseSvc.WithHandoffVerifier(stubPassHandoffVerifier{})
 	artSvc, _ := NewArtifactService(store, pol)
 	evSrc := &stubEvidenceSourceResolver{sources: map[string]ResolvedEvidenceSource{
 		"tenant-a|prod|document|doc-1": {Exists: true, Allowed: true, Available: true, TenantRef: "tenant-a", EnvironmentRef: "prod"},
@@ -1182,6 +1203,7 @@ func TestL2Round1AdversarialRegressionsP1P2(t *testing.T) {
 	store := NewInMemoryInvestigateCaseStore()
 	pol := allowAllClass2{}
 	caseSvc, _ := NewCaseService(store, pol, nil)
+	caseSvc.WithHandoffVerifier(stubPassHandoffVerifier{})
 	viewSvc, _ := NewSavedViewService(store, pol)
 	hypSvc, _ := NewHypothesisService(store, pol)
 	linkSvc, _ := NewObjectLinkService(store, pol)
@@ -1438,6 +1460,7 @@ func TestL2Round1SnapshotIntegrityAndLinkKinds(t *testing.T) {
 		t.Fatalf("NewFileInvestigateCaseStore: %v", err)
 	}
 	caseSvc, _ := NewCaseService(store, pol, nil)
+	caseSvc.WithHandoffVerifier(stubPassHandoffVerifier{})
 	viewSvc, _ := NewSavedViewService(store, pol)
 	hypSvc, _ := NewHypothesisService(store, pol)
 	linkSvc, _ := NewObjectLinkService(store, pol)
@@ -1563,6 +1586,7 @@ func TestCodexPR257Regressions_EvidenceSourceAndHuntPromotion(t *testing.T) {
 		t.Fatalf("store: %v", err)
 	}
 	caseSvc, _ := NewCaseService(store, pol, nil)
+	caseSvc.WithHandoffVerifier(stubPassHandoffVerifier{})
 	artSvc, _ := NewArtifactService(store, pol)
 	evSvcNoRes, _ := NewEvidenceService(store, pol)
 	srcRes := &stubEvidenceSourceResolver{sources: map[string]ResolvedEvidenceSource{

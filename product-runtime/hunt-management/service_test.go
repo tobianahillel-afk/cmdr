@@ -76,6 +76,10 @@ func TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion(t *testing.T
 		SourceFields: map[string]string{"host": "wkst-01", "action": "lateral"},
 	})
 	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
+		Available: true, Status: eventsearch.FreshnessFresh, CheckedAt: now,
+	})
+	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
 		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-cloud",
 		Available: false, CheckedAt: now, FailureCode: "source-offline",
 	})

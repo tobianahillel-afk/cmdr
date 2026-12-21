@@ -568,7 +568,7 @@ func (s *FileInspectionHandoffStore) writeSnapshotAtomic(snap inspectionHandoffS
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if df, err := os.Open(dir); err == nil {
+	if df, err := os.Open(filepath.Clean(dir)); err == nil { // #nosec G304 -- parent directory of validated absolute local store path.
 		_ = df.Sync()
 		_ = df.Close()
 	}

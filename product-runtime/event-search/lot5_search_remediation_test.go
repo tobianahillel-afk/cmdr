@@ -16,11 +16,11 @@ import (
 // inject per-source freshness read errors, per-source QueryEvents errors, and per-event GetEvent errors.
 type faultInjectingTelemetryStore struct {
 	*InMemoryTelemetryEventStore
-	mu              sync.Mutex
-	freshnessErr    map[string]error
-	queryErr        map[string]error
-	getEventErr     map[ResultReference]error
-	corruptReturn   map[ResultReference]TelemetryRecord
+	mu            sync.Mutex
+	freshnessErr  map[string]error
+	queryErr      map[string]error
+	getEventErr   map[ResultReference]error
+	corruptReturn map[ResultReference]TelemetryRecord
 }
 
 func newFaultTelemetryStore() *faultInjectingTelemetryStore {
@@ -141,7 +141,7 @@ func TestLot5_INV_S01_CanonicalTelemetryReadPolicyAndRedaction(t *testing.T) {
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		TimeStart: now.Add(-30 * time.Minute).Format(time.RFC3339), TimeEnd: now.Format(time.RFC3339),
 		Sources: []string{"src-edr", "src-cloud"}, AuthorizedSources: []string{"src-edr", "src-cloud"},
-		Permissions: []string{PermissionSearchExecute, PermissionQueryRead, PermissionSearchManage, PermissionSearchJobRead, PermissionTelemetryRead},
+		Permissions:  []string{PermissionSearchExecute, PermissionQueryRead, PermissionSearchManage, PermissionSearchJobRead, PermissionTelemetryRead},
 		QueryPresent: true, QueryValid: true, QueryText: "action=login", RequireQueryText: true,
 		CorrelationID: "corr-s01", QueryVersion: "v1",
 	}, audit)
@@ -410,7 +410,7 @@ func TestLot5_INV_S03_GetEventErrorClassificationNeverSwallowed(t *testing.T) {
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		TimeStart: now.Add(-30 * time.Minute).Format(time.RFC3339), TimeEnd: now.Format(time.RFC3339),
 		Sources: []string{"src-edr"}, AuthorizedSources: []string{"src-edr"},
-		Permissions: []string{PermissionSearchExecute, PermissionQueryRead, PermissionSearchManage, PermissionSearchJobRead, PermissionTelemetryRead},
+		Permissions:  []string{PermissionSearchExecute, PermissionQueryRead, PermissionSearchManage, PermissionSearchJobRead, PermissionTelemetryRead},
 		QueryPresent: true, QueryValid: true, QueryText: "action=login", RequireQueryText: true,
 		CorrelationID: "corr-s03", QueryVersion: "v1",
 	}, audit)
@@ -1129,6 +1129,102 @@ func TestLot5_EventSearchBackendPolicyAndEdgeCoverage(t *testing.T) {
 	if _, err := ParseQuery("host=a AND ("); !errors.Is(err, ErrInvalidPredicate) {
 		t.Fatal("unclosed paren in ParseQuery")
 	}
+	// Coverage top-up: CaseLinkHandoffStore nil/cancelled/missing/invalid branches + SetSourceFreshness invalid inputs.
+	var nilHS *InMemoryCaseLinkHandoffStore
+	if err := nilHS.SaveDraft(ctx, CaseResultLinkDraft{}); err == nil {
+		t.Fatal("nil handoff store SaveDraft must fail")
+	}
+	if _, err := nilHS.GetDraft(ctx, "tenant-a", "d1"); err == nil {
+		t.Fatal("nil handoff store GetDraft must fail")
+	}
+	memHS := NewInMemoryCaseLinkHandoffStore()
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if err := memHS.SaveDraft(cctx, makeDraft("d-c", "tenant-a", now)); err == nil {
+		t.Fatal("cancelled SaveDraft must fail")
+	}
+	if _, err := memHS.GetDraft(cctx, "tenant-a", "d-c"); err == nil {
+		t.Fatal("cancelled GetDraft must fail")
+	}
+	if _, err := memHS.GetDraft(ctx, "tenant-a", "missing"); err == nil {
+		t.Fatal("missing GetDraft must fail")
+	}
+	if err := memHS.SaveDraft(ctx, CaseResultLinkDraft{DraftID: ""}); err == nil {
+		t.Fatal("invalid draft SaveDraft must fail")
+	}
+	validD := makeDraft("d-mem", "tenant-a", now)
+	if err := memHS.SaveDraft(ctx, validD); err != nil {
+		t.Fatalf("mem SaveDraft failed: %v", err)
+	}
+	if err := memHS.SaveDraft(ctx, validD); err == nil {
+		t.Fatal("duplicate mem SaveDraft must fail")
+	}
+	telMem := NewInMemoryTelemetryEventStore()
+	if err := telMem.SetSourceFreshness(ctx, SourceFreshness{TenantRef: "*", EnvironmentRef: "prod", Source: "s1", CheckedAt: now}); err == nil {
+		t.Fatal("wildcard tenant SetSourceFreshness must fail")
+	}
+	if err := telMem.SetSourceFreshness(ctx, SourceFreshness{TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "s1", Status: SourceFreshnessStatus("bad"), CheckedAt: now}); err == nil {
+		t.Fatal("bad status SetSourceFreshness must fail")
+	}
+	if err := telMem.SetSourceFreshness(ctx, SourceFreshness{TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "s1", Available: true}); err == nil {
+		t.Fatal("zero CheckedAt SetSourceFreshness must fail")
+	}
+	// Coverage top-up: QueryExecutionStore nil/cancelled/missing/duplicate + validateExecutionRecord invalid cases.
+	var nilES *InMemoryQueryExecutionStore
+	if err := nilES.SaveExecution(ctx, QueryExecutionRecord{}); err == nil {
+		t.Fatal("nil SaveExecution must fail")
+	}
+	if _, err := nilES.GetExecution(ctx, "tenant-a", "r1"); err == nil {
+		t.Fatal("nil GetExecution must fail")
+	}
+	if _, err := nilES.ListExecutions(ctx, "tenant-a"); err == nil {
+		t.Fatal("nil ListExecutions must fail")
+	}
+	memES := NewInMemoryQueryExecutionStore()
+	if err := memES.SaveExecution(cctx, QueryExecutionRecord{}); err == nil {
+		t.Fatal("cancelled SaveExecution must fail")
+	}
+	if _, err := memES.GetExecution(cctx, "tenant-a", "r1"); err == nil {
+		t.Fatal("cancelled GetExecution must fail")
+	}
+	if _, err := memES.ListExecutions(cctx, "tenant-a"); err == nil {
+		t.Fatal("cancelled ListExecutions must fail")
+	}
+	if _, err := memES.GetExecution(ctx, "tenant-a", "missing"); err == nil {
+		t.Fatal("missing GetExecution must fail")
+	}
+	goodRec := QueryExecutionRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", JobID: "job-1", RunID: "run-1",
+		QueryText: `host="a"`, QueryVersion: "v1", CorrelationID: "corr-1",
+		TimeStart: now.Add(-time.Hour), TimeEnd: now, ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
+		RequestedSources: []string{"s1"}, CompletedSources: []string{"s1"},
+	}
+	if err := memES.SaveExecution(ctx, goodRec); err != nil {
+		t.Fatalf("SaveExecution goodRec failed: %v", err)
+	}
+	if err := memES.SaveExecution(ctx, goodRec); err == nil {
+		t.Fatal("duplicate SaveExecution must fail")
+	}
+	for name, mut := range map[string]func(*QueryExecutionRecord){
+		"bad-tenant":   func(r *QueryExecutionRecord) { r.TenantRef = "*" },
+		"bad-env":      func(r *QueryExecutionRecord) { r.EnvironmentRef = "*" },
+		"bad-query":    func(r *QueryExecutionRecord) { r.QueryText = "" },
+		"bad-window":   func(r *QueryExecutionRecord) { r.TimeEnd = r.TimeStart.Add(-time.Minute) },
+		"bad-expiry":   func(r *QueryExecutionRecord) { r.ExpiresAt = r.ExecutedAt.Add(-time.Minute) },
+		"bad-job":      func(r *QueryExecutionRecord) { r.JobID = "*" },
+		"bad-queryref": func(r *QueryExecutionRecord) { r.QueryRef = "*" },
+		"bad-assetid":  func(r *QueryExecutionRecord) { r.SavedAssetID = "*" },
+		"bad-actorref": func(r *QueryExecutionRecord) { r.ActorRef = "*" },
+		"bad-req-src":  func(r *QueryExecutionRecord) { r.RequestedSources = []string{"*"} },
+		"bad-comp-src": func(r *QueryExecutionRecord) { r.CompletedSources = []string{"other"} },
+	} {
+		bad := goodRec
+		bad.RunID = "run-" + name
+		mut(&bad)
+		if err := memES.SaveExecution(ctx, bad); err == nil {
+			t.Fatalf("validateExecutionRecord %s must fail", name)
+		}
+	}
 }
 
 func hbCoordErrCheck(ctx context.Context) error {
@@ -1145,4 +1241,3 @@ func hbCoordErrCheck(ctx context.Context) error {
 	}
 	return nil
 }
-

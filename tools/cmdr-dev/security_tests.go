@@ -325,8 +325,8 @@ func runtimeSecurityAdapters() map[string]runtimeSecurityAdapter {
 		},
 		"event-search-frontend-runtime": {
 			BoundaryID: "event-search-frontend-runtime", RuntimeRoot: eventSearchFrontendSecurityRuntimeRoot, RuntimeKind: "node",
-			TestFiles:              []string{"state.test.mjs", "shell.test.mjs", "results.test.mjs", "integration.test.mjs", "inspection.test.mjs", "inspection-http.test.mjs", "e2e.test.mjs"},
-			CoverageIncludes:       []string{"state.mjs", "shell.mjs", "results.mjs", "integration.mjs", "inspection.mjs", "inspection-http.mjs"},
+			TestFiles:              []string{"state.test.mjs", "shell.test.mjs", "results.test.mjs", "integration.test.mjs", "inspection.test.mjs", "inspection-http.test.mjs", "e2e.test.mjs", "lot5-remediation.test.mjs"},
+			CoverageIncludes:       []string{"state.mjs", "shell.mjs", "results.mjs", "integration.mjs", "inspection.mjs", "inspection-http.mjs", "search-http.mjs"},
 			AuthorizationTestRegex: eventSearchFrontendAuthorizationTestRegexp,
 			TenantTestRegex:        eventSearchFrontendTenantTestRegexp,
 			SecurityGuarantees: []SecurityGuaranteeRequirement{

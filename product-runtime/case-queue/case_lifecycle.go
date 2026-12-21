@@ -16,11 +16,23 @@ import (
 // CAP-INV-101 & CAP-INV-102: CaseService (Lifecycle, Assignment, Links, Export)
 // -------------------------------------------------------------------------
 
+// CaseHandoffVerifierPort performs fail-closed canonical server-side verification of cross-capability
+// handoff packages (Hunt promotions, Event Search links, Event Inspection links, Artifact proposals,
+// and Evidence candidates) before Investigate accepts them (INV-C03).
+type CaseHandoffVerifierPort interface {
+	VerifyHuntPromotion(ctx context.Context, caller CallerContext, pkg *hunt.CasePromotionPackage) (*hunt.CasePromotionPackage, error)
+	VerifyEventSearchLink(ctx context.Context, caller CallerContext, draft *search.CaseResultLinkDraft) (*search.CaseResultLinkDraft, error)
+	VerifyEventInspectionLink(ctx context.Context, caller CallerContext, draft *inspection.CaseEventLinkDraft) (*inspection.CaseEventLinkDraft, error)
+	VerifyArtifactProposal(ctx context.Context, caller CallerContext, draft *inspection.ArtifactProposalDraft) (*inspection.ArtifactProposalDraft, error)
+	VerifyEvidenceCandidate(ctx context.Context, caller CallerContext, draft *inspection.EvidenceCandidateDraft) (*inspection.EvidenceCandidateDraft, error)
+}
+
 type CaseService struct {
-	store     *InvestigateCaseStore
-	policy    Class2PolicyPort
-	incidents IncidentReadPort
-	now       func() time.Time
+	store           *InvestigateCaseStore
+	policy          Class2PolicyPort
+	incidents       IncidentReadPort
+	handoffVerifier CaseHandoffVerifierPort
+	now             func() time.Time
 }
 
 func NewCaseService(store *InvestigateCaseStore, policy Class2PolicyPort, incidents IncidentReadPort) (*CaseService, error) {
@@ -33,6 +45,15 @@ func NewCaseService(store *InvestigateCaseStore, policy Class2PolicyPort, incide
 		incidents: incidents,
 		now:       func() time.Time { return time.Now().UTC() },
 	}, nil
+}
+
+// WithHandoffVerifier attaches the mandatory canonical handoff verifier required by AcceptHuntPromotion,
+// AcceptEventSearchLink, and AcceptEventInspectionLink (INV-C03).
+func (s *CaseService) WithHandoffVerifier(v CaseHandoffVerifierPort) *CaseService {
+	if s != nil {
+		s.handoffVerifier = v
+	}
+	return s
 }
 
 type CreateCaseRequest struct {
@@ -314,6 +335,18 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.accept-hunt-promotion", pkg.SourceHuntID); err != nil {
 		return CaseRecord{}, err
 	}
+	// INV-C03: Canonical server-side verification is mandatory; never trust mutable client-provided packages.
+	if isNilInterface(s.handoffVerifier) {
+		return CaseRecord{}, ErrUnauthorized
+	}
+	verifiedPkg, vErr := s.handoffVerifier.VerifyHuntPromotion(ctx, caller, pkg)
+	if vErr != nil || verifiedPkg == nil {
+		if vErr != nil {
+			return CaseRecord{}, vErr
+		}
+		return CaseRecord{}, ErrUnauthorized
+	}
+	pkg = verifiedPkg
 	now := s.now()
 	id := newOpaqueID("case")
 	rec := CaseRecord{
@@ -369,14 +402,30 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 		})
 	}
 	k := scopedKey{caller.TenantRef, id}
+	hk := consumedHandoffKey{tenant: caller.TenantRef, kind: "hunt-promotion", handoffID: pkg.PromotionID}
 	unlock, err := s.store.lockAndReload(ctx)
 	if err != nil {
 		return CaseRecord{}, err
 	}
 	defer unlock()
+	if _, replayed := s.store.consumedHandoffs[hk]; replayed {
+		return CaseRecord{}, ErrConflict
+	}
 	s.store.cases[k] = cloneCaseRecord(rec)
+	s.store.consumedHandoffs[hk] = ConsumedHandoffRecord{
+		HandoffKind:    "hunt-promotion",
+		HandoffID:      pkg.PromotionID,
+		TenantRef:      caller.TenantRef,
+		EnvironmentRef: caller.EnvironmentRef,
+		TargetCaseID:   id,
+		ResultObjectID: id,
+		PayloadDigest:  pkg.PayloadDigest,
+		ConsumedBy:     caller.ActorRef,
+		ConsumedAt:     now,
+	}
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.cases, k)
+		delete(s.store.consumedHandoffs, hk)
 		return CaseRecord{}, err
 	}
 	return cloneCaseRecord(rec), nil
@@ -384,7 +433,7 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 
 // AcceptEventSearchLink attaches selected Event Search results to a Case without mutating source Events or auto-creating Evidence (OPEN-014).
 func (s *CaseService) AcceptEventSearchLink(ctx context.Context, caller CallerContext, expectedRev uint64, draft *search.CaseResultLinkDraft) (CaseRecord, error) {
-	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
+	if draft == nil || !validStrictID(draft.DraftID) || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
 		!validStrictID(draft.CaseRef) || len(draft.SelectedResults) == 0 ||
 		draft.EventMutated || draft.AutoCreatedArtifact || draft.AutoCreatedEvidence || !validFreeText(draft.Rationale, 500) {
 		return CaseRecord{}, ErrInvalidInput
@@ -397,8 +446,30 @@ func (s *CaseService) AcceptEventSearchLink(ctx context.Context, caller CallerCo
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.accept-search-link", draft.CaseRef); err != nil {
 		return CaseRecord{}, err
 	}
+	if isNilInterface(s.handoffVerifier) {
+		return CaseRecord{}, ErrUnauthorized
+	}
+	verifiedDraft, vErr := s.handoffVerifier.VerifyEventSearchLink(ctx, caller, draft)
+	if vErr != nil || verifiedDraft == nil {
+		if vErr != nil {
+			return CaseRecord{}, vErr
+		}
+		return CaseRecord{}, ErrUnauthorized
+	}
+	draft = verifiedDraft
 	now := s.now()
-	return s.mutateCase(ctx, caller, draft.CaseRef, expectedRev, false, "case.accept-search-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+	hk := consumedHandoffKey{tenant: caller.TenantRef, kind: "search-link", handoffID: draft.DraftID}
+	return s.mutateCaseWithHandoff(ctx, caller, draft.CaseRef, expectedRev, false, "case.accept-search-link", "CAP-INV-102", draft.Rationale, hk, ConsumedHandoffRecord{
+		HandoffKind:    "search-link",
+		HandoffID:      draft.DraftID,
+		TenantRef:      caller.TenantRef,
+		EnvironmentRef: caller.EnvironmentRef,
+		TargetCaseID:   draft.CaseRef,
+		ResultObjectID: draft.CaseRef,
+		PayloadDigest:  draft.PayloadDigest,
+		ConsumedBy:     caller.ActorRef,
+		ConsumedAt:     now,
+	}, func(c *CaseRecord) error {
 		for _, res := range draft.SelectedResults {
 			c.EventLinks = append(c.EventLinks, CaseEventLink{
 				LinkID:       newOpaqueID("clnk"),
@@ -418,7 +489,7 @@ func (s *CaseService) AcceptEventSearchLink(ctx context.Context, caller CallerCo
 
 // AcceptEventInspectionLink attaches a CAP-INV-004 CaseEventLinkDraft to a Case (OPEN-014 reference-only).
 func (s *CaseService) AcceptEventInspectionLink(ctx context.Context, caller CallerContext, expectedRev uint64, draft *inspection.CaseEventLinkDraft) (CaseRecord, error) {
-	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
+	if draft == nil || !validStrictID(draft.DraftID) || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
 		!validStrictID(draft.CaseRef) || !validStrictID(draft.EventRef) || !validStrictID(draft.SourceRef) ||
 		draft.EventMutated || draft.AutoPromoted || !draft.Open014RefOnly || !validFreeText(draft.Rationale, 500) {
 		return CaseRecord{}, ErrInvalidInput
@@ -426,8 +497,30 @@ func (s *CaseService) AcceptEventInspectionLink(ctx context.Context, caller Call
 	if err := authorizeMutation(ctx, s.policy, caller, PermCaseManage, "CAP-INV-102", "case.accept-inspection-link", draft.CaseRef); err != nil {
 		return CaseRecord{}, err
 	}
+	if isNilInterface(s.handoffVerifier) {
+		return CaseRecord{}, ErrUnauthorized
+	}
+	verifiedDraft, vErr := s.handoffVerifier.VerifyEventInspectionLink(ctx, caller, draft)
+	if vErr != nil || verifiedDraft == nil {
+		if vErr != nil {
+			return CaseRecord{}, vErr
+		}
+		return CaseRecord{}, ErrUnauthorized
+	}
+	draft = verifiedDraft
 	now := s.now()
-	return s.mutateCase(ctx, caller, draft.CaseRef, expectedRev, false, "case.accept-inspection-link", "CAP-INV-102", draft.Rationale, func(c *CaseRecord) error {
+	hk := consumedHandoffKey{tenant: caller.TenantRef, kind: "inspection-link", handoffID: draft.DraftID}
+	return s.mutateCaseWithHandoff(ctx, caller, draft.CaseRef, expectedRev, false, "case.accept-inspection-link", "CAP-INV-102", draft.Rationale, hk, ConsumedHandoffRecord{
+		HandoffKind:    "inspection-link",
+		HandoffID:      draft.DraftID,
+		TenantRef:      caller.TenantRef,
+		EnvironmentRef: caller.EnvironmentRef,
+		TargetCaseID:   draft.CaseRef,
+		ResultObjectID: draft.CaseRef,
+		PayloadDigest:  draft.PayloadDigest,
+		ConsumedBy:     caller.ActorRef,
+		ConsumedAt:     now,
+	}, func(c *CaseRecord) error {
 		c.EventLinks = append(c.EventLinks, CaseEventLink{
 			LinkID:        newOpaqueID("clnk"),
 			EventRef:      draft.EventRef,
@@ -498,12 +591,21 @@ func (s *CaseService) PrepareExport(ctx context.Context, caller CallerContext, i
 }
 
 func (s *CaseService) mutateCase(ctx context.Context, caller CallerContext, caseID string, expectedRev uint64, allowClosed bool, action, capID, rationale string, fn func(*CaseRecord) error) (CaseRecord, error) {
+	return s.mutateCaseWithHandoff(ctx, caller, caseID, expectedRev, allowClosed, action, capID, rationale, consumedHandoffKey{}, ConsumedHandoffRecord{}, fn)
+}
+
+func (s *CaseService) mutateCaseWithHandoff(ctx context.Context, caller CallerContext, caseID string, expectedRev uint64, allowClosed bool, action, capID, rationale string, hk consumedHandoffKey, consumed ConsumedHandoffRecord, fn func(*CaseRecord) error) (CaseRecord, error) {
 	k := scopedKey{caller.TenantRef, caseID}
 	unlock, err := s.store.lockAndReload(ctx)
 	if err != nil {
 		return CaseRecord{}, err
 	}
 	defer unlock()
+	if hk.handoffID != "" {
+		if _, replayed := s.store.consumedHandoffs[hk]; replayed {
+			return CaseRecord{}, ErrConflict
+		}
+	}
 	orig, ok := s.store.cases[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return CaseRecord{}, ErrNotFound
@@ -533,8 +635,14 @@ func (s *CaseService) mutateCase(ctx context.Context, caller CallerContext, case
 		CorrelationID: caller.CorrelationID,
 	})
 	s.store.cases[k] = cloneCaseRecord(updated)
+	if hk.handoffID != "" {
+		s.store.consumedHandoffs[hk] = consumed
+	}
 	if err := s.store.persistLocked(); err != nil {
 		s.store.cases[k] = orig
+		if hk.handoffID != "" {
+			delete(s.store.consumedHandoffs, hk)
+		}
 		return CaseRecord{}, err
 	}
 	return cloneCaseRecord(updated), nil
@@ -618,6 +726,7 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 	}
 	defer unlock()
 	prev, exists := s.store.savedViews[k]
+	vk := savedViewVerKey{tenant: caller.TenantRef, viewID: viewID, version: req.Version}
 	if exists {
 		if prev.EnvironmentRef != caller.EnvironmentRef || prev.OwnerRef != caller.ActorRef {
 			return SavedViewRecord{}, ErrUnauthorized
@@ -626,6 +735,13 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 			return SavedViewRecord{}, fmt.Errorf("%w: revoked saved view cannot be resurrected", ErrForbiddenInvariant)
 		}
 		if req.ExpectedRevision != 0 && prev.Revision != req.ExpectedRevision {
+			return SavedViewRecord{}, ErrConflict
+		}
+		// R-12: Saved View versions are immutable — mutating or reusing an existing version label is forbidden.
+		if prev.Version == req.Version {
+			return SavedViewRecord{}, ErrConflict
+		}
+		if _, verUsed := s.store.savedViewVersions[vk]; verUsed {
 			return SavedViewRecord{}, ErrConflict
 		}
 	}
@@ -644,6 +760,7 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
+	rec.ContentDigest = ComputeSavedViewDigest(rec)
 	if exists {
 		rec.CreatedAt = prev.CreatedAt
 		rec.AuditTrail = append([]AuditEntry(nil), prev.AuditTrail...)
@@ -654,12 +771,14 @@ func (s *SavedViewService) SaveView(ctx context.Context, caller CallerContext, r
 		CorrelationID: caller.CorrelationID,
 	})
 	s.store.savedViews[k] = cloneSavedViewRecord(rec)
+	s.store.savedViewVersions[vk] = cloneSavedViewRecord(rec)
 	if err := s.store.persistLocked(); err != nil {
 		if exists {
 			s.store.savedViews[k] = prev
 		} else {
 			delete(s.store.savedViews, k)
 		}
+		delete(s.store.savedViewVersions, vk)
 		return SavedViewRecord{}, err
 	}
 	return cloneSavedViewRecord(rec), nil
@@ -711,6 +830,18 @@ type CanonicalCaseQueueResolver struct {
 	Caller    CallerContext
 }
 
+func savedViewElementPermission(fieldName string) string {
+	lower := strings.ToLower(strings.TrimSpace(fieldName))
+	switch {
+	case strings.HasPrefix(lower, "incident"):
+		return PermIncidentRead
+	case strings.HasPrefix(lower, "finding"):
+		return PermFindingRead
+	default:
+		return PermCaseRead
+	}
+}
+
 func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenantRef, viewID, version string) (ResolvedSavedView, error) {
 	if err := validateCaller(ctx, r.Caller, ""); err != nil || r.Store == nil {
 		return ResolvedSavedView{}, ErrUnauthorized
@@ -722,17 +853,26 @@ func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenan
 	if err != nil {
 		return ResolvedSavedView{}, err
 	}
-	v, ok := r.Store.savedViews[scopedKey{tenantRef, viewID}]
+	latest, ok := r.Store.savedViews[scopedKey{tenantRef, viewID}]
+	verRec, verOK := r.Store.savedViewVersions[savedViewVerKey{tenant: tenantRef, viewID: viewID, version: version}]
 	unlock()
-	if !ok || v.EnvironmentRef != r.Caller.EnvironmentRef {
+	if !ok || latest.EnvironmentRef != r.Caller.EnvironmentRef {
 		return ResolvedSavedView{Exists: false, Allowed: false}, nil
 	}
-	if v.Revoked || v.Version != version {
+	// Live revocation and ACL always govern both latest and immutable historical versions (R-12).
+	if latest.Revoked {
 		return ResolvedSavedView{Exists: true, Allowed: false}, nil
 	}
-	visible := v.OwnerRef == r.Caller.ActorRef
+	v := latest
+	if latest.Version != version {
+		if !verOK {
+			return ResolvedSavedView{Exists: true, Allowed: false}, nil
+		}
+		v = verRec
+	}
+	visible := latest.OwnerRef == r.Caller.ActorRef
 	if !visible {
-		for _, u := range v.SharedWith {
+		for _, u := range latest.SharedWith {
 			if u == r.Caller.ActorRef {
 				visible = true
 				break
@@ -742,15 +882,40 @@ func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenan
 	if !visible {
 		return ResolvedSavedView{Exists: true, Allowed: false}, nil
 	}
+	// R-12: Re-evaluate every Saved View Field, Filter, and Sort element live against caller permissions.
+	evalFields := make([]SavedViewField, len(v.Fields))
+	for i, f := range v.Fields {
+		dec := "allow"
+		if !hasPermission(r.Caller.Permissions, savedViewElementPermission(f.Name)) {
+			dec = "deny"
+		}
+		evalFields[i] = SavedViewField{Name: f.Name, AccessDecision: dec}
+	}
+	evalFilters := make([]SavedViewFilter, len(v.Filters))
+	for i, flt := range v.Filters {
+		dec := "allow"
+		if !hasPermission(r.Caller.Permissions, savedViewElementPermission(flt.Field)) {
+			dec = "deny"
+		}
+		evalFilters[i] = SavedViewFilter{Field: flt.Field, Values: append([]string(nil), flt.Values...), AccessDecision: dec}
+	}
+	evalSort := make([]SavedViewSort, len(v.Sort))
+	for i, srt := range v.Sort {
+		dec := "allow"
+		if !hasPermission(r.Caller.Permissions, savedViewElementPermission(srt.Field)) {
+			dec = "deny"
+		}
+		evalSort[i] = SavedViewSort{Field: srt.Field, Direction: srt.Direction, AccessDecision: dec}
+	}
 	return ResolvedSavedView{
 		Exists:         true,
 		Allowed:        true,
 		TenantRef:      v.TenantRef,
 		EnvironmentRef: v.EnvironmentRef,
 		Version:        v.Version,
-		Fields:         append([]SavedViewField(nil), v.Fields...),
-		Filters:        cloneSavedViewFilters(v.Filters),
-		Sort:           append([]SavedViewSort(nil), v.Sort...),
+		Fields:         evalFields,
+		Filters:        evalFilters,
+		Sort:           evalSort,
 	}, nil
 }
 
@@ -766,18 +931,19 @@ func (r *CanonicalCaseQueueResolver) ResolveCase(ctx context.Context, tenantRef,
 		return ResolvedCase{Exists: false, Allowed: false}, nil
 	}
 	return ResolvedCase{
-		Exists:         true,
-		Allowed:        true,
-		TenantRef:      c.TenantRef,
-		EnvironmentRef: c.EnvironmentRef,
-		HumanID:        c.HumanID,
-		Title:          c.Title,
-		Status:         string(c.State),
-		Owner:          c.OwnerRef,
-		NextAction:     c.NextAction,
-		UpdatedAt:      c.UpdatedAt.UTC().Format(time.RFC3339),
-		Freshness:      c.Freshness,
-		ActivityState:  c.ActivityState,
+		Exists:            true,
+		Allowed:           true,
+		TenantRef:         c.TenantRef,
+		EnvironmentRef:    c.EnvironmentRef,
+		HumanID:           c.HumanID,
+		Title:             c.Title,
+		Status:            string(c.State),
+		Owner:             c.OwnerRef,
+		NextAction:        c.NextAction,
+		UpdatedAt:         c.UpdatedAt.UTC().Format(time.RFC3339),
+		Freshness:         c.Freshness,
+		ActivityState:     c.ActivityState,
+		LinkedIncidentIDs: append([]string(nil), c.LinkedIncidentIDs...),
 	}, nil
 }
 
@@ -1202,6 +1368,41 @@ func (s *ObjectLinkService) verifyOwnedObjectLocked(tenantRef, envRef, caseID, k
 	case "finding":
 		f, ok := s.store.findings[scopedKey{tenantRef, id}]
 		if !ok || f.EnvironmentRef != envRef || f.CaseID != caseID {
+			return ErrNotFound
+		}
+	case "incident":
+		c, ok := s.store.cases[scopedKey{tenantRef, caseID}]
+		if !ok || c.EnvironmentRef != envRef || !containsValidScope(c.LinkedIncidentIDs, id) {
+			return ErrNotFound
+		}
+	case "telemetry-event":
+		c, ok := s.store.cases[scopedKey{tenantRef, caseID}]
+		if !ok || c.EnvironmentRef != envRef {
+			return ErrNotFound
+		}
+		found := false
+		for _, lnk := range c.EventLinks {
+			if lnk.EventRef == id || (lnk.SourceRef+"@"+lnk.EventRef) == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ErrNotFound
+		}
+	case "hunt":
+		c, ok := s.store.cases[scopedKey{tenantRef, caseID}]
+		if !ok || c.EnvironmentRef != envRef {
+			return ErrNotFound
+		}
+		found := false
+		for _, hl := range c.HuntLinks {
+			if hl.HuntID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return ErrNotFound
 		}
 	}

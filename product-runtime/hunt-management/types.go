@@ -67,19 +67,20 @@ type Reference struct {
 }
 
 type Input struct {
-	TenantRef              string      `json:"tenant_ref"`
-	AuthorizedTenants      []string    `json:"authorized_tenants"`
-	EnvironmentRef         string      `json:"environment_ref"`
-	AuthorizedEnvironments []string    `json:"authorized_environments,omitempty"`
-	Question               string      `json:"question"`
-	Scope                  string      `json:"scope"`
-	TimeStart              string      `json:"time_start"`
-	TimeEnd                string      `json:"time_end"`
-	OwnerRef               string      `json:"owner_ref"`
-	ContributorRefs        []string    `json:"contributor_refs"`
-	References             []Reference `json:"references"`
-	MutationRequested      string      `json:"mutation_requested"`
-	CorrelationID          string      `json:"correlation_id,omitempty"`
+	TenantRef              string         `json:"tenant_ref"`
+	AuthorizedTenants      []string       `json:"authorized_tenants"`
+	EnvironmentRef         string         `json:"environment_ref"`
+	AuthorizedEnvironments []string       `json:"authorized_environments,omitempty"`
+	Question               string         `json:"question"`
+	Scope                  string         `json:"scope"`
+	TimeStart              string         `json:"time_start"`
+	TimeEnd                string         `json:"time_end"`
+	OwnerRef               string         `json:"owner_ref"`
+	ContributorRefs        []string       `json:"contributor_refs"`
+	References             []Reference    `json:"references"`
+	MutationRequested      string         `json:"mutation_requested"`
+	CorrelationID          string         `json:"correlation_id,omitempty"`
+	Caller                 *CallerContext `json:"-"`
 }
 
 type TimeRange struct {

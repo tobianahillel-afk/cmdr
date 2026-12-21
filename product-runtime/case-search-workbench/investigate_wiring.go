@@ -97,6 +97,16 @@ func (a *StoreCaseAuthority) RevokeCaseForScope(tenantRef, envRef, caseID string
 	a.mu.Unlock()
 }
 
+func (a *StoreCaseAuthority) IsRevoked(tenantRef, envRef, caseID string) bool {
+	if a == nil {
+		return true
+	}
+	a.mu.RLock()
+	rev := a.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: "case", id: caseID}]
+	a.mu.RUnlock()
+	return rev
+}
+
 func (a *StoreCaseAuthority) ListCasesForScope(ctx context.Context, tenantRef, environmentRef string) ([]string, error) {
 	if a == nil || a.store == nil || ctx == nil || ctx.Err() != nil {
 		return nil, errors.New("case authority unavailable")
@@ -126,13 +136,60 @@ func (a *StoreCaseAuthority) AuthorizeCaseRead(ctx context.Context, principal ti
 	return "allow", nil
 }
 
-// StoreSourceAuthority wires investigation-timeline SourceAuthorityPort directly to FileTelemetryEventStore
-// and InvestigateCaseStore, strictly enforcing Case/tenant/environment ownership on both resolution and authorization (P1-1).
+// opAuthSourceAdapter bridges any search.OperationAuthorizer that does not expose a dedicated
+// AuthorizeSource method into hunt.SourceReadAuthorizer fail-closed (INV-C05).
+type opAuthSourceAdapter struct {
+	opAuth search.OperationAuthorizer
+}
+
+func (a opAuthSourceAdapter) AuthorizeSource(ctx context.Context, actorRef, tenantRef, envRef, source string) bool {
+	if a.opAuth == nil || ctx == nil || ctx.Err() != nil ||
+		!validWorkbenchRef(actorRef) || !validWorkbenchRef(tenantRef) ||
+		!validWorkbenchRef(envRef) || !validWorkbenchRef(source) {
+		return false
+	}
+	return a.opAuth.AuthorizeOperation(ctx, search.OperationAuthRequest{
+		Operation:      search.OpJobRead,
+		ActorRef:       actorRef,
+		TenantRef:      tenantRef,
+		EnvironmentRef: envRef,
+		Sources:        []string{source},
+		Rationale:      "authorize-source-read",
+	}) == nil
+}
+
+func deriveWorkspaceSourceAuthorizer(opAuth search.OperationAuthorizer) hunt.SourceReadAuthorizer {
+	if direct, ok := opAuth.(hunt.SourceReadAuthorizer); ok && direct != nil {
+		return direct
+	}
+	return opAuthSourceAdapter{opAuth: opAuth}
+}
+
+func isFreshnessRecordLiveAvailable(fresh search.SourceFreshness, found bool, err error) bool {
+	if err != nil || !found || !fresh.Available || fresh.Stale {
+		return false
+	}
+	switch fresh.Status {
+	case search.FreshnessUnknown, search.FreshnessUnavailable, search.FreshnessReadFailed, search.FreshnessUnauthorized, search.FreshnessStale:
+		return false
+	case "":
+		return !fresh.CheckedAt.IsZero()
+	case search.FreshnessAvailable, search.FreshnessFresh:
+		return !fresh.CheckedAt.IsZero()
+	default:
+		return false
+	}
+}
+
+// StoreSourceAuthority wires investigation-timeline SourceAuthorityPort directly to FileTelemetryEventStore,
+// InvestigateCaseStore, and the unified per-actor source authority, strictly enforcing composite
+// (source, eventRef) identity, live per-actor source authorization, and freshness degradation (INV-C05 / R-10).
 type StoreSourceAuthority struct {
-	events  search.TelemetryEventStore
-	cases   *casequeue.InvestigateCaseStore
-	mu      sync.RWMutex
-	revoked map[scopedRevocationKey]bool
+	events     search.TelemetryEventStore
+	cases      *casequeue.InvestigateCaseStore
+	sourceAuth hunt.SourceReadAuthorizer
+	mu         sync.RWMutex
+	revoked    map[scopedRevocationKey]bool
 }
 
 func NewStoreSourceAuthority(events search.TelemetryEventStore, cases *casequeue.InvestigateCaseStore) *StoreSourceAuthority {
@@ -141,6 +198,14 @@ func NewStoreSourceAuthority(events search.TelemetryEventStore, cases *casequeue
 		cases:   cases,
 		revoked: make(map[scopedRevocationKey]bool),
 	}
+}
+
+// WithSourceAuthorizer wires the unified canonical per-actor telemetry source authorizer (INV-C05).
+func (a *StoreSourceAuthority) WithSourceAuthorizer(auth hunt.SourceReadAuthorizer) *StoreSourceAuthority {
+	if a != nil && auth != nil {
+		a.sourceAuth = auth
+	}
+	return a
 }
 
 func (a *StoreSourceAuthority) RevokeObject(tenantRef, envRef, kind, objectID string) {
@@ -191,16 +256,14 @@ func (a *StoreSourceAuthority) ResolveSourceIdentity(ctx context.Context, tenant
 	switch prefix {
 	case "event":
 		sub := strings.SplitN(id, "@", 2)
-		if len(sub) != 2 || !caseHasLinkedEvent(c, sub[0], sub[1]) {
+		if len(sub) != 2 || sub[0] == "" || sub[1] == "" || !caseHasLinkedEvent(c, sub[0], sub[1]) {
 			return timeline.SourceOwnerIdentity{}, errors.New("event not linked to case")
 		}
-		rec, err := a.events.GetEvent(ctx, tenantRef, environmentRef, sub[0], sub[1])
-		if err != nil {
-			return timeline.SourceOwnerIdentity{}, err
-		}
+		// INV-C05: Preserve exact composite (source@eventRef) identity so colliding EventRefs across
+		// distinct telemetry sources never alias or bypass individual source revocation!
 		return timeline.SourceOwnerIdentity{
-			Reference: sourceRef, Kind: "telemetry-event", ObjectID: rec.EventRef,
-			Tenant: rec.TenantRef, Environment: rec.EnvironmentRef, CaseID: caseID,
+			Reference: sourceRef, Kind: "telemetry-event", ObjectID: sub[0] + "@" + sub[1],
+			Tenant: tenantRef, Environment: environmentRef, CaseID: caseID,
 		}, nil
 	case "artifact":
 		art, ok := a.cases.GetArtifact(tenantRef, id)
@@ -244,7 +307,8 @@ func (a *StoreSourceAuthority) ResolveSourceIdentity(ctx context.Context, tenant
 }
 
 // AuthorizeSourceRead re-verifies tenant/env binding, canonical kind->permission mapping,
-// scoped revocation, AND live object ownership/Case membership (P1-1).
+// unified per-actor source authority, scoped revocation, composite event identity, and live
+// availability/freshness distinguishing "deny" vs "missing" (INV-C05 / INV-C09 / R-10).
 func (a *StoreSourceAuthority) AuthorizeSourceRead(ctx context.Context, principal timeline.PrincipalIdentity, ident timeline.SourceOwnerIdentity, permission string) (string, error) {
 	if a == nil || a.cases == nil || a.events == nil || ctx == nil || ctx.Err() != nil {
 		return "deny", nil
@@ -268,23 +332,55 @@ func (a *StoreSourceAuthority) AuthorizeSourceRead(ctx context.Context, principa
 	}
 	switch ident.Kind {
 	case "telemetry-event":
-		for _, lnk := range c.EventLinks {
-			if lnk.EventRef == ident.ObjectID {
-				if _, err := a.events.GetEvent(ctx, ident.Tenant, ident.Environment, lnk.SourceRef, ident.ObjectID); err == nil {
-					return "allow", nil
-				}
-			}
+		srcRef, evRef, hasSep := strings.Cut(ident.ObjectID, "@")
+		if !hasSep && strings.HasPrefix(ident.Reference, "event:") {
+			srcRef, evRef, hasSep = strings.Cut(strings.TrimPrefix(ident.Reference, "event:"), "@")
 		}
-		return "deny", nil
+		if !hasSep || srcRef == "" || evRef == "" {
+			return "deny", nil
+		}
+		if a.isRevoked(ident.Tenant, ident.Environment, "telemetry-event", evRef) ||
+			a.isRevoked(ident.Tenant, ident.Environment, "telemetry-source", srcRef) {
+			return "deny", nil
+		}
+		if a.sourceAuth != nil && !a.sourceAuth.AuthorizeSource(ctx, principal.ActorRef, ident.Tenant, ident.Environment, srcRef) {
+			return "deny", nil
+		}
+		if !caseHasLinkedEvent(c, srcRef, evRef) {
+			return "deny", nil
+		}
+		if _, err := a.events.GetEvent(ctx, ident.Tenant, ident.Environment, srcRef, evRef); err != nil {
+			if errors.Is(err, search.ErrTelemetryEventNotFound) {
+				return "missing", nil
+			}
+			return "unknown", nil
+		}
+		fresh, found, fErr := a.events.GetSourceFreshness(ctx, ident.Tenant, ident.Environment, srcRef)
+		if fErr != nil || !found {
+			return "unknown", nil
+		}
+		if fresh.Status == search.FreshnessUnauthorized {
+			return "deny", nil
+		}
+		if !fresh.Available || fresh.Status == search.FreshnessUnavailable || fresh.Status == search.FreshnessReadFailed {
+			return "missing", nil
+		}
+		return "allow", nil
 	case "artifact":
 		art, ok := a.cases.GetArtifact(ident.Tenant, ident.ObjectID)
 		if !ok || art.EnvironmentRef != ident.Environment || art.CaseID != ident.CaseID {
 			return "deny", nil
 		}
+		if art.State == casequeue.ArtifactRetired {
+			return "missing", nil
+		}
 	case "evidence":
 		ev, ok := a.cases.GetEvidence(ident.Tenant, ident.ObjectID)
 		if !ok || ev.EnvironmentRef != ident.Environment || ev.CaseID != ident.CaseID {
 			return "deny", nil
+		}
+		if ev.State == casequeue.EvidenceUnavailable {
+			return "missing", nil
 		}
 	case "hypothesis":
 		h, ok := a.cases.GetHypothesis(ident.Tenant, ident.ObjectID)
@@ -322,13 +418,15 @@ type RegisteredExternalSource struct {
 }
 
 // WorkspaceEvidenceSourceResolver resolves and authorizes non-artifact Evidence sources
-// ("telemetry-event", "result", "document") live against TelemetryStore, CaseStore, and explicit registries (CAP-INV-107).
+// ("telemetry-event", "result", "document") live against TelemetryStore, CaseStore, unified
+// per-actor source authority, and explicit registries (CAP-INV-107 / INV-C05).
 type WorkspaceEvidenceSourceResolver struct {
-	events   search.TelemetryEventStore
-	cases    *casequeue.InvestigateCaseStore
-	srcAuth  *StoreSourceAuthority
-	mu       sync.RWMutex
-	external map[scopedRevocationKey]RegisteredExternalSource
+	events     search.TelemetryEventStore
+	cases      *casequeue.InvestigateCaseStore
+	srcAuth    *StoreSourceAuthority
+	sourceAuth hunt.SourceReadAuthorizer
+	mu         sync.RWMutex
+	external   map[scopedRevocationKey]RegisteredExternalSource
 }
 
 func NewWorkspaceEvidenceSourceResolver(events search.TelemetryEventStore, cases *casequeue.InvestigateCaseStore, srcAuth *StoreSourceAuthority) *WorkspaceEvidenceSourceResolver {
@@ -338,6 +436,14 @@ func NewWorkspaceEvidenceSourceResolver(events search.TelemetryEventStore, cases
 		srcAuth:  srcAuth,
 		external: make(map[scopedRevocationKey]RegisteredExternalSource),
 	}
+}
+
+// WithSourceAuthorizer wires the unified canonical per-actor telemetry source authorizer (INV-C05).
+func (r *WorkspaceEvidenceSourceResolver) WithSourceAuthorizer(auth hunt.SourceReadAuthorizer) *WorkspaceEvidenceSourceResolver {
+	if r != nil && auth != nil {
+		r.sourceAuth = auth
+	}
+	return r
 }
 
 func (r *WorkspaceEvidenceSourceResolver) RegisterExternalSource(src RegisteredExternalSource) {
@@ -375,17 +481,32 @@ func (r *WorkspaceEvidenceSourceResolver) ResolveEvidenceSource(ctx context.Cont
 		if !ok || !sep || evID != sourceID || srcRef == "" {
 			return casequeue.ResolvedEvidenceSource{}, nil
 		}
+		if r.srcAuth != nil && (r.srcAuth.isRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", srcRef+"@"+sourceID) ||
+			r.srcAuth.isRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", srcRef)) {
+			return casequeue.ResolvedEvidenceSource{Exists: true, Allowed: false, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID}, nil
+		}
+		if r.sourceAuth != nil && !r.sourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, srcRef) {
+			return casequeue.ResolvedEvidenceSource{Exists: true, Allowed: false, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID}, nil
+		}
 		c, cOK := r.cases.GetCase(caller.TenantRef, caseID)
 		if !cOK || c.EnvironmentRef != caller.EnvironmentRef || !caseHasLinkedEvent(c, srcRef, sourceID) {
 			return casequeue.ResolvedEvidenceSource{}, nil
 		}
 		if _, err := r.events.GetEvent(ctx, caller.TenantRef, caller.EnvironmentRef, srcRef, sourceID); err != nil {
-			return casequeue.ResolvedEvidenceSource{}, nil
+			if errors.Is(err, search.ErrTelemetryEventNotFound) {
+				return casequeue.ResolvedEvidenceSource{}, nil
+			}
+			return casequeue.ResolvedEvidenceSource{}, err
 		}
-		available := true
-		if fresh, found, err := r.events.GetSourceFreshness(ctx, caller.TenantRef, caller.EnvironmentRef, srcRef); err == nil && found && !fresh.Available {
-			available = false
+		// INV-C05: Freshness errors or unknown freshness NEVER silently assume Available=true!
+		fresh, found, fErr := r.events.GetSourceFreshness(ctx, caller.TenantRef, caller.EnvironmentRef, srcRef)
+		if fErr != nil {
+			return casequeue.ResolvedEvidenceSource{}, fErr
 		}
+		if found && fresh.Status == search.FreshnessUnauthorized {
+			return casequeue.ResolvedEvidenceSource{Exists: true, Allowed: false, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID}, nil
+		}
+		available := isFreshnessRecordLiveAvailable(fresh, found, nil)
 		return casequeue.ResolvedEvidenceSource{
 			Exists: true, Allowed: true, Available: available,
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID,
@@ -414,15 +535,19 @@ func (r *WorkspaceEvidenceSourceResolver) ResolveEvidenceSource(ctx context.Cont
 }
 
 // WorkspaceReferenceResolver wires Hunt Management ReferenceOwnerResolver to live SearchJobStore,
-// SavedQueryAssetStore, and InvestigateCaseStore with accurate degraded/stale/unavailable state mapping (P1-10).
+// SavedQueryAssetService (enforcing real sharing ACLs + historical versions), QueryExecutionStore,
+// InvestigateCaseStore, IncidentReadPort, and unified per-actor source authority (INV-C01 / INV-C02 / INV-C05).
 type WorkspaceReferenceResolver struct {
-	jobs    search.SearchJobStore
-	execs   search.QueryExecutionStore
-	assets  savedquery.SavedQueryAssetStore
-	cases   *casequeue.InvestigateCaseStore
-	now     func() time.Time
-	mu      sync.RWMutex
-	revoked map[scopedRevocationKey]bool
+	jobs        search.SearchJobStore
+	execs       search.QueryExecutionStore
+	assets      savedquery.SavedQueryAssetStore
+	queryAssets *savedquery.SavedQueryAssetService
+	cases       *casequeue.InvestigateCaseStore
+	incidents   casequeue.IncidentReadPort
+	sourceAuth  hunt.SourceReadAuthorizer
+	now         func() time.Time
+	mu          sync.RWMutex
+	revoked     map[scopedRevocationKey]bool
 }
 
 func NewWorkspaceReferenceResolver(jobs search.SearchJobStore, assets savedquery.SavedQueryAssetStore, cases *casequeue.InvestigateCaseStore) *WorkspaceReferenceResolver {
@@ -438,6 +563,34 @@ func NewWorkspaceReferenceResolver(jobs search.SearchJobStore, assets savedquery
 func (r *WorkspaceReferenceResolver) WithExecutionStore(execs search.QueryExecutionStore) *WorkspaceReferenceResolver {
 	if r != nil {
 		r.execs = execs
+	}
+	return r
+}
+
+func (r *WorkspaceReferenceResolver) WithQueryAssetService(svc *savedquery.SavedQueryAssetService) *WorkspaceReferenceResolver {
+	if r != nil {
+		r.queryAssets = svc
+	}
+	return r
+}
+
+func (r *WorkspaceReferenceResolver) WithSourceAuthorizer(auth hunt.SourceReadAuthorizer) *WorkspaceReferenceResolver {
+	if r != nil && auth != nil {
+		r.sourceAuth = auth
+	}
+	return r
+}
+
+func (r *WorkspaceReferenceResolver) WithIncidentPort(inc casequeue.IncidentReadPort) *WorkspaceReferenceResolver {
+	if r != nil {
+		r.incidents = inc
+	}
+	return r
+}
+
+func (r *WorkspaceReferenceResolver) WithClock(fn func() time.Time) *WorkspaceReferenceResolver {
+	if r != nil && fn != nil {
+		r.now = fn
 	}
 	return r
 }
@@ -458,11 +611,35 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 	if revoked {
 		return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 	}
+	// INV-C02: Authenticated caller context is mandatory and must match the requested tenant/env scope.
+	if req.Caller == nil || !validWorkbenchRef(req.Caller.PrincipalID) {
+		return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+	}
+	caller := req.Caller
+	if caller.ActiveTenantRef != req.TenantRef || !principalHasPerm(caller.AuthorizedTenants, req.TenantRef) {
+		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
+	}
+	if req.EnvironmentRef != "" && (caller.ActiveEnvironmentRef != req.EnvironmentRef || !principalHasPerm(caller.AuthorizedEnvironments, req.EnvironmentRef)) {
+		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
+	}
 	switch req.Kind {
 	case hunt.ReferenceSearchJob:
+		if !principalHasPerm(caller.Permissions, hunt.PermissionSearchJobRead) {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+		}
 		job, err := r.jobs.Get(ctx, req.TenantRef, req.ID)
 		if err != nil {
 			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
+		}
+		if len(job.Provenance.Sources) == 0 {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+		}
+		if r.sourceAuth != nil {
+			for _, src := range job.Provenance.Sources {
+				if !r.sourceAuth.AuthorizeSource(ctx, caller.PrincipalID, job.Provenance.TenantRef, job.Provenance.EnvironmentRef, src) {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+			}
 		}
 		state := hunt.ReferenceUnavailable
 		switch job.State {
@@ -472,37 +649,124 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 			state = hunt.ReferencePartial
 		}
 		if (state == hunt.ReferenceAvailable || state == hunt.ReferencePartial) && r.execs != nil && job.RunID != "" {
-			if execRec, execErr := r.execs.GetExecution(ctx, req.TenantRef, job.RunID); execErr == nil && !execRec.ExpiresAt.IsZero() && !r.now().Before(execRec.ExpiresAt.UTC()) {
+			execRec, execErr := r.execs.GetExecution(ctx, req.TenantRef, job.RunID)
+			if execErr != nil || search.ValidateExecutionBinding(job, execRec) != nil {
 				state = hunt.ReferenceStale
+			} else if !execRec.ExpiresAt.IsZero() && !r.now().Before(execRec.ExpiresAt.UTC()) {
+				state = hunt.ReferenceStale
+			} else {
+				for _, fr := range execRec.SourceFreshness {
+					if fr.Stale || !fr.Available ||
+						fr.Status == search.FreshnessStale ||
+						fr.Status == search.FreshnessUnknown ||
+						fr.Status == search.FreshnessUnavailable ||
+						fr.Status == search.FreshnessReadFailed ||
+						fr.Status == search.FreshnessUnauthorized {
+						state = hunt.ReferenceStale
+						break
+					}
+				}
 			}
 		}
+		// INV-C01: Return complete canonical Search Job provenance (QueryRef, Version, ProvenanceRef=RunID).
 		return hunt.ResolvedReference{
-			Exists: true, Allowed: true, TenantRef: job.Provenance.TenantRef,
-			EnvironmentRef: job.Provenance.EnvironmentRef, State: state,
+			Exists:         true,
+			Allowed:        true,
+			TenantRef:      job.Provenance.TenantRef,
+			EnvironmentRef: job.Provenance.EnvironmentRef,
+			QueryRef:       job.Provenance.QueryRef,
+			Version:        job.Provenance.QueryVersion,
+			ProvenanceRef:  job.RunID,
+			State:          state,
 		}, nil
 	case hunt.ReferenceQuery:
-		all, err := r.assets.List(ctx, req.TenantRef)
-		if err != nil {
-			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
+		if !principalHasPerm(caller.Permissions, savedquery.PermissionQueryRead) {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 		}
-		for _, a := range all {
-			if a.QueryRef != req.ID {
-				continue
+		// 1. Canonical Saved Query Asset owner enforcement (INV-C02: private/team/tenant ACL + historical version!).
+		if r.queryAssets != nil {
+			sqaCaller := savedquery.CallerContext{
+				PrincipalID:            caller.PrincipalID,
+				ActiveTenantRef:        caller.ActiveTenantRef,
+				AuthorizedTenants:      caller.AuthorizedTenants,
+				ActiveEnvironmentRef:   caller.ActiveEnvironmentRef,
+				AuthorizedEnvironments: caller.AuthorizedEnvironments,
+				Teams:                  caller.Teams,
+				Permissions:            caller.Permissions,
 			}
-			state := hunt.ReferenceAvailable
-			switch a.LifecycleState {
-			case savedquery.LifecycleIncompatible, savedquery.LifecycleArchived:
-				state = hunt.ReferenceUnavailable
-			case savedquery.LifecycleDeprecated, savedquery.LifecycleSuperseded:
-				state = hunt.ReferenceStale
+			latest, verRec, code := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, req.EnvironmentRef, req.ID, req.Version)
+			switch code {
+			case savedquery.ErrorNone:
+				state := hunt.ReferenceAvailable
+				switch latest.LifecycleState {
+				case savedquery.LifecycleIncompatible, savedquery.LifecycleArchived:
+					state = hunt.ReferenceUnavailable
+				case savedquery.LifecycleDeprecated, savedquery.LifecycleSuperseded:
+					state = hunt.ReferenceStale
+				}
+				return hunt.ResolvedReference{
+					Exists:         true,
+					Allowed:        true,
+					TenantRef:      latest.TenantRef,
+					EnvironmentRef: latest.EnvironmentRef,
+					QueryRef:       latest.QueryRef,
+					Version:        verRec.QueryVersion,
+					ProvenanceRef:  latest.AssetID,
+					State:          state,
+				}, nil
+			case savedquery.ErrorAssetAccessDenied, savedquery.ErrorCrossTenant, savedquery.ErrorUnauthorizedEnvironment:
+				// Never fall through on ACL denial: Hunt MUST NOT bypass private/team Saved Query ACLs!
+				return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+			case savedquery.ErrorAssetNotFound:
+				// Continue to ad-hoc Search Job query resolution below!
+			default:
+				return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
 			}
-			return hunt.ResolvedReference{
-				Exists: true, Allowed: true, TenantRef: a.TenantRef,
-				EnvironmentRef: a.EnvironmentRef, State: state,
-			}, nil
+		}
+		// 2. Canonical ad-hoc Query resolution via SearchJobStore provenance (INV-C01).
+		if r.jobs != nil && principalHasPerm(caller.Permissions, hunt.PermissionSearchJobRead) {
+			jobs, jErr := r.jobs.ListByTenant(ctx, req.TenantRef)
+			if jErr == nil {
+				for _, job := range jobs {
+					if job.Provenance.QueryRef != req.ID {
+						continue
+					}
+					if req.EnvironmentRef != "" && job.Provenance.EnvironmentRef != req.EnvironmentRef {
+						continue
+					}
+					if req.Version != "" && job.Provenance.QueryVersion != req.Version {
+						continue
+					}
+					if r.sourceAuth != nil {
+						allSrcOK := len(job.Provenance.Sources) > 0
+						for _, src := range job.Provenance.Sources {
+							if !r.sourceAuth.AuthorizeSource(ctx, caller.PrincipalID, job.Provenance.TenantRef, job.Provenance.EnvironmentRef, src) {
+								allSrcOK = false
+								break
+							}
+						}
+						if !allSrcOK {
+							return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+						}
+					}
+					return hunt.ResolvedReference{
+						Exists:         true,
+						Allowed:        true,
+						TenantRef:      job.Provenance.TenantRef,
+						EnvironmentRef: job.Provenance.EnvironmentRef,
+						QueryRef:       job.Provenance.QueryRef,
+						Version:        job.Provenance.QueryVersion,
+						ProvenanceRef:  job.ID,
+						State:          hunt.ReferenceAvailable,
+					}, nil
+				}
+			}
 		}
 		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
 	case hunt.ReferenceHypothesis:
+		if !principalHasPerm(caller.Permissions, casequeue.PermHypothesisRead) {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+		}
 		h, ok := r.cases.GetHypothesis(req.TenantRef, req.ID)
 		if !ok {
 			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
@@ -512,6 +776,9 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 			EnvironmentRef: h.EnvironmentRef, State: hunt.ReferenceAvailable,
 		}, nil
 	case hunt.ReferenceCase:
+		if !principalHasPerm(caller.Permissions, casequeue.PermCaseRead) {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+		}
 		c, ok := r.cases.GetCase(req.TenantRef, req.ID)
 		if !ok {
 			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
@@ -520,38 +787,313 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 			Exists: true, Allowed: true, TenantRef: c.TenantRef,
 			EnvironmentRef: c.EnvironmentRef, State: hunt.ReferenceAvailable,
 		}, nil
+	case hunt.ReferenceIncident:
+		if !principalHasPerm(caller.Permissions, casequeue.PermIncidentRead) || r.incidents == nil {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+		}
+		incCtx := WithCommandIncidentPrincipal(ctx, caller.PrincipalID)
+		ri, err := r.incidents.ResolveIncidentReadOnly(incCtx, req.TenantRef, req.EnvironmentRef, req.ID)
+		if err != nil {
+			return hunt.ResolvedReference{}, err
+		}
+		if !ri.Exists || !ri.Allowed {
+			return hunt.ResolvedReference{Exists: ri.Exists, Allowed: false}, nil
+		}
+		return hunt.ResolvedReference{
+			Exists: true, Allowed: true, TenantRef: ri.TenantRef,
+			EnvironmentRef: ri.EnvironmentRef, State: hunt.ReferenceAvailable,
+		}, nil
 	default:
 		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
 	}
 }
 
+// WorkspaceHandoffVerifier implements casequeue.CaseHandoffVerifierPort by verifying every
+// Hunt promotion, Event Search link, Event Inspection link, Artifact proposal, and Evidence
+// candidate against its durable server-side handoff store, SHA-256 payload digest, expiry TTL,
+// canonical SearchJob/Query/Telemetry owners, and live per-actor permissions (INV-C03).
+type WorkspaceHandoffVerifier struct {
+	ws  *InvestigateWorkspace
+	now func() time.Time
+}
+
+func NewWorkspaceHandoffVerifier(ws *InvestigateWorkspace) *WorkspaceHandoffVerifier {
+	return &WorkspaceHandoffVerifier{
+		ws:  ws,
+		now: func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (v *WorkspaceHandoffVerifier) WithClock(fn func() time.Time) *WorkspaceHandoffVerifier {
+	if v != nil && fn != nil {
+		v.now = fn
+	}
+	return v
+}
+
+func (v *WorkspaceHandoffVerifier) VerifyHuntPromotion(ctx context.Context, caller casequeue.CallerContext, pkg *hunt.CasePromotionPackage) (*hunt.CasePromotionPackage, error) {
+	if v == nil || v.ws == nil || pkg == nil || ctx == nil || ctx.Err() != nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	stored, err := v.ws.HuntStore.GetPromotion(ctx, caller.TenantRef, pkg.PromotionID)
+	if err != nil || stored == nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	if stored.TenantRef != caller.TenantRef || stored.EnvironmentRef != caller.EnvironmentRef {
+		return nil, casequeue.ErrUnauthorized
+	}
+	storedDigest := hunt.ComputeCasePromotionDigest(stored)
+	if stored.PayloadDigest == "" || stored.PayloadDigest != storedDigest ||
+		hunt.ComputeCasePromotionDigest(pkg) != storedDigest {
+		return nil, casequeue.ErrUnauthorized
+	}
+	now := v.now().UTC()
+	if !stored.ExpiresAt.IsZero() && !now.Before(stored.ExpiresAt.UTC()) {
+		return nil, casequeue.ErrConflict
+	}
+	hRec, hErr := v.ws.HuntStore.Get(ctx, caller.TenantRef, stored.SourceHuntID)
+	if hErr != nil || hRec.EnvironmentRef != caller.EnvironmentRef {
+		return nil, casequeue.ErrUnauthorized
+	}
+	huntCaller := hunt.CallerContext{
+		PrincipalID:            caller.ActorRef,
+		ActiveTenantRef:        caller.TenantRef,
+		AuthorizedTenants:      caller.AuthorizedTenants,
+		ActiveEnvironmentRef:   caller.EnvironmentRef,
+		AuthorizedEnvironments: caller.AuthorizedEnvironments,
+		Permissions:            caller.Permissions,
+	}
+	for _, ref := range stored.SelectedReferences {
+		res, rErr := v.ws.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
+			Kind:           ref.Kind,
+			ID:             ref.ID,
+			Version:        ref.Version,
+			TenantRef:      caller.TenantRef,
+			EnvironmentRef: caller.EnvironmentRef,
+			CorrelationID:  caller.CorrelationID,
+			Caller:         &huntCaller,
+		})
+		if rErr != nil || !res.Exists || !res.Allowed || res.TenantRef != caller.TenantRef ||
+			(res.EnvironmentRef != "" && res.EnvironmentRef != caller.EnvironmentRef) {
+			return nil, casequeue.ErrUnauthorized
+		}
+	}
+	for _, ev := range stored.SelectedEvents {
+		if !hasCallerPerm(caller.Permissions, search.PermissionTelemetryRead) || !hasCallerPerm(caller.Permissions, search.PermissionSearchJobRead) {
+			return nil, casequeue.ErrUnauthorized
+		}
+		if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, ev.SourceRef) {
+			return nil, casequeue.ErrUnauthorized
+		}
+		if ev.JobID != "" {
+			job, jErr := v.ws.JobStore.Get(ctx, caller.TenantRef, ev.JobID)
+			if jErr != nil || job.Provenance.EnvironmentRef != caller.EnvironmentRef || (ev.RunID != "" && job.RunID != ev.RunID) {
+				return nil, casequeue.ErrUnauthorized
+			}
+			foundInJob := false
+			for _, rr := range job.ResultRefs {
+				if rr.Source == ev.SourceRef && rr.Ref == ev.EventRef {
+					foundInJob = true
+					break
+				}
+			}
+			if !foundInJob {
+				return nil, casequeue.ErrUnauthorized
+			}
+		}
+		if _, eErr := v.ws.TelemetryStore.GetEvent(ctx, caller.TenantRef, caller.EnvironmentRef, ev.SourceRef, ev.EventRef); eErr != nil {
+			return nil, casequeue.ErrUnauthorized
+		}
+	}
+	return stored.Clone(), nil
+}
+
+func (v *WorkspaceHandoffVerifier) VerifyEventSearchLink(ctx context.Context, caller casequeue.CallerContext, draft *search.CaseResultLinkDraft) (*search.CaseResultLinkDraft, error) {
+	if v == nil || v.ws == nil || draft == nil || ctx == nil || ctx.Err() != nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	if !hasCallerPerm(caller.Permissions, search.PermissionSearchJobRead) || !hasCallerPerm(caller.Permissions, search.PermissionTelemetryRead) {
+		return nil, casequeue.ErrUnauthorized
+	}
+	stored, err := v.ws.SearchHandoffStore.GetDraft(ctx, caller.TenantRef, draft.DraftID)
+	if err != nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	if stored.TenantRef != caller.TenantRef || stored.EnvironmentRef != caller.EnvironmentRef || stored.CaseRef != draft.CaseRef {
+		return nil, casequeue.ErrUnauthorized
+	}
+	storedDigest := search.ComputeCaseResultLinkDigest(stored)
+	if stored.PayloadDigest == "" || stored.PayloadDigest != storedDigest ||
+		search.ComputeCaseResultLinkDigest(*draft) != storedDigest {
+		return nil, casequeue.ErrUnauthorized
+	}
+	now := v.now().UTC()
+	if !stored.ExpiresAt.IsZero() && !now.Before(stored.ExpiresAt.UTC()) {
+		return nil, casequeue.ErrConflict
+	}
+	job, jErr := v.ws.JobStore.Get(ctx, caller.TenantRef, stored.JobID)
+	if jErr != nil || job.RunID != stored.RunID || job.Provenance.EnvironmentRef != caller.EnvironmentRef ||
+		(stored.QueryVersion != "" && job.Provenance.QueryVersion != stored.QueryVersion) {
+		return nil, casequeue.ErrUnauthorized
+	}
+	if execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID); eErr == nil {
+		if search.ValidateExecutionBinding(job, execRec) != nil || (!execRec.ExpiresAt.IsZero() && !now.Before(execRec.ExpiresAt.UTC())) {
+			return nil, casequeue.ErrConflict
+		}
+	}
+	for _, rr := range stored.SelectedResults {
+		if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, rr.Source) {
+			return nil, casequeue.ErrUnauthorized
+		}
+		found := false
+		for _, jrr := range job.ResultRefs {
+			if jrr.Source == rr.Source && jrr.Ref == rr.Ref {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, casequeue.ErrUnauthorized
+		}
+		if _, eErr := v.ws.TelemetryStore.GetEvent(ctx, caller.TenantRef, caller.EnvironmentRef, rr.Source, rr.Ref); eErr != nil {
+			return nil, casequeue.ErrUnauthorized
+		}
+	}
+	cp := stored
+	cp.SelectedResults = append([]search.ResultReference(nil), stored.SelectedResults...)
+	return &cp, nil
+}
+
+func (v *WorkspaceHandoffVerifier) verifyInspectionOrigin(ctx context.Context, caller casequeue.CallerContext, jobID, runID, sourceRef, eventRef string, expiresAt time.Time) error {
+	if !hasCallerPerm(caller.Permissions, search.PermissionTelemetryRead) || !hasCallerPerm(caller.Permissions, search.PermissionSearchJobRead) {
+		return casequeue.ErrUnauthorized
+	}
+	now := v.now().UTC()
+	if !expiresAt.IsZero() && !now.Before(expiresAt.UTC()) {
+		return casequeue.ErrConflict
+	}
+	if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, sourceRef) {
+		return casequeue.ErrUnauthorized
+	}
+	if jobID != "" {
+		job, jErr := v.ws.JobStore.Get(ctx, caller.TenantRef, jobID)
+		if jErr != nil || job.Provenance.EnvironmentRef != caller.EnvironmentRef || (runID != "" && job.RunID != runID) {
+			return casequeue.ErrUnauthorized
+		}
+		if execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID); eErr == nil {
+			if search.ValidateExecutionBinding(job, execRec) != nil || (!execRec.ExpiresAt.IsZero() && !now.Before(execRec.ExpiresAt.UTC())) {
+				return casequeue.ErrConflict
+			}
+		}
+		found := false
+		for _, rr := range job.ResultRefs {
+			if rr.Source == sourceRef && rr.Ref == eventRef {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return casequeue.ErrUnauthorized
+		}
+	}
+	if _, eErr := v.ws.TelemetryStore.GetEvent(ctx, caller.TenantRef, caller.EnvironmentRef, sourceRef, eventRef); eErr != nil {
+		return casequeue.ErrUnauthorized
+	}
+	return nil
+}
+
+func (v *WorkspaceHandoffVerifier) VerifyEventInspectionLink(ctx context.Context, caller casequeue.CallerContext, draft *inspection.CaseEventLinkDraft) (*inspection.CaseEventLinkDraft, error) {
+	if v == nil || v.ws == nil || draft == nil || ctx == nil || ctx.Err() != nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	stored, err := v.ws.InspectionHandoffStore.GetCaseLinkDraft(ctx, caller.TenantRef, draft.DraftID)
+	if err != nil || stored.TenantRef != caller.TenantRef || stored.EnvironmentRef != caller.EnvironmentRef || stored.CaseRef != draft.CaseRef {
+		return nil, casequeue.ErrUnauthorized
+	}
+	storedDigest := inspection.ComputeCaseEventLinkDigest(stored)
+	if stored.PayloadDigest == "" || stored.PayloadDigest != storedDigest ||
+		inspection.ComputeCaseEventLinkDigest(*draft) != storedDigest {
+		return nil, casequeue.ErrUnauthorized
+	}
+	if err := v.verifyInspectionOrigin(ctx, caller, stored.JobID, stored.RunID, stored.SourceRef, stored.EventRef, stored.ExpiresAt); err != nil {
+		return nil, err
+	}
+	cp := stored
+	return &cp, nil
+}
+
+func (v *WorkspaceHandoffVerifier) VerifyArtifactProposal(ctx context.Context, caller casequeue.CallerContext, draft *inspection.ArtifactProposalDraft) (*inspection.ArtifactProposalDraft, error) {
+	if v == nil || v.ws == nil || draft == nil || ctx == nil || ctx.Err() != nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	stored, err := v.ws.InspectionHandoffStore.GetArtifactProposalDraft(ctx, caller.TenantRef, draft.DraftID)
+	if err != nil || stored.TenantRef != caller.TenantRef || stored.EnvironmentRef != caller.EnvironmentRef || stored.CaseRef != draft.CaseRef {
+		return nil, casequeue.ErrUnauthorized
+	}
+	storedDigest := inspection.ComputeArtifactProposalDigest(stored)
+	if stored.PayloadDigest == "" || stored.PayloadDigest != storedDigest ||
+		inspection.ComputeArtifactProposalDigest(*draft) != storedDigest {
+		return nil, casequeue.ErrUnauthorized
+	}
+	if err := v.verifyInspectionOrigin(ctx, caller, stored.JobID, stored.RunID, stored.SourceRef, stored.EventRef, stored.ExpiresAt); err != nil {
+		return nil, err
+	}
+	cp := stored
+	return &cp, nil
+}
+
+func (v *WorkspaceHandoffVerifier) VerifyEvidenceCandidate(ctx context.Context, caller casequeue.CallerContext, draft *inspection.EvidenceCandidateDraft) (*inspection.EvidenceCandidateDraft, error) {
+	if v == nil || v.ws == nil || draft == nil || ctx == nil || ctx.Err() != nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	stored, err := v.ws.InspectionHandoffStore.GetEvidenceCandidateDraft(ctx, caller.TenantRef, draft.DraftID)
+	if err != nil || stored.TenantRef != caller.TenantRef || stored.EnvironmentRef != caller.EnvironmentRef || stored.CaseRef != draft.CaseRef {
+		return nil, casequeue.ErrUnauthorized
+	}
+	storedDigest := inspection.ComputeEvidenceCandidateDigest(stored)
+	if stored.PayloadDigest == "" || stored.PayloadDigest != storedDigest ||
+		inspection.ComputeEvidenceCandidateDigest(*draft) != storedDigest {
+		return nil, casequeue.ErrUnauthorized
+	}
+	if err := v.verifyInspectionOrigin(ctx, caller, stored.JobID, stored.RunID, stored.SourceRef, stored.EventRef, stored.ExpiresAt); err != nil {
+		return nil, err
+	}
+	cp := stored
+	return &cp, nil
+}
+
 // InvestigateWorkspace composes all seven Investigate runtime modules over durable disk storage.
 type InvestigateWorkspace struct {
-	Dir               string
-	Policy            *UnifiedClass2Policy
-	TelemetryStore    *search.FileTelemetryEventStore
-	ExecutionStore    *search.FileQueryExecutionStore
-	JobStore          *search.FileSearchJobStore
-	Backend           *search.DeterministicQueryBackend
-	SearchCoordinator *search.SearchJobCoordinator
-	AssetStore        *savedquery.FileSavedQueryAssetStore
-	QueryAssets       *savedquery.SavedQueryAssetService
-	HuntStore         *hunt.FileHuntStore
-	RefResolver       *WorkspaceReferenceResolver
-	Hunts             *hunt.HuntService
-	CaseStore         *casequeue.InvestigateCaseStore
-	Cases             *casequeue.CaseService
-	SavedViews        *casequeue.SavedViewService
-	Hypotheses        *casequeue.HypothesisService
-	ObjectLinks       *casequeue.ObjectLinkService
-	Artifacts         *casequeue.ArtifactService
-	EvidenceSources   *WorkspaceEvidenceSourceResolver
-	Evidence          *casequeue.EvidenceService
-	Findings          *casequeue.FindingService
-	CaseAuthority     *StoreCaseAuthority
-	SourceAuthority   *StoreSourceAuthority
-	TimelineStore     *timeline.FileTimelineEntryStore
-	TimelineMutations *timeline.TimelineMutationService
+	Dir                    string
+	Policy                 *UnifiedClass2Policy
+	SourceAuth             hunt.SourceReadAuthorizer
+	TelemetryStore         *search.FileTelemetryEventStore
+	ExecutionStore         *search.FileQueryExecutionStore
+	JobStore               *search.FileSearchJobStore
+	SearchHandoffStore     *search.FileCaseLinkHandoffStore
+	InspectionHandoffStore *inspection.FileInspectionHandoffStore
+	InspectionAuditStore   *FileInspectionActionAuditStore
+	Backend                *search.DeterministicQueryBackend
+	SearchCoordinator      *search.SearchJobCoordinator
+	AssetStore             *savedquery.FileSavedQueryAssetStore
+	QueryAssets            *savedquery.SavedQueryAssetService
+	HuntStore              *hunt.FileHuntStore
+	RefResolver            *WorkspaceReferenceResolver
+	Hunts                  *hunt.HuntService
+	CaseStore              *casequeue.InvestigateCaseStore
+	HandoffVerifier        *WorkspaceHandoffVerifier
+	Cases                  *casequeue.CaseService
+	SavedViews             *casequeue.SavedViewService
+	Hypotheses             *casequeue.HypothesisService
+	ObjectLinks            *casequeue.ObjectLinkService
+	Artifacts              *casequeue.ArtifactService
+	EvidenceSources        *WorkspaceEvidenceSourceResolver
+	Evidence               *casequeue.EvidenceService
+	Findings               *casequeue.FindingService
+	CaseAuthority          *StoreCaseAuthority
+	SourceAuthority        *StoreSourceAuthority
+	TimelineStore          *timeline.FileTimelineEntryStore
+	TimelineMutations      *timeline.TimelineMutationService
 }
 
 func NewInvestigateWorkspace(
@@ -575,6 +1117,12 @@ func NewInvestigateWorkspace(
 	capture(err)
 	jobStore, err := search.NewFileSearchJobStore(filepath.Join(dir, "jobs.json"))
 	capture(err)
+	searchHandoffs, err := search.NewFileCaseLinkHandoffStore(filepath.Join(dir, "search-handoffs.json"))
+	capture(err)
+	inspHandoffs, err := inspection.NewFileInspectionHandoffStore(filepath.Join(dir, "inspection-handoffs.json"))
+	capture(err)
+	inspAudit, err := NewFileInspectionActionAuditStore(filepath.Join(dir, "inspection-action-audit.json"))
+	capture(err)
 	assetStore, err := savedquery.NewFileSavedQueryAssetStore(filepath.Join(dir, "query-assets.json"))
 	capture(err)
 	caseStore, err := casequeue.NewFileInvestigateCaseStore(filepath.Join(dir, "cases.json"))
@@ -586,16 +1134,23 @@ func NewInvestigateWorkspace(
 	if firstErr != nil {
 		return nil, firstErr
 	}
+	sourceAuth := deriveWorkspaceSourceAuthorizer(opAuth)
 	backend, err := search.NewDeterministicQueryBackend(telStore, execStore)
 	capture(err)
 	orch, err := search.NewAuthorizedOrchestrator(backend, opAuth)
 	capture(err)
-	coord, err := search.NewSearchJobCoordinator(orch, jobStore)
+	coord, err := search.NewSearchJobCoordinator(orch, jobStore, search.WithExecutionStore(execStore))
 	capture(err)
 	policy := NewUnifiedClass2Policy()
-	assetSvc := savedquery.NewSavedQueryAssetService(assetStore, schemaCatalog, policy, coord)
-	refResolver := NewWorkspaceReferenceResolver(jobStore, assetStore, caseStore).WithExecutionStore(execStore)
-	huntSvc := hunt.NewHuntService(huntStore, policy, refResolver, coord, jobStore, assetSvc).WithExecutionStore(execStore)
+	assetSvc := savedquery.NewSavedQueryAssetService(assetStore, schemaCatalog, policy, coord).WithExecutionStore(execStore)
+	refResolver := NewWorkspaceReferenceResolver(jobStore, assetStore, caseStore).
+		WithExecutionStore(execStore).
+		WithQueryAssetService(assetSvc).
+		WithSourceAuthorizer(sourceAuth).
+		WithIncidentPort(incidents)
+	huntSvc := hunt.NewHuntService(huntStore, policy, refResolver, coord, jobStore, assetSvc).
+		WithExecutionStore(execStore).
+		WithSourceAuthorizer(sourceAuth)
 
 	cPol := casePolicyAdapter{base: policy}
 	caseSvc, err := casequeue.NewCaseService(caseStore, cPol, incidents)
@@ -609,8 +1164,8 @@ func NewInvestigateWorkspace(
 	artSvc, err := casequeue.NewArtifactService(caseStore, cPol)
 	capture(err)
 	caseAuth := NewStoreCaseAuthority(caseStore)
-	srcAuth := NewStoreSourceAuthority(telStore, caseStore)
-	evSrcResolver := NewWorkspaceEvidenceSourceResolver(telStore, caseStore, srcAuth)
+	srcAuth := NewStoreSourceAuthority(telStore, caseStore).WithSourceAuthorizer(sourceAuth)
+	evSrcResolver := NewWorkspaceEvidenceSourceResolver(telStore, caseStore, srcAuth).WithSourceAuthorizer(sourceAuth)
 	evSvc, err := casequeue.NewEvidenceService(caseStore, cPol)
 	capture(err)
 	evSvc.WithSourceResolver(evSrcResolver)
@@ -623,36 +1178,47 @@ func NewInvestigateWorkspace(
 		return nil, firstErr
 	}
 
-	return &InvestigateWorkspace{
-		Dir:               dir,
-		Policy:            policy,
-		TelemetryStore:    telStore,
-		ExecutionStore:    execStore,
-		JobStore:          jobStore,
-		Backend:           backend,
-		SearchCoordinator: coord,
-		AssetStore:        assetStore,
-		QueryAssets:       assetSvc,
-		HuntStore:         huntStore,
-		RefResolver:       refResolver,
-		Hunts:             huntSvc,
-		CaseStore:         caseStore,
-		Cases:             caseSvc,
-		SavedViews:        viewSvc,
-		Hypotheses:        hypSvc,
-		ObjectLinks:       linkSvc,
-		Artifacts:         artSvc,
-		EvidenceSources:   evSrcResolver,
-		Evidence:          evSvc,
-		Findings:          fndSvc,
-		CaseAuthority:     caseAuth,
-		SourceAuthority:   srcAuth,
-		TimelineStore:     tlStore,
-		TimelineMutations: tlSvc,
-	}, nil
+	ws := &InvestigateWorkspace{
+		Dir:                    dir,
+		Policy:                 policy,
+		SourceAuth:             sourceAuth,
+		TelemetryStore:         telStore,
+		ExecutionStore:         execStore,
+		JobStore:               jobStore,
+		SearchHandoffStore:     searchHandoffs,
+		InspectionHandoffStore: inspHandoffs,
+		InspectionAuditStore:   inspAudit,
+		Backend:                backend,
+		SearchCoordinator:      coord,
+		AssetStore:             assetStore,
+		QueryAssets:            assetSvc,
+		HuntStore:              huntStore,
+		RefResolver:            refResolver,
+		Hunts:                  huntSvc,
+		CaseStore:              caseStore,
+		Cases:                  caseSvc,
+		SavedViews:             viewSvc,
+		Hypotheses:             hypSvc,
+		ObjectLinks:            linkSvc,
+		Artifacts:              artSvc,
+		EvidenceSources:        evSrcResolver,
+		Evidence:               evSvc,
+		Findings:               fndSvc,
+		CaseAuthority:          caseAuth,
+		SourceAuthority:        srcAuth,
+		TimelineStore:          tlStore,
+		TimelineMutations:      tlSvc,
+	}
+	verifier := NewWorkspaceHandoffVerifier(ws)
+	ws.HandoffVerifier = verifier
+	ws.Cases.WithHandoffVerifier(verifier)
+	ws.Artifacts.WithHandoffVerifier(verifier)
+	ws.Evidence.WithHandoffVerifier(verifier)
+	return ws, nil
 }
 
-// NewInspectionHTTPHandler wires CAP-INV-004 Event Inspection HTTP host to durable SearchJobStore and TelemetryEventStore.
+// NewInspectionHTTPHandler wires CAP-INV-004 Event Inspection HTTP host to durable SearchJobStore,
+// QueryExecutionStore (enforcing execution binding & TTL expiry), and TelemetryEventStore.
 func (w *InvestigateWorkspace) NewInspectionHTTPHandler(
 	sessions inspectionhost.SessionResolver,
 	searchPol inspectionhost.SearchResultAccessPolicy,
@@ -662,6 +1228,7 @@ func (w *InvestigateWorkspace) NewInspectionHTTPHandler(
 	if err != nil {
 		return nil, err
 	}
+	searchOwner.WithExecutionStore(w.ExecutionStore)
 	telOwner, err := inspectionhost.NewTelemetryStoreOwner(w.TelemetryStore, telPol)
 	if err != nil {
 		return nil, err

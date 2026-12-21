@@ -185,6 +185,7 @@ type schemaCatalogSnapshot struct {
 
 type schemaSourceKey struct {
 	tenantRef string
+	envRef    string
 	sourceID  string
 }
 
@@ -258,7 +259,7 @@ func (c *FileSourceSchemaCatalog) reloadLocked() error {
 	var snap schemaCatalogSnapshot
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&snap); err != nil || snap.SchemaVersion != 1 {
+	if err := dec.Decode(&snap); err != nil || (snap.SchemaVersion != 1 && snap.SchemaVersion != 2) {
 		return errors.New("corrupt source schema catalog snapshot")
 	}
 	var trailing any
@@ -270,7 +271,7 @@ func (c *FileSourceSchemaCatalog) reloadLocked() error {
 		if err := validateSourceSchemaEntry(entry); err != nil {
 			return err
 		}
-		k := schemaSourceKey{tenantRef: entry.TenantRef, sourceID: entry.SourceID}
+		k := schemaSourceKey{tenantRef: entry.TenantRef, envRef: entry.EnvironmentRef, sourceID: entry.SourceID}
 		if _, dup := loaded[k]; dup {
 			return errors.New("duplicate source schema entry in snapshot")
 		}
@@ -339,9 +340,12 @@ func (c *FileSourceSchemaCatalog) persistLocked() error {
 		if items[i].TenantRef != items[j].TenantRef {
 			return items[i].TenantRef < items[j].TenantRef
 		}
+		if items[i].EnvironmentRef != items[j].EnvironmentRef {
+			return items[i].EnvironmentRef < items[j].EnvironmentRef
+		}
 		return items[i].SourceID < items[j].SourceID
 	})
-	raw, err := json.MarshalIndent(schemaCatalogSnapshot{SchemaVersion: 1, Sources: items}, "", "  ")
+	raw, err := json.MarshalIndent(schemaCatalogSnapshot{SchemaVersion: 2, Sources: items}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -404,7 +408,7 @@ func (c *FileSourceSchemaCatalog) RegisterSource(ctx context.Context, entry Sour
 	if err := c.reloadLocked(); err != nil {
 		return err
 	}
-	k := schemaSourceKey{tenantRef: entry.TenantRef, sourceID: entry.SourceID}
+	k := schemaSourceKey{tenantRef: entry.TenantRef, envRef: entry.EnvironmentRef, sourceID: entry.SourceID}
 	prev, had := c.sources[k]
 	c.sources[k] = cloneSchemaEntry(entry)
 	if err := c.persistLocked(); err != nil {
@@ -418,8 +422,9 @@ func (c *FileSourceSchemaCatalog) RegisterSource(ctx context.Context, entry Sour
 	return nil
 }
 
-// RevokeSource marks a tenant-scoped Data Source as unauthorized durably under cross-instance file lock.
-func (c *FileSourceSchemaCatalog) RevokeSource(ctx context.Context, tenantRef, sourceID string) error {
+// RevokeSourceForEnvironment marks an environment-scoped (or tenant-scoped when envRef=="") Data Source
+// as unauthorized durably under cross-instance file lock (INV-C08).
+func (c *FileSourceSchemaCatalog) RevokeSourceForEnvironment(ctx context.Context, tenantRef, envRef, sourceID string) error {
 	if c == nil || ctx == nil || ctx.Err() != nil {
 		return errors.New("source schema catalog unavailable")
 	}
@@ -433,7 +438,7 @@ func (c *FileSourceSchemaCatalog) RevokeSource(ctx context.Context, tenantRef, s
 	if err := c.reloadLocked(); err != nil {
 		return err
 	}
-	k := schemaSourceKey{tenantRef: tenantRef, sourceID: sourceID}
+	k := schemaSourceKey{tenantRef: tenantRef, envRef: envRef, sourceID: sourceID}
 	prev, ok := c.sources[k]
 	if !ok {
 		return errors.New("source not found")
@@ -448,32 +453,56 @@ func (c *FileSourceSchemaCatalog) RevokeSource(ctx context.Context, tenantRef, s
 	return nil
 }
 
-// ResolveSourceSchema implements savedquery.SourceSchemaCatalog against live durable schema records after reload.
-func (c *FileSourceSchemaCatalog) ResolveSourceSchema(ctx context.Context, tenantRef, sourceID string, fieldNames []string) (savedquery.ResolvedSource, error) {
+// RevokeSource marks a tenant-scoped (or unambiguous single-environment) Data Source as unauthorized
+// durably under cross-instance file lock. Fails closed on multi-environment collision unless
+// RevokeSourceForEnvironment is used (INV-C08).
+func (c *FileSourceSchemaCatalog) RevokeSource(ctx context.Context, tenantRef, sourceID string) error {
 	if c == nil || ctx == nil || ctx.Err() != nil {
-		return savedquery.ResolvedSource{}, errors.New("source schema catalog unavailable")
+		return errors.New("source schema catalog unavailable")
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	unlock, err := acquireWorkbenchFileLock(ctx, c.path)
 	if err != nil {
-		c.mu.Unlock()
-		return savedquery.ResolvedSource{}, err
+		return err
 	}
-	reloadErr := c.reloadLocked()
-	entry, ok := c.sources[schemaSourceKey{tenantRef: tenantRef, sourceID: sourceID}]
-	unlock()
-	c.mu.Unlock()
-	if reloadErr != nil {
-		return savedquery.ResolvedSource{}, reloadErr
+	defer unlock()
+	if err := c.reloadLocked(); err != nil {
+		return err
 	}
+	k := schemaSourceKey{tenantRef: tenantRef, envRef: "", sourceID: sourceID}
+	prev, ok := c.sources[k]
 	if !ok {
-		return savedquery.ResolvedSource{Exists: false, Allowed: false, State: savedquery.SourceMissing}, nil
+		var matchedKey schemaSourceKey
+		matches := 0
+		for candKey, cand := range c.sources {
+			if candKey.tenantRef == tenantRef && candKey.sourceID == sourceID {
+				matchedKey = candKey
+				prev = cand
+				matches++
+			}
+		}
+		if matches != 1 {
+			return errors.New("source not found or ambiguous across environments")
+		}
+		k = matchedKey
 	}
+	updated := cloneSchemaEntry(prev)
+	updated.Allowed = false
+	c.sources[k] = updated
+	if err := c.persistLocked(); err != nil {
+		c.sources[k] = prev
+		return err
+	}
+	return nil
+}
+
+func formatResolvedSchema(entry SourceSchemaEntry, fieldNames []string) savedquery.ResolvedSource {
 	if !entry.Allowed {
 		return savedquery.ResolvedSource{
 			Exists: true, Allowed: false, TenantRef: entry.TenantRef,
 			EnvironmentRef: entry.EnvironmentRef, State: entry.State,
-		}, nil
+		}
 	}
 	fieldMap := make(map[string]SourceFieldSpec, len(entry.Fields))
 	for _, f := range entry.Fields {
@@ -498,7 +527,82 @@ func (c *FileSourceSchemaCatalog) ResolveSourceSchema(ctx context.Context, tenan
 		EnvironmentRef: entry.EnvironmentRef,
 		State:          entry.State,
 		Fields:         resolved,
-	}, nil
+	}
+}
+
+// ResolveSourceSchemaForEnvironment implements savedquery.EnvironmentSourceSchemaCatalog (INV-C08):
+// resolves the exact (tenantRef, environmentRef, sourceID) projection first, falling back to an
+// explicit tenant-scoped definition (envRef=="") only when no environment projection overrides it.
+func (c *FileSourceSchemaCatalog) ResolveSourceSchemaForEnvironment(ctx context.Context, tenantRef, environmentRef, sourceID string, fieldNames []string) (savedquery.ResolvedSource, error) {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return savedquery.ResolvedSource{}, errors.New("source schema catalog unavailable")
+	}
+	c.mu.Lock()
+	unlock, err := acquireWorkbenchFileLock(ctx, c.path)
+	if err != nil {
+		c.mu.Unlock()
+		return savedquery.ResolvedSource{}, err
+	}
+	reloadErr := c.reloadLocked()
+	var entry SourceSchemaEntry
+	var ok bool
+	if reloadErr == nil {
+		if environmentRef != "" {
+			entry, ok = c.sources[schemaSourceKey{tenantRef: tenantRef, envRef: environmentRef, sourceID: sourceID}]
+		}
+		if !ok {
+			entry, ok = c.sources[schemaSourceKey{tenantRef: tenantRef, envRef: "", sourceID: sourceID}]
+		}
+	}
+	unlock()
+	c.mu.Unlock()
+	if reloadErr != nil {
+		return savedquery.ResolvedSource{}, reloadErr
+	}
+	if !ok {
+		return savedquery.ResolvedSource{Exists: false, Allowed: false, State: savedquery.SourceMissing}, nil
+	}
+	return formatResolvedSchema(entry, fieldNames), nil
+}
+
+// ResolveSourceSchema implements savedquery.SourceSchemaCatalog against live durable schema records
+// after reload. Fails closed if the same sourceID collides across multiple environments without
+// an explicit tenant-scoped definition (INV-C08).
+func (c *FileSourceSchemaCatalog) ResolveSourceSchema(ctx context.Context, tenantRef, sourceID string, fieldNames []string) (savedquery.ResolvedSource, error) {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return savedquery.ResolvedSource{}, errors.New("source schema catalog unavailable")
+	}
+	c.mu.Lock()
+	unlock, err := acquireWorkbenchFileLock(ctx, c.path)
+	if err != nil {
+		c.mu.Unlock()
+		return savedquery.ResolvedSource{}, err
+	}
+	reloadErr := c.reloadLocked()
+	var entry SourceSchemaEntry
+	var ok bool
+	if reloadErr == nil {
+		entry, ok = c.sources[schemaSourceKey{tenantRef: tenantRef, envRef: "", sourceID: sourceID}]
+		if !ok {
+			matches := 0
+			for candKey, cand := range c.sources {
+				if candKey.tenantRef == tenantRef && candKey.sourceID == sourceID {
+					entry = cand
+					matches++
+				}
+			}
+			ok = matches == 1
+		}
+	}
+	unlock()
+	c.mu.Unlock()
+	if reloadErr != nil {
+		return savedquery.ResolvedSource{}, reloadErr
+	}
+	if !ok {
+		return savedquery.ResolvedSource{Exists: false, Allowed: false, State: savedquery.SourceMissing}, nil
+	}
+	return formatResolvedSchema(entry, fieldNames), nil
 }
 
 // -------------------------------------------------------------------------
@@ -584,6 +688,7 @@ func (a *CommandStoreIncidentReadAdapter) ResolveIncidentReadOnly(ctx context.Co
 		Impact:         impact,
 		Owner:          inc.OwnerRef,
 		UpdatedAt:      inc.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		LinkedCaseIDs:  append([]string(nil), inc.LinkedCaseIDs...),
 	}, nil
 }
 
@@ -809,11 +914,21 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
 		}
 		if a.ws.RefResolver != nil {
+			huntCaller := hunt.CallerContext{
+				PrincipalID:            a.caller.PrincipalID,
+				ActiveTenantRef:        req.TenantRef,
+				AuthorizedTenants:      a.caller.AuthorizedTenants,
+				ActiveEnvironmentRef:   req.EnvironmentRef,
+				AuthorizedEnvironments: a.caller.AuthorizedEnvironments,
+				Teams:                  a.caller.Teams,
+				Permissions:            a.caller.Permissions,
+			}
 			res, rErr := a.ws.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
 				TenantRef:      req.TenantRef,
 				EnvironmentRef: req.EnvironmentRef,
 				Kind:           hunt.ReferenceSearchJob,
 				ID:             req.EmbeddedObjectRefs[0],
+				Caller:         &huntCaller,
 			})
 			if rErr != nil || !res.Exists || !res.Allowed || res.TenantRef != req.TenantRef || res.EnvironmentRef != req.EnvironmentRef {
 				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
@@ -875,9 +990,225 @@ func (w *InvestigateWorkspace) NewInspectionHTTPHandlerWithPivot(
 	if err != nil {
 		return nil, err
 	}
+	searchOwner.WithExecutionStore(w.ExecutionStore)
 	telOwner, err := inspectionhost.NewTelemetryStoreOwner(w.TelemetryStore, telPol)
 	if err != nil {
 		return nil, err
 	}
 	return inspectionhost.NewHandlerWithPivotAuthorizer(sessions, searchOwner, telOwner, pivotAuth)
+}
+
+// WorkspaceCaseTargetVerifier verifies canonical Case target existence, environment binding,
+// active lifecycle state, and live revocation for Event Inspection Class-2 action routes (INV-S12).
+type WorkspaceCaseTargetVerifier struct {
+	ws *InvestigateWorkspace
+}
+
+func (w *InvestigateWorkspace) NewCaseTargetVerifier() *WorkspaceCaseTargetVerifier {
+	return &WorkspaceCaseTargetVerifier{ws: w}
+}
+
+func (v *WorkspaceCaseTargetVerifier) VerifyCaseTarget(ctx context.Context, tenantRef, envRef, caseRef, actorRef string) (bool, error) {
+	if v == nil || v.ws == nil || v.ws.CaseStore == nil || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	if !validWorkbenchRef(tenantRef) || !validWorkbenchRef(envRef) || !validWorkbenchRef(caseRef) || !validWorkbenchRef(actorRef) {
+		return false, nil
+	}
+	if v.ws.CaseAuthority != nil && v.ws.CaseAuthority.IsRevoked(tenantRef, envRef, caseRef) {
+		return false, nil
+	}
+	c, ok := v.ws.CaseStore.GetCase(tenantRef, caseRef)
+	if !ok || c.EnvironmentRef != envRef || c.State == casequeue.CaseClosed {
+		return false, nil
+	}
+	return true, nil
+}
+
+type inspectionAuditSnapshot struct {
+	SchemaVersion int                                    `json:"schema_version"`
+	Events        []inspectionhost.InspectionActionAudit `json:"events"`
+}
+
+// FileInspectionActionAuditStore durably persists Event Inspection action audit records across restarts (INV-S12).
+type FileInspectionActionAuditStore struct {
+	mu     sync.RWMutex
+	path   string
+	events []inspectionhost.InspectionActionAudit
+}
+
+func NewFileInspectionActionAuditStore(path string) (*FileInspectionActionAuditStore, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("inspection audit store requires absolute path")
+	}
+	s := &FileInspectionActionAuditStore{path: path}
+	if err := s.reloadLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *FileInspectionActionAuditStore) reloadLocked() error {
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.events = nil
+			return nil
+		}
+		return err
+	}
+	if len(raw) == 0 || len(raw) > maxSchemaCatalogSnapshotBytes {
+		return errors.New("invalid inspection audit snapshot size")
+	}
+	var snap inspectionAuditSnapshot
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("trailing data in inspection audit snapshot")
+	}
+	if snap.SchemaVersion != 1 {
+		return errors.New("unsupported inspection audit schema version")
+	}
+	s.events = append([]inspectionhost.InspectionActionAudit(nil), snap.Events...)
+	return nil
+}
+
+func (s *FileInspectionActionAuditStore) persistLocked() error {
+	raw, err := json.MarshalIndent(inspectionAuditSnapshot{SchemaVersion: 1, Events: s.events}, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload := append(raw, '\n')
+	if len(payload) > maxSchemaCatalogSnapshotBytes {
+		return errors.New("inspection audit store exceeds size limit")
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".cmdr-insp-audit-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	err = func() error {
+		if e := tmp.Chmod(0o600); e != nil {
+			return e
+		}
+		if _, e := tmp.Write(payload); e != nil {
+			return e
+		}
+		if e := tmp.Sync(); e != nil {
+			return e
+		}
+		return tmp.Close()
+	}()
+	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return syncWorkbenchDir(dir)
+}
+
+func (s *FileInspectionActionAuditStore) RecordInspectionActionAudit(ctx context.Context, ev inspectionhost.InspectionActionAudit) error {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return errors.New("inspection audit store unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireWorkbenchFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.reloadLocked(); err != nil {
+		return err
+	}
+	prev := append([]inspectionhost.InspectionActionAudit(nil), s.events...)
+	s.events = append(s.events, ev)
+	if err := s.persistLocked(); err != nil {
+		s.events = prev
+		return err
+	}
+	return nil
+}
+
+func (s *FileInspectionActionAuditStore) List() []inspectionhost.InspectionActionAudit {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]inspectionhost.InspectionActionAudit(nil), s.events...)
+}
+
+// NewUnifiedInvestigateHTTPHandler exposes ALL authenticated Investigate HTTP routes
+// (/investigate/event-search/*, /investigate/event-inspection, /investigate/event-inspection/pivot,
+// and /investigate/event-inspection/{field-copy,case-link,artifact-proposal,evidence-candidate})
+// wired directly to durable workspace stores, ExecutionStore TTL checks, CaseVerifier, AuditStore,
+// and InspectionHandoffStore (INV-S09 / INV-S12 / INV-C03).
+func (w *InvestigateWorkspace) NewUnifiedInvestigateHTTPHandler(
+	sessions inspectionhost.SessionResolver,
+	accessPol *inspectionhost.CanonicalInspectionAccessPolicy,
+	readPolicy search.TelemetryReadPolicy,
+	caseVerifier inspectionhost.CaseTargetVerifier,
+	auditRecorder inspectionhost.ActionAuditRecorder,
+) (http.Handler, error) {
+	if w == nil || accessPol == nil {
+		return nil, errors.New("investigate workspace and canonical access policy required")
+	}
+	if caseVerifier == nil {
+		caseVerifier = w.NewCaseTargetVerifier()
+	}
+	if auditRecorder == nil {
+		auditRecorder = w.InspectionAuditStore
+	}
+	searchOwner, err := inspectionhost.NewSearchJobStoreOwner(w.JobStore, accessPol)
+	if err != nil {
+		return nil, err
+	}
+	searchOwner.WithExecutionStore(w.ExecutionStore)
+	telOwner, err := inspectionhost.NewTelemetryStoreOwner(w.TelemetryStore, accessPol)
+	if err != nil {
+		return nil, err
+	}
+	inspHandler, err := inspectionhost.NewHandlerWithPivotAuthorizer(sessions, searchOwner, telOwner, accessPol)
+	if err != nil {
+		return nil, err
+	}
+	searchHandler, err := inspectionhost.NewSearchHandler(inspectionhost.SearchHTTPConfig{
+		Sessions:    sessions,
+		Coordinator: w.SearchCoordinator,
+		JobStore:    w.JobStore,
+		ExecStore:   w.ExecutionStore,
+		Events:      w.TelemetryStore,
+		ReadPolicy:  readPolicy,
+		Policy:      accessPol,
+	})
+	if err != nil {
+		return nil, err
+	}
+	actionsHandler, err := inspectionhost.NewActionsHandler(inspectionhost.InspectionActionsConfig{
+		Sessions:      sessions,
+		Search:        searchOwner,
+		Events:        telOwner,
+		Policy:        accessPol,
+		Class2Policy:  inspectionPolicyAdapter{base: w.Policy},
+		CaseVerifier:  caseVerifier,
+		HandoffStore:  w.InspectionHandoffStore,
+		AuditRecorder: auditRecorder,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return inspectionhost.NewUnifiedInvestigateHandler(inspHandler, searchHandler, actionsHandler), nil
 }

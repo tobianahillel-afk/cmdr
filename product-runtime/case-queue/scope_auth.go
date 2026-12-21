@@ -23,18 +23,19 @@ type ResolvedSavedView struct {
 
 // ResolvedCase is the authoritative Investigate resolution of a Case snapshot (OBJ-CASE).
 type ResolvedCase struct {
-	Exists         bool
-	Allowed        bool
-	TenantRef      string
-	EnvironmentRef string
-	HumanID        string
-	Title          string
-	Status         string
-	Owner          string
-	NextAction     string
-	UpdatedAt      string
-	Freshness      string
-	ActivityState  string
+	Exists            bool
+	Allowed           bool
+	TenantRef         string
+	EnvironmentRef    string
+	HumanID           string
+	Title             string
+	Status            string
+	Owner             string
+	NextAction        string
+	UpdatedAt         string
+	Freshness         string
+	ActivityState     string
+	LinkedIncidentIDs []string
 }
 
 // ResolvedIncident is the authoritative Command resolution of optional Incident context (OBJ-INCIDENT).
@@ -48,6 +49,7 @@ type ResolvedIncident struct {
 	Impact         string
 	Owner          string
 	UpdatedAt      string
+	LinkedCaseIDs  []string
 }
 
 // ResolvedFinding is the authoritative Investigate resolution of a Case-linked Finding (OBJ-FINDING).
@@ -133,6 +135,10 @@ func resolveAuthorizedInput(ctx context.Context, in Input, resolver CaseQueueOwn
 			if strings.TrimSpace(version) == "" {
 				return Input{}, ErrorMissingSavedViewVersion
 			}
+			// R-12: Exact requested Saved View version match is mandatory (never silently substitute another version).
+			if version != view.Version {
+				return Input{}, ErrorSavedViewVersionMismatch
+			}
 			resolvedIn.SavedView = &SavedView{
 				ID:             view.ID,
 				TenantRef:      rv.TenantRef,
@@ -203,6 +209,14 @@ func resolveAuthorizedInput(ctx context.Context, in Input, resolver CaseQueueOwn
 					if isWildcardScope(ri.EnvironmentRef) || !validScopeRef(ri.EnvironmentRef) || ri.EnvironmentRef != in.EnvironmentRef {
 						return Input{}, ErrorCrossEnvironmentIncident
 					}
+				}
+				// INV-C07 / R-11: Verify canonical Case <-> Incident association instead of trusting
+				// two individually accessible IDs supplied by the caller.
+				if !containsValidScope(rc.LinkedIncidentIDs, item.Incident.ID) {
+					return Input{}, ErrorIncidentCaseMismatch
+				}
+				if len(ri.LinkedCaseIDs) > 0 && !containsValidScope(ri.LinkedCaseIDs, item.ID) {
+					return Input{}, ErrorIncidentCaseMismatch
 				}
 				snap.Incident = &IncidentContext{
 					ID:             item.Incident.ID,

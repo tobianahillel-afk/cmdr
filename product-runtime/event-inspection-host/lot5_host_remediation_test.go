@@ -52,15 +52,15 @@ func (r *recordingAuditStore) RecordInspectionActionAudit(_ context.Context, ev 
 
 // TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds exercises:
 // - INV-S01: CanonicalInspectionAccessPolicy as single eventsearch.TelemetryReadPolicy & OperationAuthorizer
-//            + MissingFields redaction in TelemetryStoreOwner.
-// - INV-S02: FreshnessUnknown / FreshnessUnauthorized / FreshnessReadFailed handling.
-// - INV-S06: SearchJobStoreOwner with QueryExecutionStore verifying binding, TTL expiry, CorrelationID,
-//            and rejecting client-widened pivot TimeStart/TimeEnd!
-// - INV-S08: Canonical JSON contract (non-null empty arrays/maps, masked allowed payload with "" text,
-//            occurredAt/ingestedAt, sourceRef on returnContext).
-// - INV-S09: Authenticated POST /investigate/event-search/{execute,status,cancel,retry,results}.
-// - INV-S12: Authenticated POST /investigate/event-inspection/{field-copy,case-link,artifact-proposal,evidence-candidate}
-//            with live CaseTargetVerifier, durable FileInspectionHandoffStore, and AuditRecorder!
+//   - MissingFields redaction in TelemetryStoreOwner.
+//   - INV-S02: FreshnessUnknown / FreshnessUnauthorized / FreshnessReadFailed handling.
+//   - INV-S06: SearchJobStoreOwner with QueryExecutionStore verifying binding, TTL expiry, CorrelationID,
+//     and rejecting client-widened pivot TimeStart/TimeEnd!
+//   - INV-S08: Canonical JSON contract (non-null empty arrays/maps, masked allowed payload with "" text,
+//     occurredAt/ingestedAt, sourceRef on returnContext).
+//   - INV-S09: Authenticated POST /investigate/event-search/{execute,status,cancel,retry,results}.
+//   - INV-S12: Authenticated POST /investigate/event-inspection/{field-copy,case-link,artifact-proposal,evidence-candidate}
+//     with live CaseTargetVerifier, durable FileInspectionHandoffStore, and AuditRecorder!
 func TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -422,5 +422,256 @@ func TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds(t *testi
 	unified.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET on search status expected 405, got %d", getRec.Code)
+	}
+}
+
+// TestLot5_HTTPNegativeAndEdgeBranches covers HTTP validation, error-mapping, session/scope
+// rejection, partial results, and actions error paths across search_http.go and actions_http.go.
+func TestLot5_HTTPNegativeAndEdgeBranches(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// 1. Direct mapSearchErrorStatus branches.
+	for err, want := range map[error]int{
+		eventsearch.ErrIllegalTransition:   http.StatusConflict,
+		eventsearch.ErrDuplicateExecution:  http.StatusConflict,
+		eventsearch.ErrResultsExpired:      http.StatusGone,
+		eventsearch.ErrInvalidPredicate:    http.StatusBadRequest,
+		eventsearch.ErrInvalidIdentity:     http.StatusBadRequest,
+		eventsearch.ErrInvalidAuditContext: http.StatusBadRequest,
+		errors.New("other"):                http.StatusNotFound,
+	} {
+		if got := mapSearchErrorStatus(err); got != want {
+			t.Fatalf("mapSearchErrorStatus(%v)=%d want %d", err, got, want)
+		}
+	}
+
+	telStore, _ := eventsearch.NewFileTelemetryEventStore(filepath.Join(tmp, "tel.json"))
+	execStore, _ := eventsearch.NewFileQueryExecutionStore(filepath.Join(tmp, "exec.json"))
+	jobStore, _ := eventsearch.NewFileSearchJobStore(filepath.Join(tmp, "jobs.json"))
+	handoffStore, _ := inspection.NewFileInspectionHandoffStore(filepath.Join(tmp, "handoffs.json"))
+	_ = telStore.PutEvent(ctx, eventsearch.TelemetryRecord{
+		EventRef: "ev-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
+		DataSourceRef: "ds-edr", SourceKind: "edr", ParserRef: "p1", ParserVersion: "1.0", ParserStatus: "ok",
+		OccurredAt: now.Add(-5 * time.Minute), IngestedAt: now.Add(-4 * time.Minute),
+		SourceFields: map[string]string{"host": "ws-1"},
+	})
+	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
+		Status: eventsearch.FreshnessFresh, Available: true, CheckedAt: now,
+	})
+	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-down",
+		Status: eventsearch.FreshnessUnavailable, Available: false, CheckedAt: now, FailureCode: "down",
+	})
+
+	pol := NewCanonicalInspectionAccessPolicy()
+	pol.Grant("analyst-1", "tenant-a", "env-prod",
+		eventsearch.PermissionSearchExecute, eventsearch.PermissionQueryRead,
+		eventsearch.PermissionSearchManage, eventsearch.PermissionSearchJobRead,
+		eventsearch.PermissionTelemetryRead, inspection.PermissionCaseManage,
+		inspection.PermissionArtifactManage, inspection.PermissionEvidenceManage,
+	)
+	pol.AllowSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	pol.AllowSource("analyst-1", "tenant-a", "env-prod", "src-down")
+	pol.AllowRawAccess("analyst-1", "tenant-a", "env-prod")
+	pol.AllowRenderedAccess("analyst-1", "tenant-a", "env-prod")
+	pol.AllowPivotDraft("analyst-1", "tenant-a", "env-prod")
+
+	sessions := NewVerifiedSessionResolver().WithClock(nowFn)
+	tok := "tok-neg-branch-001"
+	_ = sessions.RegisterSession(tok, Session{
+		Principal: "analyst-1", Tenant: "tenant-a", Environment: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, now.Add(time.Hour))
+
+	backend, _ := eventsearch.NewDeterministicQueryBackend(telStore, execStore)
+	backend.WithClock(nowFn).WithReadPolicy(pol)
+	orch, _ := eventsearch.NewAuthorizedOrchestrator(backend, pol)
+	coord, _ := eventsearch.NewSearchJobCoordinator(orch, jobStore, eventsearch.WithExecutionStore(execStore))
+	searchOwner, _ := NewSearchJobStoreOwner(jobStore, pol)
+	searchOwner.WithExecutionStore(execStore).WithClock(nowFn)
+	telOwner, _ := NewTelemetryStoreOwner(telStore, pol)
+	telOwner.WithClock(nowFn)
+
+	sh, err := NewSearchHandler(SearchHTTPConfig{
+		Sessions: sessions, Coordinator: coord, JobStore: jobStore, ExecStore: execStore,
+		Events: telStore, ReadPolicy: pol, Policy: pol,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRec := &recordingAuditStore{}
+	c2Pol := &stubClass2HostPolicy{allow: true}
+	caseVer := &stubCaseVerifier{allow: true}
+	ah, err := NewActionsHandler(InspectionActionsConfig{
+		Sessions: sessions, Search: searchOwner, Events: telOwner, Policy: pol,
+		Class2Policy: c2Pol, CaseVerifier: caseVer, HandoffStore: handoffStore, AuditRecorder: auditRec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tStart := now.Add(-time.Hour).Format(time.RFC3339)
+	tEnd := now.Format(time.RFC3339)
+
+	send := func(h http.Handler, method, path, ctype, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		if ctype != "" {
+			req.Header.Set("Content-Type", ctype)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// decodeStrictJSONBody negative paths: query string, wrong media type, invalid JSON, trailing JSON, cancelled ctx.
+	if r := send(sh, http.MethodPost, searchStatusRoute+"?a=1", "application/json", tok, `{}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("query string expected 400, got %d", r.Code)
+	}
+	if r := send(sh, http.MethodPost, searchStatusRoute, "text/plain", tok, `{}`); r.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("wrong content-type expected 415, got %d", r.Code)
+	}
+	if r := send(sh, http.MethodPost, searchStatusRoute, "application/json", tok, `{bad`); r.Code != http.StatusBadRequest {
+		t.Fatalf("bad JSON expected 400, got %d", r.Code)
+	}
+	if r := send(sh, http.MethodPost, searchStatusRoute, "application/json", tok, `{}{}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON expected 400, got %d", r.Code)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	creq := httptest.NewRequest(http.MethodPost, searchStatusRoute, bytes.NewBufferString(`{}`)).WithContext(cctx)
+	creq.Header.Set("Content-Type", "application/json")
+	crec := httptest.NewRecorder()
+	sh.ServeHTTP(crec, creq)
+	if crec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cancelled ctx expected 503, got %d", crec.Code)
+	}
+	if r := send(sh, http.MethodPost, "/investigate/event-search/unknown", "application/json", tok, `{}`); r.Code != http.StatusNotFound {
+		t.Fatalf("unknown search route expected 404, got %d", r.Code)
+	}
+	if r := send(ah, http.MethodPost, "/investigate/event-inspection/unknown", "application/json", tok, `{}`); r.Code != http.StatusNotFound {
+		t.Fatalf("unknown action route expected 404, got %d", r.Code)
+	}
+
+	// Search routes negative branches: invalid jobId (400), unauthorized session (404), missing job (404), invalid predicate (400), illegal cancel/retry (409).
+	for _, path := range []string{searchStatusRoute, searchCancelRoute, searchRetryRoute, searchResultsRoute} {
+		if r := send(sh, http.MethodPost, path, "application/json", tok, `{"tenantRef":"tenant-a","environmentRef":"env-prod","jobId":"bad*id"}`); r.Code != http.StatusBadRequest {
+			t.Fatalf("%s invalid jobId expected 400, got %d", path, r.Code)
+		}
+		if r := send(sh, http.MethodPost, path, "application/json", "bad-tok", `{"tenantRef":"tenant-a","environmentRef":"env-prod","jobId":"job-1"}`); r.Code != http.StatusNotFound {
+			t.Fatalf("%s unauth expected 404, got %d", path, r.Code)
+		}
+		if r := send(sh, http.MethodPost, path, "application/json", tok, `{"tenantRef":"tenant-a","environmentRef":"env-prod","jobId":"missing-job"}`); r.Code != http.StatusNotFound {
+			t.Fatalf("%s missing job expected 404, got %d", path, r.Code)
+		}
+		if r := send(sh, http.MethodPost, path, "application/json", tok, `{"tenantRef":"all","environmentRef":"env-prod","jobId":"job-1"}`); r.Code != http.StatusNotFound {
+			t.Fatalf("%s wildcard tenant expected 404, got %d", path, r.Code)
+		}
+	}
+	if r := send(sh, http.MethodPost, searchExecuteRoute, "application/json", "bad-tok", `{"tenantRef":"tenant-a","environmentRef":"env-prod"}`); r.Code != http.StatusNotFound {
+		t.Fatalf("execute unauth expected 404, got %d", r.Code)
+	}
+	if r := send(sh, http.MethodPost, searchExecuteRoute, "application/json", tok, `{"tenantRef":"tenant-a","environmentRef":"env-prod","timeStart":"bad","timeEnd":"bad","sources":["src-edr"],"queryText":"host=ws-1","queryVersion":"v1","correlationId":"c1"}`); r.Code != http.StatusNotFound && r.Code != http.StatusBadRequest {
+		t.Fatalf("execute bad time expected 400/404, got %d", r.Code)
+	}
+
+	// Execute partial search (src-edr + src-down) -> retry async -> cancel -> illegal cancel on completed!
+	execRaw, _ := json.Marshal(map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod",
+		"timeStart": tStart, "timeEnd": tEnd,
+		"sources": []string{"src-edr", "src-down"}, "queryText": `host="ws-1"`,
+		"queryVersion": "v1", "correlationId": "corr-neg-1",
+	})
+	partRec := send(sh, http.MethodPost, searchExecuteRoute, "application/json", tok, string(execRaw))
+	if partRec.Code != http.StatusOK {
+		t.Fatalf("partial execute failed: %d %s", partRec.Code, partRec.Body.String())
+	}
+	var partJob browserSearchJobResponse
+	_ = json.Unmarshal(partRec.Body.Bytes(), &partJob)
+
+	// Cancelling a terminal partial job -> 409 Conflict!
+	cancelDone, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": partJob.JobID})
+	if r := send(sh, http.MethodPost, searchCancelRoute, "application/json", tok, string(cancelDone)); r.Code != http.StatusConflict {
+		t.Fatalf("cancel partial terminal job expected 409, got %d", r.Code)
+	}
+	// Async retry on partial job -> 200 Queued (new job ID), then retrying THAT queued job -> 409 Conflict!
+	retryAsync, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": partJob.JobID, "async": true})
+	retryAsyncRec := send(sh, http.MethodPost, searchRetryRoute, "application/json", tok, string(retryAsync))
+	if retryAsyncRec.Code != http.StatusOK {
+		t.Fatalf("async retry expected 200, got %d %s", retryAsyncRec.Code, retryAsyncRec.Body.String())
+	}
+	var queuedRetryJob browserSearchJobResponse
+	_ = json.Unmarshal(retryAsyncRec.Body.Bytes(), &queuedRetryJob)
+	retryQueuedBody, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": queuedRetryJob.JobID, "async": true})
+	if r := send(sh, http.MethodPost, searchRetryRoute, "application/json", tok, string(retryQueuedBody)); r.Code != http.StatusConflict {
+		t.Fatalf("retry queued job expected 409, got %d", r.Code)
+	}
+
+	// Create a completed job for ActionsHandler negative branches!
+	okExecRaw, _ := json.Marshal(map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod",
+		"timeStart": tStart, "timeEnd": tEnd,
+		"sources": []string{"src-edr"}, "queryText": `host="ws-1"`,
+		"queryVersion": "v1", "correlationId": "corr-act-1",
+	})
+	okRec := send(sh, http.MethodPost, searchExecuteRoute, "application/json", tok, string(okExecRaw))
+	var okJob browserSearchJobResponse
+	_ = json.Unmarshal(okRec.Body.Bytes(), &okJob)
+
+	// ActionsHandler negative branches: bad JSON, bad field/caseRef/rationale, unauth, missing field, wrong corr, denied Class2 policy, audit failure on all 3 proposal kinds!
+	if r := send(ah, http.MethodPost, actionFieldCopyRoute, "application/json", tok, `{bad`); r.Code != http.StatusBadRequest {
+		t.Fatalf("field-copy bad JSON expected 400, got %d", r.Code)
+	}
+	if r := send(ah, http.MethodPost, actionFieldCopyRoute, "application/json", tok, `{"tenantRef":"tenant-a","environmentRef":"env-prod","eventRef":"ev-1","jobId":"j","runId":"r","correlationId":"c","sourceHint":"src-edr","field":"bad*f"}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("field-copy bad field expected 400, got %d", r.Code)
+	}
+	if r := send(ah, http.MethodPost, actionFieldCopyRoute, "application/json", "bad-tok", `{"tenantRef":"tenant-a","environmentRef":"env-prod","eventRef":"ev-1","jobId":"j","runId":"r","correlationId":"c","sourceHint":"src-edr","field":"host"}`); r.Code != http.StatusNotFound {
+		t.Fatalf("field-copy unauth expected 404, got %d", r.Code)
+	}
+	missingFieldBody, _ := json.Marshal(map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-1",
+		"jobId": okJob.JobID, "runId": okJob.RunID, "correlationId": "corr-act-1", "sourceHint": "src-edr", "field": "nonexistent",
+	})
+	if r := send(ah, http.MethodPost, actionFieldCopyRoute, "application/json", tok, string(missingFieldBody)); r.Code != http.StatusNotFound {
+		t.Fatalf("field-copy missing field expected 404, got %d", r.Code)
+	}
+	if r := send(ah, http.MethodPost, actionCaseLinkRoute, "application/json", tok, `{bad`); r.Code != http.StatusBadRequest {
+		t.Fatalf("proposal bad JSON expected 400, got %d", r.Code)
+	}
+	if r := send(ah, http.MethodPost, actionCaseLinkRoute, "application/json", tok, `{"tenantRef":"tenant-a","environmentRef":"env-prod","eventRef":"ev-1","jobId":"j","runId":"r","correlationId":"c","sourceHint":"src-edr","caseRef":"*","rationale":""}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("proposal bad caseRef expected 400, got %d", r.Code)
+	}
+	if r := send(ah, http.MethodPost, actionCaseLinkRoute, "application/json", "bad-tok", `{"tenantRef":"tenant-a","environmentRef":"env-prod","eventRef":"ev-1","jobId":"j","runId":"r","correlationId":"c","sourceHint":"src-edr","caseRef":"c1","rationale":"ok"}`); r.Code != http.StatusNotFound {
+		t.Fatalf("proposal unauth expected 404, got %d", r.Code)
+	}
+	badCorrProp, _ := json.Marshal(map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-1",
+		"jobId": okJob.JobID, "runId": okJob.RunID, "correlationId": "corr-wrong", "sourceHint": "src-edr",
+		"caseRef": "case-1", "rationale": "valid rationale",
+	})
+	if r := send(ah, http.MethodPost, actionCaseLinkRoute, "application/json", tok, string(badCorrProp)); r.Code != http.StatusNotFound {
+		t.Fatalf("proposal wrong corr expected 404, got %d", r.Code)
+	}
+	goodProp, _ := json.Marshal(map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-1",
+		"jobId": okJob.JobID, "runId": okJob.RunID, "correlationId": "corr-act-1", "sourceHint": "src-edr",
+		"caseRef": "case-1", "rationale": "valid rationale",
+	})
+	c2Pol.allow = false
+	for _, routePath := range []string{actionCaseLinkRoute, actionArtifactProposalRoute, actionEvidenceCandidateRoute} {
+		if r := send(ah, http.MethodPost, routePath, "application/json", tok, string(goodProp)); r.Code != http.StatusNotFound {
+			t.Fatalf("%s denied Class2 expected 404, got %d", routePath, r.Code)
+		}
+	}
+	c2Pol.allow = true
+	auditRec.err = errors.New("audit error")
+	for _, routePath := range []string{actionCaseLinkRoute, actionArtifactProposalRoute, actionEvidenceCandidateRoute} {
+		if r := send(ah, http.MethodPost, routePath, "application/json", tok, string(goodProp)); r.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s audit failure expected 503, got %d", routePath, r.Code)
+		}
 	}
 }

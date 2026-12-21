@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -439,6 +440,7 @@ type SavedViewRecord struct {
 	OwnerRef       string            `json:"owner_ref"`
 	SharedWith     []string          `json:"shared_with,omitempty"`
 	Version        string            `json:"version"`
+	ContentDigest  string            `json:"content_digest,omitempty"`
 	Revoked        bool              `json:"revoked,omitempty"`
 	Fields         []SavedViewField  `json:"fields"`
 	Filters        []SavedViewFilter `json:"filters,omitempty"`
@@ -447,6 +449,48 @@ type SavedViewRecord struct {
 	CreatedAt      time.Time         `json:"created_at"`
 	UpdatedAt      time.Time         `json:"updated_at"`
 	AuditTrail     []AuditEntry      `json:"audit_trail,omitempty"`
+}
+
+// ComputeSavedViewDigest computes the deterministic SHA-256 digest of a Saved View version's
+// immutable functional definition (R-12).
+func ComputeSavedViewDigest(v SavedViewRecord) string {
+	payload := struct {
+		ViewID         string            `json:"view_id"`
+		TenantRef      string            `json:"tenant_ref"`
+		EnvironmentRef string            `json:"environment_ref"`
+		Version        string            `json:"version"`
+		Fields         []SavedViewField  `json:"fields"`
+		Filters        []SavedViewFilter `json:"filters,omitempty"`
+		Sort           []SavedViewSort   `json:"sort,omitempty"`
+	}{
+		ViewID:         v.ViewID,
+		TenantRef:      v.TenantRef,
+		EnvironmentRef: v.EnvironmentRef,
+		Version:        v.Version,
+		Fields:         v.Fields,
+		Filters:        v.Filters,
+		Sort:           v.Sort,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// ConsumedHandoffRecord durably records an accepted cross-capability handoff for replay and
+// idempotency enforcement across process restarts (INV-C03).
+type ConsumedHandoffRecord struct {
+	HandoffKind    string    `json:"handoff_kind"` // "hunt-promotion", "search-link", "inspection-link", "artifact-proposal", "evidence-candidate"
+	HandoffID      string    `json:"handoff_id"`
+	TenantRef      string    `json:"tenant_ref"`
+	EnvironmentRef string    `json:"environment_ref"`
+	TargetCaseID   string    `json:"target_case_id"`
+	ResultObjectID string    `json:"result_object_id"`
+	PayloadDigest  string    `json:"payload_digest,omitempty"`
+	ConsumedBy     string    `json:"consumed_by"`
+	ConsumedAt     time.Time `json:"consumed_at"`
 }
 
 type HypothesisEvidenceLink struct {
@@ -657,17 +701,19 @@ type FindingRecord struct {
 // -------------------------------------------------------------------------
 
 type investigateStoreSnapshot struct {
-	SchemaVersion int                   `json:"schema_version"`
-	Cases         []CaseRecord          `json:"cases"`
-	SavedViews    []SavedViewRecord     `json:"saved_views"`
-	Hypotheses    []HypothesisRecord    `json:"hypotheses"`
-	Entities      []EntityRefRecord     `json:"entities"`
-	ObjectLinks   []ObjectLinkRecord    `json:"object_links"`
-	MergeProps    []EntityMergeProposal `json:"merge_proposals"`
-	Artifacts     []ArtifactRecord      `json:"artifacts"`
-	Evidence      []EvidenceRecord      `json:"evidence"`
-	Findings      []FindingRecord       `json:"findings"`
-	Notifications []FindingNotification `json:"notifications"`
+	SchemaVersion     int                     `json:"schema_version"`
+	Cases             []CaseRecord            `json:"cases"`
+	SavedViews        []SavedViewRecord       `json:"saved_views"`
+	SavedViewVersions []SavedViewRecord       `json:"saved_view_versions,omitempty"`
+	Hypotheses        []HypothesisRecord      `json:"hypotheses"`
+	Entities          []EntityRefRecord       `json:"entities"`
+	ObjectLinks       []ObjectLinkRecord      `json:"object_links"`
+	MergeProps        []EntityMergeProposal   `json:"merge_proposals"`
+	Artifacts         []ArtifactRecord        `json:"artifacts"`
+	Evidence          []EvidenceRecord        `json:"evidence"`
+	Findings          []FindingRecord         `json:"findings"`
+	Notifications     []FindingNotification   `json:"notifications"`
+	ConsumedHandoffs  []ConsumedHandoffRecord `json:"consumed_handoffs,omitempty"`
 }
 
 type scopedKey struct {
@@ -675,19 +721,33 @@ type scopedKey struct {
 	id     string
 }
 
+type savedViewVerKey struct {
+	tenant  string
+	viewID  string
+	version string
+}
+
+type consumedHandoffKey struct {
+	tenant    string
+	kind      string
+	handoffID string
+}
+
 type InvestigateCaseStore struct {
-	mu            sync.RWMutex
-	path          string
-	cases         map[scopedKey]CaseRecord
-	savedViews    map[scopedKey]SavedViewRecord
-	hypotheses    map[scopedKey]HypothesisRecord
-	entities      map[scopedKey]EntityRefRecord
-	objectLinks   map[scopedKey]ObjectLinkRecord
-	mergeProps    map[scopedKey]EntityMergeProposal
-	artifacts     map[scopedKey]ArtifactRecord
-	evidence      map[scopedKey]EvidenceRecord
-	findings      map[scopedKey]FindingRecord
-	notifications []FindingNotification
+	mu                sync.RWMutex
+	path              string
+	cases             map[scopedKey]CaseRecord
+	savedViews        map[scopedKey]SavedViewRecord
+	savedViewVersions map[savedViewVerKey]SavedViewRecord
+	hypotheses        map[scopedKey]HypothesisRecord
+	entities          map[scopedKey]EntityRefRecord
+	objectLinks       map[scopedKey]ObjectLinkRecord
+	mergeProps        map[scopedKey]EntityMergeProposal
+	artifacts         map[scopedKey]ArtifactRecord
+	evidence          map[scopedKey]EvidenceRecord
+	findings          map[scopedKey]FindingRecord
+	notifications     []FindingNotification
+	consumedHandoffs  map[consumedHandoffKey]ConsumedHandoffRecord
 }
 
 func NewInMemoryInvestigateCaseStore() *InvestigateCaseStore {
@@ -696,16 +756,18 @@ func NewInMemoryInvestigateCaseStore() *InvestigateCaseStore {
 
 func newEmptyInvestigateStore(path string) *InvestigateCaseStore {
 	return &InvestigateCaseStore{
-		path:        path,
-		cases:       make(map[scopedKey]CaseRecord),
-		savedViews:  make(map[scopedKey]SavedViewRecord),
-		hypotheses:  make(map[scopedKey]HypothesisRecord),
-		entities:    make(map[scopedKey]EntityRefRecord),
-		objectLinks: make(map[scopedKey]ObjectLinkRecord),
-		mergeProps:  make(map[scopedKey]EntityMergeProposal),
-		artifacts:   make(map[scopedKey]ArtifactRecord),
-		evidence:    make(map[scopedKey]EvidenceRecord),
-		findings:    make(map[scopedKey]FindingRecord),
+		path:              path,
+		cases:             make(map[scopedKey]CaseRecord),
+		savedViews:        make(map[scopedKey]SavedViewRecord),
+		savedViewVersions: make(map[savedViewVerKey]SavedViewRecord),
+		hypotheses:        make(map[scopedKey]HypothesisRecord),
+		entities:          make(map[scopedKey]EntityRefRecord),
+		objectLinks:       make(map[scopedKey]ObjectLinkRecord),
+		mergeProps:        make(map[scopedKey]EntityMergeProposal),
+		artifacts:         make(map[scopedKey]ArtifactRecord),
+		evidence:          make(map[scopedKey]EvidenceRecord),
+		findings:          make(map[scopedKey]FindingRecord),
+		consumedHandoffs:  make(map[consumedHandoffKey]ConsumedHandoffRecord),
 	}
 }
 
@@ -741,6 +803,7 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 	if !exists {
 		s.cases = make(map[scopedKey]CaseRecord)
 		s.savedViews = make(map[scopedKey]SavedViewRecord)
+		s.savedViewVersions = make(map[savedViewVerKey]SavedViewRecord)
 		s.hypotheses = make(map[scopedKey]HypothesisRecord)
 		s.entities = make(map[scopedKey]EntityRefRecord)
 		s.objectLinks = make(map[scopedKey]ObjectLinkRecord)
@@ -749,6 +812,7 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 		s.evidence = make(map[scopedKey]EvidenceRecord)
 		s.findings = make(map[scopedKey]FindingRecord)
 		s.notifications = nil
+		s.consumedHandoffs = make(map[consumedHandoffKey]ConsumedHandoffRecord)
 		return nil
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
@@ -769,6 +833,7 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 	}
 	loadedCases := make(map[scopedKey]CaseRecord, len(snap.Cases))
 	loadedViews := make(map[scopedKey]SavedViewRecord, len(snap.SavedViews))
+	loadedViewVersions := make(map[savedViewVerKey]SavedViewRecord, len(snap.SavedViewVersions)+len(snap.SavedViews))
 	loadedHyps := make(map[scopedKey]HypothesisRecord, len(snap.Hypotheses))
 	loadedEnts := make(map[scopedKey]EntityRefRecord, len(snap.Entities))
 	loadedLinks := make(map[scopedKey]ObjectLinkRecord, len(snap.ObjectLinks))
@@ -777,6 +842,7 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 	loadedEvs := make(map[scopedKey]EvidenceRecord, len(snap.Evidence))
 	loadedFinds := make(map[scopedKey]FindingRecord, len(snap.Findings))
 	loadedNotifs := make([]FindingNotification, 0, len(snap.Notifications))
+	loadedHandoffs := make(map[consumedHandoffKey]ConsumedHandoffRecord, len(snap.ConsumedHandoffs))
 
 	for _, c := range snap.Cases {
 		k := scopedKey{c.TenantRef, c.CaseID}
@@ -803,10 +869,34 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 		if !validStrictID(v.TenantRef) || !validStrictID(v.EnvironmentRef) || !validStrictID(v.ViewID) || !validStrictID(v.Version) || v.Revision == 0 {
 			return fmt.Errorf("%w: invalid saved view record", ErrStoreInvalid)
 		}
+		if v.ContentDigest != "" && v.ContentDigest != ComputeSavedViewDigest(v) {
+			return fmt.Errorf("%w: saved view %s content_digest mismatch", ErrStoreInvalid, v.ViewID)
+		}
 		if _, dup := loadedViews[k]; dup {
 			return fmt.Errorf("%w: duplicate saved view record", ErrStoreInvalid)
 		}
-		loadedViews[k] = cloneSavedViewRecord(v)
+		cp := cloneSavedViewRecord(v)
+		loadedViews[k] = cp
+		loadedViewVersions[savedViewVerKey{tenant: v.TenantRef, viewID: v.ViewID, version: v.Version}] = cp
+	}
+	seenViewVers := make(map[savedViewVerKey]bool, len(snap.SavedViewVersions))
+	for _, vv := range snap.SavedViewVersions {
+		if !validStrictID(vv.TenantRef) || !validStrictID(vv.EnvironmentRef) || !validStrictID(vv.ViewID) || !validStrictID(vv.Version) || vv.Revision == 0 {
+			return fmt.Errorf("%w: invalid saved view version record", ErrStoreInvalid)
+		}
+		parent, hasParent := loadedViews[scopedKey{vv.TenantRef, vv.ViewID}]
+		if !hasParent || parent.EnvironmentRef != vv.EnvironmentRef {
+			return fmt.Errorf("%w: orphan saved view version %s@%s", ErrStoreInvalid, vv.ViewID, vv.Version)
+		}
+		if vv.ContentDigest != "" && vv.ContentDigest != ComputeSavedViewDigest(vv) {
+			return fmt.Errorf("%w: saved view version %s@%s content_digest mismatch", ErrStoreInvalid, vv.ViewID, vv.Version)
+		}
+		vk := savedViewVerKey{tenant: vv.TenantRef, viewID: vv.ViewID, version: vv.Version}
+		if seenViewVers[vk] {
+			return fmt.Errorf("%w: duplicate saved view version %s@%s", ErrStoreInvalid, vv.ViewID, vv.Version)
+		}
+		seenViewVers[vk] = true
+		loadedViewVersions[vk] = cloneSavedViewRecord(vv)
 	}
 	for _, h := range snap.Hypotheses {
 		k := scopedKey{h.TenantRef, h.HypothesisID}
@@ -1121,8 +1211,24 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 		}
 		loadedNotifs = append(loadedNotifs, n)
 	}
+	for _, ch := range snap.ConsumedHandoffs {
+		if !validStrictID(ch.HandoffKind) || !validStrictID(ch.HandoffID) || !validStrictID(ch.TenantRef) ||
+			!validStrictID(ch.EnvironmentRef) || !validStrictID(ch.TargetCaseID) || !validStrictID(ch.ConsumedBy) || ch.ConsumedAt.IsZero() {
+			return fmt.Errorf("%w: invalid consumed handoff record", ErrStoreInvalid)
+		}
+		c, hasCase := loadedCases[scopedKey{ch.TenantRef, ch.TargetCaseID}]
+		if !hasCase || c.EnvironmentRef != ch.EnvironmentRef {
+			return fmt.Errorf("%w: orphan consumed handoff %s references missing case %s", ErrStoreInvalid, ch.HandoffID, ch.TargetCaseID)
+		}
+		hk := consumedHandoffKey{tenant: ch.TenantRef, kind: ch.HandoffKind, handoffID: ch.HandoffID}
+		if _, dup := loadedHandoffs[hk]; dup {
+			return fmt.Errorf("%w: duplicate consumed handoff %s:%s", ErrStoreInvalid, ch.HandoffKind, ch.HandoffID)
+		}
+		loadedHandoffs[hk] = ch
+	}
 	s.cases = loadedCases
 	s.savedViews = loadedViews
+	s.savedViewVersions = loadedViewVersions
 	s.hypotheses = loadedHyps
 	s.entities = loadedEnts
 	s.objectLinks = loadedLinks
@@ -1131,6 +1237,7 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 	s.evidence = loadedEvs
 	s.findings = loadedFinds
 	s.notifications = loadedNotifs
+	s.consumedHandoffs = loadedHandoffs
 	return nil
 }
 
@@ -1160,17 +1267,19 @@ func (s *InvestigateCaseStore) persistLocked() error {
 		return nil
 	}
 	snap := investigateStoreSnapshot{
-		SchemaVersion: 1,
-		Cases:         make([]CaseRecord, 0, len(s.cases)),
-		SavedViews:    make([]SavedViewRecord, 0, len(s.savedViews)),
-		Hypotheses:    make([]HypothesisRecord, 0, len(s.hypotheses)),
-		Entities:      make([]EntityRefRecord, 0, len(s.entities)),
-		ObjectLinks:   make([]ObjectLinkRecord, 0, len(s.objectLinks)),
-		MergeProps:    make([]EntityMergeProposal, 0, len(s.mergeProps)),
-		Artifacts:     make([]ArtifactRecord, 0, len(s.artifacts)),
-		Evidence:      make([]EvidenceRecord, 0, len(s.evidence)),
-		Findings:      make([]FindingRecord, 0, len(s.findings)),
-		Notifications: append([]FindingNotification(nil), s.notifications...),
+		SchemaVersion:     1,
+		Cases:             make([]CaseRecord, 0, len(s.cases)),
+		SavedViews:        make([]SavedViewRecord, 0, len(s.savedViews)),
+		SavedViewVersions: make([]SavedViewRecord, 0, len(s.savedViewVersions)),
+		Hypotheses:        make([]HypothesisRecord, 0, len(s.hypotheses)),
+		Entities:          make([]EntityRefRecord, 0, len(s.entities)),
+		ObjectLinks:       make([]ObjectLinkRecord, 0, len(s.objectLinks)),
+		MergeProps:        make([]EntityMergeProposal, 0, len(s.mergeProps)),
+		Artifacts:         make([]ArtifactRecord, 0, len(s.artifacts)),
+		Evidence:          make([]EvidenceRecord, 0, len(s.evidence)),
+		Findings:          make([]FindingRecord, 0, len(s.findings)),
+		Notifications:     append([]FindingNotification(nil), s.notifications...),
+		ConsumedHandoffs:  make([]ConsumedHandoffRecord, 0, len(s.consumedHandoffs)),
 	}
 	for _, v := range s.cases {
 		snap.Cases = append(snap.Cases, cloneCaseRecord(v))
@@ -1180,6 +1289,24 @@ func (s *InvestigateCaseStore) persistLocked() error {
 		snap.SavedViews = append(snap.SavedViews, cloneSavedViewRecord(v))
 	}
 	sort.Slice(snap.SavedViews, func(i, j int) bool { return snap.SavedViews[i].ViewID < snap.SavedViews[j].ViewID })
+	for _, vv := range s.savedViewVersions {
+		snap.SavedViewVersions = append(snap.SavedViewVersions, cloneSavedViewRecord(vv))
+	}
+	sort.Slice(snap.SavedViewVersions, func(i, j int) bool {
+		if snap.SavedViewVersions[i].ViewID != snap.SavedViewVersions[j].ViewID {
+			return snap.SavedViewVersions[i].ViewID < snap.SavedViewVersions[j].ViewID
+		}
+		return snap.SavedViewVersions[i].Version < snap.SavedViewVersions[j].Version
+	})
+	for _, ch := range s.consumedHandoffs {
+		snap.ConsumedHandoffs = append(snap.ConsumedHandoffs, ch)
+	}
+	sort.Slice(snap.ConsumedHandoffs, func(i, j int) bool {
+		if snap.ConsumedHandoffs[i].HandoffKind != snap.ConsumedHandoffs[j].HandoffKind {
+			return snap.ConsumedHandoffs[i].HandoffKind < snap.ConsumedHandoffs[j].HandoffKind
+		}
+		return snap.ConsumedHandoffs[i].HandoffID < snap.ConsumedHandoffs[j].HandoffID
+	})
 	for _, v := range s.hypotheses {
 		snap.Hypotheses = append(snap.Hypotheses, cloneHypothesisRecord(v))
 	}

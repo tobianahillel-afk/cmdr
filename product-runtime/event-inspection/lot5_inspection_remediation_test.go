@@ -10,12 +10,12 @@ import (
 )
 
 // TestLot5_EventInspectionRedactionShadowingAndDurableHandoffStore validates:
-// 1. Defense-in-depth RedactedFields scrubbing in ProjectStrict (SourceFields, NormalizedFields,
-//    MissingFields, Enrichments, RawDerivedSensitive, RawPayload, RenderedPayload, StateRestricted).
-// 2. lookupProjectedField checks RawDerivedSensitive FIRST so SourceFields cannot shadow sensitive fields.
-// 3. PivotReturnContext.SourceRef & FieldCopyRecord.SourceRef composite identity (INV-S05).
-// 4. Durable FileInspectionHandoffStore for CaseEventLinkDraft, ArtifactProposalDraft, and
-//    EvidenceCandidateDraft with digest verification, restart reload, duplicate/tamper/corrupt/oversized handling.
+//  1. Defense-in-depth RedactedFields scrubbing in ProjectStrict (SourceFields, NormalizedFields,
+//     MissingFields, Enrichments, RawDerivedSensitive, RawPayload, RenderedPayload, StateRestricted).
+//  2. lookupProjectedField checks RawDerivedSensitive FIRST so SourceFields cannot shadow sensitive fields.
+//  3. PivotReturnContext.SourceRef & FieldCopyRecord.SourceRef composite identity (INV-S05).
+//  4. Durable FileInspectionHandoffStore for CaseEventLinkDraft, ArtifactProposalDraft, and
+//     EvidenceCandidateDraft with digest verification, restart reload, duplicate/tamper/corrupt/oversized handling.
 func TestLot5_EventInspectionRedactionShadowingAndDurableHandoffStore(t *testing.T) {
 	ctx := context.Background()
 	canceledCtx, cancel := context.WithCancel(ctx)
@@ -26,16 +26,16 @@ func TestLot5_EventInspectionRedactionShadowingAndDurableHandoffStore(t *testing
 	redactedRes := ProjectStrict(Input{
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: []string{PermissionTelemetryRead},
+		Permissions:       []string{PermissionTelemetryRead},
 		RawAccessDecision: AccessAllow, RenderedAccessDecision: AccessAllow,
 		RedactedFields: map[string]bool{"secret_col": true},
 		CorrelationID:  "corr-red-1",
 		Event: Event{
 			Ref: "ev-red-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod",
 			OccurredAt: "2026-12-21T10:55:00Z", IngestedAt: "2026-12-21T10:55:02Z",
-			State: StateAvailable,
-			Source: SourceMetadata{SourceRef: "src-edr", DataSourceRef: "ds-edr"},
-			Parser: ParserMetadata{ParserRef: "p-edr", Version: "1.0", Status: "ok"},
+			State:               StateAvailable,
+			Source:              SourceMetadata{SourceRef: "src-edr", DataSourceRef: "ds-edr"},
+			Parser:              ParserMetadata{ParserRef: "p-edr", Version: "1.0", Status: "ok"},
 			SourceFields:        map[string]string{"host": "wkst-01", "SECRET_COL": "top-secret"},
 			NormalizedFields:    map[string]string{"event.action": "login", "secret_col": "top-secret"},
 			MissingFields:       []string{"secret_col", "visible_missing"},
@@ -75,14 +75,14 @@ func TestLot5_EventInspectionRedactionShadowingAndDurableHandoffStore(t *testing
 	shadowProj := ProjectStrict(Input{
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: []string{PermissionTelemetryRead},
+		Permissions:       []string{PermissionTelemetryRead},
 		RawAccessDecision: AccessAllow, RenderedAccessDecision: AccessAllow,
 		CorrelationID: "corr-shadow",
 		Event: Event{
 			Ref: "ev-shadow", TenantRef: "tenant-a", EnvironmentRef: "env-prod",
 			OccurredAt: "2026-12-21T10:55:00Z", IngestedAt: "2026-12-21T10:55:02Z",
-			State: StateAvailable,
-			Source: SourceMetadata{SourceRef: "src-edr", DataSourceRef: "ds-edr"},
+			State:               StateAvailable,
+			Source:              SourceMetadata{SourceRef: "src-edr", DataSourceRef: "ds-edr"},
 			SourceFields:        map[string]string{"shared_cmd": "harmless-copy", "host": "wkst-01"},
 			RawDerivedSensitive: map[string]string{"shared_cmd": "raw-sensitive-value"},
 		},
@@ -270,5 +270,64 @@ func TestLot5_EventInspectionRedactionShadowingAndDurableHandoffStore(t *testing
 	}
 	if filterRedactedMap(nil, map[string]bool{"a": true}) != nil {
 		t.Fatal("nil map filterRedactedMap should return nil")
+	}
+	// Coverage top-up: nil/cancelled/missing/duplicate branches across all 3 InspectionHandoffStore draft kinds.
+	var nilIS *InMemoryInspectionHandoffStore
+	if err := nilIS.SaveCaseLinkDraft(ctx, CaseEventLinkDraft{}); err == nil {
+		t.Fatal("nil SaveCaseLinkDraft must fail")
+	}
+	if _, err := nilIS.GetCaseLinkDraft(ctx, "tenant-a", "x"); err == nil {
+		t.Fatal("nil GetCaseLinkDraft must fail")
+	}
+	if err := nilIS.SaveArtifactProposalDraft(ctx, ArtifactProposalDraft{}); err == nil {
+		t.Fatal("nil SaveArtifactProposalDraft must fail")
+	}
+	if _, err := nilIS.GetArtifactProposalDraft(ctx, "tenant-a", "x"); err == nil {
+		t.Fatal("nil GetArtifactProposalDraft must fail")
+	}
+	if err := nilIS.SaveEvidenceCandidateDraft(ctx, EvidenceCandidateDraft{}); err == nil {
+		t.Fatal("nil SaveEvidenceCandidateDraft must fail")
+	}
+	if _, err := nilIS.GetEvidenceCandidateDraft(ctx, "tenant-a", "x"); err == nil {
+		t.Fatal("nil GetEvidenceCandidateDraft must fail")
+	}
+	memIS := NewInMemoryInspectionHandoffStore()
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if err := memIS.SaveCaseLinkDraft(cctx, CaseEventLinkDraft{}); err == nil {
+		t.Fatal("cancelled SaveCaseLinkDraft must fail")
+	}
+	if _, err := memIS.GetCaseLinkDraft(cctx, "tenant-a", "x"); err == nil {
+		t.Fatal("cancelled GetCaseLinkDraft must fail")
+	}
+	if _, err := memIS.GetCaseLinkDraft(ctx, "tenant-a", "missing"); err == nil {
+		t.Fatal("missing GetCaseLinkDraft must fail")
+	}
+	if err := memIS.SaveArtifactProposalDraft(cctx, ArtifactProposalDraft{}); err == nil {
+		t.Fatal("cancelled SaveArtifactProposalDraft must fail")
+	}
+	if _, err := memIS.GetArtifactProposalDraft(cctx, "tenant-a", "x"); err == nil {
+		t.Fatal("cancelled GetArtifactProposalDraft must fail")
+	}
+	if _, err := memIS.GetArtifactProposalDraft(ctx, "tenant-a", "missing"); err == nil {
+		t.Fatal("missing GetArtifactProposalDraft must fail")
+	}
+	if err := memIS.SaveEvidenceCandidateDraft(cctx, EvidenceCandidateDraft{}); err == nil {
+		t.Fatal("cancelled SaveEvidenceCandidateDraft must fail")
+	}
+	if _, err := memIS.GetEvidenceCandidateDraft(cctx, "tenant-a", "x"); err == nil {
+		t.Fatal("cancelled GetEvidenceCandidateDraft must fail")
+	}
+	if _, err := memIS.GetEvidenceCandidateDraft(ctx, "tenant-a", "missing"); err == nil {
+		t.Fatal("missing GetEvidenceCandidateDraft must fail")
+	}
+	if err := memIS.SaveCaseLinkDraft(ctx, CaseEventLinkDraft{}); err == nil {
+		t.Fatal("invalid SaveCaseLinkDraft must fail")
+	}
+	if err := memIS.SaveArtifactProposalDraft(ctx, ArtifactProposalDraft{}); err == nil {
+		t.Fatal("invalid SaveArtifactProposalDraft must fail")
+	}
+	if err := memIS.SaveEvidenceCandidateDraft(ctx, EvidenceCandidateDraft{}); err == nil {
+		t.Fatal("invalid SaveEvidenceCandidateDraft must fail")
 	}
 }

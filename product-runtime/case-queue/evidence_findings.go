@@ -14,9 +14,10 @@ import (
 // -------------------------------------------------------------------------
 
 type ArtifactService struct {
-	store  *InvestigateCaseStore
-	policy Class2PolicyPort
-	now    func() time.Time
+	store           *InvestigateCaseStore
+	policy          Class2PolicyPort
+	handoffVerifier CaseHandoffVerifierPort
+	now             func() time.Time
 }
 
 func NewArtifactService(store *InvestigateCaseStore, policy Class2PolicyPort) (*ArtifactService, error) {
@@ -24,6 +25,14 @@ func NewArtifactService(store *InvestigateCaseStore, policy Class2PolicyPort) (*
 		return nil, ErrStoreInvalid
 	}
 	return &ArtifactService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+// WithHandoffVerifier attaches the mandatory canonical verifier required by AcceptArtifactProposal (INV-C03).
+func (s *ArtifactService) WithHandoffVerifier(v CaseHandoffVerifierPort) *ArtifactService {
+	if s != nil {
+		s.handoffVerifier = v
+	}
+	return s
 }
 
 type RegisterArtifactRequest struct {
@@ -65,9 +74,10 @@ func (s *ArtifactService) RegisterArtifact(ctx context.Context, caller CallerCon
 	}, "artifact.register", "")
 }
 
-// AcceptArtifactProposal materializes an Artifact from a CAP-INV-004 ArtifactProposalDraft without mutating the source Event.
+// AcceptArtifactProposal materializes an Artifact from a canonically verified CAP-INV-004
+// ArtifactProposalDraft without mutating the source Event, with durable replay protection (INV-C03).
 func (s *ArtifactService) AcceptArtifactProposal(ctx context.Context, caller CallerContext, draft *inspection.ArtifactProposalDraft, artifactType, acquisitionMethod string) (ArtifactRecord, error) {
-	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
+	if draft == nil || !validStrictID(draft.DraftID) || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
 		!validStrictID(draft.CaseRef) || !validStrictID(draft.EventRef) || !validStrictID(draft.SourceRef) ||
 		draft.ArtifactAutoCreated || draft.EventMutated || !draft.Open014ReferenceOnly ||
 		!validStrictID(artifactType) || !validFreeText(acquisitionMethod, 500) || !validOptionalText(draft.Rationale, 500) {
@@ -76,7 +86,19 @@ func (s *ArtifactService) AcceptArtifactProposal(ctx context.Context, caller Cal
 	if err := authorizeMutation(ctx, s.policy, caller, PermArtifactManage, "CAP-INV-105", "artifact.accept-proposal", draft.CaseRef); err != nil {
 		return ArtifactRecord{}, err
 	}
-	return s.createArtifact(ctx, caller, ArtifactRecord{
+	if isNilInterface(s.handoffVerifier) {
+		return ArtifactRecord{}, ErrUnauthorized
+	}
+	verified, vErr := s.handoffVerifier.VerifyArtifactProposal(ctx, caller, draft)
+	if vErr != nil || verified == nil {
+		if vErr != nil {
+			return ArtifactRecord{}, vErr
+		}
+		return ArtifactRecord{}, ErrUnauthorized
+	}
+	draft = verified
+	hk := consumedHandoffKey{tenant: caller.TenantRef, kind: "artifact-proposal", handoffID: draft.DraftID}
+	return s.createArtifactWithHandoff(ctx, caller, ArtifactRecord{
 		CaseID:            draft.CaseRef,
 		ArtifactType:      artifactType,
 		Origin:            "event:" + draft.SourceRef + "@" + draft.EventRef,
@@ -86,7 +108,7 @@ func (s *ArtifactService) AcceptArtifactProposal(ctx context.Context, caller Cal
 		State:             ArtifactAvailable,
 		IsEvidence:        false,
 		IsAttachment:      false,
-	}, "artifact.accept-proposal", draft.Rationale)
+	}, "artifact.accept-proposal", draft.Rationale, hk, draft.PayloadDigest)
 }
 
 // PromoteAttachmentToArtifact performs an explicit OPEN-014 Attachment -> Artifact promotion preserving Note/Comment provenance.
@@ -217,6 +239,9 @@ func (s *ArtifactService) MarkCandidateEvidence(ctx context.Context, caller Call
 	return cloneArtifactRecord(updated), nil
 }
 
+// RetireArtifact atomically retires an Artifact, invalidates all dependent artifact-backed Evidence
+// records to EvidenceUnavailable / QualInsufficient, and propagates mandatory re-review to all
+// dependent Findings (supporting AND contradicting) in one durable commit (INV-C04 / R-09).
 func (s *ArtifactService) RetireArtifact(ctx context.Context, caller CallerContext, artifactID, rationale string) (ArtifactRecord, error) {
 	if !validStrictID(artifactID) || !validFreeText(rationale, 500) {
 		return ArtifactRecord{}, ErrInvalidInput
@@ -251,15 +276,58 @@ func (s *ArtifactService) RetireArtifact(ctx context.Context, caller CallerConte
 		TargetKind: "artifact", TargetID: artifactID, Rationale: strings.TrimSpace(rationale),
 		CorrelationID: caller.CorrelationID,
 	})
+	// INV-C04 / R-09: Cascade artifact retirement to all dependent Evidence and dependent Findings atomically!
+	rollbackEvidence := make(map[scopedKey]EvidenceRecord)
+	rollbackFindings := make(map[scopedKey]FindingRecord)
+	origNotifLen := len(s.store.notifications)
+	for ek, ev := range s.store.evidence {
+		if ek.tenant != caller.TenantRef || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID {
+			continue
+		}
+		if ev.SourceKind != "artifact" || ev.SourceID != artifactID ||
+			ev.State == EvidenceWithdrawn || ev.State == EvidenceSuperseded {
+			continue
+		}
+		rollbackEvidence[ek] = cloneEvidenceRecord(ev)
+		evUpd := cloneEvidenceRecord(ev)
+		evUpd.State = EvidenceUnavailable
+		evUpd.QualificationState = QualInsufficient
+		evUpd.Revision++
+		evUpd.UpdatedAt = now
+		evUpd.AuditTrail = append(evUpd.AuditTrail, AuditEntry{
+			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "evidence.backing-artifact-retired:" + artifactID, Capability: "CAP-INV-107",
+			TargetKind: "evidence", TargetID: ev.EvidenceID, Rationale: strings.TrimSpace(rationale),
+			CorrelationID: caller.CorrelationID,
+		})
+		s.store.evidence[ek] = evUpd
+		_, fRollbacks := invalidateFindingsForEvidenceLocked(s.store, caller, ev.EvidenceID, "backing-artifact-retired:"+artifactID, now)
+		for fk, fv := range fRollbacks {
+			if _, alreadySaved := rollbackFindings[fk]; !alreadySaved {
+				rollbackFindings[fk] = fv
+			}
+		}
+	}
 	s.store.artifacts[k] = cloneArtifactRecord(updated)
 	if err := s.store.persistLocked(); err != nil {
 		s.store.artifacts[k] = orig
+		for ek, evOrig := range rollbackEvidence {
+			s.store.evidence[ek] = evOrig
+		}
+		for fk, fOrig := range rollbackFindings {
+			s.store.findings[fk] = fOrig
+		}
+		s.store.notifications = s.store.notifications[:origNotifLen]
 		return ArtifactRecord{}, err
 	}
 	return cloneArtifactRecord(updated), nil
 }
 
 func (s *ArtifactService) createArtifact(ctx context.Context, caller CallerContext, rec ArtifactRecord, action, rationale string) (ArtifactRecord, error) {
+	return s.createArtifactWithHandoff(ctx, caller, rec, action, rationale, consumedHandoffKey{}, "")
+}
+
+func (s *ArtifactService) createArtifactWithHandoff(ctx context.Context, caller CallerContext, rec ArtifactRecord, action, rationale string, hk consumedHandoffKey, digest string) (ArtifactRecord, error) {
 	now := s.now()
 	id := newOpaqueID("art")
 	unlock, err := s.store.lockAndReload(ctx)
@@ -267,6 +335,11 @@ func (s *ArtifactService) createArtifact(ctx context.Context, caller CallerConte
 		return ArtifactRecord{}, err
 	}
 	defer unlock()
+	if hk.handoffID != "" {
+		if _, replayed := s.store.consumedHandoffs[hk]; replayed {
+			return ArtifactRecord{}, ErrConflict
+		}
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, rec.CaseID); err != nil {
 		return ArtifactRecord{}, err
 	}
@@ -284,8 +357,24 @@ func (s *ArtifactService) createArtifact(ctx context.Context, caller CallerConte
 	}}
 	k := scopedKey{caller.TenantRef, id}
 	s.store.artifacts[k] = cloneArtifactRecord(rec)
+	if hk.handoffID != "" {
+		s.store.consumedHandoffs[hk] = ConsumedHandoffRecord{
+			HandoffKind:    hk.kind,
+			HandoffID:      hk.handoffID,
+			TenantRef:      caller.TenantRef,
+			EnvironmentRef: caller.EnvironmentRef,
+			TargetCaseID:   rec.CaseID,
+			ResultObjectID: id,
+			PayloadDigest:  digest,
+			ConsumedBy:     caller.ActorRef,
+			ConsumedAt:     now,
+		}
+	}
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.artifacts, k)
+		if hk.handoffID != "" {
+			delete(s.store.consumedHandoffs, hk)
+		}
 		return ArtifactRecord{}, err
 	}
 	return cloneArtifactRecord(rec), nil
@@ -325,10 +414,11 @@ func verifyNonArtifactSource(ctx context.Context, resolver EvidenceSourceResolve
 }
 
 type EvidenceService struct {
-	store          *InvestigateCaseStore
-	policy         Class2PolicyPort
-	sourceResolver EvidenceSourceResolverPort
-	now            func() time.Time
+	store           *InvestigateCaseStore
+	policy          Class2PolicyPort
+	sourceResolver  EvidenceSourceResolverPort
+	handoffVerifier CaseHandoffVerifierPort
+	now             func() time.Time
 }
 
 func NewEvidenceService(store *InvestigateCaseStore, policy Class2PolicyPort) (*EvidenceService, error) {
@@ -346,6 +436,14 @@ func (s *EvidenceService) WithSourceResolver(resolver EvidenceSourceResolverPort
 	return s
 }
 
+// WithHandoffVerifier attaches the mandatory canonical verifier required by AcceptEvidenceCandidate (INV-C03).
+func (s *EvidenceService) WithHandoffVerifier(v CaseHandoffVerifierPort) *EvidenceService {
+	if s != nil {
+		s.handoffVerifier = v
+	}
+	return s
+}
+
 type CreateEvidenceRequest struct {
 	CaseID            string
 	SourceKind        string // "artifact", "telemetry-event", "result", "document"
@@ -356,6 +454,10 @@ type CreateEvidenceRequest struct {
 }
 
 func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerContext, req CreateEvidenceRequest) (EvidenceRecord, error) {
+	return s.createEvidenceWithHandoff(ctx, caller, req, consumedHandoffKey{}, "")
+}
+
+func (s *EvidenceService) createEvidenceWithHandoff(ctx context.Context, caller CallerContext, req CreateEvidenceRequest, hk consumedHandoffKey, digest string) (EvidenceRecord, error) {
 	if !validStrictID(req.CaseID) || !validStrictID(req.SourceID) ||
 		!validFreeText(req.Origin, 500) || !validFreeText(req.AcquisitionMethod, 500) ||
 		!validFreeText(req.QualificationNote, 1000) || !validEvidenceSourceKind(req.SourceKind) {
@@ -388,6 +490,11 @@ func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerConte
 		return EvidenceRecord{}, err
 	}
 	defer unlock()
+	if hk.handoffID != "" {
+		if _, replayed := s.store.consumedHandoffs[hk]; replayed {
+			return EvidenceRecord{}, ErrConflict
+		}
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return EvidenceRecord{}, err
 	}
@@ -426,28 +533,57 @@ func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerConte
 	}
 	k := scopedKey{caller.TenantRef, id}
 	s.store.evidence[k] = cloneEvidenceRecord(rec)
+	if hk.handoffID != "" {
+		s.store.consumedHandoffs[hk] = ConsumedHandoffRecord{
+			HandoffKind:    hk.kind,
+			HandoffID:      hk.handoffID,
+			TenantRef:      caller.TenantRef,
+			EnvironmentRef: caller.EnvironmentRef,
+			TargetCaseID:   req.CaseID,
+			ResultObjectID: id,
+			PayloadDigest:  digest,
+			ConsumedBy:     caller.ActorRef,
+			ConsumedAt:     now,
+		}
+	}
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.evidence, k)
+		if hk.handoffID != "" {
+			delete(s.store.consumedHandoffs, hk)
+		}
 		return EvidenceRecord{}, err
 	}
 	return cloneEvidenceRecord(rec), nil
 }
 
-// AcceptEvidenceCandidate creates a draft unreviewed Evidence record from a CAP-INV-004 EvidenceCandidateDraft.
+// AcceptEvidenceCandidate creates a draft unreviewed Evidence record from a canonically verified
+// CAP-INV-004 EvidenceCandidateDraft with durable replay protection (INV-C03).
 func (s *EvidenceService) AcceptEvidenceCandidate(ctx context.Context, caller CallerContext, draft *inspection.EvidenceCandidateDraft, acquisitionMethod string) (EvidenceRecord, error) {
-	if draft == nil || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
+	if draft == nil || !validStrictID(draft.DraftID) || draft.TenantRef != caller.TenantRef || draft.EnvironmentRef != caller.EnvironmentRef ||
 		!validStrictID(draft.SourceRef) || !validStrictID(draft.EventRef) ||
 		draft.Qualified || draft.AutoPromotedToEvidence || !draft.RequiresCAPINV107 || draft.EventMutated {
 		return EvidenceRecord{}, ErrInvalidInput
 	}
-	return s.CreateEvidence(ctx, caller, CreateEvidenceRequest{
+	if isNilInterface(s.handoffVerifier) {
+		return EvidenceRecord{}, ErrUnauthorized
+	}
+	verified, vErr := s.handoffVerifier.VerifyEvidenceCandidate(ctx, caller, draft)
+	if vErr != nil || verified == nil {
+		if vErr != nil {
+			return EvidenceRecord{}, vErr
+		}
+		return EvidenceRecord{}, ErrUnauthorized
+	}
+	draft = verified
+	hk := consumedHandoffKey{tenant: caller.TenantRef, kind: "evidence-candidate", handoffID: draft.DraftID}
+	return s.createEvidenceWithHandoff(ctx, caller, CreateEvidenceRequest{
 		CaseID:            draft.CaseRef,
 		SourceKind:        "telemetry-event",
 		SourceID:          draft.EventRef,
 		Origin:            "event:" + draft.SourceRef + "@" + draft.EventRef,
 		AcquisitionMethod: acquisitionMethod,
 		QualificationNote: draft.Rationale,
-	})
+	}, hk, draft.PayloadDigest)
 }
 
 type CollectionRequestDraft struct {
@@ -712,42 +848,60 @@ func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerCon
 }
 
 func (s *EvidenceService) notifyAffectedFindingsLocked(caller CallerContext, evidenceID, reason string, now time.Time) (int, map[scopedKey]FindingRecord) {
+	return invalidateFindingsForEvidenceLocked(s.store, caller, evidenceID, reason, now)
+}
+
+// invalidateFindingsForEvidenceLocked propagates material Evidence changes (retirement, withdrawal,
+// contest, downgrade) to ALL dependent Findings referencing evidenceID as EITHER supporting OR
+// contradicting evidence, transitioning FindingConfirmed -> FindingUnderReview + NeedsReReview=true (INV-C04 / R-09).
+func invalidateFindingsForEvidenceLocked(store *InvestigateCaseStore, caller CallerContext, evidenceID, reason string, now time.Time) (int, map[scopedKey]FindingRecord) {
 	rollback := make(map[scopedKey]FindingRecord)
 	count := 0
-	for fk, f := range s.store.findings {
+	for fk, f := range store.findings {
 		if fk.tenant != caller.TenantRef || f.EnvironmentRef != caller.EnvironmentRef ||
 			f.State == FindingWithdrawn || f.State == FindingSuperseded {
 			continue
 		}
-		affected := false
+		role := ""
 		for _, sid := range f.SupportingEvidenceIDs {
 			if sid == evidenceID {
-				affected = true
+				role = "supporting"
 				break
 			}
 		}
-		if !affected {
+		if role == "" {
+			for _, cid := range f.ContradictingIDs {
+				if cid == evidenceID {
+					role = "contradicting"
+					break
+				}
+			}
+		}
+		if role == "" {
 			continue
 		}
 		rollback[fk] = cloneFindingRecord(f)
 		updated := cloneFindingRecord(f)
 		updated.NeedsReReview = true
+		if updated.State == FindingConfirmed {
+			updated.State = FindingUnderReview
+		}
 		updated.Revision++
 		updated.UpdatedAt = now
 		updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
 			AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
-			Action: "finding.needs-re-review:" + reason, Capability: "CAP-INV-108",
-			TargetKind: "finding", TargetID: f.FindingID, Rationale: "evidence " + evidenceID + " " + reason,
+			Action: "finding.needs-re-review:" + role + ":" + reason, Capability: "CAP-INV-108",
+			TargetKind: "finding", TargetID: f.FindingID, Rationale: role + " evidence " + evidenceID + " " + reason,
 			CorrelationID: caller.CorrelationID,
 		})
-		s.store.findings[fk] = updated
-		s.store.notifications = append(s.store.notifications, FindingNotification{
+		store.findings[fk] = updated
+		store.notifications = append(store.notifications, FindingNotification{
 			NotificationID: newOpaqueID("fntf"),
 			TenantRef:      caller.TenantRef,
 			EnvironmentRef: caller.EnvironmentRef,
 			FindingID:      f.FindingID,
 			EvidenceID:     evidenceID,
-			Reason:         reason,
+			Reason:         role + ":" + reason,
 			CreatedAt:      now,
 		})
 		count++
@@ -1194,27 +1348,95 @@ type ActionRequestInputDraft struct {
 }
 
 // PrepareActionRequestInput prepares a Govern Action Request input draft from a confirmed Finding
-// without ever creating a Decision or Result inside Investigate.
+// ONLY after re-verifying live permissions, open Case state, Finding confirmation, backing Artifacts,
+// and live non-artifact supporting Evidence availability under revision lock (INV-C04 / R-09).
 func (s *FindingService) PrepareActionRequestInput(ctx context.Context, caller CallerContext, findingID, proposedAction, rationale string) (ActionRequestInputDraft, error) {
 	if !validStrictID(findingID) || !validFreeText(proposedAction, 200) || !validFreeText(rationale, 500) {
 		return ActionRequestInputDraft{}, ErrInvalidInput
 	}
-	if !hasPermission(caller.Permissions, PermFindingRead) {
+	if !hasPermission(caller.Permissions, PermFindingRead) ||
+		!hasPermission(caller.Permissions, PermCaseRead) ||
+		!hasPermission(caller.Permissions, PermEvidenceRead) {
 		return ActionRequestInputDraft{}, ErrUnauthorized
 	}
 	if err := authorizeMutation(ctx, s.policy, caller, PermActionRequestCreate, "CAP-INV-109", "finding.prepare-action-request", findingID); err != nil {
 		return ActionRequestInputDraft{}, err
 	}
-	f, ok := s.store.GetFinding(caller.TenantRef, findingID)
+	snap, ok := s.store.GetFinding(caller.TenantRef, findingID)
+	if !ok || snap.EnvironmentRef != caller.EnvironmentRef {
+		return ActionRequestInputDraft{}, ErrNotFound
+	}
+	if snap.State != FindingConfirmed || snap.NeedsReReview {
+		return ActionRequestInputDraft{}, fmt.Errorf("%w: action request requires confirmed finding not needing re-review", ErrForbiddenInvariant)
+	}
+	// Re-verify non-artifact supporting Evidence live outside the store lock (INV-C04).
+	nonArtifactRevs := make(map[string]uint64)
+	for _, evID := range snap.SupportingEvidenceIDs {
+		evSnap, exists := s.store.GetEvidence(caller.TenantRef, evID)
+		if !exists || evSnap.EnvironmentRef != caller.EnvironmentRef || evSnap.CaseID != snap.CaseID {
+			return ActionRequestInputDraft{}, ErrForbiddenInvariant
+		}
+		if evSnap.SourceKind == "artifact" {
+			if !hasPermission(caller.Permissions, PermArtifactRead) {
+				return ActionRequestInputDraft{}, ErrUnauthorized
+			}
+			continue
+		}
+		if evSnap.State == EvidenceQualified &&
+			(evSnap.QualificationState == QualQualified || evSnap.QualificationState == QualReviewComplete) {
+			available, err := verifyNonArtifactSource(ctx, s.sourceResolver, caller, evSnap.CaseID, evSnap.SourceKind, evSnap.SourceID, evSnap.Origin)
+			if err != nil {
+				return ActionRequestInputDraft{}, err
+			}
+			if !available {
+				return ActionRequestInputDraft{}, fmt.Errorf("%w: supporting evidence %s source is unavailable", ErrForbiddenInvariant, evID)
+			}
+			nonArtifactRevs[evID] = evSnap.Revision
+		}
+	}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return ActionRequestInputDraft{}, err
+	}
+	defer unlock()
+	f, ok := s.store.findings[scopedKey{caller.TenantRef, findingID}]
 	if !ok || f.EnvironmentRef != caller.EnvironmentRef {
 		return ActionRequestInputDraft{}, ErrNotFound
 	}
-	c, ok := s.store.GetCase(caller.TenantRef, f.CaseID)
+	if f.Revision != snap.Revision {
+		return ActionRequestInputDraft{}, ErrConflict
+	}
+	c, ok := s.store.cases[scopedKey{caller.TenantRef, f.CaseID}]
 	if !ok || c.EnvironmentRef != caller.EnvironmentRef || c.State == CaseClosed {
 		return ActionRequestInputDraft{}, ErrForbiddenInvariant
 	}
 	if f.State != FindingConfirmed || f.NeedsReReview {
 		return ActionRequestInputDraft{}, fmt.Errorf("%w: action request requires confirmed finding not needing re-review", ErrForbiddenInvariant)
+	}
+	qualifiedSupport := 0
+	for _, evID := range f.SupportingEvidenceIDs {
+		ev, exists := s.store.evidence[scopedKey{caller.TenantRef, evID}]
+		if !exists || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != f.CaseID {
+			return ActionRequestInputDraft{}, ErrForbiddenInvariant
+		}
+		if ev.State == EvidenceWithdrawn || ev.State == EvidenceContested || ev.State == EvidenceUnavailable || ev.State == EvidenceSuperseded {
+			return ActionRequestInputDraft{}, fmt.Errorf("%w: supporting evidence %s is %s", ErrForbiddenInvariant, evID, ev.State)
+		}
+		if ev.State == EvidenceQualified && (ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
+			if ev.SourceKind == "artifact" {
+				art, aOK := s.store.artifacts[scopedKey{caller.TenantRef, ev.SourceID}]
+				if !aOK || art.EnvironmentRef != caller.EnvironmentRef || art.CaseID != f.CaseID ||
+					art.State == ArtifactMetadataPending || art.State == ArtifactRetired || art.State == ArtifactUnavailable || art.State == ArtifactSuperseded {
+					return ActionRequestInputDraft{}, fmt.Errorf("%w: supporting evidence %s artifact is unavailable", ErrForbiddenInvariant, evID)
+				}
+			} else if rev, verified := nonArtifactRevs[evID]; !verified || rev != ev.Revision {
+				return ActionRequestInputDraft{}, ErrConflict
+			}
+			qualifiedSupport++
+		}
+	}
+	if qualifiedSupport == 0 {
+		return ActionRequestInputDraft{}, fmt.Errorf("%w: confirmed finding no longer has live qualified supporting evidence", ErrForbiddenInvariant)
 	}
 	return ActionRequestInputDraft{
 		DraftID:         newOpaqueID("actreq"),

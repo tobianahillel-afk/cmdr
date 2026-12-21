@@ -42,6 +42,7 @@ func newAllowingQueueResolver() *stubQueueResolver {
 				HumanID: "CASE-100", Title: "Investigation " + caseID, Status: "triage",
 				Owner: "analyst-1", NextAction: "review", UpdatedAt: "2026-10-01T10:00:00Z",
 				Freshness: "available", ActivityState: "available",
+				LinkedIncidentIDs: []string{"inc-1"},
 			}, nil
 		},
 		incident: func(_ context.Context, tenantRef, _ string) (ResolvedIncident, error) {

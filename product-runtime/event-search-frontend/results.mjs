@@ -217,7 +217,20 @@ export function createResultRenderer(document, mount, options = {}) {
       return undefined;
     }
     if (isPlainObject(refOrSelector) && typeof refOrSelector.source === "string" && typeof refOrSelector.ref === "string") {
-      return resultIdentityKey(refOrSelector);
+      const exactKey = resultIdentityKey(refOrSelector);
+      if (nodes.has(exactKey)) {
+        return exactKey;
+      }
+      if (refOrSelector.tenantRef === undefined && refOrSelector.environmentRef === undefined) {
+        const matches = [];
+        for (const [key, entry] of nodes.entries()) {
+          if (entry.source === refOrSelector.source && entry.ref === refOrSelector.ref) {
+            matches.push(key);
+          }
+        }
+        return matches.length === 1 ? matches[0] : undefined;
+      }
+      return undefined;
     }
     if (typeof refOrSelector === "string") {
       if (nodes.has(refOrSelector)) {
