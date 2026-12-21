@@ -53,6 +53,7 @@
     "product-runtime/case-search-workbench/**",
     "tools/cmdr-dev/security_tests.go",
     "tools/cmdr-dev/security_tests_test.go",
+    "tests/e2e/harness/security_mock.go",
     "engineering/implementation/**",
     "engineering/testing/**",
     "engineering/state/**",
