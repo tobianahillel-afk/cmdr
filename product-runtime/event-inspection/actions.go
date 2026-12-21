@@ -122,6 +122,7 @@ type FieldCopyRequest struct {
 type FieldCopyRecord struct {
 	TenantRef      string
 	EnvironmentRef string
+	SourceRef      string
 	EventRef       string
 	CorrelationID  string
 	ActorRef       string
@@ -167,6 +168,7 @@ func PrepareFieldCopy(p *Projection, req FieldCopyRequest) FieldCopyResult {
 	res.Record = &FieldCopyRecord{
 		TenantRef:      p.TenantRef,
 		EnvironmentRef: p.EnvironmentRef,
+		SourceRef:      p.Source.SourceRef,
 		EventRef:       p.EventRef,
 		CorrelationID:  p.CorrelationID,
 		ActorRef:       req.ActorRef,
@@ -180,14 +182,16 @@ func PrepareFieldCopy(p *Projection, req FieldCopyRequest) FieldCopyResult {
 }
 
 func lookupProjectedField(p *Projection, field string) (value, origin, classification string, ok bool) {
+	// Check RawDerivedSensitive FIRST so sensitive raw-derived fields can never be shadowed by
+	// SourceFields or NormalizedFields to bypass raw-access checks.
+	if v, exists := p.RawDerivedSensitive[field]; exists {
+		return v, "raw-derived-sensitive", "raw-sensitive", true
+	}
 	if v, exists := p.SourceFields[field]; exists {
 		return v, "source", "source-field", true
 	}
 	if v, exists := p.NormalizedFields[field]; exists {
 		return v, "normalized", "normalized-field", true
-	}
-	if v, exists := p.RawDerivedSensitive[field]; exists {
-		return v, "raw-derived-sensitive", "raw-sensitive", true
 	}
 	for _, en := range p.Enrichments {
 		if v, exists := en.Values[field]; exists {
@@ -207,29 +211,37 @@ type ProposalContext struct {
 	Permissions   []string
 	JobID         string
 	RunID         string
+	QueryRef      string
 	QueryVersion  string
 	Rationale     string
 	CorrelationID string
+	Now           func() time.Time
+	TTL           time.Duration
+	HandoffStore  InspectionHandoffStore
 }
 
 type CaseEventLinkDraft struct {
-	DraftID        string
-	TenantRef      string
-	EnvironmentRef string
-	CaseRef        string
-	EventRef       string
-	SourceRef      string
-	DataSourceRef  string
-	JobID          string
-	RunID          string
-	QueryVersion   string
-	ActorRef       string
-	Rationale      string
-	CorrelationID  string
-	EventOwner     string
-	EventMutated   bool
-	AutoPromoted   bool
-	Open014RefOnly bool
+	DraftID        string    `json:"draft_id"`
+	TenantRef      string    `json:"tenant_ref"`
+	EnvironmentRef string    `json:"environment_ref"`
+	CaseRef        string    `json:"case_ref"`
+	EventRef       string    `json:"event_ref"`
+	SourceRef      string    `json:"source_ref"`
+	DataSourceRef  string    `json:"data_source_ref"`
+	JobID          string    `json:"job_id,omitempty"`
+	RunID          string    `json:"run_id,omitempty"`
+	QueryRef       string    `json:"query_ref,omitempty"`
+	QueryVersion   string    `json:"query_version,omitempty"`
+	ActorRef       string    `json:"actor_ref"`
+	Rationale      string    `json:"rationale"`
+	CorrelationID  string    `json:"correlation_id"`
+	PreparedAt     time.Time `json:"prepared_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	PayloadDigest  string    `json:"payload_digest"`
+	EventOwner     string    `json:"event_owner"`
+	EventMutated   bool      `json:"event_mutated"`
+	AutoPromoted   bool      `json:"auto_promoted"`
+	Open014RefOnly bool      `json:"open014_ref_only"`
 }
 
 type CaseLinkProposalResult struct {
@@ -240,19 +252,26 @@ type CaseLinkProposalResult struct {
 }
 
 type ArtifactProposalDraft struct {
-	DraftID              string
-	TenantRef            string
-	EnvironmentRef       string
-	CaseRef              string
-	EventRef             string
-	SourceRef            string
-	DataSourceRef        string
-	ActorRef             string
-	Rationale            string
-	CorrelationID        string
-	ArtifactAutoCreated  bool
-	EventMutated         bool
-	Open014ReferenceOnly bool
+	DraftID              string    `json:"draft_id"`
+	TenantRef            string    `json:"tenant_ref"`
+	EnvironmentRef       string    `json:"environment_ref"`
+	CaseRef              string    `json:"case_ref"`
+	EventRef             string    `json:"event_ref"`
+	SourceRef            string    `json:"source_ref"`
+	DataSourceRef        string    `json:"data_source_ref"`
+	JobID                string    `json:"job_id,omitempty"`
+	RunID                string    `json:"run_id,omitempty"`
+	QueryRef             string    `json:"query_ref,omitempty"`
+	QueryVersion         string    `json:"query_version,omitempty"`
+	ActorRef             string    `json:"actor_ref"`
+	Rationale            string    `json:"rationale"`
+	CorrelationID        string    `json:"correlation_id"`
+	PreparedAt           time.Time `json:"prepared_at"`
+	ExpiresAt            time.Time `json:"expires_at"`
+	PayloadDigest        string    `json:"payload_digest"`
+	ArtifactAutoCreated  bool      `json:"artifact_auto_created"`
+	EventMutated         bool      `json:"event_mutated"`
+	Open014ReferenceOnly bool      `json:"open014_reference_only"`
 }
 
 type ArtifactProposalResult struct {
@@ -263,21 +282,28 @@ type ArtifactProposalResult struct {
 }
 
 type EvidenceCandidateDraft struct {
-	DraftID                string
-	TenantRef              string
-	EnvironmentRef         string
-	CaseRef                string
-	EventRef               string
-	SourceRef              string
-	DataSourceRef          string
-	ActorRef               string
-	Rationale              string
-	CorrelationID          string
-	ProvenanceChecklist    []string
-	Qualified              bool
-	AutoPromotedToEvidence bool
-	RequiresCAPINV107      bool
-	EventMutated           bool
+	DraftID                string    `json:"draft_id"`
+	TenantRef              string    `json:"tenant_ref"`
+	EnvironmentRef         string    `json:"environment_ref"`
+	CaseRef                string    `json:"case_ref"`
+	EventRef               string    `json:"event_ref"`
+	SourceRef              string    `json:"source_ref"`
+	DataSourceRef          string    `json:"data_source_ref"`
+	JobID                  string    `json:"job_id,omitempty"`
+	RunID                  string    `json:"run_id,omitempty"`
+	QueryRef               string    `json:"query_ref,omitempty"`
+	QueryVersion           string    `json:"query_version,omitempty"`
+	ActorRef               string    `json:"actor_ref"`
+	Rationale              string    `json:"rationale"`
+	CorrelationID          string    `json:"correlation_id"`
+	PreparedAt             time.Time `json:"prepared_at"`
+	ExpiresAt              time.Time `json:"expires_at"`
+	PayloadDigest          string    `json:"payload_digest"`
+	ProvenanceChecklist    []string  `json:"provenance_checklist"`
+	Qualified              bool      `json:"qualified"`
+	AutoPromotedToEvidence bool      `json:"auto_promoted_to_evidence"`
+	RequiresCAPINV107      bool      `json:"requires_cap_inv_107"`
+	EventMutated           bool      `json:"event_mutated"`
 }
 
 type EvidenceCandidateResult struct {
@@ -287,33 +313,57 @@ type EvidenceCandidateResult struct {
 	Draft         *EvidenceCandidateDraft
 }
 
+func resolveProposalTimestamps(req ProposalContext) (time.Time, time.Time) {
+	nowFn := req.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	now := nowFn().UTC()
+	ttl := req.TTL
+	if ttl <= 0 || ttl > 24*time.Hour {
+		ttl = 30 * time.Minute
+	}
+	return now, now.Add(ttl)
+}
+
 // PrepareCaseLink builds an OPEN-013-gated immutable Event->Case reference draft (OPEN-014: Event remains Shared).
 func PrepareCaseLink(ctx context.Context, p *Projection, req ProposalContext, policy Class2PolicyPort) CaseLinkProposalResult {
 	if code := validateProposalPreconditions(ctx, p, req, PermissionCaseManage, "event-inspection.case-link", policy); code != ErrorNone {
 		return CaseLinkProposalResult{AuditRequired: true, ErrorCode: code}
 	}
+	preparedAt, expiresAt := resolveProposalTimestamps(req)
+	draft := &CaseEventLinkDraft{
+		DraftID:        newInspectionDraftID("evlink"),
+		TenantRef:      p.TenantRef,
+		EnvironmentRef: p.EnvironmentRef,
+		CaseRef:        req.CaseRef,
+		EventRef:       p.EventRef,
+		SourceRef:      p.Source.SourceRef,
+		DataSourceRef:  p.Source.DataSourceRef,
+		JobID:          req.JobID,
+		RunID:          req.RunID,
+		QueryRef:       req.QueryRef,
+		QueryVersion:   req.QueryVersion,
+		ActorRef:       req.ActorRef,
+		Rationale:      req.Rationale,
+		CorrelationID:  resolveProposalCorr(p, req),
+		PreparedAt:     preparedAt,
+		ExpiresAt:      expiresAt,
+		EventOwner:     "Shared",
+		EventMutated:   false,
+		AutoPromoted:   false,
+		Open014RefOnly: true,
+	}
+	draft.PayloadDigest = ComputeCaseEventLinkDigest(*draft)
+	if !isNilPolicy(req.HandoffStore) {
+		if err := req.HandoffStore.SaveCaseLinkDraft(ctx, *draft); err != nil {
+			return CaseLinkProposalResult{AuditRequired: true, ErrorCode: ErrorInvalidProposalRequest}
+		}
+	}
 	return CaseLinkProposalResult{
 		Allowed:       true,
 		AuditRequired: true,
-		Draft: &CaseEventLinkDraft{
-			DraftID:        newInspectionDraftID("evlink"),
-			TenantRef:      p.TenantRef,
-			EnvironmentRef: p.EnvironmentRef,
-			CaseRef:        req.CaseRef,
-			EventRef:       p.EventRef,
-			SourceRef:      p.Source.SourceRef,
-			DataSourceRef:  p.Source.DataSourceRef,
-			JobID:          req.JobID,
-			RunID:          req.RunID,
-			QueryVersion:   req.QueryVersion,
-			ActorRef:       req.ActorRef,
-			Rationale:      req.Rationale,
-			CorrelationID:  resolveProposalCorr(p, req),
-			EventOwner:     "Shared",
-			EventMutated:   false,
-			AutoPromoted:   false,
-			Open014RefOnly: true,
-		},
+		Draft:         draft,
 	}
 }
 
@@ -322,24 +372,38 @@ func PrepareArtifactProposal(ctx context.Context, p *Projection, req ProposalCon
 	if code := validateProposalPreconditions(ctx, p, req, PermissionArtifactManage, "event-inspection.artifact-proposal", policy); code != ErrorNone {
 		return ArtifactProposalResult{AuditRequired: true, ErrorCode: code}
 	}
+	preparedAt, expiresAt := resolveProposalTimestamps(req)
+	draft := &ArtifactProposalDraft{
+		DraftID:              newInspectionDraftID("artprop"),
+		TenantRef:            p.TenantRef,
+		EnvironmentRef:       p.EnvironmentRef,
+		CaseRef:              req.CaseRef,
+		EventRef:             p.EventRef,
+		SourceRef:            p.Source.SourceRef,
+		DataSourceRef:        p.Source.DataSourceRef,
+		JobID:                req.JobID,
+		RunID:                req.RunID,
+		QueryRef:             req.QueryRef,
+		QueryVersion:         req.QueryVersion,
+		ActorRef:             req.ActorRef,
+		Rationale:            req.Rationale,
+		CorrelationID:        resolveProposalCorr(p, req),
+		PreparedAt:           preparedAt,
+		ExpiresAt:            expiresAt,
+		ArtifactAutoCreated:  false,
+		EventMutated:         false,
+		Open014ReferenceOnly: true,
+	}
+	draft.PayloadDigest = ComputeArtifactProposalDigest(*draft)
+	if !isNilPolicy(req.HandoffStore) {
+		if err := req.HandoffStore.SaveArtifactProposalDraft(ctx, *draft); err != nil {
+			return ArtifactProposalResult{AuditRequired: true, ErrorCode: ErrorInvalidProposalRequest}
+		}
+	}
 	return ArtifactProposalResult{
 		Allowed:       true,
 		AuditRequired: true,
-		Draft: &ArtifactProposalDraft{
-			DraftID:              newInspectionDraftID("artprop"),
-			TenantRef:            p.TenantRef,
-			EnvironmentRef:       p.EnvironmentRef,
-			CaseRef:              req.CaseRef,
-			EventRef:             p.EventRef,
-			SourceRef:            p.Source.SourceRef,
-			DataSourceRef:        p.Source.DataSourceRef,
-			ActorRef:             req.ActorRef,
-			Rationale:            req.Rationale,
-			CorrelationID:        resolveProposalCorr(p, req),
-			ArtifactAutoCreated:  false,
-			EventMutated:         false,
-			Open014ReferenceOnly: true,
-		},
+		Draft:         draft,
 	}
 }
 
@@ -357,26 +421,40 @@ func PrepareEvidenceCandidate(ctx context.Context, p *Projection, req ProposalCo
 	if p.Parser.ParserRef != "" {
 		checklist = append(checklist, "parser:"+p.Parser.ParserRef+"@"+p.Parser.Version)
 	}
+	preparedAt, expiresAt := resolveProposalTimestamps(req)
+	draft := &EvidenceCandidateDraft{
+		DraftID:                newInspectionDraftID("evcand"),
+		TenantRef:              p.TenantRef,
+		EnvironmentRef:         p.EnvironmentRef,
+		CaseRef:                req.CaseRef,
+		EventRef:               p.EventRef,
+		SourceRef:              p.Source.SourceRef,
+		DataSourceRef:          p.Source.DataSourceRef,
+		JobID:                  req.JobID,
+		RunID:                  req.RunID,
+		QueryRef:               req.QueryRef,
+		QueryVersion:           req.QueryVersion,
+		ActorRef:               req.ActorRef,
+		Rationale:              req.Rationale,
+		CorrelationID:          resolveProposalCorr(p, req),
+		PreparedAt:             preparedAt,
+		ExpiresAt:              expiresAt,
+		ProvenanceChecklist:    checklist,
+		Qualified:              false,
+		AutoPromotedToEvidence: false,
+		RequiresCAPINV107:      true,
+		EventMutated:           false,
+	}
+	draft.PayloadDigest = ComputeEvidenceCandidateDigest(*draft)
+	if !isNilPolicy(req.HandoffStore) {
+		if err := req.HandoffStore.SaveEvidenceCandidateDraft(ctx, *draft); err != nil {
+			return EvidenceCandidateResult{AuditRequired: true, ErrorCode: ErrorInvalidProposalRequest}
+		}
+	}
 	return EvidenceCandidateResult{
 		Allowed:       true,
 		AuditRequired: true,
-		Draft: &EvidenceCandidateDraft{
-			DraftID:                newInspectionDraftID("evcand"),
-			TenantRef:              p.TenantRef,
-			EnvironmentRef:         p.EnvironmentRef,
-			CaseRef:                req.CaseRef,
-			EventRef:               p.EventRef,
-			SourceRef:              p.Source.SourceRef,
-			DataSourceRef:          p.Source.DataSourceRef,
-			ActorRef:               req.ActorRef,
-			Rationale:              req.Rationale,
-			CorrelationID:          resolveProposalCorr(p, req),
-			ProvenanceChecklist:    checklist,
-			Qualified:              false,
-			AutoPromotedToEvidence: false,
-			RequiresCAPINV107:      true,
-			EventMutated:           false,
-		},
+		Draft:         draft,
 	}
 }
 
@@ -403,6 +481,9 @@ func validateProposalPreconditions(
 		return ErrorInvalidProposalRequest
 	}
 	if req.RunID != "" && !validOpaqueReference(req.RunID) {
+		return ErrorInvalidProposalRequest
+	}
+	if req.QueryRef != "" && (!validOpaqueReference(req.QueryRef) || isWildcardScope(req.QueryRef)) {
 		return ErrorInvalidProposalRequest
 	}
 	if req.QueryVersion != "" && !validOpaqueReference(req.QueryVersion) {

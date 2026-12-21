@@ -801,10 +801,156 @@ func (p *CanonicalInspectionAccessPolicy) CanDraftPivot(ctx context.Context, ses
 		return false, nil
 	}
 	sk := policySourceKey{principal: session.Principal, tenant: session.Tenant, env: session.Environment, source: req.SourceHint}
-	if !p.sources[sk] || p.redacted[sk][field] {
+	if !p.sources[sk] || isFieldRedactedCI(p.redacted[sk], field) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// HasPermission reports whether principal holds perm in (tenant, env) live.
+func (p *CanonicalInspectionAccessPolicy) HasPermission(principal, tenant, env, perm string) bool {
+	if p == nil || !validRef(principal) || !validRef(tenant) || !validRef(env) || strings.TrimSpace(perm) == "" {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hasPermLocked(principal, tenant, env, perm)
+}
+
+// GrantedPermissions returns a sorted snapshot of live canonical permissions held by principal in (tenant, env).
+func (p *CanonicalInspectionAccessPolicy) GrantedPermissions(principal, tenant, env string) []string {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	m := p.perms[policyPrincipalKey{principal: principal, tenant: tenant, env: env}]
+	out := make([]string, 0, len(m))
+	for perm, on := range m {
+		if on {
+			out = append(out, perm)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AuthorizedSources returns a sorted snapshot of live sources granted to principal in (tenant, env).
+func (p *CanonicalInspectionAccessPolicy) AuthorizedSources(principal, tenant, env string) []string {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]string, 0)
+	for k, on := range p.sources {
+		if on && k.principal == principal && k.tenant == tenant && k.env == env {
+			out = append(out, k.source)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// EvaluateTelemetryRead implements eventsearch.TelemetryReadPolicy directly so Event Search,
+// aggregations, Event Inspector, and Pivot share ONE canonical live policy authority (INV-S01).
+func (p *CanonicalInspectionAccessPolicy) EvaluateTelemetryRead(ctx context.Context, req eventsearch.TelemetryReadRequest) (eventsearch.TelemetryReadDecision, error) {
+	if p == nil {
+		return eventsearch.TelemetryReadDecision{}, eventsearch.ErrOperationUnauthorized
+	}
+	if ctx == nil {
+		return eventsearch.TelemetryReadDecision{}, context.Canceled
+	}
+	if ctx.Err() != nil {
+		return eventsearch.TelemetryReadDecision{}, ctx.Err()
+	}
+	if !validStrictSessionIdent(req.ActorRef) || !validStrictSessionIdent(req.TenantRef) || !validStrictSessionIdent(req.EnvironmentRef) {
+		return eventsearch.TelemetryReadDecision{}, nil
+	}
+	if req.Source != "" && (!validRef(req.Source) || isWildcardScope(req.Source)) {
+		return eventsearch.TelemetryReadDecision{}, nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	pk := policyPrincipalKey{principal: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef}
+	canJobRead := p.hasPermLocked(req.ActorRef, req.TenantRef, req.EnvironmentRef, eventsearch.PermissionSearchJobRead)
+	canTelRead := p.hasPermLocked(req.ActorRef, req.TenantRef, req.EnvironmentRef, eventsearch.PermissionTelemetryRead)
+	if !canTelRead {
+		return eventsearch.TelemetryReadDecision{
+			Allowed:              false,
+			SearchJobReadAllowed: canJobRead,
+			TelemetryReadAllowed: false,
+		}, nil
+	}
+	var redacted map[string]bool
+	if req.Source != "" {
+		sk := policySourceKey{principal: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef, source: req.Source}
+		if !p.sources[sk] {
+			return eventsearch.TelemetryReadDecision{
+				Allowed:              false,
+				SearchJobReadAllowed: canJobRead,
+				TelemetryReadAllowed: false,
+			}, nil
+		}
+		if srcRedacted := p.redacted[sk]; len(srcRedacted) > 0 {
+			redacted = make(map[string]bool, len(srcRedacted))
+			for f, on := range srcRedacted {
+				if on {
+					redacted[f] = true
+				}
+			}
+		}
+	}
+	redactionsActive := hasActiveRedactions(redacted)
+	aggAllowed := canJobRead && canTelRead
+	if aggField := strings.TrimSpace(req.AggregateField); aggField != "" && isFieldRedactedCI(redacted, aggField) {
+		aggAllowed = false
+	}
+	return eventsearch.TelemetryReadDecision{
+		Allowed:              true,
+		SearchJobReadAllowed: canJobRead,
+		TelemetryReadAllowed: true,
+		RawAllowed:           p.rawAccess[pk] && !redactionsActive,
+		RenderedAllowed:      p.renderAccess[pk] && !redactionsActive,
+		AggregateAllowed:     aggAllowed,
+		RedactedFields:       redacted,
+	}, nil
+}
+
+// AuthorizeOperation implements eventsearch.OperationAuthorizer against live canonical catalog
+// permissions and source allowlists so HTTP Search endpoints and Coordinator enforce one policy (INV-S09).
+func (p *CanonicalInspectionAccessPolicy) AuthorizeOperation(ctx context.Context, req eventsearch.OperationAuthRequest) error {
+	if p == nil || ctx == nil || ctx.Err() != nil {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	if !validStrictSessionIdent(req.ActorRef) || !validStrictSessionIdent(req.TenantRef) || !validStrictSessionIdent(req.EnvironmentRef) {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	var requiredPerm string
+	switch req.Operation {
+	case eventsearch.OpJobCreate, eventsearch.OpJobStart, eventsearch.OpJobExecute, eventsearch.OpJobRetry:
+		requiredPerm = eventsearch.PermissionSearchExecute
+	case eventsearch.OpJobCancel, eventsearch.OpJobRecover:
+		requiredPerm = eventsearch.PermissionSearchManage
+	case eventsearch.OpJobRead:
+		requiredPerm = eventsearch.PermissionSearchJobRead
+	default:
+		return eventsearch.ErrOperationUnauthorized
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.hasPermLocked(req.ActorRef, req.TenantRef, req.EnvironmentRef, requiredPerm) {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	for _, src := range req.Sources {
+		if !validRef(src) || isWildcardScope(src) {
+			return eventsearch.ErrOperationUnauthorized
+		}
+		if !p.sources[policySourceKey{principal: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef, source: src}] {
+			return eventsearch.ErrOperationUnauthorized
+		}
+	}
+	return nil
 }
 
 // -------------------------------------------------------------------------

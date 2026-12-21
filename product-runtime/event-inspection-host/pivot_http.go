@@ -5,6 +5,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"time"
 
 	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
 	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
@@ -31,6 +32,7 @@ type browserPivotTime struct {
 type browserPivotReturn struct {
 	TenantRef      string `json:"tenantRef"`
 	EnvironmentRef string `json:"environmentRef"`
+	SourceRef      string `json:"sourceRef"`
 	EventRef       string `json:"eventRef"`
 	CorrelationID  string `json:"correlationId"`
 	Origin         string `json:"origin"`
@@ -102,15 +104,36 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, http.StatusNotFound)
 		return
 	}
-	ctx, projected, owned, session, authorized := h.authorizedInspection(r, q.Request)
+	ctx, projected, owned, session, resolvedSearch, authorized := h.authorizedInspection(r, q.Request)
 	if !authorized {
 		unavailable(w, http.StatusNotFound)
 		return
 	}
+	// INV-S06: Enforce canonical SearchJob time bounds (reject client-widened dates) and correlation alignment!
+	if resolvedSearch != nil {
+		if resolvedSearch.CorrelationID != "" && q.CorrelationID != resolvedSearch.CorrelationID {
+			unavailable(w, http.StatusNotFound)
+			return
+		}
+		pStart, errS := time.Parse(time.RFC3339, q.TimeStart)
+		pEnd, errE := time.Parse(time.RFC3339, q.TimeEnd)
+		if errS != nil || errE != nil || !pStart.Before(pEnd) {
+			unavailable(w, http.StatusNotFound)
+			return
+		}
+		if !resolvedSearch.TimeStart.IsZero() && pStart.UTC().Before(resolvedSearch.TimeStart.UTC()) {
+			unavailable(w, http.StatusNotFound)
+			return
+		}
+		if !resolvedSearch.TimeEnd.IsZero() && pEnd.UTC().After(resolvedSearch.TimeEnd.UTC()) {
+			unavailable(w, http.StatusNotFound)
+			return
+		}
+	}
 	// Use EXACTLY the existing Inspector projection bounds, including maps,
 	// enrichments and raw/rendered content. Pivot must never copy a value
 	// that the regular Inspector would reject as oversized or malformed.
-	_, visible := toBrowserProjection(*projected.Projection, owned.RawDecision, owned.RenderDecision)
+	_, visible := toBrowserProjection(*projected.Projection, owned)
 	if !visible || !validField(q.Field) || !boundedText(q.Value, 4096) ||
 		!unambiguousPivotOrigin(projected.Projection, q.Field, q.Value) {
 		unavailable(w, http.StatusNotFound)
@@ -161,6 +184,7 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 		ReturnContext: browserPivotReturn{
 			TenantRef:      d.ReturnContext.TenantRef,
 			EnvironmentRef: d.ReturnContext.EnvironmentRef,
+			SourceRef:      d.ReturnContext.SourceRef,
 			EventRef:       d.ReturnContext.EventRef,
 			CorrelationID:  d.ReturnContext.CorrelationID,
 			Origin:         d.ReturnContext.Origin,
@@ -169,7 +193,7 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 		AuditRequired:   result.AuditRequired,
 	}
 	data, err := json.Marshal(response)
-	if err != nil || ctx.Err() != nil || r.Context().Err() != nil {
+	if err != nil || len(data)+1 > maxResponseBytes || ctx.Err() != nil || r.Context().Err() != nil {
 		unavailable(w, http.StatusServiceUnavailable)
 		return
 	}

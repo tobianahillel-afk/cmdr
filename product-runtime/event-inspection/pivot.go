@@ -46,7 +46,8 @@ func PreparePivot(projection *Projection, selection PivotSelection) PivotResult 
 		TimeRange: PivotTimeRange{Start: startText, End: endText},
 		ReturnContext: PivotReturnContext{
 			TenantRef: projection.TenantRef, EnvironmentRef: projection.EnvironmentRef,
-			EventRef: projection.EventRef, CorrelationID: projection.CorrelationID,
+			SourceRef: projection.Source.SourceRef,
+			EventRef:  projection.EventRef, CorrelationID: projection.CorrelationID,
 			Origin: selection.ReturnOrigin,
 		},
 	}

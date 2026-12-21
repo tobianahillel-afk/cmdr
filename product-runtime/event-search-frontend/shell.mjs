@@ -5,6 +5,7 @@ const SHELL_STATES = new Set([
   "empty",
   "partial",
   "stale",
+  "expired",
   "error",
   "offline",
   "permission-denied",
@@ -51,12 +52,16 @@ export function normalizeShellState(input) {
         adjustmentHint: optionalText(input.adjustmentHint) ?? "Adjust the time range, sources, or filters.",
       });
     case "partial":
-      rejectUnknown(input, new Set(["kind", "failedSources", "freshness", "consequence"]));
+      rejectUnknown(input, new Set(["kind", "failedSources", "freshness", "consequence", "stale", "staleSince"]));
       return freezeDeep({
         kind,
         failedSources: normalizeList("failed source", input.failedSources),
         freshness: normalizeFreshness(input.freshness),
         consequence: requiredText("partial-result consequence", input.consequence),
+        ...(input.stale === true ? { stale: true } : {}),
+        ...(input.staleSince === undefined
+          ? {}
+          : { staleSince: normalizeInstant("stale since", input.staleSince) }),
       });
     case "stale":
       rejectUnknown(input, new Set(["kind", "freshness", "consequence", "staleSince"]));
@@ -67,6 +72,14 @@ export function normalizeShellState(input) {
         ...(input.staleSince === undefined
           ? {}
           : { staleSince: normalizeInstant("stale since", input.staleSince) }),
+      });
+    case "expired":
+      rejectUnknown(input, new Set(["kind", "message", "correlationId", "retryable"]));
+      return freezeDeep({
+        kind,
+        message: optionalText(input.message) ?? "Search results expired. Re-run the search to obtain fresh authorized results.",
+        correlationId: requiredText("correlation id", input.correlationId),
+        retryable: input.retryable === undefined ? true : requireBoolean("retryable", input.retryable),
       });
     case "error":
       rejectUnknown(input, new Set(["kind", "message", "correlationId", "retryable"]));
@@ -207,6 +220,9 @@ function renderStatus(document, ui, handlers) {
     case "partial":
       region.append(element(document, "p", {}, ui.consequence));
       region.append(element(document, "p", {}, "Some sources did not return complete data."));
+      if (ui.stale === true) {
+        region.append(element(document, "p", {}, "Available partial results are also stale."));
+      }
       region.append(textList(document, "Missing sources", ui.failedSources));
       region.append(freshnessList(document, ui.freshness));
       break;
@@ -219,6 +235,14 @@ function renderStatus(document, ui, handlers) {
       }
       region.append(freshnessList(document, ui.freshness));
       region.append(actionButton(document, "Refresh search", handlers.onRefresh ?? handlers.onRetry));
+      break;
+    case "expired":
+      region.append(element(document, "p", {}, ui.message));
+      region.append(element(document, "p", {}, "Correlation ID:"));
+      region.append(element(document, "code", {}, ui.correlationId));
+      if (ui.retryable) {
+        region.append(actionButton(document, "Re-run search", handlers.onRetry ?? handlers.onRefresh));
+      }
       break;
     case "error":
       region.append(element(document, "p", {}, ui.message));
@@ -257,6 +281,7 @@ function stateTitle(kind) {
     empty: "No results",
     partial: "Partial results",
     stale: "Stale results",
+    expired: "Expired results",
     error: "Search error",
     offline: "Offline",
     "permission-denied": "Permission denied",
@@ -307,7 +332,7 @@ function freshnessList(document, freshness) {
   const list = element(document, "dl");
   for (const item of freshness) {
     list.append(element(document, "dt", {}, item.source));
-    list.append(element(document, "dd", {}, item.observedAt));
+    list.append(element(document, "dd", {}, item.observedAt ?? item.status ?? "unknown-freshness"));
   }
   section.append(list);
   return section;
@@ -339,13 +364,25 @@ function normalizeFreshness(value) {
     if (!isPlainObject(item)) {
       throw invalid("invalid-freshness", "freshness entries must be plain objects");
     }
-    rejectUnknown(item, new Set(["source", "observedAt"]));
+    rejectUnknown(item, new Set(["source", "observedAt", "status"]));
     const source = requiredText("freshness source", item.source);
     if (seen.has(source)) {
       throw invalid("duplicate-freshness-source", `duplicate freshness source: ${source}`);
     }
     seen.add(source);
-    result.push({ source, observedAt: normalizeInstant("freshness observedAt", item.observedAt) });
+    const status = optionalText(item.status);
+    if (item.observedAt === undefined) {
+      if (status !== "unknown-freshness" && status !== "read-failed" && status !== "unavailable" && status !== "unauthorized") {
+        throw invalid("invalid-freshness", "freshness observedAt is required unless status explicitly indicates unknown/unavailable freshness");
+      }
+      result.push({ source, status });
+    } else {
+      result.push({
+        source,
+        observedAt: normalizeInstant("freshness observedAt", item.observedAt),
+        ...(status === undefined ? {} : { status }),
+      });
+    }
   }
   result.sort((a, b) => a.source.localeCompare(b.source));
   return freezeDeep(result);

@@ -1,0 +1,426 @@
+package inspectionhost
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
+	eventsearch "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
+)
+
+type stubCaseVerifier struct {
+	allow bool
+	err   error
+}
+
+func (v stubCaseVerifier) VerifyCaseTarget(_ context.Context, _, _, _, _ string) (bool, error) {
+	return v.allow, v.err
+}
+
+type stubClass2HostPolicy struct {
+	allow bool
+	err   error
+}
+
+func (p stubClass2HostPolicy) CheckClass2Authority(_ context.Context, _ inspection.Class2PolicyRequest) (bool, string, error) {
+	return p.allow, "", p.err
+}
+
+type recordingAuditStore struct {
+	mu     sync.Mutex
+	events []InspectionActionAudit
+	err    error
+}
+
+func (r *recordingAuditStore) RecordInspectionActionAudit(_ context.Context, ev InspectionActionAudit) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return r.err
+	}
+	r.events = append(r.events, ev)
+	return nil
+}
+
+// TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds exercises:
+// - INV-S01: CanonicalInspectionAccessPolicy as single eventsearch.TelemetryReadPolicy & OperationAuthorizer
+//            + MissingFields redaction in TelemetryStoreOwner.
+// - INV-S02: FreshnessUnknown / FreshnessUnauthorized / FreshnessReadFailed handling.
+// - INV-S06: SearchJobStoreOwner with QueryExecutionStore verifying binding, TTL expiry, CorrelationID,
+//            and rejecting client-widened pivot TimeStart/TimeEnd!
+// - INV-S08: Canonical JSON contract (non-null empty arrays/maps, masked allowed payload with "" text,
+//            occurredAt/ingestedAt, sourceRef on returnContext).
+// - INV-S09: Authenticated POST /investigate/event-search/{execute,status,cancel,retry,results}.
+// - INV-S12: Authenticated POST /investigate/event-inspection/{field-copy,case-link,artifact-proposal,evidence-candidate}
+//            with live CaseTargetVerifier, durable FileInspectionHandoffStore, and AuditRecorder!
+func TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	var clockMu sync.Mutex
+	clockNow := time.Date(2026, 12, 21, 11, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clockNow
+	}
+
+	telStore, err := eventsearch.NewFileTelemetryEventStore(filepath.Join(tmp, "tel.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	execStore, err := eventsearch.NewFileQueryExecutionStore(filepath.Join(tmp, "exec.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobStore, err := eventsearch.NewFileSearchJobStore(filepath.Join(tmp, "jobs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffStore, err := inspection.NewFileInspectionHandoffStore(filepath.Join(tmp, "handoffs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed immutable telemetry events across two sources with identical EventRef ("ev-shared") to test INV-S05!
+	_ = telStore.PutEvent(ctx, eventsearch.TelemetryRecord{
+		EventRef: "ev-shared", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
+		DataSourceRef: "ds-edr", SourceKind: "edr", ParserRef: "p-edr", ParserVersion: "1.0", ParserStatus: "ok",
+		OccurredAt: clockNow.Add(-10 * time.Minute), IngestedAt: clockNow.Add(-9 * time.Minute),
+		SourceFields:        map[string]string{"host": "wkst-01", "secret_col": "hidden-value", "action": "login"},
+		NormalizedFields:    map[string]string{"event.action": "login"},
+		MissingFields:       []string{"secret_col", "missing_ok"},
+		RawPayload:          []byte(`{"raw":"secret_col=hidden-value"}`),
+		RenderedPayload:     []byte(`login secret_col=hidden-value`),
+		RawDerivedSensitive: map[string]string{"raw_cmd": "whoami"},
+		Enrichments:         []eventsearch.TelemetryEnrichment{{Producer: "geo", Version: "v1", Freshness: "fresh", Values: map[string]string{"country": "FR"}}},
+	})
+	_ = telStore.PutEvent(ctx, eventsearch.TelemetryRecord{
+		EventRef: "ev-shared", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-cloud",
+		DataSourceRef: "ds-cloud", SourceKind: "cloud", ParserRef: "p-cloud", ParserVersion: "1.0", ParserStatus: "ok",
+		OccurredAt: clockNow.Add(-8 * time.Minute), IngestedAt: clockNow.Add(-7 * time.Minute),
+		SourceFields: map[string]string{"host": "wkst-02", "action": "login"},
+	})
+	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr",
+		Available: true, CheckedAt: clockNow.Add(-time.Minute), ExpiresAt: clockNow.Add(15 * time.Minute),
+	})
+	_ = telStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-cloud",
+		Available: true, CheckedAt: clockNow.Add(-time.Minute), ExpiresAt: clockNow.Add(15 * time.Minute),
+	})
+
+	// Single CanonicalInspectionAccessPolicy governing Search, Results, Inspector, Pivot, and Actions (INV-S01)!
+	pol := NewCanonicalInspectionAccessPolicy()
+	pol.Grant("analyst-1", "tenant-a", "env-prod",
+		eventsearch.PermissionSearchExecute,
+		eventsearch.PermissionQueryRead,
+		eventsearch.PermissionSearchManage,
+		eventsearch.PermissionSearchJobRead,
+		eventsearch.PermissionTelemetryRead,
+		inspection.PermissionCaseManage,
+		inspection.PermissionArtifactManage,
+		inspection.PermissionEvidenceManage,
+	)
+	pol.AllowSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	pol.AllowSource("analyst-1", "tenant-a", "env-prod", "src-cloud")
+	pol.AllowRawAccess("analyst-1", "tenant-a", "env-prod")
+	pol.AllowRenderedAccess("analyst-1", "tenant-a", "env-prod")
+	pol.AllowPivotDraft("analyst-1", "tenant-a", "env-prod")
+	pol.SetRedactedFields("analyst-1", "tenant-a", "env-prod", "src-edr", "secret_col")
+
+	// Verify CanonicalInspectionAccessPolicy methods directly (HasPermission, EvaluateTelemetryRead, AuthorizeOperation).
+	if !pol.HasPermission("analyst-1", "tenant-a", "env-prod", eventsearch.PermissionSearchExecute) {
+		t.Fatal("HasPermission expected true")
+	}
+	if dec, err := pol.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		ActorRef: "analyst-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Source: "src-edr", AggregateField: "secret_col",
+	}); err != nil || !dec.Allowed || dec.AggregateAllowed || dec.RawAllowed || dec.RenderedAllowed {
+		t.Fatalf("redacted src-edr must withhold raw/rendered and block redacted aggregation: %+v err=%v", dec, err)
+	}
+	if err := pol.AuthorizeOperation(ctx, eventsearch.OperationAuthRequest{
+		Operation: eventsearch.OpJobRead, ActorRef: "analyst-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod", Sources: []string{"src-edr"},
+	}); err != nil {
+		t.Fatalf("AuthorizeOperation OpJobRead failed: %v", err)
+	}
+	if err := pol.AuthorizeOperation(ctx, eventsearch.OperationAuthRequest{
+		Operation: eventsearch.Operation("bogus"), ActorRef: "analyst-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod",
+	}); !errors.Is(err, eventsearch.ErrOperationUnauthorized) {
+		t.Fatalf("unknown operation must fail ErrOperationUnauthorized, got %v", err)
+	}
+
+	sessions := NewVerifiedSessionResolver().WithClock(nowFn)
+	tok := "tok-lot5-analyst-session-01"
+	if err := sessions.RegisterSession(tok, Session{
+		Principal: "analyst-1", Tenant: "tenant-a", Environment: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+	}, clockNow.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	backend, _ := eventsearch.NewDeterministicQueryBackend(telStore, execStore)
+	backend.WithClock(nowFn).WithResultTTL(15 * time.Minute).WithReadPolicy(pol)
+	orch, _ := eventsearch.NewAuthorizedOrchestrator(backend, pol)
+	coord, _ := eventsearch.NewSearchJobCoordinator(orch, jobStore, eventsearch.WithExecutionStore(execStore))
+
+	searchOwner, _ := NewSearchJobStoreOwner(jobStore, pol)
+	searchOwner.WithExecutionStore(execStore).WithClock(nowFn)
+	telOwner, _ := NewTelemetryStoreOwner(telStore, pol)
+	telOwner.WithClock(nowFn)
+
+	inspHandler, err := NewHandlerWithPivotAuthorizer(sessions, searchOwner, telOwner, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchHandler, err := NewSearchHandler(SearchHTTPConfig{
+		Sessions: sessions, Coordinator: coord, JobStore: jobStore, ExecStore: execStore,
+		Events: telStore, ReadPolicy: pol, Policy: pol, Now: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRec := &recordingAuditStore{}
+	caseVer := &stubCaseVerifier{allow: true}
+	actionsHandler, err := NewActionsHandler(InspectionActionsConfig{
+		Sessions: sessions, Search: searchOwner, Events: telOwner, Policy: pol,
+		Class2Policy: stubClass2HostPolicy{allow: true}, CaseVerifier: caseVer,
+		HandoffStore: handoffStore, AuditRecorder: auditRec, Now: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unified := NewUnifiedInvestigateHandler(inspHandler, searchHandler, actionsHandler)
+
+	postJSON := func(path string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		unified.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Execute Search via HTTP (/investigate/event-search/execute) -> status -> results!
+	tStart := clockNow.Add(-30 * time.Minute).Format(time.RFC3339)
+	tEnd := clockNow.Format(time.RFC3339)
+	execRec := postJSON(searchExecuteRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod",
+		"timeStart": tStart, "timeEnd": tEnd,
+		"sources": []string{"src-edr", "src-cloud"}, "queryText": "action=login",
+		"queryVersion": "v1", "correlationId": "corr-http-1", "queryRef": "q-saved-1",
+	})
+	if execRec.Code != http.StatusOK {
+		t.Fatalf("HTTP execute failed %d: %s", execRec.Code, execRec.Body.String())
+	}
+	var execOut browserSearchJobResponse
+	if err := json.Unmarshal(execRec.Body.Bytes(), &execOut); err != nil {
+		t.Fatal(err)
+	}
+	if execOut.State != eventsearch.JobCompleted || execOut.TotalMatches != 2 || execOut.QueryRef != "q-saved-1" {
+		t.Fatalf("unexpected HTTP execute response: %+v", execOut)
+	}
+
+	// Status route!
+	statusRec := postJSON(searchStatusRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": execOut.JobID,
+	})
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("HTTP status failed %d: %s", statusRec.Code, statusRec.Body.String())
+	}
+
+	// Results route!
+	resultsRec := postJSON(searchResultsRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": execOut.JobID,
+		"rawAccessAllowed": true, "renderedAccessAllowed": true, "aggregateByField": "action",
+	})
+	if resultsRec.Code != http.StatusOK {
+		t.Fatalf("HTTP results failed %d: %s", resultsRec.Code, resultsRec.Body.String())
+	}
+	var resOut browserSearchResultsResponse
+	if err := json.Unmarshal(resultsRec.Body.Bytes(), &resOut); err != nil {
+		t.Fatal(err)
+	}
+	if resOut.TotalMatches != 2 || len(resOut.Rows) != 2 || len(resOut.Aggregations) != 1 || resOut.Rows[0].TenantRef != "tenant-a" {
+		t.Fatalf("unexpected HTTP results response: %+v", resOut)
+	}
+
+	// Async execute + HTTP cancel + HTTP retry!
+	asyncRec := postJSON(searchExecuteRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod",
+		"timeStart": tStart, "timeEnd": tEnd,
+		"sources": []string{"src-edr"}, "queryText": "action=login",
+		"queryVersion": "v1", "correlationId": "corr-http-async", "async": true,
+	})
+	if asyncRec.Code != http.StatusOK {
+		t.Fatalf("HTTP async execute failed %d: %s", asyncRec.Code, asyncRec.Body.String())
+	}
+	var asyncOut browserSearchJobResponse
+	_ = json.Unmarshal(asyncRec.Body.Bytes(), &asyncOut)
+	if asyncOut.State != eventsearch.JobQueued {
+		t.Fatalf("expected queued async job, got %+v", asyncOut)
+	}
+	cancelRec := postJSON(searchCancelRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": asyncOut.JobID,
+	})
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("HTTP cancel failed %d: %s", cancelRec.Code, cancelRec.Body.String())
+	}
+	retryRec := postJSON(searchRetryRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": asyncOut.JobID,
+	})
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("HTTP retry failed %d: %s", retryRec.Code, retryRec.Body.String())
+	}
+	var retryOut browserSearchJobResponse
+	_ = json.Unmarshal(retryRec.Body.Bytes(), &retryOut)
+	if retryOut.ParentRunID != asyncOut.RunID || retryOut.State != eventsearch.JobCompleted {
+		t.Fatalf("HTTP retry mismatch: %+v", retryOut)
+	}
+
+	// 2. Inspect redacted event via HTTP: verify INV-S08 contract (text:"", masked:true, non-null arrays, occurredAt/ingestedAt, MissingFields redacted!).
+	inspReqBody := map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+		"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-http-1", "sourceHint": "src-edr",
+	}
+	inspRec := postJSON(route, inspReqBody)
+	if inspRec.Code != http.StatusOK {
+		t.Fatalf("HTTP inspection failed %d: %s", inspRec.Code, inspRec.Body.String())
+	}
+	var inspJSON map[string]any
+	_ = json.Unmarshal(inspRec.Body.Bytes(), &inspJSON)
+	if inspJSON["occurredAt"] == nil || inspJSON["ingestedAt"] == nil {
+		t.Fatalf("INV-S08: occurredAt/ingestedAt missing from inspection response: %s", inspRec.Body.String())
+	}
+	rawObj := inspJSON["raw"].(map[string]any)
+	if rawObj["access"] != "allowed" || rawObj["text"] != "" || rawObj["masked"] != true {
+		t.Fatalf("INV-S08: masked allowed payload must serialize text=\"\" and masked=true, got %#v", rawObj)
+	}
+	missingArr := inspJSON["missingFields"].([]any)
+	if len(missingArr) != 1 || missingArr[0] != "missing_ok" {
+		t.Fatalf("INV-S01: MissingFields leaked redacted secret_col: %#v", missingArr)
+	}
+
+	// 3. Pivot via HTTP (INV-S06):
+	//    - Client-widened timeStart BEFORE job.TimeStart MUST fail 404!
+	//    - Wrong correlationId MUST fail 404!
+	//    - Valid bounded pivot succeeds and includes returnContext.sourceRef!
+	widePivot := postJSON(pivotRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+		"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-http-1", "sourceHint": "src-edr",
+		"field": "host", "value": "wkst-01", "valuePresent": true,
+		"timeStart": clockNow.Add(-2 * time.Hour).Format(time.RFC3339), "timeEnd": tEnd,
+	})
+	if widePivot.Code != http.StatusNotFound {
+		t.Fatalf("INV-S06: client-widened pivot timeStart must fail 404, got %d", widePivot.Code)
+	}
+	badCorrPivot := postJSON(pivotRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+		"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-forged", "sourceHint": "src-edr",
+		"field": "host", "value": "wkst-01", "valuePresent": true,
+		"timeStart": tStart, "timeEnd": tEnd,
+	})
+	if badCorrPivot.Code != http.StatusNotFound {
+		t.Fatalf("INV-S06: mismatched correlationId must fail 404, got %d", badCorrPivot.Code)
+	}
+	okPivot := postJSON(pivotRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+		"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-http-1", "sourceHint": "src-edr",
+		"field": "host", "value": "wkst-01", "valuePresent": true,
+		"timeStart": tStart, "timeEnd": tEnd,
+	})
+	if okPivot.Code != http.StatusOK {
+		t.Fatalf("valid pivot failed %d: %s", okPivot.Code, okPivot.Body.String())
+	}
+	var pivOut browserPivotDraft
+	_ = json.Unmarshal(okPivot.Body.Bytes(), &pivOut)
+	if pivOut.ReturnContext.SourceRef != "src-edr" {
+		t.Fatalf("INV-S05: pivot returnContext missing sourceRef: %+v", pivOut.ReturnContext)
+	}
+
+	// 4. All 4 Event Inspection Action HTTP routes (INV-S12): field-copy, case-link, artifact-proposal, evidence-candidate!
+	fcRec := postJSON(actionFieldCopyRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+		"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-http-1", "sourceHint": "src-edr",
+		"field": "host",
+	})
+	if fcRec.Code != http.StatusOK {
+		t.Fatalf("HTTP field-copy failed %d: %s", fcRec.Code, fcRec.Body.String())
+	}
+	for _, actionRoute := range []string{actionCaseLinkRoute, actionArtifactProposalRoute, actionEvidenceCandidateRoute} {
+		rec := postJSON(actionRoute, map[string]any{
+			"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+			"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-http-1", "sourceHint": "src-edr",
+			"caseRef": "case-42", "rationale": "Corroborates lateral movement",
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP %s failed %d: %s", actionRoute, rec.Code, rec.Body.String())
+		}
+	}
+	if len(auditRec.events) != 4 {
+		t.Fatalf("expected 4 durable action audit events, got %d", len(auditRec.events))
+	}
+	// Non-existent Case fails closed 404!
+	caseVer.allow = false
+	if denyCase := postJSON(actionCaseLinkRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+		"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-http-1", "sourceHint": "src-edr",
+		"caseRef": "case-missing", "rationale": "Must be denied",
+	}); denyCase.Code != http.StatusNotFound {
+		t.Fatalf("non-existent Case must fail 404, got %d", denyCase.Code)
+	}
+	caseVer.allow = true
+	// Audit persistence failure fails closed 503!
+	auditRec.err = errors.New("audit disk full")
+	if failAud := postJSON(actionFieldCopyRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "eventRef": "ev-shared",
+		"jobId": execOut.JobID, "runId": execOut.RunID, "correlationId": "corr-http-1", "sourceHint": "src-edr",
+		"field": "host",
+	}); failAud.Code != http.StatusServiceUnavailable {
+		t.Fatalf("audit write failure must fail 503, got %d", failAud.Code)
+	}
+	auditRec.err = nil
+
+	// 5. Expiry check (INV-S06 / INV-S09): advance clock past execution TTL (15m) ->
+	//    - HTTP results returns 410 Gone + expired:true + functionalState:"expired"
+	//    - HTTP inspection & pivot fail closed 404!
+	clockMu.Lock()
+	clockNow = clockNow.Add(20 * time.Minute)
+	clockMu.Unlock()
+	expResults := postJSON(searchResultsRoute, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": execOut.JobID,
+	})
+	if expResults.Code != http.StatusGone {
+		t.Fatalf("expired HTTP results expected 410 Gone, got %d: %s", expResults.Code, expResults.Body.String())
+	}
+	expInsp := postJSON(route, inspReqBody)
+	if expInsp.Code != http.StatusNotFound {
+		t.Fatalf("INV-S06: expired search job inspection must fail 404, got %d", expInsp.Code)
+	}
+
+	// Constructor fail-closed & unknown route & method checks!
+	if _, err := NewSearchHandler(SearchHTTPConfig{}); err == nil {
+		t.Fatal("NewSearchHandler empty config must fail")
+	}
+	if _, err := NewActionsHandler(InspectionActionsConfig{}); err == nil {
+		t.Fatal("NewActionsHandler empty config must fail")
+	}
+	unknownReq := httptest.NewRequest(http.MethodPost, "/investigate/unknown", bytes.NewReader([]byte(`{}`)))
+	unknownRec := httptest.NewRecorder()
+	unified.ServeHTTP(unknownRec, unknownReq)
+	if unknownRec.Code != http.StatusNotFound {
+		t.Fatalf("unknown unified route expected 404, got %d", unknownRec.Code)
+	}
+	getReq := httptest.NewRequest(http.MethodGet, searchStatusRoute, nil)
+	getRec := httptest.NewRecorder()
+	unified.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET on search status expected 405, got %d", getRec.Code)
+	}
+}

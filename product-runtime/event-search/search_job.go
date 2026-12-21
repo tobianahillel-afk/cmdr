@@ -30,10 +30,12 @@ type Operation string
 
 const (
 	OpJobCreate  Operation = "search-job.create"
+	OpJobRead    Operation = "search-job.read"
 	OpJobStart   Operation = "search-job.start"
 	OpJobExecute Operation = "search-job.execute"
 	OpJobCancel  Operation = "search-job.cancel"
 	OpJobRetry   Operation = "search-job.retry"
+	OpJobRecover Operation = "search-job.recover"
 )
 
 // OperationAuthRequest carries immutable job scope/provenance attributes for
@@ -96,6 +98,9 @@ type JobProvenance struct {
 	QueryText      string
 	CorrelationID  string
 	QueryVersion   string
+	QueryRef       string `json:"query_ref,omitempty"`
+	SavedAssetID   string `json:"saved_asset_id,omitempty"`
+	ActorRef       string `json:"actor_ref,omitempty"`
 	ParentRunID    string
 }
 
@@ -110,20 +115,23 @@ type SourceFailure struct {
 }
 
 type SearchJob struct {
-	ID             string
-	RunID          string
-	State          JobState
-	Version        uint64
-	ExecutionOwner string `json:"execution_owner,omitempty"`
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	Provenance     JobProvenance
-	ResultRefs     []ResultReference
-	FailedSources  []SourceFailure
-	AuditTrail     []AuditEvent
+	ID                      string
+	RunID                   string
+	State                   JobState
+	Version                 uint64
+	ExecutionOwner          string    `json:"execution_owner,omitempty"`
+	ExecutionLeaseExpiresAt time.Time `json:"execution_lease_expires_at,omitempty"`
+	ExecutionFence          uint64    `json:"execution_fence,omitempty"`
+	CreatedAt               time.Time
+	UpdatedAt               time.Time
+	Provenance              JobProvenance
+	ResultRefs              []ResultReference
+	FailedSources           []SourceFailure
+	AuditTrail              []AuditEvent
 }
 
 type BackendRequest struct {
+	JobID          string
 	TenantRef      string
 	EnvironmentRef string
 	TimeStart      time.Time
@@ -132,6 +140,9 @@ type BackendRequest struct {
 	QueryText      string
 	CorrelationID  string
 	QueryVersion   string
+	QueryRef       string
+	SavedAssetID   string
+	ActorRef       string
 	RunID          string
 }
 
@@ -246,6 +257,9 @@ func (o *Orchestrator) create(ctx context.Context, in Input, audit AuditContext,
 			QueryText:      validated.Envelope.QueryText,
 			CorrelationID:  validated.Envelope.CorrelationID,
 			QueryVersion:   validated.Envelope.QueryVersion,
+			QueryRef:       validated.Envelope.QueryRef,
+			SavedAssetID:   validated.Envelope.SavedAssetID,
+			ActorRef:       audit.ActorRef,
 		},
 	}
 	job.AuditTrail = append(job.AuditTrail, job.auditEvent(now, audit, "search-job.create", "queued"))
@@ -476,6 +490,9 @@ func (o *Orchestrator) retry(ctx context.Context, job SearchJob, audit AuditCont
 			QueryText:      job.Provenance.QueryText,
 			CorrelationID:  job.Provenance.CorrelationID,
 			QueryVersion:   job.Provenance.QueryVersion,
+			QueryRef:       job.Provenance.QueryRef,
+			SavedAssetID:   job.Provenance.SavedAssetID,
+			ActorRef:       audit.ActorRef,
 			ParentRunID:    job.RunID,
 		},
 	}
@@ -568,6 +585,7 @@ func (o *Orchestrator) cancelFromExecution(job SearchJob, audit AuditContext) (S
 	now = monotonicNextTime(now, job.UpdatedAt)
 	job.State = JobCancelled
 	job.ExecutionOwner = ""
+	job.ExecutionLeaseExpiresAt = time.Time{}
 	job.ResultRefs = nil
 	job.FailedSources = nil
 	job.Version++
@@ -584,6 +602,7 @@ func (o *Orchestrator) failExecution(job SearchJob, audit AuditContext, code str
 	now = monotonicNextTime(now, job.UpdatedAt)
 	job.State = JobFailed
 	job.ExecutionOwner = ""
+	job.ExecutionLeaseExpiresAt = time.Time{}
 	job.ResultRefs = nil
 	job.FailedSources = nil
 	job.Version++
@@ -630,13 +649,24 @@ func (job SearchJob) auditEvent(at time.Time, audit AuditContext, action, outcom
 }
 
 func backendRequest(job SearchJob) BackendRequest {
+	actor := job.Provenance.ActorRef
+	if actor == "" && len(job.AuditTrail) > 0 {
+		actor = job.AuditTrail[0].ActorRef
+	}
 	return BackendRequest{
-		TenantRef: job.Provenance.TenantRef, EnvironmentRef: job.Provenance.EnvironmentRef,
-		TimeStart: job.Provenance.TimeStart, TimeEnd: job.Provenance.TimeEnd,
-		Sources:       append([]string(nil), job.Provenance.Sources...),
-		QueryText:     job.Provenance.QueryText,
-		CorrelationID: job.Provenance.CorrelationID, QueryVersion: job.Provenance.QueryVersion,
-		RunID: job.RunID,
+		JobID:          job.ID,
+		TenantRef:      job.Provenance.TenantRef,
+		EnvironmentRef: job.Provenance.EnvironmentRef,
+		TimeStart:      job.Provenance.TimeStart,
+		TimeEnd:        job.Provenance.TimeEnd,
+		Sources:        append([]string(nil), job.Provenance.Sources...),
+		QueryText:      job.Provenance.QueryText,
+		CorrelationID:  job.Provenance.CorrelationID,
+		QueryVersion:   job.Provenance.QueryVersion,
+		QueryRef:       job.Provenance.QueryRef,
+		SavedAssetID:   job.Provenance.SavedAssetID,
+		ActorRef:       actor,
+		RunID:          job.RunID,
 	}
 }
 
@@ -682,16 +712,15 @@ func validateBackendResultWithPolicy(job SearchJob, result BackendResult, requir
 	}
 
 	refs := append([]ResultReference(nil), result.ResultRefs...)
-	seenRefs := map[string]bool{}
+	seenRefs := map[ResultReference]bool{}
 	for _, ref := range refs {
 		if !completed[ref.Source] || !validOpaqueReference(ref.Ref) {
 			return reject("invalid result reference")
 		}
-		key := ref.Source + "\x00" + ref.Ref
-		if seenRefs[key] {
+		if seenRefs[ref] {
 			return reject("duplicate result reference")
 		}
-		seenRefs[key] = true
+		seenRefs[ref] = true
 	}
 
 	sort.Slice(refs, func(i, j int) bool {
@@ -735,6 +764,15 @@ func validateJobIdentity(job SearchJob) error {
 		return ErrInvalidIdentity
 	}
 	if job.Provenance.ParentRunID != "" && !validOpaqueReference(job.Provenance.ParentRunID) {
+		return ErrInvalidIdentity
+	}
+	if job.Provenance.QueryRef != "" && (!validOpaqueReference(job.Provenance.QueryRef) || isWildcardScope(job.Provenance.QueryRef)) {
+		return ErrInvalidIdentity
+	}
+	if job.Provenance.SavedAssetID != "" && (!validOpaqueReference(job.Provenance.SavedAssetID) || isWildcardScope(job.Provenance.SavedAssetID)) {
+		return ErrInvalidIdentity
+	}
+	if job.Provenance.ActorRef != "" && (!validOpaqueReference(job.Provenance.ActorRef) || isWildcardScope(job.Provenance.ActorRef)) {
 		return ErrInvalidIdentity
 	}
 	return nil

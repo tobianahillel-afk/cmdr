@@ -35,7 +35,7 @@ const (
 
 const (
 	maxQueryTextBytes       = 16 * 1024
-	maxQueryNesting         = 64
+	maxQueryNesting         = 32
 	PermissionSearchExecute = "perm.investigate.search.execute"
 	PermissionQueryRead     = "perm.shared-capabilities.query.read"
 	PermissionSearchManage  = "perm.shared-capabilities.search-job.manage"
@@ -65,6 +65,8 @@ type Input struct {
 	RequireQueryText       bool
 	CorrelationID          string
 	QueryVersion           string
+	QueryRef               string
+	SavedAssetID           string
 	CaseLinkRequested      bool
 }
 
@@ -77,6 +79,8 @@ type Envelope struct {
 	QueryText      string
 	CorrelationID  string
 	QueryVersion   string
+	QueryRef       string
+	SavedAssetID   string
 }
 
 type Result struct {
@@ -181,6 +185,12 @@ func validateEnvelope(in Input, requireAuthorizedEnv bool) Result {
 	if !validOpaqueReference(in.QueryVersion) {
 		return reject(ErrorInvalidQueryVersion)
 	}
+	if in.QueryRef != "" && (!validOpaqueReference(in.QueryRef) || isWildcardScope(in.QueryRef)) {
+		return reject(ErrorInvalidQuery)
+	}
+	if in.SavedAssetID != "" && (!validOpaqueReference(in.SavedAssetID) || isWildcardScope(in.SavedAssetID)) {
+		return reject(ErrorInvalidQuery)
+	}
 
 	result.Allowed = true
 	result.ProtectedDataVisible = true
@@ -193,76 +203,19 @@ func validateEnvelope(in Input, requireAuthorizedEnv bool) Result {
 		QueryText:      strings.TrimSpace(in.QueryText),
 		CorrelationID:  in.CorrelationID,
 		QueryVersion:   in.QueryVersion,
+		QueryRef:       in.QueryRef,
+		SavedAssetID:   in.SavedAssetID,
 	}
 	return result
 }
 
-// ValidateQueryStructure performs deterministic, dialect-neutral structural syntax
-// pre-validation only (UTF-8, size bound, disallowed control characters, balanced
-// quotes with backslash escape handling, properly nested delimiters up to depth 64,
-// and rejection of wildcard-only expressions). Final telemetry DSL parsing and
-// query execution remain unselected and out of scope (NON LIVRÉ).
+// ValidateQueryStructure performs deterministic, dialect-neutral validation using the exact
+// same unified recursive-descent parser as DeterministicQueryBackend.Execute (INV-S04).
+// Rejects missing operands, trailing/consecutive operators, unbalanced or empty parentheses,
+// ambiguous adjacent terms, wildcard-only tokens, disallowed control characters, and nesting > 32.
 func ValidateQueryStructure(queryText string) bool {
-	if !utf8.ValidString(queryText) || len(queryText) > maxQueryTextBytes {
-		return false
-	}
-	if strings.TrimSpace(queryText) == "" {
-		return false
-	}
-	var quote rune
-	escaped := false
-	hasSubstantive := false
-	stack := make([]rune, 0, 8)
-	// Scan the untrimmed input so leading/trailing whitespace-control runes (\v, \f, U+0085) are rejected.
-	for _, r := range queryText {
-		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
-			return false
-		}
-		if quote != 0 {
-			if escaped {
-				escaped = false
-				if !isWildcardOrSpace(r) {
-					hasSubstantive = true
-				}
-				continue
-			}
-			if r == '\\' {
-				escaped = true
-				continue
-			}
-			if r == quote {
-				quote = 0
-				continue
-			}
-			if !isWildcardOrSpace(r) {
-				hasSubstantive = true
-			}
-			continue
-		}
-		switch r {
-		case '\'', '"':
-			quote = r
-		case '(':
-			stack = append(stack, ')')
-		case '[':
-			stack = append(stack, ']')
-		case '{':
-			stack = append(stack, '}')
-		case ')', ']', '}':
-			if len(stack) == 0 || stack[len(stack)-1] != r {
-				return false
-			}
-			stack = stack[:len(stack)-1]
-		default:
-			if !isWildcardOrSpace(r) {
-				hasSubstantive = true
-			}
-		}
-		if len(stack) > maxQueryNesting {
-			return false
-		}
-	}
-	return quote == 0 && !escaped && len(stack) == 0 && hasSubstantive
+	_, err := ParseQuery(queryText)
+	return err == nil
 }
 
 func isWildcardOrSpace(r rune) bool {

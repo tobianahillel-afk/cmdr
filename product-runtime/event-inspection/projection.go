@@ -98,6 +98,7 @@ func projectEvent(in Input, requireAuthorizedEnv bool) Result {
 		return reject(ErrorInvalidEventState)
 	}
 
+	redactionsActive := hasActiveRedactions(in.RedactedFields)
 	enrichments := make([]ProjectionEnrichment, 0, len(in.Event.Enrichments))
 	for _, enrichment := range in.Event.Enrichments {
 		if strings.TrimSpace(enrichment.Producer) == "" ||
@@ -110,22 +111,29 @@ func projectEvent(in Input, requireAuthorizedEnv bool) Result {
 		}
 		enrichments = append(enrichments, ProjectionEnrichment{
 			Producer: enrichment.Producer, Version: enrichment.Version, Freshness: enrichment.Freshness,
-			Stale: strings.EqualFold(enrichment.Freshness, "stale"), Values: cloneStringMap(enrichment.Values),
+			Stale: strings.EqualFold(enrichment.Freshness, "stale"), Values: filterRedactedMap(enrichment.Values, in.RedactedFields),
 		})
 	}
 
+	evState := in.Event.State
+	if redactionsActive && evState == StateAvailable {
+		evState = StateRestricted
+	}
 	projection := &Projection{
 		TenantRef: in.TenantRef, EnvironmentRef: in.EnvironmentRef, EventRef: in.Event.Ref,
 		OccurredAt: occurredAt, IngestedAt: ingestedAt,
-		CorrelationID: in.CorrelationID, State: in.Event.State, Source: in.Event.Source, Parser: in.Event.Parser,
-		SourceFields: cloneStringMap(in.Event.SourceFields), NormalizedFields: cloneStringMap(in.Event.NormalizedFields),
-		MissingFields: append([]string(nil), in.Event.MissingFields...), Enrichments: enrichments,
+		CorrelationID: in.CorrelationID, State: evState, Source: in.Event.Source, Parser: in.Event.Parser,
+		SourceFields: filterRedactedMap(in.Event.SourceFields, in.RedactedFields),
+		NormalizedFields: filterRedactedMap(in.Event.NormalizedFields, in.RedactedFields),
+		MissingFields: filterRedactedSlice(in.Event.MissingFields, in.RedactedFields), Enrichments: enrichments,
 	}
 	if in.RawAccessDecision == AccessAllow {
-		projection.RawPayload = append([]byte(nil), in.Event.RawPayload...)
-		projection.RawDerivedSensitive = cloneStringMap(in.Event.RawDerivedSensitive)
+		if !redactionsActive {
+			projection.RawPayload = append([]byte(nil), in.Event.RawPayload...)
+		}
+		projection.RawDerivedSensitive = filterRedactedMap(in.Event.RawDerivedSensitive, in.RedactedFields)
 	}
-	if in.RenderedAccessDecision == AccessAllow {
+	if in.RenderedAccessDecision == AccessAllow && !redactionsActive {
 		projection.RenderedPayload = append([]byte(nil), in.Event.RenderedPayload...)
 	}
 	result.Allowed = true
@@ -195,6 +203,63 @@ func cloneStringMap(values map[string]string) map[string]string {
 	out := make(map[string]string, len(values))
 	for key, value := range values {
 		out[key] = value
+	}
+	return out
+}
+
+func hasActiveRedactions(redacted map[string]bool) bool {
+	for _, on := range redacted {
+		if on {
+			return true
+		}
+	}
+	return false
+}
+
+func isRedactedField(redacted map[string]bool, field string) bool {
+	if len(redacted) == 0 {
+		return false
+	}
+	if redacted[field] {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(field))
+	for k, on := range redacted {
+		if on && strings.ToLower(strings.TrimSpace(k)) == lower {
+			return true
+		}
+	}
+	return false
+}
+
+func filterRedactedMap(values map[string]string, redacted map[string]bool) map[string]string {
+	if values == nil {
+		return nil
+	}
+	if !hasActiveRedactions(redacted) {
+		return cloneStringMap(values)
+	}
+	out := make(map[string]string, len(values))
+	for k, v := range values {
+		if !isRedactedField(redacted, k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func filterRedactedSlice(values []string, redacted map[string]bool) []string {
+	if values == nil {
+		return nil
+	}
+	if !hasActiveRedactions(redacted) {
+		return append([]string(nil), values...)
+	}
+	out := make([]string, 0, len(values))
+	for _, f := range values {
+		if !isRedactedField(redacted, f) {
+			out = append(out, f)
+		}
 	}
 	return out
 }

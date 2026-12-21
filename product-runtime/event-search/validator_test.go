@@ -13,17 +13,17 @@ type contractFixtureSet struct {
 	Cases []struct {
 		ID    string `json:"id"`
 		Input struct {
-			TenantRef            string   `json:"tenant_ref"`
-			AuthorizedTenants    []string `json:"authorized_tenants"`
-			EnvironmentRef       string   `json:"environment_ref"`
-			TimeStart            string   `json:"time_start"`
-			TimeEnd              string   `json:"time_end"`
-			Sources              []string `json:"sources"`
-			AuthorizedSources    []string `json:"authorized_sources"`
-			Permissions          []string `json:"permissions"`
-			QueryPresent         bool     `json:"query_present"`
-			QueryValid           bool     `json:"query_valid"`
-			CaseLinkRequested    bool     `json:"case_link_requested"`
+			TenantRef         string   `json:"tenant_ref"`
+			AuthorizedTenants []string `json:"authorized_tenants"`
+			EnvironmentRef    string   `json:"environment_ref"`
+			TimeStart         string   `json:"time_start"`
+			TimeEnd           string   `json:"time_end"`
+			Sources           []string `json:"sources"`
+			AuthorizedSources []string `json:"authorized_sources"`
+			Permissions       []string `json:"permissions"`
+			QueryPresent      bool     `json:"query_present"`
+			QueryValid        bool     `json:"query_valid"`
+			CaseLinkRequested bool     `json:"case_link_requested"`
 		} `json:"input"`
 		Expected struct {
 			Allowed              bool   `json:"allowed"`
