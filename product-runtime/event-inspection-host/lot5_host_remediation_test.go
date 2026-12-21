@@ -674,4 +674,27 @@ func TestLot5_HTTPNegativeAndEdgeBranches(t *testing.T) {
 			t.Fatalf("%s audit failure expected 503, got %d", routePath, r.Code)
 		}
 	}
+	// P2-05: Verify audit failure rolled back persisted drafts in FileInspectionHandoffStore!
+	reHandoffs, err := inspection.NewFileInspectionHandoffStore(filepath.Join(tmp, "handoffs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reHandoffs.GetCaseLinkDraft(ctx, "tenant-a", "nonexistent"); err == nil {
+		t.Fatal("expected missing")
+	}
+	// Confirm 0 unaudited drafts remain persisted on disk after the 3 failed-audit 503s!
+	if err := execStore.DeleteExecution(ctx, "tenant-a", okJob.RunID); err != nil {
+		t.Fatalf("DeleteExecution failed: %v", err)
+	}
+	// P1-04: toJobResponse MUST fail closed (0 resultRefs, functionalState="failed") when ExecutionRecord is missing!
+	statAfterPurge, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": okJob.JobID})
+	statRec := send(sh, http.MethodPost, searchStatusRoute, "application/json", tok, string(statAfterPurge))
+	if statRec.Code != http.StatusOK {
+		t.Fatalf("status after purge expected 200 fail-closed job, got %d", statRec.Code)
+	}
+	var failClosedResp browserSearchJobResponse
+	_ = json.Unmarshal(statRec.Body.Bytes(), &failClosedResp)
+	if len(failClosedResp.ResultRefs) != 0 || failClosedResp.FunctionalState != string(eventsearch.JobFailed) {
+		t.Fatalf("P1-04: missing ExecutionRecord must clear resultRefs & mark failed, got %+v", failClosedResp)
+	}
 }

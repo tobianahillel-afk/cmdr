@@ -275,7 +275,11 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 	}
 	caseB, _ = ws.CaseStore.GetCase("tenant-a", caseB.CaseID)
 
+	linkPolB := search.NewCanonicalTelemetryReadPolicy()
+	linkPolB.GrantScope("alice", "tenant-a", "prod", true, true, false, true, true)
+	linkPolB.GrantSource("alice", "tenant-a", "prod", "src-dns")
 	linkDraft, err := search.PrepareCaseResultLink(ctx, ws.JobStore, ws.Policy, search.CaseResultLinkRequest{
+		Policy: linkPolB, ExecutionStore: ws.ExecutionStore,
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
 		AuthorizedSources: []string{"src-dns"}, Permissions: allPerms,

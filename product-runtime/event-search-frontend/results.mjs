@@ -192,7 +192,9 @@ export function createResultRenderer(document, mount, options = {}) {
   }
   const opts = isPlainObject(options) ? options : {};
   const onSelect = typeof opts.onSelect === "function" ? opts.onSelect : undefined;
-  let selectedRef = typeof opts.selectedRef === "string" ? opts.selectedRef : undefined;
+  let selectedRef = isPlainObject(opts.selectedRef) && typeof opts.selectedRef.ref === "string" && typeof opts.selectedRef.source === "string"
+    ? { ref: opts.selectedRef.ref, source: opts.selectedRef.source }
+    : (typeof opts.selectedRef === "string" && opts.selectedRef !== "" ? opts.selectedRef : undefined);
 
   const section = element(document, "section", { "aria-labelledby": "event-search-results-heading" });
   const heading = element(document, "h2", { id: "event-search-results-heading" }, "Search results");
@@ -251,10 +253,8 @@ export function createResultRenderer(document, mount, options = {}) {
     if (selectedRef === undefined) {
       return false;
     }
-    if (isPlainObject(selectedRef)) {
-      return entry.ref === selectedRef.ref && entry.source === selectedRef.source;
-    }
-    return key === selectedRef || entry.ref === selectedRef;
+    const resolved = resolveKey(selectedRef);
+    return resolved !== undefined && resolved === key;
   }
 
   return Object.freeze({
@@ -280,7 +280,6 @@ export function createResultRenderer(document, mount, options = {}) {
           updateResultRow(entry.node, result);
         }
         entry.node.setAttribute("aria-rowindex", String(windowState.start + index + 1));
-        entry.node.setAttribute("aria-selected", isSelectedEntry(key, entry) ? "true" : "false");
         body.append(entry.node);
       }
 
@@ -289,6 +288,10 @@ export function createResultRenderer(document, mount, options = {}) {
           entry.node.remove();
           nodes.delete(key);
         }
+      }
+      const resolvedSelectedKey = resolveKey(selectedRef);
+      for (const [key, entry] of nodes.entries()) {
+        entry.node.setAttribute("aria-selected", resolvedSelectedKey !== undefined && resolvedSelectedKey === key ? "true" : "false");
       }
       if (scrollTop !== undefined) {
         mount.scrollTop = scrollTop;

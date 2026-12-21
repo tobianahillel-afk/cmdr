@@ -235,7 +235,7 @@ export function createEventInspectionJourney({ searchController, transport, onVi
       now.job?.timeEnd === start.job.timeEnd &&
       now.job?.queryVersion === start.job.queryVersion &&
       sameSources(now.job?.sources, start.job.sources) &&
-      !["permission-denied", "loading", "error", "offline"].includes(now.shellState?.kind) &&
+      !["permission-denied", "loading", "error", "offline", "expired"].includes(now.shellState?.kind) &&
       now.resultWindow?.rows.some((row) => row.ref === start.row.ref &&
         row.source === start.row.source && row.eventTime === start.row.eventTime &&
         JSON.stringify(row.summary) === JSON.stringify(start.row.summary));

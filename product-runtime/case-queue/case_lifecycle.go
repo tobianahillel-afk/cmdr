@@ -275,6 +275,31 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 		!validFreeText(pkg.Question, 1000) || !validFreeText(pkg.Scope, 1000) {
 		return CaseRecord{}, ErrInvalidInput
 	}
+	if len(pkg.SelectedEvents) > 0 && len(pkg.SelectedEventRefs) > 0 && len(pkg.SelectedEventRefs) != len(pkg.SelectedEvents) {
+		return CaseRecord{}, ErrInvalidInput
+	}
+	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.accept-hunt-promotion", pkg.SourceHuntID); err != nil {
+		return CaseRecord{}, err
+	}
+	// INV-C03: Canonical server-side verification is mandatory; never trust mutable client-provided packages.
+	if isNilInterface(s.handoffVerifier) {
+		return CaseRecord{}, ErrUnauthorized
+	}
+	verifiedPkg, vErr := s.handoffVerifier.VerifyHuntPromotion(ctx, caller, pkg)
+	if vErr != nil || verifiedPkg == nil {
+		if vErr != nil {
+			return CaseRecord{}, vErr
+		}
+		return CaseRecord{}, ErrUnauthorized
+	}
+	// P1-03: Derive ALL persisted slices strictly from canonical server-verified verifiedPkg!
+	pkg = verifiedPkg
+	if pkg.TenantRef != caller.TenantRef || pkg.EnvironmentRef != caller.EnvironmentRef ||
+		!validStrictID(pkg.SourceHuntID) || !validStrictID(pkg.PromotionID) || !pkg.SourceHuntState.IsValid() ||
+		len(pkg.SelectedReferences) == 0 || pkg.HuntMutatedIntoCase || pkg.AutoConfirmedFinding ||
+		!validFreeText(pkg.Summary, 1000) || !validFreeText(pkg.Question, 1000) || !validFreeText(pkg.Scope, 1000) {
+		return CaseRecord{}, ErrInvalidInput
+	}
 	for _, lim := range pkg.Limitations {
 		if !validFreeText(lim, 500) {
 			return CaseRecord{}, ErrInvalidInput
@@ -332,21 +357,6 @@ func (s *CaseService) AcceptHuntPromotion(ctx context.Context, caller CallerCont
 			promotedEvents = append(promotedEvents, hunt.PromotedEventRef{EventRef: evID, SourceRef: src})
 		}
 	}
-	if err := authorizeMutation(ctx, s.policy, caller, PermCaseCreate, "CAP-INV-102", "case.accept-hunt-promotion", pkg.SourceHuntID); err != nil {
-		return CaseRecord{}, err
-	}
-	// INV-C03: Canonical server-side verification is mandatory; never trust mutable client-provided packages.
-	if isNilInterface(s.handoffVerifier) {
-		return CaseRecord{}, ErrUnauthorized
-	}
-	verifiedPkg, vErr := s.handoffVerifier.VerifyHuntPromotion(ctx, caller, pkg)
-	if vErr != nil || verifiedPkg == nil {
-		if vErr != nil {
-			return CaseRecord{}, vErr
-		}
-		return CaseRecord{}, ErrUnauthorized
-	}
-	pkg = verifiedPkg
 	now := s.now()
 	id := newOpaqueID("case")
 	rec := CaseRecord{

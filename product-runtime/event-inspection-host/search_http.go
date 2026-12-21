@@ -298,7 +298,7 @@ func (h *searchHandler) serveExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	finalJob, err := h.cfg.Coordinator.Execute(ctx, session.Tenant, created.ID, audit)
-	if err != nil && finalJob.ID == "" {
+	if err != nil && !isTerminalSearchState(finalJob) {
 		unavailable(w, mapSearchErrorStatus(err))
 		return
 	}
@@ -397,7 +397,7 @@ func (h *searchHandler) serveRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	finalJob, err := h.cfg.Coordinator.Execute(ctx, session.Tenant, retried.ID, audit)
-	if err != nil && finalJob.ID == "" {
+	if err != nil && !isTerminalSearchState(finalJob) {
 		unavailable(w, mapSearchErrorStatus(err))
 		return
 	}
@@ -452,6 +452,18 @@ func (h *searchHandler) serveResults(w http.ResponseWriter, r *http.Request) {
 	writeBoundedJSON(w, http.StatusOK, resp)
 }
 
+func isTerminalSearchState(job eventsearch.SearchJob) bool {
+	if job.ID == "" {
+		return false
+	}
+	switch job.State {
+	case eventsearch.JobCompleted, eventsearch.JobPartial, eventsearch.JobFailed, eventsearch.JobCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
 func mapSearchErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, eventsearch.ErrIllegalTransition), errors.Is(err, eventsearch.ErrDuplicateExecution):
@@ -460,6 +472,8 @@ func mapSearchErrorStatus(err error) int {
 		return http.StatusGone
 	case errors.Is(err, eventsearch.ErrInvalidPredicate), errors.Is(err, eventsearch.ErrInvalidIdentity), errors.Is(err, eventsearch.ErrInvalidAuditContext):
 		return http.StatusBadRequest
+	case errors.Is(err, eventsearch.ErrInvalidStore), errors.Is(err, eventsearch.ErrTelemetryInfrastructure):
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusNotFound
 	}
@@ -468,6 +482,15 @@ func mapSearchErrorStatus(err error) int {
 func (h *searchHandler) toJobResponse(ctx context.Context, session Session, job eventsearch.SearchJob) browserSearchJobResponse {
 	authSrcs := map[string]bool{}
 	for _, s := range h.cfg.Policy.AuthorizedSources(session.Principal, session.Tenant, session.Environment) {
+		if h.cfg.ReadPolicy != nil {
+			dec, err := h.cfg.ReadPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+				ActorRef: session.Principal, TenantRef: session.Tenant, EnvironmentRef: session.Environment,
+				JobID: job.ID, RunID: job.RunID, Source: s,
+			})
+			if err != nil || !dec.Allowed || !dec.SearchJobReadAllowed || !dec.TelemetryReadAllowed {
+				continue
+			}
+		}
 		authSrcs[s] = true
 	}
 	refs := make([]browserSearchResultRef, 0, len(job.ResultRefs))
@@ -486,9 +509,13 @@ func (h *searchHandler) toJobResponse(ctx context.Context, session Session, job 
 	expired := false
 	functionalState := string(job.State)
 	if job.State == eventsearch.JobCompleted || job.State == eventsearch.JobPartial {
-		if execRec, err := h.cfg.ExecStore.GetExecution(ctx, session.Tenant, job.RunID); err == nil &&
-			eventsearch.ValidateExecutionBinding(job, execRec) == nil {
-			if !h.cfg.Now().UTC().Before(execRec.ExpiresAt.UTC()) {
+		execRec, err := h.cfg.ExecStore.GetExecution(ctx, session.Tenant, job.RunID)
+		if err != nil || eventsearch.ValidateExecutionBinding(job, execRec) != nil {
+			// P1-04 / INV-S06: Fail closed when execution record is missing or tampered; never return unverified ResultRefs!
+			refs = make([]browserSearchResultRef, 0)
+			functionalState = string(eventsearch.JobFailed)
+		} else {
+			if execRec.ExpiresAt.IsZero() || !h.cfg.Now().UTC().Before(execRec.ExpiresAt.UTC()) {
 				expired = true
 				functionalState = eventsearch.FunctionalJobStateExpired
 				refs = make([]browserSearchResultRef, 0)

@@ -91,6 +91,9 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     "state",
     "functionalState",
     "expired",
+    "incomplete",
+    "missingResultCount",
+    "readFailures",
     "tenantRef",
     "environmentRef",
     "timeStart",
@@ -113,6 +116,23 @@ export function normalizeTransportOutcome(input, request, options = {}) {
   if (input.expired !== undefined && typeof input.expired !== "boolean") {
     throw invalid("invalid-expired", "expired must be a boolean");
   }
+  const incomplete = !expired && (input.incomplete === true || input.functionalState === "partial");
+  if (input.incomplete !== undefined && typeof input.incomplete !== "boolean") {
+    throw invalid("invalid-incomplete", "incomplete must be a boolean");
+  }
+  const missingResultCount = input.missingResultCount === undefined ? 0 : boundedInteger("missing result count", input.missingResultCount, 0, 100000);
+  const readFailures = Array.isArray(input.readFailures)
+    ? Object.freeze(input.readFailures.map((rf) => {
+      if (!isPlainObject(rf)) throw invalid("invalid-read-failure", "read failure must be a plain object");
+      rejectUnknown(rf, new Set(["source", "eventRef", "kind", "code"]));
+      return freezeDeep({
+        source: opaqueRef("read failure source", rf.source),
+        ...(rf.eventRef === undefined ? {} : { eventRef: opaqueRef("read failure eventRef", rf.eventRef) }),
+        kind: opaqueRef("read failure kind", rf.kind),
+        code: opaqueRef("read failure code", rf.code),
+      });
+    }))
+    : Object.freeze([]);
   const functionalState = optionalOpaqueRef("functional state", input.functionalState);
 
   const job = {
@@ -121,6 +141,7 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     state: requiredText("job state", input.state, 64),
     ...(functionalState === undefined ? {} : { functionalState }),
     ...(expired ? { expired: true } : {}),
+    ...(incomplete ? { incomplete: true, missingResultCount, readFailures } : {}),
     tenantRef: requiredText("job tenant", input.tenantRef, 256),
     environmentRef: requiredText("job environment", input.environmentRef, 256),
     timeStart: normalizeInstant("job time start", input.timeStart),
@@ -162,7 +183,7 @@ export function normalizeTransportOutcome(input, request, options = {}) {
       correlationId: job.correlationId,
       retryable: true,
     });
-  } else if (job.state === "partial") {
+  } else if (job.state === "partial" || incomplete) {
     const freshness = normalizeFreshness(input.freshness);
     const requested = new Set(request.sources);
     for (const item of freshness) {
@@ -170,9 +191,19 @@ export function normalizeTransportOutcome(input, request, options = {}) {
         throw invalid("unexpected-freshness-source", "freshness names a source outside the request");
       }
     }
+    const partialFailedSet = new Set(job.failedSources.map((failure) => failure.source));
+    for (const rf of readFailures) {
+      if (requested.has(rf.source)) {
+        partialFailedSet.add(rf.source);
+      }
+    }
+    const partialFailedSources = [...partialFailedSet];
+    if (partialFailedSources.length === 0) {
+      partialFailedSources.push(job.sources[0]);
+    }
     shellState = normalizeShellState({
       kind: "partial",
-      failedSources: job.failedSources.map((failure) => failure.source),
+      failedSources: partialFailedSources,
       freshness,
       consequence: requiredText("partial consequence", input.consequence, 1024),
       ...(input.stale === true ? { stale: true } : {}),

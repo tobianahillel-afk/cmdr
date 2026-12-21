@@ -2,6 +2,7 @@ package casequeue
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -653,6 +654,100 @@ func TestLot5CaseQueueRemediationC03C04C07R09R11R12(t *testing.T) {
 	if rv99, err := rbLimitedRes.ResolveSavedView(ctx, "tenant-a", "rsv", "v99"); err != nil || rv99.Allowed {
 		t.Fatalf("ResolveSavedView missing v99 expected Allowed=false, got %+v err=%v", rv99, err)
 	}
+	// P2-05: Corrupted snapshot where SavedViewVersions latest digest disagrees with parent SavedViews digest MUST fail closed on reload!
+	badSVPath := filepath.Join(t.TempDir(), "bad-sv-digest.json")
+	svA := SavedViewRecord{
+		ViewID: "sv-d", TenantRef: "tenant-a", EnvironmentRef: "prod", Name: "A", Version: "v1",
+		OwnerRef: "alice", Revision: 1, Fields: []SavedViewField{{Name: "title", AccessDecision: "allow"}},
+	}
+	svA.ContentDigest = ComputeSavedViewDigest(svA)
+	svB := svA
+	svB.Fields = []SavedViewField{{Name: "severity", AccessDecision: "allow"}}
+	svB.ContentDigest = ComputeSavedViewDigest(svB)
+	badSnapBytes, _ := json.Marshal(investigateStoreSnapshot{
+		SchemaVersion: 1, SavedViews: []SavedViewRecord{svA}, SavedViewVersions: []SavedViewRecord{svB},
+	})
+	_ = os.WriteFile(badSVPath, badSnapBytes, 0o600)
+	if _, err := NewFileInvestigateCaseStore(badSVPath); err == nil {
+		t.Fatal("P2-05: mismatched parent vs SavedViewVersions digest must fail closed on reload")
+	}
+
+	// P1-03: AcceptHuntPromotion MUST derive persisted slices (PromotedHuntRefs / ContributorRefs) from
+	// verifiedPkg returned by the verifier, NOT from the caller-supplied untrusted pkg!
+	canonVerifier := &canonicalizingHandoffVerifier{
+		sanitizedRef: hunt.Reference{Kind: hunt.ReferenceSearchJob, ID: "job-canonical"},
+		sanitizedBy:  "verified-analyst",
+	}
+	canonSvc, err := NewCaseService(rbStore, policy, incPort)
+	if err != nil {
+		t.Fatalf("NewCaseService canon: %v", err)
+	}
+	canonSvc.WithHandoffVerifier(canonVerifier)
+	forgedPkg := &hunt.CasePromotionPackage{
+		PromotionID:        "promo-canon-1",
+		SourceHuntID:       "hunt-canon",
+		SourceHuntState:    hunt.HuntStateCompleted,
+		TenantRef:          "tenant-a",
+		EnvironmentRef:     "prod",
+		SourceHuntRevision: 1,
+		Question:           "Canon question",
+		Scope:              "prod",
+		Summary:            "Forged summary",
+		ContributorRefs:    []string{"forged-actor"},
+		SelectedReferences: []hunt.Reference{{Kind: hunt.ReferenceSearchJob, ID: "job-forged"}},
+		SelectedEvents:     []hunt.PromotedEventRef{{SourceRef: "edr", EventRef: "ev-forged"}},
+		PreparedAt:         time.Now().UTC(),
+		ExpiresAt:          time.Now().UTC().Add(time.Hour),
+		PayloadDigest:      "sha256:canonical-digest",
+	}
+	accCanon, err := canonSvc.AcceptHuntPromotion(ctx, alice, forgedPkg, "Canon Promoted Case")
+	if err != nil {
+		t.Fatalf("AcceptHuntPromotion canon: %v", err)
+	}
+	if len(accCanon.HuntLinks) != 1 || len(accCanon.HuntLinks[0].SelectedReferences) != 1 || accCanon.HuntLinks[0].SelectedReferences[0].ID != "job-canonical" {
+		t.Fatalf("P1-03: AcceptHuntPromotion must persist verifiedPkg refs, got %+v", accCanon.HuntLinks)
+	}
+	if len(accCanon.EventLinks) != 0 {
+		t.Fatalf("P1-03: AcceptHuntPromotion must persist verifiedPkg events, got %+v", accCanon.EventLinks)
+	}
+	foundVerified := false
+	for _, c := range accCanon.ContributorRefs {
+		if c == "forged-actor" {
+			t.Fatalf("P1-03: forged contributor leaked into persisted Case: %+v", accCanon.ContributorRefs)
+		}
+		if c == "verified-analyst" {
+			foundVerified = true
+		}
+	}
+	if !foundVerified {
+		t.Fatalf("P1-03: AcceptHuntPromotion must persist verifiedPkg contributor, got %+v", accCanon.ContributorRefs)
+	}
+}
+
+type canonicalizingHandoffVerifier struct {
+	sanitizedRef hunt.Reference
+	sanitizedBy  string
+}
+
+func (v *canonicalizingHandoffVerifier) VerifyHuntPromotion(_ context.Context, _ CallerContext, pkg *hunt.CasePromotionPackage) (*hunt.CasePromotionPackage, error) {
+	out := *pkg
+	out.SelectedReferences = []hunt.Reference{v.sanitizedRef}
+	out.SelectedEvents = nil
+	out.SelectedEventRefs = nil
+	out.ContributorRefs = []string{v.sanitizedBy}
+	return &out, nil
+}
+func (v *canonicalizingHandoffVerifier) VerifyEventSearchLink(_ context.Context, _ CallerContext, d *search.CaseResultLinkDraft) (*search.CaseResultLinkDraft, error) {
+	return d, nil
+}
+func (v *canonicalizingHandoffVerifier) VerifyEventInspectionLink(_ context.Context, _ CallerContext, d *inspection.CaseEventLinkDraft) (*inspection.CaseEventLinkDraft, error) {
+	return d, nil
+}
+func (v *canonicalizingHandoffVerifier) VerifyArtifactProposal(_ context.Context, _ CallerContext, d *inspection.ArtifactProposalDraft) (*inspection.ArtifactProposalDraft, error) {
+	return d, nil
+}
+func (v *canonicalizingHandoffVerifier) VerifyEvidenceCandidate(_ context.Context, _ CallerContext, d *inspection.EvidenceCandidateDraft) (*inspection.EvidenceCandidateDraft, error) {
+	return d, nil
 }
 
 type mutableEvidenceSourceResolver struct {

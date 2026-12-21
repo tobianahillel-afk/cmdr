@@ -183,6 +183,31 @@ func (h *actionsHandler) serveFieldCopy(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+type inspectionHandoffRollback interface {
+	DeleteCaseLinkDraft(ctx context.Context, tenantRef, draftID string) error
+	DeleteArtifactProposalDraft(ctx context.Context, tenantRef, draftID string) error
+	DeleteEvidenceCandidateDraft(ctx context.Context, tenantRef, draftID string) error
+}
+
+func (h *actionsHandler) rollbackDraft(ctx context.Context, kind, tenantRef, draftID string) {
+	rb, ok := h.cfg.HandoffStore.(inspectionHandoffRollback)
+	if !ok || rb == nil {
+		return
+	}
+	rbCtx := context.Background()
+	if ctx != nil && ctx.Err() == nil {
+		rbCtx = ctx
+	}
+	switch kind {
+	case "case-link":
+		_ = rb.DeleteCaseLinkDraft(rbCtx, tenantRef, draftID)
+	case "artifact-proposal":
+		_ = rb.DeleteArtifactProposalDraft(rbCtx, tenantRef, draftID)
+	case "evidence-candidate":
+		_ = rb.DeleteEvidenceCandidateDraft(rbCtx, tenantRef, draftID)
+	}
+}
+
 func (h *actionsHandler) serveProposal(w http.ResponseWriter, r *http.Request, kind string) {
 	var q proposalHTTPRequest
 	if st := decodeStrictJSONBody(w, r, &q); st != http.StatusOK {
@@ -248,6 +273,7 @@ func (h *actionsHandler) serveProposal(w http.ResponseWriter, r *http.Request, k
 			JobID: q.JobID, RunID: q.RunID, SourceRef: res.Draft.SourceRef, EventRef: res.Draft.EventRef,
 			CaseRef: res.Draft.CaseRef, DraftID: res.Draft.DraftID, CorrelationID: res.Draft.CorrelationID, Outcome: "prepared",
 		}); err != nil {
+			h.rollbackDraft(ctx, kind, res.Draft.TenantRef, res.Draft.DraftID)
 			unavailable(w, http.StatusServiceUnavailable)
 			return
 		}
@@ -268,6 +294,7 @@ func (h *actionsHandler) serveProposal(w http.ResponseWriter, r *http.Request, k
 			JobID: q.JobID, RunID: q.RunID, SourceRef: res.Draft.SourceRef, EventRef: res.Draft.EventRef,
 			CaseRef: res.Draft.CaseRef, DraftID: res.Draft.DraftID, CorrelationID: res.Draft.CorrelationID, Outcome: "prepared",
 		}); err != nil {
+			h.rollbackDraft(ctx, kind, res.Draft.TenantRef, res.Draft.DraftID)
 			unavailable(w, http.StatusServiceUnavailable)
 			return
 		}
@@ -288,6 +315,7 @@ func (h *actionsHandler) serveProposal(w http.ResponseWriter, r *http.Request, k
 			JobID: q.JobID, RunID: q.RunID, SourceRef: res.Draft.SourceRef, EventRef: res.Draft.EventRef,
 			CaseRef: res.Draft.CaseRef, DraftID: res.Draft.DraftID, CorrelationID: res.Draft.CorrelationID, Outcome: "prepared",
 		}); err != nil {
+			h.rollbackDraft(ctx, kind, res.Draft.TenantRef, res.Draft.DraftID)
 			unavailable(w, http.StatusServiceUnavailable)
 			return
 		}

@@ -165,8 +165,11 @@ func deriveWorkspaceSourceAuthorizer(opAuth search.OperationAuthorizer) hunt.Sou
 	return opAuthSourceAdapter{opAuth: opAuth}
 }
 
-func isFreshnessRecordLiveAvailable(fresh search.SourceFreshness, found bool, err error) bool {
+func isFreshnessRecordLiveAvailable(fresh search.SourceFreshness, found bool, err error, now time.Time) bool {
 	if err != nil || !found || !fresh.Available || fresh.Stale {
+		return false
+	}
+	if !fresh.ExpiresAt.IsZero() && !now.IsZero() && !now.UTC().Before(fresh.ExpiresAt.UTC()) {
 		return false
 	}
 	switch fresh.Status {
@@ -362,6 +365,9 @@ func (a *StoreSourceAuthority) AuthorizeSourceRead(ctx context.Context, principa
 		if fresh.Status == search.FreshnessUnauthorized {
 			return "deny", nil
 		}
+		if fresh.Status == search.FreshnessUnknown || (!fresh.ExpiresAt.IsZero() && !time.Now().UTC().Before(fresh.ExpiresAt.UTC())) {
+			return "unknown", nil
+		}
 		if !fresh.Available || fresh.Status == search.FreshnessUnavailable || fresh.Status == search.FreshnessReadFailed {
 			return "missing", nil
 		}
@@ -506,7 +512,7 @@ func (r *WorkspaceEvidenceSourceResolver) ResolveEvidenceSource(ctx context.Cont
 		if found && fresh.Status == search.FreshnessUnauthorized {
 			return casequeue.ResolvedEvidenceSource{Exists: true, Allowed: false, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID}, nil
 		}
-		available := isFreshnessRecordLiveAvailable(fresh, found, nil)
+		available := isFreshnessRecordLiveAvailable(fresh, found, nil, time.Now().UTC())
 		return casequeue.ResolvedEvidenceSource{
 			Exists: true, Allowed: true, Available: available,
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, CaseID: caseID,
@@ -641,6 +647,28 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 				}
 			}
 		}
+		// P1-02 / INV-C02: Search Jobs derived from a Saved Query Asset MUST enforce live Saved Query ACLs
+		// so private/team Saved Query Jobs cannot be promoted or returned to unauthorized peers!
+		if r.queryAssets != nil && (job.Provenance.SavedAssetID != "" || job.Provenance.QueryRef != "") {
+			sqaCaller := savedquery.CallerContext{
+				PrincipalID:            caller.PrincipalID,
+				ActiveTenantRef:        caller.ActiveTenantRef,
+				AuthorizedTenants:      caller.AuthorizedTenants,
+				ActiveEnvironmentRef:   caller.ActiveEnvironmentRef,
+				AuthorizedEnvironments: caller.AuthorizedEnvironments,
+				Teams:                  caller.Teams,
+				Permissions:            caller.Permissions,
+			}
+			if job.Provenance.SavedAssetID != "" {
+				if _, aCode := r.queryAssets.Get(ctx, sqaCaller, req.TenantRef, job.Provenance.SavedAssetID); aCode != savedquery.ErrorNone {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+			} else if job.Provenance.QueryRef != "" {
+				if _, _, qCode := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.QueryRef, job.Provenance.QueryVersion); qCode != savedquery.ErrorNone && qCode != savedquery.ErrorAssetNotFound {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+			}
+		}
 		state := hunt.ReferenceUnavailable
 		switch job.State {
 		case search.JobCompleted:
@@ -728,6 +756,9 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 			jobs, jErr := r.jobs.ListByTenant(ctx, req.TenantRef)
 			if jErr == nil {
 				for _, job := range jobs {
+					if job.Provenance.SavedAssetID != "" {
+						continue
+					}
 					if job.Provenance.QueryRef != req.ID {
 						continue
 					}
@@ -848,12 +879,16 @@ func (v *WorkspaceHandoffVerifier) VerifyHuntPromotion(ctx context.Context, call
 		return nil, casequeue.ErrUnauthorized
 	}
 	now := v.now().UTC()
-	if !stored.ExpiresAt.IsZero() && !now.Before(stored.ExpiresAt.UTC()) {
+	if stored.ExpiresAt.IsZero() || !now.Before(stored.ExpiresAt.UTC()) {
 		return nil, casequeue.ErrConflict
 	}
 	hRec, hErr := v.ws.HuntStore.Get(ctx, caller.TenantRef, stored.SourceHuntID)
 	if hErr != nil || hRec.EnvironmentRef != caller.EnvironmentRef {
 		return nil, casequeue.ErrUnauthorized
+	}
+	// P1-03: Enforce exact Hunt revision & active/non-archived state so stale/archived Hunt promotions fail closed!
+	if stored.SourceHuntRevision == 0 || hRec.Revision != stored.SourceHuntRevision || hRec.State == hunt.HuntStateArchived {
+		return nil, casequeue.ErrConflict
 	}
 	huntCaller := hunt.CallerContext{
 		PrincipalID:            caller.ActorRef,
@@ -861,6 +896,7 @@ func (v *WorkspaceHandoffVerifier) VerifyHuntPromotion(ctx context.Context, call
 		AuthorizedTenants:      caller.AuthorizedTenants,
 		ActiveEnvironmentRef:   caller.EnvironmentRef,
 		AuthorizedEnvironments: caller.AuthorizedEnvironments,
+		Teams:                  caller.Teams,
 		Permissions:            caller.Permissions,
 	}
 	for _, ref := range stored.SelectedReferences {
@@ -877,6 +913,19 @@ func (v *WorkspaceHandoffVerifier) VerifyHuntPromotion(ctx context.Context, call
 			(res.EnvironmentRef != "" && res.EnvironmentRef != caller.EnvironmentRef) {
 			return nil, casequeue.ErrUnauthorized
 		}
+		if ref.Kind == hunt.ReferenceSearchJob {
+			job, jErr := v.ws.JobStore.Get(ctx, caller.TenantRef, ref.ID)
+			if jErr != nil || job.Provenance.EnvironmentRef != caller.EnvironmentRef {
+				return nil, casequeue.ErrUnauthorized
+			}
+			if v.ws.ExecutionStore == nil {
+				return nil, casequeue.ErrUnauthorized
+			}
+			execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID)
+			if eErr != nil || search.ValidateExecutionBinding(job, execRec) != nil || execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+				return nil, casequeue.ErrConflict
+			}
+		}
 	}
 	for _, ev := range stored.SelectedEvents {
 		if !hasCallerPerm(caller.Permissions, search.PermissionTelemetryRead) || !hasCallerPerm(caller.Permissions, search.PermissionSearchJobRead) {
@@ -889,6 +938,13 @@ func (v *WorkspaceHandoffVerifier) VerifyHuntPromotion(ctx context.Context, call
 			job, jErr := v.ws.JobStore.Get(ctx, caller.TenantRef, ev.JobID)
 			if jErr != nil || job.Provenance.EnvironmentRef != caller.EnvironmentRef || (ev.RunID != "" && job.RunID != ev.RunID) {
 				return nil, casequeue.ErrUnauthorized
+			}
+			if v.ws.ExecutionStore == nil {
+				return nil, casequeue.ErrUnauthorized
+			}
+			execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID)
+			if eErr != nil || search.ValidateExecutionBinding(job, execRec) != nil || execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+				return nil, casequeue.ErrConflict
 			}
 			foundInJob := false
 			for _, rr := range job.ResultRefs {
@@ -928,7 +984,7 @@ func (v *WorkspaceHandoffVerifier) VerifyEventSearchLink(ctx context.Context, ca
 		return nil, casequeue.ErrUnauthorized
 	}
 	now := v.now().UTC()
-	if !stored.ExpiresAt.IsZero() && !now.Before(stored.ExpiresAt.UTC()) {
+	if stored.ExpiresAt.IsZero() || !now.Before(stored.ExpiresAt.UTC()) {
 		return nil, casequeue.ErrConflict
 	}
 	job, jErr := v.ws.JobStore.Get(ctx, caller.TenantRef, stored.JobID)
@@ -936,10 +992,12 @@ func (v *WorkspaceHandoffVerifier) VerifyEventSearchLink(ctx context.Context, ca
 		(stored.QueryVersion != "" && job.Provenance.QueryVersion != stored.QueryVersion) {
 		return nil, casequeue.ErrUnauthorized
 	}
-	if execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID); eErr == nil {
-		if search.ValidateExecutionBinding(job, execRec) != nil || (!execRec.ExpiresAt.IsZero() && !now.Before(execRec.ExpiresAt.UTC())) {
-			return nil, casequeue.ErrConflict
-		}
+	if v.ws.ExecutionStore == nil {
+		return nil, casequeue.ErrUnauthorized
+	}
+	execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID)
+	if eErr != nil || search.ValidateExecutionBinding(job, execRec) != nil || execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+		return nil, casequeue.ErrConflict
 	}
 	for _, rr := range stored.SelectedResults {
 		if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, rr.Source) {
@@ -969,7 +1027,7 @@ func (v *WorkspaceHandoffVerifier) verifyInspectionOrigin(ctx context.Context, c
 		return casequeue.ErrUnauthorized
 	}
 	now := v.now().UTC()
-	if !expiresAt.IsZero() && !now.Before(expiresAt.UTC()) {
+	if expiresAt.IsZero() || !now.Before(expiresAt.UTC()) {
 		return casequeue.ErrConflict
 	}
 	if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, sourceRef) {
@@ -980,10 +1038,12 @@ func (v *WorkspaceHandoffVerifier) verifyInspectionOrigin(ctx context.Context, c
 		if jErr != nil || job.Provenance.EnvironmentRef != caller.EnvironmentRef || (runID != "" && job.RunID != runID) {
 			return casequeue.ErrUnauthorized
 		}
-		if execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID); eErr == nil {
-			if search.ValidateExecutionBinding(job, execRec) != nil || (!execRec.ExpiresAt.IsZero() && !now.Before(execRec.ExpiresAt.UTC())) {
-				return casequeue.ErrConflict
-			}
+		if v.ws.ExecutionStore == nil {
+			return casequeue.ErrUnauthorized
+		}
+		execRec, eErr := v.ws.ExecutionStore.GetExecution(ctx, caller.TenantRef, job.RunID)
+		if eErr != nil || search.ValidateExecutionBinding(job, execRec) != nil || execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+			return casequeue.ErrConflict
 		}
 		found := false
 		for _, rr := range job.ResultRefs {
@@ -1137,6 +1197,9 @@ func NewInvestigateWorkspace(
 	sourceAuth := deriveWorkspaceSourceAuthorizer(opAuth)
 	backend, err := search.NewDeterministicQueryBackend(telStore, execStore)
 	capture(err)
+	if rp, ok := opAuth.(search.TelemetryReadPolicy); ok && rp != nil && backend != nil {
+		backend.WithReadPolicy(rp)
+	}
 	orch, err := search.NewAuthorizedOrchestrator(backend, opAuth)
 	capture(err)
 	coord, err := search.NewSearchJobCoordinator(orch, jobStore, search.WithExecutionStore(execStore))

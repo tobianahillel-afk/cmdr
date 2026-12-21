@@ -1038,10 +1038,16 @@ type FileInspectionActionAuditStore struct {
 }
 
 func NewFileInspectionActionAuditStore(path string) (*FileInspectionActionAuditStore, error) {
-	if !filepath.IsAbs(path) {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
 		return nil, errors.New("inspection audit store requires absolute path")
 	}
-	s := &FileInspectionActionAuditStore{path: path}
+	s := &FileInspectionActionAuditStore{path: clean}
+	unlock, err := acquireWorkbenchFileLock(context.Background(), clean)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := s.reloadLocked(); err != nil {
 		return nil, err
 	}
@@ -1049,7 +1055,7 @@ func NewFileInspectionActionAuditStore(path string) (*FileInspectionActionAuditS
 }
 
 func (s *FileInspectionActionAuditStore) reloadLocked() error {
-	raw, err := os.ReadFile(s.path)
+	lstat, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.events = nil
@@ -1057,7 +1063,20 @@ func (s *FileInspectionActionAuditStore) reloadLocked() error {
 		}
 		return err
 	}
-	if len(raw) == 0 || len(raw) > maxSchemaCatalogSnapshotBytes {
+	if !lstat.Mode().IsRegular() || lstat.Size() == 0 || lstat.Size() > maxSchemaCatalogSnapshotBytes {
+		return errors.New("invalid inspection audit snapshot regular file or size")
+	}
+	f, err := os.Open(s.path) // #nosec G304 -- validated absolute regular file path.
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fstat, err := f.Stat()
+	if err != nil || !os.SameFile(lstat, fstat) || !fstat.Mode().IsRegular() {
+		return errors.New("inspection audit snapshot replaced during open")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSchemaCatalogSnapshotBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxSchemaCatalogSnapshotBytes {
 		return errors.New("invalid inspection audit snapshot size")
 	}
 	var snap inspectionAuditSnapshot
@@ -1072,6 +1091,13 @@ func (s *FileInspectionActionAuditStore) reloadLocked() error {
 	}
 	if snap.SchemaVersion != 1 {
 		return errors.New("unsupported inspection audit schema version")
+	}
+	for _, ev := range snap.Events {
+		if strings.TrimSpace(ev.Action) == "" || !validWorkbenchRef(ev.ActorRef) ||
+			!validWorkbenchRef(ev.TenantRef) || !validWorkbenchRef(ev.EnvironmentRef) ||
+			ev.At.IsZero() {
+			return errors.New("invalid inspection audit entry in snapshot")
+		}
 	}
 	s.events = append([]inspectionhost.InspectionActionAudit(nil), snap.Events...)
 	return nil
@@ -1146,8 +1172,13 @@ func (s *FileInspectionActionAuditStore) List() []inspectionhost.InspectionActio
 	if s == nil {
 		return nil
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireWorkbenchFileLock(context.Background(), s.path)
+	if err == nil {
+		defer unlock()
+		_ = s.reloadLocked()
+	}
 	return append([]inspectionhost.InspectionActionAudit(nil), s.events...)
 }
 
@@ -1163,8 +1194,13 @@ func (w *InvestigateWorkspace) NewUnifiedInvestigateHTTPHandler(
 	caseVerifier inspectionhost.CaseTargetVerifier,
 	auditRecorder inspectionhost.ActionAuditRecorder,
 ) (http.Handler, error) {
-	if w == nil || accessPol == nil {
-		return nil, errors.New("investigate workspace and canonical access policy required")
+	if w == nil || accessPol == nil || readPolicy == nil {
+		return nil, errors.New("investigate workspace, canonical access policy, and read policy required")
+	}
+	// P1-01 / INV-S01: Wire readPolicy directly onto DeterministicQueryBackend so search predicate
+	// evaluation enforces identical field-redaction boundaries as result projection!
+	if w.Backend != nil {
+		w.Backend.WithReadPolicy(readPolicy)
 	}
 	if caseVerifier == nil {
 		caseVerifier = w.NewCaseTargetVerifier()

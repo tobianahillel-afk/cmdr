@@ -143,7 +143,7 @@ func TestSection76_FullDurableInvestigateE2EJourney(t *testing.T) {
 		{
 			TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-edr", DataSourceRef: "ds-edr",
 			EventRef: "ev-shared", OccurredAt: now.Add(-30 * time.Minute), IngestedAt: now.Add(-29 * time.Minute),
-			SourceFields:     map[string]string{"host": "ws-76", "action": "proc_exec", "user": "svc-ops"},
+			SourceFields:     map[string]string{"host": "ws-76", "action": "proc_exec", "user": "svc-ops", "secret_token": "TOP-SECRET-76"},
 			NormalizedFields: map[string]string{"host.name": "ws-76", "event.action": "proc_exec"},
 			RawPayload:       []byte("edr raw ws-76 proc_exec"), RenderedPayload: []byte("edr ws-76 proc_exec"),
 			ParserRef: "p-edr", ParserVersion: "1.0", ParserStatus: "ok",
@@ -203,7 +203,7 @@ func TestSection76_FullDurableInvestigateE2EJourney(t *testing.T) {
 		accessPol.AllowSource("alice", "tenant-a", "prod", src)
 	}
 	readPol := search.NewCanonicalTelemetryReadPolicy()
-	readPol.GrantScope("alice", "tenant-a", "prod", true, true, true, true, true)
+	readPol.GrantScope("alice", "tenant-a", "prod", true, true, true, true, true, "secret_token")
 	for _, src := range []string{"src-edr", "src-dns", "src-proxy"} {
 		readPol.GrantSource("alice", "tenant-a", "prod", src)
 	}
@@ -211,6 +211,25 @@ func TestSection76_FullDurableInvestigateE2EJourney(t *testing.T) {
 	unifiedHTTP, err := ws.NewUnifiedInvestigateHTTPHandler(sessions, accessPol, readPol, nil, nil)
 	if err != nil {
 		t.Fatalf("NewUnifiedInvestigateHTTPHandler: %v", err)
+	}
+
+	// P1-01 E2E: Querying a redacted field ("secret_token") via NewUnifiedInvestigateHTTPHandler MUST yield 0 matches
+	// (preventing redacted-field predicate side-channel extraction)!
+	recRedactProbe := postJSON(t, unifiedHTTP, "/investigate/event-search/execute", aliceTok, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "prod",
+		"timeStart": fromStr, "timeEnd": toStr,
+		"sources":      []string{"src-edr"},
+		"queryText":    `secret_token="TOP-SECRET-76"`,
+		"queryVersion": "v1", "correlationId": "corr-p101-probe",
+	})
+	if recRedactProbe.Code != http.StatusOK {
+		t.Fatalf("P1-01 probe HTTP failed: %d %s", recRedactProbe.Code, recRedactProbe.Body.String())
+	}
+	var probeResp struct {
+		TotalMatches int `json:"totalMatches"`
+	}
+	if err := json.Unmarshal(recRedactProbe.Body.Bytes(), &probeResp); err != nil || probeResp.TotalMatches != 0 {
+		t.Fatalf("P1-01: redacted-field predicate MUST return 0 matches, got %+v err=%v", probeResp, err)
 	}
 
 	// =========================================================================
@@ -433,6 +452,7 @@ func TestSection76_FullDurableInvestigateE2EJourney(t *testing.T) {
 	}
 	// Also link src-proxy@ev-proxy-1 via Search Result Link handoff!
 	searchLinkDraft, err := search.PrepareCaseResultLink(ctx, ws.JobStore, ws.Policy, search.CaseResultLinkRequest{
+		Policy: readPol, ExecutionStore: ws.ExecutionStore,
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
 		AuthorizedSources: []string{"src-proxy", "src-edr"}, Permissions: allPerms,
@@ -537,6 +557,68 @@ func TestSection76_FullDurableInvestigateE2EJourney(t *testing.T) {
 	if histCode != savedquery.ErrorNone || histExec.Job.State != search.JobCompleted ||
 		histExec.Job.Provenance.QueryVersion != "v1" || len(histExec.Job.ResultRefs) != 1 {
 		t.Fatalf("§76-11: historical v1 execution failed: code=%s job=%+v", histCode, histExec.Job)
+	}
+	// P1-02 E2E: Bob MUST NOT resolve or promote Alice's SharePersonal Saved Query Job via ReferenceSearchJob ONLY!
+	if bobJobRef, _ := ws.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceSearchJob, ID: histExec.Job.ID, Caller: &bobHunt,
+	}); bobJobRef.Allowed {
+		t.Fatalf("P1-02: private Saved Query SearchJob must deny Bob via ReferenceSearchJob, got %+v", bobJobRef)
+	}
+	// P1-03 E2E: ShareTeam Saved Query Hunt promotion succeeds when Bob's Case CallerContext carries Teams=["team-ir"]!
+	sqTeam, sqTCode := ws.QueryAssets.CreateDraft(ctx, aliceSQA, savedquery.CreateAssetRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", AssetKind: savedquery.AssetSavedSearch,
+		Name: "Team IR Query", Description: "Team shared",
+		QueryText:         `host="{{target_host}}" AND domain="beacon76.invalid"`,
+		Parameters:        []savedquery.ParameterSpec{{Name: "target_host", Kind: "string", Required: true}},
+		RequiredSourceIDs: []string{"src-dns"}, RequiredFieldsBySource: map[string][]string{"src-dns": {"host", "domain"}},
+	})
+	if sqTCode != savedquery.ErrorNone {
+		t.Fatalf("CreateDraft team query: %s", sqTCode)
+	}
+	sqTeam, _ = ws.QueryAssets.ValidateCompatibility(ctx, aliceSQA, "tenant-a", sqTeam.AssetID, "corr-tm-vc")
+	sqTeam, sqTCode = ws.QueryAssets.Share(ctx, aliceSQA, savedquery.ShareAssetRequest{
+		TenantRef: "tenant-a", AssetID: sqTeam.AssetID, ExpectedRevision: sqTeam.Revision,
+		SharingScope: savedquery.ShareTeam, AllowedTeams: []string{"team-ir"},
+	})
+	if sqTCode != savedquery.ErrorNone {
+		t.Fatalf("Share team query: %s", sqTCode)
+	}
+	hTeam, _ := ws.Hunts.CreateDraft(ctx, aliceHunt, hunt.CreateHuntRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Question: "Team IR Hunt", Scope: "ws-76",
+		TimeStart: fromStr, TimeEnd: toStr, Objectives: []string{"team promo"},
+	})
+	hTeam, _ = ws.Hunts.TransitionState(ctx, aliceHunt, hunt.TransitionHuntRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: hTeam.HuntID, ExpectedRevision: hTeam.Revision, TargetState: hunt.HuntStateActive,
+	})
+	hTeam, teamJob, hTCode := ws.Hunts.LaunchSearch(ctx, aliceHunt, hunt.LaunchHuntSearchRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: hTeam.HuntID, ExpectedRevision: hTeam.Revision,
+		SavedAssetID: sqTeam.AssetID, AuthorizedSources: []string{"src-dns"},
+		ParameterValues: []savedquery.ParameterValue{{Name: "target_host", OpaqueValue: []byte("ws-76")}},
+		Rationale:       "team hunt run",
+	})
+	if hTCode != hunt.ErrorNone {
+		t.Fatalf("team LaunchSearch: %s", hTCode)
+	}
+	hTeam, _ = ws.Hunts.TransitionState(ctx, aliceHunt, hunt.TransitionHuntRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: hTeam.HuntID, ExpectedRevision: hTeam.Revision,
+		TargetState: hunt.HuntStateCompleted, Conclusion: "Team verified",
+	})
+	teamProm, tpCode := ws.Hunts.PrepareCasePromotion(ctx, aliceHunt, hunt.PrepareCasePromotionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: hTeam.HuntID,
+		SelectedRefs: []hunt.ReferenceSelector{{Kind: hunt.ReferenceSearchJob, ID: teamJob.ID}},
+		Summary:      "Team promo",
+	})
+	if tpCode != hunt.ErrorNone {
+		t.Fatalf("team PrepareCasePromotion: %s", tpCode)
+	}
+	// Outsider Bob (without Teams=["team-ir"]) is DENIED; teammate Bob (with Teams=["team-ir"]) SUCCEEDS!
+	if _, err := ws.Cases.AcceptHuntPromotion(ctx, bobCase, teamProm, "Team Case Denied"); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("P1-02/P1-03: Bob without team-ir must be denied team hunt promotion, got %v", err)
+	}
+	bobTeamCase := bobCase
+	bobTeamCase.Teams = []string{"team-ir"}
+	if _, err := ws.Cases.AcceptHuntPromotion(ctx, bobTeamCase, teamProm, "Team Case OK"); err != nil {
+		t.Fatalf("P1-03: Bob with Teams=[team-ir] must accept team hunt promotion, got %v", err)
 	}
 
 	// =========================================================================
@@ -1038,14 +1120,17 @@ func TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches(t *testing.T) {
 	if adapter.AuthorizeSource(ctx, "all", "tenant-a", "prod", "src-edr") {
 		t.Fatal("wildcard actor opAuthSourceAdapter must return false")
 	}
-	if isFreshnessRecordLiveAvailable(search.SourceFreshness{Available: true, Status: search.FreshnessUnknown, CheckedAt: now}, true, nil) {
+	if isFreshnessRecordLiveAvailable(search.SourceFreshness{Available: true, Status: search.FreshnessUnknown, CheckedAt: now}, true, nil, now) {
 		t.Fatal("FreshnessUnknown must not be live available")
 	}
-	if isFreshnessRecordLiveAvailable(search.SourceFreshness{Available: true, Status: search.SourceFreshnessStatus("bogus"), CheckedAt: now}, true, nil) {
+	if isFreshnessRecordLiveAvailable(search.SourceFreshness{Available: true, Status: search.SourceFreshnessStatus("bogus"), CheckedAt: now}, true, nil, now) {
 		t.Fatal("unknown status string must not be live available")
 	}
-	if !isFreshnessRecordLiveAvailable(search.SourceFreshness{Available: true, Status: search.FreshnessAvailable, CheckedAt: now}, true, nil) {
-		t.Fatal("FreshnessAvailable with CheckedAt must be live available")
+	if isFreshnessRecordLiveAvailable(search.SourceFreshness{Available: true, Status: search.FreshnessFresh, CheckedAt: now.Add(-time.Hour), ExpiresAt: now.Add(-time.Minute)}, true, nil, now) {
+		t.Fatal("P2-04: expired FreshnessFresh must not be live available")
+	}
+	if !isFreshnessRecordLiveAvailable(search.SourceFreshness{Available: true, Status: search.FreshnessAvailable, CheckedAt: now, ExpiresAt: now.Add(time.Hour)}, true, nil, now) {
+		t.Fatal("FreshnessAvailable with future ExpiresAt must be live available")
 	}
 
 	// 4. Additional negative branches for StoreSourceAuthority, WorkspaceEvidenceSourceResolver,
@@ -1230,7 +1315,30 @@ func TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches(t *testing.T) {
 	if _, err := ws.HandoffVerifier.VerifyEventSearchLink(ctx, aliceCase, &slDraft); !errors.Is(err, casequeue.ErrUnauthorized) {
 		t.Fatalf("search link with missing job expected ErrUnauthorized, got %v", err)
 	}
-	// Test Hunt promotion stored with tampered digest, wrong revision, and expiry!
+	// P1-03: Real stale SourceHuntRevision test with a real authorized job + real ExecutionRecord asserting ErrConflict!
+	_ = ws.TelemetryStore.PutEvent(ctx, search.TelemetryRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-dns", DataSourceRef: "ds-dns",
+		EventRef: "ev-rev-1", OccurredAt: now.Add(-time.Minute), IngestedAt: now,
+		SourceFields: map[string]string{"host": "ws-rev"},
+	})
+	_ = ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-dns", Status: search.FreshnessFresh, Available: true, CheckedAt: now,
+	})
+	realJob, err := ws.SearchCoordinator.Create(ctx, search.Input{
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		TimeStart: now.Add(-time.Hour).Format(time.RFC3339), TimeEnd: now.Add(time.Minute).Format(time.RFC3339),
+		Sources: []string{"src-dns"}, AuthorizedSources: []string{"src-dns"},
+		Permissions: allPerms, QueryPresent: true, QueryValid: true, QueryText: `host="ws-rev"`, RequireQueryText: true,
+		CorrelationID: "corr-rev-job", QueryVersion: "v1",
+	}, search.AuditContext{ActorRef: "alice", Rationale: "real job for stale hunt rev test"})
+	if err != nil {
+		t.Fatalf("create realJob: %v", err)
+	}
+	realJob, err = ws.SearchCoordinator.Execute(ctx, "tenant-a", realJob.ID, search.AuditContext{ActorRef: "alice", Rationale: "exec"})
+	if err != nil {
+		t.Fatalf("exec realJob: %v", err)
+	}
 	_ = ws.HuntStore.Create(ctx, &hunt.HuntRecord{
 		HuntID: "hunt-edge-1", TenantRef: "tenant-a", EnvironmentRef: "prod", OwnerRef: "alice",
 		Question: "Edge Q", Scope: "ws-1", TimeStart: now.Add(-time.Hour).Format(time.RFC3339), TimeEnd: now.Format(time.RFC3339),
@@ -1240,7 +1348,7 @@ func TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches(t *testing.T) {
 		PromotionID: "prom-edge-1", TenantRef: "tenant-a", EnvironmentRef: "prod",
 		SourceHuntID: "hunt-edge-1", SourceHuntRevision: 1, SourceHuntState: hunt.HuntStateCompleted,
 		InitiatedBy: "alice", Summary: "edge promo", PreparedAt: now, ExpiresAt: now.Add(time.Hour),
-		SelectedReferences: []hunt.Reference{{Kind: hunt.ReferenceSearchJob, ID: "job-1"}},
+		SelectedReferences: []hunt.Reference{{Kind: hunt.ReferenceSearchJob, ID: realJob.ID}},
 	}
 	promEdge.PayloadDigest = hunt.ComputeCasePromotionDigest(promEdge)
 	if err := ws.HuntStore.SavePromotion(ctx, promEdge); err != nil {
@@ -1251,8 +1359,25 @@ func TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches(t *testing.T) {
 	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, tamperedProm); !errors.Is(err, casequeue.ErrUnauthorized) {
 		t.Fatalf("tampered hunt promotion expected ErrUnauthorized, got %v", err)
 	}
-	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promEdge); !errors.Is(err, casequeue.ErrUnauthorized) && !errors.Is(err, casequeue.ErrConflict) {
-		t.Fatalf("hunt promotion with stale source hunt revision expected reject, got %v", err)
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promEdge); !errors.Is(err, casequeue.ErrConflict) {
+		t.Fatalf("P1-03: stale SourceHuntRevision (1 vs 2) with real authorized job MUST fail ErrConflict, got %v", err)
+	}
+	// Matching revision (2) succeeds UNTIL ExecutionRecord is deleted -> then fails closed with ErrConflict!
+	promLive := promEdge.Clone()
+	promLive.PromotionID = "prom-edge-live"
+	promLive.SourceHuntRevision = 2
+	promLive.PayloadDigest = hunt.ComputeCasePromotionDigest(promLive)
+	if err := ws.HuntStore.SavePromotion(ctx, promLive); err != nil {
+		t.Fatalf("SavePromotion promLive: %v", err)
+	}
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promLive); err != nil {
+		t.Fatalf("matching rev with live execution expected OK, got %v", err)
+	}
+	if err := ws.ExecutionStore.DeleteExecution(ctx, "tenant-a", realJob.RunID); err != nil {
+		t.Fatalf("DeleteExecution: %v", err)
+	}
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promLive); !errors.Is(err, casequeue.ErrConflict) {
+		t.Fatalf("P1-03: missing ExecutionRecord MUST fail closed ErrConflict, got %v", err)
 	}
 	ws.HandoffVerifier.WithClock(func() time.Time { return now.Add(2 * time.Hour) })
 	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promEdge); !errors.Is(err, casequeue.ErrConflict) {
@@ -1264,5 +1389,208 @@ func TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches(t *testing.T) {
 	}
 	if validWorkbenchRef("bad*ref") || validWorkbenchRef("all") || validWorkbenchRef(" leading") {
 		t.Fatal("invalid refs must fail validWorkbenchRef")
+	}
+
+	// P2-05: FileInspectionActionAuditStore hardening — relative path, symlink, bad schema, trailing JSON,
+	// invalid entry, cross-instance reload, and nil receiver safety.
+	if _, err := NewFileInspectionActionAuditStore("relative/audit.json"); err == nil {
+		t.Fatal("relative audit store path must fail")
+	}
+	auditDir := t.TempDir()
+	auditPath := filepath.Join(auditDir, "insp-audit.json")
+	aud1, err := NewFileInspectionActionAuditStore(auditPath)
+	if err != nil {
+		t.Fatalf("NewFileInspectionActionAuditStore: %v", err)
+	}
+	if err := aud1.RecordInspectionActionAudit(ctx, inspectionhost.InspectionActionAudit{
+		Action: "field-copy", ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		EventRef: "ev-1", Field: "host", At: now,
+	}); err != nil {
+		t.Fatalf("RecordInspectionActionAudit: %v", err)
+	}
+	aud2, err := NewFileInspectionActionAuditStore(auditPath)
+	if err != nil {
+		t.Fatalf("reload FileInspectionActionAuditStore: %v", err)
+	}
+	if got := aud2.List(); len(got) != 1 || got[0].Action != "field-copy" {
+		t.Fatalf("cross-instance audit reload mismatch: %+v", got)
+	}
+	var nilAud *FileInspectionActionAuditStore
+	if nilAud.List() != nil || nilAud.RecordInspectionActionAudit(ctx, inspectionhost.InspectionActionAudit{}) == nil {
+		t.Fatal("nil FileInspectionActionAuditStore must fail closed")
+	}
+	// Corrupt / schema / trailing / invalid-entry snapshots fail closed.
+	for name, content := range map[string]string{
+		"empty":    "",
+		"bad-json": "{corrupt",
+		"trailing": `{"schema_version":1,"events":[]}{"extra":1}`,
+		"bad-ver":  `{"schema_version":99,"events":[]}`,
+		"bad-ev":   `{"schema_version":1,"events":[{"action":"","actor_ref":"alice","tenant_ref":"tenant-a","environment_ref":"prod","at":"2026-12-21T10:00:00Z"}]}`,
+	} {
+		p := filepath.Join(auditDir, "bad-"+name+".json")
+		_ = os.WriteFile(p, []byte(content), 0o600)
+		if _, err := NewFileInspectionActionAuditStore(p); err == nil {
+			t.Fatalf("P2-05: invalid audit snapshot %s must fail closed", name)
+		}
+	}
+	// Symlink audit target must fail closed!
+	symLinkPath := filepath.Join(auditDir, "audit-symlink.json")
+	if err := os.Symlink(auditPath, symLinkPath); err == nil {
+		if _, err := NewFileInspectionActionAuditStore(symLinkPath); err == nil {
+			t.Fatal("P2-05: symlink audit store path must fail closed")
+		}
+	}
+
+	// P1-03: Archived Hunt promotion MUST fail closed; NewUnifiedInvestigateHTTPHandler nil args fail closed!
+	_ = ws.HuntStore.Create(ctx, &hunt.HuntRecord{
+		HuntID: "hunt-arch-1", TenantRef: "tenant-a", EnvironmentRef: "prod", OwnerRef: "alice",
+		Question: "Arch Q", Scope: "ws-1", TimeStart: now.Add(-time.Hour).Format(time.RFC3339), TimeEnd: now.Format(time.RFC3339),
+		State: hunt.HuntStateArchived, Revision: 1, CreatedAt: now, UpdatedAt: now,
+	})
+	promArch := promLive.Clone()
+	promArch.PromotionID = "prom-arch-1"
+	promArch.SourceHuntID = "hunt-arch-1"
+	promArch.SourceHuntRevision = 1
+	promArch.PayloadDigest = hunt.ComputeCasePromotionDigest(promArch)
+	_ = ws.HuntStore.SavePromotion(ctx, promArch)
+	ws.HandoffVerifier.WithClock(func() time.Time { return now })
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promArch); !errors.Is(err, casequeue.ErrConflict) {
+		t.Fatalf("P1-03: archived hunt promotion must fail ErrConflict, got %v", err)
+	}
+	if _, err := ws.NewUnifiedInvestigateHTTPHandler(nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("NewUnifiedInvestigateHTTPHandler nil args must fail closed")
+	}
+
+	// Additional fail-closed coverage across StoreSourceAuthority.AuthorizeSourceRead &
+	// WorkspaceEvidenceSourceResolver.ResolveEvidenceSource & WorkspaceHandoffVerifier.VerifyHuntPromotion.
+	edgeCase, err := ws.Cases.CreateCase(ctx, aliceCase, casequeue.CreateCaseRequest{
+		Title: "Edge Authority Case", Objective: "Verify source authority edge decisions", Scope: "prod",
+	})
+	if err != nil {
+		t.Fatalf("CreateCase edgeCase: %v", err)
+	}
+	// Link ev-rev-1 to edgeCase so telemetry-event checks reach freshness/missing/unauthorized branches!
+	edgeLinkDraft := &search.CaseResultLinkDraft{
+		DraftID: "sl-edge-auth", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: edgeCase.CaseID,
+		JobID: realJob.ID, RunID: realJob.RunID, QueryVersion: "v1", QueryText: `host="ws-rev"`,
+		ActorRef: "alice", Rationale: "link edge ev", CorrelationID: "corr-edge-sl",
+		SelectedResults: []search.ResultReference{{Source: "src-dns", Ref: "ev-rev-1"}},
+		PreparedAt:      now, ExpiresAt: now.Add(time.Hour),
+	}
+	edgeLinkDraft.PayloadDigest = search.ComputeCaseResultLinkDigest(*edgeLinkDraft)
+	_ = ws.SearchHandoffStore.SaveDraft(ctx, *edgeLinkDraft)
+	// Restore ExecutionRecord for realJob so link succeeds cleanly.
+	_ = ws.ExecutionStore.SaveExecution(ctx, search.QueryExecutionRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", JobID: realJob.ID, RunID: realJob.RunID,
+		QueryText: realJob.Provenance.QueryText, QueryVersion: realJob.Provenance.QueryVersion,
+		CorrelationID: realJob.Provenance.CorrelationID, ActorRef: realJob.Provenance.ActorRef,
+		TimeStart: now.Add(-time.Hour), TimeEnd: now.Add(time.Minute),
+		ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
+		RequestedSources: []string{"src-dns"}, CompletedSources: []string{"src-dns"},
+		ResultRefs: []search.ResultReference{{Source: "src-dns", Ref: "ev-rev-1"}},
+	})
+	if _, err := ws.Cases.AcceptEventSearchLink(ctx, aliceCase, edgeCase.Revision, edgeLinkDraft); err != nil {
+		t.Fatalf("AcceptEventSearchLink edgeCase: %v", err)
+	}
+	pAlice := timeline.PrincipalIdentity{
+		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod", Permissions: allPerms,
+	}
+	telIdent := timeline.SourceOwnerIdentity{
+		Kind: "telemetry-event", Tenant: "tenant-a", Environment: "prod",
+		CaseID: edgeCase.CaseID, ObjectID: "src-dns@ev-rev-1", Reference: "event:src-dns@ev-rev-1",
+	}
+	// FreshnessUnauthorized -> "deny" in AuthorizeSourceRead & Allowed=false in ResolveEvidenceSource!
+	if err := ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-dns",
+		Status: search.FreshnessUnauthorized, Available: false, FailureCode: "source-unauthorized", CheckedAt: now,
+	}); err != nil {
+		t.Fatalf("SetSourceFreshness unauthorized: %v", err)
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, pAlice, telIdent, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("FreshnessUnauthorized AuthorizeSourceRead expected deny, got %q", dec)
+	}
+	if res, _ := ws.EvidenceSources.ResolveEvidenceSource(ctx, aliceCase, edgeCase.CaseID, "telemetry-event", "ev-rev-1", "event:src-dns@ev-rev-1"); res.Allowed {
+		t.Fatalf("FreshnessUnauthorized ResolveEvidenceSource expected Allowed=false, got %+v", res)
+	}
+	// FreshnessUnavailable -> "missing" in AuthorizeSourceRead!
+	if err := ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-dns",
+		Status: search.FreshnessUnavailable, Available: false, FailureCode: "source-unavailable", CheckedAt: now,
+	}); err != nil {
+		t.Fatalf("SetSourceFreshness unavailable: %v", err)
+	}
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, pAlice, telIdent, search.PermissionTelemetryRead); dec != "missing" {
+		t.Fatalf("FreshnessUnavailable AuthorizeSourceRead expected missing, got %q", dec)
+	}
+	// Restore FreshnessFresh, test bad origin & unknown kind & unauthorized result/document in ResolveEvidenceSource!
+	if err := ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "src-dns", Status: search.FreshnessFresh, Available: true, CheckedAt: now,
+	}); err != nil {
+		t.Fatalf("SetSourceFreshness fresh: %v", err)
+	}
+	if res, _ := ws.EvidenceSources.ResolveEvidenceSource(ctx, aliceCase, edgeCase.CaseID, "telemetry-event", "ev-rev-1", "bad-origin"); res.Exists || res.Allowed {
+		t.Fatalf("bad origin expected empty resolved source, got %+v", res)
+	}
+	if res, _ := ws.EvidenceSources.ResolveEvidenceSource(ctx, aliceCase, edgeCase.CaseID, "unsupported-kind", "x", "x"); res.Exists || res.Allowed {
+		t.Fatalf("unsupported kind expected empty resolved source, got %+v", res)
+	}
+	noPermCaller := aliceCase
+	noPermCaller.Permissions = []string{casequeue.PermCaseRead}
+	if res, _ := ws.EvidenceSources.ResolveEvidenceSource(ctx, noPermCaller, edgeCase.CaseID, "result", "res-1", "res:1"); res.Allowed {
+		t.Fatalf("result without perm.govern.result.read must deny, got %+v", res)
+	}
+	if res, _ := ws.EvidenceSources.ResolveEvidenceSource(ctx, noPermCaller, edgeCase.CaseID, "telemetry-event", "ev-rev-1", "event:src-dns@ev-rev-1"); res.Allowed {
+		t.Fatalf("telemetry-event without telemetry read perm must deny, got %+v", res)
+	}
+	// VerifyHuntPromotion SelectedEvents branch (authorized event vs non-member event vs revoked source)!
+	promWithEv := promLive.Clone()
+	promWithEv.PromotionID = "prom-with-ev-1"
+	promWithEv.SelectedEvents = []hunt.PromotedEventRef{{EventRef: "ev-rev-1", SourceRef: "src-dns", JobID: realJob.ID, RunID: realJob.RunID}}
+	promWithEv.PayloadDigest = hunt.ComputeCasePromotionDigest(promWithEv)
+	_ = ws.HuntStore.SavePromotion(ctx, promWithEv)
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promWithEv); err != nil {
+		t.Fatalf("VerifyHuntPromotion with valid SelectedEvents failed: %v", err)
+	}
+	promBogusEv := promLive.Clone()
+	promBogusEv.PromotionID = "prom-bogus-ev-1"
+	promBogusEv.SelectedEvents = []hunt.PromotedEventRef{{EventRef: "ev-not-in-job", SourceRef: "src-dns", JobID: realJob.ID, RunID: realJob.RunID}}
+	promBogusEv.PayloadDigest = hunt.ComputeCasePromotionDigest(promBogusEv)
+	_ = ws.HuntStore.SavePromotion(ctx, promBogusEv)
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, promBogusEv); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("VerifyHuntPromotion with event not in Job.ResultRefs must fail ErrUnauthorized, got %v", err)
+	}
+	// Additional nil/canceled/expired fail-closed branches on WorkspaceHandoffVerifier & WorkspaceReferenceResolver.
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, aliceCase, nil); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("nil promotion must fail ErrUnauthorized, got %v", err)
+	}
+	if _, err := ws.HandoffVerifier.VerifyEventSearchLink(ctx, aliceCase, nil); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("nil search link must fail ErrUnauthorized, got %v", err)
+	}
+	if _, err := ws.HandoffVerifier.VerifyEventInspectionLink(ctx, aliceCase, nil); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("nil inspection link must fail ErrUnauthorized, got %v", err)
+	}
+	if _, err := ws.HandoffVerifier.VerifyArtifactProposal(ctx, aliceCase, nil); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("nil artifact proposal must fail ErrUnauthorized, got %v", err)
+	}
+	if _, err := ws.HandoffVerifier.VerifyEvidenceCandidate(ctx, aliceCase, nil); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("nil evidence candidate must fail ErrUnauthorized, got %v", err)
+	}
+	// Expired VerifyEventSearchLink fails closed with ErrConflict!
+	ws.HandoffVerifier.WithClock(func() time.Time { return now.Add(2 * time.Hour) })
+	if _, err := ws.HandoffVerifier.VerifyEventSearchLink(ctx, aliceCase, edgeLinkDraft); !errors.Is(err, casequeue.ErrConflict) {
+		t.Fatalf("expired search link must fail ErrConflict, got %v", err)
+	}
+	ws.HandoffVerifier.WithClock(func() time.Time { return now })
+	// Revoked telemetry-source denies AuthorizeSourceRead & ResolveEvidenceSource!
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "telemetry-source", "src-dns")
+	if dec, _ := ws.SourceAuthority.AuthorizeSourceRead(ctx, pAlice, telIdent, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("revoked telemetry-source expected deny, got %q", dec)
+	}
+	if res, _ := ws.EvidenceSources.ResolveEvidenceSource(ctx, aliceCase, edgeCase.CaseID, "telemetry-event", "ev-rev-1", "event:src-dns@ev-rev-1"); res.Allowed {
+		t.Fatalf("revoked telemetry-source ResolveEvidenceSource expected Allowed=false, got %+v", res)
+	}
+	// Caller without telemetry-read permission fails VerifyHuntPromotion SelectedEvents!
+	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, noPermCaller, promWithEv); !errors.Is(err, casequeue.ErrUnauthorized) {
+		t.Fatalf("missing perms must fail VerifyHuntPromotion SelectedEvents ErrUnauthorized, got %v", err)
 	}
 }

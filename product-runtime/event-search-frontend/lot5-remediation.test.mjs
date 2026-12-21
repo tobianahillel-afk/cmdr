@@ -437,4 +437,152 @@ test("search-http transport fail-closed abort, HTTP status, oversized, and malfo
   // Actions transport also rejects non-OK status fail-closed.
   const actDeny = createInspectionActionsHTTPTransport({ fetchImpl: async () => makeResp(403, "{}") });
   await assert.rejects(() => actDeny.fieldCopy({ tenantRef: "tenant-a", environmentRef: "prod", eventRef: "ev-1", jobId: "j1", runId: "r1", correlationId: "c1", sourceHint: "edr", field: "host" }), (e) => e.code === "revoked");
+
+  // P1-04: HTTP 206 partial-read results (incomplete: true, missingResultCount, readFailures) MUST render
+  // shellState.kind === "partial" AND >24-field / empty / multiline Go fields MUST sanitize without crashing!
+  const wideFields = { empty: "", multiline: "line1\nline2\tval" };
+  for (let i = 0; i < 30; i += 1) {
+    wideFields[`f_${String(i).padStart(2, "0")}`] = `val-${i}`;
+  }
+  const partial206Fetch = async (url) => {
+    if (url === "/investigate/event-search/execute") {
+      return makeResp(200, JSON.stringify({
+        kind: "search-job", jobId: "job-206", runId: "run-206", state: "completed", functionalState: "completed",
+        tenantRef: "tenant-a", environmentRef: "prod", timeStart: req.timeStart, timeEnd: req.timeEnd,
+        sources: ["edr"], correlationId: "corr-206", queryVersion: "v1",
+        resultRefs: [{ source: "edr", ref: "ev-1" }], failedSources: [],
+        sourceFreshness: [{ source: "edr", status: "fresh", available: true, stale: false, checkedAt: "2026-12-21T10:59:00Z" }],
+        totalMatches: 1,
+      }));
+    }
+    if (url === "/investigate/event-search/results") {
+      return makeResp(206, JSON.stringify({
+        kind: "search-results", jobId: "job-206", runId: "run-206", jobState: "completed", functionalState: "partial",
+        expired: false, incomplete: true, missingResultCount: 1,
+        readFailures: [{ source: "edr", eventRef: "ev-2", kind: "not_found", code: "event-not-found" }],
+        totalMatches: 1, offset: 0, limit: 50,
+        rows: [{
+          tenantRef: "tenant-a", environmentRef: "prod", eventRef: "ev-1", source: "edr",
+          occurredAt: "2026-12-21T10:30:00Z", ingestedAt: "2026-12-21T10:31:00Z", fields: wideFields,
+        }],
+        aggregations: [], failedSources: [],
+        sourceFreshness: [{ source: "edr", status: "fresh", available: true, stale: false, checkedAt: "2026-12-21T10:59:00Z" }],
+      }));
+    }
+    return makeResp(404, "{}");
+  };
+  const ctrl206 = createEventSearchController({
+    expectedContext: { tenantId: "tenant-a", environmentId: "prod" },
+    transport: createSearchHTTPTransport({ fetchImpl: partial206Fetch }),
+  });
+  const out206 = await ctrl206.execute(
+    { tenantId: "tenant-a", environmentId: "prod", from: req.timeStart, to: req.timeEnd, sources: ["edr"], query: "action=login" },
+    { correlationId: "corr-206", queryVersion: "v1" },
+  );
+  assert.equal(out206.shellState.kind, "partial", "P1-04: HTTP 206 incomplete results must surface partial shellState");
+  assert.equal(out206.job.incomplete, true);
+  assert.equal(out206.job.missingResultCount, 1);
+  assert.equal(out206.projections.length, 1);
+  assert.equal(Object.keys(out206.projections[0].summary).length, 24);
+  assert.equal(out206.projections[0].summary.empty, undefined);
+
+  // P2-02: Bare renderer.setSelected("ev-shared") on colliding sources MUST select NEITHER row;
+  // composite { source, ref } selects ONLY the exact matching row!
+  const createFakeEl = (tag) => {
+    const el = {
+      tagName: tag,
+      attributes: Object.create(null),
+      children: [],
+      parent: undefined,
+      textContent: "",
+      scrollTop: 0,
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k]; },
+      addEventListener() {},
+      focus() { this.focused = true; },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n.parent) {
+            const idx = n.parent.children.indexOf(n);
+            if (idx >= 0) n.parent.children.splice(idx, 1);
+          }
+          n.parent = this;
+          this.children.push(n);
+        }
+      },
+      remove() {
+        if (!this.parent) return;
+        const idx = this.parent.children.indexOf(this);
+        if (idx >= 0) this.parent.children.splice(idx, 1);
+        this.parent = undefined;
+      },
+    };
+    return el;
+  };
+  const doc = { createElement: (tag) => createFakeEl(tag) };
+  const mount = doc.createElement("div");
+  const renderer = createResultRenderer(doc, mount, { selectedRef: "ev-shared" });
+  const win = createResultWindow([
+    { ref: "ev-shared", source: "edr", tenantRef: "tenant-a", environmentRef: "prod", eventTime: "2026-12-21T10:10:00Z", summary: { host: "h1" } },
+    { ref: "ev-shared", source: "cloud", tenantRef: "tenant-a", environmentRef: "prod", eventTime: "2026-12-21T10:11:00Z", summary: { host: "h2" } },
+  ], { size: 10 });
+  renderer.render(win);
+  assert.equal(renderer.getRowNode({ source: "edr", ref: "ev-shared" }).getAttribute("aria-selected"), "false");
+  assert.equal(renderer.getRowNode({ source: "cloud", ref: "ev-shared" }).getAttribute("aria-selected"), "false");
+  renderer.setSelected("ev-shared");
+  assert.equal(renderer.getRowNode({ source: "edr", ref: "ev-shared" }).getAttribute("aria-selected"), "false");
+  assert.equal(renderer.getRowNode({ source: "cloud", ref: "ev-shared" }).getAttribute("aria-selected"), "false");
+  renderer.setSelected({ source: "edr", ref: "ev-shared" });
+  assert.equal(renderer.getRowNode({ source: "edr", ref: "ev-shared" }).getAttribute("aria-selected"), "true");
+  assert.equal(renderer.getRowNode({ source: "cloud", ref: "ev-shared" }).getAttribute("aria-selected"), "false");
+
+  // P2-02: Inspection journey MUST reject opening OR returning/pivoting when search shellState is "expired"!
+  const expRow = { ref: "ev-exp", source: "edr", eventTime: "2026-12-21T10:10:00.000Z", summary: { host: "h1" } };
+  const expWin = createResultWindow([expRow], { size: 10 });
+  const expFrom = "2026-12-21T10:00:00.000Z";
+  const expTo = "2026-12-21T11:00:00.000Z";
+  let mockShellKind = "expired";
+  const mockSearchCtrl = {
+    getView: () => ({
+      job: {
+        jobId: "job-exp", runId: "run-exp", correlationId: "corr-exp",
+        tenantRef: "tenant-a", environmentRef: "prod",
+        timeStart: expFrom, timeEnd: expTo, queryVersion: "v1", sources: ["edr"],
+      },
+      resultWindow: expWin,
+      shellState: { kind: mockShellKind },
+    }),
+  };
+  const expJourney = createEventInspectionJourney({
+    searchController: mockSearchCtrl,
+    transport: {
+      inspect: async () => ({
+        kind: "inspection", eventRef: "ev-exp", tenantRef: "tenant-a", environmentRef: "prod",
+        correlationId: "corr-exp", state: "available",
+        source: { sourceRef: "edr", dataSourceRef: "edr-ds" },
+        parser: { parserRef: "p1", version: "1", status: "ok" },
+        sourceFields: { host: "h1" }, normalizedFields: {},
+        raw: { access: "denied" }, rendered: { access: "allowed", text: "host=h1" },
+      }),
+      draftPivot: async () => ({ kind: "pivot-draft", query: "host=h1" }),
+    },
+  });
+  const searchScope = {
+    tenantId: "tenant-a", environmentId: "prod",
+    from: expFrom, to: expTo, sources: ["edr"], query: "action=login",
+  };
+  await assert.rejects(
+    () => expJourney.open(searchScope, { ref: "ev-exp", source: "edr" }),
+    (err) => err.code === "not-authorized-result",
+    "P2-02: open() must reject when search shellState is expired",
+  );
+  mockShellKind = "results";
+  const openOk = await expJourney.open(searchScope, { ref: "ev-exp", source: "edr" });
+  assert.equal(openOk.kind, "inspected");
+  mockShellKind = "expired";
+  await assert.rejects(
+    () => expJourney.draftPivot("host", "h1"),
+    (err) => err.code === "pivot-not-available",
+    "P2-02: draftPivot() must fail closed once search shellState becomes expired",
+  );
 });

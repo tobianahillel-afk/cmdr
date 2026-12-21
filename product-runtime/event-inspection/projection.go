@@ -123,9 +123,9 @@ func projectEvent(in Input, requireAuthorizedEnv bool) Result {
 		TenantRef: in.TenantRef, EnvironmentRef: in.EnvironmentRef, EventRef: in.Event.Ref,
 		OccurredAt: occurredAt, IngestedAt: ingestedAt,
 		CorrelationID: in.CorrelationID, State: evState, Source: in.Event.Source, Parser: in.Event.Parser,
-		SourceFields: filterRedactedMap(in.Event.SourceFields, in.RedactedFields),
+		SourceFields:     filterRedactedMap(in.Event.SourceFields, in.RedactedFields),
 		NormalizedFields: filterRedactedMap(in.Event.NormalizedFields, in.RedactedFields),
-		MissingFields: filterRedactedSlice(in.Event.MissingFields, in.RedactedFields), Enrichments: enrichments,
+		MissingFields:    filterRedactedSlice(in.Event.MissingFields, in.RedactedFields), Enrichments: enrichments,
 	}
 	if in.RawAccessDecision == AccessAllow {
 		if !redactionsActive {

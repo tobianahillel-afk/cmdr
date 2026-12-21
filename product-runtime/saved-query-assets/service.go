@@ -2394,11 +2394,15 @@ func (s *SavedQueryAssetService) ListExecutionHistoryFiltered(
 	return filtered, ErrorNone
 }
 
-// validParameterLiteral enforces safe, single-token literal parameter values (P1-1),
-// rejecting boolean/operator injection (whitespace, =, !=, ~), placeholder chaining ({, }),
-// quoting/escapes, control chars, and raw secrets.
+// validParameterLiteral enforces safe, single-token literal parameter values (P1-1 / P2-01),
+// rejecting boolean/operator injection (whitespace, =, !=, ~, :, [, ], AND/OR/NOT),
+// placeholder chaining ({, }), quoting/escapes, control chars, and raw secrets.
 func validParameterLiteral(v string) bool {
 	if len(v) == 0 || len(v) > 256 || !utf8.ValidString(v) || hasForbiddenControl(v) || eventsearch.ContainsRawSecret(v) {
+		return false
+	}
+	switch v {
+	case "AND", "OR", "NOT":
 		return false
 	}
 	for _, r := range v {
@@ -2406,7 +2410,7 @@ func validParameterLiteral(v string) bool {
 			return false
 		}
 		switch r {
-		case '"', '\'', '(', ')', '\\', ';', '=', '!', '~', '{', '}':
+		case '"', '\'', '(', ')', '\\', ';', '=', '!', '~', '{', '}', ':', '[', ']':
 			return false
 		}
 	}

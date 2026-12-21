@@ -1324,6 +1324,18 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 	if !validAuditContext(audit) {
 		return nil, ErrInvalidAuditContext
 	}
+	// P1-05 / INV-S11: Authorize OpJobRecover upfront BEFORE scanning ListAll across tenants so
+	// unauthorized callers are always denied (eliminating 0-job bypass & cross-tenant existence oracle).
+	if err := c.orchestrator.authorizer.AuthorizeOperation(ctx, OperationAuthRequest{
+		Operation: OpJobRecover,
+		ActorRef:  audit.ActorRef,
+		Rationale: audit.Rationale,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, ErrOperationUnauthorized
+	}
 	all, err := c.store.ListAll(ctx)
 	if err != nil {
 		return nil, err
@@ -1362,10 +1374,14 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 			c.mu.Unlock()
 			return recovered, tErr
 		}
-		// INV-S11: Strictly enforce server-side OpJobRecover authority before inspecting leases or recovering any job.
+		// INV-S11: Verify per-job OpJobRecover scope after upfront recovery authorization; skip unauthorized
+		// foreign-tenant jobs without aborting recovery of the caller's authorized tenant jobs.
 		if authErr := c.orchestrator.authorize(ctx, OpJobRecover, latest, audit, true); authErr != nil {
 			c.mu.Unlock()
-			return recovered, authErr
+			if errors.Is(authErr, context.Canceled) || errors.Is(authErr, context.DeadlineExceeded) {
+				return recovered, authErr
+			}
+			continue
 		}
 		// INV-S11: Respect unexpired durable execution leases owned by another live coordinator process.
 		if !latest.ExecutionLeaseExpiresAt.IsZero() && now.Before(latest.ExecutionLeaseExpiresAt) {

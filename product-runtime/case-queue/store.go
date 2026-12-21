@@ -253,6 +253,7 @@ type CallerContext struct {
 	AuthorizedTenants      []string
 	EnvironmentRef         string
 	AuthorizedEnvironments []string
+	Teams                  []string
 	Permissions            []string
 	CorrelationID          string
 }
@@ -890,6 +891,9 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 		}
 		if vv.ContentDigest != "" && vv.ContentDigest != ComputeSavedViewDigest(vv) {
 			return fmt.Errorf("%w: saved view version %s@%s content_digest mismatch", ErrStoreInvalid, vv.ViewID, vv.Version)
+		}
+		if vv.Version == parent.Version && parent.ContentDigest != "" && vv.ContentDigest != parent.ContentDigest {
+			return fmt.Errorf("%w: saved view latest version %s@%s digest disagrees with parent", ErrStoreInvalid, vv.ViewID, vv.Version)
 		}
 		vk := savedViewVerKey{tenant: vv.TenantRef, viewID: vv.ViewID, version: vv.Version}
 		if seenViewVers[vk] {

@@ -204,8 +204,12 @@ func TestPhase3EventSearchEnginePersistenceAndCaseLink(t *testing.T) {
 	}
 
 	// OPEN-013 & OPEN-014 Case Result Link preparation:
-	// 1. Fails closed when Class2PolicyPort is nil or denies!
+	// 1. Fails closed when Class2PolicyPort is nil or denies, or TelemetryReadPolicy is nil!
+	linkPol := NewCanonicalTelemetryReadPolicy()
+	linkPol.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, false, true, true)
+	linkPol.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
 	linkReq := CaseResultLinkRequest{
+		Policy: linkPol, ExecutionStore: execStore, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"src-edr"}, Permissions: perms,
@@ -219,8 +223,12 @@ func TestPhase3EventSearchEnginePersistenceAndCaseLink(t *testing.T) {
 	if _, err := PrepareCaseResultLink(ctx, jobStore, stubClass2Policy{allow: false}, linkReq); !errors.Is(err, ErrPolicyRequired) {
 		t.Fatalf("denied OPEN-013 policy must fail closed, got %v", err)
 	}
-	// 2. Rejects revoked source, non-member event, or raw secret rationale!
+	// 2. Rejects revoked source (via TelemetryReadPolicy), non-member event, or raw secret rationale!
+	revokedPol := NewCanonicalTelemetryReadPolicy()
+	revokedPol.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, false, true, true)
+	revokedPol.GrantSource("analyst-1", "tenant-a", "env-prod", "src-cloud")
 	revokedSrcReq := linkReq
+	revokedSrcReq.Policy = revokedPol
 	revokedSrcReq.AuthorizedSources = []string{"src-cloud"}
 	if _, err := PrepareCaseResultLink(ctx, jobStore, stubClass2Policy{allow: true}, revokedSrcReq); !errors.Is(err, ErrOperationUnauthorized) {
 		t.Fatalf("revoked source link must fail unauthorized, got %v", err)
@@ -768,7 +776,11 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	dupEvJob.Version = 3
 	dupEvJob.ResultRefs = []ResultReference{{Source: "s1", Ref: "ev-shared-id"}, {Source: "s2", Ref: "ev-shared-id"}}
 	_, _ = js.CompareAndSwap(ctx, 2, dupEvJob)
+	p22Pol := NewCanonicalTelemetryReadPolicy()
+	p22Pol.GrantScope("a1", "tenant-a", "env-prod", true, true, false, true, true)
+	p22Pol.GrantSource("a1", "tenant-a", "env-prod", "s1")
 	linkP22, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy:    p22Pol,
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1",
 		Rationale: "P2-2 authorized source not shadowed by unauthorized source", SelectedEventRefs: []string{"ev-shared-id"}, JobID: "job-p2-2",
@@ -834,18 +846,21 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	}
 	// PrepareCaseResultLink: policy denial, invalid secret rationale, unattached event ref, and env mismatch!
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: false}, CaseResultLinkRequest{
+		Policy:    p22Pol,
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-noexec",
 	}); !errors.Is(err, ErrPolicyRequired) {
 		t.Fatalf("policy denial must fail ErrPolicyRequired, got %v", err)
 	}
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy:    p22Pol,
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "password=" + "syntheticPass123", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-noexec",
 	}); !errors.Is(err, ErrInvalidAuditContext) {
 		t.Fatalf("secret rationale must fail ErrInvalidAuditContext, got %v", err)
 	}
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy:    p22Pol,
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"not-in-job"}, JobID: "job-comp-noexec",
 	}); !errors.Is(err, ErrTelemetryEventNotFound) {

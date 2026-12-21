@@ -346,11 +346,11 @@ func validatePromotionPackage(p *CasePromotionPackage) error {
 		p.HuntMutatedIntoCase || p.AutoConfirmedFinding {
 		return fmt.Errorf("%w: invalid case promotion package", ErrHuntStoreInvalid)
 	}
-	if !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(p.PreparedAt) {
-		return fmt.Errorf("%w: promotion expires_at precedes prepared_at", ErrHuntStoreInvalid)
+	if p.ExpiresAt.IsZero() || !p.ExpiresAt.After(p.PreparedAt) {
+		return fmt.Errorf("%w: promotion expires_at must be strictly after prepared_at", ErrHuntStoreInvalid)
 	}
-	if p.PayloadDigest != "" && p.PayloadDigest != ComputeCasePromotionDigest(p) {
-		return fmt.Errorf("%w: promotion payload_digest mismatch", ErrHuntStoreInvalid)
+	if p.PayloadDigest == "" || p.PayloadDigest != ComputeCasePromotionDigest(p) {
+		return fmt.Errorf("%w: promotion payload_digest missing or mismatch", ErrHuntStoreInvalid)
 	}
 	return nil
 }

@@ -404,6 +404,69 @@ func (s *InMemoryInspectionHandoffStore) GetEvidenceCandidateDraft(ctx context.C
 	return cp, nil
 }
 
+func (s *InMemoryInspectionHandoffStore) DeleteCaseLinkDraft(ctx context.Context, tenantRef, draftID string) error {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return ErrInvalidHandoffStore
+	}
+	key := handoffDraftKey{tenantRef: tenantRef, draftID: draftID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, ok := s.caseLinks[key]
+	if !ok {
+		return nil
+	}
+	delete(s.caseLinks, key)
+	if s.onCommit != nil {
+		if err := s.onCommit(s.snapshotLocked()); err != nil {
+			s.caseLinks[key] = prev
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *InMemoryInspectionHandoffStore) DeleteArtifactProposalDraft(ctx context.Context, tenantRef, draftID string) error {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return ErrInvalidHandoffStore
+	}
+	key := handoffDraftKey{tenantRef: tenantRef, draftID: draftID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, ok := s.artifactProposals[key]
+	if !ok {
+		return nil
+	}
+	delete(s.artifactProposals, key)
+	if s.onCommit != nil {
+		if err := s.onCommit(s.snapshotLocked()); err != nil {
+			s.artifactProposals[key] = prev
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *InMemoryInspectionHandoffStore) DeleteEvidenceCandidateDraft(ctx context.Context, tenantRef, draftID string) error {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return ErrInvalidHandoffStore
+	}
+	key := handoffDraftKey{tenantRef: tenantRef, draftID: draftID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, ok := s.evidenceCandidates[key]
+	if !ok {
+		return nil
+	}
+	delete(s.evidenceCandidates, key)
+	if s.onCommit != nil {
+		if err := s.onCommit(s.snapshotLocked()); err != nil {
+			s.evidenceCandidates[key] = prev
+			return err
+		}
+	}
+	return nil
+}
+
 // FileInspectionHandoffStore persists Event Inspection handoff drafts durably with Option-A
 // cross-instance locking (reload-before-read, reload-before-write, atomic 0600 temp-file + fsync).
 type FileInspectionHandoffStore struct {
@@ -638,6 +701,22 @@ func (s *FileInspectionHandoffStore) GetEvidenceCandidateDraft(ctx context.Conte
 		return e
 	})
 	return out, err
+}
+
+func (s *FileInspectionHandoffStore) DeleteCaseLinkDraft(ctx context.Context, tenantRef, draftID string) error {
+	return s.withLock(ctx, func() error { return s.InMemoryInspectionHandoffStore.DeleteCaseLinkDraft(ctx, tenantRef, draftID) })
+}
+
+func (s *FileInspectionHandoffStore) DeleteArtifactProposalDraft(ctx context.Context, tenantRef, draftID string) error {
+	return s.withLock(ctx, func() error {
+		return s.InMemoryInspectionHandoffStore.DeleteArtifactProposalDraft(ctx, tenantRef, draftID)
+	})
+}
+
+func (s *FileInspectionHandoffStore) DeleteEvidenceCandidateDraft(ctx context.Context, tenantRef, draftID string) error {
+	return s.withLock(ctx, func() error {
+		return s.InMemoryInspectionHandoffStore.DeleteEvidenceCandidateDraft(ctx, tenantRef, draftID)
+	})
 }
 
 func acquireInspectionHandoffLock(ctx context.Context, snapshotPath string) (func(), error) {

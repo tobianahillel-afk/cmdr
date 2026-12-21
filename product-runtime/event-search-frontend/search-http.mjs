@@ -95,6 +95,28 @@ async function postBoundedJSON(fetchImpl, route, body, signal, allowStatuses = [
   }
 }
 
+function sanitizeSummaryFields(rawFields) {
+  if (!rawFields || typeof rawFields !== "object" || Array.isArray(rawFields)) {
+    return {};
+  }
+  const out = {};
+  let count = 0;
+  for (const key of Object.keys(rawFields).sort()) {
+    if (count >= 24) break;
+    const normKey = key.trim();
+    if (!normKey || normKey.length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(normKey)) {
+      continue;
+    }
+    const rawVal = rawFields[key];
+    if (typeof rawVal !== "string") continue;
+    const cleaned = rawVal.replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim();
+    if (!cleaned) continue;
+    out[normKey] = cleaned.length > 256 ? cleaned.slice(0, 256) : cleaned;
+    count += 1;
+  }
+  return out;
+}
+
 function mapJobAndResultsToOutcome(jobData, resultsData, request) {
   const expired = jobData.expired === true || jobData.functionalState === "expired" ||
     resultsData?.expired === true || resultsData?.functionalState === "expired";
@@ -106,7 +128,7 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
     environmentRef: row.environmentRef,
     eventTime: row.occurredAt,
     ...(row.ingestedAt ? { ingestedTime: row.ingestedAt } : {}),
-    summary: row.fields ?? {},
+    summary: sanitizeSummaryFields(row.fields),
   }));
   const resultRefs = expired
     ? []
@@ -115,6 +137,20 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
     source: f.source,
     code: f.code,
   }));
+  const readFailures = (resultsData?.readFailures ?? []).map((rf) => ({
+    source: rf.source,
+    ...(rf.eventRef ? { eventRef: rf.eventRef } : {}),
+    kind: rf.kind,
+    code: rf.code,
+  }));
+  const missingResultCount = typeof resultsData?.missingResultCount === "number" ? resultsData.missingResultCount : 0;
+  const incomplete = !expired && (
+    resultsData?.incomplete === true ||
+    resultsData?.functionalState === "partial" ||
+    missingResultCount > 0 ||
+    readFailures.length > 0
+  );
+  const effectiveFunctionalState = resultsData?.functionalState ?? jobData.functionalState;
   const rawFreshness = resultsData?.sourceFreshness ?? jobData.sourceFreshness ?? [];
   const hasStale = rawFreshness.some((fr) => fr.stale === true || fr.status === "stale");
   const freshness = rawFreshness.map((fr) => ({
@@ -128,8 +164,9 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
     jobId: jobData.jobId,
     runId: jobData.runId,
     state,
-    ...(jobData.functionalState ? { functionalState: jobData.functionalState } : {}),
+    ...(effectiveFunctionalState ? { functionalState: effectiveFunctionalState } : {}),
     ...(expired ? { expired: true } : {}),
+    ...(incomplete ? { incomplete: true, missingResultCount, readFailures } : {}),
     tenantRef: jobData.tenantRef ?? request.tenantRef,
     environmentRef: jobData.environmentRef ?? request.environmentRef,
     timeStart: jobData.timeStart ?? request.timeStart,
@@ -142,11 +179,11 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
     failedSources,
     projections,
   };
-  if (!expired && (state === "partial" || (state === "completed" && hasStale))) {
+  if (!expired && (state === "partial" || incomplete || (state === "completed" && hasStale))) {
     out.freshness = freshness.length > 0
       ? freshness
       : (out.sources.map((s) => ({ source: s, status: "unknown-freshness" })));
-    out.consequence = state === "partial"
+    out.consequence = (state === "partial" || incomplete)
       ? "One or more telemetry sources failed or returned incomplete data."
       : "One or more telemetry sources returned stale data.";
     if (hasStale) {

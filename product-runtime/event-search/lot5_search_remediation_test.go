@@ -1227,6 +1227,233 @@ func TestLot5_EventSearchBackendPolicyAndEdgeCoverage(t *testing.T) {
 	}
 }
 
+type erroringReadPolicy struct{ err error }
+
+func (p erroringReadPolicy) EvaluateTelemetryRead(_ context.Context, req TelemetryReadRequest) (TelemetryReadDecision, error) {
+	if req.Source == "" {
+		return TelemetryReadDecision{
+			Allowed:              true,
+			SearchJobReadAllowed: true,
+			TelemetryReadAllowed: true,
+			AggregateAllowed:     true,
+		}, nil
+	}
+	return TelemetryReadDecision{}, p.err
+}
+
+// TestLot5_L2Regressions_P101_P104_P105_P203 covers all event-search L2 findings:
+// - P1-01: DeterministicQueryBackend with readPolicy != nil fails closed when ActorRef == "".
+// - P1-04: QueryAuthorizedResults propagates source-level PDP errors as Incomplete + ErrTelemetryInfrastructure.
+// - P1-05: RecoverInterruptedRuns enforces OpJobRecover upfront even when 0 orphaned jobs exist.
+// - P2-03: PrepareCaseResultLink requires Policy != nil & checks ExecutionStore TTL; ValidateExecutionBinding rejects forged QueryRef/SavedAssetID/ActorRef.
+func TestLot5_L2Regressions_P101_P104_P105_P203(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+
+	// P1-01: Empty ActorRef with readPolicy != nil MUST fail closed (never bypass redaction)!
+	tel := NewInMemoryTelemetryEventStore()
+	_ = tel.PutEvent(ctx, TelemetryRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", DataSourceRef: "ds",
+		EventRef: "ev-1", OccurredAt: now.Add(-time.Minute), IngestedAt: now,
+		SourceFields: map[string]string{"pii_note": "CLASSIFIED-VAL"},
+	})
+	_ = tel.SetSourceFreshness(ctx, SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", Status: FreshnessFresh, Available: true, CheckedAt: now,
+	})
+	execStore := NewInMemoryQueryExecutionStore()
+	backend, _ := NewDeterministicQueryBackend(tel, execStore)
+	rp := NewCanonicalTelemetryReadPolicy()
+	rp.GrantScope("alice", "tenant-a", "prod", true, true, false, true, true, "pii_note")
+	rp.GrantSource("alice", "tenant-a", "prod", "edr")
+	backend.WithClock(func() time.Time { return now }).WithReadPolicy(rp)
+	resNoActor, err := backend.Execute(ctx, BackendRequest{
+		JobID: "j1", RunID: "r1", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		TimeStart: now.Add(-time.Hour), TimeEnd: now.Add(time.Minute),
+		Sources: []string{"edr"}, QueryText: `pii_note="CLASSIFIED-VAL"`, QueryVersion: "v1", CorrelationID: "c1",
+		ActorRef: "", // empty ActorRef MUST NOT bypass readPolicy!
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(resNoActor.ResultRefs) != 0 || len(resNoActor.FailedSources) != 1 || resNoActor.FailedSources[0].Code != "source-unauthorized" {
+		t.Fatalf("P1-01: empty ActorRef must fail closed as source-unauthorized, got %+v", resNoActor)
+	}
+	// P1-01: PDP error & denied source in DeterministicQueryBackend.Execute both fail closed as source-unauthorized; canceled propagates!
+	errBackend, _ := NewDeterministicQueryBackend(tel, execStore)
+	errBackend.WithClock(func() time.Time { return now }).WithReadPolicy(erroringReadPolicy{err: errors.New("pdp-down")})
+	resPDPErr, err := errBackend.Execute(ctx, BackendRequest{
+		JobID: "j2", RunID: "r2", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		TimeStart: now.Add(-time.Hour), TimeEnd: now.Add(time.Minute),
+		Sources: []string{"edr"}, QueryText: `edr`, QueryVersion: "v1", CorrelationID: "c2", ActorRef: "alice",
+	})
+	if err != nil || len(resPDPErr.ResultRefs) != 0 || len(resPDPErr.FailedSources) != 1 || resPDPErr.FailedSources[0].Code != "source-unauthorized" {
+		t.Fatalf("P1-01: PDP error in backend must fail closed, got %+v err=%v", resPDPErr, err)
+	}
+	errBackend.WithReadPolicy(erroringReadPolicy{err: context.Canceled})
+	if _, err := errBackend.Execute(ctx, BackendRequest{
+		JobID: "j3", RunID: "r3", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		TimeStart: now.Add(-time.Hour), TimeEnd: now.Add(time.Minute),
+		Sources: []string{"edr"}, QueryText: `edr`, QueryVersion: "v1", CorrelationID: "c3", ActorRef: "alice",
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P1-01: context.Canceled from PDP must propagate, got %v", err)
+	}
+	// Denied actor in backend readPolicy fails closed.
+	resDenied, err := backend.Execute(ctx, BackendRequest{
+		JobID: "j4", RunID: "r4", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		TimeStart: now.Add(-time.Hour), TimeEnd: now.Add(time.Minute),
+		Sources: []string{"edr"}, QueryText: `edr`, QueryVersion: "v1", CorrelationID: "c4", ActorRef: "mallory",
+	})
+	if err != nil || len(resDenied.ResultRefs) != 0 || len(resDenied.FailedSources) != 1 || resDenied.FailedSources[0].Code != "source-unauthorized" {
+		t.Fatalf("P1-01: unauthorized actor in backend must fail closed, got %+v err=%v", resDenied, err)
+	}
+
+	// P1-05: RecoverInterruptedRuns denies unauthorized OpJobRecover EVEN WHEN 0 jobs exist in store!
+	auth := newAllowAllAuthorizer()
+	auth.SetAllowed(OpJobRecover, false)
+	orch, _ := NewAuthorizedOrchestrator(backend, auth)
+	emptyJobStore := NewInMemorySearchJobStore()
+	coord, _ := NewSearchJobCoordinator(orch, emptyJobStore, WithExecutionStore(execStore))
+	if _, err := coord.RecoverInterruptedRuns(ctx, AuditContext{ActorRef: "unauth-actor", Rationale: "probe"}); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("P1-05: RecoverInterruptedRuns with 0 jobs must still enforce OpJobRecover upfront, got %v", err)
+	}
+	auth.SetAllowed(OpJobRecover, true)
+
+	// Run a real completed job to test P1-04 & P2-03.
+	job, err := coord.Create(ctx, Input{
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		TimeStart: now.Add(-time.Hour).Format(time.RFC3339), TimeEnd: now.Add(time.Minute).Format(time.RFC3339),
+		Sources: []string{"edr"}, AuthorizedSources: []string{"edr"},
+		Permissions:  []string{PermissionSearchExecute, PermissionQueryRead, PermissionSearchManage, PermissionSearchJobRead, PermissionTelemetryRead},
+		QueryPresent: true, QueryValid: true, QueryText: `edr`, RequireQueryText: true,
+		CorrelationID: "c-l2", QueryVersion: "v1",
+	}, AuditContext{ActorRef: "alice", Rationale: "l2 regression"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err = coord.Execute(ctx, "tenant-a", job.ID, AuditContext{ActorRef: "alice", Rationale: "exec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-04: QueryAuthorizedResults with failing PDP error returns Incomplete + ErrTelemetryInfrastructure!
+	pageErr, qErr := QueryAuthorizedResults(ctx, emptyJobStore, execStore, tel, now, ResultQueryRequest{
+		ActorRef: "alice", Policy: erroringReadPolicy{err: errors.New("pdp-timeout")},
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"}, JobID: job.ID,
+	})
+	if !errors.Is(qErr, ErrTelemetryInfrastructure) || !pageErr.Incomplete || len(pageErr.ReadFailures) == 0 {
+		t.Fatalf("P1-04: PDP error must yield Incomplete + ErrTelemetryInfrastructure, got page=%+v err=%v", pageErr, qErr)
+	}
+
+	// P2-03: PrepareCaseResultLink fails closed when Policy == nil, and rejects expired ExecutionStore!
+	perms := []string{PermissionSearchJobRead, PermissionTelemetryRead, PermissionCaseManage}
+	if _, err := PrepareCaseResultLink(ctx, emptyJobStore, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: nil, TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: perms, ActorRef: "alice",
+		JobID: job.ID, CaseRef: "c1", SelectedResults: []ResultReference{{Source: "edr", Ref: "ev-1"}},
+		Rationale: "nil policy", CorrelationID: "c-nil",
+	}); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("P2-03: nil Policy in PrepareCaseResultLink must fail ErrOperationUnauthorized, got %v", err)
+	}
+	if _, err := PrepareCaseResultLink(ctx, emptyJobStore, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: rp, ExecutionStore: execStore, Now: func() time.Time { return now.Add(48 * time.Hour) },
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: perms, ActorRef: "alice",
+		JobID: job.ID, CaseRef: "c1", SelectedResults: []ResultReference{{Source: "edr", Ref: "ev-1"}},
+		Rationale: "expired exec", CorrelationID: "c-exp",
+	}); !errors.Is(err, ErrResultsExpired) {
+		t.Fatalf("P2-03: expired ExecutionStore in PrepareCaseResultLink must fail ErrResultsExpired, got %v", err)
+	}
+
+	// P2-03: ValidateExecutionBinding rejects forged fields across ALL provenance bindings!
+	rec, err := execStore.GetExecution(ctx, "tenant-a", job.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*QueryExecutionRecord){
+		"forged-queryref": func(r *QueryExecutionRecord) { r.QueryRef = "forged-qref" },
+		"forged-assetid":  func(r *QueryExecutionRecord) { r.SavedAssetID = "forged-asset" },
+		"forged-actor":    func(r *QueryExecutionRecord) { r.ActorRef = "mallory" },
+		"forged-tenant":   func(r *QueryExecutionRecord) { r.TenantRef = "tenant-b" },
+		"forged-env":      func(r *QueryExecutionRecord) { r.EnvironmentRef = "staging" },
+		"forged-jobid":    func(r *QueryExecutionRecord) { r.JobID = "other-job" },
+		"forged-runid":    func(r *QueryExecutionRecord) { r.RunID = "other-run" },
+		"forged-qver":     func(r *QueryExecutionRecord) { r.QueryVersion = "v999" },
+		"forged-corr":     func(r *QueryExecutionRecord) { r.CorrelationID = "other-corr" },
+		"forged-qtext":    func(r *QueryExecutionRecord) { r.QueryText = "tampered=1" },
+	} {
+		forged := rec
+		mut(&forged)
+		if err := ValidateExecutionBinding(job, forged); !errors.Is(err, ErrInvalidIdentity) {
+			t.Fatalf("P2-03: ValidateExecutionBinding %s must fail ErrInvalidIdentity, got %v", name, err)
+		}
+	}
+	// P1-05: RecoverInterruptedRuns skips unauthorized foreign-tenant running jobs without aborting caller's tenant recovery!
+	mtStore := NewInMemorySearchJobStore()
+	mtAuth := &tenantScopedRecoverAuth{allowedTenant: "tenant-a"}
+	mtOrch, _ := NewAuthorizedOrchestrator(backend, mtAuth)
+	mtCoord, _ := NewSearchJobCoordinator(mtOrch, mtStore, WithExecutionStore(execStore))
+	mkRunning := func(ten, jid, rid string) SearchJob {
+		return SearchJob{
+			ID: jid, RunID: rid, State: JobRunning, Version: 2,
+			ExecutionOwner: "dead-worker", ExecutionLeaseExpiresAt: now.Add(-time.Minute), ExecutionFence: 1,
+			CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+			Provenance: JobProvenance{
+				TenantRef: ten, EnvironmentRef: "prod", QueryText: "edr", QueryVersion: "v1",
+				CorrelationID: "c-" + jid, ActorRef: "alice",
+				TimeStart: now.Add(-2 * time.Hour), TimeEnd: now, Sources: []string{"edr"},
+			},
+		}
+	}
+	mtStore.jobs[jobStoreKey{tenantRef: "tenant-a", jobID: "j-rec-a"}] = mkRunning("tenant-a", "j-rec-a", "r-rec-a")
+	mtStore.jobs[jobStoreKey{tenantRef: "tenant-b", jobID: "j-rec-b"}] = mkRunning("tenant-b", "j-rec-b", "r-rec-b")
+	recJobs, err := mtCoord.RecoverInterruptedRuns(ctx, AuditContext{ActorRef: "alice", Rationale: "tenant-a recover"})
+	if err != nil {
+		t.Fatalf("P1-05: multi-tenant RecoverInterruptedRuns should skip tenant-b and recover tenant-a, got err=%v", err)
+	}
+	if len(recJobs) != 1 || recJobs[0].ID != "j-rec-a" || recJobs[0].State != JobFailed {
+		t.Fatalf("P1-05: expected only tenant-a job recovered to failed, got %+v", recJobs)
+	}
+	if bJob, _ := mtStore.Get(ctx, "tenant-b", "j-rec-b"); bJob.State != JobRunning {
+		t.Fatalf("P1-05: unauthorized foreign tenant-b job must NOT be mutated, got state=%s", bJob.State)
+	}
+	// P2-03: PrepareCaseResultLink fails closed when ExecutionStore has no matching execution record or binding fails.
+	missingExecStore := NewInMemoryQueryExecutionStore()
+	if _, err := PrepareCaseResultLink(ctx, emptyJobStore, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: rp, ExecutionStore: missingExecStore, Now: func() time.Time { return now },
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: perms, ActorRef: "alice",
+		JobID: job.ID, CaseRef: "c1", SelectedResults: []ResultReference{{Source: "edr", Ref: "ev-1"}},
+		Rationale: "missing exec", CorrelationID: "c-miss",
+	}); !errors.Is(err, ErrResultsExpired) {
+		t.Fatalf("P2-03: missing execution record must fail ErrResultsExpired, got %v", err)
+	}
+	// P2-03: PrepareCaseResultLink rejects source-unauthorized telemetry policy on selected result.
+	if _, err := PrepareCaseResultLink(ctx, emptyJobStore, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: rp, ExecutionStore: execStore, Now: func() time.Time { return now },
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: perms, ActorRef: "mallory",
+		JobID: job.ID, CaseRef: "c1", SelectedResults: []ResultReference{{Source: "edr", Ref: "ev-1"}},
+		Rationale: "denied actor", CorrelationID: "c-deny",
+	}); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("P2-03: unauthorized actor must fail ErrOperationUnauthorized, got %v", err)
+	}
+}
+
+type tenantScopedRecoverAuth struct{ allowedTenant string }
+
+func (a *tenantScopedRecoverAuth) AuthorizeOperation(_ context.Context, req OperationAuthRequest) error {
+	if req.Operation == OpJobRecover && (req.TenantRef == "" || req.TenantRef == a.allowedTenant) {
+		return nil
+	}
+	return ErrOperationUnauthorized
+}
+
 func hbCoordErrCheck(ctx context.Context) error {
 	auth := newAllowAllAuthorizer()
 	orch, _ := NewAuthorizedOrchestrator(funcBackend{fn: func(_ context.Context, req BackendRequest) (BackendResult, error) {

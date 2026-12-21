@@ -330,4 +330,118 @@ func TestLot5_EventInspectionRedactionShadowingAndDurableHandoffStore(t *testing
 	if err := memIS.SaveEvidenceCandidateDraft(ctx, EvidenceCandidateDraft{}); err == nil {
 		t.Fatal("invalid SaveEvidenceCandidateDraft must fail")
 	}
+
+	// P2-05: Delete*Draft rollback semantics on both InMemoryInspectionHandoffStore and FileInspectionHandoffStore.
+	if err := nilIS.DeleteCaseLinkDraft(ctx, "tenant-a", "d1"); !errors.Is(err, ErrInvalidHandoffStore) {
+		t.Fatalf("nil DeleteCaseLinkDraft expected ErrInvalidHandoffStore, got %v", err)
+	}
+	if err := nilIS.DeleteArtifactProposalDraft(ctx, "tenant-a", "d1"); !errors.Is(err, ErrInvalidHandoffStore) {
+		t.Fatalf("nil DeleteArtifactProposalDraft expected ErrInvalidHandoffStore, got %v", err)
+	}
+	if err := nilIS.DeleteEvidenceCandidateDraft(ctx, "tenant-a", "d1"); !errors.Is(err, ErrInvalidHandoffStore) {
+		t.Fatalf("nil DeleteEvidenceCandidateDraft expected ErrInvalidHandoffStore, got %v", err)
+	}
+	if err := memIS.DeleteCaseLinkDraft(cctx, "tenant-a", "d1"); !errors.Is(err, ErrInvalidHandoffStore) {
+		t.Fatalf("cancelled DeleteCaseLinkDraft expected ErrInvalidHandoffStore, got %v", err)
+	}
+	if err := memIS.DeleteArtifactProposalDraft(cctx, "tenant-a", "d1"); !errors.Is(err, ErrInvalidHandoffStore) {
+		t.Fatalf("cancelled DeleteArtifactProposalDraft expected ErrInvalidHandoffStore, got %v", err)
+	}
+	if err := memIS.DeleteEvidenceCandidateDraft(cctx, "tenant-a", "d1"); !errors.Is(err, ErrInvalidHandoffStore) {
+		t.Fatalf("cancelled DeleteEvidenceCandidateDraft expected ErrInvalidHandoffStore, got %v", err)
+	}
+	// Deleting missing keys is a safe no-op.
+	if err := memIS.DeleteCaseLinkDraft(ctx, "tenant-a", "absent"); err != nil {
+		t.Fatalf("missing DeleteCaseLinkDraft: %v", err)
+	}
+	if err := memIS.DeleteArtifactProposalDraft(ctx, "tenant-a", "absent"); err != nil {
+		t.Fatalf("missing DeleteArtifactProposalDraft: %v", err)
+	}
+	if err := memIS.DeleteEvidenceCandidateDraft(ctx, "tenant-a", "absent"); err != nil {
+		t.Fatalf("missing DeleteEvidenceCandidateDraft: %v", err)
+	}
+
+	nowDel := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+	delPath := filepath.Join(t.TempDir(), "del-handoffs.json")
+	fDel, err := NewFileInspectionHandoffStore(delPath)
+	if err != nil {
+		t.Fatalf("NewFileInspectionHandoffStore: %v", err)
+	}
+	clD := CaseEventLinkDraft{
+		DraftID: "cl-del-1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "case-1",
+		EventRef: "ev-1", SourceRef: "edr", JobID: "j1", RunID: "r1", CorrelationID: "c1",
+		ActorRef: "alice", Rationale: "del test", PreparedAt: nowDel, ExpiresAt: nowDel.Add(time.Hour),
+		Open014RefOnly: true,
+	}
+	clD.PayloadDigest = ComputeCaseEventLinkDigest(clD)
+	apD := ArtifactProposalDraft{
+		DraftID: "ap-del-1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "case-1",
+		EventRef: "ev-1", SourceRef: "edr", JobID: "j1", RunID: "r1", CorrelationID: "c1",
+		ActorRef: "alice", Rationale: "del test", PreparedAt: nowDel, ExpiresAt: nowDel.Add(time.Hour),
+		Open014ReferenceOnly: true,
+	}
+	apD.PayloadDigest = ComputeArtifactProposalDigest(apD)
+	ecD := EvidenceCandidateDraft{
+		DraftID: "ec-del-1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "case-1",
+		EventRef: "ev-1", SourceRef: "edr", JobID: "j1", RunID: "r1", CorrelationID: "c1",
+		ActorRef: "alice", Rationale: "del test", PreparedAt: nowDel, ExpiresAt: nowDel.Add(time.Hour),
+		RequiresCAPINV107: true, ProvenanceChecklist: []string{"source-verified"},
+	}
+	ecD.PayloadDigest = ComputeEvidenceCandidateDigest(ecD)
+	if err := fDel.SaveCaseLinkDraft(ctx, clD); err != nil {
+		t.Fatalf("SaveCaseLinkDraft: %v", err)
+	}
+	if err := fDel.SaveArtifactProposalDraft(ctx, apD); err != nil {
+		t.Fatalf("SaveArtifactProposalDraft: %v", err)
+	}
+	if err := fDel.SaveEvidenceCandidateDraft(ctx, ecD); err != nil {
+		t.Fatalf("SaveEvidenceCandidateDraft: %v", err)
+	}
+	if err := fDel.DeleteCaseLinkDraft(ctx, "tenant-a", clD.DraftID); err != nil {
+		t.Fatalf("File DeleteCaseLinkDraft: %v", err)
+	}
+	if err := fDel.DeleteArtifactProposalDraft(ctx, "tenant-a", apD.DraftID); err != nil {
+		t.Fatalf("File DeleteArtifactProposalDraft: %v", err)
+	}
+	if err := fDel.DeleteEvidenceCandidateDraft(ctx, "tenant-a", ecD.DraftID); err != nil {
+		t.Fatalf("File DeleteEvidenceCandidateDraft: %v", err)
+	}
+	// Reload from disk to verify deletions persisted atomically.
+	fDel2, err := NewFileInspectionHandoffStore(delPath)
+	if err != nil {
+		t.Fatalf("reload FileInspectionHandoffStore after deletes: %v", err)
+	}
+	if _, err := fDel2.GetCaseLinkDraft(ctx, "tenant-a", clD.DraftID); !errors.Is(err, ErrHandoffNotFound) {
+		t.Fatalf("deleted CaseLinkDraft must stay absent across reload, got %v", err)
+	}
+	if _, err := fDel2.GetArtifactProposalDraft(ctx, "tenant-a", apD.DraftID); !errors.Is(err, ErrHandoffNotFound) {
+		t.Fatalf("deleted ArtifactProposalDraft must stay absent across reload, got %v", err)
+	}
+	if _, err := fDel2.GetEvidenceCandidateDraft(ctx, "tenant-a", ecD.DraftID); !errors.Is(err, ErrHandoffNotFound) {
+		t.Fatalf("deleted EvidenceCandidateDraft must stay absent across reload, got %v", err)
+	}
+	// Verify onCommit failure rolls back in-memory deletion on all three draft maps!
+	failCommitMem := NewInMemoryInspectionHandoffStore()
+	_ = failCommitMem.SaveCaseLinkDraft(ctx, clD)
+	_ = failCommitMem.SaveArtifactProposalDraft(ctx, apD)
+	_ = failCommitMem.SaveEvidenceCandidateDraft(ctx, ecD)
+	failCommitMem.onCommit = func(_ inspectionHandoffSnapshot) error { return errors.New("disk-full") }
+	if err := failCommitMem.DeleteCaseLinkDraft(ctx, "tenant-a", clD.DraftID); err == nil {
+		t.Fatal("onCommit failure must fail DeleteCaseLinkDraft")
+	}
+	if _, err := failCommitMem.GetCaseLinkDraft(ctx, "tenant-a", clD.DraftID); err != nil {
+		t.Fatalf("DeleteCaseLinkDraft rollback must restore draft, got %v", err)
+	}
+	if err := failCommitMem.DeleteArtifactProposalDraft(ctx, "tenant-a", apD.DraftID); err == nil {
+		t.Fatal("onCommit failure must fail DeleteArtifactProposalDraft")
+	}
+	if _, err := failCommitMem.GetArtifactProposalDraft(ctx, "tenant-a", apD.DraftID); err != nil {
+		t.Fatalf("DeleteArtifactProposalDraft rollback must restore draft, got %v", err)
+	}
+	if err := failCommitMem.DeleteEvidenceCandidateDraft(ctx, "tenant-a", ecD.DraftID); err == nil {
+		t.Fatal("onCommit failure must fail DeleteEvidenceCandidateDraft")
+	}
+	if _, err := failCommitMem.GetEvidenceCandidateDraft(ctx, "tenant-a", ecD.DraftID); err != nil {
+		t.Fatalf("DeleteEvidenceCandidateDraft rollback must restore draft, got %v", err)
+	}
 }

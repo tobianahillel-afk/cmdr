@@ -362,4 +362,10 @@ func TestLot5SavedQueryRemediationINVS04C01C02C06C08(t *testing.T) {
 	if vFieldMiss, c := svc.ValidateCompatibility(ctx, authorBoth, "tenant-a", v1.AssetID, "corr-field-miss"); c != ErrorNone || vFieldMiss.ValidationState != ValidationIncompatible {
 		t.Fatalf("expected incompatible on missing field, got %+v code=%s", vFieldMiss, c)
 	}
+	// P2-01: Reject ':' operator injection, brackets '[', ']', and reserved keywords AND/OR/NOT in validParameterLiteral!
+	for _, badTok := range []string{"host:prod-db-01", "arr[0]", "a]b", "AND", "OR", "NOT"} {
+		if validParameterLiteral(badTok) {
+			t.Fatalf("P2-01: validParameterLiteral must reject %q", badTok)
+		}
+	}
 }

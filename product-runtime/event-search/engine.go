@@ -833,10 +833,13 @@ func ValidateExecutionBinding(job SearchJob, rec QueryExecutionRecord) error {
 		!rec.TimeEnd.Equal(job.Provenance.TimeEnd) {
 		return ErrInvalidIdentity
 	}
-	if job.Provenance.QueryRef != "" && rec.QueryRef != job.Provenance.QueryRef {
+	if rec.QueryRef != job.Provenance.QueryRef {
 		return ErrInvalidIdentity
 	}
-	if job.Provenance.SavedAssetID != "" && rec.SavedAssetID != job.Provenance.SavedAssetID {
+	if rec.SavedAssetID != job.Provenance.SavedAssetID {
+		return ErrInvalidIdentity
+	}
+	if job.Provenance.ActorRef != "" && rec.ActorRef != job.Provenance.ActorRef {
 		return ErrInvalidIdentity
 	}
 	jobReq := uniqueSortedStrings(job.Provenance.Sources)
@@ -1224,6 +1227,7 @@ func (s *FileQueryExecutionStore) writeSnapshotAtomic(records []QueryExecutionRe
 // tenant/environment/source/time scoping, per-source partial failure & freshness reporting,
 // and append-only execution record persistence.
 type DeterministicQueryBackend struct {
+	mu         sync.RWMutex
 	events     TelemetryEventStore
 	execs      QueryExecutionStore
 	readPolicy TelemetryReadPolicy
@@ -1235,9 +1239,21 @@ type DeterministicQueryBackend struct {
 // enforces identical field-redaction and per-source read boundaries as result projection (INV-S01).
 func (b *DeterministicQueryBackend) WithReadPolicy(policy TelemetryReadPolicy) *DeterministicQueryBackend {
 	if b != nil && !isNilInterface(policy) {
+		b.mu.Lock()
 		b.readPolicy = policy
+		b.mu.Unlock()
 	}
 	return b
+}
+
+func (b *DeterministicQueryBackend) currentReadPolicy() TelemetryReadPolicy {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	rp := b.readPolicy
+	b.mu.RUnlock()
+	return rp
 }
 
 // NewDeterministicQueryBackend constructs a dialect-neutral query backend.
@@ -1339,8 +1355,16 @@ func (b *DeterministicQueryBackend) Execute(ctx context.Context, req BackendRequ
 			continue
 		}
 		var readDec TelemetryReadDecision
-		if b.readPolicy != nil && !isNilInterface(b.readPolicy) && validOpaqueReference(req.ActorRef) {
-			dec, pErr := b.readPolicy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
+		if rp := b.currentReadPolicy(); rp != nil && !isNilInterface(rp) {
+			if !validOpaqueReference(req.ActorRef) || isWildcardScope(req.ActorRef) {
+				failedSources = append(failedSources, SourceFailure{Source: src, Code: "source-unauthorized"})
+				freshnessList = append(freshnessList, SourceFreshness{
+					TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, Source: src,
+					Status: FreshnessUnauthorized, Available: false, FailureCode: "source-unauthorized",
+				})
+				continue
+			}
+			dec, pErr := rp.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
 				ActorRef: req.ActorRef, TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
 				JobID: req.JobID, RunID: req.RunID, Source: src,
 			})
@@ -1625,6 +1649,9 @@ func QueryAuthorizedResults(
 	// Evaluate per-source live authorization strictly from req.Policy (never trusting req.AuthorizedSources).
 	sourceDecisions := make(map[string]TelemetryReadDecision, len(execRec.RequestedSources))
 	authorizedSources := make(map[string]bool, len(execRec.RequestedSources))
+	readFailures := make([]ResultReadFailure, 0)
+	missingCount := 0
+	var fatalReadErr error
 	for _, src := range execRec.RequestedSources {
 		dec, dErr := req.Policy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
 			ActorRef:       req.ActorRef,
@@ -1638,6 +1665,21 @@ func QueryAuthorizedResults(
 		if dErr != nil {
 			if errors.Is(dErr, context.Canceled) || errors.Is(dErr, context.DeadlineExceeded) {
 				return SearchResultsPage{}, dErr
+			}
+			// P1-04 / INV-S03: Never silently drop a source on transient PDP/RPC error!
+			readFailures = append(readFailures, ResultReadFailure{Source: src, Kind: EventReadInfrastructure, Code: "policy-evaluation-failed"})
+			srcMissing := 0
+			for _, ref := range execRec.ResultRefs {
+				if ref.Source == src {
+					srcMissing++
+				}
+			}
+			if srcMissing == 0 {
+				srcMissing = 1
+			}
+			missingCount += srcMissing
+			if fatalReadErr == nil {
+				fatalReadErr = fmt.Errorf("%w: telemetry source read policy evaluation failed", ErrTelemetryInfrastructure)
 			}
 			continue
 		}
@@ -1681,9 +1723,6 @@ func QueryAuthorizedResults(
 	}
 
 	authorizedRecords := make([]authorizedRowRecord, 0, len(execRec.ResultRefs))
-	readFailures := make([]ResultReadFailure, 0)
-	missingCount := 0
-	var fatalReadErr error
 
 	// INV-S01 & INV-S03: Re-authorize EVERY matched event via canonical TelemetryReadPolicy,
 	// classify EVERY GetEvent error distinctly, validate returned record integrity, and
@@ -1893,6 +1932,7 @@ func filterFreshnessByAuthorized(in []SourceFreshness, auth map[string]bool) []S
 // CaseResultLinkRequest prepares an audited link between selected Search Job results and a Case.
 type CaseResultLinkRequest struct {
 	Policy                 TelemetryReadPolicy
+	ExecutionStore         QueryExecutionStore
 	HandoffStore           CaseLinkHandoffStore
 	Now                    func() time.Time
 	TTL                    time.Duration
@@ -1966,14 +2006,12 @@ func PrepareCaseResultLink(
 	if !perms[PermissionSearchJobRead] || !perms[PermissionTelemetryRead] || !perms[PermissionCaseManage] {
 		return CaseResultLinkDraft{}, ErrOperationUnauthorized
 	}
-	hasReadPolicy := !isNilInterface(req.Policy)
-	if !hasReadPolicy && (len(req.AuthorizedSources) == 0 || containsWildcardScope(req.AuthorizedSources)) {
+	if isNilInterface(req.Policy) {
 		return CaseResultLinkDraft{}, ErrOperationUnauthorized
 	}
 	if containsWildcardScope(req.AuthorizedSources) {
 		return CaseResultLinkDraft{}, ErrOperationUnauthorized
 	}
-	authSources := stringSet(req.AuthorizedSources)
 	if !validOpaqueReference(req.ActorRef) || isWildcardScope(req.ActorRef) || !validOpaqueReference(req.CaseRef) || isWildcardScope(req.CaseRef) || !validOpaqueReference(req.CorrelationID) {
 		return CaseResultLinkDraft{}, ErrInvalidIdentity
 	}
@@ -2007,19 +2045,37 @@ func PrepareCaseResultLink(
 	if job.State != JobCompleted && job.State != JobPartial {
 		return CaseResultLinkDraft{}, ErrIllegalTransition
 	}
+	nowFn := req.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	now := nowFn().UTC()
+	// P2-03 / INV-S06: Enforce canonical QueryExecutionRecord binding and TTL expiry before minting a Case link draft.
+	if !isNilInterface(req.ExecutionStore) {
+		execRec, eErr := req.ExecutionStore.GetExecution(ctx, req.TenantRef, job.RunID)
+		if eErr != nil {
+			if errors.Is(eErr, context.Canceled) || errors.Is(eErr, context.DeadlineExceeded) {
+				return CaseResultLinkDraft{}, eErr
+			}
+			return CaseResultLinkDraft{}, ErrResultsExpired
+		}
+		if err := ValidateExecutionBinding(job, execRec); err != nil {
+			return CaseResultLinkDraft{}, ErrInvalidIdentity
+		}
+		if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+			return CaseResultLinkDraft{}, ErrResultsExpired
+		}
+	}
 
 	canReadRef := func(ref ResultReference) (bool, error) {
-		if hasReadPolicy {
-			dec, err := req.Policy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
-				ActorRef: req.ActorRef, TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
-				JobID: job.ID, RunID: job.RunID, Source: ref.Source, EventRef: ref.Ref,
-			})
-			if err != nil {
-				return false, err
-			}
-			return dec.Allowed && dec.SearchJobReadAllowed && dec.TelemetryReadAllowed, nil
+		dec, err := req.Policy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
+			ActorRef: req.ActorRef, TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+			JobID: job.ID, RunID: job.RunID, Source: ref.Source, EventRef: ref.Ref,
+		})
+		if err != nil {
+			return false, err
 		}
-		return authSources[ref.Source], nil
+		return dec.Allowed && dec.SearchJobReadAllowed && dec.TelemetryReadAllowed, nil
 	}
 
 	jobRefSet := make(map[ResultReference]bool, len(job.ResultRefs))
@@ -2091,11 +2147,7 @@ func PrepareCaseResultLink(
 	if err != nil {
 		return CaseResultLinkDraft{}, err
 	}
-	nowFn := req.Now
-	if nowFn == nil {
-		nowFn = func() time.Time { return time.Now().UTC() }
-	}
-	preparedAt := nowFn().UTC()
+	preparedAt := now
 	ttl := req.TTL
 	if ttl <= 0 || ttl > maxExecutionResultTTL {
 		ttl = defaultCaseLinkHandoffTTL
