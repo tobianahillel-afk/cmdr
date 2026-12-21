@@ -1,0 +1,53 @@
+{
+  "schema_version": 2,
+  "work_unit": "E11-REMED-004A-STUDIO",
+  "title": "Lot 4 — Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
+  "result": "ACCEPTED",
+  "pull_request": 264,
+  "pr_head_commit": "1325b32634d8a356d2cac4a821a8912c934a00c9",
+  "merged_commit": "4c267afa53dc01460c1a4b8b0f5b40c34d0f1d70",
+  "merged_tree_sha": "8a3d7b12052d68cc8360cbe0b88bda7a5e1b1bca",
+  "mainline_anchor_pull_request": 265,
+  "mainline_anchor_commit": "b50dd3a08bb6c4ce766a0204e52611cc94669d63",
+  "mainline_anchor_tree_sha": "d28c817ad31777e8330e7153a08fa2d6858bdac5",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "eafb016f-b5f3-4cc5-a33c-27a94e8245b0",
+    "blocking_findings": 0
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 50778789114,
+      "engineering-kernel-full": 50778789130,
+      "joint-tree-tests": 50778789102
+    },
+    "mainline_anchor_pr_runs": {
+      "engineering-kernel": 50820871274,
+      "engineering-kernel-full": 50820871296
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 50826640205,
+      "engineering-kernel-full": 50826639420,
+      "lot4_push_kernel": 50782759924,
+      "lot4_push_joint_tree": 50782759914,
+      "performance_deep": 50787360806
+    },
+    "findings_closed": [
+      "STD-01",
+      "STD-04",
+      "STD-05",
+      "STD-06",
+      "STD-07",
+      "STD-08",
+      "STD-09",
+      "R-03",
+      "R-04",
+      "R-13"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E11-REMED-005A-INV"
+  ]
+}

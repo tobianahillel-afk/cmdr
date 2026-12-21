@@ -2537,7 +2537,7 @@
     },
     {
       "id": "E11-REMED-001A-ENG",
-      "title": "Lot 1 \u2014 Engineering Proof Integrity (ENG-01..08)",
+      "title": "Lot 1 — Engineering Proof Integrity (ENG-01..08)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2552,7 +2552,7 @@
     },
     {
       "id": "E11-REMED-002A-SEC",
-      "title": "Lot 2 \u2014 Transversal Security, Governance and Permission Catalog (SET-01, SET-04..07, NEW-01..02, CTX-04..05)",
+      "title": "Lot 2 — Transversal Security, Governance and Permission Catalog (SET-01, SET-04..07, NEW-01..02, CTX-04..05)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2564,7 +2564,7 @@
     },
     {
       "id": "E11-REMED-003A-PERSIST",
-      "title": "Lot 3 \u2014 Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
+      "title": "Lot 3 — Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2576,9 +2576,9 @@
     },
     {
       "id": "E11-REMED-004A-STUDIO",
-      "title": "Lot 4 \u2014 Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
+      "title": "Lot 4 — Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E11-REMED-003A-PERSIST"
       ],
@@ -2588,9 +2588,9 @@
     },
     {
       "id": "E11-REMED-005A-INV",
-      "title": "Lot 5 \u2014 Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
+      "title": "Lot 5 — Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E11-REMED-004A-STUDIO"
       ],
@@ -2600,7 +2600,7 @@
     },
     {
       "id": "E11-REMED-006A-CMD",
-      "title": "Lot 6 \u2014 Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
+      "title": "Lot 6 — Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2612,7 +2612,7 @@
     },
     {
       "id": "E11-REMED-007A-CTX",
-      "title": "Lot 7 \u2014 Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
+      "title": "Lot 7 — Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2624,7 +2624,7 @@
     },
     {
       "id": "E11-REMED-008A-CERT",
-      "title": "Lot 8 \u2014 Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
+      "title": "Lot 8 — Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2746,7 +2746,7 @@
       "id": "E10-STD-003E-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 4 (E11-REMED-004A-STUDIO)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-003D-REVERIFY",
         "E11-REMED-003A-PERSIST"
@@ -2757,7 +2757,7 @@
       "id": "E10-STD-004E-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 4 (E11-REMED-004A-STUDIO)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004D-REVERIFY",
         "E11-REMED-003A-PERSIST"
@@ -2768,10 +2768,65 @@
       "id": "E10-STD-005E-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 4 (E11-REMED-004A-STUDIO)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-005D-REVERIFY",
         "E11-REMED-003A-PERSIST"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-002J-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-002 (event-search-runtime) in Lot 5 (E11-REMED-005A-INV)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-002I-REVERIFY",
+        "E11-REMED-004A-STUDIO"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-004G-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-004 (event-inspection-runtime) in Lot 5 (E11-REMED-005A-INV)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-004F-REVERIFY",
+        "E11-REMED-004A-STUDIO"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-005G-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) in Lot 5 (E11-REMED-005A-INV)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-005F-REVERIFY",
+        "E11-REMED-004A-STUDIO"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-006H-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-006 (saved-query-assets-runtime) in Lot 5 (E11-REMED-005A-INV)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-006G-REVERIFY",
+        "E11-REMED-004A-STUDIO"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-101I-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Lot 5 (E11-REMED-005A-INV)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-101H-REVERIFY",
+        "E11-REMED-004A-STUDIO"
       ],
       "unlocks": []
     }

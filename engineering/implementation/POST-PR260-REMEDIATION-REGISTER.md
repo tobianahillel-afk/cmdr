@@ -44,47 +44,47 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
-| `STD-01` | P1 | `studio-catalog/tool_output.go` — caller-supplied `OutputDigest`/`ProducedRefs` not bound to execution authority. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-01` | P1 | `studio-catalog/tool_output.go` — caller-supplied `OutputDigest`/`ProducedRefs` not bound to execution authority. | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
 | `STD-02` | P1 | `studio-catalog/{catalog,tool,unified_store}.go` — multi-file `UnifiedStudioStore` non-atomic commit/recovery & cross-instance locking. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 | `STD-03` | P1 | `studio-catalog/{tool_call,dependency_boundary,context_bridge}.go` — cross-instance persistence, locking, fsync, reload validation. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
-| `STD-04` | P1 | `studio-catalog/dependency_boundary.go` — mandatory dependency validation bypassed when port nil / duplicate normalization. | Lot 4 | `IN_PROGRESS (Lot 4)` |
-| `STD-05` | P1 | `studio-catalog/{dependency_boundary,eligibility}.go` — Asset/version/env/perm validation in bindings not wired to eligibility. | Lot 4 | `IN_PROGRESS (Lot 4)` |
-| `STD-06` | P1 | `studio-catalog/tool_call.go` — secret references not re-verified at `Ready -> Queued`. | Lot 4 | `IN_PROGRESS (Lot 4)` |
-| `STD-07` | P1 | `studio-catalog/tool_call.go` — unauthenticated runtime transitions / `Reconcile` bypass. | Lot 4 | `IN_PROGRESS (Lot 4)` |
-| `STD-08` | P2 | `studio-catalog/tool_call.go` — `CompletedAt` vs `ObservedAt` contradiction on partial results. | Lot 4 | `IN_PROGRESS (Lot 4)` |
-| `STD-09` | P2 | `studio-catalog/{tool,dependency_boundary}.go` — runtime health proof version/dependency binding & fake expiry extension. | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `STD-04` | P1 | `studio-catalog/dependency_boundary.go` — mandatory dependency validation bypassed when port nil / duplicate normalization. | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
+| `STD-05` | P1 | `studio-catalog/{dependency_boundary,eligibility}.go` — Asset/version/env/perm validation in bindings not wired to eligibility. | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
+| `STD-06` | P1 | `studio-catalog/tool_call.go` — secret references not re-verified at `Ready -> Queued`. | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
+| `STD-07` | P1 | `studio-catalog/tool_call.go` — unauthenticated runtime transitions / `Reconcile` bypass. | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
+| `STD-08` | P2 | `studio-catalog/tool_call.go` — `CompletedAt` vs `ObservedAt` contradiction on partial results. | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
+| `STD-09` | P2 | `studio-catalog/{tool,dependency_boundary}.go` — runtime health proof version/dependency binding & fake expiry extension. | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
 | `STD-10` | P2 | `studio-catalog/*` — store reload invariant validation & durable corruption guards. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 
 ## 5. Investigate Search & Inspection Findings (`INV-S01`..`INV-S12` — Lots 5 & 7)
 
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
-| `INV-S01` | P1 | `event-search/*`, `event-inspection/*`, `event-inspection-host/*` — unified read/redaction/raw/aggregation authority. | Lot 5 | `OPEN` |
-| `INV-S02` | P1 | `event-search/*` — explicit freshness/unavailable states; never swallow `GetEvent` errors. | Lot 5 | `OPEN` |
-| `INV-S03` | P1 | `event-search/engine.go` — strict unified query grammar & dialect-neutral validation. | Lot 5 | `OPEN` |
-| `INV-S04` | P1 | `event-search/*`, `event-inspection/*` — composite `(source, eventRef)` event identity across Go backend. | Lot 5 | `OPEN` |
-| `INV-S05` | P1 | `event-search-frontend/results.mjs` — `normalizeResultCollection` rejects distinct sources sharing `ref` (reproduced independently). | Lot 5 | `OPEN` |
-| `INV-S06` | P1 | `event-inspection/*`, `event-inspection-host/*` — expiry & provenance verification before inspection/pivot. | Lot 5 | `OPEN` |
-| `INV-S07` | P1 | `event-search-frontend/inspection.mjs` — cached sensitive payload republished after ambiguous/unavailable denial (reproduced independently). | Lot 5 | `OPEN` |
-| `INV-S08` | P1 | `event-search-frontend/{results,inspection,inspection-http}.mjs` — Go/JS contract drift (`partial` 0 results, `missingFields: null`, allowed raw without text — reproduced independently). | Lot 5 | `OPEN` |
-| `INV-S09` | P2 | `event-search/*` — async `execute/status/cancel/retry/results` & job lifecycle parity. | Lot 5 | `OPEN` |
-| `INV-S10` | P2 | `event-search/*` — `QueryExecutionRecord` / `SearchJob` atomic binding. | Lot 5 | `OPEN` |
-| `INV-S11` | P1 | `event-search/coordinator.go` — coordinator auth/fencing & fail-closed final `Get`. | Lot 5 | `OPEN` |
-| `INV-S12` | P2 | `event-inspection/*`, `event-inspection-host/*`, `event-search-frontend/*` — wired Inspection actions & UI integration. | Lots 5 & 7 | `OPEN` |
+| `INV-S01` | P1 | `event-search/*`, `event-inspection/*`, `event-inspection-host/*` — unified read/redaction/raw/aggregation authority. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S02` | P1 | `event-search/*` — explicit freshness/unavailable states; never swallow `GetEvent` errors. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S03` | P1 | `event-search/engine.go` — strict unified query grammar & dialect-neutral validation. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S04` | P1 | `event-search/*`, `event-inspection/*` — composite `(source, eventRef)` event identity across Go backend. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S05` | P1 | `event-search-frontend/results.mjs` — `normalizeResultCollection` rejects distinct sources sharing `ref` (reproduced independently). | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S06` | P1 | `event-inspection/*`, `event-inspection-host/*` — expiry & provenance verification before inspection/pivot. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S07` | P1 | `event-search-frontend/inspection.mjs` — cached sensitive payload republished after ambiguous/unavailable denial (reproduced independently). | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S08` | P1 | `event-search-frontend/{results,inspection,inspection-http}.mjs` — Go/JS contract drift (`partial` 0 results, `missingFields: null`, allowed raw without text — reproduced independently). | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S09` | P2 | `event-search/*` — async `execute/status/cancel/retry/results` & job lifecycle parity. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S10` | P2 | `event-search/*` — `QueryExecutionRecord` / `SearchJob` atomic binding. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S11` | P1 | `event-search/coordinator.go` — coordinator auth/fencing & fail-closed final `Get`. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-S12` | P2 | `event-inspection/*`, `event-inspection-host/*`, `event-search-frontend/*` — wired Inspection actions & UI integration. | Lots 5 & 7 | `IN_PROGRESS (Lot 5 backend/HTTP/transport; Lot 7 UI wiring)` |
 
 ## 6. Investigate Hunt, Cases, Evidence, Findings & Timeline Findings (`INV-C01`..`INV-C10` — Lots 3 & 5)
 
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
-| `INV-C01` | P1 | `hunt-management/*`, `case-search-workbench/*` — complete `WorkspaceReferenceResolver` (`QueryRef`/`QueryVersion`/`ProvenanceRef`, ad-hoc + Saved Query ACLs). | Lot 5 | `OPEN` |
-| `INV-C02` | P1 | `case-queue/*`, `hunt-management/*` — server-verified durable Case handoffs. | Lot 5 | `OPEN` |
-| `INV-C03` | P1 | `case-queue/services.go` — Artifact withdrawal propagation to supporting & contradicting Evidence/Findings, mandatory re-review, pre-ActionRequest check. | Lot 5 | `OPEN` |
-| `INV-C04` | P1 | `case-search-workbench/context_and_adapters.go` — unified per-actor source revocations. | Lot 5 | `OPEN` |
-| `INV-C05` | P2 | `event-search/*`, `saved-query-assets/*` — environment+job-filtered `ListExecutionHistory`. | Lot 5 | `OPEN` |
-| `INV-C06` | P1 | `case-queue/*`, `case-search-workbench/*` — canonical Case–Incident link verification. | Lot 5 | `OPEN` |
-| `INV-C07` | P2 | `case-search-workbench/context_and_adapters.go` — env-aware `FileSourceSchemaCatalog` key respecting `CAP-SET-012`. | Lot 5 | `OPEN` |
-| `INV-C08` | P2 | `investigation-timeline/*` — explicit Timeline uncertainty/omission vs temporal gap. | Lot 5 | `OPEN` |
-| `INV-C09` | P2 | `case-queue/*` — exact Saved View versioning & revalidation. | Lot 5 | `OPEN` |
+| `INV-C01` | P1 | `hunt-management/*`, `case-search-workbench/*` — complete `WorkspaceReferenceResolver` (`QueryRef`/`QueryVersion`/`ProvenanceRef`, ad-hoc + Saved Query ACLs). | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C02` | P1 | `case-queue/*`, `hunt-management/*` — server-verified durable Case handoffs. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C03` | P1 | `case-queue/services.go` — Artifact withdrawal propagation to supporting & contradicting Evidence/Findings, mandatory re-review, pre-ActionRequest check. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C04` | P1 | `case-search-workbench/context_and_adapters.go` — unified per-actor source revocations. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C05` | P2 | `event-search/*`, `saved-query-assets/*` — environment+job-filtered `ListExecutionHistory`. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C06` | P1 | `case-queue/*`, `case-search-workbench/*` — canonical Case–Incident link verification. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C07` | P2 | `case-search-workbench/context_and_adapters.go` — env-aware `FileSourceSchemaCatalog` key respecting `CAP-SET-012`. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C08` | P2 | `investigation-timeline/*` — explicit Timeline uncertainty/omission vs temporal gap. | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `INV-C09` | P2 | `case-queue/*` — exact Saved View versioning & revalidation. | Lot 5 | `IN_PROGRESS (Lot 5)` |
 | `INV-C10` | P1 | `case-queue/*`, `hunt-management/*`, `saved-query-assets/*`, `investigation-timeline/*`, `event-search/*` — cross-instance store locking/durability. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 
 ## 7. Command Findings (`CMD-01`..`CMD-12` — Lots 3, 6 & 7)
@@ -120,16 +120,16 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 |---|---|---|---|
 | `R-01` | Cross-instance file store locking & crash durability | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
 | `R-02` | Multi-file store atomicity & recovery (`UnifiedStudioStore`) | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
-| `R-03` | Lossless structured audit diffs (`OwnerType`, `DisplayName`, lists, explicit errors) | Lot 4 | `IN_PROGRESS (Lot 4)` |
-| `R-04` | Runtime health proof version/dependency binding & honest expiry | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `R-03` | Lossless structured audit diffs (`OwnerType`, `DisplayName`, lists, explicit errors) | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
+| `R-04` | Runtime health proof version/dependency binding & honest expiry | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
 | `R-05` | Restart-safe unique IDs & monotonic versioning across durable stores | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
-| `R-06` | Composite `(source, eventRef)` identity across Investigate | Lot 5 | `OPEN` |
+| `R-06` | Composite `(source, eventRef)` identity across Investigate | Lot 5 | `IN_PROGRESS (Lot 5)` |
 | `R-07` | Durable server-verified cross-product handoff registries | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
-| `R-08` | Go/JS Event Search & Inspection contract parity + live durable tests | Lot 5 | `OPEN` |
-| `R-09` | Artifact withdrawal propagation & pre-ActionRequest re-check | Lot 5 | `OPEN` |
-| `R-10` | Unified per-actor source revocation enforcement | Lot 5 | `OPEN` |
-| `R-11` | Canonical Case–Incident bidirectional link validation | Lot 5 | `OPEN` |
-| `R-12` | Exact Saved View version pinning & re-evaluation | Lot 5 | `OPEN` |
-| `R-13` | Execution-authority-bound `OutputDigest` & `ProducedRefs` | Lot 4 | `IN_PROGRESS (Lot 4)` |
+| `R-08` | Go/JS Event Search & Inspection contract parity + live durable tests | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `R-09` | Artifact withdrawal propagation & pre-ActionRequest re-check | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `R-10` | Unified per-actor source revocation enforcement | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `R-11` | Canonical Case–Incident bidirectional link validation | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `R-12` | Exact Saved View version pinning & re-evaluation | Lot 5 | `IN_PROGRESS (Lot 5)` |
+| `R-13` | Execution-authority-bound `OutputDigest` & `ProducedRefs` | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
 | `R-14` | Honest scoped UX/accessibility claims (no blanket WCAG 2.2 AA claim) | Lot 7 | `OPEN` |
 | `R-15` | Route registry bound to real mounted HTTP handlers | Lot 7 | `OPEN` |

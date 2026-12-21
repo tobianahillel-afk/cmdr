@@ -1,0 +1,115 @@
+{
+  "schema_version": 2,
+  "id": "E10-INV-005G-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) in Lot 5 (E11-REMED-005A-INV)",
+  "type": "task",
+  "parent": "E10-INV-005",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/hunt-management modifications in Lot 5 (E11-REMED-005A-INV: INV-S01..S12, INV-C01..C09, R-06, R-08..R-12 Investigate functional remediation and §76 E2E) without borrowing prior CI runs or mutating historical E10-INV-005D/HANDOFF.json; settle post-merge in Lot 6.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-INV-005"
+    ],
+    "requirements": [
+      "REQ-PROD-014",
+      "REQ-PROD-020"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [
+      "OPEN-013"
+    ],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/audit-event-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/correlation-identifiers.md",
+      "cmdr-product-spec/17-implementation-contracts/object-reference-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/search-query-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/query.md",
+      "cmdr-product-spec/05-domain-model/objects/search-job.md",
+      "cmdr-product-spec/05-domain-model/objects/hypothesis.md",
+      "cmdr-product-spec/05-domain-model/objects/case.md",
+      "cmdr-product-spec/05-domain-model/objects/incident.md"
+    ]
+  },
+  "depends_on": [
+    "E10-INV-005F-REVERIFY",
+    "E11-REMED-004A-STUDIO"
+  ],
+  "allowed_paths": [
+    "product-runtime/hunt-management/**",
+    "work/lots/E10-INV-005G-REVERIFY/**",
+    "work/lots/E10-INV-005D/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-INV-005D/HANDOFF.json",
+    "work/lots/E10-INV-005F-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-INV-005D/HANDOFF.json and settled E10-INV-005F-REVERIFY/HANDOFF.json",
+    "Lot 5 (E11-REMED-005A-INV) Investigate functional remediation on product-runtime/hunt-management"
+  ],
+  "outputs": [
+    "work/lots/E10-INV-005G-REVERIFY/HANDOFF.json (in_flight during Lot 5 PR, settled post-merge in Lot 6)",
+    "work/lots/E10-INV-005D/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-INV-005D/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-INV-005F-REVERIFY and E11-REMED-004A-STUDIO are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E10-INV-005G-REVERIFY/HANDOFF.json matches exact Lot 5 product-runtime/hunt-management runtime_tree_digest (in_flight) and is settled against post-merge main SHA and CI runs in Lot 6"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}
