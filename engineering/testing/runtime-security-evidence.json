@@ -2,9 +2,9 @@
   "schema_version": 1,
   "status": "measured",
   "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
-  "source_commit": "a82e21da836065ef387ac5259895f1228a34ee8d",
-  "watched_tree_digest": "sha256:ba3fdc71d93e0d5ee853cfd3f9a3d290f0a67ec8e5544a2a2dc014887e10b57b",
-  "global_coverage_percent": 91.31243187792525,
+  "source_commit": "9daf9184c66f37a9bd4cf7624f419461b417071f",
+  "watched_tree_digest": "sha256:4f419ae76b5a71c79a3a27e604abb46df1ad504ae553409c9117c5138e7fc749",
+  "global_coverage_percent": 91.32636707481248,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
@@ -98,7 +98,7 @@
       "boundary_id": "platform-settings-runtime",
       "implementation_state": "implemented",
       "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 91.67987321711568,
+      "changed_security_critical_coverage_percent": 91.9175911251981,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -106,7 +106,7 @@
       "boundary_id": "studio-catalog-runtime",
       "implementation_state": "implemented",
       "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.62627360412988,
+      "changed_security_critical_coverage_percent": 90.63136456211812,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
