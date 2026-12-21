@@ -2050,21 +2050,23 @@ func PrepareCaseResultLink(
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	now := nowFn().UTC()
-	// P2-03 / INV-S06: Enforce canonical QueryExecutionRecord binding and TTL expiry before minting a Case link draft.
-	if !isNilInterface(req.ExecutionStore) {
-		execRec, eErr := req.ExecutionStore.GetExecution(ctx, req.TenantRef, job.RunID)
-		if eErr != nil {
-			if errors.Is(eErr, context.Canceled) || errors.Is(eErr, context.DeadlineExceeded) {
-				return CaseResultLinkDraft{}, eErr
-			}
-			return CaseResultLinkDraft{}, ErrResultsExpired
+	// R2-P2-02 / INV-S06: Unconditionally require QueryExecutionStore and enforce canonical
+	// QueryExecutionRecord binding + TTL expiry before minting a Case link draft (fail closed when nil).
+	if isNilInterface(req.ExecutionStore) {
+		return CaseResultLinkDraft{}, ErrInvalidStore
+	}
+	execRec, eErr := req.ExecutionStore.GetExecution(ctx, req.TenantRef, job.RunID)
+	if eErr != nil {
+		if errors.Is(eErr, context.Canceled) || errors.Is(eErr, context.DeadlineExceeded) {
+			return CaseResultLinkDraft{}, eErr
 		}
-		if err := ValidateExecutionBinding(job, execRec); err != nil {
-			return CaseResultLinkDraft{}, ErrInvalidIdentity
-		}
-		if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
-			return CaseResultLinkDraft{}, ErrResultsExpired
-		}
+		return CaseResultLinkDraft{}, ErrResultsExpired
+	}
+	if err := ValidateExecutionBinding(job, execRec); err != nil {
+		return CaseResultLinkDraft{}, ErrInvalidIdentity
+	}
+	if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+		return CaseResultLinkDraft{}, ErrResultsExpired
 	}
 
 	canReadRef := func(ref ResultReference) (bool, error) {

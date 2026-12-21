@@ -697,4 +697,63 @@ func TestLot5_HTTPNegativeAndEdgeBranches(t *testing.T) {
 	if len(failClosedResp.ResultRefs) != 0 || failClosedResp.FunctionalState != string(eventsearch.JobFailed) {
 		t.Fatalf("P1-04: missing ExecutionRecord must clear resultRefs & mark failed, got %+v", failClosedResp)
 	}
+
+	// R2-P1-01: RecoverInterruptedRuns works end-to-end against PRODUCTION CanonicalInspectionAccessPolicy:
+	// (a) unauthorized actor fails ErrOperationUnauthorized even with 0 orphaned jobs;
+	// (b) partial probe (TenantRef without EnvironmentRef) fails closed;
+	// (c) authorized tenant-a operator recovers tenant-a orphaned job while skipping foreign tenant-b job!
+	recPol := NewCanonicalInspectionAccessPolicy()
+	recPol.Grant("ops-host-a", "tenant-a", "env-prod", eventsearch.PermissionSearchManage)
+	recPol.AllowSource("ops-host-a", "tenant-a", "env-prod", "src-edr")
+	recJS := eventsearch.NewInMemorySearchJobStore()
+	recBackend, _ := eventsearch.NewDeterministicQueryBackend(eventsearch.NewInMemoryTelemetryEventStore(), eventsearch.NewInMemoryQueryExecutionStore())
+	recOrch, err := eventsearch.NewAuthorizedOrchestrator(recBackend, recPol)
+	if err != nil {
+		t.Fatalf("NewAuthorizedOrchestrator host: %v", err)
+	}
+	recCoord, err := eventsearch.NewSearchJobCoordinator(recOrch, recJS)
+	if err != nil {
+		t.Fatalf("NewSearchJobCoordinator host: %v", err)
+	}
+	if _, err := recCoord.RecoverInterruptedRuns(ctx, eventsearch.AuditContext{ActorRef: "unauth-host-ops", Rationale: "0-job probe"}); !errors.Is(err, eventsearch.ErrOperationUnauthorized) {
+		t.Fatalf("R2-P1-01: unauthorized actor on CanonicalInspectionAccessPolicy must fail ErrOperationUnauthorized on 0 jobs, got %v", err)
+	}
+	if err := recPol.AuthorizeOperation(ctx, eventsearch.OperationAuthRequest{
+		Operation: eventsearch.OpJobRecover, ActorRef: "ops-host-a", TenantRef: "tenant-a", EnvironmentRef: "",
+	}); !errors.Is(err, eventsearch.ErrOperationUnauthorized) {
+		t.Fatalf("R2-P1-01: partial probe on CanonicalInspectionAccessPolicy must fail closed, got %v", err)
+	}
+	seedHostOrphan := func(ten, jid, rid string) {
+		j := eventsearch.SearchJob{
+			ID: jid, RunID: rid, State: eventsearch.JobQueued, Version: 1, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+			Provenance: eventsearch.JobProvenance{
+				TenantRef: ten, EnvironmentRef: "env-prod", QueryText: "host=ws-1", QueryVersion: "v1",
+				CorrelationID: "c-" + jid, ActorRef: "analyst-1",
+				TimeStart: now.Add(-2 * time.Hour), TimeEnd: now, Sources: []string{"src-edr"},
+			},
+		}
+		if err := recJS.Create(ctx, j); err != nil {
+			t.Fatalf("seed Create %s: %v", jid, err)
+		}
+		j.State = eventsearch.JobRunning
+		j.Version = 2
+		j.ExecutionOwner = "crashed-host-worker"
+		j.ExecutionLeaseExpiresAt = now.Add(-time.Minute)
+		j.ExecutionFence = 1
+		if _, err := recJS.CompareAndSwap(ctx, 1, j); err != nil {
+			t.Fatalf("seed Running %s: %v", jid, err)
+		}
+	}
+	seedHostOrphan("tenant-a", "job-h-orphan-a", "run-h-orphan-a")
+	seedHostOrphan("tenant-b", "job-h-orphan-b", "run-h-orphan-b")
+	recHostJobs, err := recCoord.RecoverInterruptedRuns(ctx, eventsearch.AuditContext{ActorRef: "ops-host-a", Rationale: "recover tenant-a"})
+	if err != nil {
+		t.Fatalf("R2-P1-01: authorized ops-host-a RecoverInterruptedRuns failed on CanonicalInspectionAccessPolicy: %v", err)
+	}
+	if len(recHostJobs) != 1 || recHostJobs[0].ID != "job-h-orphan-a" || recHostJobs[0].State != eventsearch.JobFailed {
+		t.Fatalf("R2-P1-01: expected only tenant-a orphan recovered to failed, got %+v", recHostJobs)
+	}
+	if foreignHostJob, _ := recJS.Get(ctx, "tenant-b", "job-h-orphan-b"); foreignHostJob.State != eventsearch.JobRunning {
+		t.Fatalf("R2-P1-01: foreign tenant-b orphan must NOT be mutated, got state=%s", foreignHostJob.State)
+	}
 }

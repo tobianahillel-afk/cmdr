@@ -776,11 +776,18 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	dupEvJob.Version = 3
 	dupEvJob.ResultRefs = []ResultReference{{Source: "s1", Ref: "ev-shared-id"}, {Source: "s2", Ref: "ev-shared-id"}}
 	_, _ = js.CompareAndSwap(ctx, 2, dupEvJob)
+	_ = fe.SaveExecution(ctx, QueryExecutionRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", JobID: "job-p2-2", RunID: "run-p2-2",
+		QueryText: "k=v", QueryVersion: "v1", CorrelationID: "c1",
+		TimeStart: now.Add(-time.Hour), TimeEnd: now, ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
+		RequestedSources: []string{"s1", "s2"}, CompletedSources: []string{"s1", "s2"},
+		ResultRefs: dupEvJob.ResultRefs,
+	})
 	p22Pol := NewCanonicalTelemetryReadPolicy()
 	p22Pol.GrantScope("a1", "tenant-a", "env-prod", true, true, false, true, true)
 	p22Pol.GrantSource("a1", "tenant-a", "env-prod", "s1")
 	linkP22, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
-		Policy:    p22Pol,
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1",
 		Rationale: "P2-2 authorized source not shadowed by unauthorized source", SelectedEventRefs: []string{"ev-shared-id"}, JobID: "job-p2-2",
@@ -846,23 +853,23 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	}
 	// PrepareCaseResultLink: policy denial, invalid secret rationale, unattached event ref, and env mismatch!
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: false}, CaseResultLinkRequest{
-		Policy:    p22Pol,
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-noexec",
+		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-clamp",
 	}); !errors.Is(err, ErrPolicyRequired) {
 		t.Fatalf("policy denial must fail ErrPolicyRequired, got %v", err)
 	}
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
-		Policy:    p22Pol,
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "password=" + "syntheticPass123", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-noexec",
+		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "password=" + "syntheticPass123", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-clamp",
 	}); !errors.Is(err, ErrInvalidAuditContext) {
 		t.Fatalf("secret rationale must fail ErrInvalidAuditContext, got %v", err)
 	}
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
-		Policy:    p22Pol,
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"not-in-job"}, JobID: "job-comp-noexec",
+		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"not-in-job"}, JobID: "job-comp-clamp",
 	}); !errors.Is(err, ErrTelemetryEventNotFound) {
 		t.Fatalf("unattached event ref must fail ErrTelemetryEventNotFound, got %v", err)
 	}

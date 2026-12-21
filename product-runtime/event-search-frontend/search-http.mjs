@@ -95,6 +95,9 @@ async function postBoundedJSON(fetchImpl, route, body, signal, allowStatuses = [
   }
 }
 
+const SAFE_SUMMARY_KEY = /^[A-Za-z0-9_.:-]{1,128}$/u;
+const BLOCKED_SUMMARY_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
 function sanitizeSummaryFields(rawFields) {
   if (!rawFields || typeof rawFields !== "object" || Array.isArray(rawFields)) {
     return {};
@@ -104,7 +107,7 @@ function sanitizeSummaryFields(rawFields) {
   for (const key of Object.keys(rawFields).sort()) {
     if (count >= 24) break;
     const normKey = key.trim();
-    if (!normKey || normKey.length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(normKey)) {
+    if (!SAFE_SUMMARY_KEY.test(normKey) || BLOCKED_SUMMARY_KEYS.has(normKey) || Object.hasOwn(out, normKey)) {
       continue;
     }
     const rawVal = rawFields[key];

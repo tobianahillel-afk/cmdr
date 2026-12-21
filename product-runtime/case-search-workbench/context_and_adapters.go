@@ -141,7 +141,23 @@ func (a *WorkspaceOperationAuthorizer) AuthorizeOperation(ctx context.Context, r
 	if a == nil || ctx == nil || ctx.Err() != nil {
 		return search.ErrOperationUnauthorized
 	}
-	if !validWorkbenchRef(req.ActorRef) || !validWorkbenchRef(req.TenantRef) || !validWorkbenchRef(req.EnvironmentRef) || req.Operation == "" {
+	if !validWorkbenchRef(req.ActorRef) || req.Operation == "" {
+		return search.ErrOperationUnauthorized
+	}
+	// R2-P1-01 / INV-S11: Allow the exact upfront recovery capability probe (OpJobRecover with both
+	// TenantRef and EnvironmentRef empty and zero Sources) iff ActorRef holds OpJobRecover in at least
+	// one (tenant, env) grant. Per-job recovery STILL enforces exact (tenant, env, sources) scope.
+	if req.Operation == search.OpJobRecover && req.TenantRef == "" && req.EnvironmentRef == "" && len(req.Sources) == 0 {
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+		for k, granted := range a.ops {
+			if granted && k.actor == req.ActorRef && k.op == search.OpJobRecover {
+				return nil
+			}
+		}
+		return search.ErrOperationUnauthorized
+	}
+	if !validWorkbenchRef(req.TenantRef) || !validWorkbenchRef(req.EnvironmentRef) {
 		return search.ErrOperationUnauthorized
 	}
 	a.mu.RLock()

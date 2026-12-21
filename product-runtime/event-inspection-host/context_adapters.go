@@ -923,7 +923,23 @@ func (p *CanonicalInspectionAccessPolicy) AuthorizeOperation(ctx context.Context
 	if p == nil || ctx == nil || ctx.Err() != nil {
 		return eventsearch.ErrOperationUnauthorized
 	}
-	if !validStrictSessionIdent(req.ActorRef) || !validStrictSessionIdent(req.TenantRef) || !validStrictSessionIdent(req.EnvironmentRef) {
+	if !validStrictSessionIdent(req.ActorRef) {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	// R2-P1-01 / INV-S11: Allow the exact upfront recovery capability probe (OpJobRecover with both
+	// TenantRef and EnvironmentRef empty and zero Sources) iff ActorRef holds PermissionSearchManage
+	// in at least one (tenant, env) scope. Per-job recovery STILL enforces exact (tenant, env, sources).
+	if req.Operation == eventsearch.OpJobRecover && req.TenantRef == "" && req.EnvironmentRef == "" && len(req.Sources) == 0 {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+		for k, perms := range p.perms {
+			if k.principal == req.ActorRef && perms[eventsearch.PermissionSearchManage] {
+				return nil
+			}
+		}
+		return eventsearch.ErrOperationUnauthorized
+	}
+	if !validStrictSessionIdent(req.TenantRef) || !validStrictSessionIdent(req.EnvironmentRef) {
 		return eventsearch.ErrOperationUnauthorized
 	}
 	var requiredPerm string

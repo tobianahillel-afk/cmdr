@@ -438,9 +438,20 @@ test("search-http transport fail-closed abort, HTTP status, oversized, and malfo
   const actDeny = createInspectionActionsHTTPTransport({ fetchImpl: async () => makeResp(403, "{}") });
   await assert.rejects(() => actDeny.fieldCopy({ tenantRef: "tenant-a", environmentRef: "prod", eventRef: "ev-1", jobId: "j1", runId: "r1", correlationId: "c1", sourceHint: "edr", field: "host" }), (e) => e.code === "revoked");
 
-  // P1-04: HTTP 206 partial-read results (incomplete: true, missingResultCount, readFailures) MUST render
-  // shellState.kind === "partial" AND >24-field / empty / multiline Go fields MUST sanitize without crashing!
-  const wideFields = { empty: "", multiline: "line1\nline2\tval" };
+  // P1-04 & R2-P2-01: HTTP 206 partial-read results (incomplete: true, missingResultCount, readFailures) MUST render
+  // shellState.kind === "partial" AND >24-field / empty / multiline / unsafe-key ("http/method", "user name",
+  // "constructor", "prototype", duplicate trimmed) Go fields MUST sanitize cleanly without crashing normalizeSummary!
+  const wideFields = Object.assign(Object.create(null), {
+    empty: "",
+    multiline: "line1\nline2\tval",
+    "http/method": "GET",
+    "user name": "alice",
+    constructor: "bad",
+    prototype: "bad",
+    __proto__: "bad",
+    host: "ws-1",
+    " host ": "ws-1-dup",
+  });
   for (let i = 0; i < 30; i += 1) {
     wideFields[`f_${String(i).padStart(2, "0")}`] = `val-${i}`;
   }
@@ -485,6 +496,11 @@ test("search-http transport fail-closed abort, HTTP status, oversized, and malfo
   assert.equal(out206.projections.length, 1);
   assert.equal(Object.keys(out206.projections[0].summary).length, 24);
   assert.equal(out206.projections[0].summary.empty, undefined);
+  assert.equal(Object.hasOwn(out206.projections[0].summary, "http/method"), false);
+  assert.equal(Object.hasOwn(out206.projections[0].summary, "user name"), false);
+  assert.equal(Object.hasOwn(out206.projections[0].summary, "constructor"), false);
+  assert.equal(Object.hasOwn(out206.projections[0].summary, "prototype"), false);
+  assert.equal(Object.hasOwn(out206.projections[0].summary, "__proto__"), false);
 
   // P2-02: Bare renderer.setSelected("ev-shared") on colliding sources MUST select NEITHER row;
   // composite { source, ref } selects ONLY the exact matching row!

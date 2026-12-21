@@ -602,9 +602,24 @@ func TestLot5_INV_S05_CompositeIdentityAndAmbiguousEventRefRefusal(t *testing.T)
 	pol.GrantSource("analyst-1", "tenant-a", "env-prod", "src-b")
 	perms := []string{PermissionSearchJobRead, PermissionTelemetryRead, PermissionCaseManage}
 
+	s05ExecStore := NewInMemoryQueryExecutionStore()
+	if err := s05ExecStore.SaveExecution(ctx, QueryExecutionRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", JobID: "job-s05", RunID: "run-s05",
+		QueryText: job.Provenance.QueryText, QueryVersion: job.Provenance.QueryVersion,
+		QueryRef: job.Provenance.QueryRef, SavedAssetID: job.Provenance.SavedAssetID,
+		CorrelationID: job.Provenance.CorrelationID, ActorRef: job.Provenance.ActorRef,
+		TimeStart: job.Provenance.TimeStart, TimeEnd: job.Provenance.TimeEnd,
+		ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
+		RequestedSources: []string{"src-a", "src-b"}, CompletedSources: []string{"src-a", "src-b"},
+		ResultRefs: job.ResultRefs,
+	}); err != nil {
+		t.Fatalf("SaveExecution s05ExecStore: %v", err)
+	}
+
 	// Bare SelectedEventRefs when BOTH src-a and src-b are authorized MUST fail closed with ErrAmbiguousEventRef!
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
-		Policy: pol, TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		Policy: pol, ExecutionStore: s05ExecStore, Now: func() time.Time { return now },
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, ActorRef: "analyst-1", JobID: "job-s05", CaseRef: "case-1",
 		SelectedEventRefs: []string{"ev-dup"}, Rationale: "ambiguous bare ref", CorrelationID: "corr-s05",
@@ -619,7 +634,7 @@ func TestLot5_INV_S05_CompositeIdentityAndAmbiguousEventRefRefusal(t *testing.T)
 		t.Fatal(err)
 	}
 	draft, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
-		Policy: pol, HandoffStore: handoffStore, Now: func() time.Time { return now }, TTL: 15 * time.Minute,
+		Policy: pol, ExecutionStore: s05ExecStore, HandoffStore: handoffStore, Now: func() time.Time { return now }, TTL: 15 * time.Minute,
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, ActorRef: "analyst-1", JobID: "job-s05", CaseRef: "case-1",
@@ -1419,6 +1434,17 @@ func TestLot5_L2Regressions_P101_P104_P105_P203(t *testing.T) {
 	}
 	if bJob, _ := mtStore.Get(ctx, "tenant-b", "j-rec-b"); bJob.State != JobRunning {
 		t.Fatalf("P1-05: unauthorized foreign tenant-b job must NOT be mutated, got state=%s", bJob.State)
+	}
+	// R2-P2-02: PrepareCaseResultLink MUST fail closed with ErrInvalidStore when ExecutionStore is nil!
+	if _, err := PrepareCaseResultLink(ctx, emptyJobStore, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: rp, ExecutionStore: nil, Now: func() time.Time { return now },
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: perms, ActorRef: "alice",
+		JobID: job.ID, CaseRef: "c1", SelectedResults: []ResultReference{{Source: "edr", Ref: "ev-1"}},
+		Rationale: "nil exec store", CorrelationID: "c-nilexec",
+	}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("R2-P2-02: nil ExecutionStore must fail ErrInvalidStore, got %v", err)
 	}
 	// P2-03: PrepareCaseResultLink fails closed when ExecutionStore has no matching execution record or binding fails.
 	missingExecStore := NewInMemoryQueryExecutionStore()

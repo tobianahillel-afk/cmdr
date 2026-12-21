@@ -1326,6 +1326,9 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 	}
 	// P1-05 / INV-S11: Authorize OpJobRecover upfront BEFORE scanning ListAll across tenants so
 	// unauthorized callers are always denied (eliminating 0-job bypass & cross-tenant existence oracle).
+	if c.orchestrator == nil || isNilInterface(c.orchestrator.authorizer) {
+		return nil, ErrOperationUnauthorized
+	}
 	if err := c.orchestrator.authorizer.AuthorizeOperation(ctx, OperationAuthRequest{
 		Operation: OpJobRecover,
 		ActorRef:  audit.ActorRef,

@@ -1593,4 +1593,62 @@ func TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches(t *testing.T) {
 	if _, err := ws.HandoffVerifier.VerifyHuntPromotion(ctx, noPermCaller, promWithEv); !errors.Is(err, casequeue.ErrUnauthorized) {
 		t.Fatalf("missing perms must fail VerifyHuntPromotion SelectedEvents ErrUnauthorized, got %v", err)
 	}
+
+	// R2-P1-01: RecoverInterruptedRuns works end-to-end against PRODUCTION WorkspaceOperationAuthorizer:
+	// (a) unauthorized actor fails ErrOperationUnauthorized even with 0 orphaned jobs;
+	// (b) partial probe (TenantRef without EnvironmentRef) fails closed;
+	// (c) authorized tenant-a operator recovers tenant-a orphaned job while skipping foreign tenant-b job!
+	prodAuth := NewWorkspaceOperationAuthorizer()
+	prodAuth.GrantOperation("ops-a", "tenant-a", "prod", search.OpJobRecover)
+	prodAuth.AllowSource("ops-a", "tenant-a", "prod", "src-dns")
+	recJobStore := search.NewInMemorySearchJobStore()
+	recOrch, err := search.NewAuthorizedOrchestrator(ws.Backend, prodAuth)
+	if err != nil {
+		t.Fatalf("NewAuthorizedOrchestrator: %v", err)
+	}
+	recCoord, err := search.NewSearchJobCoordinator(recOrch, recJobStore)
+	if err != nil {
+		t.Fatalf("NewSearchJobCoordinator: %v", err)
+	}
+	if _, err := recCoord.RecoverInterruptedRuns(ctx, search.AuditContext{ActorRef: "unauth-ops", Rationale: "0-job probe"}); !errors.Is(err, search.ErrOperationUnauthorized) {
+		t.Fatalf("R2-P1-01: unauthorized actor on WorkspaceOperationAuthorizer must fail ErrOperationUnauthorized on 0 jobs, got %v", err)
+	}
+	if err := prodAuth.AuthorizeOperation(ctx, search.OperationAuthRequest{
+		Operation: search.OpJobRecover, ActorRef: "ops-a", TenantRef: "tenant-a", EnvironmentRef: "",
+	}); !errors.Is(err, search.ErrOperationUnauthorized) {
+		t.Fatalf("R2-P1-01: partial probe (empty EnvironmentRef) must fail closed, got %v", err)
+	}
+	seedOrphan := func(ten, jid, rid string) {
+		j := search.SearchJob{
+			ID: jid, RunID: rid, State: search.JobQueued, Version: 1, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+			Provenance: search.JobProvenance{
+				TenantRef: ten, EnvironmentRef: "prod", QueryText: "host=ws-1", QueryVersion: "v1",
+				CorrelationID: "c-" + jid, ActorRef: "alice",
+				TimeStart: now.Add(-2 * time.Hour), TimeEnd: now, Sources: []string{"src-dns"},
+			},
+		}
+		if err := recJobStore.Create(ctx, j); err != nil {
+			t.Fatalf("seed Create %s: %v", jid, err)
+		}
+		j.State = search.JobRunning
+		j.Version = 2
+		j.ExecutionOwner = "crashed-worker"
+		j.ExecutionLeaseExpiresAt = now.Add(-time.Minute)
+		j.ExecutionFence = 1
+		if _, err := recJobStore.CompareAndSwap(ctx, 1, j); err != nil {
+			t.Fatalf("seed Running %s: %v", jid, err)
+		}
+	}
+	seedOrphan("tenant-a", "job-orphan-a", "run-orphan-a")
+	seedOrphan("tenant-b", "job-orphan-b", "run-orphan-b")
+	recovered, err := recCoord.RecoverInterruptedRuns(ctx, search.AuditContext{ActorRef: "ops-a", Rationale: "recover tenant-a"})
+	if err != nil {
+		t.Fatalf("R2-P1-01: authorized ops-a RecoverInterruptedRuns failed on WorkspaceOperationAuthorizer: %v", err)
+	}
+	if len(recovered) != 1 || recovered[0].ID != "job-orphan-a" || recovered[0].State != search.JobFailed {
+		t.Fatalf("R2-P1-01: expected only tenant-a orphan recovered to failed, got %+v", recovered)
+	}
+	if foreignJob, _ := recJobStore.Get(ctx, "tenant-b", "job-orphan-b"); foreignJob.State != search.JobRunning {
+		t.Fatalf("R2-P1-01: foreign tenant-b orphan must NOT be mutated, got state=%s", foreignJob.State)
+	}
 }
