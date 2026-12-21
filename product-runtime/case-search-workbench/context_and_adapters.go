@@ -1224,16 +1224,23 @@ func (w *InvestigateWorkspace) NewUnifiedInvestigateHTTPHandler(
 	if auditRecorder == nil {
 		auditRecorder = w.InspectionAuditStore
 	}
-	searchOwner, err := inspectionhost.NewSearchJobStoreOwner(w.JobStore, accessPol)
+	// Codex P1 / INV-S01: Intersect canonical readPolicy with accessPol across ALL Inspector,
+	// Pivot, and Inspection Action owners so Search and Inspector enforce one unified redaction
+	// and source-revocation boundary.
+	intersectedPol, err := inspectionhost.NewIntersectedInspectionAccessPolicy(accessPol, readPolicy)
+	if err != nil {
+		return nil, err
+	}
+	searchOwner, err := inspectionhost.NewSearchJobStoreOwner(w.JobStore, intersectedPol)
 	if err != nil {
 		return nil, err
 	}
 	searchOwner.WithExecutionStore(w.ExecutionStore)
-	telOwner, err := inspectionhost.NewTelemetryStoreOwner(w.TelemetryStore, accessPol)
+	telOwner, err := inspectionhost.NewTelemetryStoreOwner(w.TelemetryStore, intersectedPol)
 	if err != nil {
 		return nil, err
 	}
-	inspHandler, err := inspectionhost.NewHandlerWithPivotAuthorizer(sessions, searchOwner, telOwner, accessPol)
+	inspHandler, err := inspectionhost.NewHandlerWithPivotAuthorizer(sessions, searchOwner, telOwner, intersectedPol)
 	if err != nil {
 		return nil, err
 	}

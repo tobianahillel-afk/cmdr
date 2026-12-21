@@ -94,6 +94,10 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     "incomplete",
     "missingResultCount",
     "readFailures",
+    "totalMatches",
+    "offset",
+    "limit",
+    "hasMore",
     "tenantRef",
     "environmentRef",
     "timeStart",
@@ -134,6 +138,12 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     }))
     : Object.freeze([]);
   const functionalState = optionalOpaqueRef("functional state", input.functionalState);
+  const totalMatches = input.totalMatches === undefined ? undefined : boundedInteger("total matches", input.totalMatches, 0, 1000000);
+  const offset = input.offset === undefined ? undefined : boundedInteger("result offset", input.offset, 0, 1000000);
+  const limit = input.limit === undefined ? undefined : boundedInteger("result limit", input.limit, 0, 10000);
+  if (input.hasMore !== undefined && typeof input.hasMore !== "boolean") {
+    throw invalid("invalid-has-more", "hasMore must be a boolean");
+  }
 
   const job = {
     jobId: opaqueRef("job id", input.jobId),
@@ -142,6 +152,10 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     ...(functionalState === undefined ? {} : { functionalState }),
     ...(expired ? { expired: true } : {}),
     ...(incomplete ? { incomplete: true, missingResultCount, readFailures } : {}),
+    ...(totalMatches === undefined ? {} : { totalMatches }),
+    ...(offset === undefined ? {} : { offset }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(input.hasMore === undefined ? {} : { hasMore: input.hasMore }),
     tenantRef: requiredText("job tenant", input.tenantRef, 256),
     environmentRef: requiredText("job environment", input.environmentRef, 256),
     timeStart: normalizeInstant("job time start", input.timeStart),

@@ -969,6 +969,133 @@ func (p *CanonicalInspectionAccessPolicy) AuthorizeOperation(ctx context.Context
 	return nil
 }
 
+// IntersectedInspectionAccessPolicy intersects CanonicalInspectionAccessPolicy with an
+// authoritative eventsearch.TelemetryReadPolicy across Search Job inspection, Telemetry Event
+// inspection, Pivot drafting, and Inspection actions so Event Search and Event Inspector NEVER
+// diverge on redaction, raw/rendered visibility, or source revocation (INV-S01 / Codex P1).
+type IntersectedInspectionAccessPolicy struct {
+	base       *CanonicalInspectionAccessPolicy
+	readPolicy eventsearch.TelemetryReadPolicy
+}
+
+// NewIntersectedInspectionAccessPolicy constructs a fail-closed intersection of base and readPolicy.
+func NewIntersectedInspectionAccessPolicy(base *CanonicalInspectionAccessPolicy, readPolicy eventsearch.TelemetryReadPolicy) (*IntersectedInspectionAccessPolicy, error) {
+	if base == nil || nilAuthority(readPolicy) {
+		return nil, errors.New("intersected inspection policy requires non-nil base access policy and canonical telemetry read policy")
+	}
+	return &IntersectedInspectionAccessPolicy{base: base, readPolicy: readPolicy}, nil
+}
+
+// CanReadSearchJobSource requires BOTH base and readPolicy to authorize Search Job & source read live.
+func (p *IntersectedInspectionAccessPolicy) CanReadSearchJobSource(ctx context.Context, session Session, jobID, source string) (bool, error) {
+	if p == nil || p.base == nil || nilAuthority(p.readPolicy) || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	ok, err := p.base.CanReadSearchJobSource(ctx, session, jobID, source)
+	if err != nil || !ok {
+		return false, err
+	}
+	dec, err := p.readPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		ActorRef:       session.Principal,
+		TenantRef:      session.Tenant,
+		EnvironmentRef: session.Environment,
+		JobID:          jobID,
+		Source:         source,
+	})
+	if err != nil || !dec.Allowed || !dec.SearchJobReadAllowed || !dec.TelemetryReadAllowed {
+		return false, err
+	}
+	return true, nil
+}
+
+// EvaluateTelemetryAccess intersects base and readPolicy live, unioning all classified-field
+// redactions and ensuring redacted fields strip raw/rendered opaque bytes in TelemetryStoreOwner.
+func (p *IntersectedInspectionAccessPolicy) EvaluateTelemetryAccess(ctx context.Context, session Session, source, eventRef string) (TelemetryAccessDecision, error) {
+	if p == nil || p.base == nil || nilAuthority(p.readPolicy) || ctx == nil || ctx.Err() != nil {
+		return TelemetryAccessDecision{Allowed: false}, nil
+	}
+	baseDec, err := p.base.EvaluateTelemetryAccess(ctx, session, source, eventRef)
+	if err != nil || !baseDec.Allowed {
+		return TelemetryAccessDecision{Allowed: false}, err
+	}
+	readDec, err := p.readPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		ActorRef:       session.Principal,
+		TenantRef:      session.Tenant,
+		EnvironmentRef: session.Environment,
+		Source:         source,
+		EventRef:       eventRef,
+	})
+	if err != nil || !readDec.Allowed || !readDec.TelemetryReadAllowed {
+		return TelemetryAccessDecision{Allowed: false}, err
+	}
+	var mergedRedacted map[string]bool
+	if len(baseDec.RedactedFields) > 0 || len(readDec.RedactedFields) > 0 {
+		mergedRedacted = make(map[string]bool, len(baseDec.RedactedFields)+len(readDec.RedactedFields))
+		for k, on := range baseDec.RedactedFields {
+			if on {
+				mergedRedacted[k] = true
+			}
+		}
+		for k, on := range readDec.RedactedFields {
+			if on {
+				mergedRedacted[k] = true
+			}
+		}
+		if len(mergedRedacted) == 0 {
+			mergedRedacted = nil
+		}
+	}
+	readRedactionsActive := hasActiveRedactions(readDec.RedactedFields)
+	rawDec := inspection.AccessDeny
+	if baseDec.RawDecision == inspection.AccessAllow {
+		if readDec.RawAllowed && !hasActiveRedactions(mergedRedacted) {
+			rawDec = inspection.AccessAllow
+		} else if readRedactionsActive && baseDec.RenderDecision == inspection.AccessDeny {
+			// Preserve restricted field-only inspection when raw was the only base surface;
+			// TelemetryStoreOwner still withholds rawPayload bytes because mergedRedacted is active.
+			rawDec = inspection.AccessAllow
+		}
+	}
+	renderDec := inspection.AccessDeny
+	if baseDec.RenderDecision == inspection.AccessAllow && (readDec.RenderedAllowed || readRedactionsActive) {
+		renderDec = inspection.AccessAllow
+	}
+	return TelemetryAccessDecision{
+		Allowed:        true,
+		RawDecision:    rawDec,
+		RenderDecision: renderDec,
+		RedactedFields: mergedRedacted,
+	}, nil
+}
+
+// CanDraftPivot requires BOTH base and readPolicy to authorize access and blocks any field
+// redacted by either policy.
+func (p *IntersectedInspectionAccessPolicy) CanDraftPivot(ctx context.Context, session Session, req Request, field, value string) (bool, error) {
+	if p == nil || p.base == nil || nilAuthority(p.readPolicy) || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	ok, err := p.base.CanDraftPivot(ctx, session, req, field, value)
+	if err != nil || !ok {
+		return false, err
+	}
+	readDec, err := p.readPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		ActorRef:       session.Principal,
+		TenantRef:      session.Tenant,
+		EnvironmentRef: session.Environment,
+		JobID:          req.JobID,
+		RunID:          req.RunID,
+		Source:         req.SourceHint,
+		EventRef:       req.EventRef,
+	})
+	if err != nil || !readDec.Allowed || !readDec.SearchJobReadAllowed || !readDec.TelemetryReadAllowed {
+		return false, err
+	}
+	if isFieldRedactedCI(readDec.RedactedFields, field) {
+		return false, nil
+	}
+	return true, nil
+}
+
 // -------------------------------------------------------------------------
 // CAP-SET-004 — Event Inspection Context Envelope Projection & Return Guard
 // -------------------------------------------------------------------------

@@ -756,4 +756,121 @@ func TestLot5_HTTPNegativeAndEdgeBranches(t *testing.T) {
 	if foreignHostJob, _ := recJS.Get(ctx, "tenant-b", "job-h-orphan-b"); foreignHostJob.State != eventsearch.JobRunning {
 		t.Fatalf("R2-P1-01: foreign tenant-b orphan must NOT be mutated, got state=%s", foreignHostJob.State)
 	}
+
+	// Codex P2: async:true on /execute and /retry genuinely dispatches background Coordinator.Execute
+	// under lifecycle-managed context so polling /status transitions queued -> completed!
+	asyncCtx, asyncCancel := context.WithCancel(ctx)
+	defer asyncCancel()
+	asyncH, err := NewSearchHandler(SearchHTTPConfig{
+		Sessions: sessions, Coordinator: coord, JobStore: jobStore, ExecStore: execStore,
+		Events: telStore, ReadPolicy: pol, Policy: pol, Now: nowFn,
+		BaseContext: asyncCtx, AsyncTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewSearchHandler async: %v", err)
+	}
+	defer asyncH.(*searchHandler).Close()
+	asyncExecBody, _ := json.Marshal(map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod",
+		"timeStart": now.Add(-time.Hour).Format(time.RFC3339), "timeEnd": now.Add(time.Minute).Format(time.RFC3339),
+		"sources": []string{"src-edr"}, "queryText": `host="ws-1"`, "queryVersion": "v1",
+		"correlationId": "corr-async-1", "async": true,
+	})
+	asyncRec := send(asyncH, http.MethodPost, searchExecuteRoute, "application/json", tok, string(asyncExecBody))
+	if asyncRec.Code != http.StatusOK {
+		t.Fatalf("Codex P2: async execute failed %d: %s", asyncRec.Code, asyncRec.Body.String())
+	}
+	var asyncJob browserSearchJobResponse
+	_ = json.Unmarshal(asyncRec.Body.Bytes(), &asyncJob)
+	waitTerminal := func(jid string) browserSearchJobResponse {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			sb, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": jid})
+			sr := send(asyncH, http.MethodPost, searchStatusRoute, "application/json", tok, string(sb))
+			if sr.Code == http.StatusOK {
+				var out browserSearchJobResponse
+				_ = json.Unmarshal(sr.Body.Bytes(), &out)
+				if out.State == eventsearch.JobCompleted || out.State == eventsearch.JobPartial || out.State == eventsearch.JobFailed {
+					return out
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("Codex P2: async job %s remained non-terminal", jid)
+		return browserSearchJobResponse{}
+	}
+	doneAsync := waitTerminal(asyncJob.JobID)
+	if doneAsync.State != eventsearch.JobCompleted {
+		t.Fatalf("Codex P2: async execute expected completed, got %+v", doneAsync)
+	}
+	asyncRetryBody, _ := json.Marshal(map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": asyncJob.JobID, "async": true,
+	})
+	retryRec := send(asyncH, http.MethodPost, searchRetryRoute, "application/json", tok, string(asyncRetryBody))
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("Codex P2: async retry failed %d: %s", retryRec.Code, retryRec.Body.String())
+	}
+	var retriedAsync browserSearchJobResponse
+	_ = json.Unmarshal(retryRec.Body.Bytes(), &retriedAsync)
+	doneRetry := waitTerminal(retriedAsync.JobID)
+	if doneRetry.State != eventsearch.JobCompleted || doneRetry.JobID == asyncJob.JobID {
+		t.Fatalf("Codex P2: async retry expected new completed job, got %+v", doneRetry)
+	}
+
+	// Codex P1: IntersectedInspectionAccessPolicy unit coverage (nil guards, redaction union, raw-only, source revoke, pivot).
+	if _, err := NewIntersectedInspectionAccessPolicy(nil, nil); err == nil {
+		t.Fatal("nil args NewIntersectedInspectionAccessPolicy must fail")
+	}
+	strictRP := eventsearch.NewCanonicalTelemetryReadPolicy()
+	strictRP.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, false, true, true, "pii_field")
+	strictRP.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	inter, err := NewIntersectedInspectionAccessPolicy(pol, strictRP)
+	if err != nil {
+		t.Fatalf("NewIntersectedInspectionAccessPolicy: %v", err)
+	}
+	sessA := Session{Principal: "analyst-1", Tenant: "tenant-a", Environment: "env-prod", AuthorizedEnvironments: []string{"env-prod"}}
+	if ok, err := inter.CanReadSearchJobSource(ctx, sessA, doneAsync.JobID, "src-edr"); err != nil || !ok {
+		t.Fatalf("expected CanReadSearchJobSource true, got %v err=%v", ok, err)
+	}
+	decInter, err := inter.EvaluateTelemetryAccess(ctx, sessA, "src-edr", "ev-1")
+	if err != nil || !decInter.Allowed || decInter.RawDecision != inspection.AccessDeny || decInter.RenderDecision != inspection.AccessAllow || !decInter.RedactedFields["pii_field"] {
+		t.Fatalf("unexpected intersected decision: %+v err=%v", decInter, err)
+	}
+	pivReq := Request{TenantRef: "tenant-a", EnvironmentRef: "env-prod", JobID: doneAsync.JobID, RunID: doneAsync.RunID, SourceHint: "src-edr", EventRef: "ev-1"}
+	if ok, _ := inter.CanDraftPivot(ctx, sessA, pivReq, "pii_field", "x"); ok {
+		t.Fatal("CanDraftPivot must deny readPolicy-redacted field")
+	}
+	if ok, _ := inter.CanDraftPivot(ctx, sessA, pivReq, "host", "ws-1"); !ok {
+		t.Fatal("CanDraftPivot should allow non-redacted field")
+	}
+	strictRP.RevokeSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	if ok, _ := inter.CanReadSearchJobSource(ctx, sessA, doneAsync.JobID, "src-edr"); ok {
+		t.Fatal("CanReadSearchJobSource must deny when readPolicy revokes source")
+	}
+	if d, _ := inter.EvaluateTelemetryAccess(ctx, sessA, "src-edr", "ev-1"); d.Allowed {
+		t.Fatal("EvaluateTelemetryAccess must deny when readPolicy revokes source")
+	}
+	if ok, _ := inter.CanDraftPivot(ctx, sessA, pivReq, "host", "ws-1"); ok {
+		t.Fatal("CanDraftPivot must deny when readPolicy revokes source")
+	}
+	// Raw-only base policy with readPolicy redaction keeps field-only restricted inspection while stripping raw bytes in owner.
+	rawOnlyBase := NewCanonicalInspectionAccessPolicy()
+	rawOnlyBase.Grant("analyst-1", "tenant-a", "env-prod", eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead)
+	rawOnlyBase.AllowRawAccess("analyst-1", "tenant-a", "env-prod")
+	rawOnlyBase.AllowSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	strictRP.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	interRawOnly, _ := NewIntersectedInspectionAccessPolicy(rawOnlyBase, strictRP)
+	if d, err := interRawOnly.EvaluateTelemetryAccess(ctx, sessA, "src-edr", "ev-1"); err != nil || !d.Allowed || d.RawDecision != inspection.AccessAllow || !d.RedactedFields["pii_field"] {
+		t.Fatalf("raw-only base with redaction expected Allowed+Redacted, got %+v err=%v", d, err)
+	}
+	var nilInter *IntersectedInspectionAccessPolicy
+	if ok, _ := nilInter.CanReadSearchJobSource(ctx, sessA, "j", "s"); ok {
+		t.Fatal("nil IntersectedInspectionAccessPolicy must fail closed")
+	}
+	if d, _ := nilInter.EvaluateTelemetryAccess(ctx, sessA, "s", "e"); d.Allowed {
+		t.Fatal("nil IntersectedInspectionAccessPolicy must fail closed")
+	}
+	if ok, _ := nilInter.CanDraftPivot(ctx, sessA, pivReq, "host", "ws-1"); ok {
+		t.Fatal("nil IntersectedInspectionAccessPolicy must fail closed")
+	}
 }

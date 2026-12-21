@@ -1469,6 +1469,103 @@ func TestLot5_L2Regressions_P101_P104_P105_P203(t *testing.T) {
 	}); !errors.Is(err, ErrOperationUnauthorized) {
 		t.Fatalf("P2-03: unauthorized actor must fail ErrOperationUnauthorized, got %v", err)
 	}
+
+	// Deterministic fail-closed guards across store, binding, recovery, and handoff validation.
+	var nilTel *InMemoryTelemetryEventStore
+	var nilExec *InMemoryQueryExecutionStore
+	var nilCoord *SearchJobCoordinator
+	var nilRP *CanonicalTelemetryReadPolicy
+	var nilBackend *DeterministicQueryBackend
+	var nilCtx context.Context
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	if nilBackend.currentReadPolicy() != nil {
+		t.Fatal("nil backend currentReadPolicy must be nil")
+	}
+	nilRP.RevokeScope("alice", "tenant-a", "prod")
+	if err := nilTel.SetSourceFreshness(ctx, SourceFreshness{}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil SetSourceFreshness: %v", err)
+	}
+	if err := tel.SetSourceFreshness(nilCtx, SourceFreshness{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("nil ctx SetSourceFreshness: %v", err)
+	}
+	if err := tel.SetSourceFreshness(cctx, SourceFreshness{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled SetSourceFreshness: %v", err)
+	}
+	if err := tel.SetSourceFreshness(ctx, SourceFreshness{TenantRef: "*", Source: "edr"}); err == nil {
+		t.Fatal("invalid SetSourceFreshness must fail")
+	}
+	if err := nilTel.PutEvent(ctx, TelemetryRecord{}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil PutEvent: %v", err)
+	}
+	if err := tel.PutEvent(nilCtx, TelemetryRecord{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("nil ctx PutEvent: %v", err)
+	}
+	if err := tel.PutEvent(cctx, TelemetryRecord{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled PutEvent: %v", err)
+	}
+	if err := nilExec.SaveExecution(ctx, QueryExecutionRecord{}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil SaveExecution: %v", err)
+	}
+	if err := execStore.SaveExecution(nilCtx, QueryExecutionRecord{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("nil ctx SaveExecution: %v", err)
+	}
+	if err := execStore.SaveExecution(cctx, QueryExecutionRecord{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled SaveExecution: %v", err)
+	}
+	if _, err := nilCoord.RecoverInterruptedRuns(ctx, AuditContext{ActorRef: "a", Rationale: "r"}); !errors.Is(err, ErrInvalidStore) {
+		t.Fatalf("nil coord RecoverInterruptedRuns: %v", err)
+	}
+	if _, err := coord.RecoverInterruptedRuns(nilCtx, AuditContext{ActorRef: "a", Rationale: "r"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("nil ctx RecoverInterruptedRuns: %v", err)
+	}
+	if _, err := coord.RecoverInterruptedRuns(cctx, AuditContext{ActorRef: "a", Rationale: "r"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled RecoverInterruptedRuns: %v", err)
+	}
+	if _, err := coord.RecoverInterruptedRuns(ctx, AuditContext{}); !errors.Is(err, ErrInvalidAuditContext) {
+		t.Fatalf("empty audit RecoverInterruptedRuns: %v", err)
+	}
+	unwiredCoord := &SearchJobCoordinator{store: emptyJobStore}
+	if _, err := unwiredCoord.RecoverInterruptedRuns(ctx, AuditContext{ActorRef: "a", Rationale: "r"}); !errors.Is(err, ErrOperationUnauthorized) {
+		t.Fatalf("nil orchestrator RecoverInterruptedRuns must fail ErrOperationUnauthorized, got %v", err)
+	}
+	// ValidateExecutionBinding mismatched FailedSources length & entries!
+	forgedFS := rec
+	forgedFS.FailedSources = []SourceFailure{{Source: "edr", Code: "down"}}
+	if err := ValidateExecutionBinding(job, forgedFS); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("mismatched FailedSources length must fail: %v", err)
+	}
+	jobWithFS := job
+	jobWithFS.FailedSources = []SourceFailure{{Source: "edr", Code: "other"}}
+	if err := ValidateExecutionBinding(jobWithFS, forgedFS); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("mismatched FailedSources entry must fail: %v", err)
+	}
+	// extractSafeFieldValue coverage across built-in & normalized fields.
+	sampleRec := TelemetryRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", EventRef: "ev-1",
+		SourceFields: map[string]string{"sf": "sv"}, NormalizedFields: map[string]string{"nf": "nv"},
+	}
+	if extractSafeFieldValue(sampleRec, "source") != "edr" ||
+		extractSafeFieldValue(sampleRec, "event_ref") != "ev-1" ||
+		extractSafeFieldValue(sampleRec, "nf") != "nv" ||
+		extractSafeFieldValue(sampleRec, "sf") != "sv" ||
+		extractSafeFieldValue(sampleRec, "absent") != "" {
+		t.Fatal("extractSafeFieldValue mismatch")
+	}
+	// validateCaseLinkDraft negative branches.
+	if err := validateCaseLinkDraft(CaseResultLinkDraft{}); err == nil {
+		t.Fatal("empty CaseResultLinkDraft must fail")
+	}
+	badDraft := CaseResultLinkDraft{
+		DraftID: "d1", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: "c1",
+		JobID: "j1", RunID: "r1", QueryVersion: "v1", QueryText: "edr", ActorRef: "alice",
+		Rationale: "r", CorrelationID: "c", SelectedResults: []ResultReference{{Source: "edr", Ref: "ev-1"}},
+		PreparedAt: now, ExpiresAt: now.Add(time.Hour), EventMutated: true,
+	}
+	badDraft.PayloadDigest = ComputeCaseResultLinkDigest(badDraft)
+	if err := validateCaseLinkDraft(badDraft); err == nil {
+		t.Fatal("EventMutated=true CaseResultLinkDraft must fail")
+	}
 }
 
 type tenantScopedRecoverAuth struct{ allowedTenant string }

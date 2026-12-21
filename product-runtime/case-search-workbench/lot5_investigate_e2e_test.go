@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -373,6 +374,44 @@ func TestSection76_FullDurableInvestigateE2EJourney(t *testing.T) {
 	if recInsp.Code != http.StatusOK {
 		t.Fatalf("HTTP inspect src-dns@ev-shared failed: %d %s", recInsp.Code, recInsp.Body.String())
 	}
+	// Codex P1: Inspecting src-edr@ev-shared where readPol redacts "secret_token" (while accessPol
+	// allows unrestricted raw) MUST strip secret_token, withhold raw payload, deny pivot on secret_token,
+	// and fail closed 404 when readPol revokes src-edr!
+	recInspEdr := postJSON(t, unifiedHTTP, "/investigate/event-inspection", aliceTok, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "prod", "eventRef": "ev-shared",
+		"jobId": jobResp.JobID, "runId": jobResp.RunID, "correlationId": "corr-s76-1", "sourceHint": "src-edr",
+	})
+	if recInspEdr.Code != http.StatusOK {
+		t.Fatalf("Codex P1: HTTP inspect src-edr@ev-shared failed: %d %s", recInspEdr.Code, recInspEdr.Body.String())
+	}
+	if strings.Contains(recInspEdr.Body.String(), "TOP-SECRET-76") || strings.Contains(recInspEdr.Body.String(), "secret_token") {
+		t.Fatalf("Codex P1: redacted field/raw leaked through Inspector HTTP: %s", recInspEdr.Body.String())
+	}
+	var inspEdrOut struct {
+		State string `json:"state"`
+		Raw   struct {
+			Access string `json:"access"`
+		} `json:"raw"`
+	}
+	if err := json.Unmarshal(recInspEdr.Body.Bytes(), &inspEdrOut); err != nil || inspEdrOut.State != "restricted" || inspEdrOut.Raw.Access != "denied" {
+		t.Fatalf("Codex P1: expected restricted state + denied raw, got %+v err=%v body=%s", inspEdrOut, err, recInspEdr.Body.String())
+	}
+	if recPivSecret := postJSON(t, unifiedHTTP, "/investigate/event-inspection/pivot", aliceTok, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "prod", "eventRef": "ev-shared",
+		"jobId": jobResp.JobID, "runId": jobResp.RunID, "correlationId": "corr-s76-1", "sourceHint": "src-edr",
+		"field": "secret_token", "value": "TOP-SECRET-76", "valuePresent": true,
+		"timeStart": fromStr, "timeEnd": toStr,
+	}); recPivSecret.Code != http.StatusNotFound {
+		t.Fatalf("Codex P1: pivot on readPol-redacted field must fail 404, got %d", recPivSecret.Code)
+	}
+	readPol.RevokeSource("alice", "tenant-a", "prod", "src-edr")
+	if recRevokedEdr := postJSON(t, unifiedHTTP, "/investigate/event-inspection", aliceTok, map[string]any{
+		"tenantRef": "tenant-a", "environmentRef": "prod", "eventRef": "ev-shared",
+		"jobId": jobResp.JobID, "runId": jobResp.RunID, "correlationId": "corr-s76-1", "sourceHint": "src-edr",
+	}); recRevokedEdr.Code != http.StatusNotFound {
+		t.Fatalf("Codex P1: revoking source on readPol must revoke Inspector access (404), got %d", recRevokedEdr.Code)
+	}
+	readPol.GrantSource("alice", "tenant-a", "prod", "src-edr")
 	// Field copy action -> recorded durably in InspectionAuditStore!
 	recCopy := postJSON(t, unifiedHTTP, "/investigate/event-inspection/field-copy", aliceTok, map[string]any{
 		"tenantRef": "tenant-a", "environmentRef": "prod", "eventRef": "ev-shared",

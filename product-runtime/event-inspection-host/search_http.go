@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	eventsearch "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
@@ -24,18 +25,24 @@ const (
 // SearchHTTPConfig binds authenticated HTTP Event Search lifecycle endpoints directly
 // to authoritative eventsearch components without trusting browser-supplied permissions (INV-S09).
 type SearchHTTPConfig struct {
-	Sessions    SessionResolver
-	Coordinator *eventsearch.SearchJobCoordinator
-	JobStore    eventsearch.SearchJobStore
-	ExecStore   eventsearch.QueryExecutionStore
-	Events      eventsearch.TelemetryEventStore
-	ReadPolicy  eventsearch.TelemetryReadPolicy
-	Policy      *CanonicalInspectionAccessPolicy
-	Now         func() time.Time
+	Sessions     SessionResolver
+	Coordinator  *eventsearch.SearchJobCoordinator
+	JobStore     eventsearch.SearchJobStore
+	ExecStore    eventsearch.QueryExecutionStore
+	Events       eventsearch.TelemetryEventStore
+	ReadPolicy   eventsearch.TelemetryReadPolicy
+	Policy       *CanonicalInspectionAccessPolicy
+	Now          func() time.Time
+	BaseContext  context.Context
+	AsyncTimeout time.Duration
 }
 
 type searchHandler struct {
-	cfg SearchHTTPConfig
+	cfg          SearchHTTPConfig
+	baseCtx      context.Context
+	cancel       context.CancelFunc
+	asyncTimeout time.Duration
+	asyncWg      sync.WaitGroup
 }
 
 // NewSearchHandler constructs an authenticated HTTP handler for Event Search lifecycle routes:
@@ -48,7 +55,42 @@ func NewSearchHandler(cfg SearchHTTPConfig) (http.Handler, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
-	return &searchHandler{cfg: cfg}, nil
+	parent := cfg.BaseContext
+	if parent == nil {
+		parent = context.Background()
+	}
+	timeout := cfg.AsyncTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	baseCtx, cancel := context.WithCancel(parent)
+	return &searchHandler{
+		cfg:          cfg,
+		baseCtx:      baseCtx,
+		cancel:       cancel,
+		asyncTimeout: timeout,
+	}, nil
+}
+
+// Close cancels lifecycle-managed background search executions and waits for completion.
+func (h *searchHandler) Close() {
+	if h == nil {
+		return
+	}
+	h.cancel()
+	h.asyncWg.Wait()
+}
+
+// dispatchAsync schedules Coordinator.Execute under a lifecycle-managed bounded context
+// so async:true execute/retry requests genuinely advance queued -> running -> terminal (Codex P2).
+func (h *searchHandler) dispatchAsync(tenantRef, jobID string, audit eventsearch.AuditContext) {
+	h.asyncWg.Add(1)
+	go func() {
+		defer h.asyncWg.Done()
+		execCtx, cancel := context.WithTimeout(h.baseCtx, h.asyncTimeout)
+		defer cancel()
+		_, _ = h.cfg.Coordinator.Execute(execCtx, tenantRef, jobID, audit)
+	}()
 }
 
 type searchExecuteHTTPRequest struct {
@@ -294,7 +336,9 @@ func (h *searchHandler) serveExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Async {
-		writeBoundedJSON(w, http.StatusOK, h.toJobResponse(ctx, session, created))
+		resp := h.toJobResponse(ctx, session, created)
+		h.dispatchAsync(session.Tenant, created.ID, audit)
+		writeBoundedJSON(w, http.StatusOK, resp)
 		return
 	}
 	finalJob, err := h.cfg.Coordinator.Execute(ctx, session.Tenant, created.ID, audit)
@@ -393,7 +437,9 @@ func (h *searchHandler) serveRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Async {
-		writeBoundedJSON(w, http.StatusOK, h.toJobResponse(ctx, session, retried))
+		resp := h.toJobResponse(ctx, session, retried)
+		h.dispatchAsync(session.Tenant, retried.ID, audit)
+		writeBoundedJSON(w, http.StatusOK, resp)
 		return
 	}
 	finalJob, err := h.cfg.Coordinator.Execute(ctx, session.Tenant, retried.ID, audit)

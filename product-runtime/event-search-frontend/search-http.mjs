@@ -146,14 +146,27 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
     kind: rf.kind,
     code: rf.code,
   }));
-  const missingResultCount = typeof resultsData?.missingResultCount === "number" ? resultsData.missingResultCount : 0;
+  const totalMatches = typeof resultsData?.totalMatches === "number"
+    ? resultsData.totalMatches
+    : (typeof jobData.totalMatches === "number" ? jobData.totalMatches : rows.length);
+  const offset = typeof resultsData?.offset === "number" ? resultsData.offset : 0;
+  const limit = typeof resultsData?.limit === "number" ? resultsData.limit : rows.length;
+  const hasMore = !expired && resultsData !== null && resultsData !== undefined && (
+    resultsData.hasMore === true || rows.length < totalMatches
+  );
+  const unhydratedCount = hasMore && totalMatches > rows.length ? (totalMatches - rows.length) : 0;
+  const baseMissing = typeof resultsData?.missingResultCount === "number" ? resultsData.missingResultCount : 0;
+  const missingResultCount = baseMissing + unhydratedCount;
   const incomplete = !expired && (
     resultsData?.incomplete === true ||
     resultsData?.functionalState === "partial" ||
+    hasMore ||
     missingResultCount > 0 ||
     readFailures.length > 0
   );
-  const effectiveFunctionalState = resultsData?.functionalState ?? jobData.functionalState;
+  const effectiveFunctionalState = incomplete && (resultsData?.functionalState ?? jobData.functionalState) === "completed"
+    ? "partial"
+    : (resultsData?.functionalState ?? jobData.functionalState);
   const rawFreshness = resultsData?.sourceFreshness ?? jobData.sourceFreshness ?? [];
   const hasStale = rawFreshness.some((fr) => fr.stale === true || fr.status === "stale");
   const freshness = rawFreshness.map((fr) => ({
@@ -170,6 +183,7 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
     ...(effectiveFunctionalState ? { functionalState: effectiveFunctionalState } : {}),
     ...(expired ? { expired: true } : {}),
     ...(incomplete ? { incomplete: true, missingResultCount, readFailures } : {}),
+    ...(resultsData ? { totalMatches, offset, limit, hasMore } : {}),
     tenantRef: jobData.tenantRef ?? request.tenantRef,
     environmentRef: jobData.environmentRef ?? request.environmentRef,
     timeStart: jobData.timeStart ?? request.timeStart,
@@ -187,7 +201,9 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
       ? freshness
       : (out.sources.map((s) => ({ source: s, status: "unknown-freshness" })));
     out.consequence = (state === "partial" || incomplete)
-      ? "One or more telemetry sources failed or returned incomplete data."
+      ? (hasMore
+        ? `Showing ${rows.length} of ${totalMatches} matched results; additional server pages remain unhydrated.`
+        : "One or more telemetry sources failed or returned incomplete data.")
       : "One or more telemetry sources returned stale data.";
     if (hasStale) {
       out.stale = true;
@@ -196,8 +212,15 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
   return out;
 }
 
-export function createSearchHTTPTransport({ fetchImpl = globalThis.fetch, asyncExecute = false } = {}) {
+export function createSearchHTTPTransport({
+  fetchImpl = globalThis.fetch,
+  asyncExecute = false,
+  pageSize = 100,
+  maxHydratedPages = 20,
+} = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("fetch unavailable");
+  const safePageSize = Number.isInteger(pageSize) && pageSize >= 1 && pageSize <= 500 ? pageSize : 100;
+  const safeMaxPages = Number.isInteger(maxHydratedPages) && maxHydratedPages >= 1 && maxHydratedPages <= 50 ? maxHydratedPages : 20;
   const jobMetaById = new Map();
 
   async function hydrateResults(jobData, request, signal) {
@@ -207,18 +230,76 @@ export function createSearchHTTPTransport({ fetchImpl = globalThis.fetch, asyncE
     if (jobData.expired || jobData.functionalState === "expired") {
       return mapJobAndResultsToOutcome(jobData, { expired: true, functionalState: "expired" }, request);
     }
-    const res = await postBoundedJSON(
-      fetchImpl,
-      SEARCH_RESULTS_ROUTE,
-      {
-        tenantRef: jobData.tenantRef,
-        environmentRef: jobData.environmentRef,
-        jobId: jobData.jobId,
-      },
-      signal,
-      [200, 206, 410],
-    );
-    return mapJobAndResultsToOutcome(jobData, res.data, request);
+    // Codex P2: Hydrate all server pages up to safeMaxPages and preserve exact pagination metadata
+    // (totalMatches, offset, limit, hasMore) so multi-page searches never silently truncate at page 1.
+    let merged = null;
+    const allRows = [];
+    const seenRowKeys = new Set();
+    const allReadFailures = [];
+    const seenFailureKeys = new Set();
+    let offset = 0;
+    for (let pageIndex = 0; pageIndex < safeMaxPages; pageIndex += 1) {
+      const res = await postBoundedJSON(
+        fetchImpl,
+        SEARCH_RESULTS_ROUTE,
+        {
+          tenantRef: jobData.tenantRef,
+          environmentRef: jobData.environmentRef,
+          jobId: jobData.jobId,
+          offset,
+          limit: safePageSize,
+        },
+        signal,
+        [200, 206, 410],
+      );
+      const pageData = res.data;
+      if (pageData?.expired === true || pageData?.functionalState === "expired" || res.status === 410) {
+        return mapJobAndResultsToOutcome(jobData, pageData ?? { expired: true, functionalState: "expired" }, request);
+      }
+      const pageRows = Array.isArray(pageData?.rows) ? pageData.rows : [];
+      for (const row of pageRows) {
+        const key = `${row.source}\u0000${row.eventRef}`;
+        if (!seenRowKeys.has(key)) {
+          seenRowKeys.add(key);
+          allRows.push(row);
+        }
+      }
+      for (const rf of (pageData?.readFailures ?? [])) {
+        const fk = `${rf.source}\u0000${rf.eventRef ?? ""}\u0000${rf.kind}\u0000${rf.code}`;
+        if (!seenFailureKeys.has(fk)) {
+          seenFailureKeys.add(fk);
+          allReadFailures.push(rf);
+        }
+      }
+      if (merged === null) {
+        merged = {
+          ...pageData,
+          rows: allRows,
+          readFailures: allReadFailures,
+          offset: 0,
+          limit: typeof pageData?.limit === "number" ? pageData.limit : safePageSize,
+        };
+      } else {
+        merged.incomplete = merged.incomplete === true || pageData?.incomplete === true;
+        if (pageData?.functionalState === "partial") {
+          merged.functionalState = "partial";
+        }
+        if (typeof pageData?.missingResultCount === "number" && pageData.missingResultCount > (merged.missingResultCount ?? 0)) {
+          merged.missingResultCount = pageData.missingResultCount;
+        }
+        if (typeof pageData?.totalMatches === "number" && pageData.totalMatches > (merged.totalMatches ?? 0)) {
+          merged.totalMatches = pageData.totalMatches;
+        }
+      }
+      const serverTotal = typeof merged.totalMatches === "number" ? merged.totalMatches : allRows.length;
+      if (pageRows.length === 0 || allRows.length >= serverTotal) {
+        break;
+      }
+      offset = allRows.length;
+    }
+    const finalTotal = typeof merged?.totalMatches === "number" ? merged.totalMatches : allRows.length;
+    merged.hasMore = allRows.length < finalTotal;
+    return mapJobAndResultsToOutcome(jobData, merged, request);
   }
 
   return Object.freeze({
