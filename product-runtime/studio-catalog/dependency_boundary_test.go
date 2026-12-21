@@ -306,7 +306,16 @@ func TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh(t *t
 	secretSvc, consumerPolicy := newTestStudioSecretService(func() time.Time { return now })
 	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "siem:read", "validate-dependency")
 	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "", "validate-dependency")
-	boundarySvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+	toolStore := NewInMemoryToolStore()
+	_ = toolStore.Put(ctx, &ToolDefinition{
+		ID: "tool-1", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "tool-1", Purpose: "p",
+		Owner: Owner{OwnerID: "o1", OwnerName: "O1"}, ExecutionNature: ExecutionNatureDeterministic,
+		Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true}, FunctionalState: ToolStateAvailableReference,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	boundarySvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).
+		WithAssetOwners(NewInMemoryStore(), toolStore).
+		WithClock(func() time.Time { return now })
 
 	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a",
 		platformsettings.PermPlatformSettingsModelProviderManage,
@@ -606,7 +615,16 @@ func TestCAP_STD_015_EdgeCasesAndNilGuards(t *testing.T) {
 		CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "s", EvidenceRef: "e",
 	})
 
-	svc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+	edgeToolStore := NewInMemoryToolStore()
+	_ = edgeToolStore.Put(ctx, &ToolDefinition{
+		ID: "t1", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "t1", Purpose: "p",
+		Owner: Owner{OwnerID: "o1", OwnerName: "O1"}, ExecutionNature: ExecutionNatureDeterministic,
+		Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true}, FunctionalState: ToolStateAvailableReference,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	svc := NewDependencyBoundaryService(nil, depSvc, secretSvc).
+		WithAssetOwners(NewInMemoryStore(), edgeToolStore).
+		WithClock(func() time.Time { return now })
 	if r, _ := svc.ValidateDependencyAvailability(ctx, designer, ValidateDependencyRequest{TenantRef: "tenant-a", RefID: "sec-missing", Kind: StudioDepKindSecretReference}); r.State != StudioDepStateUnauthorized {
 		t.Fatalf("missing secret ref must return uniform unauthorized anti-oracle (SET-07): %#v", r)
 	}
@@ -690,7 +708,18 @@ func TestL2Round1StudioBoundarySecurityRegressions(t *testing.T) {
 		TargetState: platformsettings.SecretRefStateRevoked, Reason: "revoked",
 	})
 
-	svc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+	l2ToolStore := NewInMemoryToolStore()
+	for _, id := range []string{"tool-1", "tool-prod"} {
+		_ = l2ToolStore.Put(ctx, &ToolDefinition{
+			ID: id, TenantID: "tenant-a", EnvironmentID: "env-prod", Name: id, Purpose: "p",
+			Owner: Owner{OwnerID: "o1", OwnerName: "O1"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true}, FunctionalState: ToolStateAvailableReference,
+			CreatedAt: now, UpdatedAt: now,
+		})
+	}
+	svc := NewDependencyBoundaryService(nil, depSvc, secretSvc).
+		WithAssetOwners(NewInMemoryStore(), l2ToolStore).
+		WithClock(func() time.Time { return now })
 	designerProd := NewAuthContext("designer-prod", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).
 		WithEnvironment("env-prod", "env-prod")
 	designerMulti := NewAuthContext("designer-multi", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).

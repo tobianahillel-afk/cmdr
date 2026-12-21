@@ -100,57 +100,120 @@ type ToolCallStatusEvent struct {
 	RecordedAt      time.Time              `json:"recorded_at"`
 }
 
+// ToolCallSecretBinding stores the opaque, non-secret re-verification contract captured at
+// PrepareToolCall time so MarkCallSubmitted can re-verify every secret reference live before handoff (STD-06).
+type ToolCallSecretBinding struct {
+	ParameterName string    `json:"parameter_name"`
+	RefID         string    `json:"ref_id"`
+	Owner         string    `json:"owner"` // Strictly "Settings" (CAP-SET-009)
+	TenantID      string    `json:"tenant_id"`
+	EnvironmentID string    `json:"environment_id,omitempty"`
+	SecretType    string    `json:"secret_type,omitempty"`
+	RequiredScope string    `json:"required_scope,omitempty"`
+	PinnedVersion uint64    `json:"pinned_version,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+}
+
+// ToolCallExecutionReceipt is the authority-issued immutable execution result attestation bound
+// to a specific Tool Call, Run, pinned Tool/version, Runtime, scope, inputs, produced refs,
+// state, timestamps, and canonical output digest (STD-01 / R-13).
+type ToolCallExecutionReceipt struct {
+	ReceiptID     string                 `json:"receipt_id"`
+	AuthorityID   string                 `json:"authority_id"`
+	CallID        string                 `json:"call_id"`
+	RunID         string                 `json:"run_id,omitempty"`
+	ToolID        string                 `json:"tool_id"`
+	ToolVersion   string                 `json:"tool_version"`
+	TenantID      string                 `json:"tenant_id"`
+	EnvironmentID string                 `json:"environment_id,omitempty"`
+	RuntimeSource string                 `json:"runtime_source"`
+	State         ToolCallLifecycleState `json:"state"`
+	OutputDigest  string                 `json:"output_digest"`
+	InputRefs     []string               `json:"input_refs,omitempty"`
+	ProducedRefs  []string               `json:"produced_refs,omitempty"`
+	StartedAt     time.Time              `json:"started_at,omitempty"`
+	ObservedAt    time.Time              `json:"observed_at,omitempty"`
+	CompletedAt   time.Time              `json:"completed_at,omitempty"`
+	IssuedAt      time.Time              `json:"issued_at"`
+}
+
+// Clone returns a deep copy of ToolCallExecutionReceipt.
+func (r *ToolCallExecutionReceipt) Clone() *ToolCallExecutionReceipt {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.InputRefs = cloneStrings(r.InputRefs)
+	cp.ProducedRefs = cloneStrings(r.ProducedRefs)
+	if !cp.StartedAt.IsZero() {
+		cp.StartedAt = cp.StartedAt.UTC()
+	}
+	if !cp.ObservedAt.IsZero() {
+		cp.ObservedAt = cp.ObservedAt.UTC()
+	}
+	if !cp.CompletedAt.IsZero() {
+		cp.CompletedAt = cp.CompletedAt.UTC()
+	}
+	if !cp.IssuedAt.IsZero() {
+		cp.IssuedAt = cp.IssuedAt.UTC()
+	}
+	return &cp
+}
+
 // ToolCallRecord is the canonical CAP-STD-008/009 functional Tool Call projection.
 // Invariant: Tool Call != Automation Run != Response Run != Job; never stores raw secret values.
 type ToolCallRecord struct {
-	CallID                  string                 `json:"call_id"`
-	ToolID                  string                 `json:"tool_id"`
-	ToolVersion             string                 `json:"tool_version"`
-	TenantID                string                 `json:"tenant_id"`
-	EnvironmentID           string                 `json:"environment_id,omitempty"`
-	InitiatorPrincipalID    string                 `json:"initiator_principal_id"`
-	CallerProduct           string                 `json:"caller_product"`
-	CallerObjectRef         string                 `json:"caller_object_ref"`
-	Reason                  string                 `json:"reason"`
-	Targets                 []string               `json:"targets,omitempty"`
-	InputRefs               []string               `json:"input_refs,omitempty"`
-	SecretRefIDs            []string               `json:"secret_ref_ids,omitempty"` // Opaque ref IDs only; raw values never stored
-	MaskedSecretDisplay     string                 `json:"masked_secret_display,omitempty"`
-	RequiresSensitiveInvoke bool                   `json:"requires_sensitive_invoke,omitempty"`
-	RuntimeSource           string                 `json:"runtime_source"`
-	RuntimeProviderRefs     []string               `json:"runtime_provider_refs,omitempty"`
-	GovernAuthorityRef      string                 `json:"govern_authority_ref,omitempty"`
-	EligibilityAssessmentID string                 `json:"eligibility_assessment_id,omitempty"`
-	RequestState            ToolCallRequestState   `json:"request_state"`
-	State                   ToolCallLifecycleState `json:"state"`
-	ProgressPercent         int                    `json:"progress_percent"`
-	Warnings                []string               `json:"warnings,omitempty"`
-	Errors                  []string               `json:"errors,omitempty"`
-	ProducedRefs            []string               `json:"produced_refs,omitempty"`
-	TraceRef                string                 `json:"trace_ref"`
-	CorrelationID           string                 `json:"correlation_id"`
-	ReturnOrigin            string                 `json:"return_origin"`
-	CancelRequested         bool                   `json:"cancel_requested,omitempty"`
-	CancelRequestedBy       string                 `json:"cancel_requested_by,omitempty"`
-	CancelRequestedAt       time.Time              `json:"cancel_requested_at,omitempty"`
-	CreatedAt               time.Time              `json:"created_at"`
-	UpdatedAt               time.Time              `json:"updated_at"`
-	StartedAt               time.Time              `json:"started_at,omitempty"`
-	CompletedAt             time.Time              `json:"completed_at,omitempty"`
-	LastRuntimeEventAt      time.Time              `json:"last_runtime_event_at,omitempty"`
-	FreshnessExpiresAt      time.Time              `json:"freshness_expires_at,omitempty"`
-	Version                 uint64                 `json:"version"`
-	ProcessedEventIDs       []string               `json:"processed_event_ids,omitempty"`
-	StatusHistory           []ToolCallStatusEvent  `json:"status_history"`
-	ProvenanceChain         []string               `json:"provenance_chain"`
-	IsAutomationRun         bool                   `json:"is_automation_run"`          // Always false (OPEN-015)
-	IsResponseRun           bool                   `json:"is_response_run"`            // Always false (OPEN-015)
-	IsGenericJob            bool                   `json:"is_generic_job"`             // Always false (CAP-STD-009 §1)
-	Open015BridgeDeferred   bool                   `json:"open_015_bridge_deferred"`   // Always true
-	AutoCreatedGovernResult bool                   `json:"auto_created_govern_result"` // Always false
-	AutoCreatedEvidence     bool                   `json:"auto_created_evidence"`      // Always false
-	AutoCreatedFinding      bool                   `json:"auto_created_finding"`       // Always false
-	AutoCreatedIncident     bool                   `json:"auto_created_incident"`      // Always false
+	CallID                  string                    `json:"call_id"`
+	RunID                   string                    `json:"run_id,omitempty"`
+	ToolID                  string                    `json:"tool_id"`
+	ToolVersion             string                    `json:"tool_version"`
+	TenantID                string                    `json:"tenant_id"`
+	EnvironmentID           string                    `json:"environment_id,omitempty"`
+	InitiatorPrincipalID    string                    `json:"initiator_principal_id"`
+	CallerProduct           string                    `json:"caller_product"`
+	CallerObjectRef         string                    `json:"caller_object_ref"`
+	Reason                  string                    `json:"reason"`
+	Targets                 []string                  `json:"targets,omitempty"`
+	InputRefs               []string                  `json:"input_refs,omitempty"`
+	SecretRefIDs            []string                  `json:"secret_ref_ids,omitempty"` // Opaque ref IDs only; raw values never stored
+	SecretBindings          []ToolCallSecretBinding   `json:"secret_bindings,omitempty"`
+	MaskedSecretDisplay     string                    `json:"masked_secret_display,omitempty"`
+	RequiresSensitiveInvoke bool                      `json:"requires_sensitive_invoke,omitempty"`
+	RuntimeSource           string                    `json:"runtime_source"`
+	RuntimeProviderRefs     []string                  `json:"runtime_provider_refs,omitempty"`
+	GovernAuthorityRef      string                    `json:"govern_authority_ref,omitempty"`
+	EligibilityAssessmentID string                    `json:"eligibility_assessment_id,omitempty"`
+	RequestState            ToolCallRequestState      `json:"request_state"`
+	State                   ToolCallLifecycleState    `json:"state"`
+	ProgressPercent         int                       `json:"progress_percent"`
+	Warnings                []string                  `json:"warnings,omitempty"`
+	Errors                  []string                  `json:"errors,omitempty"`
+	ProducedRefs            []string                  `json:"produced_refs,omitempty"`
+	ExecutionReceipt        *ToolCallExecutionReceipt `json:"execution_receipt,omitempty"`
+	TraceRef                string                    `json:"trace_ref"`
+	CorrelationID           string                    `json:"correlation_id"`
+	ReturnOrigin            string                    `json:"return_origin"`
+	CancelRequested         bool                      `json:"cancel_requested,omitempty"`
+	CancelRequestedBy       string                    `json:"cancel_requested_by,omitempty"`
+	CancelRequestedAt       time.Time                 `json:"cancel_requested_at,omitempty"`
+	CreatedAt               time.Time                 `json:"created_at"`
+	UpdatedAt               time.Time                 `json:"updated_at"`
+	StartedAt               time.Time                 `json:"started_at,omitempty"`
+	CompletedAt             time.Time                 `json:"completed_at,omitempty"`
+	LastRuntimeEventAt      time.Time                 `json:"last_runtime_event_at,omitempty"`
+	FreshnessExpiresAt      time.Time                 `json:"freshness_expires_at,omitempty"`
+	Version                 uint64                    `json:"version"`
+	ProcessedEventIDs       []string                  `json:"processed_event_ids,omitempty"`
+	StatusHistory           []ToolCallStatusEvent     `json:"status_history"`
+	ProvenanceChain         []string                  `json:"provenance_chain"`
+	IsAutomationRun         bool                      `json:"is_automation_run"`          // Always false (OPEN-015)
+	IsResponseRun           bool                      `json:"is_response_run"`            // Always false (OPEN-015)
+	IsGenericJob            bool                      `json:"is_generic_job"`             // Always false (CAP-STD-009 §1)
+	Open015BridgeDeferred   bool                      `json:"open_015_bridge_deferred"`   // Always true
+	AutoCreatedGovernResult bool                      `json:"auto_created_govern_result"` // Always false
+	AutoCreatedEvidence     bool                      `json:"auto_created_evidence"`      // Always false
+	AutoCreatedFinding      bool                      `json:"auto_created_finding"`       // Always false
+	AutoCreatedIncident     bool                      `json:"auto_created_incident"`      // Always false
 }
 
 // Clone returns a deep copy of ToolCallRecord.
@@ -162,10 +225,15 @@ func (r *ToolCallRecord) Clone() *ToolCallRecord {
 	cp.Targets = cloneStrings(r.Targets)
 	cp.InputRefs = cloneStrings(r.InputRefs)
 	cp.SecretRefIDs = cloneStrings(r.SecretRefIDs)
+	if r.SecretBindings != nil {
+		cp.SecretBindings = make([]ToolCallSecretBinding, len(r.SecretBindings))
+		copy(cp.SecretBindings, r.SecretBindings)
+	}
 	cp.RuntimeProviderRefs = cloneStrings(r.RuntimeProviderRefs)
 	cp.Warnings = cloneStrings(r.Warnings)
 	cp.Errors = cloneStrings(r.Errors)
 	cp.ProducedRefs = cloneStrings(r.ProducedRefs)
+	cp.ExecutionReceipt = r.ExecutionReceipt.Clone()
 	cp.ProcessedEventIDs = cloneStrings(r.ProcessedEventIDs)
 	cp.ProvenanceChain = cloneStrings(r.ProvenanceChain)
 	if r.StatusHistory != nil {
@@ -204,22 +272,29 @@ type PrepareToolCallRequest struct {
 	RequireAvailableReference bool           `json:"require_available_reference,omitempty"`
 }
 
-// ReconcileRuntimeStatusRequest ingests a runtime owner's status update into CAP-STD-009.
+// ReconcileRuntimeStatusRequest ingests an authoritative runtime owner's status update into CAP-STD-009.
 type ReconcileRuntimeStatusRequest struct {
-	TenantRef       string                 `json:"tenant_ref"`
-	EnvironmentID   string                 `json:"environment_id,omitempty"`
-	CallID          string                 `json:"call_id"`
-	EventID         string                 `json:"event_id"`
-	RuntimeSource   string                 `json:"runtime_source"`
-	TargetState     ToolCallLifecycleState `json:"target_state"`
-	ProgressPercent int                    `json:"progress_percent,omitempty"`
-	Message         string                 `json:"message,omitempty"`
-	Warnings        []string               `json:"warnings,omitempty"`
-	Errors          []string               `json:"errors,omitempty"`
-	ProducedRefs    []string               `json:"produced_refs,omitempty"`
-	EventTime       time.Time              `json:"event_time"`
-	FreshnessTTL    time.Duration          `json:"freshness_ttl,omitempty"`
-	CorrelationID   string                 `json:"correlation_id,omitempty"`
+	TenantRef        string                    `json:"tenant_ref"`
+	EnvironmentID    string                    `json:"environment_id,omitempty"`
+	CallID           string                    `json:"call_id"`
+	ToolID           string                    `json:"tool_id,omitempty"`
+	ToolVersion      string                    `json:"tool_version,omitempty"`
+	RunID            string                    `json:"run_id,omitempty"`
+	EventID          string                    `json:"event_id"`
+	RuntimeSource    string                    `json:"runtime_source"`
+	TargetState      ToolCallLifecycleState    `json:"target_state"`
+	ProgressPercent  int                       `json:"progress_percent,omitempty"`
+	Message          string                    `json:"message,omitempty"`
+	Warnings         []string                  `json:"warnings,omitempty"`
+	Errors           []string                  `json:"errors,omitempty"`
+	ProducedRefs     []string                  `json:"produced_refs,omitempty"`
+	ReceiptID        string                    `json:"receipt_id,omitempty"`
+	AuthorityID      string                    `json:"authority_id,omitempty"`
+	OutputDigest     string                    `json:"output_digest,omitempty"`
+	ExecutionReceipt *ToolCallExecutionReceipt `json:"execution_receipt,omitempty"`
+	EventTime        time.Time                 `json:"event_time"`
+	FreshnessTTL     time.Duration             `json:"freshness_ttl,omitempty"`
+	CorrelationID    string                    `json:"correlation_id,omitempty"`
 }
 
 // ReconcileRuntimeStatusResult carries the updated Tool Call and idempotency signal.
@@ -437,6 +512,31 @@ func validateToolCallSnapshotEntry(c *ToolCallRecord) error {
 		c.AutoCreatedGovernResult || c.AutoCreatedEvidence || c.AutoCreatedFinding || c.AutoCreatedIncident {
 		return fmt.Errorf("%w: non-equivalence invariant violated in tool-call snapshot", ErrStudioCorruptSnapshot)
 	}
+	if c.RunID != "" && (validateStoreIdentifier(c.RunID, "run_id") != nil || looksLikeRawSecret(c.RunID)) {
+		return fmt.Errorf("%w: invalid run_id in tool-call snapshot", ErrStudioCorruptSnapshot)
+	}
+	for _, sb := range c.SecretBindings {
+		if validateStoreIdentifier(sb.ParameterName, "parameter_name") != nil ||
+			validateStoreIdentifier(sb.RefID, "ref_id") != nil ||
+			sb.Owner != "Settings" ||
+			sb.TenantID != c.TenantID ||
+			looksLikeRawSecret(sb.RefID) || looksLikeRawSecret(sb.RequiredScope) || looksLikeRawSecret(sb.SecretType) {
+			return fmt.Errorf("%w: invalid secret_binding in tool-call snapshot", ErrStudioCorruptSnapshot)
+		}
+	}
+	if c.ExecutionReceipt != nil {
+		rc := c.ExecutionReceipt
+		if validateStoreIdentifier(rc.ReceiptID, "receipt_id") != nil ||
+			validateStoreIdentifier(rc.AuthorityID, "authority_id") != nil ||
+			rc.CallID != c.CallID || rc.ToolID != c.ToolID || rc.ToolVersion != c.ToolVersion ||
+			rc.TenantID != c.TenantID || rc.EnvironmentID != c.EnvironmentID || rc.RuntimeSource != c.RuntimeSource ||
+			rc.State != c.State || rc.RunID != c.RunID ||
+			!rc.StartedAt.Equal(c.StartedAt) || !rc.CompletedAt.Equal(c.CompletedAt) ||
+			!outputDigestPattern.MatchString(rc.OutputDigest) ||
+			looksLikeRawSecret(rc.ReceiptID) || looksLikeRawSecret(rc.AuthorityID) {
+			return fmt.Errorf("%w: invalid execution_receipt in tool-call snapshot", ErrStudioCorruptSnapshot)
+		}
+	}
 	return nil
 }
 
@@ -643,15 +743,145 @@ func RuntimeReconcilerFromContext(ctx context.Context) (AuthenticatedRuntimeReco
 	return v, ok
 }
 
+// RuntimeObserverAuthorizer enforces server-side authorization of runtime observers/reconcilers
+// independently of untrusted caller context structs (STD-07).
+type RuntimeObserverAuthorizer interface {
+	AuthorizeRuntimeObserver(ctx context.Context, observer AuthenticatedRuntimeReconciler, call *ToolCallRecord) (bool, string, error)
+}
+
+type runtimeObserverGrantKey struct {
+	observerID    string
+	tenantID      string
+	envID         string
+	runtimeSource string
+}
+
+// DefaultRuntimeObserverAuthorizer is a fail-closed, thread-safe registry of server-authorized
+// runtime observers bound strictly to (observerID, tenantID, envID, runtimeSource) (STD-07).
+type DefaultRuntimeObserverAuthorizer struct {
+	mu      sync.RWMutex
+	allowed map[runtimeObserverGrantKey]bool
+}
+
+// NewDefaultRuntimeObserverAuthorizer constructs an empty fail-closed RuntimeObserverAuthorizer.
+func NewDefaultRuntimeObserverAuthorizer() *DefaultRuntimeObserverAuthorizer {
+	return &DefaultRuntimeObserverAuthorizer{allowed: make(map[runtimeObserverGrantKey]bool)}
+}
+
+func runtimeObserverKey(observerID, tenantID, envID, runtimeSource string) runtimeObserverGrantKey {
+	return runtimeObserverGrantKey{
+		observerID:    strings.TrimSpace(observerID),
+		tenantID:      strings.TrimSpace(tenantID),
+		envID:         strings.TrimSpace(envID),
+		runtimeSource: strings.TrimSpace(runtimeSource),
+	}
+}
+
+// AuthorizeObserver grants runtime observation/reconciliation authority for an exact non-wildcard tuple.
+func (a *DefaultRuntimeObserverAuthorizer) AuthorizeObserver(observerID, tenantID, envID, runtimeSource string) {
+	if a == nil || validateStoreIdentifier(observerID, "observer_id") != nil || isWildcardScopeSelector(observerID) ||
+		validateStoreIdentifier(tenantID, "tenant_id") != nil || isWildcardScopeSelector(tenantID) ||
+		validateStoreIdentifier(runtimeSource, "runtime_source") != nil || isWildcardScopeSelector(runtimeSource) ||
+		(envID != "" && (validateStoreIdentifier(envID, "env_id") != nil || isWildcardScopeSelector(envID))) {
+		return
+	}
+	a.mu.Lock()
+	a.allowed[runtimeObserverKey(observerID, tenantID, envID, runtimeSource)] = true
+	a.mu.Unlock()
+}
+
+// RevokeObserver revokes a previously authorized runtime observer tuple immediately.
+func (a *DefaultRuntimeObserverAuthorizer) RevokeObserver(observerID, tenantID, envID, runtimeSource string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.allowed, runtimeObserverKey(observerID, tenantID, envID, runtimeSource))
+	a.mu.Unlock()
+}
+
+// AuthorizeRuntimeObserver verifies that observer is actively registered for the exact call scope & runtime.
+func (a *DefaultRuntimeObserverAuthorizer) AuthorizeRuntimeObserver(_ context.Context, observer AuthenticatedRuntimeReconciler, call *ToolCallRecord) (bool, string, error) {
+	if a == nil || call == nil {
+		return false, "runtime observer authorizer is unavailable", nil
+	}
+	if validateStoreIdentifier(observer.ReconcilerID, "reconciler_id") != nil || isWildcardScopeSelector(observer.ReconcilerID) ||
+		validateStoreIdentifier(observer.TenantID, "tenant_id") != nil || isWildcardScopeSelector(observer.TenantID) ||
+		validateStoreIdentifier(observer.RuntimeSource, "runtime_source") != nil || isWildcardScopeSelector(observer.RuntimeSource) {
+		return false, "invalid runtime observer identity", nil
+	}
+	if observer.TenantID != call.TenantID || observer.RuntimeSource != call.RuntimeSource {
+		return false, "runtime observer tenant or runtime_source mismatch", nil
+	}
+	if call.EnvironmentID != "" && observer.EnvironmentID != call.EnvironmentID {
+		return false, "runtime observer environment mismatch", nil
+	}
+	a.mu.RLock()
+	ok := a.allowed[runtimeObserverKey(observer.ReconcilerID, observer.TenantID, observer.EnvironmentID, observer.RuntimeSource)]
+	a.mu.RUnlock()
+	if !ok {
+		return false, "runtime observer is not authorized for this tenant/environment/runtime (STD-07)", nil
+	}
+	return true, "", nil
+}
+
+// ExecutionResultAuthority is the optional authority port verifying that a Tool Call's
+// ExecutionReceipt was authentically issued by an external runtime authority without Studio
+// simulating execution beyond REQ-PROD-006 (STD-01).
+type ExecutionResultAuthority interface {
+	VerifyExecutionReceipt(ctx context.Context, receipt ToolCallExecutionReceipt) (bool, string, error)
+}
+
+type secretAuthorizerProvider interface {
+	secretReferenceAuthorizer() SecretReferenceAuthorizer
+}
+
 // ToolCallService orchestrates CAP-STD-008 Tool Call preparation, CAP-STD-009 lifecycle/provenance
 // reconciliation, and CAP-STD-016 cross-product handoffs without executing commands (REQ-PROD-006).
 type ToolCallService struct {
-	store       ToolCallStore
-	tools       ToolStore
-	inputs      ToolInputService
-	eligibility *EligibilityService
-	now         func() time.Time
-	seq         uint64
+	store        ToolCallStore
+	tools        ToolStore
+	inputs       ToolInputService
+	eligibility  *EligibilityService
+	secretAuth   SecretReferenceAuthorizer
+	observerAuth RuntimeObserverAuthorizer
+	resultAuth   ExecutionResultAuthority
+	now          func() time.Time
+	seq          uint64
+}
+
+// WithSecretAuthorizer configures the Platform Settings secret authorizer used to re-verify
+// opaque secret references at Tool Call submission time (STD-06).
+func (s *ToolCallService) WithSecretAuthorizer(a SecretReferenceAuthorizer) *ToolCallService {
+	s.secretAuth = a
+	return s
+}
+
+// WithRuntimeObserverAuthorizer configures the server-side runtime observer authorizer
+// required for ReconcileRuntimeStatus (STD-07).
+func (s *ToolCallService) WithRuntimeObserverAuthorizer(a RuntimeObserverAuthorizer) *ToolCallService {
+	s.observerAuth = a
+	return s
+}
+
+// WithExecutionResultAuthority configures an optional external authority verifying
+// ExecutionReceipts recorded during runtime reconciliation (STD-01).
+func (s *ToolCallService) WithExecutionResultAuthority(a ExecutionResultAuthority) *ToolCallService {
+	s.resultAuth = a
+	return s
+}
+
+func (s *ToolCallService) effectiveSecretAuthorizer() SecretReferenceAuthorizer {
+	if s == nil {
+		return nil
+	}
+	if s.secretAuth != nil && !isNilLiteral(s.secretAuth) {
+		return s.secretAuth
+	}
+	if p, ok := s.inputs.(secretAuthorizerProvider); ok {
+		return p.secretReferenceAuthorizer()
+	}
+	return nil
 }
 
 // NewToolCallService wires CAP-STD-008/009 directly to real Studio ToolStore, ToolInputService, and EligibilityService.
@@ -1008,9 +1238,10 @@ func (s *ToolCallService) PrepareToolCall(
 		return rec.Clone(), nil
 	}
 
-	// Enforce InvocationReady and propagate secret-reference environment scope onto rec.EnvironmentID (P0-2).
+	// Enforce InvocationReady and propagate secret-reference environment scope & re-verification bindings (P0-2 / STD-06).
 	inputRefs := make([]string, 0, len(valResp.ValidatedBindings))
 	secretRefIDs := make([]string, 0)
+	secretBindings := make([]ToolCallSecretBinding, 0)
 	for _, vb := range valResp.ValidatedBindings {
 		vbEnv := strings.TrimSpace(vb.EnvironmentID)
 		if vbEnv != "" {
@@ -1028,6 +1259,17 @@ func (s *ToolCallService) PrepareToolCall(
 			if vb.RefID != "" {
 				secretRefIDs = append(secretRefIDs, vb.RefID)
 				inputRefs = append(inputRefs, "secret-ref:"+vb.ParameterName+"="+vb.RefID)
+				secretBindings = append(secretBindings, ToolCallSecretBinding{
+					ParameterName: strings.TrimSpace(vb.ParameterName),
+					RefID:         strings.TrimSpace(vb.RefID),
+					Owner:         "Settings",
+					TenantID:      rec.TenantID,
+					EnvironmentID: vbEnv,
+					SecretType:    strings.TrimSpace(vb.SecretType),
+					RequiredScope: strings.TrimSpace(vb.RequiredScope),
+					PinnedVersion: vb.SecretVersion,
+					ExpiresAt:     vb.SecretExpiresAt,
+				})
 			}
 		} else {
 			inputRefs = append(inputRefs, "param:"+vb.ParameterName)
@@ -1064,8 +1306,14 @@ func (s *ToolCallService) PrepareToolCall(
 
 	sort.Strings(inputRefs)
 	sort.Strings(secretRefIDs)
+	for i := range secretBindings {
+		if secretBindings[i].EnvironmentID == "" && rec.EnvironmentID != "" {
+			secretBindings[i].EnvironmentID = rec.EnvironmentID
+		}
+	}
 	rec.InputRefs = inputRefs
 	rec.SecretRefIDs = secretRefIDs
+	rec.SecretBindings = secretBindings
 	if len(secretRefIDs) > 0 {
 		rec.MaskedSecretDisplay = "***"
 	}
@@ -1104,8 +1352,8 @@ func (s *ToolCallService) MarkCallSubmitted(
 		return nil, errEnv
 	}
 	tenantID := strings.TrimSpace(tenantRef)
-	if !auth.HasPermission(PermStudioDeploymentManage) {
-		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.deployment.manage is required to submit a prepared Tool Call", corr, 403, false)
+	if !auth.HasPermission(PermStudioLibraryRead) || !auth.HasPermission(PermStudioDeploymentManage) {
+		return nil, NewError(ErrorCodePermissionDenied, "perm.studio.library.read and perm.studio.deployment.manage are required to submit a prepared Tool Call", corr, 403, false)
 	}
 	if err := validateStoreIdentifier(callID, "call_id"); err != nil || looksLikeRawSecret(callID) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid call_id", corr, 400, false)
@@ -1148,11 +1396,14 @@ func (s *ToolCallService) MarkCallSubmitted(
 	if eligErr != nil {
 		return nil, eligErr
 	}
-	if !reElig.Eligible {
+	// Reject non-runtime eligibility failures (permissions, SoD, governance, incompatibility) BEFORE secret
+	// re-verification so unauthorized callers never trigger secret reference lookups (zero oracle).
+	if !reElig.Eligible && reElig.State != EligibilityStateRuntimeUnavailable {
 		return nil, NewError(ErrorCodePermissionDenied, fmt.Sprintf("tool call is no longer eligible for submission (%s)", reElig.State), corr, 403, false)
 	}
-	// Enforce fail-closed server-side sensitive invocation policy when call carries secret references or sensitive risk (P1-4 / NEW-01).
-	if cur.RequiresSensitiveInvoke || len(cur.SecretRefIDs) > 0 {
+	// Enforce fail-closed server-side sensitive invocation policy AND live secret-reference re-verification
+	// before submission so secrets revoked, rotated, expired, or unauthorized between Prepare and Submit fail closed (P1-4 / STD-06).
+	if cur.RequiresSensitiveInvoke || len(cur.SecretRefIDs) > 0 || len(cur.SecretBindings) > 0 {
 		allowed, denyReason := s.eligibility.authorizeSensitiveInvocation(ctx, auth, SensitiveInvocationPolicyRequest{
 			TenantID:         cur.TenantID,
 			EnvironmentID:    cur.EnvironmentID,
@@ -1161,11 +1412,88 @@ func (s *ToolCallService) MarkCallSubmitted(
 			ToolVersion:      cur.ToolVersion,
 			ActionClass:      reElig.ActionClass,
 			RiskClass:        reElig.RiskClassification,
-			HasSecretRefs:    len(cur.SecretRefIDs) > 0,
+			HasSecretRefs:    len(cur.SecretRefIDs) > 0 || len(cur.SecretBindings) > 0,
 		})
 		if !allowed {
 			return nil, NewError(ErrorCodePermissionDenied, denyReason, corr, 403, false)
 		}
+	}
+	if len(cur.SecretRefIDs) > 0 || len(cur.SecretBindings) > 0 {
+		// P2-4 / STD-06: Verify EVERY SecretRefID on the call has a matching opaque SecretBinding entry (not just length equality).
+		boundRefs := make(map[string]bool, len(cur.SecretBindings))
+		for _, sb := range cur.SecretBindings {
+			if id := strings.TrimSpace(sb.RefID); id != "" {
+				boundRefs[id] = true
+			}
+		}
+		if len(cur.SecretBindings) == 0 {
+			return nil, NewError(ErrorCodeRestrictedInput, "tool call is missing opaque secret reference binding metadata required for submission re-verification (STD-06)", corr, 403, false)
+		}
+		for _, reqRefID := range cur.SecretRefIDs {
+			if !boundRefs[strings.TrimSpace(reqRefID)] {
+				return nil, NewError(ErrorCodeRestrictedInput, "tool call is missing opaque secret reference binding metadata for one or more bound secrets (STD-06)", corr, 403, false)
+			}
+		}
+		secAuth := s.effectiveSecretAuthorizer()
+		if secAuth == nil {
+			return nil, NewError(ErrorCodeUnavailableRuntime, "Platform Settings SecretReferenceAuthorizer is unavailable for submission-time secret re-verification (STD-06)", corr, 503, false)
+		}
+		verifyCtx := attachVerifiedStudioConsumerContext(ctx, auth, cur.EnvironmentID)
+		for _, sb := range cur.SecretBindings {
+			if !sb.ExpiresAt.IsZero() && !now.Before(sb.ExpiresAt) {
+				return nil, NewError(ErrorCodeStaleReference, fmt.Sprintf("bound secret reference for parameter %q has expired before submission (STD-06)", sb.ParameterName), corr, 409, false)
+			}
+			sbEnv := strings.TrimSpace(sb.EnvironmentID)
+			if sbEnv == "" {
+				sbEnv = cur.EnvironmentID
+			}
+			res, secErr := secAuth.VerifySecretReference(verifyCtx, SecretReferenceCheckRequest{
+				RefID:                          sb.RefID,
+				Owner:                          "Settings",
+				SecretType:                     sb.SecretType,
+				RequiredScope:                  sb.RequiredScope,
+				ExpectedVersion:                sb.PinnedVersion,
+				TenantID:                       cur.TenantID,
+				EnvironmentID:                  sbEnv,
+				CallerPrincipalID:              auth.PrincipalID,
+				CallerTenantID:                 auth.TenantID,
+				CallerEnvironmentID:            auth.EnvironmentID,
+				CallerAuthorizedTenants:        cloneStringsPreserveEmpty(auth.AuthorizedTenantSet),
+				CallerAuthorizedEnvironments:   cloneStringsPreserveEmpty(auth.AuthorizedEnvironments),
+				ExplicitAuthorizedTenants:      auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil,
+				ExplicitAuthorizedEnvironments: auth.ExplicitAuthorizedEnvironments || auth.AuthorizedEnvironments != nil,
+			})
+			if secErr != nil {
+				return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("submission-time secret reference verification failed for parameter %q (STD-06)", sb.ParameterName), corr, 403, false)
+			}
+			if !res.Exists || !res.Authorized || res.Revoked || res.Expired {
+				if res.Revoked || res.Expired {
+					return nil, NewError(ErrorCodeStaleReference, fmt.Sprintf("bound secret reference for parameter %q is revoked or expired at submission (STD-06)", sb.ParameterName), corr, 409, false)
+				}
+				if (sb.PinnedVersion > 0 && res.Version > 0 && res.Version != sb.PinnedVersion) || strings.Contains(strings.ToLower(res.Reason), "version mismatch") {
+					return nil, NewError(ErrorCodeStaleReference, fmt.Sprintf("bound secret reference version changed since preparation for parameter %q (STD-06)", sb.ParameterName), corr, 409, false)
+				}
+				return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("bound secret reference for parameter %q is no longer authorized or version-matched at submission (STD-06)", sb.ParameterName), corr, 403, false)
+			}
+			resTenant := strings.TrimSpace(res.TenantID)
+			resEnv := strings.TrimSpace(res.EnvironmentID)
+			if resTenant != cur.TenantID ||
+				(cur.EnvironmentID != "" && resEnv != cur.EnvironmentID) ||
+				(sbEnv != "" && resEnv != sbEnv) ||
+				(resEnv != "" && !EnvironmentVisibleToCaller(auth, resEnv)) {
+				return nil, NewError(ErrorCodeCrossScopeBlocked, fmt.Sprintf("bound secret reference scope drifted before submission for parameter %q (STD-06)", sb.ParameterName), corr, 403, false)
+			}
+			// P2-4 / STD-06: Fail closed if PinnedVersion > 0 and authorizer omits or mismatches Version (including Version == 0).
+			if sb.PinnedVersion > 0 && res.Version != sb.PinnedVersion {
+				return nil, NewError(ErrorCodeStaleReference, fmt.Sprintf("bound secret reference version changed or unattested since preparation for parameter %q (STD-06)", sb.ParameterName), corr, 409, false)
+			}
+			if !res.ExpiresAt.IsZero() && !now.Before(res.ExpiresAt) {
+				return nil, NewError(ErrorCodeStaleReference, fmt.Sprintf("bound secret reference expired at submission for parameter %q (STD-06)", sb.ParameterName), corr, 409, false)
+			}
+		}
+	}
+	if !reElig.Eligible {
+		return nil, NewError(ErrorCodePermissionDenied, fmt.Sprintf("tool call is no longer eligible for submission (%s)", reElig.State), corr, 403, false)
 	}
 
 	next := cur.Clone()
@@ -1186,13 +1514,13 @@ func (s *ToolCallService) MarkCallSubmitted(
 	return next.Clone(), nil
 }
 
+// validToolCallRuntimeTransition defines legal post-handoff CAP-STD-009 runtime transitions.
+// STD-07: Ready -> Queued is STRICTLY forbidden here; ONLY MarkCallSubmitted may submit a Ready Tool Call.
 func validToolCallRuntimeTransition(from, to ToolCallLifecycleState) bool {
 	if from.IsTerminal() {
 		return false
 	}
 	switch from {
-	case CallStateReady:
-		return to == CallStateQueued || to == CallStateRejected || to == CallStateCancelled || to == CallStateRuntimeUnavailable || to == CallStateUnsupported
 	case CallStateQueued:
 		return to == CallStateAccepted || to == CallStateRunning || to == CallStateCancelled || to == CallStateFailed || to == CallStateTimeout || to == CallStateRejected || to == CallStateUnsupported || to == CallStateRuntimeUnavailable
 	case CallStateAccepted:
@@ -1295,6 +1623,32 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	if req.RuntimeSource != cur.RuntimeSource || strings.TrimSpace(reconciler.RuntimeSource) != cur.RuntimeSource {
 		return nil, NewError(ErrorCodePermissionDenied, "runtime_source does not match canonical call runtime owner", corr, 403, false)
 	}
+	// STD-07: Enforce server-side RuntimeObserverAuthorizer (never trust caller-constructed context alone).
+	if s.observerAuth == nil || isNilLiteral(s.observerAuth) {
+		return nil, NewError(ErrorCodePermissionDenied, "server-side RuntimeObserverAuthorizer is required for runtime reconciliation (STD-07)", corr, 403, false)
+	}
+	obsOK, obsReason, obsErr := s.observerAuth.AuthorizeRuntimeObserver(ctx, reconciler, cur)
+	if obsErr != nil || !obsOK {
+		reason := "runtime observer authorization denied (STD-07)"
+		if scrubbed := scrubAuditText(obsReason); scrubbed != "" {
+			reason = scrubbed
+		}
+		return nil, NewError(ErrorCodePermissionDenied, reason, corr, 403, false)
+	}
+	// STD-07: Validate explicit ToolID/ToolVersion/RunID bindings when supplied.
+	if req.ToolID != "" && strings.TrimSpace(req.ToolID) != cur.ToolID {
+		return nil, NewError(ErrorCodeInvalidInput, "reconciliation tool_id does not match canonical call tool_id (STD-07)", corr, 400, false)
+	}
+	if req.ToolVersion != "" && strings.TrimSpace(req.ToolVersion) != cur.ToolVersion {
+		return nil, NewError(ErrorCodeInvalidInput, "reconciliation tool_version does not match canonical call tool_version (STD-07)", corr, 400, false)
+	}
+	trimmedRunID := strings.TrimSpace(req.RunID)
+	if req.RunID != trimmedRunID || (trimmedRunID != "" && (validateStoreIdentifier(trimmedRunID, "run_id") != nil || looksLikeRawSecret(trimmedRunID))) {
+		return nil, NewError(ErrorCodeInvalidInput, "invalid run_id", corr, 400, false)
+	}
+	if cur.RunID != "" && trimmedRunID != cur.RunID {
+		return nil, NewError(ErrorCodeConcurrencyConflict, "reconciliation run_id must match bound canonical call run_id (STD-07)", corr, 409, false)
+	}
 	// Idempotent duplicate event handling (CAP-STD-009 §22).
 	if containsTrimmed(cur.ProcessedEventIDs, req.EventID) {
 		return &ReconcileRuntimeStatusResult{Call: cur.Clone(), DuplicateIgnored: true}, nil
@@ -1306,6 +1660,9 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	if !cur.LastRuntimeEventAt.IsZero() && req.EventTime.UTC().Before(cur.LastRuntimeEventAt) {
 		return nil, NewError(ErrorCodeStaleReference, "out-of-order runtime event_time predates last reconciled event", corr, 409, false)
 	}
+	if cur.State == CallStateReady {
+		return nil, NewError(ErrorCodeInvalidInput, "ready tool calls must be submitted via MarkCallSubmitted before runtime reconciliation (STD-07)", corr, 400, false)
+	}
 	if !validToolCallRuntimeTransition(cur.State, req.TargetState) {
 		return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("invalid CAP-STD-009 transition %s -> %s", cur.State, req.TargetState), corr, 400, false)
 	}
@@ -1313,6 +1670,9 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	next := cur.Clone()
 	next.Version = cur.Version + 1
 	next.State = req.TargetState
+	if trimmedRunID != "" && next.RunID == "" {
+		next.RunID = trimmedRunID
+	}
 	if req.ProgressPercent > next.ProgressPercent {
 		next.ProgressPercent = req.ProgressPercent
 	}
@@ -1338,6 +1698,129 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 	}
 	next.FreshnessExpiresAt = evTime.Add(ttl)
 	next.UpdatedAt = now
+
+	// STD-01 / P1-2: Record authority-issued immutable execution receipt ONLY on outcome-bearing states,
+	// with strict untrimmed-digest, RunID, AuthorityID, symmetric ProducedRefs, and timestamp verification.
+	if req.ExecutionReceipt != nil || req.OutputDigest != "" || req.ReceiptID != "" {
+		switch req.TargetState {
+		case CallStatePartial, CallStateCompleted, CallStateFailed, CallStateTimeout, CallStateRuntimeUnavailable, CallStateUnsupported:
+		default:
+			return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("execution_receipt may only be attached on outcome-bearing states, not %q (STD-01)", req.TargetState), corr, 400, false)
+		}
+		if req.OutputDigest != strings.TrimSpace(req.OutputDigest) || req.ReceiptID != strings.TrimSpace(req.ReceiptID) || req.AuthorityID != strings.TrimSpace(req.AuthorityID) {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt fields must not contain leading/trailing whitespace (STD-01)", corr, 400, false)
+		}
+		var rc ToolCallExecutionReceipt
+		if req.ExecutionReceipt != nil {
+			rc = *req.ExecutionReceipt.Clone()
+			if rc.OutputDigest != strings.TrimSpace(rc.OutputDigest) || rc.ReceiptID != strings.TrimSpace(rc.ReceiptID) || rc.AuthorityID != strings.TrimSpace(rc.AuthorityID) || rc.RunID != strings.TrimSpace(rc.RunID) {
+				return nil, NewError(ErrorCodeInvalidInput, "execution_receipt identifiers and output_digest must be trimmed (STD-01)", corr, 400, false)
+			}
+			if req.OutputDigest != "" && rc.OutputDigest != req.OutputDigest {
+				return nil, NewError(ErrorCodeInvalidInput, "execution_receipt output_digest conflicts with top-level output_digest (STD-01)", corr, 400, false)
+			}
+			if req.ReceiptID != "" && rc.ReceiptID != req.ReceiptID {
+				return nil, NewError(ErrorCodeInvalidInput, "execution_receipt receipt_id conflicts with top-level receipt_id (STD-01)", corr, 400, false)
+			}
+			if req.AuthorityID != "" && rc.AuthorityID != req.AuthorityID {
+				return nil, NewError(ErrorCodeInvalidInput, "execution_receipt authority_id conflicts with top-level authority_id (STD-01)", corr, 400, false)
+			}
+		} else {
+			rc = ToolCallExecutionReceipt{
+				ReceiptID:     req.ReceiptID,
+				AuthorityID:   req.AuthorityID,
+				CallID:        cur.CallID,
+				RunID:         next.RunID,
+				ToolID:        cur.ToolID,
+				ToolVersion:   cur.ToolVersion,
+				TenantID:      cur.TenantID,
+				EnvironmentID: cur.EnvironmentID,
+				RuntimeSource: cur.RuntimeSource,
+				State:         req.TargetState,
+				OutputDigest:  req.OutputDigest,
+				InputRefs:     cloneStrings(cur.InputRefs),
+				ProducedRefs:  cloneStrings(next.ProducedRefs),
+				StartedAt:     next.StartedAt,
+				ObservedAt:    evTime,
+				CompletedAt:   next.CompletedAt,
+				IssuedAt:      now,
+			}
+			if rc.ReceiptID == "" {
+				rc.ReceiptID = s.nextID("rcpt-call")
+			}
+			if rc.AuthorityID == "" {
+				rc.AuthorityID = strings.TrimSpace(reconciler.ReconcilerID)
+			}
+		}
+		if validateStoreIdentifier(rc.ReceiptID, "receipt_id") != nil || looksLikeRawSecret(rc.ReceiptID) ||
+			validateStoreIdentifier(rc.AuthorityID, "authority_id") != nil || looksLikeRawSecret(rc.AuthorityID) ||
+			!outputDigestPattern.MatchString(rc.OutputDigest) {
+			return nil, NewError(ErrorCodeInvalidInput, "invalid execution_receipt identifiers or output_digest (STD-01)", corr, 400, false)
+		}
+		if rc.CallID != cur.CallID || rc.ToolID != cur.ToolID || rc.ToolVersion != cur.ToolVersion ||
+			rc.TenantID != cur.TenantID || rc.EnvironmentID != cur.EnvironmentID || rc.RuntimeSource != cur.RuntimeSource ||
+			rc.State != req.TargetState {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt bindings do not match canonical tool call (STD-01)", corr, 400, false)
+		}
+		if rc.RunID != "" {
+			if validateStoreIdentifier(rc.RunID, "run_id") != nil || looksLikeRawSecret(rc.RunID) {
+				return nil, NewError(ErrorCodeInvalidInput, "invalid execution_receipt run_id (STD-01)", corr, 400, false)
+			}
+			if next.RunID == "" {
+				next.RunID = rc.RunID
+			} else if next.RunID != rc.RunID {
+				return nil, NewError(ErrorCodeInvalidInput, "execution_receipt run_id does not match canonical call run_id (STD-01)", corr, 400, false)
+			}
+		} else if next.RunID != "" {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt must bind the canonical call run_id (STD-01)", corr, 400, false)
+		}
+		if !stringSetEqual(rc.InputRefs, cur.InputRefs) {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt input_refs do not match canonical call input_refs (STD-01)", corr, 400, false)
+		}
+		// P1-2: Enforce symmetric ProducedRefs equality (an empty receipt slice cannot omit recorded artifacts).
+		if !stringSetEqual(rc.ProducedRefs, next.ProducedRefs) {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt produced_refs do not match reconciled produced_refs (STD-01)", corr, 400, false)
+		}
+		// P1-2: Enforce exact canonical timestamp alignment on ExecutionReceipt.
+		if !rc.StartedAt.Equal(next.StartedAt) || !rc.CompletedAt.Equal(next.CompletedAt) {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt started_at/completed_at do not match canonical tool call timestamps (STD-01)", corr, 400, false)
+		}
+		if rc.ObservedAt.IsZero() || !rc.ObservedAt.UTC().Equal(evTime) {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt observed_at must match reconciled runtime event_time (STD-01)", corr, 400, false)
+		}
+		if rc.IssuedAt.IsZero() {
+			rc.IssuedAt = now
+		} else if rc.IssuedAt.UTC().Before(cur.CreatedAt) || rc.IssuedAt.UTC().After(now.Add(1*time.Minute)) {
+			return nil, NewError(ErrorCodeInvalidInput, "execution_receipt issued_at is outside valid bounds (STD-01)", corr, 400, false)
+		}
+		if cur.ExecutionReceipt != nil && cur.ExecutionReceipt.State.IsTerminal() {
+			return nil, NewError(ErrorCodeConcurrencyConflict, "cannot overwrite immutable terminal execution receipt (STD-01)", corr, 409, false)
+		}
+		if s.resultAuth != nil && !isNilLiteral(s.resultAuth) {
+			ok, rReason, rErr := s.resultAuth.VerifyExecutionReceipt(ctx, rc)
+			if rErr != nil || !ok {
+				reason := "execution result authority rejected execution receipt (STD-01)"
+				if scrubbed := scrubAuditText(rReason); scrubbed != "" {
+					reason = scrubbed
+				}
+				return nil, NewError(ErrorCodePermissionDenied, reason, corr, 403, false)
+			}
+		} else if rc.AuthorityID != strings.TrimSpace(reconciler.ReconcilerID) {
+			return nil, NewError(ErrorCodePermissionDenied, "execution_receipt authority_id must match authenticated runtime observer when no external ExecutionResultAuthority is wired (STD-01)", corr, 403, false)
+		}
+		next.ExecutionReceipt = rc.Clone()
+	} else if cur.ExecutionReceipt != nil {
+		// Codex P1 / STD-01 / STD-08: When advancing a call without a replacement execution receipt
+		// (e.g. Partial -> Failed/Cancelled/Timeout/RuntimeUnavailable or Partial progress heartbeat),
+		// clear the obsolete non-terminal partial receipt so FileToolCallStore invariants remain valid
+		// and stale partial receipts can never attest a subsequent state, while preserving receipt ID
+		// traceability in ProvenanceChain.
+		if cur.ExecutionReceipt.State.IsTerminal() {
+			return nil, NewError(ErrorCodeConcurrencyConflict, "cannot advance terminal tool call with immutable execution receipt (STD-01)", corr, 409, false)
+		}
+		next.ExecutionReceipt = nil
+		next.ProvenanceChain = append(next.ProvenanceChain, fmt.Sprintf("v%d:partial-receipt-cleared:%s:%s", next.Version, cur.ExecutionReceipt.ReceiptID, corr))
+	}
 	next.StatusHistory = append(next.StatusHistory, ToolCallStatusEvent{
 		EventID:         req.EventID,
 		FromState:       cur.State,
@@ -1592,8 +2075,9 @@ func (s *ToolCallService) Trigger(_ context.Context, _ AuthContext, _ any) error
 // Enforces anti-oracle scope checks first (P1-1), non-stale outcome-bearing states, and strict
 // canonical StartedAt/CompletedAt verification (P0-1).
 type CanonicalToolCallProvenanceVerifier struct {
-	store ToolCallStore
-	now   func() time.Time
+	store      ToolCallStore
+	resultAuth ExecutionResultAuthority
+	now        func() time.Time
 }
 
 // NewCanonicalToolCallProvenanceVerifier creates the real CAP-STD-008/009 -> CAP-STD-005 verifier.
@@ -1602,6 +2086,12 @@ func NewCanonicalToolCallProvenanceVerifier(store ToolCallStore) *CanonicalToolC
 		store: store,
 		now:   func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// WithExecutionResultAuthority attaches an authoritative runtime result verifier for STD-01 execution receipts.
+func (v *CanonicalToolCallProvenanceVerifier) WithExecutionResultAuthority(auth ExecutionResultAuthority) *CanonicalToolCallProvenanceVerifier {
+	v.resultAuth = auth
+	return v
 }
 
 // WithClock overrides the verifier clock for deterministic freshness & timestamp testing (P0-1).
@@ -1648,12 +2138,15 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 			Reason:     "canonical CAP-STD-008/009 ToolCallStore is unavailable",
 		}, nil
 	}
-	// Reject untrimmed, blank, or control-rune request fields upfront (P0-1).
+	// Reject untrimmed, blank, or control-rune request fields upfront (P0-1 / P1-2).
 	if !strictCleanToken(req.TenantID) || !strictCleanToken(req.CallID) ||
 		!strictCleanToken(req.ToolID) || !strictCleanToken(req.ToolVersion) ||
 		!strictCleanToken(req.CallerPrincipalID) || !strictCleanToken(req.RuntimeSource) ||
 		!strictCleanToken(req.CorrelationID) ||
-		(req.EnvironmentID != "" && !strictCleanToken(req.EnvironmentID)) {
+		(req.EnvironmentID != "" && !strictCleanToken(req.EnvironmentID)) ||
+		(req.RunID != "" && !strictCleanToken(req.RunID)) ||
+		(req.ReceiptID != "" && !strictCleanToken(req.ReceiptID)) ||
+		(req.OutputDigest != "" && !strictCleanToken(req.OutputDigest)) {
 		return ToolCallVerificationResult{
 			Verified:   false,
 			CallExists: false,
@@ -1696,8 +2189,11 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 		}, nil
 	}
 
-	// Require an outcome-bearing execution state (never prepared/ready/queued/accepted/running/cancelled/blocked, P0-1)
-	// and verify reported ExecutionState matches canonical lifecycle state so failed/timeout/partial cannot mint complete!
+	// Require an outcome-bearing or pre-runtime refusal state (never prepared/ready/queued/accepted/running/cancelled)
+	// and verify reported ExecutionState matches canonical lifecycle state (P0-1 / P1-1 / STD-08).
+	// P1-1: Treat as pre-runtime refusal ONLY when the call never executed/completed post-handoff (StartedAt==0 && CompletedAt==0).
+	isPreRuntimeRefusal := false
+	isPostHandoffRefusal := false
 	switch rec.State {
 	case CallStateCompleted:
 		if req.ExecutionState != "" && req.ExecutionState != ToolExecStateComplete && req.ExecutionState != ToolExecStateWarning {
@@ -1714,6 +2210,32 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 	case CallStateTimeout:
 		if req.ExecutionState != "" && req.ExecutionState != ToolExecStateTimeout {
 			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical timeout tool call"}, nil
+		}
+	case CallStatePermissionBlocked:
+		if req.ExecutionState != ToolExecStatePermissionBlocked {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical permission-blocked tool call"}, nil
+		}
+		if !rec.StartedAt.IsZero() || !rec.CompletedAt.IsZero() {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "permission-blocked tool call cannot carry execution timestamps (STD-08)"}, nil
+		}
+		isPreRuntimeRefusal = true
+	case CallStateRuntimeUnavailable:
+		if req.ExecutionState != ToolExecStateRuntimeUnavailable {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical runtime-unavailable tool call"}, nil
+		}
+		if rec.StartedAt.IsZero() && rec.CompletedAt.IsZero() {
+			isPreRuntimeRefusal = true
+		} else {
+			isPostHandoffRefusal = true
+		}
+	case CallStateUnsupported:
+		if req.ExecutionState != ToolExecStateUnsupported {
+			return ToolCallVerificationResult{Verified: false, CallExists: true, Reason: "reported execution state conflicts with canonical unsupported tool call"}, nil
+		}
+		if rec.StartedAt.IsZero() && rec.CompletedAt.IsZero() {
+			isPreRuntimeRefusal = true
+		} else {
+			isPostHandoffRefusal = true
 		}
 	default:
 		return ToolCallVerificationResult{
@@ -1734,6 +2256,14 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 			Reason:     "tool call provenance attributes do not match canonical CAP-STD-008/009 record",
 		}, nil
 	}
+	// P1-2: Reject ANY caller-supplied RunID that does not exactly equal rec.RunID (including forged RunID when rec.RunID == "").
+	if req.RunID != "" && strings.TrimSpace(req.RunID) != rec.RunID {
+		return ToolCallVerificationResult{
+			Verified:   false,
+			CallExists: true,
+			Reason:     "tool call run_id does not match canonical CAP-STD-008/009 record (STD-01)",
+		}, nil
+	}
 	if !stringSetEqual(rec.InputRefs, req.InputRefs) {
 		return ToolCallVerificationResult{
 			Verified:   false,
@@ -1742,35 +2272,103 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 		}, nil
 	}
 
-	// Strict timestamp verification against canonical call lifecycle timestamps & clock (P0-1).
-	if req.StartedAt.IsZero() {
+	// Strict timestamp verification against canonical call lifecycle timestamps & clock (P0-1 / P1-1 / STD-08).
+	var verifiedObservedAt time.Time
+	if isPreRuntimeRefusal {
+		if !req.StartedAt.IsZero() || !req.CompletedAt.IsZero() {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "started_at and completed_at must be zero for pre-runtime blocked/unavailable/unsupported tool call (STD-08)",
+			}, nil
+		}
+		// P1-1: Pre-runtime refusals NEVER executed and therefore CANNOT carry fabricated structured_data, produced_refs, or receipt_id.
+		if req.HasStructuredData || len(req.ProducedRefs) > 0 || req.ReceiptID != "" {
+			return ToolCallVerificationResult{
+				Verified:       false,
+				CallExists:     true,
+				ResultAttested: false,
+				Reason:         "pre-runtime refusal cannot carry executed structured_data, produced_refs, or receipt_id (STD-01/STD-08)",
+			}, nil
+		}
+		if req.ObservedAt.IsZero() {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "observed_at is required for pre-runtime refusal tool call verification (STD-08)",
+			}, nil
+		}
+		reqObs := req.ObservedAt.UTC()
+		if reqObs.After(now.Add(1*time.Minute)) || (!rec.CreatedAt.IsZero() && reqObs.Before(rec.CreatedAt.UTC())) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "observed_at is outside valid canonical pre-runtime refusal bounds (STD-08)",
+			}, nil
+		}
+		verifiedObservedAt = reqObs
+		// P1-1: Never fabricate ResultAttested=true or echo req.OutputDigest when no ExecutionReceipt exists!
 		return ToolCallVerificationResult{
-			Verified:   false,
-			CallExists: true,
-			Reason:     "started_at is required for canonical tool call verification",
+			Verified:          true,
+			CallExists:        true,
+			PreRuntimeRefusal: true,
+			ResultAttested:    false,
+			CallID:            rec.CallID,
+			RunID:             rec.RunID,
+			ToolID:            rec.ToolID,
+			ToolVersion:       rec.ToolVersion,
+			TenantID:          rec.TenantID,
+			EnvironmentID:     rec.EnvironmentID,
+			CallerPrincipalID: rec.InitiatorPrincipalID,
+			RuntimeSource:     rec.RuntimeSource,
+			CorrelationID:     rec.CorrelationID,
+			InputRefs:         cloneStrings(rec.InputRefs),
+			TraceRef:          rec.TraceRef,
+			ObservedAt:        verifiedObservedAt,
+			ExpiresAt:         rec.FreshnessExpiresAt,
+			ProjectionVersion: rec.Version,
 		}, nil
 	}
-	reqStart := req.StartedAt.UTC()
-	if reqStart.After(now.Add(1 * time.Minute)) {
-		return ToolCallVerificationResult{
-			Verified:   false,
-			CallExists: true,
-			Reason:     "started_at cannot be in the future",
-		}, nil
-	}
-	if !rec.CreatedAt.IsZero() && reqStart.Before(rec.CreatedAt.UTC()) {
-		return ToolCallVerificationResult{
-			Verified:   false,
-			CallExists: true,
-			Reason:     "started_at cannot predate canonical tool call creation",
-		}, nil
-	}
-	if !rec.StartedAt.IsZero() && !reqStart.Equal(rec.StartedAt.UTC()) {
-		return ToolCallVerificationResult{
-			Verified:   false,
-			CallExists: true,
-			Reason:     "started_at does not match canonical tool call started_at",
-		}, nil
+
+	var reqStart time.Time
+	if isPostHandoffRefusal && rec.StartedAt.IsZero() {
+		if !req.StartedAt.IsZero() {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "started_at must be zero for post-handoff queued refusal with zero canonical started_at",
+			}, nil
+		}
+	} else {
+		if req.StartedAt.IsZero() {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "started_at is required for canonical tool call verification",
+			}, nil
+		}
+		reqStart = req.StartedAt.UTC()
+		if reqStart.After(now.Add(1 * time.Minute)) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "started_at cannot be in the future",
+			}, nil
+		}
+		if !rec.CreatedAt.IsZero() && reqStart.Before(rec.CreatedAt.UTC()) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "started_at cannot predate canonical tool call creation",
+			}, nil
+		}
+		if !rec.StartedAt.IsZero() && !reqStart.Equal(rec.StartedAt.UTC()) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "started_at does not match canonical tool call started_at",
+			}, nil
+		}
 	}
 	if rec.State.IsTerminal() {
 		if rec.CompletedAt.IsZero() || req.CompletedAt.IsZero() {
@@ -1781,11 +2379,18 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 			}, nil
 		}
 		reqComp := req.CompletedAt.UTC()
-		if reqComp.Before(reqStart) {
+		if !reqStart.IsZero() && reqComp.Before(reqStart) {
 			return ToolCallVerificationResult{
 				Verified:   false,
 				CallExists: true,
 				Reason:     "completed_at cannot predate started_at",
+			}, nil
+		}
+		if !rec.CreatedAt.IsZero() && reqComp.Before(rec.CreatedAt.UTC()) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "completed_at cannot predate canonical tool call creation",
 			}, nil
 		}
 		if reqComp.After(now.Add(1 * time.Minute)) {
@@ -1802,26 +2407,135 @@ func (v *CanonicalToolCallProvenanceVerifier) VerifyToolCall(
 				Reason:     "completed_at does not match canonical tool call completed_at",
 			}, nil
 		}
-	} else if !req.CompletedAt.IsZero() {
+		verifiedObservedAt = reqComp
+	} else {
+		// STD-08: Non-terminal partial state requires zero CompletedAt and valid ObservedAt matching LastRuntimeEventAt.
+		if !req.CompletedAt.IsZero() {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "completed_at must be zero for non-terminal partial tool call (STD-08)",
+			}, nil
+		}
+		if req.ObservedAt.IsZero() {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "observed_at is required for non-terminal partial tool call verification (STD-08)",
+			}, nil
+		}
+		reqObs := req.ObservedAt.UTC()
+		if reqObs.Before(reqStart) || reqObs.After(now.Add(1*time.Minute)) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "observed_at for partial tool call must be >= started_at and not in the future (STD-08)",
+			}, nil
+		}
+		if !rec.LastRuntimeEventAt.IsZero() && !reqObs.Equal(rec.LastRuntimeEventAt.UTC()) {
+			return ToolCallVerificationResult{
+				Verified:   false,
+				CallExists: true,
+				Reason:     "observed_at does not match canonical partial tool call last_runtime_event_at (STD-08)",
+			}, nil
+		}
+		verifiedObservedAt = reqObs
+	}
+
+	// STD-01 / P1-2: Require authority-issued immutable ExecutionReceipt matching exact output_digest,
+	// produced_refs, run_id, receipt_id, timestamps, and call bindings.
+	if rec.ExecutionReceipt == nil {
 		return ToolCallVerificationResult{
-			Verified:   false,
-			CallExists: true,
-			Reason:     "completed_at must be zero for non-terminal partial tool call",
+			Verified:       false,
+			CallExists:     true,
+			ResultAttested: false,
+			Reason:         "no authority-issued execution receipt exists for tool call result; outcome remains unverified (STD-01)",
 		}, nil
+	}
+	rc := rec.ExecutionReceipt
+	if rc.CallID != rec.CallID || rc.ToolID != rec.ToolID || rc.ToolVersion != rec.ToolVersion ||
+		rc.TenantID != rec.TenantID || rc.EnvironmentID != rec.EnvironmentID || rc.RuntimeSource != rec.RuntimeSource ||
+		rc.State != rec.State || rc.RunID != rec.RunID ||
+		!rc.StartedAt.Equal(rec.StartedAt) || !rc.CompletedAt.Equal(rec.CompletedAt) ||
+		rc.ObservedAt.IsZero() || !rc.ObservedAt.UTC().Equal(verifiedObservedAt) ||
+		!outputDigestPattern.MatchString(rc.OutputDigest) {
+		return ToolCallVerificationResult{
+			Verified:       false,
+			CallExists:     true,
+			ResultAttested: false,
+			Reason:         "recorded execution receipt does not match canonical tool call state, timestamps, or bindings (STD-01)",
+		}, nil
+	}
+	if req.ReceiptID != "" && strings.TrimSpace(req.ReceiptID) != rc.ReceiptID {
+		return ToolCallVerificationResult{
+			Verified:       false,
+			CallExists:     true,
+			ResultAttested: false,
+			Reason:         "submitted receipt_id does not match authority execution receipt (STD-01)",
+		}, nil
+	}
+	if strings.TrimSpace(req.OutputDigest) == "" || strings.TrimSpace(req.OutputDigest) != rc.OutputDigest {
+		return ToolCallVerificationResult{
+			Verified:             false,
+			CallExists:           true,
+			ResultAttested:       false,
+			AttestedOutputDigest: rc.OutputDigest,
+			Reason:               "submitted output_digest does not match authority-issued execution receipt digest (STD-01)",
+		}, nil
+	}
+	if !stringSetEqual(rc.InputRefs, req.InputRefs) {
+		return ToolCallVerificationResult{
+			Verified:       false,
+			CallExists:     true,
+			ResultAttested: false,
+			Reason:         "submitted input_refs do not match authority execution receipt (STD-01)",
+		}, nil
+	}
+	if !stringSetEqual(rc.ProducedRefs, rec.ProducedRefs) || !stringSetEqual(rc.ProducedRefs, req.ProducedRefs) {
+		return ToolCallVerificationResult{
+			Verified:             false,
+			CallExists:           true,
+			ResultAttested:       false,
+			AttestedProducedRefs: cloneStrings(rc.ProducedRefs),
+			Reason:               "submitted produced_refs do not match authority execution receipt (STD-01)",
+		}, nil
+	}
+	if v.resultAuth != nil && !isNilLiteral(v.resultAuth) {
+		ok, rReason, rErr := v.resultAuth.VerifyExecutionReceipt(ctx, *rc)
+		if rErr != nil || !ok {
+			reason := "execution result authority rejected execution receipt (STD-01)"
+			if scrubbed := scrubAuditText(rReason); scrubbed != "" {
+				reason = scrubbed
+			}
+			return ToolCallVerificationResult{
+				Verified:       false,
+				CallExists:     true,
+				ResultAttested: false,
+				Reason:         reason,
+			}, nil
+		}
 	}
 
 	return ToolCallVerificationResult{
-		Verified:          true,
-		CallExists:        true,
-		CallID:            rec.CallID,
-		ToolID:            rec.ToolID,
-		ToolVersion:       rec.ToolVersion,
-		TenantID:          rec.TenantID,
-		EnvironmentID:     rec.EnvironmentID,
-		CallerPrincipalID: rec.InitiatorPrincipalID,
-		RuntimeSource:     rec.RuntimeSource,
-		CorrelationID:     rec.CorrelationID,
-		InputRefs:         cloneStrings(rec.InputRefs),
-		TraceRef:          rec.TraceRef,
+		Verified:             true,
+		CallExists:           true,
+		ResultAttested:       true,
+		AttestedOutputDigest: rc.OutputDigest,
+		AttestedProducedRefs: cloneStrings(rc.ProducedRefs),
+		ReceiptID:            rc.ReceiptID,
+		RunID:                rec.RunID,
+		CallID:               rec.CallID,
+		ToolID:               rec.ToolID,
+		ToolVersion:          rec.ToolVersion,
+		TenantID:             rec.TenantID,
+		EnvironmentID:        rec.EnvironmentID,
+		CallerPrincipalID:    rec.InitiatorPrincipalID,
+		RuntimeSource:        rec.RuntimeSource,
+		CorrelationID:        rec.CorrelationID,
+		InputRefs:            cloneStrings(rec.InputRefs),
+		TraceRef:             rec.TraceRef,
+		ObservedAt:           verifiedObservedAt,
+		ExpiresAt:            rec.FreshnessExpiresAt,
+		ProjectionVersion:    rec.Version,
 	}, nil
 }

@@ -708,6 +708,12 @@ func (s *FileToolStore) UpdateRuntimeAvailability(ctx context.Context, tenantID,
 	})
 }
 
+func (s *FileToolStore) UpdateVersionRuntimeAvailability(ctx context.Context, tenantID, toolID, version string, status RuntimeAvailabilityStatus) error {
+	return s.withWriteReload(ctx, func(cand *InMemoryToolStore) error {
+		return cand.UpdateVersionRuntimeAvailability(ctx, tenantID, toolID, version, status)
+	})
+}
+
 func (s *FileToolStore) Put(ctx context.Context, tool *ToolDefinition) error {
 	if err := validateToolStoreRecord(tool); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidIdentifier, err)
@@ -1483,7 +1489,15 @@ func (v *unifiedToolStoreView) UpdateDraft(ctx context.Context, tenantID, toolID
 	var updated *ToolDefinition
 	err := v.parent.withUnifiedTxn(ctx, func(candTools *InMemoryToolStore, candCat *InMemoryStore) error {
 		var e error
-		updated, e = candTools.UpdateDraft(ctx, tenantID, toolID, mutate)
+		updated, e = candTools.UpdateDraft(ctx, tenantID, toolID, func(td *ToolDefinition) error {
+			if err := mutate(td); err != nil {
+				return err
+			}
+			if err := validateToolStoreRecord(td); err != nil {
+				return fmt.Errorf("%w: %v", ErrInvalidIdentifier, err)
+			}
+			return nil
+		})
 		if e != nil {
 			return e
 		}
@@ -1502,6 +1516,23 @@ func (v *unifiedToolStoreView) UpdateRuntimeAvailability(ctx context.Context, te
 			return err
 		}
 		return mirrorToolIntoCatalog(ctx, candCat, stored, false)
+	})
+}
+
+func (v *unifiedToolStoreView) UpdateVersionRuntimeAvailability(ctx context.Context, tenantID, toolID, version string, status RuntimeAvailabilityStatus) error {
+	return v.parent.withUnifiedTxn(ctx, func(candTools *InMemoryToolStore, candCat *InMemoryStore) error {
+		if err := candTools.UpdateVersionRuntimeAvailability(ctx, tenantID, toolID, version, status); err != nil {
+			return err
+		}
+		latest, err := candTools.Get(ctx, tenantID, toolID)
+		if err != nil {
+			return err
+		}
+		trimmedVer := strings.TrimSpace(version)
+		if strings.TrimSpace(latest.Version.SemVer) == trimmedVer || strings.TrimSpace(latest.Version.VersionID) == trimmedVer {
+			return mirrorToolIntoCatalog(ctx, candCat, latest, false)
+		}
+		return nil
 	})
 }
 

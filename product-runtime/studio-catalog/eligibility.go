@@ -239,24 +239,41 @@ type EligibilityAuditRecord struct {
 
 // EligibilityService implements CAP-STD-007 deterministic eligibility evaluation.
 type EligibilityService struct {
-	tools           ToolStore
-	boundaries      *DependencyBoundaryService
-	govern          GovernAuthorityPort
-	open013         Open013PolicyPort
-	sensitivePolicy SensitiveInvocationPolicyPort
-	now             func() time.Time
-	seq             uint64
-	mu              sync.RWMutex
-	audit           []EligibilityAuditRecord
+	tools               ToolStore
+	boundaries          *DependencyBoundaryService
+	govern              GovernAuthorityPort
+	open013             Open013PolicyPort
+	sensitivePolicy     SensitiveInvocationPolicyPort
+	runtimeHealthMaxAge time.Duration
+	now                 func() time.Time
+	seq                 uint64
+	mu                  sync.RWMutex
+	audit               []EligibilityAuditRecord
 }
 
 // NewEligibilityService constructs a CAP-STD-007 EligibilityService wired to real Studio stores/boundaries.
 func NewEligibilityService(tools ToolStore, boundaries *DependencyBoundaryService) *EligibilityService {
 	return &EligibilityService{
-		tools:      tools,
-		boundaries: boundaries,
-		now:        func() time.Time { return time.Now().UTC() },
+		tools:               tools,
+		boundaries:          boundaries,
+		runtimeHealthMaxAge: DefaultRuntimeHealthMaxAge,
+		now:                 func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// WithRuntimeHealthMaxAge aligns runtime availability freshness TTL with ToolService projections (STD-09).
+func (s *EligibilityService) WithRuntimeHealthMaxAge(maxAge time.Duration) *EligibilityService {
+	if maxAge > 0 {
+		s.runtimeHealthMaxAge = maxAge
+	}
+	return s
+}
+
+func (s *EligibilityService) effectiveRuntimeHealthMaxAge() time.Duration {
+	if s.runtimeHealthMaxAge > 0 {
+		return s.runtimeHealthMaxAge
+	}
+	return DefaultRuntimeHealthMaxAge
 }
 
 // WithGovernAuthority attaches a read-only external Govern authority verifier.
@@ -610,50 +627,155 @@ func (s *EligibilityService) EvaluateEligibility(
 		}
 	}
 
-	// 5. Real CAP-STD-015 dependency compatibility & authorization verification across BOTH Dependencies and ProviderRefs (strict allowlist, P1-6).
+	// 5. Real CAP-STD-015 dependency compatibility & authorization verification across Dependencies, ProviderRefs,
+	// AND stored StudioDependencyBindings (STD-04 + STD-05):
+	// - Normalize canonical dependency identity (kind, refID).
+	// - Mandatory ALWAYS wins over optional regardless of declaration order.
+	// - Invalid/blank/wildcard/unknown mandatory declarations fail closed (never silently skipped).
+	// - Missing Settings boundary port fails closed whenever any mandatory dependency exists.
+	type depCheckTarget struct {
+		refID              string
+		kind               StudioDependencyKind
+		optional           bool
+		expectedSecretType string
+		requiredScope      string
+		envID              string
+	}
+	type depBaseKey struct {
+		kind  StudioDependencyKind
+		refID string
+	}
+	type depTupleKey struct {
+		kind       StudioDependencyKind
+		refID      string
+		secretType string
+		reqScope   string
+		envID      string
+	}
+	targets := make([]depCheckTarget, 0, len(tool.Dependencies)+len(tool.ProviderRefs))
+	targetIdx := make(map[depTupleKey]int)
+	mandatoryByDepKey := make(map[depBaseKey]bool)
+	addTarget := func(kind StudioDependencyKind, refID string, optional bool, secretType, reqScope, envID string) {
+		depKey := depBaseKey{kind: kind, refID: refID}
+		if !optional {
+			mandatoryByDepKey[depKey] = true
+		}
+		// P1-4: Deduplicate by full typed constraint-tuple struct so multiple bindings for the same (Kind, RefID)
+		// with distinct RequiredScope / ExpectedSecretType / EnvironmentID are ALL verified independently without delimiter collisions.
+		tupleKey := depTupleKey{kind: kind, refID: refID, secretType: secretType, reqScope: reqScope, envID: envID}
+		if idx, exists := targetIdx[tupleKey]; exists {
+			if !optional {
+				targets[idx].optional = false
+			}
+			return
+		}
+		targetIdx[tupleKey] = len(targets)
+		targets = append(targets, depCheckTarget{
+			refID:              refID,
+			kind:               kind,
+			optional:           optional,
+			expectedSecretType: secretType,
+			requiredScope:      reqScope,
+			envID:              envID,
+		})
+	}
+	for _, dep := range tool.Dependencies {
+		rawKind := strings.ToLower(strings.TrimSpace(dep.Kind))
+		refID := strings.TrimSpace(dep.RefID)
+		studioKind := mapToolDepKindToStudioKind(rawKind)
+		if studioKind == "" {
+			// Non-Settings internal Studio asset references (e.g. kind="tool") must carry a valid ref_id,
+			// and mandatory tool dependencies are verified against canonical ToolStore (P3-1).
+			if rawKind == string(AssetKindTool) || rawKind == string(AssetKindSkill) || rawKind == string(AssetKindWorkflow) {
+				if refID == "" || validateStoreIdentifier(refID, "ref_id") != nil || isWildcardScopeSelector(refID) || looksLikeRawSecret(refID) {
+					if !dep.IsOptional {
+						return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("mandatory dependency of kind %q has invalid ref_id", dep.Kind))
+					}
+					continue
+				}
+				if rawKind == string(AssetKindTool) && !dep.IsOptional && s.tools != nil {
+					depTool, depErr := s.tools.Get(ctx, tool.TenantID, refID)
+					if depErr != nil || depTool == nil || strings.TrimSpace(depTool.TenantID) != tool.TenantID ||
+						(depTool.EnvironmentID != "" && !EnvironmentVisibleToCaller(auth, depTool.EnvironmentID)) {
+						return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("mandatory tool dependency %q is missing or inaccessible", refID))
+					}
+					if !isBindableToolStatus(depTool.FunctionalState) {
+						return finalize(EligibilityStateIncompatible, fmt.Sprintf("mandatory tool dependency %q is in inactive state %q", refID, depTool.FunctionalState))
+					}
+				}
+				continue
+			}
+			if !dep.IsOptional {
+				return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("mandatory dependency has unsupported kind %q", dep.Kind))
+			}
+			continue
+		}
+		if refID == "" || validateStoreIdentifier(refID, "ref_id") != nil || isWildcardScopeSelector(refID) || looksLikeRawSecret(refID) {
+			if !dep.IsOptional {
+				return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("mandatory %s dependency has invalid or blank ref_id", studioKind))
+			}
+			continue
+		}
+		addTarget(studioKind, refID, dep.IsOptional, "", "", effectiveEnv)
+	}
+	for _, pr := range tool.ProviderRefs {
+		studioKind := mapToolDepKindToStudioKind(pr.ProviderType)
+		refID := strings.TrimSpace(pr.ProviderID)
+		if studioKind == "" {
+			return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("mandatory provider reference has unsupported provider_type %q", pr.ProviderType))
+		}
+		if refID == "" || validateStoreIdentifier(refID, "provider_id") != nil || isWildcardScopeSelector(refID) || looksLikeRawSecret(refID) {
+			return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("mandatory %s provider reference has invalid or blank provider_id", studioKind))
+		}
+		addTarget(studioKind, refID, false, "", "", effectiveEnv)
+	}
 	if s.boundaries != nil {
-		type depCheckTarget struct {
-			refID    string
-			kind     StudioDependencyKind
-			optional bool
+		// STD-05 / P1-3: Resolve StudioDependencyBindings by BOTH canonical SemVer and VersionID so VersionID callers never bypass bindings!
+		canonSemVer := strings.TrimSpace(tool.Version.SemVer)
+		canonVerID := strings.TrimSpace(tool.Version.VersionID)
+		if canonSemVer == "" {
+			canonSemVer = pinnedVer
 		}
-		targets := make([]depCheckTarget, 0, len(tool.Dependencies)+len(tool.ProviderRefs))
-		seen := make(map[string]bool)
-		for _, dep := range tool.Dependencies {
-			studioKind := mapToolDepKindToStudioKind(dep.Kind)
-			refID := strings.TrimSpace(dep.RefID)
-			if studioKind == "" || refID == "" {
-				continue
-			}
-			key := string(studioKind) + ":" + refID
-			if !seen[key] {
-				seen[key] = true
-				targets = append(targets, depCheckTarget{refID: refID, kind: studioKind, optional: dep.IsOptional})
-			}
+		boundDeps := s.boundaries.listBindingsForAssetVersion(tool.TenantID, tool.ID, AssetKindTool, canonSemVer, canonVerID, effectiveEnv)
+		for _, b := range boundDeps {
+			addTarget(b.Kind, strings.TrimSpace(b.RefID), false, b.ExpectedSecretType, b.RequiredScope, strings.TrimSpace(b.EnvironmentID))
 		}
-		for _, pr := range tool.ProviderRefs {
-			studioKind := mapToolDepKindToStudioKind(pr.ProviderType)
-			refID := strings.TrimSpace(pr.ProviderID)
-			if studioKind == "" || refID == "" {
-				continue
-			}
-			key := string(studioKind) + ":" + refID
-			if !seen[key] {
-				seen[key] = true
-				targets = append(targets, depCheckTarget{refID: refID, kind: studioKind, optional: false})
-			}
+	}
+	// STD-04 / P1-4: Mandatory ALWAYS dominates optional across all constraint tuples for the same (kind, refID).
+	hasMandatoryTarget := false
+	for i := range targets {
+		if mandatoryByDepKey[depBaseKey{kind: targets[i].kind, refID: targets[i].refID}] {
+			targets[i].optional = false
 		}
+		if !targets[i].optional {
+			hasMandatoryTarget = true
+		}
+	}
+	if hasMandatoryTarget && s.boundaries == nil {
+		res.RuntimeFreshnessState = "unverified"
+		return finalize(EligibilityStateRuntimeUnavailable, "Settings dependency boundary port is unavailable for mandatory tool dependencies")
+	}
+	if s.boundaries != nil {
 		for _, tgt := range targets {
+			depEnv := effectiveEnv
+			if depEnv == "" {
+				depEnv = tgt.envID
+			}
 			depRes, depErr := s.boundaries.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
-				TenantRef:       tool.TenantID,
-				EnvironmentID:   effectiveEnv,
-				RefID:           tgt.refID,
-				Kind:            tgt.kind,
-				TargetAssetKind: AssetKindTool,
-				CorrelationID:   corr,
+				TenantRef:          tool.TenantID,
+				EnvironmentID:      depEnv,
+				RefID:              tgt.refID,
+				Kind:               tgt.kind,
+				TargetAssetKind:    AssetKindTool,
+				ExpectedSecretType: tgt.expectedSecretType,
+				RequiredScope:      tgt.requiredScope,
+				CorrelationID:      corr,
 			})
 			if depErr != nil {
-				return finalize(EligibilityStateRuntimeUnavailable, "failed to assess Settings dependency boundary")
+				if !tgt.optional {
+					return finalize(EligibilityStateRuntimeUnavailable, "failed to assess Settings dependency boundary")
+				}
+				continue
 			}
 			// Strict allowlist: ONLY available or degraded may proceed (P1-6).
 			if depRes.State == StudioDepStateAvailable || depRes.State == StudioDepStateDegraded {
@@ -661,9 +783,13 @@ func (s *EligibilityService) EvaluateEligibility(
 			}
 			switch depRes.State {
 			case StudioDepStateUnauthorized:
-				return finalize(EligibilityStatePermissionBlocked, fmt.Sprintf("dependency %q is unauthorized for Studio consumption", tgt.refID))
+				if !tgt.optional {
+					return finalize(EligibilityStatePermissionBlocked, fmt.Sprintf("dependency %q is unauthorized for Studio consumption", tgt.refID))
+				}
 			case StudioDepStateIncompatible:
-				return finalize(EligibilityStateIncompatible, fmt.Sprintf("dependency %q is incompatible with tool %q", tgt.refID, tool.ID))
+				if !tgt.optional {
+					return finalize(EligibilityStateIncompatible, fmt.Sprintf("dependency %q is incompatible with tool %q", tgt.refID, tool.ID))
+				}
 			default:
 				if !tgt.optional {
 					res.RuntimeFreshnessState = string(depRes.State)
@@ -673,14 +799,12 @@ func (s *EligibilityService) EvaluateEligibility(
 		}
 	}
 
-	// 6. Runtime availability & freshness check: require non-zero CheckedAt, non-future CheckedAt, and non-zero unexpired ExpiresAt (P1-6).
-	rt := tool.RuntimeAvailability
-	if !rt.IsAvailable || strings.ToLower(strings.TrimSpace(rt.HealthStatus)) != "available" {
-		return finalize(EligibilityStateRuntimeUnavailable, fmt.Sprintf("tool runtime is %q (not available)", res.RuntimeFreshnessState))
-	}
-	if rt.CheckedAt.IsZero() || rt.CheckedAt.After(now.Add(maxRuntimeHealthFutureSkew)) || rt.ExpiresAt.IsZero() || !now.Before(rt.ExpiresAt) {
-		res.RuntimeFreshnessState = "stale"
-		return finalize(EligibilityStateRuntimeUnavailable, "tool runtime availability evidence is missing expiry, future-dated, or stale")
+	// 6. Runtime availability & proof-bound freshness check (STD-09): shared strict evaluator checks
+	// IsAvailable, HealthStatus=="available", CheckedAt/ExpiresAt strict bounds, ToolVersion & DependenciesDigest binding.
+	evaluatedRT, rtOK := evaluateToolRuntimeHealthProof(tool, tool.RuntimeAvailability, now, s.effectiveRuntimeHealthMaxAge())
+	if !rtOK {
+		res.RuntimeFreshnessState = evaluatedRT.HealthStatus
+		return finalize(EligibilityStateRuntimeUnavailable, evaluatedRT.Message)
 	}
 
 	return finalize(EligibilityStateEligible, "")

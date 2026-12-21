@@ -10,20 +10,26 @@ import (
 )
 
 type stubToolCallVerifier struct {
-	res ToolCallVerificationResult
-	err error
+	res        ToolCallVerificationResult
+	err        error
+	echoDigest bool
 }
 
-func (s stubToolCallVerifier) VerifyToolCall(_ context.Context, _ ToolCallVerificationRequest) (ToolCallVerificationResult, error) {
-	return s.res, s.err
+func (s stubToolCallVerifier) VerifyToolCall(_ context.Context, req ToolCallVerificationRequest) (ToolCallVerificationResult, error) {
+	res := s.res
+	if s.echoDigest && res.ResultAttested && res.AttestedOutputDigest == "" {
+		res.AttestedOutputDigest = req.OutputDigest
+		res.AttestedProducedRefs = cloneStrings(req.ProducedRefs)
+	}
+	return res, s.err
 }
 
 // TestREM05_AuditF_OutputContractCanonicalAuthorityAndModeSeparation verifies:
-// - Authoritative RegisterOutputContract, InspectToolOutputContract, InspectToolOutputContractVersion,
-//   ListToolOutputContractVersions, and store-backed EvaluateTechnicalOutcome require a canonical ToolStore.
-// - Orphan output contracts without a matching parent Tool (exact version, tenant, environment) are rejected.
-// - Standalone ValidateToolOutputContract / DeterministicValidateToolOutputContract and inline caller-draft
-//   EvaluateTechnicalOutcome remain clearly separated as caller-draft/draft-preview and cannot be linked.
+//   - Authoritative RegisterOutputContract, InspectToolOutputContract, InspectToolOutputContractVersion,
+//     ListToolOutputContractVersions, and store-backed EvaluateTechnicalOutcome require a canonical ToolStore.
+//   - Orphan output contracts without a matching parent Tool (exact version, tenant, environment) are rejected.
+//   - Standalone ValidateToolOutputContract / DeterministicValidateToolOutputContract and inline caller-draft
+//     EvaluateTechnicalOutcome remain clearly separated as caller-draft/draft-preview and cannot be linked.
 func TestREM05_AuditF_OutputContractCanonicalAuthorityAndModeSeparation(t *testing.T) {
 	ctx := context.Background()
 	mgr := NewAuthContext("mgr-f", "tenant-alpha", []string{"tenant-alpha"},
@@ -346,14 +352,14 @@ func TestREM05_AuditG_HistoricalVersionResolutionAcrossStudio(t *testing.T) {
 }
 
 // TestREM09_AuditK_AuthoritativeToolCallProvenanceAndHardening verifies:
-// - Unwired ToolCallProvenanceVerifier fails closed (403 unverified-tool-call) on authoritative EvaluateTechnicalOutcome.
-// - Nonexistent call, verifier error, unverified verdict, or ANY canonical attribute mismatch
-//   (tool_id, tool_version, tenant_id, environment_id, caller, runtime_source, correlation_id, input_refs, call_id, control-rune trace_ref)
-//   fails closed with 403 unverified-tool-call.
-// - Valid verified call stamps ProvenanceVerified=true & TraceRef (propagated to ConsumerOutputLinkRef) while preserving non-promotion.
-// - Post-evaluation payload tampering is rejected by PrepareConsumerOutputLink (payloadDigest seal).
-// - RestrictedFields reports only restricted fields actually masked (not unmasked/absent declared fields).
-// - Pre-trim edge control runes in provenance fields are rejected.
+//   - Unwired ToolCallProvenanceVerifier fails closed (403 unverified-tool-call) on authoritative EvaluateTechnicalOutcome.
+//   - Nonexistent call, verifier error, unverified verdict, or ANY canonical attribute mismatch
+//     (tool_id, tool_version, tenant_id, environment_id, caller, runtime_source, correlation_id, input_refs, call_id, control-rune trace_ref)
+//     fails closed with 403 unverified-tool-call.
+//   - Valid verified call stamps ProvenanceVerified=true & TraceRef (propagated to ConsumerOutputLinkRef) while preserving non-promotion.
+//   - Post-evaluation payload tampering is rejected by PrepareConsumerOutputLink (payloadDigest seal).
+//   - RestrictedFields reports only restricted fields actually masked (not unmasked/absent declared fields).
+//   - Pre-trim edge control runes in provenance fields are rejected.
 func TestREM09_AuditK_AuthoritativeToolCallProvenanceAndHardening(t *testing.T) {
 	ctx := context.Background()
 	svc, cStore, tStore, mgr, reader := setupOutputTestService(t)
@@ -398,7 +404,7 @@ func TestREM09_AuditK_AuthoritativeToolCallProvenanceAndHardening(t *testing.T) 
 	// 3. Any canonical attribute mismatch returned by CAP-STD-008/009 owner MUST fail closed!
 	matchingRes := func(corr string) ToolCallVerificationResult {
 		return ToolCallVerificationResult{
-			Verified: true, CallExists: true, CallID: "call-001",
+			Verified: true, CallExists: true, ResultAttested: true, ReceiptID: "rcpt-call-001", CallID: "call-001",
 			ToolID: "tool-dns-lookup", ToolVersion: "1.2.0",
 			TenantID: "tenant-alpha", EnvironmentID: "env-dev",
 			CallerPrincipalID: "analyst-1", RuntimeSource: "dns-runtime-owner",
@@ -425,7 +431,7 @@ func TestREM09_AuditK_AuthoritativeToolCallProvenanceAndHardening(t *testing.T) 
 		corr := "corr-k-" + tc.name
 		res := matchingRes(corr)
 		tc.mutate(&res)
-		s := NewDefaultToolOutputService(cStore, tStore).WithToolCallProvenanceVerifier(stubToolCallVerifier{res: res})
+		s := NewDefaultToolOutputService(cStore, tStore).WithToolCallProvenanceVerifier(stubToolCallVerifier{res: res, echoDigest: true})
 		if _, errEnv := s.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", baseInput(corr), nil); errEnv == nil || errEnv.HTTPStatus != 403 || errEnv.Code != ErrorCodeUnverifiedToolCall {
 			t.Fatalf("%s: expected 403 unverified-tool-call, got %v", tc.name, errEnv)
 		}
@@ -434,7 +440,7 @@ func TestREM09_AuditK_AuthoritativeToolCallProvenanceAndHardening(t *testing.T) 
 	// 4. Verified canonical call succeeds, stamps ProvenanceVerified + TraceRef, preserves non-promotion,
 	//    and catches post-evaluation payload tampering in PrepareConsumerOutputLink!
 	okCorr := "corr-k-verified"
-	verSvc := NewDefaultToolOutputService(cStore, tStore).WithToolCallProvenanceVerifier(stubToolCallVerifier{res: matchingRes(okCorr)})
+	verSvc := NewDefaultToolOutputService(cStore, tStore).WithToolCallProvenanceVerifier(stubToolCallVerifier{res: matchingRes(okCorr), echoDigest: true})
 	out, errEnv := verSvc.EvaluateTechnicalOutcome(ctx, &reader, "tenant-alpha", "tool-dns-lookup", baseInput(okCorr), nil)
 	if errEnv != nil {
 		t.Fatalf("verified EvaluateTechnicalOutcome failed: %v", errEnv)
@@ -452,7 +458,7 @@ func TestREM09_AuditK_AuthoritativeToolCallProvenanceAndHardening(t *testing.T) 
 	inUnmasked.Provenance.CallerPrincipalID = "mgr-1"
 	unmaskedRes := matchingRes("corr-k-unmasked")
 	unmaskedRes.CallerPrincipalID = "mgr-1"
-	unmaskedSvc := NewDefaultToolOutputService(cStore, tStore).WithToolCallProvenanceVerifier(stubToolCallVerifier{res: unmaskedRes})
+	unmaskedSvc := NewDefaultToolOutputService(cStore, tStore).WithToolCallProvenanceVerifier(stubToolCallVerifier{res: unmaskedRes, echoDigest: true})
 	outUnmasked, errEnv := unmaskedSvc.EvaluateTechnicalOutcome(ctx, &mgr, "tenant-alpha", "tool-dns-lookup", inUnmasked, nil)
 	if errEnv != nil {
 		t.Fatalf("unmasked EvaluateTechnicalOutcome failed: %v", errEnv)
@@ -1147,7 +1153,7 @@ func TestREM0509_L2Round1AdversarialRegressions(t *testing.T) {
 			return ToolCallVerificationResult{Verified: false, CallExists: false, Reason: "redacted provenance reached verifier"}, nil
 		}
 		return ToolCallVerificationResult{
-			Verified: true, CallExists: true, CallID: req.CallID,
+			Verified: true, CallExists: true, ResultAttested: true, AttestedOutputDigest: req.OutputDigest, ReceiptID: "rcpt-canonical", CallID: req.CallID,
 			ToolID: req.ToolID, ToolVersion: req.ToolVersion, TenantID: req.TenantID, EnvironmentID: req.EnvironmentID,
 			CallerPrincipalID: req.CallerPrincipalID, RuntimeSource: canonicalRuntime,
 			CorrelationID: req.CorrelationID, InputRefs: []string{canonicalInputRef}, TraceRef: "trace-canonical-unredacted",

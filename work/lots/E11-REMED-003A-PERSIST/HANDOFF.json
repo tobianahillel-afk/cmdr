@@ -1,0 +1,51 @@
+{
+  "schema_version": 2,
+  "work_unit": "E11-REMED-003A-PERSIST",
+  "title": "Lot 3 — Persistence, Cross-Instance Locking, WAL Atomicity & Graph Invariants (SET-02..03, STD-02..03/10, INV-C10, CMD-11, R-01..02/05/07)",
+  "result": "ACCEPTED",
+  "pull_request": 263,
+  "pr_head_commit": "e46d1f7afb1444db3f109d38838010337d5a81f1",
+  "merged_commit": "74d27b157bca2677bfb3dcbc445a2898634b1b52",
+  "merged_tree_sha": "ebdbcb1fc3a6f4f97be0bf069a6ef30ab9263434",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "d8de7bc1-4a3d-476d-93f6-1bb45ebdfc58",
+    "blocking_findings": 0
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 50697254226,
+      "engineering-kernel-full": 50697253788
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 50699756751,
+      "engineering-kernel-full": 50699756708,
+      "runtime_push_runs": [
+        50699756675,
+        50699756692,
+        50699756704,
+        50699756777,
+        50699756803,
+        50699756966
+      ]
+    },
+    "findings_closed": [
+      "SET-02",
+      "SET-03",
+      "STD-02",
+      "STD-03",
+      "STD-10",
+      "INV-C10",
+      "CMD-11",
+      "R-01",
+      "R-02",
+      "R-05",
+      "R-07"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E11-REMED-004A-STUDIO"
+  ]
+}

@@ -128,7 +128,9 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 
 	catalogSvc := NewCatalogService(unified.CatalogStore())
 	libraryFacade := NewLibraryCatalogFacade(catalogSvc, stubSharedSearch{ids: []string{"tool-edr-lookup"}}).WithClock(func() time.Time { return now })
-	boundarySvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+	boundarySvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).
+		WithUnifiedStore(unified).
+		WithClock(func() time.Time { return now })
 	healthAuthority := NewPlatformSettingsRuntimeHealthAuthority(depSvc, unified.ToolStore())
 	toolSvc := NewDefaultToolService(unified.ToolStore()).WithRuntimeHealthAuthority(healthAuthority)
 	secretAuthorizer := NewPlatformSettingsSecretAuthorizer(secretSvc)
@@ -138,7 +140,11 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	eligSvc := NewEligibilityService(unified.ToolStore(), boundarySvc).
 		WithClock(func() time.Time { return now }).
 		WithSensitiveInvocationPolicy(sensPolicy)
-	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).WithClock(func() time.Time { return now })
+	obsAuth := NewDefaultRuntimeObserverAuthorizer()
+	obsAuth.AuthorizeObserver("runtime-owner-1", "tenant-a", "env-prod", "rt-det-worker")
+	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).
+		WithClock(func() time.Time { return now }).
+		WithRuntimeObserverAuthorizer(obsAuth)
 
 	outContractStore := NewInMemoryToolOutputContractStore()
 	realProvenanceVerifier := NewCanonicalToolCallProvenanceVerifier(callStore).WithClock(func() time.Time { return now })
@@ -251,7 +257,7 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	// 6. Register CAP-STD-005 versioned output contract for tool-edr-lookup@1.0.0.
 	if err := outContractStore.Put(ctx, ToolOutputContract{
 		ToolID: "tool-edr-lookup", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
-		Description: "EDR host lookup output contract",
+		Description: "EDR host lookup output contract", SupportsArtifacts: true,
 		Fields: []OutputFieldDefinition{
 			{Name: "host_status", FunctionalType: "string", Required: true},
 			{Name: "alert_count", FunctionalType: "integer", Required: true},
@@ -291,22 +297,34 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	if errEnv != nil || queuedCall.State != CallStateQueued {
 		t.Fatalf("MarkCallSubmitted failed: %#v err=%v", queuedCall, errEnv)
 	}
+	e2eArtifacts := []OutputArtifactRef{
+		{RefID: "artifact:edr-snapshot-01", Kind: "edr-snapshot", TenantID: "tenant-a", EnvironmentID: "env-prod", Owner: "rt-det-worker", ReadOnly: true},
+	}
+	e2eStructured := map[string]any{"host_status": "clean", "alert_count": 0}
+	e2eSummary := "EDR lookup completed cleanly with 0 active alerts"
+	e2eDigest, err := computeCanonicalOutputDigest(ToolExecStateComplete, e2eStructured, e2eSummary, e2eArtifacts, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	for _, step := range []struct {
-		evID  string
-		state ToolCallLifecycleState
-		pct   int
-		refs  []string
-		tOff  time.Duration
+		evID   string
+		state  ToolCallLifecycleState
+		pct    int
+		refs   []string
+		digest string
+		tOff   time.Duration
 	}{
-		{"ev-rt-1", CallStateAccepted, 10, nil, 1 * time.Second},
-		{"ev-rt-2", CallStateRunning, 50, nil, 2 * time.Second},
-		{"ev-rt-3", CallStateCompleted, 100, []string{"artifact:edr-snapshot-01"}, 5 * time.Second},
+		{"ev-rt-1", CallStateAccepted, 10, nil, "", 1 * time.Second},
+		{"ev-rt-2", CallStateRunning, 50, nil, "", 2 * time.Second},
+		{"ev-rt-3", CallStateCompleted, 100, []string{"artifact:edr-snapshot-01"}, e2eDigest, 5 * time.Second},
 	} {
 		now = now.Add(step.tOff)
 		res, errEnv := callSvc.ReconcileRuntimeStatus(reconcileCtx, runtimeReconciler, ReconcileRuntimeStatusRequest{
-			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: preparedCall.CallID,
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: preparedCall.CallID, RunID: "run-e2e-01",
+			ToolID: "tool-edr-lookup", ToolVersion: "1.0.0",
 			EventID: step.evID, RuntimeSource: "rt-det-worker", TargetState: step.state,
-			ProgressPercent: step.pct, ProducedRefs: step.refs, EventTime: now,
+			ProgressPercent: step.pct, ProducedRefs: step.refs, OutputDigest: step.digest, EventTime: now,
 			Message: "runtime progressed to " + string(step.state), CorrelationID: "corr-e2e-studio-1",
 		})
 		if errEnv != nil || res.Call.State != step.state || res.DuplicateIgnored {
@@ -315,7 +333,7 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	}
 	// Duplicate event is absorbed idempotently without mutating terminal state.
 	dupRes, errEnv := callSvc.ReconcileRuntimeStatus(reconcileCtx, runtimeReconciler, ReconcileRuntimeStatusRequest{
-		TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: preparedCall.CallID,
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: preparedCall.CallID, RunID: "run-e2e-01",
 		EventID: "ev-rt-3", RuntimeSource: "rt-det-worker", TargetState: CallStateCompleted,
 		EventTime: now, CorrelationID: "corr-e2e-studio-1",
 	})
@@ -332,10 +350,11 @@ func TestStudioEndToEndAIFreeJourney(t *testing.T) {
 	}
 	outOutcome, outErr := outputSvc.EvaluateTechnicalOutcome(ctx, &operator, "tenant-a", "tool-edr-lookup", RawTechnicalOutputInput{
 		State:          ToolExecStateComplete,
-		StructuredData: map[string]any{"host_status": "clean", "alert_count": 0},
-		HumanSummary:   "EDR lookup completed cleanly with 0 active alerts",
+		StructuredData: e2eStructured,
+		HumanSummary:   e2eSummary,
+		ArtifactRefs:   e2eArtifacts,
 		Provenance: ToolCallProvenance{
-			CallID: preparedCall.CallID, ToolID: "tool-edr-lookup", ToolVersion: "1.0.0",
+			CallID: preparedCall.CallID, RunID: "run-e2e-01", ToolID: "tool-edr-lookup", ToolVersion: "1.0.0",
 			TenantID: "tenant-a", EnvironmentID: "env-prod",
 			CallerPrincipalID: operator.PrincipalID, RuntimeSource: "rt-det-worker",
 			CorrelationID: "corr-e2e-studio-1", InputRefs: inspCall.Call.InputRefs,
@@ -574,7 +593,11 @@ func TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases(t *testing.T) {
 	// 2. CAP-STD-008/009/016 negative, cancel, staleness, out-of-order, and REQ-PROD-006 checks!
 	callStore := NewInMemoryToolCallStore()
 	inputSvc := NewDefaultToolInputService(unified.ToolStore())
-	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).WithClock(func() time.Time { return now })
+	negObsAuth := NewDefaultRuntimeObserverAuthorizer()
+	negObsAuth.AuthorizeObserver("reconciler-rt-1", "tenant-a", "env-prod", "rt-1")
+	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).
+		WithClock(func() time.Time { return now }).
+		WithRuntimeObserverAuthorizer(negObsAuth)
 
 	// Blocked return-origin (external URL / percent-encoding / Unicode Cf / unallowlisted route / query injection / raw secret) rejected!
 	rawTok := "gh" + "p_syntheticLeak1234567890"
@@ -772,12 +795,20 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 			ReturnOrigin: "/investigate/cases/c2", State: CallStatePartial, Version: 1,
 			CreatedAt: now.Add(-10 * time.Minute), StartedAt: now.Add(-9 * time.Minute), FreshnessExpiresAt: now.Add(-1 * time.Minute),
 		})
+		partObs := now.Add(-2 * time.Second)
+		partDigest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 		_ = cs.Create(ctx, &ToolCallRecord{
 			CallID: "c-fresh-part", TenantID: "tenant-a", EnvironmentID: "env-prod",
 			ToolID: "t1", ToolVersion: "1.0.0", InitiatorPrincipalID: "op1",
 			RuntimeSource: "rt-1", CorrelationID: "corr-2b", InputRefs: []string{"param:h"},
 			ReturnOrigin: "/investigate/cases/c2b", State: CallStatePartial, Version: 1,
-			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart, FreshnessExpiresAt: now.Add(5 * time.Minute),
+			CreatedAt: now.Add(-30 * time.Second), StartedAt: baseStart, LastRuntimeEventAt: partObs, FreshnessExpiresAt: now.Add(5 * time.Minute),
+			ExecutionReceipt: &ToolCallExecutionReceipt{
+				ReceiptID: "rcpt-part-1", AuthorityID: "rt-auth-1", CallID: "c-fresh-part",
+				ToolID: "t1", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
+				RuntimeSource: "rt-1", State: CallStatePartial, OutputDigest: partDigest,
+				InputRefs: []string{"param:h"}, StartedAt: baseStart, ObservedAt: partObs, IssuedAt: partObs,
+			},
 		})
 		_ = cs.Create(ctx, &ToolCallRecord{
 			CallID: "c-fail", TenantID: "tenant-a", EnvironmentID: "env-prod",
@@ -876,9 +907,9 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 		if r, _ := ver.VerifyToolCall(ctx, ToolCallVerificationRequest{
 			TenantID: "tenant-a", EnvironmentID: "env-prod", CallID: "c-fresh-part",
 			ToolID: "t1", ToolVersion: "1.0.0", CallerPrincipalID: "op1", RuntimeSource: "rt-1", CorrelationID: "corr-2b",
-			InputRefs: []string{"param:h"}, ExecutionState: ToolExecStatePartial, StartedAt: baseStart,
-		}); !r.Verified {
-			t.Fatalf("valid fresh partial call with zero CompletedAt should verify: %#v", r)
+			InputRefs: []string{"param:h"}, OutputDigest: partDigest, ExecutionState: ToolExecStatePartial, StartedAt: baseStart, ObservedAt: partObs,
+		}); !r.Verified || !r.ResultAttested {
+			t.Fatalf("valid fresh partial call with ObservedAt, attested receipt, and zero CompletedAt should verify: %#v", r)
 		}
 		for _, tc := range []struct {
 			id, corr string
@@ -971,13 +1002,27 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 			RuntimeAvailability: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
 		})
 
+		depSvcP02 := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
+		setDepAdm := platformsettings.NewAuthContext("set-dep-adm", "tenant-a", platformsettings.PermPlatformSettingsSandboxManage)
+		_, _ = depSvcP02.UpsertProjection(ctx, setDepAdm, platformsettings.UpsertDependencyProjectionRequest{
+			TenantID: "tenant-a", EnvironmentID: "", RefID: "rt-declared", Kind: platformsettings.DependencyKindRuntime,
+			DisplayName: "RT Declared", HealthState: platformsettings.DependencyStateAvailable,
+			CompatibleAssetKinds: []string{"tool"}, AllowedConsumers: []string{"cmdr-studio"},
+			CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "settings", EvidenceRef: "ev-p02-rt",
+		})
+		boundP02 := NewDependencyBoundaryService(nil, depSvcP02, secretSvc).WithClock(func() time.Time { return now })
+
 		sensPol := NewDefaultSensitiveInvocationPolicy()
 		sensPol.AllowOperator("tenant-a", "op-multi")
-		elig := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).WithSensitiveInvocationPolicy(sensPol)
+		elig := NewEligibilityService(ts, boundP02).WithClock(func() time.Time { return now }).WithSensitiveInvocationPolicy(sensPol)
 		inWithAuth := NewDefaultToolInputServiceWithAuthorizer(ts, NewPlatformSettingsSecretAuthorizer(secretSvc))
 		inNoAuth := NewDefaultToolInputService(ts) // SecretAuthorityVerified == false
 		callStore := NewInMemoryToolCallStore()
-		cs := NewToolCallService(callStore, ts, inWithAuth, elig).WithClock(func() time.Time { return now })
+		p02ObsAuth := NewDefaultRuntimeObserverAuthorizer()
+		p02ObsAuth.AuthorizeObserver("rt-declared-svc", "tenant-a", "env-prod", "rt-declared")
+		cs := NewToolCallService(callStore, ts, inWithAuth, elig).
+			WithClock(func() time.Time { return now }).
+			WithRuntimeObserverAuthorizer(p02ObsAuth)
 		csNoSecAuth := NewToolCallService(NewInMemoryToolCallStore(), ts, inNoAuth, elig).WithClock(func() time.Time { return now })
 
 		multiOp := NewAuthContext("op-multi", "tenant-a", []string{"tenant-a"},
@@ -1222,7 +1267,8 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Mark runtime unavailable -> BOTH v1.0.0 and v2.0.0 must become unavailable, AND catalog superseded state + audit preserved!
+		// STD-09: UpdateRuntimeAvailability updates ONLY the targeted latest version (v2.0.0) and MUST NOT
+		// broadcast across distinct pinned versions (v1.0.0 remains unaffected until explicitly updated via UpdateVersionRuntimeAvailability)!
 		if err := u.ToolStore().UpdateRuntimeAvailability(ctx, "tenant-a", "t-ver-rt", RuntimeAvailabilityStatus{
 			IsAvailable: false, HealthStatus: "unavailable", CheckedAt: now.Add(2 * time.Second), ExpiresAt: now.Add(time.Hour),
 		}); err != nil {
@@ -1230,8 +1276,17 @@ func TestL2Round1PR255SecurityRegressions(t *testing.T) {
 		}
 		gotV1, _ := u.ToolStore().GetByVersion(ctx, "tenant-a", "t-ver-rt", "1.0.0")
 		gotV2, _ := u.ToolStore().GetByVersion(ctx, "tenant-a", "t-ver-rt", "2.0.0")
-		if gotV1.RuntimeAvailability.IsAvailable || gotV2.RuntimeAvailability.IsAvailable {
-			t.Fatalf("P1-5: UpdateRuntimeAvailability failed to propagate to pinned versions: v1=%v v2=%v", gotV1.RuntimeAvailability.IsAvailable, gotV2.RuntimeAvailability.IsAvailable)
+		if !gotV1.RuntimeAvailability.IsAvailable || gotV2.RuntimeAvailability.IsAvailable {
+			t.Fatalf("STD-09: UpdateRuntimeAvailability must NOT broadcast across versions (want v1=true v2=false), got v1=%v v2=%v", gotV1.RuntimeAvailability.IsAvailable, gotV2.RuntimeAvailability.IsAvailable)
+		}
+		if err := u.ToolStore().(VersionedRuntimeAvailabilityStore).UpdateVersionRuntimeAvailability(ctx, "tenant-a", "t-ver-rt", "1.0.0", RuntimeAvailabilityStatus{
+			IsAvailable: false, HealthStatus: "unavailable", CheckedAt: now.Add(3 * time.Second), ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gotV1After, _ := u.ToolStore().GetByVersion(ctx, "tenant-a", "t-ver-rt", "1.0.0")
+		if gotV1After.RuntimeAvailability.IsAvailable {
+			t.Fatalf("STD-09: UpdateVersionRuntimeAvailability failed to update v1.0.0")
 		}
 		gotCat, _ := u.CatalogStore().Get(ctx, "tenant-a", "t-ver-rt")
 		if gotCat.LifecycleState != LifecycleStateSuperseded || !gotCat.Supersession.IsSuperseded || len(gotCat.AuditTrail) == 0 {

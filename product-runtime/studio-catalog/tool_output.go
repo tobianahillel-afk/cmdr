@@ -155,11 +155,13 @@ type OutputArtifactRef struct {
 	ReadOnly      bool   `json:"read_only"`
 }
 
-// ToolCallProvenance carries mandatory call attribution and pinned Tool version (CAP-STD-005 §8, §20).
+// ToolCallProvenance carries mandatory call attribution and pinned Tool version (CAP-STD-005 §8, §20; STD-01; STD-08).
 type ToolCallProvenance struct {
 	ToolID            string    `json:"tool_id"`
 	ToolVersion       string    `json:"tool_version"`
 	CallID            string    `json:"call_id"`
+	RunID             string    `json:"run_id,omitempty"`
+	ReceiptID         string    `json:"receipt_id,omitempty"`
 	CorrelationID     string    `json:"correlation_id"`
 	CallerPrincipalID string    `json:"caller_principal_id"`
 	TenantID          string    `json:"tenant_id"`
@@ -167,8 +169,11 @@ type ToolCallProvenance struct {
 	RuntimeSource     string    `json:"runtime_source"`
 	InputRefs         []string  `json:"input_refs,omitempty"`
 	OutputDigest      string    `json:"output_digest"`
-	StartedAt         time.Time `json:"started_at"`
-	CompletedAt       time.Time `json:"completed_at"`
+	StartedAt         time.Time `json:"started_at,omitempty"`
+	ObservedAt        time.Time `json:"observed_at,omitempty"`
+	CompletedAt       time.Time `json:"completed_at,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
+	ProjectionVersion uint64    `json:"projection_version,omitempty"`
 	FreshnessStatus   string    `json:"freshness_status"`
 }
 
@@ -179,8 +184,14 @@ func (p ToolCallProvenance) Clone() ToolCallProvenance {
 	if !cp.StartedAt.IsZero() {
 		cp.StartedAt = cp.StartedAt.UTC()
 	}
+	if !cp.ObservedAt.IsZero() {
+		cp.ObservedAt = cp.ObservedAt.UTC()
+	}
 	if !cp.CompletedAt.IsZero() {
 		cp.CompletedAt = cp.CompletedAt.UTC()
+	}
+	if !cp.ExpiresAt.IsZero() {
+		cp.ExpiresAt = cp.ExpiresAt.UTC()
 	}
 	return cp
 }
@@ -253,6 +264,9 @@ type ToolExecutionOutcome struct {
 	ContractAuthority             ContractAuthority       `json:"contract_authority"`
 	ValidationMode                ValidationMode          `json:"validation_mode"`
 	ProvenanceVerified            bool                    `json:"provenance_verified"`
+	ResultAttested                bool                    `json:"result_attested"`
+	ReceiptID                     string                  `json:"receipt_id,omitempty"`
+	RunID                         string                  `json:"run_id,omitempty"`
 	TraceRef                      string                  `json:"trace_ref,omitempty"`
 	State                         ToolExecutionState      `json:"state"`
 	QualificationStatus           string                  `json:"qualification_status"`
@@ -284,6 +298,9 @@ type ToolExecutionOutcome struct {
 type evaluatedOutcomeStamp struct {
 	sealed             bool
 	provenanceVerified bool
+	resultAttested     bool
+	receiptID          string
+	runID              string
 	traceRef           string
 	payloadDigest      string
 	toolID             string
@@ -297,7 +314,10 @@ type evaluatedOutcomeStamp struct {
 	inputRefs          []string
 	outputDigest       string
 	startedAt          time.Time
+	observedAt         time.Time
 	completedAt        time.Time
+	expiresAt          time.Time
+	projectionVersion  uint64
 	freshnessStatus    string
 	state              ToolExecutionState
 	valid              bool
@@ -319,20 +339,28 @@ func (o ToolExecutionOutcome) matchesEvaluatedSeal() bool {
 		o.Stale != s.stale ||
 		o.PartialPreserved != s.partialPreserved ||
 		o.ProvenanceVerified != s.provenanceVerified ||
+		o.ResultAttested != s.resultAttested ||
+		o.ReceiptID != s.receiptID ||
+		o.RunID != s.runID ||
 		o.TraceRef != s.traceRef ||
 		o.Provenance.ToolID != s.toolID ||
 		o.Provenance.ToolVersion != s.toolVersion ||
 		o.Provenance.TenantID != s.tenantID ||
 		o.Provenance.EnvironmentID != s.environmentID ||
 		o.Provenance.CallID != s.callID ||
+		o.Provenance.RunID != s.runID ||
+		o.Provenance.ReceiptID != s.receiptID ||
 		o.Provenance.CorrelationID != s.correlationID ||
 		o.Provenance.CallerPrincipalID != s.callerPrincipalID ||
 		o.Provenance.RuntimeSource != s.runtimeSource ||
 		o.Provenance.OutputDigest != s.outputDigest ||
 		o.Provenance.FreshnessStatus != s.freshnessStatus ||
+		o.Provenance.ProjectionVersion != s.projectionVersion ||
 		!equalStringSlicesIgnoreNil(o.Provenance.InputRefs, s.inputRefs) ||
 		!o.Provenance.StartedAt.Equal(s.startedAt) ||
-		!o.Provenance.CompletedAt.Equal(s.completedAt) {
+		!o.Provenance.ObservedAt.Equal(s.observedAt) ||
+		!o.Provenance.CompletedAt.Equal(s.completedAt) ||
+		!o.Provenance.ExpiresAt.Equal(s.expiresAt) {
 		return false
 	}
 	recomputed, err := computeSealedOutcomeDigest(o)
@@ -371,11 +399,19 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 	sealIntact := o.matchesEvaluatedSeal()
 	if sealIntact {
 		cp.ProvenanceVerified = o.evaluatedStamp.provenanceVerified
+		cp.ResultAttested = o.evaluatedStamp.resultAttested
+		cp.ReceiptID = redactOutputText(o.evaluatedStamp.receiptID, nil)
+		cp.RunID = redactOutputText(o.evaluatedStamp.runID, nil)
 		cp.TraceRef = redactOutputText(o.evaluatedStamp.traceRef, nil)
 	} else {
-		// Fail closed on post-evaluation mutation: never emit provenance_verified=true or a sealed trace_ref for tampered outcomes.
+		// Fail closed on post-evaluation mutation (P2-1): never emit provenance_verified=true, result_attested=true, or sealed identifiers for tampered outcomes.
 		cp.ProvenanceVerified = false
+		cp.ResultAttested = false
+		cp.ReceiptID = ""
+		cp.RunID = ""
 		cp.TraceRef = ""
+		cp.Provenance.ReceiptID = ""
+		cp.Provenance.RunID = ""
 	}
 	if o.evaluatedStamp.sealed {
 		cp.ToolID = o.evaluatedStamp.toolID
@@ -394,8 +430,15 @@ func (o ToolExecutionOutcome) sanitizedForEmit() ToolExecutionOutcome {
 		cp.Provenance.InputRefs = redactStringSlice(cloneStrings(o.evaluatedStamp.inputRefs), nil)
 		cp.Provenance.OutputDigest = o.evaluatedStamp.outputDigest
 		cp.Provenance.StartedAt = o.evaluatedStamp.startedAt
+		cp.Provenance.ObservedAt = o.evaluatedStamp.observedAt
 		cp.Provenance.CompletedAt = o.evaluatedStamp.completedAt
+		cp.Provenance.ExpiresAt = o.evaluatedStamp.expiresAt
+		cp.Provenance.ProjectionVersion = o.evaluatedStamp.projectionVersion
 		cp.Provenance.FreshnessStatus = o.evaluatedStamp.freshnessStatus
+		if sealIntact {
+			cp.Provenance.ReceiptID = redactOutputText(o.evaluatedStamp.receiptID, nil)
+			cp.Provenance.RunID = redactOutputText(o.evaluatedStamp.runID, nil)
+		}
 	}
 	if o.StructuredOutput != nil {
 		sensitive := make(map[string]bool, len(o.MaskedFields)+len(o.declaredSensitive))
@@ -597,40 +640,54 @@ type VersionedToolOutputContractStore interface {
 	ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolOutputContract, error)
 }
 
-// ToolCallVerificationRequest carries canonical Tool Call provenance fields to the CAP-STD-008/009
-// Tool Call owner for server-side verification before authoritative output qualification (AUDIT-K).
+// ToolCallVerificationRequest carries canonical Tool Call provenance & result digest fields
+// to the CAP-STD-008/009 Tool Call owner for server-side verification (AUDIT-K / STD-01 / STD-08).
 type ToolCallVerificationRequest struct {
 	TenantID          string             `json:"tenant_id"`
 	EnvironmentID     string             `json:"environment_id,omitempty"`
 	ToolID            string             `json:"tool_id"`
 	ToolVersion       string             `json:"tool_version"`
 	CallID            string             `json:"call_id"`
+	RunID             string             `json:"run_id,omitempty"`
+	ReceiptID         string             `json:"receipt_id,omitempty"`
 	CorrelationID     string             `json:"correlation_id"`
 	CallerPrincipalID string             `json:"caller_principal_id"`
 	RuntimeSource     string             `json:"runtime_source"`
 	InputRefs         []string           `json:"input_refs,omitempty"`
+	ProducedRefs      []string           `json:"produced_refs,omitempty"`
+	HasStructuredData bool               `json:"has_structured_data,omitempty"`
 	OutputDigest      string             `json:"output_digest"`
 	ExecutionState    ToolExecutionState `json:"execution_state,omitempty"`
-	StartedAt         time.Time          `json:"started_at"`
-	CompletedAt       time.Time          `json:"completed_at"`
+	StartedAt         time.Time          `json:"started_at,omitempty"`
+	ObservedAt        time.Time          `json:"observed_at,omitempty"`
+	CompletedAt       time.Time          `json:"completed_at,omitempty"`
 }
 
-// ToolCallVerificationResult carries the authoritative verification verdict and canonical attributes
-// returned by a CAP-STD-008/009 Tool Call owner and Shared Trace integration (AUDIT-K).
+// ToolCallVerificationResult carries the authoritative verification verdict, authority-issued
+// receipt proof, and canonical attributes returned by a CAP-STD-008/009 Tool Call owner (AUDIT-K / STD-01 / STD-08).
 type ToolCallVerificationResult struct {
-	Verified          bool     `json:"verified"`
-	CallExists        bool     `json:"call_exists"`
-	CallID            string   `json:"call_id,omitempty"`
-	ToolID            string   `json:"tool_id"`
-	ToolVersion       string   `json:"tool_version"`
-	TenantID          string   `json:"tenant_id"`
-	EnvironmentID     string   `json:"environment_id,omitempty"`
-	CallerPrincipalID string   `json:"caller_principal_id"`
-	RuntimeSource     string   `json:"runtime_source"`
-	CorrelationID     string   `json:"correlation_id"`
-	InputRefs         []string `json:"input_refs,omitempty"`
-	TraceRef          string   `json:"trace_ref,omitempty"`
-	Reason            string   `json:"reason,omitempty"`
+	Verified             bool      `json:"verified"`
+	CallExists           bool      `json:"call_exists"`
+	PreRuntimeRefusal    bool      `json:"pre_runtime_refusal,omitempty"`
+	ResultAttested       bool      `json:"result_attested"`
+	AttestedOutputDigest string    `json:"attested_output_digest,omitempty"`
+	AttestedProducedRefs []string  `json:"attested_produced_refs,omitempty"`
+	ReceiptID            string    `json:"receipt_id,omitempty"`
+	RunID                string    `json:"run_id,omitempty"`
+	CallID               string    `json:"call_id,omitempty"`
+	ToolID               string    `json:"tool_id"`
+	ToolVersion          string    `json:"tool_version"`
+	TenantID             string    `json:"tenant_id"`
+	EnvironmentID        string    `json:"environment_id,omitempty"`
+	CallerPrincipalID    string    `json:"caller_principal_id"`
+	RuntimeSource        string    `json:"runtime_source"`
+	CorrelationID        string    `json:"correlation_id"`
+	InputRefs            []string  `json:"input_refs,omitempty"`
+	TraceRef             string    `json:"trace_ref,omitempty"`
+	ObservedAt           time.Time `json:"observed_at,omitempty"`
+	ExpiresAt            time.Time `json:"expires_at,omitempty"`
+	ProjectionVersion    uint64    `json:"projection_version,omitempty"`
+	Reason               string    `json:"reason,omitempty"`
 }
 
 // ToolCallProvenanceVerifier is the fail-closed owner-service port verifying that a canonical
@@ -1208,7 +1265,7 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	}
 
 	sortedSecrets := sortSecretsDesc(raw.RawSecrets)
-	effectiveEnv, rawProv, pErr := validateAndNormalizeProvenance(ac, tenantID, contract, raw.Provenance, corr)
+	effectiveEnv, rawProv, pErr := validateAndNormalizeProvenance(ac, tenantID, contract, raw.State, raw.Provenance, corr)
 	if pErr != nil {
 		return nil, pErr
 	}
@@ -1220,10 +1277,16 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	if dErr != nil {
 		return nil, NewError(ErrorCodeInvalidInput, "Failed to compute canonical digest for technical output", corr, 400, false)
 	}
+	// STD-01: Never treat a caller-omitted or self-computed digest as independently verified;
+	// reject untrimmed, malformed, or mismatched caller digests and require authority-issued receipt verification below.
+	if raw.Provenance.OutputDigest != strings.TrimSpace(raw.Provenance.OutputDigest) {
+		return nil, NewError(ErrorCodeOutputDigestMismatch, "Provenance output_digest must not contain leading or trailing whitespace", corr, 400, false)
+	}
+	if rawProv.OutputDigest != "" && (!outputDigestPattern.MatchString(rawProv.OutputDigest) || rawProv.OutputDigest != computedDigest) {
+		return nil, NewError(ErrorCodeOutputDigestMismatch, "Provenance output_digest does not match canonical technical output digest", corr, 400, false)
+	}
 	if rawProv.OutputDigest == "" {
 		rawProv.OutputDigest = computedDigest
-	} else if !outputDigestPattern.MatchString(rawProv.OutputDigest) || rawProv.OutputDigest != computedDigest {
-		return nil, NewError(ErrorCodeOutputDigestMismatch, "Provenance output_digest does not match canonical technical output digest", corr, 400, false)
 	}
 
 	sensitiveFields := make(map[string]bool)
@@ -1255,9 +1318,19 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		rawProv.EnvironmentID = resolvedArtEnv
 	}
 
-	// AUDIT-K: Verify canonical unredacted Tool Call existence, exact version, inputs, caller, runtime,
-	// correlation, and finalized scope with the wired CAP-STD-008/009 owner BEFORE applying display redaction.
+	// AUDIT-K + STD-01 + STD-08: Verify canonical unredacted Tool Call existence, authority-issued
+	// immutable execution receipt digest & produced_refs, exact version, inputs, caller, runtime,
+	// correlation, timestamps, and finalized scope with the wired CAP-STD-008/009 owner.
+	producedRefs := make([]string, 0, len(raw.ArtifactRefs))
+	for _, a := range raw.ArtifactRefs {
+		if id := strings.TrimSpace(a.RefID); id != "" {
+			producedRefs = append(producedRefs, id)
+		}
+	}
 	provenanceVerified := false
+	resultAttested := false
+	receiptID := ""
+	runID := ""
 	traceRef := ""
 	if authority == ContractAuthorityCanonicalStore {
 		verRes, verErr := s.callVerifier.VerifyToolCall(ctx, ToolCallVerificationRequest{
@@ -1266,21 +1339,38 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 			ToolID:            strings.TrimSpace(contract.ToolID),
 			ToolVersion:       strings.TrimSpace(contract.ToolVersion),
 			CallID:            rawProv.CallID,
+			RunID:             rawProv.RunID,
+			ReceiptID:         rawProv.ReceiptID,
 			CorrelationID:     corr,
 			CallerPrincipalID: rawProv.CallerPrincipalID,
 			RuntimeSource:     rawProv.RuntimeSource,
 			InputRefs:         cloneStrings(rawProv.InputRefs),
-			OutputDigest:      rawProv.OutputDigest,
+			ProducedRefs:      producedRefs,
+			HasStructuredData: len(raw.StructuredData) > 0,
+			OutputDigest:      computedDigest,
 			ExecutionState:    raw.State,
 			StartedAt:         rawProv.StartedAt,
+			ObservedAt:        rawProv.ObservedAt,
 			CompletedAt:       rawProv.CompletedAt,
 		})
 		if verErr != nil || !verRes.Verified || !verRes.CallExists {
-			reason := "Tool call provenance verifier rejected nonexistent or unverified tool call (AUDIT-K)"
+			reason := "Tool call provenance verifier rejected nonexistent or unverified tool call (AUDIT-K / STD-01)"
 			if scrubbed := redactOutputText(scrubAuditText(verRes.Reason), sortedSecrets); strings.TrimSpace(scrubbed) != "" {
 				reason = scrubbed
 			}
 			return nil, NewError(ErrorCodeUnverifiedToolCall, reason, corr, 403, false)
+		}
+		// P1-1 / STD-01: Pre-runtime refusals are unexecuted projections (ResultAttested=false, zero structured output/artifacts);
+		// all other canonical outcomes strictly require ResultAttested=true with exact authority-issued digest.
+		if verRes.PreRuntimeRefusal {
+			if raw.State != ToolExecStatePermissionBlocked && raw.State != ToolExecStateRuntimeUnavailable && raw.State != ToolExecStateUnsupported {
+				return nil, NewError(ErrorCodeUnverifiedToolCall, "Pre-runtime refusal verdict is incompatible with executed outcome state (STD-01/STD-08)", corr, 403, false)
+			}
+			if len(raw.StructuredData) > 0 || len(raw.ArtifactRefs) > 0 {
+				return nil, NewError(ErrorCodeUnverifiedToolCall, "Pre-runtime refusal cannot carry fabricated structured_data or artifact_refs (STD-01/STD-08)", corr, 403, false)
+			}
+		} else if !verRes.ResultAttested || strings.TrimSpace(verRes.AttestedOutputDigest) != computedDigest {
+			return nil, NewError(ErrorCodeUnverifiedToolCall, "Tool call result digest is not independently attested by an execution authority receipt (STD-01)", corr, 403, false)
 		}
 		if strings.TrimSpace(verRes.CallID) != rawProv.CallID ||
 			strings.TrimSpace(verRes.ToolID) != strings.TrimSpace(contract.ToolID) ||
@@ -1295,14 +1385,43 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		if !equalStringSlicesIgnoreNil(verRes.InputRefs, rawProv.InputRefs) {
 			return nil, NewError(ErrorCodeUnverifiedToolCall, "Canonical tool call input_refs returned by owner do not match submitted provenance (AUDIT-K)", corr, 403, false)
 		}
-		if hasControlRune(verRes.TraceRef) {
-			return nil, NewError(ErrorCodeUnverifiedToolCall, "Canonical tool call trace_ref contains forbidden control characters (AUDIT-K)", corr, 403, false)
+		if hasControlRune(verRes.TraceRef) || hasControlRune(verRes.ReceiptID) || hasControlRune(verRes.RunID) {
+			return nil, NewError(ErrorCodeUnverifiedToolCall, "Canonical tool call trace/receipt attributes contain forbidden control characters (AUDIT-K)", corr, 403, false)
+		}
+		// P1-2: Reject caller-supplied RunID or ReceiptID that does not match canonical verifier response.
+		verifiedRunID := strings.TrimSpace(verRes.RunID)
+		if rawProv.RunID != "" && rawProv.RunID != verifiedRunID {
+			return nil, NewError(ErrorCodeUnverifiedToolCall, "Submitted provenance run_id does not match canonical tool call run_id (STD-01)", corr, 403, false)
+		}
+		runID = verifiedRunID
+		rawProv.RunID = runID
+
+		verifiedReceiptID := strings.TrimSpace(verRes.ReceiptID)
+		if rawProv.ReceiptID != "" && rawProv.ReceiptID != verifiedReceiptID {
+			return nil, NewError(ErrorCodeUnverifiedToolCall, "Submitted provenance receipt_id does not match authority execution receipt (STD-01)", corr, 403, false)
+		}
+		receiptID = redactOutputText(verifiedReceiptID, sortedSecrets)
+		rawProv.ReceiptID = receiptID
+		if !verRes.ObservedAt.IsZero() && rawProv.ObservedAt.IsZero() {
+			rawProv.ObservedAt = verRes.ObservedAt.UTC()
+		}
+		if !verRes.ExpiresAt.IsZero() {
+			rawProv.ExpiresAt = verRes.ExpiresAt.UTC()
+		}
+		if verRes.ProjectionVersion > 0 {
+			rawProv.ProjectionVersion = verRes.ProjectionVersion
 		}
 		traceRef = redactOutputText(strings.TrimSpace(verRes.TraceRef), sortedSecrets)
 		provenanceVerified = true
+		resultAttested = verRes.ResultAttested && !verRes.PreRuntimeRefusal
+	} else {
+		runID = rawProv.RunID
+		receiptID = rawProv.ReceiptID
 	}
 	// Apply display redaction ONLY to the emitted outcome provenance after owner verification completes.
 	prov := redactProvenance(rawProv, sortedSecrets)
+	runID = prov.RunID
+	receiptID = prov.ReceiptID
 
 	warnings := make([]TechnicalWarning, 0, len(raw.Warnings))
 	stale := raw.Stale || prov.FreshnessStatus == "stale"
@@ -1440,6 +1559,9 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		ContractAuthority:             authority,
 		ValidationMode:                mode,
 		ProvenanceVerified:            provenanceVerified,
+		ResultAttested:                resultAttested,
+		ReceiptID:                     receiptID,
+		RunID:                         runID,
 		TraceRef:                      traceRef,
 		State:                         finalState,
 		QualificationStatus:           TechnicalQualificationUnqualified,
@@ -1473,6 +1595,9 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	outcome.evaluatedStamp = evaluatedOutcomeStamp{
 		sealed:             true,
 		provenanceVerified: provenanceVerified,
+		resultAttested:     resultAttested,
+		receiptID:          receiptID,
+		runID:              runID,
 		traceRef:           traceRef,
 		payloadDigest:      payloadDigest,
 		toolID:             outcome.ToolID,
@@ -1486,7 +1611,10 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 		inputRefs:          cloneStrings(prov.InputRefs),
 		outputDigest:       prov.OutputDigest,
 		startedAt:          prov.StartedAt,
+		observedAt:         prov.ObservedAt,
 		completedAt:        prov.CompletedAt,
+		expiresAt:          prov.ExpiresAt,
+		projectionVersion:  prov.ProjectionVersion,
 		freshnessStatus:    prov.FreshnessStatus,
 		state:              finalState,
 		valid:              outcome.Valid,
@@ -1599,8 +1727,8 @@ func (s *DefaultToolOutputService) PrepareConsumerOutputLink(_ context.Context, 
 		return nil, NewError(ErrorCodeInvalidOutputContract, "Only canonical-store authoritative technical outcomes can be linked to consuming products (caller-draft previews cannot be linked)", corr, 400, false)
 	}
 	stamp := req.Outcome.evaluatedStamp
-	if !stamp.sealed || !stamp.provenanceVerified {
-		return nil, NewError(ErrorCodeInvalidOutputContract, "Only intact provenance-verified outcomes produced by EvaluateTechnicalOutcome under canonical-store authority can be linked", corr, 400, false)
+	if !stamp.sealed || !stamp.provenanceVerified || !stamp.resultAttested {
+		return nil, NewError(ErrorCodeInvalidOutputContract, "Only intact provenance-verified and result-attested outcomes produced by EvaluateTechnicalOutcome under canonical-store authority can be linked", corr, 400, false)
 	}
 	toolID := strings.TrimSpace(req.Outcome.ToolID)
 	toolVer := strings.TrimSpace(req.Outcome.ToolVersion)
@@ -1803,10 +1931,11 @@ func shouldAdvanceLatestVersion(existingVer, candidateVer string) bool {
 	return true
 }
 
-func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *ToolOutputContract, raw ToolCallProvenance, corr string) (string, ToolCallProvenance, *ErrorEnvelope) {
+func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *ToolOutputContract, execState ToolExecutionState, raw ToolCallProvenance, corr string) (string, ToolCallProvenance, *ErrorEnvelope) {
 	// Reject control characters on raw untrimmed strings before TrimSpace can silently strip edge runes.
 	if hasControlRune(raw.ToolID) || hasControlRune(raw.ToolVersion) ||
-		hasControlRune(raw.CallID) || hasControlRune(raw.CorrelationID) || hasControlRune(raw.CallerPrincipalID) ||
+		hasControlRune(raw.CallID) || hasControlRune(raw.RunID) || hasControlRune(raw.ReceiptID) ||
+		hasControlRune(raw.CorrelationID) || hasControlRune(raw.CallerPrincipalID) ||
 		hasControlRune(raw.TenantID) || hasControlRune(raw.EnvironmentID) ||
 		hasControlRune(raw.RuntimeSource) || hasControlRune(raw.OutputDigest) ||
 		hasControlRune(raw.FreshnessStatus) {
@@ -1821,6 +1950,8 @@ func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *T
 	prov.ToolID = strings.TrimSpace(prov.ToolID)
 	prov.ToolVersion = strings.TrimSpace(prov.ToolVersion)
 	prov.CallID = strings.TrimSpace(prov.CallID)
+	prov.RunID = strings.TrimSpace(prov.RunID)
+	prov.ReceiptID = strings.TrimSpace(prov.ReceiptID)
 	prov.CorrelationID = corr
 	prov.CallerPrincipalID = strings.TrimSpace(prov.CallerPrincipalID)
 	prov.TenantID = strings.TrimSpace(prov.TenantID)
@@ -1839,8 +1970,53 @@ func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *T
 	if prov.TenantID != tenantID {
 		return "", ToolCallProvenance{}, NewError(ErrorCodeCrossScopeBlocked, "Provenance tenant_id must match active caller tenant (cross-scope-blocked)", corr, 403, false)
 	}
-	if prov.StartedAt.IsZero() || prov.CompletedAt.IsZero() || prov.CompletedAt.Before(prov.StartedAt) {
-		return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Provenance requires valid non-zero UTC started_at and completed_at with completed_at >= started_at", corr, 400, false)
+	// STD-08: Per-state timestamp semantics (Partial uses ObservedAt and forbids CompletedAt;
+	// terminal states require StartedAt + CompletedAt >= StartedAt; pre-runtime refusals use ObservedAt and forbid CompletedAt).
+	switch execState {
+	case ToolExecStatePartial:
+		if prov.StartedAt.IsZero() || prov.ObservedAt.IsZero() || prov.ObservedAt.Before(prov.StartedAt) {
+			return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Non-terminal partial provenance requires non-zero UTC started_at and observed_at with observed_at >= started_at (STD-08)", corr, 400, false)
+		}
+		if !prov.CompletedAt.IsZero() {
+			return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Non-terminal partial provenance must leave completed_at zero (STD-08)", corr, 400, false)
+		}
+	case ToolExecStateWarning:
+		if prov.StartedAt.IsZero() {
+			return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Warning provenance requires non-zero UTC started_at", corr, 400, false)
+		}
+		if !prov.CompletedAt.IsZero() {
+			if prov.CompletedAt.Before(prov.StartedAt) {
+				return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Provenance completed_at cannot predate started_at", corr, 400, false)
+			}
+		} else if prov.ObservedAt.IsZero() || prov.ObservedAt.Before(prov.StartedAt) {
+			return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Non-terminal warning provenance requires observed_at >= started_at when completed_at is zero (STD-08)", corr, 400, false)
+		}
+	case ToolExecStatePermissionBlocked:
+		if !prov.CompletedAt.IsZero() || !prov.StartedAt.IsZero() {
+			return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Pre-runtime permission-blocked provenance must not fabricate started_at or completed_at (STD-08)", corr, 400, false)
+		}
+		if prov.ObservedAt.IsZero() {
+			return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Pre-runtime refusal provenance requires non-zero UTC observed_at (STD-08)", corr, 400, false)
+		}
+	case ToolExecStateRuntimeUnavailable, ToolExecStateUnsupported:
+		if prov.CompletedAt.IsZero() {
+			// Pre-runtime refusal semantics: zero started_at & completed_at, non-zero observed_at.
+			if !prov.StartedAt.IsZero() {
+				return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Pre-runtime blocked/unavailable/unsupported provenance must not fabricate started_at (STD-08)", corr, 400, false)
+			}
+			if prov.ObservedAt.IsZero() {
+				return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Pre-runtime refusal provenance requires non-zero UTC observed_at (STD-08)", corr, 400, false)
+			}
+		} else {
+			// Post-handoff terminal refusal semantics: completed_at >= started_at (if started_at non-zero).
+			if !prov.StartedAt.IsZero() && prov.CompletedAt.Before(prov.StartedAt) {
+				return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Provenance completed_at cannot predate started_at", corr, 400, false)
+			}
+		}
+	default:
+		if prov.StartedAt.IsZero() || prov.CompletedAt.IsZero() || prov.CompletedAt.Before(prov.StartedAt) {
+			return "", ToolCallProvenance{}, NewError(ErrorCodeInvalidInput, "Provenance requires valid non-zero UTC started_at and completed_at with completed_at >= started_at", corr, 400, false)
+		}
 	}
 	switch prov.FreshnessStatus {
 	case "":
@@ -1872,6 +2048,8 @@ func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *T
 func redactProvenance(p ToolCallProvenance, sortedSecrets []string) ToolCallProvenance {
 	cp := p.Clone()
 	cp.CallID = redactOutputText(cp.CallID, sortedSecrets)
+	cp.RunID = redactOutputText(cp.RunID, sortedSecrets)
+	cp.ReceiptID = redactOutputText(cp.ReceiptID, sortedSecrets)
 	cp.CallerPrincipalID = redactOutputText(cp.CallerPrincipalID, sortedSecrets)
 	cp.RuntimeSource = redactOutputText(cp.RuntimeSource, sortedSecrets)
 	for i, ref := range cp.InputRefs {

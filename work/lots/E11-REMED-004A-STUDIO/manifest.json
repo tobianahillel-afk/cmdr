@@ -40,9 +40,26 @@
   "allowed_paths": [
     "product-runtime/studio-catalog/**",
     "product-runtime/platform-settings/**",
+    "engineering/implementation/**",
+    "engineering/testing/**",
+    "engineering/state/**",
+    "work/reconciliation/**",
+    "work/lots/E11-REMED-003A-PERSIST/**",
     "work/lots/E11-REMED-004A-STUDIO/**",
-    "work/graph.json",
-    "engineering/state/**"
+    "work/lots/E10-STD-003A-TOOL/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-STD-003D-REVERIFY/**",
+    "work/lots/E10-STD-003E-REVERIFY/**",
+    "work/lots/E10-STD-004A-INPUT/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-STD-004D-REVERIFY/**",
+    "work/lots/E10-STD-004E-REVERIFY/**",
+    "work/lots/E10-STD-005A-OUTPUT/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-STD-005D-REVERIFY/**",
+    "work/lots/E10-STD-005E-REVERIFY/**",
+    "work/lots/E10-INV-002I-REVERIFY/**",
+    "work/lots/E10-INV-005F-REVERIFY/**",
+    "work/lots/E10-INV-006G-REVERIFY/**",
+    "work/lots/E10-INV-101H-REVERIFY/**",
+    "work/graph.json"
   ],
   "forbidden_paths": [
     "cmdr-product-spec/**"

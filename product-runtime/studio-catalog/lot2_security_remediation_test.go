@@ -248,8 +248,19 @@ func TestLot2_L2Round1_SecretBridgeFailClosedSoDAndCanonicalPerms(t *testing.T) 
 	sensPolicy.AllowOperator("tenant-a", "approver-1")
 	sensPolicy.AllowOperator("tenant-a", "op-clean")
 
+	depSvcP14 := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
+	setAdminP14 := platformsettings.NewAuthContext("set-adm-p14", "tenant-a", platformsettings.PermPlatformSettingsSandboxManage).
+		WithEnvironment("env-prod", "env-prod")
+	_, _ = depSvcP14.UpsertProjection(ctx, setAdminP14, platformsettings.UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "rt-1", Kind: platformsettings.DependencyKindRuntime,
+		DisplayName: "RT1", HealthState: platformsettings.DependencyStateAvailable,
+		CompatibleAssetKinds: []string{"tool"}, AllowedConsumers: []string{"cmdr-studio"},
+		CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "settings", EvidenceRef: "ev-p14",
+	})
+	boundP14 := NewDependencyBoundaryService(nil, depSvcP14, secretSvc).WithClock(func() time.Time { return now })
+
 	// Nil sensitivePolicy fails closed!
-	eligNilPolicy := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+	eligNilPolicy := NewEligibilityService(ts, boundP14).WithClock(func() time.Time { return now }).
 		WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-1", ExpiresAt: now.Add(time.Hour)}})
 	cleanOp := NewAuthContext("op-clean", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead).WithEnvironment("env-prod", "env-prod")
 	if r, _ := eligNilPolicy.EvaluateEligibility(ctx, cleanOp, EvaluateEligibilityRequest{
@@ -258,7 +269,7 @@ func TestLot2_L2Round1_SecretBridgeFailClosedSoDAndCanonicalPerms(t *testing.T) 
 		t.Fatalf("P1-4: nil sensitive policy must fail closed, got %#v", r)
 	}
 
-	eligWithPolicy := NewEligibilityService(ts, nil).WithClock(func() time.Time { return now }).
+	eligWithPolicy := NewEligibilityService(ts, boundP14).WithClock(func() time.Time { return now }).
 		WithSensitiveInvocationPolicy(sensPolicy).
 		WithGovernAuthority(stubGovernAuthority{res: GovernAuthorityCheckResult{Valid: true, AuthorityRef: "dec-1", ExpiresAt: now.Add(time.Hour)}})
 	// Assurance Approver holding PermStudioAssuranceApprove MUST be rejected by SoD even if AllowOperator was called!

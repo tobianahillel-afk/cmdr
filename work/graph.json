@@ -2566,7 +2566,7 @@
       "id": "E11-REMED-003A-PERSIST",
       "title": "Lot 3 \u2014 Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E11-REMED-002A-SEC"
       ],
@@ -2578,7 +2578,7 @@
       "id": "E11-REMED-004A-STUDIO",
       "title": "Lot 4 \u2014 Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E11-REMED-003A-PERSIST"
       ],
@@ -2669,7 +2669,7 @@
       "id": "E10-STD-003D-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-003C-REVERIFY",
         "E11-REMED-002A-SEC"
@@ -2680,7 +2680,7 @@
       "id": "E10-STD-004D-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004C-REVERIFY",
         "E11-REMED-002A-SEC"
@@ -2691,7 +2691,7 @@
       "id": "E10-STD-005D-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-005C-REVERIFY",
         "E11-REMED-002A-SEC"
@@ -2702,7 +2702,7 @@
       "id": "E10-INV-002I-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-002 (event-search-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-002H-REVERIFY",
         "E11-REMED-002A-SEC"
@@ -2713,7 +2713,7 @@
       "id": "E10-INV-005F-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-005E-REVERIFY",
         "E11-REMED-002A-SEC"
@@ -2724,7 +2724,7 @@
       "id": "E10-INV-006G-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-006 (saved-query-assets-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-006F-REVERIFY",
         "E11-REMED-002A-SEC"
@@ -2735,10 +2735,43 @@
       "id": "E10-INV-101H-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-101G-REVERIFY",
         "E11-REMED-002A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-003E-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 4 (E11-REMED-004A-STUDIO)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-003D-REVERIFY",
+        "E11-REMED-003A-PERSIST"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-004E-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 4 (E11-REMED-004A-STUDIO)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-004D-REVERIFY",
+        "E11-REMED-003A-PERSIST"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-005E-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 4 (E11-REMED-004A-STUDIO)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-005D-REVERIFY",
+        "E11-REMED-003A-PERSIST"
       ],
       "unlocks": []
     }
