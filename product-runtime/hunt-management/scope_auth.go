@@ -16,9 +16,11 @@ import (
 type ReferenceResolutionRequest struct {
 	Kind           ReferenceKind
 	ID             string
+	Version        string
 	TenantRef      string
 	EnvironmentRef string
 	CorrelationID  string
+	Caller         *CallerContext
 }
 
 // ResolvedReference is the authoritative owner response for a linked Hunt object.
@@ -114,9 +116,11 @@ func ProjectAuthorized(ctx context.Context, in Input, resolver ReferenceOwnerRes
 		resolved, err := resolver.ResolveReference(ctx, ReferenceResolutionRequest{
 			Kind:           ref.Kind,
 			ID:             ref.ID,
+			Version:        ref.Version,
 			TenantRef:      in.TenantRef,
 			EnvironmentRef: in.EnvironmentRef,
 			CorrelationID:  in.CorrelationID,
+			Caller:         in.Caller,
 		})
 		if err != nil {
 			return reject(ErrorOwnerResolutionFailed)

@@ -230,8 +230,16 @@ func (r *SavedQueryAssetRecord) visibleTo(caller CallerContext) bool {
 	if r == nil || caller.PrincipalID == "" || !containsValidScope(caller.AuthorizedTenants, r.TenantRef) {
 		return false
 	}
-	if r.EnvironmentRef != "" && !containsValidScope(caller.AuthorizedEnvironments, r.EnvironmentRef) {
+	if caller.ActiveTenantRef != "" && caller.ActiveTenantRef != r.TenantRef {
 		return false
+	}
+	if r.EnvironmentRef != "" {
+		if !containsValidScope(caller.AuthorizedEnvironments, r.EnvironmentRef) {
+			return false
+		}
+		if caller.ActiveEnvironmentRef != "" && caller.ActiveEnvironmentRef != r.EnvironmentRef {
+			return false
+		}
 	}
 	if r.AuthorRef == caller.PrincipalID {
 		return true
@@ -263,6 +271,23 @@ func (r *SavedQueryAssetRecord) canMutate(caller CallerContext) bool {
 // SourceSchemaCatalog resolves live Platform Settings (CAP-SET-012) Data Source & field schemas.
 type SourceSchemaCatalog interface {
 	ResolveSourceSchema(ctx context.Context, tenantRef, sourceID string, fieldNames []string) (ResolvedSource, error)
+}
+
+// EnvironmentSourceSchemaCatalog extends SourceSchemaCatalog with environment-scoped
+// Data Source & field schema resolution (INV-C08 / CAP-SET-012).
+type EnvironmentSourceSchemaCatalog interface {
+	SourceSchemaCatalog
+	ResolveSourceSchemaForEnvironment(ctx context.Context, tenantRef, environmentRef, sourceID string, fieldNames []string) (ResolvedSource, error)
+}
+
+func resolveSourceSchemaWithEnv(ctx context.Context, catalog SourceSchemaCatalog, tenantRef, envRef, sourceID string, fieldNames []string) (ResolvedSource, error) {
+	if isNilInterface(catalog) {
+		return ResolvedSource{}, ErrAssetStoreInvalid
+	}
+	if envCat, ok := catalog.(EnvironmentSourceSchemaCatalog); ok && strings.TrimSpace(envRef) != "" {
+		return envCat.ResolveSourceSchemaForEnvironment(ctx, tenantRef, envRef, sourceID, fieldNames)
+	}
+	return catalog.ResolveSourceSchema(ctx, tenantRef, sourceID, fieldNames)
 }
 
 // -------------------------------------------------------------------------
@@ -353,7 +378,7 @@ func validateAssetRecord(rec *SavedQueryAssetRecord) error {
 	if rec.IsSavedView || rec.IsDetectionRule {
 		return fmt.Errorf("%w: non-equivalence invariant violated", ErrAssetStoreInvalid)
 	}
-	if !eventsearch.ValidateQueryStructure(rec.QueryText) || eventsearch.ContainsRawSecret(rec.QueryText) {
+	if !eventsearch.ValidateQueryTemplateStructure(rec.QueryText) || eventsearch.ContainsRawSecret(rec.QueryText) {
 		return ErrAssetStoreInvalid
 	}
 	if len(rec.RequiredSourceIDs) == 0 {
@@ -1179,42 +1204,78 @@ func (s *FileSavedQueryAssetStore) writeSnapshotAtomic(assets, versions []*Saved
 // CanonicalAssetOwnerResolver implements AssetOwnerResolver directly against a durable
 // SavedQueryAssetStore + SourceSchemaCatalog + trusted CallerContext.
 type CanonicalAssetOwnerResolver struct {
-	store   SavedQueryAssetStore
-	sources SourceSchemaCatalog
-	caller  CallerContext
+	store              SavedQueryAssetStore
+	sources            SourceSchemaCatalog
+	caller             CallerContext
+	environmentRef     string
+	pinnedQueryVersion string
 }
 
 func NewCanonicalAssetOwnerResolver(store SavedQueryAssetStore, sources SourceSchemaCatalog, caller CallerContext) *CanonicalAssetOwnerResolver {
-	return &CanonicalAssetOwnerResolver{store: store, sources: sources, caller: caller}
+	return &CanonicalAssetOwnerResolver{
+		store:          store,
+		sources:        sources,
+		caller:         caller,
+		environmentRef: caller.ActiveEnvironmentRef,
+	}
+}
+
+// WithEnvironment binds an explicit target execution environment for environment-scoped
+// schema catalog resolution (INV-C08).
+func (r *CanonicalAssetOwnerResolver) WithEnvironment(envRef string) *CanonicalAssetOwnerResolver {
+	if r != nil && strings.TrimSpace(envRef) != "" {
+		r.environmentRef = envRef
+	}
+	return r
+}
+
+// WithQueryVersion binds an explicit immutable historical query version while preserving
+// live latest ACL authorization (INV-C01 / INV-C02).
+func (r *CanonicalAssetOwnerResolver) WithQueryVersion(version string) *CanonicalAssetOwnerResolver {
+	if r != nil {
+		r.pinnedQueryVersion = strings.TrimSpace(version)
+	}
+	return r
 }
 
 func (r *CanonicalAssetOwnerResolver) ResolveAsset(ctx context.Context, tenantRef, assetID string, kind AssetKind) (ResolvedAsset, error) {
 	if r == nil || isNilInterface(r.store) {
 		return ResolvedAsset{}, ErrAssetStoreInvalid
 	}
-	rec, err := r.store.Get(ctx, tenantRef, assetID)
+	latest, err := r.store.Get(ctx, tenantRef, assetID)
 	if err != nil {
 		if errors.Is(err, ErrAssetStoreNotFound) {
 			return ResolvedAsset{Exists: false}, nil
 		}
 		return ResolvedAsset{}, err
 	}
-	allowed := r.caller.hasPerm(PermissionQueryRead) && rec.visibleTo(r.caller)
+	allowed := r.caller.hasPerm(PermissionQueryRead) && latest.visibleTo(r.caller)
+	rec := latest
+	if r.pinnedQueryVersion != "" && r.pinnedQueryVersion != latest.QueryVersion {
+		verRec, vErr := r.store.GetVersion(ctx, tenantRef, assetID, r.pinnedQueryVersion)
+		if vErr != nil {
+			if errors.Is(vErr, ErrAssetStoreNotFound) {
+				return ResolvedAsset{Exists: false}, nil
+			}
+			return ResolvedAsset{}, vErr
+		}
+		rec = verRec
+	}
 	return ResolvedAsset{
 		Exists:                 true,
 		Allowed:                allowed,
 		TenantRef:              rec.TenantRef,
 		Kind:                   rec.AssetKind,
-		AuthorRef:              rec.AuthorRef,
+		AuthorRef:              latest.AuthorRef,
 		ValidationState:        rec.ValidationState,
 		QueryRef:               rec.QueryRef,
 		QueryVersion:           rec.QueryVersion,
 		RequiredSourceIDs:      append([]string(nil), rec.RequiredSourceIDs...),
 		RequiredFieldsBySource: cloneFieldsMap(rec.RequiredFieldsBySource),
 		ParameterNames:         rec.parameterNames(),
-		LineageRef:             rec.LineageRef,
-		DeprecationReason:      rec.DeprecationReason,
-		ReplacementAssetRef:    rec.ReplacementAssetRef,
+		LineageRef:             latest.LineageRef,
+		DeprecationReason:      latest.DeprecationReason,
+		ReplacementAssetRef:    latest.ReplacementAssetRef,
 	}, nil
 }
 
@@ -1253,7 +1314,7 @@ func (r *CanonicalAssetOwnerResolver) ResolveSource(ctx context.Context, tenantR
 	if r == nil || isNilInterface(r.sources) {
 		return ResolvedSource{}, ErrAssetStoreInvalid
 	}
-	return r.sources.ResolveSourceSchema(ctx, tenantRef, sourceID, fieldNames)
+	return resolveSourceSchemaWithEnv(ctx, r.sources, tenantRef, r.environmentRef, sourceID, fieldNames)
 }
 
 func (r *CanonicalAssetOwnerResolver) ResolveLinkedAsset(ctx context.Context, tenantRef, linkedAssetRef, _ string) (ResolvedLinkedAsset, error) {
@@ -1283,6 +1344,7 @@ type SavedQueryAssetService struct {
 	sources     SourceSchemaCatalog
 	policy      eventsearch.Class2PolicyPort
 	coordinator *eventsearch.SearchJobCoordinator
+	execStore   eventsearch.QueryExecutionStore
 	now         func() time.Time
 	seq         uint64
 }
@@ -1308,6 +1370,14 @@ func NewSavedQueryAssetService(
 func (s *SavedQueryAssetService) WithClock(fn func() time.Time) *SavedQueryAssetService {
 	if fn != nil {
 		s.now = fn
+	}
+	return s
+}
+
+// WithExecutionStore wires the optional QueryExecutionStore for additional run-binding verification on execution history.
+func (s *SavedQueryAssetService) WithExecutionStore(es eventsearch.QueryExecutionStore) *SavedQueryAssetService {
+	if s != nil && !isNilInterface(es) {
+		s.execStore = es
 	}
 	return s
 }
@@ -1398,7 +1468,7 @@ func (s *SavedQueryAssetService) CreateDraft(ctx context.Context, caller CallerC
 	if !validScopeRef(queryVer) || isWildcardScope(queryVer) {
 		return nil, ErrorMissingQueryVersion
 	}
-	if !eventsearch.ValidateQueryStructure(req.QueryText) {
+	if !eventsearch.ValidateQueryTemplateStructure(req.QueryText) {
 		return nil, ErrorInvalidQueryText
 	}
 	if eventsearch.ContainsRawSecret(req.QueryText) || eventsearch.ContainsRawSecret(req.Description) || eventsearch.ContainsRawSecret(req.Name) {
@@ -1500,7 +1570,7 @@ func (s *SavedQueryAssetService) SaveNewVersion(ctx context.Context, caller Call
 	if !validScopeRef(req.NewQueryVersion) || isWildcardScope(req.NewQueryVersion) {
 		return nil, ErrorMissingQueryVersion
 	}
-	if !eventsearch.ValidateQueryStructure(req.QueryText) {
+	if !eventsearch.ValidateQueryTemplateStructure(req.QueryText) {
 		return nil, ErrorInvalidQueryText
 	}
 	if eventsearch.ContainsRawSecret(req.QueryText) || eventsearch.ContainsRawSecret(req.Reason) {
@@ -1569,9 +1639,13 @@ func (s *SavedQueryAssetService) ValidateCompatibility(ctx context.Context, call
 	incompatible := false
 	stale := false
 	diagnostics := make([]string, 0)
+	envRef := cur.EnvironmentRef
+	if envRef == "" {
+		envRef = caller.ActiveEnvironmentRef
+	}
 	for _, srcID := range cur.RequiredSourceIDs {
 		fields := cur.RequiredFieldsBySource[srcID]
-		resSrc, sErr := s.sources.ResolveSourceSchema(ctx, tenantRef, srcID, fields)
+		resSrc, sErr := resolveSourceSchemaWithEnv(ctx, s.sources, tenantRef, envRef, srcID, fields)
 		if sErr != nil {
 			return nil, ErrorOwnerResolutionFailed
 		}
@@ -2001,12 +2075,68 @@ func (s *SavedQueryAssetService) ListVersions(ctx context.Context, caller Caller
 	return vers, ErrorNone
 }
 
+// ResolveAuthorizedByQueryRef resolves a Saved Query Asset and optional historical QueryVersion
+// through live canonical ownership, tenant/environment, and sharing ACL enforcement (INV-C01 / INV-C02).
+func (s *SavedQueryAssetService) ResolveAuthorizedByQueryRef(
+	ctx context.Context,
+	caller CallerContext,
+	tenantRef, envRef, queryRef, queryVersion string,
+) (latest *SavedQueryAssetRecord, versionRec *SavedQueryAssetRecord, code ErrorCode) {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return nil, nil, ErrorOwnerResolverRequired
+	}
+	if !validScopeRef(tenantRef) || isWildcardScope(tenantRef) ||
+		!containsValidScope(caller.AuthorizedTenants, tenantRef) ||
+		(caller.ActiveTenantRef != "" && caller.ActiveTenantRef != tenantRef) {
+		return nil, nil, ErrorCrossTenant
+	}
+	if envRef != "" {
+		if !validScopeRef(envRef) || isWildcardScope(envRef) ||
+			!containsValidScope(caller.AuthorizedEnvironments, envRef) ||
+			(caller.ActiveEnvironmentRef != "" && caller.ActiveEnvironmentRef != envRef) {
+			return nil, nil, ErrorUnauthorizedEnvironment
+		}
+	}
+	if !validScopeRef(queryRef) || isWildcardScope(queryRef) {
+		return nil, nil, ErrorMissingQueryRef
+	}
+	if !caller.hasPerm(PermissionQueryRead) {
+		return nil, nil, ErrorAssetAccessDenied
+	}
+	all, err := s.store.List(ctx, tenantRef)
+	if err != nil {
+		return nil, nil, ErrorOwnerResolutionFailed
+	}
+	for _, a := range all {
+		if a.QueryRef != queryRef {
+			continue
+		}
+		if !a.visibleTo(caller) {
+			return nil, nil, ErrorAssetAccessDenied
+		}
+		if a.EnvironmentRef != "" && envRef != "" && a.EnvironmentRef != envRef {
+			return nil, nil, ErrorUnauthorizedEnvironment
+		}
+		verRec := a
+		if trimmedVer := strings.TrimSpace(queryVersion); trimmedVer != "" && trimmedVer != a.QueryVersion {
+			v, vErr := s.store.GetVersion(ctx, tenantRef, a.AssetID, trimmedVer)
+			if vErr != nil {
+				return nil, nil, ErrorAssetNotFound
+			}
+			verRec = v
+		}
+		return a.Clone(), verRec.Clone(), ErrorNone
+	}
+	return nil, nil, ErrorAssetNotFound
+}
+
 // ExecuteAssetRequest executes a Saved Search / Query Asset via real Event Search SearchJobCoordinator
 // with full live permission, sharing, source, and field re-evaluation (Class 0, immutable asset).
 type ExecuteAssetRequest struct {
 	TenantRef         string
 	EnvironmentRef    string
 	AssetID           string
+	QueryVersion      string // optional: pin immutable historical version under live latest ACL (INV-C01)
 	TimeStart         string
 	TimeEnd           string
 	AuthorizedSources []string
@@ -2025,14 +2155,25 @@ func (s *SavedQueryAssetService) ExecuteViaEventSearch(ctx context.Context, call
 		return ExecuteAssetResponse{}, ErrorOwnerResolverRequired
 	}
 	corr := resolveAssetCorr(req.CorrelationID, s.nextID("corr-inv006-exec"))
-	rec, code := s.Get(ctx, caller, req.TenantRef, req.AssetID)
+	latest, code := s.Get(ctx, caller, req.TenantRef, req.AssetID)
 	if code != ErrorNone {
 		return ExecuteAssetResponse{}, code
 	}
-	if rec.LifecycleState == LifecycleArchived {
+	if latest.LifecycleState == LifecycleArchived {
 		return ExecuteAssetResponse{}, ErrorArchivedAssetReadOnly
 	}
-	resolver := NewCanonicalAssetOwnerResolver(s.store, s.sources, caller)
+	rec := latest
+	pinnedVersion := strings.TrimSpace(req.QueryVersion)
+	if pinnedVersion != "" && pinnedVersion != latest.QueryVersion {
+		verRec, vCode := s.GetVersion(ctx, caller, req.TenantRef, req.AssetID, pinnedVersion)
+		if vCode != ErrorNone {
+			return ExecuteAssetResponse{}, vCode
+		}
+		rec = verRec
+	}
+	resolver := NewCanonicalAssetOwnerResolver(s.store, s.sources, caller).
+		WithEnvironment(req.EnvironmentRef).
+		WithQueryVersion(rec.QueryVersion)
 	sourcesIn := make([]Source, 0, len(rec.RequiredSourceIDs))
 	for _, srcID := range rec.RequiredSourceIDs {
 		fieldsIn := make([]Field, 0, len(rec.RequiredFieldsBySource[srcID]))
@@ -2057,13 +2198,13 @@ func (s *SavedQueryAssetService) ExecuteViaEventSearch(ctx context.Context, call
 		QueryEnvironmentRef:    rec.EnvironmentRef,
 		QueryVersion:           rec.QueryVersion,
 		QueryAccessDecision:    AccessAllow,
-		AuthorRef:              rec.AuthorRef,
+		AuthorRef:              latest.AuthorRef,
 		ValidationState:        rec.ValidationState,
 		ParameterNames:         rec.parameterNames(),
 		Sources:                sourcesIn,
-		LineageRef:             rec.LineageRef,
-		DeprecationReason:      rec.DeprecationReason,
-		ReplacementAssetRef:    rec.ReplacementAssetRef,
+		LineageRef:             latest.LineageRef,
+		DeprecationReason:      latest.DeprecationReason,
+		ReplacementAssetRef:    latest.ReplacementAssetRef,
 	}, resolver)
 	if !proj.Allowed {
 		return ExecuteAssetResponse{}, proj.ErrorCode
@@ -2106,6 +2247,8 @@ func (s *SavedQueryAssetService) ExecuteViaEventSearch(ctx context.Context, call
 		RequireQueryText:       true,
 		CorrelationID:          corr,
 		QueryVersion:           rec.QueryVersion,
+		QueryRef:               rec.QueryRef,
+		SavedAssetID:           rec.AssetID,
 	}, audit)
 	if err != nil {
 		return ExecuteAssetResponse{Handoff: handoff}, ErrorOwnerResolutionFailed
@@ -2135,22 +2278,131 @@ func (s *SavedQueryAssetService) ExecuteViaEventSearch(ctx context.Context, call
 	return ExecuteAssetResponse{Handoff: handoff, Job: doneJob}, ErrorNone
 }
 
+// ExecutionHistoryFilter optionally narrows authorized execution history links (INV-C06).
+type ExecutionHistoryFilter struct {
+	EnvironmentRef string
+	ActorRef       string
+	QueryVersion   string
+}
+
 func (s *SavedQueryAssetService) ListExecutionHistory(ctx context.Context, caller CallerContext, tenantRef, assetID string) ([]ExecutionRunLink, ErrorCode) {
-	if _, code := s.Get(ctx, caller, tenantRef, assetID); code != ErrorNone {
+	return s.ListExecutionHistoryFiltered(ctx, caller, tenantRef, assetID, ExecutionHistoryFilter{})
+}
+
+// ListExecutionHistoryFiltered verifies every historical run against the caller's live
+// environment scope, Search Job read permissions, canonical SearchJobCoordinator, per-source
+// read authorization, actor ownership, and correlation privacy (INV-C06).
+func (s *SavedQueryAssetService) ListExecutionHistoryFiltered(
+	ctx context.Context,
+	caller CallerContext,
+	tenantRef, assetID string,
+	filter ExecutionHistoryFilter,
+) ([]ExecutionRunLink, ErrorCode) {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return nil, ErrorOwnerResolverRequired
+	}
+	asset, code := s.Get(ctx, caller, tenantRef, assetID)
+	if code != ErrorNone {
 		return nil, code
+	}
+	if !caller.hasPerm(eventsearch.PermissionSearchJobRead) {
+		return nil, ErrorAssetAccessDenied
+	}
+	if s.coordinator == nil {
+		return nil, ErrorOwnerResolverRequired
+	}
+	if filter.EnvironmentRef != "" {
+		if !validScopeRef(filter.EnvironmentRef) || isWildcardScope(filter.EnvironmentRef) ||
+			!containsValidScope(caller.AuthorizedEnvironments, filter.EnvironmentRef) ||
+			(caller.ActiveEnvironmentRef != "" && caller.ActiveEnvironmentRef != filter.EnvironmentRef) {
+			return nil, ErrorUnauthorizedEnvironment
+		}
 	}
 	links, err := s.store.ListExecutionLinks(ctx, tenantRef, assetID)
 	if err != nil {
 		return nil, ErrorOwnerResolutionFailed
 	}
-	return links, ErrorNone
+	audit := eventsearch.AuditContext{
+		ActorRef:  caller.PrincipalID,
+		Rationale: "saved-query-asset-execution-history",
+	}
+	filtered := make([]ExecutionRunLink, 0, len(links))
+	for _, link := range links {
+		if !validScopeRef(link.EnvironmentRef) || !containsValidScope(caller.AuthorizedEnvironments, link.EnvironmentRef) {
+			continue
+		}
+		if caller.ActiveEnvironmentRef != "" && caller.ActiveEnvironmentRef != link.EnvironmentRef {
+			continue
+		}
+		if filter.EnvironmentRef != "" && link.EnvironmentRef != filter.EnvironmentRef {
+			continue
+		}
+		if filter.ActorRef != "" && link.ActorRef != filter.ActorRef {
+			continue
+		}
+		if filter.QueryVersion != "" && link.QueryVersion != filter.QueryVersion {
+			continue
+		}
+		// Personal assets never expose runs created by another principal.
+		if asset.SharingScope == SharePersonal && link.ActorRef != caller.PrincipalID {
+			continue
+		}
+		// Verify canonical SearchJob existence, live OpJobRead authorization, and exact provenance binding.
+		job, jErr := s.coordinator.Get(ctx, tenantRef, link.JobID, audit)
+		if jErr != nil {
+			continue
+		}
+		if job.Provenance.TenantRef != tenantRef ||
+			job.Provenance.EnvironmentRef != link.EnvironmentRef ||
+			job.RunID != link.RunID ||
+			job.Provenance.QueryVersion != link.QueryVersion {
+			continue
+		}
+		if job.Provenance.SavedAssetID != "" && job.Provenance.SavedAssetID != asset.AssetID {
+			continue
+		}
+		if job.Provenance.QueryRef != "" && job.Provenance.QueryRef != asset.QueryRef {
+			continue
+		}
+		if job.Provenance.ActorRef != "" && job.Provenance.ActorRef != link.ActorRef {
+			continue
+		}
+		if job.Provenance.CorrelationID != "" && link.CorrelationID != "" && job.Provenance.CorrelationID != link.CorrelationID {
+			continue
+		}
+		if len(job.Provenance.Sources) == 0 {
+			continue
+		}
+		if err := s.coordinator.AuthorizeSourceRead(ctx, caller.PrincipalID, tenantRef, link.EnvironmentRef, job.Provenance.Sources); err != nil {
+			continue
+		}
+		if !isNilInterface(s.execStore) && validScopeRef(job.RunID) {
+			if execRec, eErr := s.execStore.GetExecution(ctx, tenantRef, job.RunID); eErr == nil {
+				if err := eventsearch.ValidateExecutionBinding(job, execRec); err != nil {
+					continue
+				}
+			}
+		}
+		outLink := link
+		outLink.State = job.State
+		// Protect cross-actor correlation IDs unless caller is the executing actor or asset owner.
+		if outLink.ActorRef != caller.PrincipalID && asset.AuthorRef != caller.PrincipalID {
+			outLink.CorrelationID = ""
+		}
+		filtered = append(filtered, outLink)
+	}
+	return filtered, ErrorNone
 }
 
-// validParameterLiteral enforces safe, single-token literal parameter values (P1-1),
-// rejecting boolean/operator injection (whitespace, =, !=, ~), placeholder chaining ({, }),
-// quoting/escapes, control chars, and raw secrets.
+// validParameterLiteral enforces safe, single-token literal parameter values (P1-1 / P2-01),
+// rejecting boolean/operator injection (whitespace, =, !=, ~, :, [, ], AND/OR/NOT),
+// placeholder chaining ({, }), quoting/escapes, control chars, and raw secrets.
 func validParameterLiteral(v string) bool {
 	if len(v) == 0 || len(v) > 256 || !utf8.ValidString(v) || hasForbiddenControl(v) || eventsearch.ContainsRawSecret(v) {
+		return false
+	}
+	switch v {
+	case "AND", "OR", "NOT":
 		return false
 	}
 	for _, r := range v {
@@ -2158,7 +2410,7 @@ func validParameterLiteral(v string) bool {
 			return false
 		}
 		switch r {
-		case '"', '\'', '(', ')', '\\', ';', '=', '!', '~', '{', '}':
+		case '"', '\'', '(', ')', '\\', ';', '=', '!', '~', '{', '}', ':', '[', ']':
 			return false
 		}
 	}

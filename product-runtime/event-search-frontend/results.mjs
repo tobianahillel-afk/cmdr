@@ -12,32 +12,54 @@ export class ResultValidationError extends Error {
   }
 }
 
+export function resultIdentityKey(item) {
+  if (!isPlainObject(item)) {
+    throw invalid("invalid-result", "result identity requires a plain object");
+  }
+  const tenant = typeof item.tenantRef === "string" ? item.tenantRef.trim() : "";
+  const env = typeof item.environmentRef === "string" ? item.environmentRef.trim() : "";
+  const source = requiredText("result source", item.source, 256);
+  const ref = requiredText("result ref", item.ref, 512);
+  return JSON.stringify([tenant, env, source, ref]);
+}
+
 export function normalizeResultProjection(input) {
   if (!isPlainObject(input)) {
     throw invalid("invalid-result", "result projection must be a plain object");
   }
-  rejectUnknown(input, new Set(["ref", "eventTime", "source", "summary"]));
+  rejectUnknown(input, new Set(["ref", "eventTime", "ingestedTime", "source", "tenantRef", "environmentRef", "summary"]));
   const summary = normalizeSummary(input.summary ?? {});
-  return freezeDeep({
+  const out = {
     ref: requiredText("result ref", input.ref, 512),
     eventTime: normalizeInstant(input.eventTime),
     source: requiredText("result source", input.source, 256),
     summary,
-  });
+  };
+  if (input.tenantRef !== undefined) {
+    out.tenantRef = requiredText("result tenantRef", input.tenantRef, 256);
+  }
+  if (input.environmentRef !== undefined) {
+    out.environmentRef = requiredText("result environmentRef", input.environmentRef, 256);
+  }
+  if (input.ingestedTime !== undefined) {
+    out.ingestedTime = normalizeInstant(input.ingestedTime);
+  }
+  return freezeDeep(out);
 }
 
 export function normalizeResultCollection(items) {
   if (!Array.isArray(items)) {
     throw invalid("invalid-results", "results must be an array");
   }
-  const refs = new Set();
+  const keys = new Set();
   const normalized = [];
   for (const item of items) {
     const result = normalizeResultProjection(item);
-    if (refs.has(result.ref)) {
-      throw invalid("duplicate-result-ref", `duplicate result ref: ${result.ref}`);
+    const key = resultIdentityKey(result);
+    if (keys.has(key)) {
+      throw invalid("duplicate-result-ref", `duplicate result identity: ${result.source}/${result.ref}`);
     }
-    refs.add(result.ref);
+    keys.add(key);
     normalized.push(result);
   }
   return Object.freeze(normalized);
@@ -48,18 +70,23 @@ export function createResultWindow(items, options = {}) {
   if (!isPlainObject(options)) {
     throw invalid("invalid-window", "window options must be a plain object");
   }
-  rejectUnknown(options, new Set(["start", "size", "anchorRef", "anchorOffset"]));
+  rejectUnknown(options, new Set(["start", "size", "anchorRef", "anchorSource", "anchorOffset"]));
   const size = boundedInteger("window size", options.size ?? 50, 1, MAX_RESULT_WINDOW);
   let start = boundedInteger("window start", options.start ?? 0, 0, Number.MAX_SAFE_INTEGER);
   let anchorRef = optionalText(options.anchorRef, 512);
+  let anchorSource = optionalText(options.anchorSource, 256);
   let anchorOffset = boundedInteger("anchor offset", options.anchorOffset ?? 0, 0, size - 1);
 
+  const matchesAnchor = (item) =>
+    item.ref === anchorRef && (anchorSource === undefined || item.source === anchorSource);
+
   if (anchorRef !== undefined) {
-    const anchorIndex = normalized.findIndex((item) => item.ref === anchorRef);
+    const anchorIndex = normalized.findIndex(matchesAnchor);
     if (anchorIndex >= 0) {
       start = Math.max(0, anchorIndex - anchorOffset);
     } else {
       anchorRef = undefined;
+      anchorSource = undefined;
       anchorOffset = 0;
     }
   }
@@ -68,14 +95,17 @@ export function createResultWindow(items, options = {}) {
   const rows = Object.freeze(normalized.slice(start, end));
   if (anchorRef === undefined && rows.length > 0) {
     anchorRef = rows[0].ref;
+    anchorSource = rows[0].source;
     anchorOffset = 0;
   } else if (anchorRef !== undefined) {
-    const visibleIndex = rows.findIndex((row) => row.ref === anchorRef);
+    const visibleIndex = rows.findIndex(matchesAnchor);
     if (visibleIndex < 0) {
       anchorRef = rows[0]?.ref;
+      anchorSource = rows[0]?.source;
       anchorOffset = 0;
     } else {
       anchorOffset = visibleIndex;
+      anchorSource = rows[visibleIndex].source;
     }
   }
 
@@ -87,6 +117,7 @@ export function createResultWindow(items, options = {}) {
     beforeCount: start,
     afterCount: normalized.length - end,
     anchorRef,
+    anchorSource,
     anchorOffset,
     rows,
   });
@@ -101,6 +132,7 @@ export function anchorResultWindow(windowState, visibleOffset) {
   return freezeDeep({
     ...windowState,
     anchorRef: windowState.rows[offset].ref,
+    anchorSource: windowState.rows[offset].source,
     anchorOffset: offset,
   });
 }
@@ -111,6 +143,7 @@ export function reconcileResultWindow(previousWindow, nextItems) {
     start: previousWindow.start,
     size: previousWindow.size,
     anchorRef: previousWindow.anchorRef,
+    anchorSource: previousWindow.anchorSource,
     anchorOffset: previousWindow.anchorOffset,
   });
 }
@@ -159,7 +192,9 @@ export function createResultRenderer(document, mount, options = {}) {
   }
   const opts = isPlainObject(options) ? options : {};
   const onSelect = typeof opts.onSelect === "function" ? opts.onSelect : undefined;
-  let selectedRef = typeof opts.selectedRef === "string" ? opts.selectedRef : undefined;
+  let selectedRef = isPlainObject(opts.selectedRef) && typeof opts.selectedRef.ref === "string" && typeof opts.selectedRef.source === "string"
+    ? { ref: opts.selectedRef.ref, source: opts.selectedRef.source }
+    : (typeof opts.selectedRef === "string" && opts.selectedRef !== "" ? opts.selectedRef : undefined);
 
   const section = element(document, "section", { "aria-labelledby": "event-search-results-heading" });
   const heading = element(document, "h2", { id: "event-search-results-heading" }, "Search results");
@@ -177,7 +212,50 @@ export function createResultRenderer(document, mount, options = {}) {
   section.append(heading, status, table);
   mount.append(section);
 
-  const nodes = new Map();
+  const nodes = new Map(); // composite key -> { node, ref, source }
+
+  function resolveKey(refOrSelector) {
+    if (refOrSelector === undefined || refOrSelector === null) {
+      return undefined;
+    }
+    if (isPlainObject(refOrSelector) && typeof refOrSelector.source === "string" && typeof refOrSelector.ref === "string") {
+      const exactKey = resultIdentityKey(refOrSelector);
+      if (nodes.has(exactKey)) {
+        return exactKey;
+      }
+      if (refOrSelector.tenantRef === undefined && refOrSelector.environmentRef === undefined) {
+        const matches = [];
+        for (const [key, entry] of nodes.entries()) {
+          if (entry.source === refOrSelector.source && entry.ref === refOrSelector.ref) {
+            matches.push(key);
+          }
+        }
+        return matches.length === 1 ? matches[0] : undefined;
+      }
+      return undefined;
+    }
+    if (typeof refOrSelector === "string") {
+      if (nodes.has(refOrSelector)) {
+        return refOrSelector;
+      }
+      const matches = [];
+      for (const [key, entry] of nodes.entries()) {
+        if (entry.ref === refOrSelector) {
+          matches.push(key);
+        }
+      }
+      return matches.length === 1 ? matches[0] : undefined;
+    }
+    return undefined;
+  }
+
+  function isSelectedEntry(key, entry) {
+    if (selectedRef === undefined) {
+      return false;
+    }
+    const resolved = resolveKey(selectedRef);
+    return resolved !== undefined && resolved === key;
+  }
 
   return Object.freeze({
     render(windowState) {
@@ -191,24 +269,29 @@ export function createResultRenderer(document, mount, options = {}) {
       const desired = new Set();
       for (let index = 0; index < windowState.rows.length; index += 1) {
         const result = windowState.rows[index];
-        desired.add(result.ref);
-        let row = nodes.get(result.ref);
-        if (row === undefined) {
-          row = createResultRow(document, result, onSelect);
-          nodes.set(result.ref, row);
+        const key = resultIdentityKey(result);
+        desired.add(key);
+        let entry = nodes.get(key);
+        if (entry === undefined) {
+          const row = createResultRow(document, result, onSelect);
+          entry = { node: row, ref: result.ref, source: result.source };
+          nodes.set(key, entry);
         } else {
-          updateResultRow(row, result);
+          updateResultRow(entry.node, result);
         }
-        row.setAttribute("aria-rowindex", String(windowState.start + index + 1));
-        row.setAttribute("aria-selected", result.ref === selectedRef ? "true" : "false");
-        body.append(row);
+        entry.node.setAttribute("aria-rowindex", String(windowState.start + index + 1));
+        body.append(entry.node);
       }
 
-      for (const [ref, row] of [...nodes.entries()]) {
-        if (!desired.has(ref)) {
-          row.remove();
-          nodes.delete(ref);
+      for (const [key, entry] of [...nodes.entries()]) {
+        if (!desired.has(key)) {
+          entry.node.remove();
+          nodes.delete(key);
         }
+      }
+      const resolvedSelectedKey = resolveKey(selectedRef);
+      for (const [key, entry] of nodes.entries()) {
+        entry.node.setAttribute("aria-selected", resolvedSelectedKey !== undefined && resolvedSelectedKey === key ? "true" : "false");
       }
       if (scrollTop !== undefined) {
         mount.scrollTop = scrollTop;
@@ -220,17 +303,23 @@ export function createResultRenderer(document, mount, options = {}) {
         afterCount: windowState.afterCount,
       });
     },
-    getRowNode(ref) {
-      return nodes.get(ref);
+    getRowNode(refOrSelector) {
+      const key = resolveKey(refOrSelector);
+      return key !== undefined ? nodes.get(key)?.node : undefined;
     },
-    setSelected(ref) {
-      selectedRef = typeof ref === "string" && ref !== "" ? ref : undefined;
-      for (const [rowRef, row] of nodes.entries()) {
-        row.setAttribute("aria-selected", rowRef === selectedRef ? "true" : "false");
+    setSelected(refOrSelector) {
+      if (isPlainObject(refOrSelector) && typeof refOrSelector.ref === "string" && typeof refOrSelector.source === "string") {
+        selectedRef = { ref: refOrSelector.ref, source: refOrSelector.source };
+      } else {
+        selectedRef = typeof refOrSelector === "string" && refOrSelector !== "" ? refOrSelector : undefined;
+      }
+      for (const [key, entry] of nodes.entries()) {
+        entry.node.setAttribute("aria-selected", isSelectedEntry(key, entry) ? "true" : "false");
       }
     },
-    focusRow(ref) {
-      const row = nodes.get(ref);
+    focusRow(refOrSelector) {
+      const key = resolveKey(refOrSelector);
+      const row = key !== undefined ? nodes.get(key)?.node : undefined;
       if (row && typeof row.focus === "function") {
         row.focus();
         return true;
@@ -238,7 +327,10 @@ export function createResultRenderer(document, mount, options = {}) {
       return false;
     },
     visibleRefs() {
-      return Object.freeze([...nodes.keys()]);
+      return Object.freeze([...nodes.values()].map((entry) => entry.ref));
+    },
+    visibleIdentities() {
+      return Object.freeze([...nodes.values()].map((entry) => Object.freeze({ source: entry.source, ref: entry.ref })));
     },
   });
 }
@@ -246,6 +338,7 @@ export function createResultRenderer(document, mount, options = {}) {
 function createResultRow(document, result, onSelect) {
   const row = element(document, "tr", {
     "data-result-ref": result.ref,
+    "data-result-source": result.source,
     tabindex: "0",
     "aria-selected": "false",
   });
@@ -257,11 +350,11 @@ function createResultRow(document, result, onSelect) {
   );
   updateResultRow(row, result);
   if (typeof onSelect === "function" && typeof row.addEventListener === "function") {
-    row.addEventListener("click", () => onSelect(result.ref, row));
+    row.addEventListener("click", () => onSelect(result.ref, row, { source: result.source, ref: result.ref }));
     row.addEventListener("keydown", (event) => {
       if (event?.key === "Enter" || event?.key === " ") {
         event.preventDefault?.();
-        onSelect(result.ref, row);
+        onSelect(result.ref, row, { source: result.source, ref: result.ref });
       }
     });
   }

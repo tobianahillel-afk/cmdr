@@ -298,26 +298,28 @@ func validateJobStateInvariants(job SearchJob) error {
 	}
 	switch job.State {
 	case JobQueued, JobCancelled:
-		if job.ExecutionOwner != "" || len(job.ResultRefs) != 0 || len(job.FailedSources) != 0 {
+		if job.ExecutionOwner != "" || !job.ExecutionLeaseExpiresAt.IsZero() || len(job.ResultRefs) != 0 || len(job.FailedSources) != 0 {
 			return ErrIllegalTransition
 		}
 	case JobRunning:
 		if len(job.ResultRefs) != 0 || len(job.FailedSources) != 0 {
 			return ErrIllegalTransition
 		}
-		if job.ExecutionOwner != "" && !validOpaqueReference(job.ExecutionOwner) {
-			return ErrIllegalTransition
+		if job.ExecutionOwner != "" {
+			if !validOpaqueReference(job.ExecutionOwner) || job.ExecutionFence == 0 || job.ExecutionLeaseExpiresAt.IsZero() {
+				return ErrIllegalTransition
+			}
 		}
 	case JobCompleted:
-		if job.ExecutionOwner != "" || len(job.FailedSources) != 0 {
+		if job.ExecutionOwner != "" || !job.ExecutionLeaseExpiresAt.IsZero() || len(job.FailedSources) != 0 {
 			return ErrIllegalTransition
 		}
 	case JobPartial:
-		if job.ExecutionOwner != "" || len(job.FailedSources) == 0 {
+		if job.ExecutionOwner != "" || !job.ExecutionLeaseExpiresAt.IsZero() || len(job.FailedSources) == 0 {
 			return ErrIllegalTransition
 		}
 	case JobFailed:
-		if job.ExecutionOwner != "" || len(job.ResultRefs) != 0 {
+		if job.ExecutionOwner != "" || !job.ExecutionLeaseExpiresAt.IsZero() || len(job.ResultRefs) != 0 {
 			return ErrIllegalTransition
 		}
 	}
@@ -345,6 +347,9 @@ func validateStoreTransition(existing, candidate SearchJob) error {
 			return ErrIllegalTransition
 		}
 	}
+	if candidate.ExecutionFence < existing.ExecutionFence {
+		return ErrIllegalTransition
+	}
 	switch existing.State {
 	case JobQueued:
 		if candidate.State != JobRunning && candidate.State != JobCancelled {
@@ -352,8 +357,13 @@ func validateStoreTransition(existing, candidate SearchJob) error {
 		}
 	case JobRunning:
 		if candidate.State == JobRunning {
-			// Only an atomic exclusive execution claim on an unclaimed pre-started job is permitted.
-			if existing.ExecutionOwner != "" || candidate.ExecutionOwner == "" {
+			// Permit either (a) initial exclusive execution claim on an unclaimed pre-started job,
+			// OR (b) monotonic lease-renewal heartbeat by the current owner holding the exact fence.
+			initialClaim := existing.ExecutionOwner == "" && candidate.ExecutionOwner != "" && candidate.ExecutionFence > existing.ExecutionFence
+			leaseRenewal := existing.ExecutionOwner != "" && candidate.ExecutionOwner == existing.ExecutionOwner &&
+				candidate.ExecutionFence == existing.ExecutionFence &&
+				!candidate.ExecutionLeaseExpiresAt.Before(existing.ExecutionLeaseExpiresAt)
+			if !initialClaim && !leaseRenewal {
 				return ErrIllegalTransition
 			}
 		} else if candidate.State != JobCompleted && candidate.State != JobPartial &&
@@ -375,6 +385,9 @@ func provenanceEqual(a, b JobProvenance) bool {
 		a.QueryText == b.QueryText &&
 		a.CorrelationID == b.CorrelationID &&
 		a.QueryVersion == b.QueryVersion &&
+		a.QueryRef == b.QueryRef &&
+		a.SavedAssetID == b.SavedAssetID &&
+		a.ActorRef == b.ActorRef &&
 		a.ParentRunID == b.ParentRunID
 }
 
@@ -657,6 +670,8 @@ type activeRun struct {
 // CoordinatorOption configures optional bounded policies on SearchJobCoordinator.
 type CoordinatorOption func(*SearchJobCoordinator)
 
+const defaultCoordinatorLeaseDuration = 30 * time.Second
+
 // WithExecutionTimeout configures a per-execution deadline enforced by SearchJobCoordinator.
 func WithExecutionTimeout(d time.Duration) CoordinatorOption {
 	return func(c *SearchJobCoordinator) {
@@ -666,20 +681,57 @@ func WithExecutionTimeout(d time.Duration) CoordinatorOption {
 	}
 }
 
+// WithLeaseDuration configures the durable execution lease TTL for multi-coordinator fencing (INV-S11).
+func WithLeaseDuration(d time.Duration) CoordinatorOption {
+	return func(c *SearchJobCoordinator) {
+		if d > 0 {
+			c.leaseDuration = d
+		}
+	}
+}
+
+// WithExecutionStore wires the QueryExecutionStore used for atomic orphan cleanup on cancel/fail/recovery (INV-S10).
+func WithExecutionStore(execs QueryExecutionStore) CoordinatorOption {
+	return func(c *SearchJobCoordinator) {
+		if !isNilInterface(execs) {
+			c.execStore = execs
+		}
+	}
+}
+
+type executionStoreProvider interface {
+	ExecutionStore() QueryExecutionStore
+}
+
 // SearchJobCoordinator is the authoritative concurrent owner of Search Job lifecycles
-// (AUDIT-H + AUDIT-I). It binds every transition to an authoritative SearchJobStore via
-// atomic CompareAndSwap, enforces fail-closed server-side authorization on Create, Start,
-// Execute, Cancel, and Retry, wires Cancel directly to the live in-flight backend context,
-// prevents duplicate execution, preserves partial results under contract rules, and supports
-// restart recovery from durable storage.
+// (AUDIT-H + AUDIT-I + INV-S10 + INV-S11). It binds every transition to an authoritative SearchJobStore
+// via atomic CompareAndSwap + monotonic execution fences + durable leases, enforces fail-closed
+// server-side authorization on Create, Get, Start, Execute, Cancel, Retry, and RecoverInterruptedRuns,
+// wires Cancel directly to live execution contexts, and purges orphaned QueryExecutionRecords.
 type SearchJobCoordinator struct {
 	orchestrator     *Orchestrator
 	store            SearchJobStore
+	execStore        QueryExecutionStore
 	coordinatorID    string
 	executionTimeout time.Duration
+	leaseDuration    time.Duration
 
 	mu     sync.Mutex
 	active map[jobStoreKey]*activeRun
+}
+
+func (c *SearchJobCoordinator) effectiveLeaseDuration() time.Duration {
+	if c != nil && c.leaseDuration > 0 {
+		return c.leaseDuration
+	}
+	return defaultCoordinatorLeaseDuration
+}
+
+func (c *SearchJobCoordinator) cleanupOrphanExecution(tenantRef, runID string) {
+	if c == nil || isNilInterface(c.execStore) || !validOpaqueReference(tenantRef) || !validOpaqueReference(runID) {
+		return
+	}
+	_ = c.execStore.DeleteExecution(context.Background(), tenantRef, runID)
 }
 
 // NewSearchJobCoordinator creates an authoritative SearchJobCoordinator. It fails closed
@@ -703,7 +755,13 @@ func NewSearchJobCoordinator(orchestrator *Orchestrator, store SearchJobStore, o
 		orchestrator:  orchestrator,
 		store:         store,
 		coordinatorID: coordID,
+		leaseDuration: defaultCoordinatorLeaseDuration,
 		active:        make(map[jobStoreKey]*activeRun),
+	}
+	if p, ok := orchestrator.backend.(executionStoreProvider); ok {
+		if es := p.ExecutionStore(); !isNilInterface(es) {
+			c.execStore = es
+		}
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -729,12 +787,61 @@ func (c *SearchJobCoordinator) Create(ctx context.Context, in Input, audit Audit
 	return cloneJob(job), nil
 }
 
-// Get retrieves the authoritative SearchJob snapshot strictly within tenantRef.
-func (c *SearchJobCoordinator) Get(ctx context.Context, tenantRef, jobID string) (SearchJob, error) {
+// Get retrieves the authoritative SearchJob snapshot strictly within tenantRef AFTER enforcing
+// fail-closed OpJobRead server-side authorization via audit context (INV-S11).
+func (c *SearchJobCoordinator) Get(ctx context.Context, tenantRef, jobID string, audit AuditContext) (SearchJob, error) {
 	if c == nil {
 		return SearchJob{}, ErrInvalidStore
 	}
-	return c.store.Get(ctx, tenantRef, jobID)
+	if ctx == nil {
+		return SearchJob{}, fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobRead)
+	}
+	if ctx.Err() != nil {
+		return SearchJob{}, ctx.Err()
+	}
+	if !validAuditContext(audit) {
+		return SearchJob{}, ErrInvalidAuditContext
+	}
+	job, err := c.store.Get(ctx, tenantRef, jobID)
+	if err != nil {
+		return SearchJob{}, err
+	}
+	if err := c.orchestrator.authorize(ctx, OpJobRead, job, audit, true); err != nil {
+		return SearchJob{}, err
+	}
+	return job, nil
+}
+
+// AuthorizeSourceRead evaluates live source-read authorization through the coordinator's canonical
+// OperationAuthorizer fail-closed (supporting INV-C06 / downstream history filtering).
+func (c *SearchJobCoordinator) AuthorizeSourceRead(ctx context.Context, actorRef, tenantRef, envRef string, sources []string) error {
+	if c == nil || c.orchestrator == nil || isNilInterface(c.orchestrator.authorizer) {
+		return fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobRead)
+	}
+	if ctx == nil || ctx.Err() != nil || !validOpaqueReference(actorRef) || isWildcardScope(actorRef) ||
+		!validOpaqueReference(tenantRef) || isWildcardScope(tenantRef) ||
+		!validOpaqueReference(envRef) || isWildcardScope(envRef) || len(sources) == 0 {
+		return fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobRead)
+	}
+	for _, src := range sources {
+		if !validOpaqueReference(src) || isWildcardScope(src) {
+			return fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobRead)
+		}
+	}
+	if err := c.orchestrator.authorizer.AuthorizeOperation(ctx, OperationAuthRequest{
+		Operation:      OpJobRead,
+		ActorRef:       actorRef,
+		TenantRef:      tenantRef,
+		EnvironmentRef: envRef,
+		Sources:        append([]string(nil), sources...),
+		Rationale:      "authorize-source-read",
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return fmt.Errorf("%w: %s", ErrOperationUnauthorized, OpJobRead)
+	}
+	return nil
 }
 
 // Start atomically transitions a queued SearchJob to running in the authoritative store
@@ -811,6 +918,7 @@ func (c *SearchJobCoordinator) Cancel(ctx context.Context, tenantRef, jobID stri
 	cancelled := cloneJob(latest)
 	cancelled.State = JobCancelled
 	cancelled.ExecutionOwner = ""
+	cancelled.ExecutionLeaseExpiresAt = time.Time{}
 	cancelled.ResultRefs = nil
 	cancelled.FailedSources = nil
 	cancelled.Version++
@@ -833,6 +941,7 @@ func (c *SearchJobCoordinator) Cancel(ctx context.Context, tenantRef, jobID stri
 	if broker, ok := c.store.(activeCancelBroker); ok {
 		broker.cancelActiveRun(current.Provenance.TenantRef, current.ID, latest.RunID)
 	}
+	c.cleanupOrphanExecution(current.Provenance.TenantRef, latest.RunID)
 	return committed, nil
 }
 
@@ -872,6 +981,7 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 		return SearchJob{}, err
 	}
 	var runningJob SearchJob
+	leaseTTL := c.effectiveLeaseDuration()
 	switch current.State {
 	case JobQueued:
 		next, tErr := c.orchestrator.transitionToRunning(current, audit)
@@ -880,6 +990,8 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 			return current, tErr
 		}
 		next.ExecutionOwner = c.coordinatorID
+		next.ExecutionFence = current.ExecutionFence + 1
+		next.ExecutionLeaseExpiresAt = next.UpdatedAt.Add(leaseTTL)
 		committed, casErr := c.store.CompareAndSwap(ctx, current.Version, next)
 		if casErr != nil {
 			c.mu.Unlock()
@@ -902,6 +1014,8 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 		now = monotonicNextTime(now, current.UpdatedAt)
 		claim := cloneJob(current)
 		claim.ExecutionOwner = c.coordinatorID
+		claim.ExecutionFence = current.ExecutionFence + 1
+		claim.ExecutionLeaseExpiresAt = now.Add(leaseTTL)
 		claim.Version++
 		claim.UpdatedAt = now
 		claim.AuditTrail = append(claim.AuditTrail, claim.auditEvent(now, audit, "search-job.claim-execution", "running"))
@@ -937,7 +1051,19 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 	}
 	c.mu.Unlock()
 
+	heartbeatStop := make(chan struct{})
+	var heartbeatWG sync.WaitGroup
+	stopHeartbeat := func() {
+		select {
+		case <-heartbeatStop:
+		default:
+			close(heartbeatStop)
+		}
+		heartbeatWG.Wait()
+	}
+
 	defer func() {
+		stopHeartbeat()
 		if broker, ok := c.store.(activeCancelBroker); ok {
 			broker.unregisterActiveCancel(cancelKey)
 		}
@@ -952,15 +1078,25 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 		c.mu.Unlock()
 	}()
 
-	// Re-check authoritative store after registering cancel hook so a cross-coordinator
-	// Cancel committed right between our CAS claim and hook registration aborts before backend invocation.
-	if latest, getErr := c.store.Get(context.Background(), runningJob.Provenance.TenantRef, runningJob.ID); getErr == nil {
-		if latest.State == JobCancelled {
-			return latest, nil
+	// INV-S11: Authoritative pre-execute Get MUST fail closed on ANY error — never invoke backend.Execute
+	// if authoritative state cannot be verified!
+	latest, getErr := c.store.Get(execCtx, runningJob.Provenance.TenantRef, runningJob.ID)
+	if getErr != nil {
+		if errors.Is(getErr, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled) {
+			return c.commitCancelIfStillRunning(runningJob, audit)
 		}
-		if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner {
-			return latest, ErrIllegalTransition
+		if errors.Is(getErr, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			return c.commitFailureIfStillRunning(runningJob, audit, "context-deadline", fmt.Errorf("%w: context deadline", ErrBackendExecution))
 		}
+		_, _ = c.commitFailureIfStillRunning(runningJob, audit, "pre-execute-store-read-failed", getErr)
+		return runningJob, getErr
+	}
+	if latest.State == JobCancelled {
+		c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
+		return latest, nil
+	}
+	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner || latest.ExecutionFence != runningJob.ExecutionFence {
+		return latest, ErrIllegalTransition
 	}
 
 	if errors.Is(execCtx.Err(), context.Canceled) {
@@ -970,7 +1106,33 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 		return c.commitFailureIfStillRunning(runningJob, audit, "context-deadline", fmt.Errorf("%w: context deadline", ErrBackendExecution))
 	}
 
+	// Start bounded lease-renewal heartbeat for long-running executions across multi-coordinator deployments (INV-S11).
+	renewInterval := leaseTTL / 3
+	if renewInterval < 10*time.Millisecond {
+		renewInterval = 10 * time.Millisecond
+	}
+	heartbeatWG.Add(1)
+	go func() {
+		defer heartbeatWG.Done()
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatStop:
+				return
+			case <-execCtx.Done():
+				return
+			case <-ticker.C:
+				if !c.renewLease(runningJob) {
+					cancelExec()
+					return
+				}
+			}
+		}
+	}()
+
 	result, backendErr := c.orchestrator.backend.Execute(execCtx, backendRequest(runningJob))
+	stopHeartbeat()
 
 	if errors.Is(backendErr, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled) {
 		return c.commitCancelIfStillRunning(runningJob, audit)
@@ -993,9 +1155,43 @@ func (c *SearchJobCoordinator) Execute(ctx context.Context, tenantRef, jobID str
 	return c.commitResultIfStillRunning(runningJob, state, refs, failures, nil, audit)
 }
 
+func (c *SearchJobCoordinator) renewLease(runningJob SearchJob) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	latest, err := c.store.Get(context.Background(), runningJob.Provenance.TenantRef, runningJob.ID)
+	if err != nil {
+		return true
+	}
+	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner || latest.ExecutionFence != runningJob.ExecutionFence {
+		return false
+	}
+	now, err := c.orchestrator.currentTime()
+	if err != nil {
+		return true
+	}
+	now = monotonicNextTime(now, latest.UpdatedAt)
+	newExpiry := now.Add(c.effectiveLeaseDuration())
+	if !newExpiry.After(latest.ExecutionLeaseExpiresAt) {
+		return true
+	}
+	renewed := cloneJob(latest)
+	renewed.Version++
+	renewed.UpdatedAt = now
+	renewed.ExecutionLeaseExpiresAt = newExpiry
+	if _, casErr := c.store.CompareAndSwap(context.Background(), latest.Version, renewed); casErr != nil {
+		if cur, gErr := c.store.Get(context.Background(), runningJob.Provenance.TenantRef, runningJob.ID); gErr == nil {
+			if cur.State != JobRunning || cur.ExecutionOwner != runningJob.ExecutionOwner || cur.ExecutionFence != runningJob.ExecutionFence {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c *SearchJobCoordinator) commitCancelIfStillRunning(runningJob SearchJob, audit AuditContext) (SearchJob, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
 	latest, err := c.store.Get(context.Background(), runningJob.Provenance.TenantRef, runningJob.ID)
 	if err != nil {
 		return runningJob, err
@@ -1003,7 +1199,7 @@ func (c *SearchJobCoordinator) commitCancelIfStillRunning(runningJob SearchJob, 
 	if latest.State == JobCancelled {
 		return latest, nil
 	}
-	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner {
+	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner || latest.ExecutionFence != runningJob.ExecutionFence {
 		return latest, ErrIllegalTransition
 	}
 	cancelled, err := c.orchestrator.cancelFromExecution(latest, audit)
@@ -1016,6 +1212,7 @@ func (c *SearchJobCoordinator) commitCancelIfStillRunning(runningJob SearchJob, 
 func (c *SearchJobCoordinator) commitFailureIfStillRunning(runningJob SearchJob, audit AuditContext, code string, cause error) (SearchJob, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
 	latest, err := c.store.Get(context.Background(), runningJob.Provenance.TenantRef, runningJob.ID)
 	if err != nil {
 		return runningJob, err
@@ -1024,7 +1221,7 @@ func (c *SearchJobCoordinator) commitFailureIfStillRunning(runningJob SearchJob,
 	if latest.State == JobCancelled {
 		return latest, nil
 	}
-	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner {
+	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner || latest.ExecutionFence != runningJob.ExecutionFence {
 		return latest, ErrIllegalTransition
 	}
 	failed := c.orchestrator.failExecution(latest, audit, code)
@@ -1040,23 +1237,31 @@ func (c *SearchJobCoordinator) commitResultIfStillRunning(runningJob SearchJob, 
 	defer c.mu.Unlock()
 	latest, err := c.store.Get(context.Background(), runningJob.Provenance.TenantRef, runningJob.ID)
 	if err != nil {
+		c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
 		return runningJob, err
 	}
-	// If Cancel already committed while backend was completing, discard late results cleanly.
+	// If Cancel already committed while backend was completing, discard late results & clean up execution record cleanly.
 	if latest.State == JobCancelled {
+		c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
 		return latest, nil
 	}
-	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner {
+	if latest.State != JobRunning || latest.ExecutionOwner != runningJob.ExecutionOwner || latest.ExecutionFence != runningJob.ExecutionFence {
+		c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
 		return latest, ErrIllegalTransition
+	}
+	if state == JobFailed {
+		c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
 	}
 	now, err := c.orchestrator.currentTime()
 	if err != nil {
+		c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
 		return latest, err
 	}
 	now = monotonicNextTime(now, latest.UpdatedAt)
 	finished := cloneJob(latest)
 	finished.State = state
 	finished.ExecutionOwner = ""
+	finished.ExecutionLeaseExpiresAt = time.Time{}
 	finished.ResultRefs = refs
 	finished.FailedSources = failures
 	finished.Version++
@@ -1066,7 +1271,12 @@ func (c *SearchJobCoordinator) commitResultIfStillRunning(runningJob SearchJob, 
 		ev.ErrorCodes = append([]string(nil), errCodes...)
 	}
 	finished.AuditTrail = append(finished.AuditTrail, ev)
-	return c.store.CompareAndSwap(context.Background(), latest.Version, finished)
+	committed, casErr := c.store.CompareAndSwap(context.Background(), latest.Version, finished)
+	if casErr != nil {
+		c.cleanupOrphanExecution(runningJob.Provenance.TenantRef, runningJob.RunID)
+		return committed, casErr
+	}
+	return committed, nil
 }
 
 // Retry enforces OpJobRetry authorization against the authoritative terminal job in the
@@ -1097,9 +1307,10 @@ func (c *SearchJobCoordinator) Retry(ctx context.Context, tenantRef, jobID strin
 }
 
 // RecoverInterruptedRuns reconciles durable store state after a coordinator restart by
-// transitioning any orphaned JobRunning records (with no live local execution handle)
-// atomically to JobFailed with error code "coordinator-restarted", while preserving
-// queued and terminal jobs intact.
+// enforcing OpJobRecover server-side authorization (INV-S11), respecting live durable execution
+// leases (so another coordinator never kills a live active run), bumping ExecutionFence,
+// transitioning orphaned expired JobRunning records atomically to JobFailed, and purging any
+// orphaned QueryExecutionRecords (INV-S10).
 func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit AuditContext) ([]SearchJob, error) {
 	if c == nil {
 		return nil, ErrInvalidStore
@@ -1107,8 +1318,26 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 	if ctx == nil {
 		return nil, context.Canceled
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if !validAuditContext(audit) {
 		return nil, ErrInvalidAuditContext
+	}
+	// P1-05 / INV-S11: Authorize OpJobRecover upfront BEFORE scanning ListAll across tenants so
+	// unauthorized callers are always denied (eliminating 0-job bypass & cross-tenant existence oracle).
+	if c.orchestrator == nil || isNilInterface(c.orchestrator.authorizer) {
+		return nil, ErrOperationUnauthorized
+	}
+	if err := c.orchestrator.authorizer.AuthorizeOperation(ctx, OperationAuthRequest{
+		Operation: OpJobRecover,
+		ActorRef:  audit.ActorRef,
+		Rationale: audit.Rationale,
+	}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, ErrOperationUnauthorized
 	}
 	all, err := c.store.ListAll(ctx)
 	if err != nil {
@@ -1148,10 +1377,26 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 			c.mu.Unlock()
 			return recovered, tErr
 		}
+		// INV-S11: Verify per-job OpJobRecover scope after upfront recovery authorization; skip unauthorized
+		// foreign-tenant jobs without aborting recovery of the caller's authorized tenant jobs.
+		if authErr := c.orchestrator.authorize(ctx, OpJobRecover, latest, audit, true); authErr != nil {
+			c.mu.Unlock()
+			if errors.Is(authErr, context.Canceled) || errors.Is(authErr, context.DeadlineExceeded) {
+				return recovered, authErr
+			}
+			continue
+		}
+		// INV-S11: Respect unexpired durable execution leases owned by another live coordinator process.
+		if !latest.ExecutionLeaseExpiresAt.IsZero() && now.Before(latest.ExecutionLeaseExpiresAt) {
+			c.mu.Unlock()
+			continue
+		}
 		now = monotonicNextTime(now, latest.UpdatedAt)
 		failed := cloneJob(latest)
 		failed.State = JobFailed
 		failed.ExecutionOwner = ""
+		failed.ExecutionLeaseExpiresAt = time.Time{}
+		failed.ExecutionFence = latest.ExecutionFence + 1
 		failed.ResultRefs = nil
 		failed.FailedSources = nil
 		failed.Version++
@@ -1162,8 +1407,13 @@ func (c *SearchJobCoordinator) RecoverInterruptedRuns(ctx context.Context, audit
 		committed, casErr := c.store.CompareAndSwap(ctx, latest.Version, failed)
 		c.mu.Unlock()
 		if casErr != nil {
+			if errors.Is(casErr, ErrVersionConflict) {
+				// Another live coordinator renewed or completed the job concurrently.
+				continue
+			}
 			return recovered, casErr
 		}
+		c.cleanupOrphanExecution(committed.Provenance.TenantRef, committed.RunID)
 		recovered = append(recovered, committed)
 	}
 	return recovered, nil

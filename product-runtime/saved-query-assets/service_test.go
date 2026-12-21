@@ -114,7 +114,7 @@ func TestPhase3SavedQueryAssetsLifecycleVersioningAndEventSearchExecution(t *tes
 
 	allPerms := []string{
 		PermissionQueryRead, PermissionQueryManage,
-		eventsearch.PermissionSearchExecute, eventsearch.PermissionSearchManage, eventsearch.PermissionTelemetryRead,
+		eventsearch.PermissionSearchExecute, eventsearch.PermissionSearchManage, eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead,
 	}
 	author := CallerContext{
 		PrincipalID: "analyst-1", ActiveTenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},

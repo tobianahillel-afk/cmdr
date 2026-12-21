@@ -25,7 +25,7 @@ func TestValidateHardeningEnvironmentAndQueryStructure(t *testing.T) {
 	// Valid QueryText & AuthorizedEnvironments under both Validate and ValidateStrict.
 	in := validInput()
 	in.AuthorizedEnvironments = []string{"env-dev", "env-prod"}
-	in.QueryText = `  host="web-01" AND (msg:"hello \"world\"" OR path:"c:\\win") AND [status:{401}]  `
+	in.QueryText = `  host="web-01" AND (msg:"hello \"world\"" OR path:"c:\\win") AND status=401  `
 	got := ValidateStrict(in)
 	if !got.Allowed || got.ErrorCode != ErrorNone || !got.ProtectedDataVisible || !got.AuditRequired {
 		t.Fatalf("expected valid strict envelope, got %#v", got)

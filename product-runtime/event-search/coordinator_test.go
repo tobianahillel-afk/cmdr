@@ -26,6 +26,8 @@ func newAllowAllAuthorizer() *toggleAuthorizer {
 			OpJobExecute: true,
 			OpJobCancel:  true,
 			OpJobRetry:   true,
+			OpJobRead:    true,
+			OpJobRecover: true,
 		},
 	}
 }
@@ -187,7 +189,7 @@ func TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency(t *testing.T) {
 			t.Fatalf("backend was invoked on pre-cancelled job: %d", calls.Load())
 		}
 		// Cross-tenant lookup fails closed.
-		if _, err := coord.Get(ctx, "tenant-b", created.ID); !errors.Is(err, ErrJobNotFound) {
+		if _, err := coord.Get(ctx, "tenant-b", created.ID, testAudit()); !errors.Is(err, ErrJobNotFound) {
 			t.Fatalf("cross-tenant Get did not fail with ErrJobNotFound: %v", err)
 		}
 	})
@@ -233,7 +235,7 @@ func TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency(t *testing.T) {
 		if finalJob.State != JobCancelled || len(finalJob.ResultRefs) != 0 {
 			t.Fatalf("late results leaked after live cancel: %+v", finalJob)
 		}
-		stored, _ := coord.Get(ctx, "tenant-a", created.ID)
+		stored, _ := coord.Get(ctx, "tenant-a", created.ID, testAudit())
 		if stored.State != JobCancelled || len(stored.ResultRefs) != 0 {
 			t.Fatalf("authoritative store state corrupted after cancel: %+v", stored)
 		}
@@ -274,7 +276,7 @@ func TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency(t *testing.T) {
 			close(release)
 			wg.Wait()
 
-			stored, err := coord.Get(ctx, "tenant-a", created.ID)
+			stored, err := coord.Get(ctx, "tenant-a", created.ID, testAudit())
 			if err != nil {
 				t.Fatalf("iter %d: Get failed: %v", iter, err)
 			}
@@ -422,7 +424,7 @@ func TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency(t *testing.T) {
 		if _, err := coord.Cancel(ctx, "tenant-a", j1.ID, testAudit()); !errors.Is(err, ErrOperationUnauthorized) {
 			t.Fatalf("expected ErrOperationUnauthorized after Cancel revocation, got %v", err)
 		}
-		stored, _ := coord.Get(ctx, "tenant-a", j1.ID)
+		stored, _ := coord.Get(ctx, "tenant-a", j1.ID, testAudit())
 		if stored.State != JobQueued || stored.Version != 1 {
 			t.Fatalf("revoked operations mutated job state: %+v", stored)
 		}
@@ -531,15 +533,15 @@ func TestAUDIT_I_CoordinatorMandatoryLifecycleAndConcurrency(t *testing.T) {
 			t.Fatalf("RecoverInterruptedRuns mismatch: err=%v recovered=%+v", err, recovered)
 		}
 		// Verify completed, partial, failed, and queued jobs survived restart intact.
-		gotA, err := coord2.Get(ctx, "tenant-a", jobA.ID)
+		gotA, err := coord2.Get(ctx, "tenant-a", jobA.ID, testAudit())
 		if err != nil || gotA.State != JobCompleted || len(gotA.ResultRefs) != 1 || gotA.ResultRefs[0].Ref != "dur-evt-1" || len(gotA.AuditTrail) != 3 {
 			t.Fatalf("restored jobA mismatch: err=%v job=%+v", err, gotA)
 		}
-		gotB, err := coord2.Get(ctx, "tenant-a", jobB.ID)
+		gotB, err := coord2.Get(ctx, "tenant-a", jobB.ID, testAudit())
 		if err != nil || gotB.State != JobPartial || len(gotB.ResultRefs) != 1 || len(gotB.FailedSources) != 1 {
 			t.Fatalf("restored jobB mismatch: err=%v job=%+v", err, gotB)
 		}
-		gotE, err := coord2.Get(ctx, "tenant-a", jobE.ID)
+		gotE, err := coord2.Get(ctx, "tenant-a", jobE.ID, testAudit())
 		if err != nil || gotE.State != JobQueued {
 			t.Fatalf("restored queued jobE mismatch: err=%v job=%+v", err, gotE)
 		}
@@ -607,7 +609,7 @@ func TestAUDIT_I_StoreAndCoordinatorEdgeCases(t *testing.T) {
 	if _, err := nilCoord.Create(ctx, strictValidInput(), testAudit()); !errors.Is(err, ErrInvalidStore) {
 		t.Fatalf("nil coord Create: %v", err)
 	}
-	if _, err := nilCoord.Get(ctx, "tenant-a", "job-1"); !errors.Is(err, ErrInvalidStore) {
+	if _, err := nilCoord.Get(ctx, "tenant-a", "job-1", testAudit()); !errors.Is(err, ErrInvalidStore) {
 		t.Fatalf("nil coord Get: %v", err)
 	}
 	if _, err := nilCoord.Start(ctx, "tenant-a", "job-1", 1, testAudit()); !errors.Is(err, ErrInvalidStore) {
@@ -1520,10 +1522,12 @@ func TestAUDIT_I_CodexPR252Regressions(t *testing.T) {
 		if err := store1.Create(ctx, badQueued); !errors.Is(err, ErrIllegalTransition) {
 			t.Fatalf("expected ErrIllegalTransition for ExecutionOwner on JobQueued, got %v", err)
 		}
-		// Transition to JobRunning with a persisted ExecutionOwner simulating a crashed process.
+		// Transition to JobRunning with a persisted ExecutionOwner + expired lease simulating a crashed process.
 		running := cloneJob(j)
 		running.State = JobRunning
 		running.ExecutionOwner = "coord-crashed-process"
+		running.ExecutionFence = 1
+		running.ExecutionLeaseExpiresAt = j.UpdatedAt.Add(-time.Second)
 		running.Version = 2
 		running.UpdatedAt = j.UpdatedAt.Add(time.Second)
 		running, err = store1.CompareAndSwap(ctx, 1, running)
@@ -1592,6 +1596,7 @@ func TestAUDIT_I_CodexPR252Regressions(t *testing.T) {
 					c := cloneJob(committed)
 					c.State = JobCancelled
 					c.ExecutionOwner = ""
+					c.ExecutionLeaseExpiresAt = time.Time{}
 					c.Version++
 					c.UpdatedAt = committed.UpdatedAt.Add(time.Second)
 					c.AuditTrail = append(c.AuditTrail, c.auditEvent(c.UpdatedAt, testAudit(), "search-job.cancel", "cancelled"))
@@ -1633,6 +1638,8 @@ func TestAUDIT_I_CodexPR252Regressions(t *testing.T) {
 		runOwner := cloneJob(ownerJob)
 		runOwner.State = JobRunning
 		runOwner.ExecutionOwner = "coord-other"
+		runOwner.ExecutionFence = 1
+		runOwner.ExecutionLeaseExpiresAt = ownerJob.UpdatedAt.Add(time.Minute)
 		runOwner.Version = 2
 		runOwner.UpdatedAt = ownerJob.UpdatedAt.Add(time.Second)
 		runOwner, err = baseMem.CompareAndSwap(ctx, 1, runOwner)

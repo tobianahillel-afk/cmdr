@@ -801,7 +801,299 @@ func (p *CanonicalInspectionAccessPolicy) CanDraftPivot(ctx context.Context, ses
 		return false, nil
 	}
 	sk := policySourceKey{principal: session.Principal, tenant: session.Tenant, env: session.Environment, source: req.SourceHint}
-	if !p.sources[sk] || p.redacted[sk][field] {
+	if !p.sources[sk] || isFieldRedactedCI(p.redacted[sk], field) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// HasPermission reports whether principal holds perm in (tenant, env) live.
+func (p *CanonicalInspectionAccessPolicy) HasPermission(principal, tenant, env, perm string) bool {
+	if p == nil || !validRef(principal) || !validRef(tenant) || !validRef(env) || strings.TrimSpace(perm) == "" {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hasPermLocked(principal, tenant, env, perm)
+}
+
+// GrantedPermissions returns a sorted snapshot of live canonical permissions held by principal in (tenant, env).
+func (p *CanonicalInspectionAccessPolicy) GrantedPermissions(principal, tenant, env string) []string {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	m := p.perms[policyPrincipalKey{principal: principal, tenant: tenant, env: env}]
+	out := make([]string, 0, len(m))
+	for perm, on := range m {
+		if on {
+			out = append(out, perm)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AuthorizedSources returns a sorted snapshot of live sources granted to principal in (tenant, env).
+func (p *CanonicalInspectionAccessPolicy) AuthorizedSources(principal, tenant, env string) []string {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]string, 0)
+	for k, on := range p.sources {
+		if on && k.principal == principal && k.tenant == tenant && k.env == env {
+			out = append(out, k.source)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// EvaluateTelemetryRead implements eventsearch.TelemetryReadPolicy directly so Event Search,
+// aggregations, Event Inspector, and Pivot share ONE canonical live policy authority (INV-S01).
+func (p *CanonicalInspectionAccessPolicy) EvaluateTelemetryRead(ctx context.Context, req eventsearch.TelemetryReadRequest) (eventsearch.TelemetryReadDecision, error) {
+	if p == nil {
+		return eventsearch.TelemetryReadDecision{}, eventsearch.ErrOperationUnauthorized
+	}
+	if ctx == nil {
+		return eventsearch.TelemetryReadDecision{}, context.Canceled
+	}
+	if ctx.Err() != nil {
+		return eventsearch.TelemetryReadDecision{}, ctx.Err()
+	}
+	if !validStrictSessionIdent(req.ActorRef) || !validStrictSessionIdent(req.TenantRef) || !validStrictSessionIdent(req.EnvironmentRef) {
+		return eventsearch.TelemetryReadDecision{}, nil
+	}
+	if req.Source != "" && (!validRef(req.Source) || isWildcardScope(req.Source)) {
+		return eventsearch.TelemetryReadDecision{}, nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	pk := policyPrincipalKey{principal: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef}
+	canJobRead := p.hasPermLocked(req.ActorRef, req.TenantRef, req.EnvironmentRef, eventsearch.PermissionSearchJobRead)
+	canTelRead := p.hasPermLocked(req.ActorRef, req.TenantRef, req.EnvironmentRef, eventsearch.PermissionTelemetryRead)
+	if !canTelRead {
+		return eventsearch.TelemetryReadDecision{
+			Allowed:              false,
+			SearchJobReadAllowed: canJobRead,
+			TelemetryReadAllowed: false,
+		}, nil
+	}
+	var redacted map[string]bool
+	if req.Source != "" {
+		sk := policySourceKey{principal: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef, source: req.Source}
+		if !p.sources[sk] {
+			return eventsearch.TelemetryReadDecision{
+				Allowed:              false,
+				SearchJobReadAllowed: canJobRead,
+				TelemetryReadAllowed: false,
+			}, nil
+		}
+		if srcRedacted := p.redacted[sk]; len(srcRedacted) > 0 {
+			redacted = make(map[string]bool, len(srcRedacted))
+			for f, on := range srcRedacted {
+				if on {
+					redacted[f] = true
+				}
+			}
+		}
+	}
+	redactionsActive := hasActiveRedactions(redacted)
+	aggAllowed := canJobRead && canTelRead
+	if aggField := strings.TrimSpace(req.AggregateField); aggField != "" && isFieldRedactedCI(redacted, aggField) {
+		aggAllowed = false
+	}
+	return eventsearch.TelemetryReadDecision{
+		Allowed:              true,
+		SearchJobReadAllowed: canJobRead,
+		TelemetryReadAllowed: true,
+		RawAllowed:           p.rawAccess[pk] && !redactionsActive,
+		RenderedAllowed:      p.renderAccess[pk] && !redactionsActive,
+		RawGranted:           p.rawAccess[pk],
+		RenderedGranted:      p.renderAccess[pk],
+		AggregateAllowed:     aggAllowed,
+		RedactedFields:       redacted,
+	}, nil
+}
+
+// AuthorizeOperation implements eventsearch.OperationAuthorizer against live canonical catalog
+// permissions and source allowlists so HTTP Search endpoints and Coordinator enforce one policy (INV-S09).
+func (p *CanonicalInspectionAccessPolicy) AuthorizeOperation(ctx context.Context, req eventsearch.OperationAuthRequest) error {
+	if p == nil || ctx == nil || ctx.Err() != nil {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	if !validStrictSessionIdent(req.ActorRef) {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	// R2-P1-01 / INV-S11: Allow the exact upfront recovery capability probe (OpJobRecover with both
+	// TenantRef and EnvironmentRef empty and zero Sources) iff ActorRef holds PermissionSearchManage
+	// in at least one (tenant, env) scope. Per-job recovery STILL enforces exact (tenant, env, sources).
+	if req.Operation == eventsearch.OpJobRecover && req.TenantRef == "" && req.EnvironmentRef == "" && len(req.Sources) == 0 {
+		p.mu.RLock()
+		defer p.mu.RUnlock()
+		for k, perms := range p.perms {
+			if k.principal == req.ActorRef && perms[eventsearch.PermissionSearchManage] {
+				return nil
+			}
+		}
+		return eventsearch.ErrOperationUnauthorized
+	}
+	if !validStrictSessionIdent(req.TenantRef) || !validStrictSessionIdent(req.EnvironmentRef) {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	var requiredPerm string
+	switch req.Operation {
+	case eventsearch.OpJobCreate, eventsearch.OpJobStart, eventsearch.OpJobExecute, eventsearch.OpJobRetry:
+		requiredPerm = eventsearch.PermissionSearchExecute
+	case eventsearch.OpJobCancel, eventsearch.OpJobRecover:
+		requiredPerm = eventsearch.PermissionSearchManage
+	case eventsearch.OpJobRead:
+		requiredPerm = eventsearch.PermissionSearchJobRead
+	default:
+		return eventsearch.ErrOperationUnauthorized
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.hasPermLocked(req.ActorRef, req.TenantRef, req.EnvironmentRef, requiredPerm) {
+		return eventsearch.ErrOperationUnauthorized
+	}
+	for _, src := range req.Sources {
+		if !validRef(src) || isWildcardScope(src) {
+			return eventsearch.ErrOperationUnauthorized
+		}
+		if !p.sources[policySourceKey{principal: req.ActorRef, tenant: req.TenantRef, env: req.EnvironmentRef, source: src}] {
+			return eventsearch.ErrOperationUnauthorized
+		}
+	}
+	return nil
+}
+
+// IntersectedInspectionAccessPolicy intersects CanonicalInspectionAccessPolicy with an
+// authoritative eventsearch.TelemetryReadPolicy across Search Job inspection, Telemetry Event
+// inspection, Pivot drafting, and Inspection actions so Event Search and Event Inspector NEVER
+// diverge on redaction, raw/rendered visibility, or source revocation (INV-S01 / Codex P1).
+type IntersectedInspectionAccessPolicy struct {
+	base       *CanonicalInspectionAccessPolicy
+	readPolicy eventsearch.TelemetryReadPolicy
+}
+
+// NewIntersectedInspectionAccessPolicy constructs a fail-closed intersection of base and readPolicy.
+func NewIntersectedInspectionAccessPolicy(base *CanonicalInspectionAccessPolicy, readPolicy eventsearch.TelemetryReadPolicy) (*IntersectedInspectionAccessPolicy, error) {
+	if base == nil || nilAuthority(readPolicy) {
+		return nil, errors.New("intersected inspection policy requires non-nil base access policy and canonical telemetry read policy")
+	}
+	return &IntersectedInspectionAccessPolicy{base: base, readPolicy: readPolicy}, nil
+}
+
+// CanReadSearchJobSource requires BOTH base and readPolicy to authorize Search Job & source read live.
+func (p *IntersectedInspectionAccessPolicy) CanReadSearchJobSource(ctx context.Context, session Session, jobID, source string) (bool, error) {
+	if p == nil || p.base == nil || nilAuthority(p.readPolicy) || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	ok, err := p.base.CanReadSearchJobSource(ctx, session, jobID, source)
+	if err != nil || !ok {
+		return false, err
+	}
+	dec, err := p.readPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		ActorRef:       session.Principal,
+		TenantRef:      session.Tenant,
+		EnvironmentRef: session.Environment,
+		JobID:          jobID,
+		Source:         source,
+	})
+	if err != nil || !dec.Allowed || !dec.SearchJobReadAllowed || !dec.TelemetryReadAllowed {
+		return false, err
+	}
+	return true, nil
+}
+
+// EvaluateTelemetryAccess intersects base and readPolicy live, unioning all classified-field
+// redactions and ensuring redacted fields strip raw/rendered opaque bytes in TelemetryStoreOwner.
+func (p *IntersectedInspectionAccessPolicy) EvaluateTelemetryAccess(ctx context.Context, session Session, source, eventRef string) (TelemetryAccessDecision, error) {
+	if p == nil || p.base == nil || nilAuthority(p.readPolicy) || ctx == nil || ctx.Err() != nil {
+		return TelemetryAccessDecision{Allowed: false}, nil
+	}
+	baseDec, err := p.base.EvaluateTelemetryAccess(ctx, session, source, eventRef)
+	if err != nil || !baseDec.Allowed {
+		return TelemetryAccessDecision{Allowed: false}, err
+	}
+	readDec, err := p.readPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		ActorRef:       session.Principal,
+		TenantRef:      session.Tenant,
+		EnvironmentRef: session.Environment,
+		Source:         source,
+		EventRef:       eventRef,
+	})
+	if err != nil || !readDec.Allowed || !readDec.TelemetryReadAllowed {
+		return TelemetryAccessDecision{Allowed: false}, err
+	}
+	var mergedRedacted map[string]bool
+	if len(baseDec.RedactedFields) > 0 || len(readDec.RedactedFields) > 0 {
+		mergedRedacted = make(map[string]bool, len(baseDec.RedactedFields)+len(readDec.RedactedFields))
+		for k, on := range baseDec.RedactedFields {
+			if on {
+				mergedRedacted[k] = true
+			}
+		}
+		for k, on := range readDec.RedactedFields {
+			if on {
+				mergedRedacted[k] = true
+			}
+		}
+		if len(mergedRedacted) == 0 {
+			mergedRedacted = nil
+		}
+	}
+	// R4-P1-02 / INV-S01: Strict surface intersection without privilege escalation.
+	// RawGranted/RenderedGranted carry whether readPolicy granted the inspection surface before
+	// opaque payload-byte suppression for active redactions; custom policies leaving them false
+	// fall back strictly to RawAllowed/RenderedAllowed.
+	readRawSurface := readDec.RawAllowed || readDec.RawGranted
+	readRenderSurface := readDec.RenderedAllowed || readDec.RenderedGranted
+	rawDec := inspection.AccessDeny
+	if baseDec.RawDecision == inspection.AccessAllow && readRawSurface {
+		if !hasActiveRedactions(mergedRedacted) || baseDec.RenderDecision == inspection.AccessDeny || !readRenderSurface {
+			rawDec = inspection.AccessAllow
+		}
+	}
+	renderDec := inspection.AccessDeny
+	if baseDec.RenderDecision == inspection.AccessAllow && readRenderSurface {
+		renderDec = inspection.AccessAllow
+	}
+	return TelemetryAccessDecision{
+		Allowed:        true,
+		RawDecision:    rawDec,
+		RenderDecision: renderDec,
+		RedactedFields: mergedRedacted,
+	}, nil
+}
+
+// CanDraftPivot requires BOTH base and readPolicy to authorize access and blocks any field
+// redacted by either policy.
+func (p *IntersectedInspectionAccessPolicy) CanDraftPivot(ctx context.Context, session Session, req Request, field, value string) (bool, error) {
+	if p == nil || p.base == nil || nilAuthority(p.readPolicy) || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	ok, err := p.base.CanDraftPivot(ctx, session, req, field, value)
+	if err != nil || !ok {
+		return false, err
+	}
+	readDec, err := p.readPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		ActorRef:       session.Principal,
+		TenantRef:      session.Tenant,
+		EnvironmentRef: session.Environment,
+		JobID:          req.JobID,
+		RunID:          req.RunID,
+		Source:         req.SourceHint,
+		EventRef:       req.EventRef,
+	})
+	if err != nil || !readDec.Allowed || !readDec.SearchJobReadAllowed || !readDec.TelemetryReadAllowed {
+		return false, err
+	}
+	if isFieldRedactedCI(readDec.RedactedFields, field) {
 		return false, nil
 	}
 	return true, nil

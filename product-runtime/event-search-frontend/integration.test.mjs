@@ -424,15 +424,18 @@ test("stale-completed-and-offline-transport-outcomes-are-explicit", async () => 
     consequence: "Out of scope source",
   }), request()));
 
-  assert.throws(() => normalizeTransportOutcome(job({
+  // INV-S08: partial + stale combination is valid and preserves stale metadata on partial shell state!
+  const partialStale = normalizeTransportOutcome(job({
     state: "partial",
     resultRefs: [{ source: "edr", ref: "evt-1" }],
     projections: [projection("evt-1")],
     failedSources: [{ source: "firewall", code: "TIMEOUT" }],
     stale: true,
-    freshness: [{ source: "edr", observedAt: "2026-09-24T10:20:00Z" }],
-    consequence: "Cannot mix stale on partial",
-  }), request()));
+    freshness: [{ source: "edr", observedAt: "2026-09-24T10:20:00Z", status: "stale" }],
+    consequence: "Partial and stale telemetry.",
+  }), request());
+  assert.equal(partialStale.shellState.kind, "partial");
+  assert.equal(partialStale.shellState.stale, true);
 
   assert.throws(() => normalizeTransportOutcome({
     kind: "offline",

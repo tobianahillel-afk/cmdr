@@ -3,6 +3,7 @@ package huntmanagement
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -64,8 +65,11 @@ const (
 	ErrorHuntConcurrencyConflict ErrorCode = "hunt-concurrency-conflict"
 	ErrorInvalidPromotionSelect  ErrorCode = "invalid-promotion-selection"
 	ErrorSecretMaterialForbidden ErrorCode = "secret-material-forbidden"
+	ErrorPromotionNotFound       ErrorCode = "promotion-not-found"
+	ErrorPromotionExpired        ErrorCode = "promotion-expired"
 
 	maxHuntSnapshotBytes = 16 << 20
+	defaultPromotionTTL  = 30 * time.Minute
 )
 
 var (
@@ -165,13 +169,15 @@ type PromotedEventRef struct {
 	QueryVersion string `json:"query_version,omitempty"`
 }
 
-// CasePromotionPackage carries a selective, provenance-attributed handoff from Hunt Management
-// to Investigate Case Lifecycle (CAP-INV-102) without mutating the Hunt into a Case or confirming Findings.
+// CasePromotionPackage carries a selective, provenance-attributed, durably persisted handoff
+// from Hunt Management to Investigate Case Lifecycle (CAP-INV-102) without mutating the Hunt
+// into a Case or confirming Findings (INV-C03).
 type CasePromotionPackage struct {
 	PromotionID          string             `json:"promotion_id"`
 	TenantRef            string             `json:"tenant_ref"`
 	EnvironmentRef       string             `json:"environment_ref"`
 	SourceHuntID         string             `json:"source_hunt_id"`
+	SourceHuntRevision   uint64             `json:"source_hunt_revision,omitempty"`
 	SourceHuntState      HuntState          `json:"source_hunt_state"`
 	Question             string             `json:"question"`
 	Scope                string             `json:"scope"`
@@ -187,8 +193,52 @@ type CasePromotionPackage struct {
 	InitiatedBy          string             `json:"initiated_by"`
 	CorrelationID        string             `json:"correlation_id"`
 	PreparedAt           time.Time          `json:"prepared_at"`
+	ExpiresAt            time.Time          `json:"expires_at,omitempty"`
+	PayloadDigest        string             `json:"payload_digest,omitempty"`
 	HuntMutatedIntoCase  bool               `json:"hunt_mutated_into_case"`
 	AutoConfirmedFinding bool               `json:"auto_confirmed_finding"`
+}
+
+// Clone returns a deep isolated copy of p.
+func (p *CasePromotionPackage) Clone() *CasePromotionPackage {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.ContributorRefs = append([]string(nil), p.ContributorRefs...)
+	cp.SelectedReferences = append([]Reference(nil), p.SelectedReferences...)
+	cp.SelectedEventRefs = append([]string(nil), p.SelectedEventRefs...)
+	cp.SelectedEvents = append([]PromotedEventRef(nil), p.SelectedEvents...)
+	cp.Limitations = append([]string(nil), p.Limitations...)
+	return &cp
+}
+
+// ComputeCasePromotionDigest computes the deterministic SHA-256 digest over all canonical
+// CasePromotionPackage fields excluding PayloadDigest itself (INV-C03).
+func ComputeCasePromotionDigest(p *CasePromotionPackage) string {
+	if p == nil {
+		return ""
+	}
+	cp := p.Clone()
+	cp.PayloadDigest = ""
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// SourceReadAuthorizer evaluates live per-actor telemetry source read authorization (INV-C05).
+type SourceReadAuthorizer interface {
+	AuthorizeSource(ctx context.Context, actorRef, tenantRef, envRef, source string) bool
+}
+
+// HuntPromotionStore persists server-side CasePromotionPackages durably for canonical
+// verification by Investigate Case Lifecycle (INV-C03).
+type HuntPromotionStore interface {
+	SavePromotion(ctx context.Context, pkg *CasePromotionPackage) error
+	GetPromotion(ctx context.Context, tenantRef, promotionID string) (*CasePromotionPackage, error)
 }
 
 // -------------------------------------------------------------------------
@@ -207,14 +257,23 @@ type huntKey struct {
 	huntID    string
 }
 
+type promotionKey struct {
+	tenantRef   string
+	promotionID string
+}
+
 type InMemoryHuntStore struct {
-	mu       sync.RWMutex
-	hunts    map[huntKey]*HuntRecord
-	onCommit func([]*HuntRecord) error
+	mu         sync.RWMutex
+	hunts      map[huntKey]*HuntRecord
+	promotions map[promotionKey]*CasePromotionPackage
+	onCommit   func([]*HuntRecord, []*CasePromotionPackage) error
 }
 
 func NewInMemoryHuntStore() *InMemoryHuntStore {
-	return &InMemoryHuntStore{hunts: make(map[huntKey]*HuntRecord)}
+	return &InMemoryHuntStore{
+		hunts:      make(map[huntKey]*HuntRecord),
+		promotions: make(map[promotionKey]*CasePromotionPackage),
+	}
 }
 
 func validateHuntRecord(h *HuntRecord) error {
@@ -273,7 +332,30 @@ func validateHuntRecord(h *HuntRecord) error {
 	return nil
 }
 
-func (s *InMemoryHuntStore) snapshotLocked() []*HuntRecord {
+func validatePromotionPackage(p *CasePromotionPackage) error {
+	if p == nil {
+		return ErrHuntStoreInvalid
+	}
+	if !validScopeRef(p.PromotionID) || isWildcardScope(p.PromotionID) ||
+		!validScopeRef(p.TenantRef) || isWildcardScope(p.TenantRef) ||
+		!validScopeRef(p.EnvironmentRef) || isWildcardScope(p.EnvironmentRef) ||
+		!validScopeRef(p.SourceHuntID) || isWildcardScope(p.SourceHuntID) ||
+		!validScopeRef(p.InitiatedBy) || isWildcardScope(p.InitiatedBy) ||
+		!p.SourceHuntState.IsValid() || p.PreparedAt.IsZero() ||
+		len(p.SelectedReferences) == 0 || strings.TrimSpace(p.Summary) == "" ||
+		p.HuntMutatedIntoCase || p.AutoConfirmedFinding {
+		return fmt.Errorf("%w: invalid case promotion package", ErrHuntStoreInvalid)
+	}
+	if p.ExpiresAt.IsZero() || !p.ExpiresAt.After(p.PreparedAt) {
+		return fmt.Errorf("%w: promotion expires_at must be strictly after prepared_at", ErrHuntStoreInvalid)
+	}
+	if p.PayloadDigest == "" || p.PayloadDigest != ComputeCasePromotionDigest(p) {
+		return fmt.Errorf("%w: promotion payload_digest missing or mismatch", ErrHuntStoreInvalid)
+	}
+	return nil
+}
+
+func (s *InMemoryHuntStore) snapshotLocked() ([]*HuntRecord, []*CasePromotionPackage) {
 	out := make([]*HuntRecord, 0, len(s.hunts))
 	for _, h := range s.hunts {
 		out = append(out, h.Clone())
@@ -284,7 +366,17 @@ func (s *InMemoryHuntStore) snapshotLocked() []*HuntRecord {
 		}
 		return out[i].HuntID < out[j].HuntID
 	})
-	return out
+	promos := make([]*CasePromotionPackage, 0, len(s.promotions))
+	for _, p := range s.promotions {
+		promos = append(promos, p.Clone())
+	}
+	sort.Slice(promos, func(i, j int) bool {
+		if promos[i].TenantRef != promos[j].TenantRef {
+			return promos[i].TenantRef < promos[j].TenantRef
+		}
+		return promos[i].PromotionID < promos[j].PromotionID
+	})
+	return out, promos
 }
 
 func (s *InMemoryHuntStore) validateDerivationGraphLocked(candidate *HuntRecord) error {
@@ -337,7 +429,8 @@ func (s *InMemoryHuntStore) Create(ctx context.Context, rec *HuntRecord) error {
 	}
 	s.hunts[k] = rec.Clone()
 	if s.onCommit != nil {
-		if err := s.onCommit(s.snapshotLocked()); err != nil {
+		hSnap, pSnap := s.snapshotLocked()
+		if err := s.onCommit(hSnap, pSnap); err != nil {
 			delete(s.hunts, k)
 			return fmt.Errorf("%w: persist create: %v", ErrHuntStoreInvalid, err)
 		}
@@ -421,12 +514,69 @@ func (s *InMemoryHuntStore) CompareAndSwap(ctx context.Context, expectedRevision
 	prev := cur.Clone()
 	s.hunts[k] = rec.Clone()
 	if s.onCommit != nil {
-		if err := s.onCommit(s.snapshotLocked()); err != nil {
+		hSnap, pSnap := s.snapshotLocked()
+		if err := s.onCommit(hSnap, pSnap); err != nil {
 			s.hunts[k] = prev
 			return fmt.Errorf("%w: persist cas: %v", ErrHuntStoreInvalid, err)
 		}
 	}
 	return nil
+}
+
+func (s *InMemoryHuntStore) SavePromotion(ctx context.Context, pkg *CasePromotionPackage) error {
+	if s == nil {
+		return ErrHuntStoreInvalid
+	}
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := validatePromotionPackage(pkg); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.promotions == nil {
+		s.promotions = make(map[promotionKey]*CasePromotionPackage)
+	}
+	parent, exists := s.hunts[huntKey{tenantRef: pkg.TenantRef, huntID: pkg.SourceHuntID}]
+	if !exists || parent.EnvironmentRef != pkg.EnvironmentRef {
+		return ErrHuntStoreNotFound
+	}
+	pk := promotionKey{tenantRef: pkg.TenantRef, promotionID: pkg.PromotionID}
+	if _, dup := s.promotions[pk]; dup {
+		return ErrHuntStoreExists
+	}
+	s.promotions[pk] = pkg.Clone()
+	if s.onCommit != nil {
+		hSnap, pSnap := s.snapshotLocked()
+		if err := s.onCommit(hSnap, pSnap); err != nil {
+			delete(s.promotions, pk)
+			return fmt.Errorf("%w: persist promotion: %v", ErrHuntStoreInvalid, err)
+		}
+	}
+	return nil
+}
+
+func (s *InMemoryHuntStore) GetPromotion(ctx context.Context, tenantRef, promotionID string) (*CasePromotionPackage, error) {
+	if s == nil {
+		return nil, ErrHuntStoreInvalid
+	}
+	if ctx == nil {
+		return nil, context.Canceled
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.promotions[promotionKey{tenantRef: tenantRef, promotionID: promotionID}]
+	if !ok {
+		return nil, ErrHuntStoreNotFound
+	}
+	return p.Clone(), nil
 }
 
 type FileHuntStore struct {
@@ -437,8 +587,9 @@ type FileHuntStore struct {
 }
 
 type huntSnapshot struct {
-	SchemaVersion int           `json:"schema_version"`
-	Hunts         []*HuntRecord `json:"hunts"`
+	SchemaVersion int                     `json:"schema_version"`
+	Hunts         []*HuntRecord           `json:"hunts"`
+	Promotions    []*CasePromotionPackage `json:"promotions,omitempty"`
 }
 
 func (s *FileHuntStore) snapshotLimit() int {
@@ -474,6 +625,7 @@ func (s *FileHuntStore) reloadLocked() error {
 		if errors.Is(err, os.ErrNotExist) {
 			s.InMemoryHuntStore.mu.Lock()
 			s.InMemoryHuntStore.hunts = make(map[huntKey]*HuntRecord)
+			s.InMemoryHuntStore.promotions = make(map[promotionKey]*CasePromotionPackage)
 			s.InMemoryHuntStore.mu.Unlock()
 			return nil
 		}
@@ -547,8 +699,24 @@ func (s *FileHuntStore) reloadLocked() error {
 			curID = parent.DerivedFromHuntID
 		}
 	}
+	loadedPromos := make(map[promotionKey]*CasePromotionPackage, len(snap.Promotions))
+	for _, p := range snap.Promotions {
+		if err := validatePromotionPackage(p); err != nil {
+			return fmt.Errorf("%w: invalid persisted promotion: %v", ErrHuntStoreInvalid, err)
+		}
+		parent, hasParent := loaded[huntKey{tenantRef: p.TenantRef, huntID: p.SourceHuntID}]
+		if !hasParent || parent.EnvironmentRef != p.EnvironmentRef {
+			return fmt.Errorf("%w: orphan persisted promotion %s references missing or mismatched hunt %s", ErrHuntStoreInvalid, p.PromotionID, p.SourceHuntID)
+		}
+		pk := promotionKey{tenantRef: p.TenantRef, promotionID: p.PromotionID}
+		if _, dup := loadedPromos[pk]; dup {
+			return fmt.Errorf("%w: duplicate persisted promotion %s", ErrHuntStoreInvalid, p.PromotionID)
+		}
+		loadedPromos[pk] = p.Clone()
+	}
 	s.InMemoryHuntStore.mu.Lock()
 	s.InMemoryHuntStore.hunts = loaded
+	s.InMemoryHuntStore.promotions = loadedPromos
 	s.InMemoryHuntStore.mu.Unlock()
 	return nil
 }
@@ -604,14 +772,28 @@ func (s *FileHuntStore) CompareAndSwap(ctx context.Context, expectedRevision uin
 	return s.withFileLock(ctx, func() error { return s.InMemoryHuntStore.CompareAndSwap(ctx, expectedRevision, rec) })
 }
 
-func (s *FileHuntStore) writeSnapshotAtomic(hunts []*HuntRecord) error {
+func (s *FileHuntStore) SavePromotion(ctx context.Context, pkg *CasePromotionPackage) error {
+	return s.withFileLock(ctx, func() error { return s.InMemoryHuntStore.SavePromotion(ctx, pkg) })
+}
+
+func (s *FileHuntStore) GetPromotion(ctx context.Context, tenantRef, promotionID string) (*CasePromotionPackage, error) {
+	var out *CasePromotionPackage
+	err := s.withFileLock(ctx, func() error {
+		var e error
+		out, e = s.InMemoryHuntStore.GetPromotion(ctx, tenantRef, promotionID)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileHuntStore) writeSnapshotAtomic(hunts []*HuntRecord, promotions []*CasePromotionPackage) error {
 	if info, err := os.Lstat(s.path); err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("hunt snapshot target is not regular file")
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	limit := s.snapshotLimit()
-	raw, err := json.MarshalIndent(huntSnapshot{SchemaVersion: 1, Hunts: hunts}, "", "  ")
+	raw, err := json.MarshalIndent(huntSnapshot{SchemaVersion: 1, Hunts: hunts, Promotions: promotions}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -660,15 +842,17 @@ func (s *FileHuntStore) writeSnapshotAtomic(hunts []*HuntRecord) error {
 // -------------------------------------------------------------------------
 
 type HuntService struct {
-	store       HuntStore
-	policy      eventsearch.Class2PolicyPort
-	resolver    ReferenceOwnerResolver
-	coordinator *eventsearch.SearchJobCoordinator
-	jobStore    eventsearch.SearchJobStore
-	execStore   eventsearch.QueryExecutionStore
-	queryAssets *savedqueryassets.SavedQueryAssetService
-	now         func() time.Time
-	seq         uint64
+	store        HuntStore
+	policy       eventsearch.Class2PolicyPort
+	resolver     ReferenceOwnerResolver
+	coordinator  *eventsearch.SearchJobCoordinator
+	jobStore     eventsearch.SearchJobStore
+	execStore    eventsearch.QueryExecutionStore
+	queryAssets  *savedqueryassets.SavedQueryAssetService
+	sourceAuth   SourceReadAuthorizer
+	promotionTTL time.Duration
+	now          func() time.Time
+	seq          uint64
 }
 
 func NewHuntService(
@@ -683,13 +867,14 @@ func NewHuntService(
 		store = NewInMemoryHuntStore()
 	}
 	return &HuntService{
-		store:       store,
-		policy:      policy,
-		resolver:    resolver,
-		coordinator: coordinator,
-		jobStore:    jobStore,
-		queryAssets: queryAssets,
-		now:         func() time.Time { return time.Now().UTC() },
+		store:        store,
+		policy:       policy,
+		resolver:     resolver,
+		coordinator:  coordinator,
+		jobStore:     jobStore,
+		queryAssets:  queryAssets,
+		promotionTTL: defaultPromotionTTL,
+		now:          func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -707,6 +892,34 @@ func (s *HuntService) WithExecutionStore(es eventsearch.QueryExecutionStore) *Hu
 		s.execStore = es
 	}
 	return s
+}
+
+// WithSourceAuthorizer wires the canonical live per-actor telemetry source authorizer (INV-C05).
+func (s *HuntService) WithSourceAuthorizer(auth SourceReadAuthorizer) *HuntService {
+	if s != nil && !isNilInterface(auth) {
+		s.sourceAuth = auth
+	}
+	return s
+}
+
+// WithPromotionTTL configures the expiry window for durably persisted CasePromotionPackages (INV-C03).
+func (s *HuntService) WithPromotionTTL(ttl time.Duration) *HuntService {
+	if s != nil && ttl > 0 {
+		s.promotionTTL = ttl
+	}
+	return s
+}
+
+// GetPromotion retrieves a durably persisted CasePromotionPackage for canonical verification (INV-C03).
+func (s *HuntService) GetPromotion(ctx context.Context, tenantRef, promotionID string) (*CasePromotionPackage, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil {
+		return nil, ErrHuntStoreInvalid
+	}
+	ps, ok := s.store.(HuntPromotionStore)
+	if !ok {
+		return nil, ErrHuntStoreNotFound
+	}
+	return ps.GetPromotion(ctx, tenantRef, promotionID)
 }
 
 func (s *HuntService) nextID(prefix string) string {
@@ -921,11 +1134,15 @@ func (s *HuntService) TransitionState(ctx context.Context, caller CallerContext,
 		for _, ref := range cur.References {
 			effState := ref.State
 			if !isNilInterface(s.resolver) {
+				callerCopy := caller
 				resolved, rErr := s.resolver.ResolveReference(ctx, ReferenceResolutionRequest{
 					TenantRef:      req.TenantRef,
 					EnvironmentRef: req.EnvironmentRef,
 					Kind:           ref.Kind,
 					ID:             ref.ID,
+					Version:        ref.Version,
+					CorrelationID:  corr,
+					Caller:         &callerCopy,
 				})
 				if rErr != nil {
 					return nil, ErrorOwnerResolutionFailed
@@ -1065,12 +1282,15 @@ func (s *HuntService) LinkReference(ctx context.Context, caller CallerContext, t
 	if _, ok := canonicalOwner(ref.Kind); !ok || !validScopeRef(ref.ID) || isWildcardScope(ref.ID) {
 		return nil, ErrorInvalidReference
 	}
+	callerCopy := caller
 	resolved, rErr := s.resolver.ResolveReference(ctx, ReferenceResolutionRequest{
 		Kind:           ref.Kind,
 		ID:             ref.ID,
+		Version:        ref.Version,
 		TenantRef:      tenantRef,
 		EnvironmentRef: envRef,
 		CorrelationID:  corr,
+		Caller:         &callerCopy,
 	})
 	if rErr != nil {
 		return nil, ErrorOwnerResolutionFailed
@@ -1080,6 +1300,9 @@ func (s *HuntService) LinkReference(ctx context.Context, caller CallerContext, t
 	}
 	if resolved.TenantRef != tenantRef {
 		return nil, ErrorCrossTenantReference
+	}
+	if ref.Version != "" && resolved.Version != "" && resolved.Version != ref.Version {
+		return nil, ErrorInvalidReference
 	}
 	if ref.Kind == ReferenceSearchJob {
 		if strings.TrimSpace(resolved.EnvironmentRef) == "" {
@@ -1123,7 +1346,11 @@ func (s *HuntService) LinkReference(ctx context.Context, caller CallerContext, t
 	}
 	replaced := false
 	for i := range next.References {
-		if next.References[i].Kind == attached.Kind && next.References[i].ID == attached.ID {
+		sameKey := next.References[i].Kind == attached.Kind && next.References[i].ID == attached.ID
+		if sameKey && attached.Kind == ReferenceQuery && next.References[i].Version != "" && attached.Version != "" {
+			sameKey = next.References[i].Version == attached.Version
+		}
+		if sameKey {
 			next.References[i] = attached
 			replaced = true
 			break
@@ -1209,6 +1436,7 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 			TenantRef:         req.TenantRef,
 			EnvironmentRef:    req.EnvironmentRef,
 			AssetID:           req.SavedAssetID,
+			QueryVersion:      req.QueryVersion,
 			TimeStart:         cur.TimeStart,
 			TimeEnd:           cur.TimeEnd,
 			AuthorizedSources: req.AuthorizedSources,
@@ -1251,6 +1479,7 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 			RequireQueryText:       true,
 			CorrelationID:          corr,
 			QueryVersion:           queryVer,
+			QueryRef:               queryRef,
 		}, audit)
 		if cErr != nil {
 			return nil, eventsearch.SearchJob{}, ErrorOwnerResolutionFailed
@@ -1271,9 +1500,19 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 	case eventsearch.JobCompleted:
 		jobRefState = ReferenceAvailable
 		if !isNilInterface(s.execStore) && validScopeRef(doneJob.RunID) {
-			if execRec, gErr := s.execStore.GetExecution(ctx, req.TenantRef, doneJob.RunID); gErr == nil {
+			execRec, gErr := s.execStore.GetExecution(ctx, req.TenantRef, doneJob.RunID)
+			if gErr != nil {
+				jobRefState = ReferenceStale
+			} else if !execRec.ExpiresAt.IsZero() && !s.now().UTC().Before(execRec.ExpiresAt.UTC()) {
+				jobRefState = ReferenceStale
+			} else {
 				for _, fr := range execRec.SourceFreshness {
-					if fr.Stale || !fr.Available {
+					if fr.Stale || !fr.Available ||
+						fr.Status == eventsearch.FreshnessStale ||
+						fr.Status == eventsearch.FreshnessUnknown ||
+						fr.Status == eventsearch.FreshnessUnavailable ||
+						fr.Status == eventsearch.FreshnessReadFailed ||
+						fr.Status == eventsearch.FreshnessUnauthorized {
 						jobRefState = ReferenceStale
 						break
 					}
@@ -1290,7 +1529,11 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 	next := cur.Clone()
 	upsertRef := func(r Reference) {
 		for i := range next.References {
-			if next.References[i].Kind == r.Kind && next.References[i].ID == r.ID {
+			sameKey := next.References[i].Kind == r.Kind && next.References[i].ID == r.ID
+			if sameKey && r.Kind == ReferenceQuery && next.References[i].Version != "" && r.Version != "" {
+				sameKey = next.References[i].Version == r.Version
+			}
+			if sameKey {
 				next.References[i] = r
 				return
 			}
@@ -1321,10 +1564,18 @@ func (s *HuntService) LaunchSearch(ctx context.Context, caller CallerContext, re
 	return next.Clone(), doneJob, ErrorNone
 }
 
-// ReferenceSelector disambiguates a Hunt reference by exact (Kind, ID) pair (P1-7).
+// ReferenceSelector disambiguates a Hunt reference by exact (Kind, ID, optional Version) tuple (P1-7 / INV-C01).
 type ReferenceSelector struct {
-	Kind ReferenceKind
-	ID   string
+	Kind    ReferenceKind
+	ID      string
+	Version string
+}
+
+// PromotedEventSelector explicitly disambiguates a promoted telemetry event by composite
+// (SourceRef, EventRef) identity (INV-C05).
+type PromotedEventSelector struct {
+	SourceRef string
+	EventRef  string
 }
 
 // PrepareCasePromotionRequest selects an explicit subset of Hunt references and matched events
@@ -1336,6 +1587,7 @@ type PrepareCasePromotionRequest struct {
 	SelectedRefIDs    []string
 	SelectedRefs      []ReferenceSelector
 	SelectedEventRefs []string
+	SelectedEvents    []PromotedEventSelector
 	AuthorizedSources []string
 	Summary           string
 	CorrelationID     string
@@ -1360,29 +1612,36 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 		return nil, ErrorInvalidPromotionSelect
 	}
 	type refPairKey struct {
-		kind ReferenceKind
-		id   string
+		kind    ReferenceKind
+		id      string
+		version string
 	}
 	refsByPair := make(map[refPairKey]Reference, len(cur.References))
+	refsByKindID := make(map[refPairKey][]Reference, len(cur.References))
 	refsByID := make(map[string][]Reference, len(cur.References))
 	for _, r := range cur.References {
-		refsByPair[refPairKey{kind: r.Kind, id: r.ID}] = r
+		refsByPair[refPairKey{kind: r.Kind, id: r.ID, version: r.Version}] = r
+		refsByKindID[refPairKey{kind: r.Kind, id: r.ID}] = append(refsByKindID[refPairKey{kind: r.Kind, id: r.ID}], r)
 		refsByID[r.ID] = append(refsByID[r.ID], r)
 	}
 	selectedRefs := make([]Reference, 0, len(req.SelectedRefs)+len(req.SelectedRefIDs))
 	selectedJobIDs := make([]string, 0)
 	seenPairs := make(map[refPairKey]bool)
+	callerCopy := caller
 	addCandidate := func(ref Reference) ErrorCode {
-		pk := refPairKey{kind: ref.Kind, id: ref.ID}
+		pk := refPairKey{kind: ref.Kind, id: ref.ID, version: ref.Version}
 		if seenPairs[pk] {
 			return ErrorNone
 		}
-		// Live server-side re-authorization via ReferenceOwnerResolver at promotion time (P1-7).
+		// Live server-side re-authorization via ReferenceOwnerResolver at promotion time (P1-7 / INV-C01 / INV-C02).
 		resolved, rErr := s.resolver.ResolveReference(ctx, ReferenceResolutionRequest{
 			TenantRef:      req.TenantRef,
 			EnvironmentRef: req.EnvironmentRef,
 			Kind:           ref.Kind,
 			ID:             ref.ID,
+			Version:        ref.Version,
+			CorrelationID:  corr,
+			Caller:         &callerCopy,
 		})
 		if rErr != nil {
 			return ErrorOwnerResolutionFailed
@@ -1391,8 +1650,22 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 			(resolved.EnvironmentRef != "" && resolved.EnvironmentRef != req.EnvironmentRef) {
 			return ErrorReferenceAccessDenied
 		}
+		if ref.Version != "" && resolved.Version != "" && resolved.Version != ref.Version {
+			return ErrorReferenceAccessDenied
+		}
+		liveRef := ref
+		liveRef.State = resolved.State
+		if resolved.QueryRef != "" {
+			liveRef.QueryRef = resolved.QueryRef
+		}
+		if resolved.Version != "" {
+			liveRef.Version = resolved.Version
+		}
+		if resolved.ProvenanceRef != "" {
+			liveRef.ProvenanceRef = resolved.ProvenanceRef
+		}
 		seenPairs[pk] = true
-		selectedRefs = append(selectedRefs, ref)
+		selectedRefs = append(selectedRefs, liveRef)
 		if ref.Kind == ReferenceSearchJob {
 			selectedJobIDs = append(selectedJobIDs, ref.ID)
 		}
@@ -1400,7 +1673,16 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 	}
 	if len(req.SelectedRefs) > 0 {
 		for _, sel := range req.SelectedRefs {
-			ref, ok := refsByPair[refPairKey{kind: sel.Kind, id: sel.ID}]
+			var ref Reference
+			var ok bool
+			if sel.Version != "" {
+				ref, ok = refsByPair[refPairKey{kind: sel.Kind, id: sel.ID, version: sel.Version}]
+			} else {
+				matches := refsByKindID[refPairKey{kind: sel.Kind, id: sel.ID}]
+				if len(matches) == 1 {
+					ref, ok = matches[0], true
+				}
+			}
 			if !ok {
 				return nil, ErrorInvalidPromotionSelect
 			}
@@ -1412,7 +1694,7 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 		for _, id := range req.SelectedRefIDs {
 			matches := refsByID[id]
 			if len(matches) != 1 {
-				// 0 matches = unattached; >1 matches = ambiguous Kind collision requiring SelectedRefs (P1-7).
+				// 0 matches = unattached; >1 matches = ambiguous Kind/version collision requiring SelectedRefs (P1-7).
 				return nil, ErrorInvalidPromotionSelect
 			}
 			if code := addCandidate(matches[0]); code != ErrorNone {
@@ -1420,18 +1702,40 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 			}
 		}
 	}
+	hasEventSelection := len(req.SelectedEventRefs) > 0 || len(req.SelectedEvents) > 0
 	// Promoting SearchJobs or matched events requires explicit SearchJob + Telemetry read permissions
-	// and live AuthorizedSources verification (P1-7).
-	if len(selectedJobIDs) > 0 || len(req.SelectedEventRefs) > 0 {
+	// and live per-actor source authorization (P1-7 / INV-C05).
+	if len(selectedJobIDs) > 0 || hasEventSelection {
 		if !caller.hasPerm(PermissionSearchJobRead) || !caller.hasPerm(eventsearch.PermissionTelemetryRead) {
 			return nil, ErrorHuntPermissionDenied
 		}
 	}
-	// If selected event refs are included, verify every event belongs to a completed/partial selected SearchJob
-	// under an explicitly authorized source with zero duplicate event refs, preserving verified source/job provenance.
+	// Verify every promoted SearchJob against live canonical source authorization when wired (INV-C05).
+	if len(selectedJobIDs) > 0 && !isNilInterface(s.jobStore) && !isNilInterface(s.sourceAuth) {
+		for _, jid := range selectedJobIDs {
+			job, jErr := s.jobStore.Get(ctx, req.TenantRef, jid)
+			if jErr != nil || job.Provenance.TenantRef != req.TenantRef || job.Provenance.EnvironmentRef != req.EnvironmentRef {
+				return nil, ErrorReferenceAccessDenied
+			}
+			if len(job.Provenance.Sources) == 0 {
+				return nil, ErrorReferenceAccessDenied
+			}
+			for _, src := range job.Provenance.Sources {
+				if !s.sourceAuth.AuthorizeSource(ctx, caller.PrincipalID, req.TenantRef, req.EnvironmentRef, src) {
+					return nil, ErrorReferenceAccessDenied
+				}
+			}
+		}
+	}
+	// If selected events are included, verify every event belongs to a completed/partial selected SearchJob
+	// under an explicitly authorized source with composite (SourceRef, EventRef) disambiguation (INV-C05).
 	var selectedEvents []PromotedEventRef
-	if len(req.SelectedEventRefs) > 0 {
-		if isNilInterface(s.jobStore) || len(selectedJobIDs) == 0 || len(req.AuthorizedSources) == 0 {
+	var normalizedEventRefs []string
+	if hasEventSelection {
+		if isNilInterface(s.jobStore) || len(selectedJobIDs) == 0 {
+			return nil, ErrorInvalidPromotionSelect
+		}
+		if isNilInterface(s.sourceAuth) && len(req.AuthorizedSources) == 0 {
 			return nil, ErrorInvalidPromotionSelect
 		}
 		authSources := make(map[string]bool, len(req.AuthorizedSources))
@@ -1441,7 +1745,27 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 			}
 			authSources[src] = true
 		}
-		validEvents := make(map[string]PromotedEventRef)
+		isSourceAuthorized := func(src string) bool {
+			if !validScopeRef(src) || isWildcardScope(src) {
+				return false
+			}
+			if !isNilInterface(s.sourceAuth) {
+				if !s.sourceAuth.AuthorizeSource(ctx, caller.PrincipalID, req.TenantRef, req.EnvironmentRef, src) {
+					return false
+				}
+				if len(authSources) > 0 && !authSources[src] {
+					return false
+				}
+				return true
+			}
+			return authSources[src]
+		}
+		type compositeEvKey struct {
+			source   string
+			eventRef string
+		}
+		validByComposite := make(map[compositeEvKey]PromotedEventRef)
+		validByBare := make(map[string][]PromotedEventRef)
 		for _, jid := range selectedJobIDs {
 			job, jErr := s.jobStore.Get(ctx, req.TenantRef, jid)
 			if jErr != nil || job.Provenance.EnvironmentRef != req.EnvironmentRef ||
@@ -1449,35 +1773,94 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 				return nil, ErrorInvalidPromotionSelect
 			}
 			for _, rr := range job.ResultRefs {
-				if authSources[rr.Source] {
-					if _, exists := validEvents[rr.Ref]; !exists {
-						validEvents[rr.Ref] = PromotedEventRef{
-							EventRef:     rr.Ref,
-							SourceRef:    rr.Source,
-							JobID:        job.ID,
-							RunID:        job.RunID,
-							QueryVersion: job.Provenance.QueryVersion,
-						}
+				if !isSourceAuthorized(rr.Source) {
+					continue
+				}
+				ck := compositeEvKey{source: rr.Source, eventRef: rr.Ref}
+				if _, exists := validByComposite[ck]; !exists {
+					meta := PromotedEventRef{
+						EventRef:     rr.Ref,
+						SourceRef:    rr.Source,
+						JobID:        job.ID,
+						RunID:        job.RunID,
+						QueryVersion: job.Provenance.QueryVersion,
 					}
+					validByComposite[ck] = meta
+					validByBare[rr.Ref] = append(validByBare[rr.Ref], meta)
 				}
 			}
 		}
-		seenEv := make(map[string]bool, len(req.SelectedEventRefs))
-		selectedEvents = make([]PromotedEventRef, 0, len(req.SelectedEventRefs))
-		for _, evRef := range req.SelectedEventRefs {
-			evMeta, ok := validEvents[evRef]
-			if !validScopeRef(evRef) || isWildcardScope(evRef) || seenEv[evRef] || !ok {
-				return nil, ErrorInvalidPromotionSelect
+		seenComp := make(map[compositeEvKey]bool, len(req.SelectedEvents)+len(req.SelectedEventRefs))
+		selectedEvents = make([]PromotedEventRef, 0, len(req.SelectedEvents)+len(req.SelectedEventRefs))
+		normalizedEventRefs = make([]string, 0, len(req.SelectedEvents)+len(req.SelectedEventRefs))
+		appendEvent := func(meta PromotedEventRef) ErrorCode {
+			ck := compositeEvKey{source: meta.SourceRef, eventRef: meta.EventRef}
+			if seenComp[ck] {
+				return ErrorInvalidPromotionSelect
 			}
-			seenEv[evRef] = true
-			selectedEvents = append(selectedEvents, evMeta)
+			seenComp[ck] = true
+			selectedEvents = append(selectedEvents, meta)
+			normalizedEventRefs = append(normalizedEventRefs, meta.EventRef)
+			return ErrorNone
+		}
+		if len(req.SelectedEvents) > 0 {
+			for _, sel := range req.SelectedEvents {
+				if !validScopeRef(sel.SourceRef) || isWildcardScope(sel.SourceRef) ||
+					!validScopeRef(sel.EventRef) || isWildcardScope(sel.EventRef) {
+					return nil, ErrorInvalidPromotionSelect
+				}
+				meta, ok := validByComposite[compositeEvKey{source: sel.SourceRef, eventRef: sel.EventRef}]
+				if !ok {
+					return nil, ErrorInvalidPromotionSelect
+				}
+				if code := appendEvent(meta); code != ErrorNone {
+					return nil, code
+				}
+			}
+		} else {
+			for _, rawRef := range req.SelectedEventRefs {
+				trimmed := strings.TrimSpace(rawRef)
+				if trimmed == "" || isWildcardScope(trimmed) {
+					return nil, ErrorInvalidPromotionSelect
+				}
+				if srcPart, evPart, hasAt := strings.Cut(strings.TrimPrefix(trimmed, "event:"), "@"); hasAt {
+					if !validScopeRef(srcPart) || !validScopeRef(evPart) {
+						return nil, ErrorInvalidPromotionSelect
+					}
+					meta, ok := validByComposite[compositeEvKey{source: srcPart, eventRef: evPart}]
+					if !ok {
+						return nil, ErrorInvalidPromotionSelect
+					}
+					if code := appendEvent(meta); code != ErrorNone {
+						return nil, code
+					}
+					continue
+				}
+				if !validScopeRef(trimmed) {
+					return nil, ErrorInvalidPromotionSelect
+				}
+				matches := validByBare[trimmed]
+				// Fail closed on 0 matches or >1 colliding sources for a bare eventRef (INV-C05).
+				if len(matches) != 1 {
+					return nil, ErrorInvalidPromotionSelect
+				}
+				if code := appendEvent(matches[0]); code != ErrorNone {
+					return nil, code
+				}
+			}
 		}
 	}
-	return &CasePromotionPackage{
+	now := s.now().UTC()
+	ttl := s.promotionTTL
+	if ttl <= 0 {
+		ttl = defaultPromotionTTL
+	}
+	pkg := &CasePromotionPackage{
 		PromotionID:          s.nextID("promo-inv005"),
 		TenantRef:            cur.TenantRef,
 		EnvironmentRef:       cur.EnvironmentRef,
 		SourceHuntID:         cur.HuntID,
+		SourceHuntRevision:   cur.Revision,
 		SourceHuntState:      cur.State,
 		Question:             cur.Question,
 		Scope:                cur.Scope,
@@ -1485,17 +1868,25 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 		HuntOwnerRef:         cur.OwnerRef,
 		ContributorRefs:      append([]string(nil), cur.ContributorRefs...),
 		SelectedReferences:   selectedRefs,
-		SelectedEventRefs:    append([]string(nil), req.SelectedEventRefs...),
+		SelectedEventRefs:    normalizedEventRefs,
 		SelectedEvents:       selectedEvents,
 		Summary:              strings.TrimSpace(req.Summary),
 		Limitations:          append([]string(nil), cur.Limitations...),
 		ReturnContext:        "/investigate/hunts/" + cur.HuntID,
 		InitiatedBy:          caller.PrincipalID,
 		CorrelationID:        corr,
-		PreparedAt:           s.now().UTC(),
+		PreparedAt:           now,
+		ExpiresAt:            now.Add(ttl),
 		HuntMutatedIntoCase:  false,
 		AutoConfirmedFinding: false,
-	}, ErrorNone
+	}
+	pkg.PayloadDigest = ComputeCasePromotionDigest(pkg)
+	if ps, ok := s.store.(HuntPromotionStore); ok {
+		if err := ps.SavePromotion(ctx, pkg); err != nil {
+			return nil, ErrorOwnerResolutionFailed
+		}
+	}
+	return pkg.Clone(), ErrorNone
 }
 
 // ReuseFromArchive creates a brand-new draft Hunt derived from an archived Hunt while keeping
@@ -1599,6 +1990,7 @@ func (s *HuntService) ProjectAuthoritative(ctx context.Context, caller CallerCon
 	if code != ErrorNone {
 		return Result{AuditRequired: true, ErrorCode: code}
 	}
+	callerCopy := caller
 	return ProjectAuthorized(ctx, Input{
 		TenantRef:              h.TenantRef,
 		AuthorizedTenants:      caller.AuthorizedTenants,
@@ -1612,6 +2004,7 @@ func (s *HuntService) ProjectAuthoritative(ctx context.Context, caller CallerCon
 		ContributorRefs:        h.ContributorRefs,
 		References:             h.References,
 		CorrelationID:          corr,
+		Caller:                 &callerCopy,
 	}, s.resolver)
 }
 

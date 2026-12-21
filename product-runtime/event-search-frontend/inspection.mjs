@@ -45,8 +45,11 @@ function payload(input) {
     if (Object.hasOwn(input, "text")) fail("denied-payload-present");
     return { access: "denied" };
   }
-  if (!text(input.text, 65536)) fail("invalid-payload-text");
-  return { access: "allowed", text: input.text };
+  const masked = input.masked === true;
+  if (input.masked !== undefined && typeof input.masked !== "boolean") fail("invalid-payload");
+  const rawText = input.text === undefined && masked ? "" : input.text;
+  if (!text(rawText, 65536)) fail("invalid-payload-text");
+  return masked ? { access: "allowed", text: rawText, masked: true } : { access: "allowed", text: rawText };
 }
 
 // Only the host's already-authorized projection can be displayed. Nothing in
@@ -58,6 +61,9 @@ export function normalizeInspection(input, request) {
     if (!ref(input[key]) || input[key] !== request[key]) fail("inspection-scope-mismatch");
   }
   if (!STATES.has(input.state)) fail("invalid-event-state");
+  if (input.occurredAt !== undefined && exactInstant(input.occurredAt) === null) fail("invalid-timestamp");
+  if (input.ingestedAt !== undefined && exactInstant(input.ingestedAt) === null) fail("invalid-timestamp");
+  if (input.freshnessStatus !== undefined && !text(input.freshnessStatus, 64)) fail("invalid-freshness-status");
   if (!record(input.source) || !ref(input.source.sourceRef) ||
       !text(input.source.dataSourceRef ?? "", 256) || !record(input.parser)) fail("invalid-provenance");
   for (const key of ["parserRef", "version", "status"]) {
@@ -85,13 +91,17 @@ export function normalizeInspection(input, request) {
       values: fields(enrichment.values ?? {}),
     };
   });
-  if (!Array.isArray(input.missingFields) || input.missingFields.length > MAX_FIELDS ||
-      !input.missingFields.every((x) => typeof x === "string" && FIELD.test(x))) {
+  const missingFields = input.missingFields ?? [];
+  if (!Array.isArray(missingFields) || missingFields.length > MAX_FIELDS ||
+      !missingFields.every((x) => typeof x === "string" && FIELD.test(x))) {
     fail("invalid-missing-fields");
   }
   return immutable({
     kind: "inspected", tenantRef: request.tenantRef,
     environmentRef: request.environmentRef, eventRef: request.eventRef,
+    ...(input.occurredAt !== undefined ? { occurredAt: input.occurredAt } : {}),
+    ...(input.ingestedAt !== undefined ? { ingestedAt: input.ingestedAt } : {}),
+    ...(input.freshnessStatus !== undefined ? { freshnessStatus: input.freshnessStatus } : {}),
     correlationId: request.correlationId, state: input.state,
     source: { sourceRef: input.source.sourceRef, dataSourceRef: input.source.dataSourceRef ?? "" },
     parser: { parserRef: input.parser.parserRef ?? "", version: input.parser.version ?? "",
@@ -99,7 +109,7 @@ export function normalizeInspection(input, request) {
     sourceFields: fields(input.sourceFields ?? {}),
     normalizedFields: fields(input.normalizedFields ?? {}),
     rawDerivedSensitive: raw.access === "allowed" ? fields(input.rawDerivedSensitive ?? {}) : fields({}),
-    missingFields: [...input.missingFields], enrichments: normalized, raw, rendered,
+    missingFields: [...missingFields], enrichments: normalized, raw, rendered,
   });
 }
 
@@ -152,6 +162,9 @@ export function normalizePivotDraft(input, request, inspected) {
   if (!record(input.returnContext) || input.returnContext.origin !== "event-search" ||
       ["tenantRef", "environmentRef", "eventRef", "correlationId"].some(
         key => input.returnContext[key] !== request[key])) fail("invalid-pivot-return");
+  if (input.returnContext.sourceRef !== undefined && input.returnContext.sourceRef !== inspected.source.sourceRef) {
+    fail("invalid-pivot-return");
+  }
   if (input.sourceRef !== inspected.source.sourceRef ||
       input.dataSourceRef !== inspected.source.dataSourceRef) fail("invalid-pivot-source");
   const origins = pivotOrigins(inspected, request.field, request.value);
@@ -167,6 +180,7 @@ export function normalizePivotDraft(input, request, inspected) {
     returnContext: {
       tenantRef: input.returnContext.tenantRef,
       environmentRef: input.returnContext.environmentRef,
+      sourceRef: input.returnContext.sourceRef ?? inspected.source.sourceRef,
       eventRef: input.returnContext.eventRef,
       correlationId: input.returnContext.correlationId,
       origin: "event-search",
@@ -221,22 +235,40 @@ export function createEventInspectionJourney({ searchController, transport, onVi
       now.job?.timeEnd === start.job.timeEnd &&
       now.job?.queryVersion === start.job.queryVersion &&
       sameSources(now.job?.sources, start.job.sources) &&
-      !["permission-denied", "loading", "error", "offline"].includes(now.shellState?.kind) &&
+      !["permission-denied", "loading", "error", "offline", "expired"].includes(now.shellState?.kind) &&
       now.resultWindow?.rows.some((row) => row.ref === start.row.ref &&
         row.source === start.row.source && row.eventTime === start.row.eventTime &&
         JSON.stringify(row.summary) === JSON.stringify(start.row.summary));
   }
 
-  async function open(searchState, eventRef) {
+  async function open(searchState, selection) {
     const scope = normalizeDeepLinkState(searchState);
     const snapshot = searchController.getView();
-    const row = snapshot.resultWindow?.rows.find((item) => item.ref === eventRef);
+    let eventRef;
+    let sourceHint;
+    if (record(selection)) {
+      eventRef = selection.eventRef ?? selection.ref;
+      sourceHint = selection.source ?? selection.sourceHint;
+    } else {
+      eventRef = selection;
+    }
+    const rows = snapshot.resultWindow?.rows ?? [];
+    let row;
+    if (sourceHint !== undefined) {
+      row = rows.find((item) => item.ref === eventRef && item.source === sourceHint);
+    } else {
+      const matches = rows.filter((item) => item.ref === eventRef);
+      if (matches.length > 1) {
+        fail("ambiguous-event-ref");
+      }
+      row = matches[0];
+    }
     if (!row || !snapshot.job || !ref(eventRef) || !ref(snapshot.job.jobId) ||
         !ref(snapshot.job.runId) || !ref(snapshot.job.correlationId) ||
         snapshot.job.tenantRef !== scope.tenantId ||
         snapshot.job.environmentRef !== scope.environmentId ||
         !matchesSearchScope(scope, snapshot.job) ||
-        ["permission-denied", "loading", "error", "offline"].includes(snapshot.shellState?.kind)) fail("not-authorized-result");
+        ["permission-denied", "loading", "error", "offline", "expired"].includes(snapshot.shellState?.kind)) fail("not-authorized-result");
     abort?.abort();
     const generation = ++sequence;
     const control = new AbortController();
@@ -295,13 +327,34 @@ export function createEventInspectionJourney({ searchController, transport, onVi
       }
       const draft = normalizePivotDraft(response, request, prior.inspection);
       return publish({ kind: "inspected", inspection: prior.inspection, pivotDraft: draft });
-    } catch {
+    } catch (error) {
       if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
       if (!validSearch(origin.start)) {
         openedFrom = undefined;
         return publish({ kind: "unavailable" });
       }
-      return publish({ kind: "inspected", inspection: prior.inspection, pivotStatus: "unavailable" });
+      // INV-S07: NEVER blindly republish cached prior.inspection after a pivot denial/error!
+      // Explicit auth revocation drops cached inspection immediately; ambiguous 404/transport/
+      // refusal MUST perform a live server re-authorization via transport.inspect before any
+      // inspected data may remain visible.
+      if (error?.code === "revoked" || error?.code === "inspection-denied") {
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
+      try {
+        const reauth = await transport.inspect(origin.request, { signal: control.signal });
+        if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+        if (!validSearch(origin.start) || (record(reauth) && reauth.kind === "permission-denied")) {
+          openedFrom = undefined;
+          return publish({ kind: "unavailable" });
+        }
+        const freshInspection = normalizeInspection(reauth, origin.request);
+        return publish({ kind: "inspected", inspection: freshInspection, pivotStatus: "unavailable" });
+      } catch {
+        if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
     } finally {
       if (generation === sequence) abort = undefined;
     }
@@ -344,7 +397,10 @@ export function createEventInspectionJourney({ searchController, transport, onVi
     // draft and all cached Inspector data. Never restore after Search revocation
     // or after another navigation supersedes this request.
     const generation = sequence + 1;
-    const response = await open(origin.searchState, origin.request.eventRef);
+    const response = await open(origin.searchState, {
+      eventRef: origin.request.eventRef,
+      source: origin.request.sourceHint,
+    });
     if (response.kind === "unavailable" && view === response &&
         sequence === generation && validSearch(origin.start)) {
       // HTTP 404 deliberately conceals which owner rejected the request:

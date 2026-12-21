@@ -247,47 +247,47 @@ func TestValidateBackendResultRejectsMalformedEvidence(t *testing.T) {
 		result BackendResult
 	}{
 		{
-			name: "tenant mismatch",
+			name:   "tenant mismatch",
 			result: BackendResult{TenantRef: "tenant-b", CompletedSources: []string{"source-a"}},
 		},
 		{
-			name: "unknown completed source",
+			name:   "unknown completed source",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-x"}},
 		},
 		{
-			name: "duplicate completed source",
+			name:   "duplicate completed source",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a", "source-a"}},
 		},
 		{
-			name: "unknown failed source",
+			name:   "unknown failed source",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a"}, FailedSources: []SourceFailure{{Source: "source-x", Code: "x"}}},
 		},
 		{
-			name: "source both completed and failed",
+			name:   "source both completed and failed",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a"}, FailedSources: []SourceFailure{{Source: "source-a", Code: "x"}}},
 		},
 		{
-			name: "duplicate failed source",
+			name:   "duplicate failed source",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a"}, FailedSources: []SourceFailure{{Source: "source-b", Code: "x"}, {Source: "source-b", Code: "y"}}},
 		},
 		{
-			name: "invalid failure code",
+			name:   "invalid failure code",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a"}, FailedSources: []SourceFailure{{Source: "source-b", Code: "bad code"}}},
 		},
 		{
-			name: "unaccounted source",
+			name:   "unaccounted source",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a"}},
 		},
 		{
-			name: "result belongs to failed source",
+			name:   "result belongs to failed source",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a"}, FailedSources: []SourceFailure{{Source: "source-b", Code: "timeout"}}, ResultRefs: []ResultReference{{Source: "source-b", Ref: "r1"}}},
 		},
 		{
-			name: "invalid result reference",
+			name:   "invalid result reference",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a", "source-b"}, ResultRefs: []ResultReference{{Source: "source-a", Ref: "bad ref"}}},
 		},
 		{
-			name: "duplicate result reference",
+			name:   "duplicate result reference",
 			result: BackendResult{TenantRef: "tenant-a", CompletedSources: []string{"source-a", "source-b"}, ResultRefs: []ResultReference{{Source: "source-a", Ref: "r1"}, {Source: "source-a", Ref: "r1"}}},
 		},
 	}
@@ -421,7 +421,7 @@ func validSearchJobForBackendTest() SearchJob {
 		Provenance: JobProvenance{
 			TenantRef: "tenant-a", EnvironmentRef: "env-prod",
 			TimeStart: start, TimeEnd: start.Add(time.Hour),
-			Sources: []string{"source-a", "source-b"},
+			Sources:       []string{"source-a", "source-b"},
 			CorrelationID: "corr-valid", QueryVersion: "query-v1",
 		},
 	}

@@ -285,13 +285,15 @@ func TestRuntimeSecurityAdaptersAreExplicitForKnownRuntimes(t *testing.T) {
 		t.Fatal("missing explicit Event Search frontend runtime security adapter")
 	}
 	if frontend.RuntimeKind != "node" || frontend.RuntimeRoot != eventSearchFrontendSecurityRuntimeRoot ||
-		len(frontend.TestFiles) != 7 || len(frontend.CoverageIncludes) != 6 ||
+		len(frontend.TestFiles) != 8 || len(frontend.CoverageIncludes) != 7 ||
 		frontend.AuthorizationTestRegex == "" || frontend.TenantTestRegex == "" ||
 		!containsString(frontend.TestFiles, "e2e.test.mjs") ||
 		!containsString(frontend.TestFiles, "inspection.test.mjs") ||
 		!containsString(frontend.TestFiles, "inspection-http.test.mjs") ||
+		!containsString(frontend.TestFiles, "lot5-remediation.test.mjs") ||
 		!containsString(frontend.CoverageIncludes, "inspection.mjs") ||
-		!containsString(frontend.CoverageIncludes, "inspection-http.mjs") {
+		!containsString(frontend.CoverageIncludes, "inspection-http.mjs") ||
+		!containsString(frontend.CoverageIncludes, "search-http.mjs") {
 		t.Fatalf("incomplete frontend runtime security adapter: %#v", frontend)
 	}
 	if len(adapters) != 14 {

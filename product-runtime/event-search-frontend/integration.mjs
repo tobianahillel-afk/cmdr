@@ -89,6 +89,15 @@ export function normalizeTransportOutcome(input, request, options = {}) {
     "jobId",
     "runId",
     "state",
+    "functionalState",
+    "expired",
+    "incomplete",
+    "missingResultCount",
+    "readFailures",
+    "totalMatches",
+    "offset",
+    "limit",
+    "hasMore",
     "tenantRef",
     "environmentRef",
     "timeStart",
@@ -107,10 +116,46 @@ export function normalizeTransportOutcome(input, request, options = {}) {
   ]);
   rejectUnknown(input, allowed);
 
+  const expired = input.expired === true || input.functionalState === "expired";
+  if (input.expired !== undefined && typeof input.expired !== "boolean") {
+    throw invalid("invalid-expired", "expired must be a boolean");
+  }
+  const incomplete = !expired && (input.incomplete === true || input.functionalState === "partial");
+  if (input.incomplete !== undefined && typeof input.incomplete !== "boolean") {
+    throw invalid("invalid-incomplete", "incomplete must be a boolean");
+  }
+  const missingResultCount = input.missingResultCount === undefined ? 0 : boundedInteger("missing result count", input.missingResultCount, 0, 100000);
+  const readFailures = Array.isArray(input.readFailures)
+    ? Object.freeze(input.readFailures.map((rf) => {
+      if (!isPlainObject(rf)) throw invalid("invalid-read-failure", "read failure must be a plain object");
+      rejectUnknown(rf, new Set(["source", "eventRef", "kind", "code"]));
+      return freezeDeep({
+        source: opaqueRef("read failure source", rf.source),
+        ...(rf.eventRef === undefined ? {} : { eventRef: opaqueRef("read failure eventRef", rf.eventRef) }),
+        kind: opaqueRef("read failure kind", rf.kind),
+        code: opaqueRef("read failure code", rf.code),
+      });
+    }))
+    : Object.freeze([]);
+  const functionalState = optionalOpaqueRef("functional state", input.functionalState);
+  const totalMatches = input.totalMatches === undefined ? undefined : boundedInteger("total matches", input.totalMatches, 0, 1000000);
+  const offset = input.offset === undefined ? undefined : boundedInteger("result offset", input.offset, 0, 1000000);
+  const limit = input.limit === undefined ? undefined : boundedInteger("result limit", input.limit, 0, 10000);
+  if (input.hasMore !== undefined && typeof input.hasMore !== "boolean") {
+    throw invalid("invalid-has-more", "hasMore must be a boolean");
+  }
+
   const job = {
     jobId: opaqueRef("job id", input.jobId),
     runId: opaqueRef("run id", input.runId),
     state: requiredText("job state", input.state, 64),
+    ...(functionalState === undefined ? {} : { functionalState }),
+    ...(expired ? { expired: true } : {}),
+    ...(incomplete ? { incomplete: true, missingResultCount, readFailures } : {}),
+    ...(totalMatches === undefined ? {} : { totalMatches }),
+    ...(offset === undefined ? {} : { offset }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(input.hasMore === undefined ? {} : { hasMore: input.hasMore }),
     tenantRef: requiredText("job tenant", input.tenantRef, 256),
     environmentRef: requiredText("job environment", input.environmentRef, 256),
     timeStart: normalizeInstant("job time start", input.timeStart),
@@ -141,14 +186,18 @@ export function normalizeTransportOutcome(input, request, options = {}) {
   }
 
   const projections = normalizeResultCollection(input.projections ?? []);
-  validateOutcomeCardinality(job, projections);
+  validateOutcomeCardinality(job, projections, expired);
   validateProjectionsMatchRefs(job.resultRefs, projections);
 
   let shellState = null;
-  if (job.state === "partial") {
-    if (input.stale !== undefined || input.staleSince !== undefined) {
-      throw invalid("unexpected-stale-metadata", "stale metadata is only valid for completed stale jobs");
-    }
+  if (expired) {
+    shellState = normalizeShellState({
+      kind: "expired",
+      message: "Search results expired. Re-run the search to obtain fresh authorized results.",
+      correlationId: job.correlationId,
+      retryable: true,
+    });
+  } else if (job.state === "partial" || incomplete) {
     const freshness = normalizeFreshness(input.freshness);
     const requested = new Set(request.sources);
     for (const item of freshness) {
@@ -156,11 +205,23 @@ export function normalizeTransportOutcome(input, request, options = {}) {
         throw invalid("unexpected-freshness-source", "freshness names a source outside the request");
       }
     }
+    const partialFailedSet = new Set(job.failedSources.map((failure) => failure.source));
+    for (const rf of readFailures) {
+      if (requested.has(rf.source)) {
+        partialFailedSet.add(rf.source);
+      }
+    }
+    const partialFailedSources = [...partialFailedSet];
+    if (partialFailedSources.length === 0) {
+      partialFailedSources.push(job.sources[0]);
+    }
     shellState = normalizeShellState({
       kind: "partial",
-      failedSources: job.failedSources.map((failure) => failure.source),
+      failedSources: partialFailedSources,
       freshness,
       consequence: requiredText("partial consequence", input.consequence, 1024),
+      ...(input.stale === true ? { stale: true } : {}),
+      ...(input.staleSince === undefined ? {} : { staleSince: input.staleSince }),
     });
   } else if (job.state === "completed" && input.stale === true) {
     const freshness = normalizeFreshness(input.freshness);
@@ -219,15 +280,27 @@ export function createEventSearchController(options) {
   const expectedContext = isPlainObject(options.expectedContext) ? options.expectedContext : {};
   let generation = 0;
   let activeAbort;
+  let activeJob;
   let lastJob;
   let lastRequest;
   let resultWindow;
+  let windowOwnerJob;
   let currentView = freezeDeep({ shellState: null, resultWindow: undefined, job: undefined });
 
+  function windowMatchesJob(win, owner, job) {
+    return win !== undefined && owner !== undefined && job !== undefined &&
+      owner.jobId === job.jobId && owner.runId === job.runId &&
+      owner.correlationId === job.correlationId && owner.queryVersion === job.queryVersion;
+  }
+
   function publish(shellState, windowValue, job) {
+    // INV-S09: Never pair a ResultWindow with a DIFFERENT Job/Run identity!
+    const safeWindow = windowValue !== undefined && job !== undefined && !windowMatchesJob(windowValue, windowOwnerJob, job)
+      ? undefined
+      : windowValue;
     currentView = freezeDeep({
       shellState,
-      resultWindow: windowValue,
+      resultWindow: safeWindow,
       job,
     });
     onView(currentView);
@@ -238,8 +311,10 @@ export function createEventSearchController(options) {
     const request = createExecutionRequest(deepLinkInput, executionInput, expectedContext);
     const sameIntent = sameExecutionIntent(lastRequest, request);
     if (!sameIntent) {
+      activeJob = undefined;
       lastJob = undefined;
       resultWindow = undefined;
+      windowOwnerJob = undefined;
       lastRequest = undefined;
     }
     const preserve = sameIntent ? resultWindow : undefined;
@@ -253,6 +328,80 @@ export function createEventSearchController(options) {
     return runOperation("retry", lastRequest, resultWindow, lastJob.job.runId);
   }
 
+  async function pollStatus() {
+    if (typeof transport.status !== "function" || activeJob === undefined || lastRequest === undefined) {
+      throw invalid("status-unavailable", "status polling requires an active Search Job and status transport");
+    }
+    return runOperation("status", lastRequest, undefined, activeJob.parentRunId);
+  }
+
+  async function fetchResults(queryOptions = {}) {
+    if (typeof transport.results !== "function" || lastJob === undefined || lastRequest === undefined || !lastJob.terminal) {
+      throw invalid("results-unavailable", "fetching results requires a terminal Search Job and results transport");
+    }
+    if (activeAbort !== undefined) {
+      activeAbort.abort();
+    }
+    const token = ++generation;
+    const controller = new AbortController();
+    activeAbort = controller;
+    try {
+      const raw = await transport.results(
+        freezeDeep({
+          tenantRef: lastRequest.tenantRef,
+          environmentRef: lastRequest.environmentRef,
+          jobId: lastJob.job.jobId,
+          runId: lastJob.job.runId,
+          ...queryOptions,
+        }),
+        { signal: controller.signal },
+      );
+      if (token !== generation || controller.signal.aborted) {
+        return freezeDeep({ kind: "superseded" });
+      }
+      const outcome = normalizeTransportOutcome(raw, lastRequest, { retryOfRunId: lastJob.job.parentRunId });
+      if (outcome.kind === "permission-denied") {
+        activeJob = undefined;
+        lastJob = undefined;
+        resultWindow = undefined;
+        windowOwnerJob = undefined;
+        publish(outcome.shellState, undefined, undefined);
+        return outcome;
+      }
+      if (outcome.kind !== "job" || outcome.job.jobId !== lastJob.job.jobId || outcome.job.runId !== lastJob.job.runId) {
+        throw invalid("results-job-mismatch", "fetched results do not belong to the active Search Job");
+      }
+      lastJob = outcome;
+      if (outcome.projections.length > 0 && !outcome.job.expired) {
+        resultWindow = createResultWindow(outcome.projections, { size: windowSize });
+        windowOwnerJob = outcome.job;
+      } else {
+        resultWindow = undefined;
+        windowOwnerJob = undefined;
+      }
+      publish(outcome.shellState, resultWindow, outcome.job);
+      return outcome;
+    } catch (error) {
+      if (token !== generation || controller.signal.aborted || isAbortError(error)) {
+        return freezeDeep({ kind: "cancelled" });
+      }
+      resultWindow = undefined;
+      windowOwnerJob = undefined;
+      const safe = normalizeShellState({
+        kind: "error",
+        message: "Search results unavailable. Re-run search when authorized.",
+        correlationId: lastRequest.correlationId,
+        retryable: true,
+      });
+      publish(safe, undefined, lastJob?.job);
+      return freezeDeep({ kind: "error", code: "results-rejected" });
+    } finally {
+      if (token === generation) {
+        activeAbort = undefined;
+      }
+    }
+  }
+
   async function runOperation(mode, request, preservedWindow, retryOfRunId) {
     if (activeAbort !== undefined) {
       activeAbort.abort();
@@ -260,13 +409,15 @@ export function createEventSearchController(options) {
     const token = ++generation;
     const controller = new AbortController();
     activeAbort = controller;
-    const preservedJob = preservedWindow !== undefined ? lastJob?.job : undefined;
+    const preservedJob = preservedWindow !== undefined ? windowOwnerJob : undefined;
     publish(normalizeShellState({ kind: "loading" }), preservedWindow, preservedJob);
 
     try {
-      const raw = mode === "execute"
-        ? await transport.execute(request, { signal: controller.signal })
-        : await transport.retry(
+      let raw;
+      if (mode === "execute") {
+        raw = await transport.execute(request, { signal: controller.signal });
+      } else if (mode === "retry") {
+        raw = await transport.retry(
           freezeDeep({
             jobId: lastJob.job.jobId,
             runId: lastJob.job.runId,
@@ -275,15 +426,28 @@ export function createEventSearchController(options) {
           }),
           { signal: controller.signal },
         );
+      } else if (mode === "status") {
+        raw = await transport.status(
+          freezeDeep({
+            tenantRef: request.tenantRef,
+            environmentRef: request.environmentRef,
+            jobId: activeJob.jobId,
+            runId: activeJob.runId,
+          }),
+          { signal: controller.signal },
+        );
+      }
 
       if (token !== generation || controller.signal.aborted) {
         return freezeDeep({ kind: "superseded" });
       }
       const outcome = normalizeTransportOutcome(raw, request, { retryOfRunId });
       if (outcome.kind === "permission-denied") {
+        activeJob = undefined;
         lastJob = undefined;
         lastRequest = request;
         resultWindow = undefined;
+        windowOwnerJob = undefined;
         publish(outcome.shellState, undefined, undefined);
         return outcome;
       }
@@ -292,27 +456,40 @@ export function createEventSearchController(options) {
         return outcome;
       }
 
-      if (retryOfRunId !== undefined && outcome.job.jobId === lastJob.job.jobId) {
+      if (mode === "retry" && retryOfRunId !== undefined && outcome.job.jobId === lastJob.job.jobId) {
         throw invalid("retry-job-reuse", "retry must create a new job id");
       }
       lastRequest = request;
       if (outcome.terminal) {
+        activeJob = undefined;
         lastJob = outcome;
+      } else {
+        activeJob = outcome.job;
       }
 
       if (outcome.job.state === "cancelled") {
-        publish(null, preservedWindow, outcome.job);
+        // INV-S09: Never attach an old ResultWindow from a prior job to a newly cancelled job!
+        const nextWin = windowMatchesJob(preservedWindow, windowOwnerJob, outcome.job) ? preservedWindow : undefined;
+        if (nextWin === undefined) {
+          resultWindow = undefined;
+          windowOwnerJob = undefined;
+        }
+        publish(null, nextWin, outcome.job);
         return outcome;
       }
       if (outcome.job.state === "queued" || outcome.job.state === "running") {
-        publish(normalizeShellState({ kind: "loading" }), preservedWindow, outcome.job);
+        // INV-S09: Never pair an old ResultWindow with a new queued/running Job ID!
+        const nextWin = windowMatchesJob(preservedWindow, windowOwnerJob, outcome.job) ? preservedWindow : undefined;
+        publish(normalizeShellState({ kind: "loading" }), nextWin, outcome.job);
         return outcome;
       }
 
-      if (outcome.projections.length > 0) {
+      if (outcome.projections.length > 0 && !outcome.job.expired) {
         resultWindow = createResultWindow(outcome.projections, { size: windowSize });
+        windowOwnerJob = outcome.job;
       } else {
         resultWindow = undefined;
+        windowOwnerJob = undefined;
       }
       publish(outcome.shellState, resultWindow, outcome.job);
       return outcome;
@@ -345,10 +522,80 @@ export function createEventSearchController(options) {
     return true;
   }
 
+  // INV-S09: Real server-side Search Job cancellation (never stops only the browser wait!).
+  async function cancelJob() {
+    const hadInFlight = cancel();
+    if (typeof transport.cancel !== "function" || activeJob === undefined || lastRequest === undefined) {
+      return freezeDeep({ kind: hadInFlight ? "cancelled" : "noop" });
+    }
+    const target = activeJob;
+    const req = lastRequest;
+    const token = ++generation;
+    const controller = new AbortController();
+    activeAbort = controller;
+    try {
+      const raw = await transport.cancel(
+        freezeDeep({
+          tenantRef: req.tenantRef,
+          environmentRef: req.environmentRef,
+          jobId: target.jobId,
+          runId: target.runId,
+        }),
+        { signal: controller.signal },
+      );
+      if (token !== generation || controller.signal.aborted) {
+        return freezeDeep({ kind: "superseded" });
+      }
+      const outcome = normalizeTransportOutcome(raw, req, { retryOfRunId: target.parentRunId });
+      if (outcome.kind === "permission-denied") {
+        activeJob = undefined;
+        lastJob = undefined;
+        resultWindow = undefined;
+        windowOwnerJob = undefined;
+        publish(outcome.shellState, undefined, undefined);
+        return outcome;
+      }
+      if (outcome.kind === "job") {
+        if (outcome.terminal) {
+          activeJob = undefined;
+          lastJob = outcome;
+        }
+        if (outcome.projections.length > 0 && !outcome.job.expired) {
+          resultWindow = createResultWindow(outcome.projections, { size: windowSize });
+          windowOwnerJob = outcome.job;
+        } else {
+          resultWindow = undefined;
+          windowOwnerJob = undefined;
+        }
+        publish(outcome.shellState, resultWindow, outcome.job);
+      }
+      return outcome;
+    } catch (error) {
+      if (token !== generation || controller.signal.aborted || isAbortError(error)) {
+        return freezeDeep({ kind: "cancelled" });
+      }
+      const safe = normalizeShellState({
+        kind: "error",
+        message: "Search cancellation was refused or failed on the server.",
+        correlationId: req.correlationId,
+        retryable: true,
+      });
+      publish(safe, undefined, target);
+      return freezeDeep({ kind: "error", code: "cancel-rejected" });
+    } finally {
+      if (token === generation) {
+        activeAbort = undefined;
+      }
+    }
+  }
+
   return Object.freeze({
     execute,
     retry,
+    pollStatus,
+    fetchResults,
     cancel,
+    cancelJob,
     getView() {
       return currentView;
     },
@@ -359,9 +606,14 @@ function validateTransport(value) {
   if (!isPlainObject(value)) {
     throw invalid("invalid-transport", "transport must be a plain object");
   }
-  rejectUnknown(value, new Set(["execute", "retry"]));
+  rejectUnknown(value, new Set(["execute", "retry", "status", "cancel", "results"]));
   if (typeof value.execute !== "function" || typeof value.retry !== "function") {
     throw invalid("invalid-transport", "transport requires execute and retry functions");
+  }
+  for (const opt of ["status", "cancel", "results"]) {
+    if (value[opt] !== undefined && typeof value[opt] !== "function") {
+      throw invalid("invalid-transport", `transport ${opt} must be a function`);
+    }
   }
   return value;
 }
@@ -415,7 +667,13 @@ function assertJobDataSourcesAreRequested(job, requestedSources) {
   }
 }
 
-function validateOutcomeCardinality(job, projections) {
+function validateOutcomeCardinality(job, projections, expired = false) {
+  if (expired) {
+    if (job.resultRefs.length !== 0 || projections.length !== 0) {
+      throw invalid("expired-with-results", "expired search job cannot expose result projections");
+    }
+    return;
+  }
   switch (job.state) {
     case "queued":
     case "running":
@@ -429,8 +687,9 @@ function validateOutcomeCardinality(job, projections) {
       }
       break;
     case "partial":
-      if (job.failedSources.length === 0 || job.resultRefs.length === 0) {
-        throw invalid("invalid-partial", "partial job requires valid results and failed sources");
+      // INV-S08: A partial job where healthy source(s) matched 0 events is valid as long as failedSources is non-empty!
+      if (job.failedSources.length === 0) {
+        throw invalid("invalid-partial", "partial job requires at least one failed source");
       }
       break;
     case "failed":
@@ -515,13 +774,24 @@ function normalizeFreshness(value) {
     if (!isPlainObject(item)) {
       throw invalid("invalid-freshness", "freshness item must be a plain object");
     }
-    rejectUnknown(item, new Set(["source", "observedAt"]));
+    rejectUnknown(item, new Set(["source", "observedAt", "status"]));
     const source = opaqueRef("freshness source", item.source);
     if (seen.has(source)) {
       throw invalid("duplicate-freshness-source", `duplicate freshness source: ${source}`);
     }
     seen.add(source);
-    return freezeDeep({ source, observedAt: normalizeInstant("freshness observedAt", item.observedAt) });
+    const status = optionalOpaqueRef("freshness status", item.status);
+    if (item.observedAt === undefined) {
+      if (status !== "unknown-freshness" && status !== "read-failed" && status !== "unavailable" && status !== "unauthorized") {
+        throw invalid("invalid-freshness", "freshness observedAt is required unless status explicitly indicates unknown/unavailable freshness");
+      }
+      return freezeDeep({ source, status });
+    }
+    return freezeDeep({
+      source,
+      observedAt: normalizeInstant("freshness observedAt", item.observedAt),
+      ...(status === undefined ? {} : { status }),
+    });
   });
   return Object.freeze(out.sort((a, b) => a.source.localeCompare(b.source)));
 }

@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
   "id": "E11-REMED-005A-INV",
-  "title": "Lot 5 \u2014 Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
+  "title": "Lot 5 — Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
   "type": "task",
   "parent": "E11-REMED-000",
-  "goal": "Execute Lot 5 \u2014 Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10) with real root-cause fixes, regression tests, and independent L2 verification without inflating acceptance counters prematurely.",
+  "goal": "Execute Lot 5 — Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10) with real root-cause fixes, regression tests, and independent L2 verification without inflating acceptance counters prematurely.",
   "product_refs": {
     "capabilities": [
       "CAP-INV-002",
@@ -51,9 +51,29 @@
     "product-runtime/case-queue/**",
     "product-runtime/investigation-timeline/**",
     "product-runtime/case-search-workbench/**",
+    "tools/cmdr-dev/security_tests.go",
+    "tools/cmdr-dev/security_tests_test.go",
+    "tests/e2e/harness/security_mock.go",
+    "engineering/implementation/**",
+    "engineering/testing/**",
+    "engineering/state/**",
+    "work/reconciliation/**",
+    "work/lots/E11-REMED-004A-STUDIO/**",
     "work/lots/E11-REMED-005A-INV/**",
-    "work/graph.json",
-    "engineering/state/**"
+    "work/lots/E10-STD-003E-REVERIFY/**",
+    "work/lots/E10-STD-004E-REVERIFY/**",
+    "work/lots/E10-STD-005E-REVERIFY/**",
+    "work/lots/E10-INV-002G/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-INV-002J-REVERIFY/**",
+    "work/lots/E10-INV-004E/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-INV-004G-REVERIFY/**",
+    "work/lots/E10-INV-005D/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-INV-005G-REVERIFY/**",
+    "work/lots/E10-INV-006E/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-INV-006H-REVERIFY/**",
+    "work/lots/E10-INV-101F/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-INV-101I-REVERIFY/**",
+    "work/graph.json"
   ],
   "forbidden_paths": [
     "cmdr-product-spec/**"

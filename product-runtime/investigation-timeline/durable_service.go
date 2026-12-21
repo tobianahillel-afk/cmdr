@@ -628,24 +628,160 @@ func (s *TimelineMutationService) DisputeEntry(ctx context.Context, principal Pr
 	return cloneStoredEntry(updated), nil
 }
 
+type timelineCompletenessDiagnostics struct {
+	ObservedCount          int
+	InferredCount          int
+	UserActionCount        int
+	UnauthorizedCount      int
+	UnavailableCount       int
+	UncertainEntryIDs      []string
+	UncertainObservedCount int
+	UncertainInferredCount int
+	OmittedCount           int
+	LimitationMarkers      []string
+	Complete               bool
+}
+
+func (s *TimelineMutationService) projectDetailedForPrincipal(ctx context.Context, principal PrincipalIdentity, caseID string) (Result, timelineCompletenessDiagnostics, error) {
+	res, err := s.projectAuthorizedForPrincipal(ctx, principal, caseID)
+	if err != nil {
+		return Result{}, timelineCompletenessDiagnostics{}, err
+	}
+	diag := timelineCompletenessDiagnostics{
+		UncertainEntryIDs: []string{},
+		LimitationMarkers: []string{},
+	}
+	visibleByID := make(map[string]ProjectedEntry, len(res.Entries))
+	for _, e := range res.Entries {
+		visibleByID[e.ID] = e
+		if e.Superseded {
+			diag.OmittedCount++
+			continue
+		}
+		_, parseErr := time.Parse(time.RFC3339Nano, e.SourceTime)
+		if e.TimeUncertain || parseErr != nil {
+			diag.UncertainEntryIDs = append(diag.UncertainEntryIDs, e.ID)
+			switch e.Kind {
+			case "observed":
+				diag.UncertainObservedCount++
+			case "inferred":
+				diag.UncertainInferredCount++
+			}
+			continue
+		}
+		switch e.Kind {
+		case "observed":
+			diag.ObservedCount++
+		case "inferred":
+			diag.InferredCount++
+		case "user-action":
+			diag.UserActionCount++
+		}
+	}
+	// Inspect stored Case entries strictly for aggregate unauthorized/unavailable diagnostics
+	// without ever disclosing protected entry IDs or payloads (INV-C09).
+	stored := s.store.ListCaseEntries(principal.TenantRef, principal.EnvironmentRef, caseID)
+	for _, rec := range stored {
+		if _, shown := visibleByID[rec.Entry.ID]; shown {
+			continue
+		}
+		ident, rErr := s.sources.ResolveSourceIdentity(ctx, principal.TenantRef, principal.EnvironmentRef, caseID, rec.Entry.SourceRef)
+		if rErr != nil || ident.Reference != rec.Entry.SourceRef ||
+			ident.Tenant != principal.TenantRef || ident.Environment != principal.EnvironmentRef || ident.CaseID != caseID {
+			diag.UnavailableCount++
+			continue
+		}
+		perm, supported := canonicalSourceReadPermission(ident.Kind)
+		if !supported {
+			diag.UnavailableCount++
+			continue
+		}
+		dec, aErr := s.sources.AuthorizeSourceRead(ctx, principal, ident, perm)
+		if aErr != nil {
+			diag.UnavailableCount++
+			continue
+		}
+		switch dec {
+		case "missing", "unknown":
+			diag.UnavailableCount++
+		case "allow":
+			diag.OmittedCount++
+		default:
+			diag.UnauthorizedCount++
+		}
+	}
+	markerSet := make(map[string]bool)
+	if diag.UnavailableCount > 0 {
+		markerSet["unavailable"] = true
+	}
+	if diag.UnauthorizedCount > 0 {
+		markerSet["unauthorized"] = true
+	}
+	if len(diag.UncertainEntryIDs) > 0 {
+		markerSet["uncertain-temporality"] = true
+	}
+	if diag.OmittedCount > 0 {
+		markerSet["omitted"] = true
+	}
+	if res.Status == "partial" || res.Status == "filtered" || res.Status == "uncertain" ||
+		diag.UnavailableCount > 0 || diag.UnauthorizedCount > 0 || len(diag.UncertainEntryIDs) > 0 {
+		markerSet["partial"] = true
+	}
+	for m := range markerSet {
+		diag.LimitationMarkers = append(diag.LimitationMarkers, m)
+	}
+	sort.Strings(diag.LimitationMarkers)
+	diag.Complete = res.Status == "allow" && diag.UnavailableCount == 0 && diag.UnauthorizedCount == 0 && len(diag.UncertainEntryIDs) == 0
+	return res, diag, nil
+}
+
 type PeriodComparison struct {
-	CaseID          string   `json:"case_id"`
-	PeriodAEntryIDs []string `json:"period_a_entry_ids"`
-	PeriodBEntryIDs []string `json:"period_b_entry_ids"`
-	PeriodACount    int      `json:"period_a_count"`
-	PeriodBCount    int      `json:"period_b_count"`
-	Delta           int      `json:"delta"`
+	CaseID               string   `json:"case_id"`
+	PeriodAEntryIDs      []string `json:"period_a_entry_ids"`
+	PeriodBEntryIDs      []string `json:"period_b_entry_ids"`
+	PeriodACount         int      `json:"period_a_count"`
+	PeriodBCount         int      `json:"period_b_count"`
+	PeriodAObservedCount int      `json:"period_a_observed_count"`
+	PeriodAInferredCount int      `json:"period_a_inferred_count"`
+	PeriodBObservedCount int      `json:"period_b_observed_count"`
+	PeriodBInferredCount int      `json:"period_b_inferred_count"`
+	Delta                int      `json:"delta"`
+	Complete             bool     `json:"complete"`
+	AnalysisStatus       string   `json:"analysis_status"` // "complete", "partial", "incomplete"
+	UnauthorizedCount    int      `json:"unauthorized_count"`
+	UnavailableCount     int      `json:"unavailable_count"`
+	UncertainCount       int      `json:"uncertain_count"`
+	OmittedCount         int      `json:"omitted_count"`
+	LimitationMarkers    []string `json:"limitation_markers,omitempty"`
 }
 
 func (s *TimelineMutationService) ComparePeriods(ctx context.Context, principal PrincipalIdentity, caseID string, aStart, aEnd, bStart, bEnd time.Time) (PeriodComparison, error) {
 	if !aStart.Before(aEnd) || !bStart.Before(bEnd) {
 		return PeriodComparison{}, ErrTimelineInvalidInput
 	}
-	res, err := s.projectAuthorizedForPrincipal(ctx, principal, caseID)
+	res, diag, err := s.projectDetailedForPrincipal(ctx, principal, caseID)
 	if err != nil {
 		return PeriodComparison{}, err
 	}
-	comp := PeriodComparison{CaseID: caseID, PeriodAEntryIDs: []string{}, PeriodBEntryIDs: []string{}}
+	comp := PeriodComparison{
+		CaseID:            caseID,
+		PeriodAEntryIDs:   []string{},
+		PeriodBEntryIDs:   []string{},
+		Complete:          diag.Complete,
+		AnalysisStatus:    "complete",
+		UnauthorizedCount: diag.UnauthorizedCount,
+		UnavailableCount:  diag.UnavailableCount,
+		UncertainCount:    len(diag.UncertainEntryIDs),
+		OmittedCount:      diag.OmittedCount,
+		LimitationMarkers: append([]string(nil), diag.LimitationMarkers...),
+	}
+	if !diag.Complete {
+		if diag.UnauthorizedCount > 0 || diag.UnavailableCount > 0 {
+			comp.AnalysisStatus = "incomplete"
+		} else {
+			comp.AnalysisStatus = "partial"
+		}
+	}
 	for _, e := range res.Entries {
 		if e.TimeUncertain || e.Superseded {
 			continue
@@ -656,9 +792,19 @@ func (s *TimelineMutationService) ComparePeriods(ctx context.Context, principal 
 		}
 		if !ts.Before(aStart) && ts.Before(aEnd) {
 			comp.PeriodAEntryIDs = append(comp.PeriodAEntryIDs, e.ID)
+			if e.Kind == "observed" {
+				comp.PeriodAObservedCount++
+			} else if e.Kind == "inferred" {
+				comp.PeriodAInferredCount++
+			}
 		}
 		if !ts.Before(bStart) && ts.Before(bEnd) {
 			comp.PeriodBEntryIDs = append(comp.PeriodBEntryIDs, e.ID)
+			if e.Kind == "observed" {
+				comp.PeriodBObservedCount++
+			} else if e.Kind == "inferred" {
+				comp.PeriodBInferredCount++
+			}
 		}
 	}
 	comp.PeriodACount = len(comp.PeriodAEntryIDs)
@@ -668,23 +814,47 @@ func (s *TimelineMutationService) ComparePeriods(ctx context.Context, principal 
 }
 
 type TemporalGap struct {
-	FromEntryID string        `json:"from_entry_id"`
-	ToEntryID   string        `json:"to_entry_id"`
-	FromTime    time.Time     `json:"from_time"`
-	ToTime      time.Time     `json:"to_time"`
-	Duration    time.Duration `json:"duration"`
+	FromEntryID       string        `json:"from_entry_id"`
+	ToEntryID         string        `json:"to_entry_id"`
+	FromKind          string        `json:"from_kind,omitempty"`
+	ToKind            string        `json:"to_kind,omitempty"`
+	FromTime          time.Time     `json:"from_time"`
+	ToTime            time.Time     `json:"to_time"`
+	Duration          time.Duration `json:"duration"`
+	Classification    string        `json:"classification"` // "true-temporal-gap", "inferred-bounded-gap", "incomplete-window-gap"
+	TrueTemporalGap   bool          `json:"true_temporal_gap"`
+	LimitationMarkers []string      `json:"limitation_markers,omitempty"`
 }
 
-func (s *TimelineMutationService) DetectTemporalGaps(ctx context.Context, principal PrincipalIdentity, caseID string, minGap time.Duration) ([]TemporalGap, error) {
+// GapAnalysisReport explicitly distinguishes true temporal gaps from incomplete/unauthorized/
+// unavailable/uncertain/omitted data and observed vs inferred entries (INV-C09).
+type GapAnalysisReport struct {
+	CaseID                 string        `json:"case_id"`
+	Complete               bool          `json:"complete"`
+	AnalysisStatus         string        `json:"analysis_status"` // "complete", "partial", "incomplete"
+	Gaps                   []TemporalGap `json:"gaps"`
+	ObservedCount          int           `json:"observed_count"`
+	InferredCount          int           `json:"inferred_count"`
+	UserActionCount        int           `json:"user_action_count"`
+	UnauthorizedCount      int           `json:"unauthorized_count"`
+	UnavailableCount       int           `json:"unavailable_count"`
+	UncertainCount         int           `json:"uncertain_count"`
+	UncertainObservedCount int           `json:"uncertain_observed_count"`
+	UncertainInferredCount int           `json:"uncertain_inferred_count"`
+	OmittedCount           int           `json:"omitted_count"`
+	LimitationMarkers      []string      `json:"limitation_markers,omitempty"`
+}
+
+func (s *TimelineMutationService) AnalyzeTemporalGaps(ctx context.Context, principal PrincipalIdentity, caseID string, minGap time.Duration) (GapAnalysisReport, error) {
 	if minGap <= 0 {
-		return nil, ErrTimelineInvalidInput
+		return GapAnalysisReport{}, ErrTimelineInvalidInput
 	}
-	res, err := s.projectAuthorizedForPrincipal(ctx, principal, caseID)
+	res, diag, err := s.projectDetailedForPrincipal(ctx, principal, caseID)
 	if err != nil {
-		return nil, err
+		return GapAnalysisReport{}, err
 	}
 	gaps := make([]TemporalGap, 0)
-	var prevID string
+	var prevID, prevKind string
 	var prevTime time.Time
 	for _, e := range res.Entries {
 		if e.TimeUncertain || e.Superseded {
@@ -695,46 +865,106 @@ func (s *TimelineMutationService) DetectTemporalGaps(ctx context.Context, princi
 			continue
 		}
 		if !prevTime.IsZero() && ts.Sub(prevTime) >= minGap {
+			classification := "true-temporal-gap"
+			isTrueGap := diag.Complete && prevKind == "observed" && e.Kind == "observed"
+			markers := append([]string(nil), diag.LimitationMarkers...)
+			if !diag.Complete {
+				classification = "incomplete-window-gap"
+			} else if prevKind != "observed" || e.Kind != "observed" {
+				classification = "inferred-bounded-gap"
+			} else {
+				markers = append(markers, "true-temporal-gap")
+				sort.Strings(markers)
+			}
 			gaps = append(gaps, TemporalGap{
-				FromEntryID: prevID, ToEntryID: e.ID, FromTime: prevTime, ToTime: ts, Duration: ts.Sub(prevTime),
+				FromEntryID:       prevID,
+				ToEntryID:         e.ID,
+				FromKind:          prevKind,
+				ToKind:            e.Kind,
+				FromTime:          prevTime,
+				ToTime:            ts,
+				Duration:          ts.Sub(prevTime),
+				Classification:    classification,
+				TrueTemporalGap:   isTrueGap,
+				LimitationMarkers: markers,
 			})
 		}
 		prevID = e.ID
+		prevKind = e.Kind
 		prevTime = ts
 	}
-	return gaps, nil
+	status := "complete"
+	if !diag.Complete {
+		if diag.UnauthorizedCount > 0 || diag.UnavailableCount > 0 {
+			status = "incomplete"
+		} else {
+			status = "partial"
+		}
+	}
+	return GapAnalysisReport{
+		CaseID:                 caseID,
+		Complete:               diag.Complete,
+		AnalysisStatus:         status,
+		Gaps:                   gaps,
+		ObservedCount:          diag.ObservedCount,
+		InferredCount:          diag.InferredCount,
+		UserActionCount:        diag.UserActionCount,
+		UnauthorizedCount:      diag.UnauthorizedCount,
+		UnavailableCount:       diag.UnavailableCount,
+		UncertainCount:         len(diag.UncertainEntryIDs),
+		UncertainObservedCount: diag.UncertainObservedCount,
+		UncertainInferredCount: diag.UncertainInferredCount,
+		OmittedCount:           diag.OmittedCount,
+		LimitationMarkers:      append([]string(nil), diag.LimitationMarkers...),
+	}, nil
+}
+
+func (s *TimelineMutationService) DetectTemporalGaps(ctx context.Context, principal PrincipalIdentity, caseID string, minGap time.Duration) ([]TemporalGap, error) {
+	rep, err := s.AnalyzeTemporalGaps(ctx, principal, caseID, minGap)
+	if err != nil {
+		return nil, err
+	}
+	return rep.Gaps, nil
 }
 
 type ReplayContext struct {
-	ReplayID       string           `json:"replay_id"`
-	CaseID         string           `json:"case_id"`
-	TenantRef      string           `json:"tenant_ref"`
-	EnvironmentRef string           `json:"environment_ref"`
-	State          string           `json:"state"` // "ready-for-review", "partial"
-	OrderedEntries []ProjectedEntry `json:"ordered_entries"`
-	EntriesMutated bool             `json:"entries_mutated"`
-	PreparedAt     time.Time        `json:"prepared_at"`
+	ReplayID          string           `json:"replay_id"`
+	CaseID            string           `json:"case_id"`
+	TenantRef         string           `json:"tenant_ref"`
+	EnvironmentRef    string           `json:"environment_ref"`
+	State             string           `json:"state"` // "ready-for-review", "partial"
+	OrderedEntries    []ProjectedEntry `json:"ordered_entries"`
+	UnauthorizedCount int              `json:"unauthorized_count,omitempty"`
+	UnavailableCount  int              `json:"unavailable_count,omitempty"`
+	UncertainCount    int              `json:"uncertain_count,omitempty"`
+	LimitationMarkers []string         `json:"limitation_markers,omitempty"`
+	EntriesMutated    bool             `json:"entries_mutated"`
+	PreparedAt        time.Time        `json:"prepared_at"`
 }
 
 // PrepareReplayContext builds a CAP-INV-112 non-mutating Case Replay snapshot sequence from authorized Timeline entries.
 func (s *TimelineMutationService) PrepareReplayContext(ctx context.Context, principal PrincipalIdentity, caseID string) (ReplayContext, error) {
-	res, err := s.projectAuthorizedForPrincipal(ctx, principal, caseID)
+	res, diag, err := s.projectDetailedForPrincipal(ctx, principal, caseID)
 	if err != nil {
 		return ReplayContext{}, err
 	}
 	state := "ready-for-review"
-	if res.Status == "partial" || res.Status == "filtered" || res.Status == "uncertain" || len(res.Entries) == 0 {
+	if !diag.Complete || res.Status == "partial" || res.Status == "filtered" || res.Status == "uncertain" || len(res.Entries) == 0 {
 		state = "partial"
 	}
 	return ReplayContext{
-		ReplayID:       newTimelineID("rpl"),
-		CaseID:         caseID,
-		TenantRef:      principal.TenantRef,
-		EnvironmentRef: principal.EnvironmentRef,
-		State:          state,
-		OrderedEntries: append([]ProjectedEntry(nil), res.Entries...),
-		EntriesMutated: false,
-		PreparedAt:     s.now(),
+		ReplayID:          newTimelineID("rpl"),
+		CaseID:            caseID,
+		TenantRef:         principal.TenantRef,
+		EnvironmentRef:    principal.EnvironmentRef,
+		State:             state,
+		OrderedEntries:    append([]ProjectedEntry(nil), res.Entries...),
+		UnauthorizedCount: diag.UnauthorizedCount,
+		UnavailableCount:  diag.UnavailableCount,
+		UncertainCount:    len(diag.UncertainEntryIDs),
+		LimitationMarkers: append([]string(nil), diag.LimitationMarkers...),
+		EntriesMutated:    false,
+		PreparedAt:        s.now(),
 	}, nil
 }
 
@@ -755,6 +985,10 @@ type ReportExportContext struct {
 	State             string           `json:"state"` // "ready-for-review", "incomplete"
 	Citations         []ReportCitation `json:"citations"`
 	FilteredOmissions int              `json:"filtered_omissions"`
+	UnauthorizedCount int              `json:"unauthorized_count,omitempty"`
+	UnavailableCount  int              `json:"unavailable_count,omitempty"`
+	UncertainCount    int              `json:"uncertain_count,omitempty"`
+	LimitationMarkers []string         `json:"limitation_markers,omitempty"`
 	ReportEngineOwned bool             `json:"report_engine_owned"`
 	PreparedBy        string           `json:"prepared_by"`
 	PreparedAt        time.Time        `json:"prepared_at"`
@@ -766,15 +1000,11 @@ func (s *TimelineMutationService) PrepareReportExportContext(ctx context.Context
 	if err := validateTimelinePrincipal(ctx, principal, PermReportManage); err != nil {
 		return ReportExportContext{}, err
 	}
-	res, err := s.projectAuthorizedForPrincipal(ctx, principal, caseID)
+	res, diag, err := s.projectDetailedForPrincipal(ctx, principal, caseID)
 	if err != nil {
 		return ReportExportContext{}, err
 	}
-	totalStored := len(s.store.ListCaseEntries(principal.TenantRef, principal.EnvironmentRef, caseID))
-	omissions := totalStored - len(res.Entries)
-	if omissions < 0 {
-		omissions = 0
-	}
+	omissions := diag.UnauthorizedCount + diag.UnavailableCount
 	cites := make([]ReportCitation, 0, len(res.Entries))
 	for _, e := range res.Entries {
 		cites = append(cites, ReportCitation{
@@ -783,7 +1013,7 @@ func (s *TimelineMutationService) PrepareReportExportContext(ctx context.Context
 		})
 	}
 	state := "ready-for-review"
-	if len(cites) == 0 || omissions > 0 || res.Status == "partial" {
+	if len(cites) == 0 || omissions > 0 || !diag.Complete || res.Status == "partial" {
 		state = "incomplete"
 	}
 	return ReportExportContext{
@@ -794,6 +1024,10 @@ func (s *TimelineMutationService) PrepareReportExportContext(ctx context.Context
 		State:             state,
 		Citations:         cites,
 		FilteredOmissions: omissions,
+		UnauthorizedCount: diag.UnauthorizedCount,
+		UnavailableCount:  diag.UnavailableCount,
+		UncertainCount:    len(diag.UncertainEntryIDs),
+		LimitationMarkers: append([]string(nil), diag.LimitationMarkers...),
 		ReportEngineOwned: false,
 		PreparedBy:        principal.ActorRef,
 		PreparedAt:        s.now(),

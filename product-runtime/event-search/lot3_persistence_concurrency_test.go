@@ -91,6 +91,8 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 			cand.State = JobRunning
 			cand.Version = 2
 			cand.ExecutionOwner = fmt.Sprintf("coord-%d", i)
+			cand.ExecutionFence = 1
+			cand.ExecutionLeaseExpiresAt = now.Add(time.Minute)
 			cand.UpdatedAt = now.Add(time.Second)
 			_, e := target.CompareAndSwap(ctx, 1, cand)
 			if e == nil {
@@ -180,9 +182,9 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 		go func(idx int) {
 			defer wgE.Done()
 			if e := es1.SaveExecution(ctx, QueryExecutionRecord{
-				RunID: fmt.Sprintf("run-a-%02d", idx), TenantRef: "tenant-a", EnvironmentRef: "env-prod",
+				JobID: fmt.Sprintf("job-a-%02d", idx), RunID: fmt.Sprintf("run-a-%02d", idx), TenantRef: "tenant-a", EnvironmentRef: "env-prod",
 				QueryText: "severity=high", QueryVersion: "qv-1", CorrelationID: "corr-1",
-				TimeStart: now.Add(-time.Hour), TimeEnd: now, RequestedSources: []string{"siem-edr"},
+				TimeStart: now.Add(-time.Hour), TimeEnd: now, RequestedSources: []string{"siem-edr"}, CompletedSources: []string{"siem-edr"},
 				ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
 			}); e != nil {
 				errE <- e
@@ -191,9 +193,9 @@ func TestLot3_EventSearchMultiInstanceConcurrencyAndReloadAcrossAllThreeStores(t
 		go func(idx int) {
 			defer wgE.Done()
 			if e := es2.SaveExecution(ctx, QueryExecutionRecord{
-				RunID: fmt.Sprintf("run-b-%02d", idx), TenantRef: "tenant-a", EnvironmentRef: "env-prod",
+				JobID: fmt.Sprintf("job-b-%02d", idx), RunID: fmt.Sprintf("run-b-%02d", idx), TenantRef: "tenant-a", EnvironmentRef: "env-prod",
 				QueryText: "severity=high", QueryVersion: "qv-1", CorrelationID: "corr-2",
-				TimeStart: now.Add(-time.Hour), TimeEnd: now, RequestedSources: []string{"siem-edr"},
+				TimeStart: now.Add(-time.Hour), TimeEnd: now, RequestedSources: []string{"siem-edr"}, CompletedSources: []string{"siem-edr"},
 				ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
 			}); e != nil {
 				errE <- e

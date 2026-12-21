@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -33,14 +32,82 @@ const (
 )
 
 var (
-	ErrTelemetryEventNotFound = errors.New("telemetry event not found")
-	ErrTelemetryImmutable     = errors.New("telemetry event is immutable")
-	ErrExecutionNotFound      = errors.New("query execution record not found")
-	ErrResultsExpired         = errors.New("search job results expired")
-	ErrPolicyRequired         = errors.New("open-013 class-2 policy authority required")
-	ErrInvalidPredicate       = errors.New("invalid telemetry query predicate")
-	ErrSecretMaterialDetected = errors.New("raw secret material forbidden")
+	ErrTelemetryEventNotFound  = errors.New("telemetry event not found")
+	ErrTelemetryImmutable      = errors.New("telemetry event is immutable")
+	ErrExecutionNotFound       = errors.New("query execution record not found")
+	ErrResultsExpired          = errors.New("search job results expired")
+	ErrPolicyRequired          = errors.New("open-013 class-2 policy authority required")
+	ErrInvalidPredicate        = errors.New("invalid telemetry query predicate")
+	ErrSecretMaterialDetected  = errors.New("raw secret material forbidden")
+	ErrTelemetryStorageFailure = errors.New("telemetry storage failure")
+	ErrTelemetryInfrastructure = errors.New("telemetry infrastructure failure")
+	ErrTelemetryInvalidData    = errors.New("telemetry invalid data")
+	ErrIncompleteResults       = errors.New("search results incomplete")
+	ErrAmbiguousEventRef       = errors.New("ambiguous event reference across multiple sources")
 )
+
+// SourceFreshnessStatus represents explicit CAP-INV-002 per-source availability & freshness states (INV-S02).
+type SourceFreshnessStatus string
+
+const (
+	FreshnessAvailable    SourceFreshnessStatus = "available"
+	FreshnessFresh        SourceFreshnessStatus = "fresh"
+	FreshnessStale        SourceFreshnessStatus = "stale"
+	FreshnessUnknown      SourceFreshnessStatus = "unknown-freshness"
+	FreshnessUnavailable  SourceFreshnessStatus = "unavailable"
+	FreshnessReadFailed   SourceFreshnessStatus = "read-failed"
+	FreshnessUnauthorized SourceFreshnessStatus = "unauthorized"
+)
+
+func validFreshnessStatus(s SourceFreshnessStatus) bool {
+	switch s {
+	case "", FreshnessAvailable, FreshnessFresh, FreshnessStale, FreshnessUnknown,
+		FreshnessUnavailable, FreshnessReadFailed, FreshnessUnauthorized:
+		return true
+	default:
+		return false
+	}
+}
+
+// EventReadErrorKind classifies GetEvent / storage / auth failures distinctly without swallowing them (INV-S03).
+type EventReadErrorKind string
+
+const (
+	EventReadNotFound         EventReadErrorKind = "not-found"
+	EventReadPermissionDenied EventReadErrorKind = "permission-denied"
+	EventReadExpired          EventReadErrorKind = "expired"
+	EventReadCancelled        EventReadErrorKind = "cancelled"
+	EventReadInfrastructure   EventReadErrorKind = "infrastructure"
+	EventReadStorage          EventReadErrorKind = "storage"
+	EventReadInvalidData      EventReadErrorKind = "invalid-data"
+)
+
+// ResultReadFailure records a typed, secret-safe per-event retrieval failure diagnostic (INV-S03).
+type ResultReadFailure struct {
+	Source   string             `json:"source"`
+	EventRef string             `json:"event_ref,omitempty"`
+	Kind     EventReadErrorKind `json:"kind"`
+	Code     string             `json:"code"`
+}
+
+func classifyEventReadError(err error) EventReadErrorKind {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return EventReadCancelled
+	case errors.Is(err, ErrOperationUnauthorized):
+		return EventReadPermissionDenied
+	case errors.Is(err, ErrResultsExpired):
+		return EventReadExpired
+	case errors.Is(err, ErrTelemetryEventNotFound):
+		return EventReadNotFound
+	case errors.Is(err, ErrInvalidStore), errors.Is(err, ErrTelemetryStorageFailure):
+		return EventReadStorage
+	case errors.Is(err, ErrInvalidIdentity), errors.Is(err, ErrTelemetryInvalidData):
+		return EventReadInvalidData
+	default:
+		return EventReadInfrastructure
+	}
+}
 
 var (
 	searchSecretTokenRe = regexp.MustCompile(`(^|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})`)
@@ -121,16 +188,17 @@ func (r TelemetryRecord) Clone() TelemetryRecord {
 	return r
 }
 
-// SourceFreshness models per-source operational availability and freshness for CAP-INV-002.
+// SourceFreshness models per-source operational availability and freshness for CAP-INV-002 (INV-S02).
 type SourceFreshness struct {
-	TenantRef      string    `json:"tenant_ref"`
-	EnvironmentRef string    `json:"environment_ref,omitempty"`
-	Source         string    `json:"source"`
-	Available      bool      `json:"available"`
-	Stale          bool      `json:"stale"`
-	CheckedAt      time.Time `json:"checked_at"`
-	ExpiresAt      time.Time `json:"expires_at,omitempty"`
-	FailureCode    string    `json:"failure_code,omitempty"`
+	TenantRef      string                `json:"tenant_ref"`
+	EnvironmentRef string                `json:"environment_ref,omitempty"`
+	Source         string                `json:"source"`
+	Status         SourceFreshnessStatus `json:"status,omitempty"`
+	Available      bool                  `json:"available"`
+	Stale          bool                  `json:"stale"`
+	CheckedAt      time.Time             `json:"checked_at,omitempty"`
+	ExpiresAt      time.Time             `json:"expires_at,omitempty"`
+	FailureCode    string                `json:"failure_code,omitempty"`
 }
 
 // TelemetryEventStore is the dialect-neutral durable storage contract for immutable telemetry records
@@ -198,6 +266,10 @@ func validateTelemetryRecord(rec TelemetryRecord) error {
 }
 
 func validateSourceFreshness(st SourceFreshness) error {
+	return validateSourceFreshnessMode(st, true)
+}
+
+func validateSourceFreshnessMode(st SourceFreshness, requireCheckedAt bool) error {
 	if strings.TrimSpace(st.TenantRef) == "" || isWildcardScope(st.TenantRef) || !validOpaqueReference(st.TenantRef) {
 		return fmt.Errorf("%w: invalid freshness tenant_ref", ErrInvalidIdentity)
 	}
@@ -207,8 +279,15 @@ func validateSourceFreshness(st SourceFreshness) error {
 	if strings.TrimSpace(st.Source) == "" || isWildcardScope(st.Source) || !validOpaqueReference(st.Source) {
 		return fmt.Errorf("%w: invalid freshness source", ErrInvalidIdentity)
 	}
-	if st.CheckedAt.IsZero() {
+	if !validFreshnessStatus(st.Status) {
+		return fmt.Errorf("%w: invalid freshness status %q", ErrInvalidIdentity, st.Status)
+	}
+	if requireCheckedAt && st.CheckedAt.IsZero() {
 		return fmt.Errorf("%w: freshness checked_at required", ErrInvalidIdentity)
+	}
+	if !requireCheckedAt && st.CheckedAt.IsZero() &&
+		st.Status != FreshnessUnknown && st.Status != FreshnessReadFailed && st.Status != FreshnessUnauthorized {
+		return fmt.Errorf("%w: freshness checked_at required for status %q", ErrInvalidIdentity, st.Status)
 	}
 	if !st.Available && !validOpaqueReference(st.FailureCode) {
 		return fmt.Errorf("%w: unavailable source requires valid failure_code", ErrInvalidIdentity)
@@ -591,6 +670,8 @@ func (s *FileTelemetryEventStore) writeSnapshotAtomic(events []TelemetryRecord, 
 
 // TabularRow is a permission-filtered row returned from a completed or partial Search Job.
 type TabularRow struct {
+	TenantRef       string            `json:"tenant_ref,omitempty"`
+	EnvironmentRef  string            `json:"environment_ref,omitempty"`
 	EventRef        string            `json:"event_ref"`
 	Source          string            `json:"source"`
 	OccurredAt      time.Time         `json:"occurred_at"`
@@ -607,11 +688,15 @@ type AggregateBucket struct {
 }
 
 // QueryExecutionRecord preserves append-only provenance, per-source freshness, matched refs,
-// and expiry metadata for an executed Search Job run.
+// and expiry metadata strictly bound to an executed Search Job run (INV-S10).
 type QueryExecutionRecord struct {
+	JobID            string            `json:"job_id,omitempty"`
 	RunID            string            `json:"run_id"`
 	TenantRef        string            `json:"tenant_ref"`
 	EnvironmentRef   string            `json:"environment_ref"`
+	QueryRef         string            `json:"query_ref,omitempty"`
+	SavedAssetID     string            `json:"saved_asset_id,omitempty"`
+	ActorRef         string            `json:"actor_ref,omitempty"`
 	QueryText        string            `json:"query_text"`
 	QueryVersion     string            `json:"query_version"`
 	CorrelationID    string            `json:"correlation_id"`
@@ -635,11 +720,12 @@ func (r QueryExecutionRecord) Clone() QueryExecutionRecord {
 	return r
 }
 
-// QueryExecutionStore stores append-only execution records keyed by (TenantRef, RunID).
+// QueryExecutionStore stores execution records keyed by (TenantRef, RunID) with orphan cleanup support (INV-S10).
 type QueryExecutionStore interface {
 	SaveExecution(ctx context.Context, rec QueryExecutionRecord) error
 	GetExecution(ctx context.Context, tenantRef, runID string) (QueryExecutionRecord, error)
 	ListExecutions(ctx context.Context, tenantRef string) ([]QueryExecutionRecord, error)
+	DeleteExecution(ctx context.Context, tenantRef, runID string) error
 }
 
 type execKey struct {
@@ -660,12 +746,203 @@ func NewInMemoryQueryExecutionStore() *InMemoryQueryExecutionStore {
 func validateExecutionRecord(rec QueryExecutionRecord) error {
 	if !validOpaqueReference(rec.TenantRef) || isWildcardScope(rec.TenantRef) ||
 		!validOpaqueReference(rec.EnvironmentRef) || isWildcardScope(rec.EnvironmentRef) ||
+		!validOpaqueReference(rec.JobID) || isWildcardScope(rec.JobID) ||
 		!validOpaqueReference(rec.RunID) || !validOpaqueReference(rec.QueryVersion) ||
 		!validOpaqueReference(rec.CorrelationID) || len(rec.RequestedSources) == 0 ||
 		!rec.TimeStart.Before(rec.TimeEnd) || rec.ExecutedAt.IsZero() || rec.ExpiresAt.IsZero() {
 		return ErrInvalidIdentity
 	}
+	if !rec.ExpiresAt.After(rec.ExecutedAt) || rec.ExpiresAt.Sub(rec.ExecutedAt) > maxExecutionResultTTL {
+		return ErrInvalidIdentity
+	}
+	if strings.TrimSpace(rec.QueryText) == "" || strings.TrimSpace(rec.QueryText) != rec.QueryText ||
+		ContainsRawSecret(rec.QueryText) || !ValidateQueryStructure(rec.QueryText) {
+		return ErrInvalidIdentity
+	}
+	if rec.QueryRef != "" && (!validOpaqueReference(rec.QueryRef) || isWildcardScope(rec.QueryRef)) {
+		return ErrInvalidIdentity
+	}
+	if rec.SavedAssetID != "" && (!validOpaqueReference(rec.SavedAssetID) || isWildcardScope(rec.SavedAssetID)) {
+		return ErrInvalidIdentity
+	}
+	if rec.ActorRef != "" && (!validOpaqueReference(rec.ActorRef) || isWildcardScope(rec.ActorRef)) {
+		return ErrInvalidIdentity
+	}
+	reqSet := make(map[string]bool, len(rec.RequestedSources))
+	for _, s := range rec.RequestedSources {
+		if !validOpaqueReference(s) || isWildcardScope(s) || reqSet[s] {
+			return ErrInvalidIdentity
+		}
+		reqSet[s] = true
+	}
+	compSet := make(map[string]bool, len(rec.CompletedSources))
+	for _, s := range rec.CompletedSources {
+		if !reqSet[s] || compSet[s] {
+			return ErrInvalidIdentity
+		}
+		compSet[s] = true
+	}
+	failSet := make(map[string]bool, len(rec.FailedSources))
+	for _, f := range rec.FailedSources {
+		if !reqSet[f.Source] || compSet[f.Source] || failSet[f.Source] || !validOpaqueReference(f.Code) {
+			return ErrInvalidIdentity
+		}
+		failSet[f.Source] = true
+	}
+	if len(compSet)+len(failSet) != len(reqSet) {
+		return ErrInvalidIdentity
+	}
+	seenRefs := make(map[ResultReference]bool, len(rec.ResultRefs))
+	for _, r := range rec.ResultRefs {
+		if !compSet[r.Source] || !validOpaqueReference(r.Ref) || seenRefs[r] {
+			return ErrInvalidIdentity
+		}
+		seenRefs[r] = true
+	}
+	seenFresh := make(map[string]bool, len(rec.SourceFreshness))
+	for _, fr := range rec.SourceFreshness {
+		if err := validateSourceFreshnessMode(fr, false); err != nil {
+			return ErrInvalidIdentity
+		}
+		if fr.TenantRef != rec.TenantRef || (fr.EnvironmentRef != "" && fr.EnvironmentRef != rec.EnvironmentRef) ||
+			!reqSet[fr.Source] || seenFresh[fr.Source] {
+			return ErrInvalidIdentity
+		}
+		seenFresh[fr.Source] = true
+	}
 	return nil
+}
+
+// ValidateExecutionBinding verifies full cryptographic/structural alignment between a canonical
+// SearchJob and its QueryExecutionRecord (INV-S10 / INV-S06). Fails closed on any mismatch.
+func ValidateExecutionBinding(job SearchJob, rec QueryExecutionRecord) error {
+	if err := validateJobIdentity(job); err != nil {
+		return err
+	}
+	if err := validateExecutionRecord(rec); err != nil {
+		return err
+	}
+	if rec.JobID != job.ID ||
+		rec.RunID != job.RunID ||
+		rec.TenantRef != job.Provenance.TenantRef ||
+		rec.EnvironmentRef != job.Provenance.EnvironmentRef ||
+		rec.QueryText != job.Provenance.QueryText ||
+		rec.QueryVersion != job.Provenance.QueryVersion ||
+		rec.CorrelationID != job.Provenance.CorrelationID ||
+		!rec.TimeStart.Equal(job.Provenance.TimeStart) ||
+		!rec.TimeEnd.Equal(job.Provenance.TimeEnd) {
+		return ErrInvalidIdentity
+	}
+	if rec.QueryRef != job.Provenance.QueryRef {
+		return ErrInvalidIdentity
+	}
+	if rec.SavedAssetID != job.Provenance.SavedAssetID {
+		return ErrInvalidIdentity
+	}
+	if job.Provenance.ActorRef != "" && rec.ActorRef != job.Provenance.ActorRef {
+		return ErrInvalidIdentity
+	}
+	jobReq := uniqueSortedStrings(job.Provenance.Sources)
+	recReq := uniqueSortedStrings(rec.RequestedSources)
+	if !equalStringSlices(jobReq, recReq) {
+		return ErrInvalidIdentity
+	}
+	if !equalSourceFailures(job.FailedSources, rec.FailedSources) {
+		return ErrInvalidIdentity
+	}
+	if !equalResultReferences(job.ResultRefs, rec.ResultRefs) {
+		return ErrInvalidIdentity
+	}
+	switch job.State {
+	case JobCompleted:
+		if len(rec.FailedSources) != 0 || len(rec.CompletedSources) != len(rec.RequestedSources) {
+			return ErrInvalidIdentity
+		}
+	case JobPartial:
+		if len(rec.FailedSources) == 0 || len(rec.CompletedSources) == 0 {
+			return ErrInvalidIdentity
+		}
+	default:
+		return ErrIllegalTransition
+	}
+	return nil
+}
+
+func uniqueSortedStrings(in []string) []string {
+	set := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if !set[s] {
+			set[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalSourceFailures(a, b []SourceFailure) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ca := append([]SourceFailure(nil), a...)
+	cb := append([]SourceFailure(nil), b...)
+	sort.Slice(ca, func(i, j int) bool {
+		if ca[i].Source != ca[j].Source {
+			return ca[i].Source < ca[j].Source
+		}
+		return ca[i].Code < ca[j].Code
+	})
+	sort.Slice(cb, func(i, j int) bool {
+		if cb[i].Source != cb[j].Source {
+			return cb[i].Source < cb[j].Source
+		}
+		return cb[i].Code < cb[j].Code
+	})
+	for i := range ca {
+		if ca[i] != cb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalResultReferences(a, b []ResultReference) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ca := append([]ResultReference(nil), a...)
+	cb := append([]ResultReference(nil), b...)
+	sort.Slice(ca, func(i, j int) bool {
+		if ca[i].Source != ca[j].Source {
+			return ca[i].Source < ca[j].Source
+		}
+		return ca[i].Ref < ca[j].Ref
+	})
+	sort.Slice(cb, func(i, j int) bool {
+		if cb[i].Source != cb[j].Source {
+			return cb[i].Source < cb[j].Source
+		}
+		return cb[i].Ref < cb[j].Ref
+	})
+	for i := range ca {
+		if ca[i] != cb[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *InMemoryQueryExecutionStore) snapshotLocked() []QueryExecutionRecord {
@@ -769,7 +1046,37 @@ func (s *InMemoryQueryExecutionStore) ListExecutions(ctx context.Context, tenant
 	return out, nil
 }
 
-// FileQueryExecutionStore persists QueryExecutionRecord snapshots durably with cross-instance
+// DeleteExecution removes an uncommitted/orphaned execution record cleanly (INV-S10).
+func (s *InMemoryQueryExecutionStore) DeleteExecution(ctx context.Context, tenantRef, runID string) error {
+	if s == nil {
+		return ErrInvalidStore
+	}
+	if ctx == nil {
+		return context.Canceled
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !validOpaqueReference(tenantRef) || isWildcardScope(tenantRef) || !validOpaqueReference(runID) {
+		return nil
+	}
+	key := execKey{tenantRef: tenantRef, runID: runID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, exists := s.records[key]
+	if !exists {
+		return nil
+	}
+	delete(s.records, key)
+	if s.onCommit != nil {
+		if err := s.onCommit(s.snapshotLocked()); err != nil {
+			s.records[key] = prev
+			return fmt.Errorf("%w: delete execution record: %v", ErrInvalidStore, err)
+		}
+	}
+	return nil
+}
+
 // file locking (Option A: reload-before-read, reload-before-write, 0600 + dir fsync).
 type FileQueryExecutionStore struct {
 	*InMemoryQueryExecutionStore
@@ -900,6 +1207,10 @@ func (s *FileQueryExecutionStore) ListExecutions(ctx context.Context, tenantRef 
 	return out, err
 }
 
+func (s *FileQueryExecutionStore) DeleteExecution(ctx context.Context, tenantRef, runID string) error {
+	return s.withFileLock(ctx, func() error { return s.InMemoryQueryExecutionStore.DeleteExecution(ctx, tenantRef, runID) })
+}
+
 func (s *FileQueryExecutionStore) writeSnapshotAtomic(records []QueryExecutionRecord) error {
 	return writeBoundedRegularSnapshot(s.path, ".query-exec-*.tmp", execSnapshot{
 		SchemaVersion: 1,
@@ -916,10 +1227,33 @@ func (s *FileQueryExecutionStore) writeSnapshotAtomic(records []QueryExecutionRe
 // tenant/environment/source/time scoping, per-source partial failure & freshness reporting,
 // and append-only execution record persistence.
 type DeterministicQueryBackend struct {
-	events    TelemetryEventStore
-	execs     QueryExecutionStore
-	now       func() time.Time
-	resultTTL time.Duration
+	mu         sync.RWMutex
+	events     TelemetryEventStore
+	execs      QueryExecutionStore
+	readPolicy TelemetryReadPolicy
+	now        func() time.Time
+	resultTTL  time.Duration
+}
+
+// WithReadPolicy attaches a canonical TelemetryReadPolicy so search predicate matching
+// enforces identical field-redaction and per-source read boundaries as result projection (INV-S01).
+func (b *DeterministicQueryBackend) WithReadPolicy(policy TelemetryReadPolicy) *DeterministicQueryBackend {
+	if b != nil && !isNilInterface(policy) {
+		b.mu.Lock()
+		b.readPolicy = policy
+		b.mu.Unlock()
+	}
+	return b
+}
+
+func (b *DeterministicQueryBackend) currentReadPolicy() TelemetryReadPolicy {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	rp := b.readPolicy
+	b.mu.RUnlock()
+	return rp
 }
 
 // NewDeterministicQueryBackend constructs a dialect-neutral query backend.
@@ -1002,50 +1336,142 @@ func (b *DeterministicQueryBackend) Execute(ctx context.Context, req BackendRequ
 	completedSources := make([]string, 0, len(uniqueSources))
 	failedSources := make([]SourceFailure, 0)
 	freshnessList := make([]SourceFreshness, 0, len(uniqueSources))
+	refs := make([]ResultReference, 0)
 
+	// INV-S02: Query freshness and telemetry events per source so a single source error never
+	// discards healthy source results, and missing freshness metadata is reported explicitly as
+	// FreshnessUnknown (zero CheckedAt) instead of fabricated Fresh/Available.
 	for _, src := range uniqueSources {
 		if ctx.Err() != nil {
-			return BackendResult{}, ctx.Err()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return BackendResult{}, ctx.Err()
+			}
+			// Preserve already-completed sources on partial deadline expiry.
+			failedSources = append(failedSources, SourceFailure{Source: src, Code: "context-deadline"})
+			freshnessList = append(freshnessList, SourceFreshness{
+				TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, Source: src,
+				Status: FreshnessReadFailed, Available: false, FailureCode: "context-deadline",
+			})
+			continue
 		}
+		var readDec TelemetryReadDecision
+		if rp := b.currentReadPolicy(); rp != nil && !isNilInterface(rp) {
+			if !validOpaqueReference(req.ActorRef) || isWildcardScope(req.ActorRef) {
+				failedSources = append(failedSources, SourceFailure{Source: src, Code: "source-unauthorized"})
+				freshnessList = append(freshnessList, SourceFreshness{
+					TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, Source: src,
+					Status: FreshnessUnauthorized, Available: false, FailureCode: "source-unauthorized",
+				})
+				continue
+			}
+			dec, pErr := rp.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
+				ActorRef: req.ActorRef, TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+				JobID: req.JobID, RunID: req.RunID, Source: src,
+			})
+			if pErr != nil {
+				if errors.Is(pErr, context.Canceled) {
+					return BackendResult{}, pErr
+				}
+				failedSources = append(failedSources, SourceFailure{Source: src, Code: "source-unauthorized"})
+				freshnessList = append(freshnessList, SourceFreshness{
+					TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, Source: src,
+					Status: FreshnessUnauthorized, Available: false, FailureCode: "source-unauthorized",
+				})
+				continue
+			}
+			if !dec.Allowed || !dec.TelemetryReadAllowed {
+				failedSources = append(failedSources, SourceFailure{Source: src, Code: "source-unauthorized"})
+				freshnessList = append(freshnessList, SourceFreshness{
+					TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, Source: src,
+					Status: FreshnessUnauthorized, Available: false, FailureCode: "source-unauthorized",
+				})
+				continue
+			}
+			readDec = dec
+		}
+
 		fr, ok, fErr := b.events.GetSourceFreshness(ctx, req.TenantRef, req.EnvironmentRef, src)
 		if fErr != nil {
-			return BackendResult{}, fErr
+			if errors.Is(fErr, context.Canceled) {
+				return BackendResult{}, fErr
+			}
+			code := "freshness-read-failed"
+			status := FreshnessReadFailed
+			if errors.Is(fErr, ErrOperationUnauthorized) {
+				code = "source-unauthorized"
+				status = FreshnessUnauthorized
+			}
+			freshnessList = append(freshnessList, SourceFreshness{
+				TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, Source: src,
+				Status: status, Available: false, FailureCode: code,
+			})
+			failedSources = append(failedSources, SourceFailure{Source: src, Code: code})
+			continue
 		}
 		if !ok {
 			fr = SourceFreshness{
 				TenantRef:      req.TenantRef,
 				EnvironmentRef: req.EnvironmentRef,
 				Source:         src,
+				Status:         FreshnessUnknown,
 				Available:      true,
 				Stale:          false,
-				CheckedAt:      now,
 			}
-		} else if !fr.ExpiresAt.IsZero() && !now.Before(fr.ExpiresAt) {
-			fr.Stale = true
+		} else {
+			if !fr.Available {
+				fr.Status = FreshnessUnavailable
+			} else if fr.Stale || (!fr.ExpiresAt.IsZero() && !now.Before(fr.ExpiresAt)) {
+				fr.Stale = true
+				fr.Status = FreshnessStale
+			} else if !fr.ExpiresAt.IsZero() {
+				fr.Status = FreshnessFresh
+			} else if fr.Status == "" {
+				fr.Status = FreshnessAvailable
+			}
 		}
-		freshnessList = append(freshnessList, fr)
 		if !fr.Available {
 			code := fr.FailureCode
 			if !validOpaqueReference(code) {
 				code = "source-unavailable"
 			}
+			fr.FailureCode = code
+			freshnessList = append(freshnessList, fr)
 			failedSources = append(failedSources, SourceFailure{Source: src, Code: code})
 			continue
 		}
-		completedSources = append(completedSources, src)
-	}
 
-	refs := make([]ResultReference, 0)
-	if len(completedSources) > 0 {
-		records, qErr := b.events.QueryEvents(ctx, req.TenantRef, req.EnvironmentRef, completedSources, req.TimeStart, req.TimeEnd)
+		records, qErr := b.events.QueryEvents(ctx, req.TenantRef, req.EnvironmentRef, []string{src}, req.TimeStart, req.TimeEnd)
 		if qErr != nil {
-			return BackendResult{}, qErr
+			if errors.Is(qErr, context.Canceled) {
+				return BackendResult{}, qErr
+			}
+			code := "source-read-failed"
+			status := FreshnessReadFailed
+			if errors.Is(qErr, ErrOperationUnauthorized) {
+				code = "source-unauthorized"
+				status = FreshnessUnauthorized
+			} else if errors.Is(qErr, context.DeadlineExceeded) {
+				code = "context-deadline"
+			}
+			freshnessList = append(freshnessList, SourceFreshness{
+				TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef, Source: src,
+				Status: status, Available: false, FailureCode: code,
+			})
+			failedSources = append(failedSources, SourceFailure{Source: src, Code: code})
+			continue
 		}
+
+		freshnessList = append(freshnessList, fr)
+		completedSources = append(completedSources, src)
 		for _, rec := range records {
 			if ctx.Err() != nil {
 				return BackendResult{}, ctx.Err()
 			}
-			if matchDialectNeutralExpr(rec, predExpr) {
+			evalRec := rec
+			if len(readDec.RedactedFields) > 0 {
+				evalRec = RedactTelemetryRecord(rec, readDec)
+			}
+			if matchDialectNeutralExpr(evalRec, predExpr) {
 				refs = append(refs, ResultReference{Source: rec.Source, Ref: rec.EventRef})
 			}
 		}
@@ -1064,11 +1490,15 @@ func (b *DeterministicQueryBackend) Execute(ctx context.Context, req BackendRequ
 	if ttl <= 0 || ttl > maxExecutionResultTTL {
 		ttl = defaultExecutionResultTTL
 	}
-	if b.execs != nil && validOpaqueReference(req.RunID) {
+	if b.execs != nil && validOpaqueReference(req.RunID) && validOpaqueReference(req.JobID) {
 		execRec := QueryExecutionRecord{
+			JobID:            req.JobID,
 			RunID:            req.RunID,
 			TenantRef:        req.TenantRef,
 			EnvironmentRef:   req.EnvironmentRef,
+			QueryRef:         req.QueryRef,
+			SavedAssetID:     req.SavedAssetID,
+			ActorRef:         req.ActorRef,
 			QueryText:        strings.TrimSpace(req.QueryText),
 			QueryVersion:     req.QueryVersion,
 			CorrelationID:    req.CorrelationID,
@@ -1096,8 +1526,12 @@ func (b *DeterministicQueryBackend) Execute(ctx context.Context, req BackendRequ
 	}, nil
 }
 
-// ResultQueryRequest retrieves permission-filtered tabular and aggregated results for an executed Search Job.
+// ResultQueryRequest retrieves canonical policy-enforced tabular and aggregated results for an executed Search Job.
+// INV-S01: Policy (TelemetryReadPolicy) and ActorRef are MANDATORY; caller-supplied AuthorizedSources,
+// Permissions, RawAccessAllowed, and RenderedAccessAllowed are NEVER trusted as standalone authority.
 type ResultQueryRequest struct {
+	ActorRef               string
+	Policy                 TelemetryReadPolicy
 	TenantRef              string
 	AuthorizedTenants      []string
 	EnvironmentRef         string
@@ -1113,24 +1547,28 @@ type ResultQueryRequest struct {
 }
 
 // SearchResultsPage carries bounded tabular rows, aggregations, partial/freshness diagnostics,
-// and explicit expired-result signaling without fabricating results.
+// explicit retrieval failure diagnostics (INV-S03), and expired-result signaling without fabricating results.
 type SearchResultsPage struct {
-	JobID           string            `json:"job_id"`
-	RunID           string            `json:"run_id"`
-	JobState        JobState          `json:"job_state"`
-	FunctionalState string            `json:"functional_state"`
-	Expired         bool              `json:"expired"`
-	TotalMatches    int               `json:"total_matches"`
-	Offset          int               `json:"offset"`
-	Limit           int               `json:"limit"`
-	Rows            []TabularRow      `json:"rows"`
-	Aggregations    []AggregateBucket `json:"aggregations,omitempty"`
-	FailedSources   []SourceFailure   `json:"failed_sources,omitempty"`
-	SourceFreshness []SourceFreshness `json:"source_freshness,omitempty"`
+	JobID              string              `json:"job_id"`
+	RunID              string              `json:"run_id"`
+	JobState           JobState            `json:"job_state"`
+	FunctionalState    string              `json:"functional_state"`
+	Expired            bool                `json:"expired"`
+	Incomplete         bool                `json:"incomplete,omitempty"`
+	MissingResultCount int                 `json:"missing_result_count,omitempty"`
+	ReadFailures       []ResultReadFailure `json:"read_failures,omitempty"`
+	TotalMatches       int                 `json:"total_matches"`
+	Offset             int                 `json:"offset"`
+	Limit              int                 `json:"limit"`
+	Rows               []TabularRow        `json:"rows"`
+	Aggregations       []AggregateBucket   `json:"aggregations,omitempty"`
+	FailedSources      []SourceFailure     `json:"failed_sources"`
+	SourceFreshness    []SourceFreshness   `json:"source_freshness"`
 }
 
 // QueryAuthorizedResults loads paginated tabular results & deterministic aggregations for a SearchJob
-// while re-evaluating tenant, environment, source, permission, raw/rendered separation, and expiry TTL.
+// while strictly enforcing canonical TelemetryReadPolicy (INV-S01), full QueryExecutionRecord binding (INV-S10),
+// expiry TTL, field redaction before projection/aggregation, and typed GetEvent error handling (INV-S03).
 func QueryAuthorizedResults(
 	ctx context.Context,
 	jobs SearchJobStore,
@@ -1148,20 +1586,43 @@ func QueryAuthorizedResults(
 	if isNilInterface(jobs) || isNilInterface(execs) || isNilInterface(events) {
 		return SearchResultsPage{}, ErrInvalidStore
 	}
-	if !validOpaqueReference(req.TenantRef) || isWildcardScope(req.TenantRef) || containsWildcardScope(req.AuthorizedTenants) || !contains(req.AuthorizedTenants, req.TenantRef) {
+	if isNilInterface(req.Policy) || !validOpaqueReference(req.ActorRef) || isWildcardScope(req.ActorRef) {
 		return SearchResultsPage{}, ErrOperationUnauthorized
 	}
-	if !validOpaqueReference(req.EnvironmentRef) || isWildcardScope(req.EnvironmentRef) || len(req.AuthorizedEnvironments) == 0 || containsWildcardScope(req.AuthorizedEnvironments) || !contains(req.AuthorizedEnvironments, req.EnvironmentRef) {
+	if !validOpaqueReference(req.TenantRef) || isWildcardScope(req.TenantRef) {
 		return SearchResultsPage{}, ErrOperationUnauthorized
 	}
-	perms := stringSet(req.Permissions)
-	if !perms[PermissionSearchJobRead] || !perms[PermissionTelemetryRead] {
+	if len(req.AuthorizedTenants) > 0 && (containsWildcardScope(req.AuthorizedTenants) || !contains(req.AuthorizedTenants, req.TenantRef)) {
+		return SearchResultsPage{}, ErrOperationUnauthorized
+	}
+	if !validOpaqueReference(req.EnvironmentRef) || isWildcardScope(req.EnvironmentRef) {
+		return SearchResultsPage{}, ErrOperationUnauthorized
+	}
+	if len(req.AuthorizedEnvironments) > 0 && (containsWildcardScope(req.AuthorizedEnvironments) || !contains(req.AuthorizedEnvironments, req.EnvironmentRef)) {
 		return SearchResultsPage{}, ErrOperationUnauthorized
 	}
 	if containsWildcardScope(req.AuthorizedSources) {
 		return SearchResultsPage{}, ErrOperationUnauthorized
 	}
-	authSources := stringSet(req.AuthorizedSources)
+
+	// Enforce live scope-level policy BEFORE reading job/events (never trust req.Permissions alone, INV-S01).
+	scopeDec, scopeErr := req.Policy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
+		ActorRef:       req.ActorRef,
+		TenantRef:      req.TenantRef,
+		EnvironmentRef: req.EnvironmentRef,
+		JobID:          req.JobID,
+		AggregateField: strings.TrimSpace(req.AggregateByField),
+	})
+	if scopeErr != nil {
+		return SearchResultsPage{}, scopeErr
+	}
+	if !scopeDec.Allowed || !scopeDec.SearchJobReadAllowed || !scopeDec.TelemetryReadAllowed {
+		return SearchResultsPage{}, ErrOperationUnauthorized
+	}
+	aggField := strings.TrimSpace(req.AggregateByField)
+	if aggField != "" && (!scopeDec.AggregateAllowed || isFieldRedacted(scopeDec.RedactedFields, aggField)) {
+		return SearchResultsPage{}, ErrOperationUnauthorized
+	}
 
 	job, err := jobs.Get(ctx, req.TenantRef, req.JobID)
 	if err != nil {
@@ -1177,12 +1638,60 @@ func QueryAuthorizedResults(
 	if err != nil {
 		return SearchResultsPage{}, err
 	}
-	if execRec.EnvironmentRef != req.EnvironmentRef {
-		return SearchResultsPage{}, ErrExecutionNotFound
+	// INV-S10: Strictly validate execution record integrity and exact canonical SearchJob binding.
+	if err := ValidateExecutionBinding(job, execRec); err != nil {
+		return SearchResultsPage{}, err
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+
+	// Evaluate per-source live authorization strictly from req.Policy (never trusting req.AuthorizedSources).
+	sourceDecisions := make(map[string]TelemetryReadDecision, len(execRec.RequestedSources))
+	authorizedSources := make(map[string]bool, len(execRec.RequestedSources))
+	readFailures := make([]ResultReadFailure, 0)
+	missingCount := 0
+	var fatalReadErr error
+	for _, src := range execRec.RequestedSources {
+		dec, dErr := req.Policy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
+			ActorRef:       req.ActorRef,
+			TenantRef:      req.TenantRef,
+			EnvironmentRef: req.EnvironmentRef,
+			JobID:          job.ID,
+			RunID:          job.RunID,
+			Source:         src,
+			AggregateField: aggField,
+		})
+		if dErr != nil {
+			if errors.Is(dErr, context.Canceled) || errors.Is(dErr, context.DeadlineExceeded) {
+				return SearchResultsPage{}, dErr
+			}
+			// P1-04 / INV-S03: Never silently drop a source on transient PDP/RPC error!
+			readFailures = append(readFailures, ResultReadFailure{Source: src, Kind: EventReadInfrastructure, Code: "policy-evaluation-failed"})
+			srcMissing := 0
+			for _, ref := range execRec.ResultRefs {
+				if ref.Source == src {
+					srcMissing++
+				}
+			}
+			if srcMissing == 0 {
+				srcMissing = 1
+			}
+			missingCount += srcMissing
+			if fatalReadErr == nil {
+				fatalReadErr = fmt.Errorf("%w: telemetry source read policy evaluation failed", ErrTelemetryInfrastructure)
+			}
+			continue
+		}
+		if dec.Allowed && dec.SearchJobReadAllowed && dec.TelemetryReadAllowed {
+			if aggField != "" && (!dec.AggregateAllowed || isFieldRedacted(dec.RedactedFields, aggField)) {
+				return SearchResultsPage{}, ErrOperationUnauthorized
+			}
+			sourceDecisions[src] = dec
+			authorizedSources[src] = true
+		}
+	}
+
 	if !now.UTC().Before(execRec.ExpiresAt.UTC()) {
 		return SearchResultsPage{
 			JobID:           job.ID,
@@ -1190,8 +1699,9 @@ func QueryAuthorizedResults(
 			JobState:        job.State,
 			FunctionalState: FunctionalJobStateExpired,
 			Expired:         true,
-			FailedSources:   filterFailuresByAuthorized(execRec.FailedSources, authSources),
-			SourceFreshness: filterFreshnessByAuthorized(execRec.SourceFreshness, authSources),
+			Rows:            make([]TabularRow, 0),
+			FailedSources:   filterFailuresByAuthorized(execRec.FailedSources, authorizedSources),
+			SourceFreshness: filterFreshnessByAuthorized(execRec.SourceFreshness, authorizedSources),
 		}, ErrResultsExpired
 	}
 
@@ -1207,24 +1717,112 @@ func QueryAuthorizedResults(
 		offset = 0
 	}
 
-	// Re-authorize every matched source and load only permitted records (never leak revoked sources!).
-	authorizedRecords := make([]TelemetryRecord, 0, len(execRec.ResultRefs))
+	type authorizedRowRecord struct {
+		rec TelemetryRecord
+		dec TelemetryReadDecision
+	}
+
+	authorizedRecords := make([]authorizedRowRecord, 0, len(execRec.ResultRefs))
+
+	// INV-S01 & INV-S03: Re-authorize EVERY matched event via canonical TelemetryReadPolicy,
+	// classify EVERY GetEvent error distinctly, validate returned record integrity, and
+	// redact BEFORE projection or aggregation!
 	for _, ref := range execRec.ResultRefs {
-		if !authSources[ref.Source] {
+		if !authorizedSources[ref.Source] {
 			continue
 		}
+		evDec, pErr := req.Policy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
+			ActorRef:       req.ActorRef,
+			TenantRef:      req.TenantRef,
+			EnvironmentRef: req.EnvironmentRef,
+			JobID:          job.ID,
+			RunID:          job.RunID,
+			Source:         ref.Source,
+			EventRef:       ref.Ref,
+			AggregateField: aggField,
+		})
+		if pErr != nil {
+			if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
+				return SearchResultsPage{}, pErr
+			}
+			readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, Kind: EventReadInfrastructure, Code: "policy-evaluation-failed"})
+			missingCount++
+			if fatalReadErr == nil {
+				fatalReadErr = fmt.Errorf("%w: telemetry read policy evaluation failed", ErrTelemetryInfrastructure)
+			}
+			continue
+		}
+		if !evDec.Allowed || !evDec.SearchJobReadAllowed || !evDec.TelemetryReadAllowed {
+			readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, Kind: EventReadPermissionDenied, Code: "event-permission-denied"})
+			missingCount++
+			continue
+		}
+		if aggField != "" && (!evDec.AggregateAllowed || isFieldRedacted(evDec.RedactedFields, aggField)) {
+			return SearchResultsPage{}, ErrOperationUnauthorized
+		}
+
 		ev, gErr := events.GetEvent(ctx, req.TenantRef, req.EnvironmentRef, ref.Source, ref.Ref)
 		if gErr != nil {
+			kind := classifyEventReadError(gErr)
+			switch kind {
+			case EventReadCancelled:
+				return SearchResultsPage{}, gErr
+			case EventReadExpired:
+				return SearchResultsPage{
+					JobID:           job.ID,
+					RunID:           job.RunID,
+					JobState:        job.State,
+					FunctionalState: FunctionalJobStateExpired,
+					Expired:         true,
+					Rows:            make([]TabularRow, 0),
+					FailedSources:   filterFailuresByAuthorized(execRec.FailedSources, authorizedSources),
+					SourceFreshness: filterFreshnessByAuthorized(execRec.SourceFreshness, authorizedSources),
+				}, ErrResultsExpired
+			case EventReadPermissionDenied:
+				readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, Kind: kind, Code: "event-permission-denied"})
+				missingCount++
+			case EventReadNotFound:
+				readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, EventRef: ref.Ref, Kind: kind, Code: "event-not-found"})
+				missingCount++
+			case EventReadStorage:
+				readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, EventRef: ref.Ref, Kind: kind, Code: "telemetry-storage-error"})
+				missingCount++
+				if fatalReadErr == nil {
+					fatalReadErr = fmt.Errorf("%w: %v", ErrTelemetryStorageFailure, gErr)
+				}
+			case EventReadInvalidData:
+				readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, EventRef: ref.Ref, Kind: kind, Code: "telemetry-invalid-data"})
+				missingCount++
+				if fatalReadErr == nil {
+					fatalReadErr = fmt.Errorf("%w: %v", ErrTelemetryInvalidData, gErr)
+				}
+			default:
+				readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, EventRef: ref.Ref, Kind: EventReadInfrastructure, Code: "telemetry-infrastructure-error"})
+				missingCount++
+				if fatalReadErr == nil {
+					fatalReadErr = fmt.Errorf("%w: %v", ErrTelemetryInfrastructure, gErr)
+				}
+			}
 			continue
 		}
-		authorizedRecords = append(authorizedRecords, ev)
+		if ev.TenantRef != req.TenantRef || ev.EnvironmentRef != req.EnvironmentRef ||
+			ev.Source != ref.Source || ev.EventRef != ref.Ref || validateTelemetryRecord(ev) != nil {
+			readFailures = append(readFailures, ResultReadFailure{Source: ref.Source, EventRef: ref.Ref, Kind: EventReadInvalidData, Code: "telemetry-record-corrupt"})
+			missingCount++
+			if fatalReadErr == nil {
+				fatalReadErr = ErrTelemetryInvalidData
+			}
+			continue
+		}
+		// Redact BEFORE any aggregation or row projection (INV-S01).
+		redacted := RedactTelemetryRecord(ev, evDec)
+		authorizedRecords = append(authorizedRecords, authorizedRowRecord{rec: redacted, dec: evDec})
 	}
 
 	aggCounts := make(map[string]int)
-	aggField := strings.TrimSpace(req.AggregateByField)
 	if aggField != "" {
-		for _, rec := range authorizedRecords {
-			val := extractSafeFieldValue(rec, aggField)
+		for _, item := range authorizedRecords {
+			val := extractSafeFieldValue(item.rec, aggField)
 			if val == "" {
 				val = "(missing)"
 			}
@@ -1248,7 +1846,8 @@ func QueryAuthorizedResults(
 		if endIdx > len(authorizedRecords) {
 			endIdx = len(authorizedRecords)
 		}
-		for _, rec := range authorizedRecords[offset:endIdx] {
+		for _, item := range authorizedRecords[offset:endIdx] {
+			rec := item.rec
 			fields := make(map[string]string, len(rec.SourceFields)+len(rec.NormalizedFields))
 			for k, v := range rec.SourceFields {
 				fields[k] = v
@@ -1257,36 +1856,53 @@ func QueryAuthorizedResults(
 				fields[k] = v
 			}
 			row := TabularRow{
-				EventRef:   rec.EventRef,
-				Source:     rec.Source,
-				OccurredAt: rec.OccurredAt,
-				IngestedAt: rec.IngestedAt,
-				Fields:     fields,
+				TenantRef:      rec.TenantRef,
+				EnvironmentRef: rec.EnvironmentRef,
+				EventRef:       rec.EventRef,
+				Source:         rec.Source,
+				OccurredAt:     rec.OccurredAt,
+				IngestedAt:     rec.IngestedAt,
+				Fields:         fields,
 			}
-			if req.RenderedAccessAllowed && len(rec.RenderedPayload) > 0 && utf8.Valid(rec.RenderedPayload) {
+			// Intersect server-side TelemetryReadPolicy with client display opt-in (never elevate beyond policy).
+			allowRendered := item.dec.RenderedAllowed && len(item.dec.RedactedFields) == 0 && req.RenderedAccessAllowed
+			allowRaw := item.dec.RawAllowed && len(item.dec.RedactedFields) == 0 && req.RawAccessAllowed
+			if allowRendered && len(rec.RenderedPayload) > 0 && utf8.Valid(rec.RenderedPayload) {
 				row.RenderedSummary = string(rec.RenderedPayload)
 			}
-			if req.RawAccessAllowed && len(rec.RawPayload) > 0 && utf8.Valid(rec.RawPayload) {
+			if allowRaw && len(rec.RawPayload) > 0 && utf8.Valid(rec.RawPayload) {
 				row.RawPayload = string(rec.RawPayload)
 			}
 			rows = append(rows, row)
 		}
 	}
 
-	return SearchResultsPage{
-		JobID:           job.ID,
-		RunID:           job.RunID,
-		JobState:        job.State,
-		FunctionalState: string(job.State),
-		Expired:         false,
-		TotalMatches:    len(authorizedRecords),
-		Offset:          offset,
-		Limit:           limit,
-		Rows:            rows,
-		Aggregations:    aggBuckets,
-		FailedSources:   filterFailuresByAuthorized(execRec.FailedSources, authSources),
-		SourceFreshness: filterFreshnessByAuthorized(execRec.SourceFreshness, authSources),
-	}, nil
+	incomplete := len(readFailures) > 0 || missingCount > 0
+	functionalState := string(job.State)
+	if incomplete && functionalState == string(JobCompleted) {
+		functionalState = string(JobPartial)
+	}
+	page := SearchResultsPage{
+		JobID:              job.ID,
+		RunID:              job.RunID,
+		JobState:           job.State,
+		FunctionalState:    functionalState,
+		Expired:            false,
+		Incomplete:         incomplete,
+		MissingResultCount: missingCount,
+		ReadFailures:       readFailures,
+		TotalMatches:       len(authorizedRecords),
+		Offset:             offset,
+		Limit:              limit,
+		Rows:               rows,
+		Aggregations:       aggBuckets,
+		FailedSources:      filterFailuresByAuthorized(execRec.FailedSources, authorizedSources),
+		SourceFreshness:    filterFreshnessByAuthorized(execRec.SourceFreshness, authorizedSources),
+	}
+	if fatalReadErr != nil {
+		return page, fatalReadErr
+	}
+	return page, nil
 }
 
 func filterFailuresByAuthorized(in []SourceFailure, auth map[string]bool) []SourceFailure {
@@ -1315,6 +1931,11 @@ func filterFreshnessByAuthorized(in []SourceFreshness, auth map[string]bool) []S
 
 // CaseResultLinkRequest prepares an audited link between selected Search Job results and a Case.
 type CaseResultLinkRequest struct {
+	Policy                 TelemetryReadPolicy
+	ExecutionStore         QueryExecutionStore
+	HandoffStore           CaseLinkHandoffStore
+	Now                    func() time.Time
+	TTL                    time.Duration
 	TenantRef              string
 	AuthorizedTenants      []string
 	EnvironmentRef         string
@@ -1324,6 +1945,7 @@ type CaseResultLinkRequest struct {
 	ActorRef               string
 	JobID                  string
 	CaseRef                string
+	SelectedResults        []ResultReference
 	SelectedEventRefs      []string
 	Rationale              string
 	CorrelationID          string
@@ -1338,19 +1960,24 @@ type CaseResultLinkDraft struct {
 	CaseRef             string            `json:"case_ref"`
 	JobID               string            `json:"job_id"`
 	RunID               string            `json:"run_id"`
+	QueryRef            string            `json:"query_ref,omitempty"`
 	QueryVersion        string            `json:"query_version"`
 	QueryText           string            `json:"query_text"`
 	ActorRef            string            `json:"actor_ref"`
 	Rationale           string            `json:"rationale"`
 	CorrelationID       string            `json:"correlation_id"`
 	SelectedResults     []ResultReference `json:"selected_results"`
+	PreparedAt          time.Time         `json:"prepared_at"`
+	ExpiresAt           time.Time         `json:"expires_at"`
+	PayloadDigest       string            `json:"payload_digest"`
 	EventMutated        bool              `json:"event_mutated"`
 	AutoCreatedArtifact bool              `json:"auto_created_artifact"`
 	AutoCreatedEvidence bool              `json:"auto_created_evidence"`
 }
 
-// PrepareCaseResultLink validates authorization, OPEN-013 policy, job membership, and scope before
-// producing a CaseResultLinkDraft. Fails closed when policy is nil (OPEN-013).
+// PrepareCaseResultLink validates authorization, OPEN-013 policy, composite (source, eventRef) job membership,
+// and scope before producing an integrity-digested (and optionally durably persisted) CaseResultLinkDraft.
+// Fails closed when policy is nil (OPEN-013) or when bare SelectedEventRefs are ambiguous across sources (INV-S05).
 func PrepareCaseResultLink(
 	ctx context.Context,
 	jobs SearchJobStore,
@@ -1379,17 +2006,19 @@ func PrepareCaseResultLink(
 	if !perms[PermissionSearchJobRead] || !perms[PermissionTelemetryRead] || !perms[PermissionCaseManage] {
 		return CaseResultLinkDraft{}, ErrOperationUnauthorized
 	}
-	if len(req.AuthorizedSources) == 0 || containsWildcardScope(req.AuthorizedSources) {
+	if isNilInterface(req.Policy) {
 		return CaseResultLinkDraft{}, ErrOperationUnauthorized
 	}
-	authSources := stringSet(req.AuthorizedSources)
+	if containsWildcardScope(req.AuthorizedSources) {
+		return CaseResultLinkDraft{}, ErrOperationUnauthorized
+	}
 	if !validOpaqueReference(req.ActorRef) || isWildcardScope(req.ActorRef) || !validOpaqueReference(req.CaseRef) || isWildcardScope(req.CaseRef) || !validOpaqueReference(req.CorrelationID) {
 		return CaseResultLinkDraft{}, ErrInvalidIdentity
 	}
 	if !validAuditContext(AuditContext{ActorRef: req.ActorRef, Rationale: req.Rationale}) || ContainsRawSecret(req.Rationale) {
 		return CaseResultLinkDraft{}, ErrInvalidAuditContext
 	}
-	if len(req.SelectedEventRefs) == 0 {
+	if len(req.SelectedResults) == 0 && len(req.SelectedEventRefs) == 0 {
 		return CaseResultLinkDraft{}, ErrInvalidIdentity
 	}
 
@@ -1416,37 +2045,99 @@ func PrepareCaseResultLink(
 	if job.State != JobCompleted && job.State != JobPartial {
 		return CaseResultLinkDraft{}, ErrIllegalTransition
 	}
+	nowFn := req.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	now := nowFn().UTC()
+	// R2-P2-02 / INV-S06: Unconditionally require QueryExecutionStore and enforce canonical
+	// QueryExecutionRecord binding + TTL expiry before minting a Case link draft (fail closed when nil).
+	if isNilInterface(req.ExecutionStore) {
+		return CaseResultLinkDraft{}, ErrInvalidStore
+	}
+	execRec, eErr := req.ExecutionStore.GetExecution(ctx, req.TenantRef, job.RunID)
+	if eErr != nil {
+		if errors.Is(eErr, context.Canceled) || errors.Is(eErr, context.DeadlineExceeded) {
+			return CaseResultLinkDraft{}, eErr
+		}
+		return CaseResultLinkDraft{}, ErrResultsExpired
+	}
+	if err := ValidateExecutionBinding(job, execRec); err != nil {
+		return CaseResultLinkDraft{}, ErrInvalidIdentity
+	}
+	if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+		return CaseResultLinkDraft{}, ErrResultsExpired
+	}
+
+	canReadRef := func(ref ResultReference) (bool, error) {
+		dec, err := req.Policy.EvaluateTelemetryRead(ctx, TelemetryReadRequest{
+			ActorRef: req.ActorRef, TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+			JobID: job.ID, RunID: job.RunID, Source: ref.Source, EventRef: ref.Ref,
+		})
+		if err != nil {
+			return false, err
+		}
+		return dec.Allowed && dec.SearchJobReadAllowed && dec.TelemetryReadAllowed, nil
+	}
+
+	jobRefSet := make(map[ResultReference]bool, len(job.ResultRefs))
 	refsByID := make(map[string][]ResultReference, len(job.ResultRefs))
 	for _, r := range job.ResultRefs {
+		jobRefSet[r] = true
 		refsByID[r.Ref] = append(refsByID[r.Ref], r)
 	}
-	selected := make([]ResultReference, 0, len(req.SelectedEventRefs))
-	seen := make(map[string]bool, len(req.SelectedEventRefs))
-	seenPairs := make(map[string]bool, len(req.SelectedEventRefs))
+	selected := make([]ResultReference, 0, len(req.SelectedResults)+len(req.SelectedEventRefs))
+	seenPairs := make(map[ResultReference]bool, len(req.SelectedResults)+len(req.SelectedEventRefs))
+
+	// INV-S05: Prefer explicit composite (Source, Ref) selection; never silently attach multiple sources.
+	for _, ref := range req.SelectedResults {
+		if !validOpaqueReference(ref.Source) || isWildcardScope(ref.Source) || !validOpaqueReference(ref.Ref) || seenPairs[ref] {
+			return CaseResultLinkDraft{}, ErrInvalidIdentity
+		}
+		if !jobRefSet[ref] {
+			return CaseResultLinkDraft{}, ErrTelemetryEventNotFound
+		}
+		ok, err := canReadRef(ref)
+		if err != nil {
+			return CaseResultLinkDraft{}, err
+		}
+		if !ok {
+			return CaseResultLinkDraft{}, ErrOperationUnauthorized
+		}
+		seenPairs[ref] = true
+		selected = append(selected, ref)
+	}
+	seenBare := make(map[string]bool, len(req.SelectedEventRefs))
 	for _, evID := range req.SelectedEventRefs {
-		if !validOpaqueReference(evID) || seen[evID] {
+		if !validOpaqueReference(evID) || seenBare[evID] {
 			return CaseResultLinkDraft{}, ErrInvalidIdentity
 		}
 		candidates, ok := refsByID[evID]
 		if !ok || len(candidates) == 0 {
 			return CaseResultLinkDraft{}, ErrTelemetryEventNotFound
 		}
-		matchedAuthorized := false
+		authMatches := make([]ResultReference, 0, len(candidates))
 		for _, ref := range candidates {
-			if !authSources[ref.Source] {
-				continue
+			canRead, rErr := canReadRef(ref)
+			if rErr != nil {
+				return CaseResultLinkDraft{}, rErr
 			}
-			pairKey := ref.Source + "\x00" + ref.Ref
-			if !seenPairs[pairKey] {
-				seenPairs[pairKey] = true
-				selected = append(selected, ref)
+			if canRead {
+				authMatches = append(authMatches, ref)
 			}
-			matchedAuthorized = true
 		}
-		if !matchedAuthorized {
+		if len(authMatches) == 0 {
 			return CaseResultLinkDraft{}, ErrOperationUnauthorized
 		}
-		seen[evID] = true
+		if len(authMatches) > 1 {
+			return CaseResultLinkDraft{}, ErrAmbiguousEventRef
+		}
+		ref := authMatches[0]
+		if !seenPairs[ref] {
+			seenPairs[ref] = true
+			selected = append(selected, ref)
+		}
+		seenBare[evID] = true
 	}
 	sort.Slice(selected, func(i, j int) bool {
 		if selected[i].Source != selected[j].Source {
@@ -1458,23 +2149,38 @@ func PrepareCaseResultLink(
 	if err != nil {
 		return CaseResultLinkDraft{}, err
 	}
-	return CaseResultLinkDraft{
+	preparedAt := now
+	ttl := req.TTL
+	if ttl <= 0 || ttl > maxExecutionResultTTL {
+		ttl = defaultCaseLinkHandoffTTL
+	}
+	draft := CaseResultLinkDraft{
 		DraftID:             draftID,
 		TenantRef:           req.TenantRef,
 		EnvironmentRef:      req.EnvironmentRef,
 		CaseRef:             req.CaseRef,
 		JobID:               job.ID,
 		RunID:               job.RunID,
+		QueryRef:            job.Provenance.QueryRef,
 		QueryVersion:        job.Provenance.QueryVersion,
 		QueryText:           job.Provenance.QueryText,
 		ActorRef:            req.ActorRef,
 		Rationale:           req.Rationale,
 		CorrelationID:       req.CorrelationID,
 		SelectedResults:     selected,
+		PreparedAt:          preparedAt,
+		ExpiresAt:           preparedAt.Add(ttl),
 		EventMutated:        false,
 		AutoCreatedArtifact: false,
 		AutoCreatedEvidence: false,
-	}, nil
+	}
+	draft.PayloadDigest = ComputeCaseResultLinkDigest(draft)
+	if !isNilInterface(req.HandoffStore) {
+		if err := req.HandoffStore.SaveDraft(ctx, draft); err != nil {
+			return CaseResultLinkDraft{}, err
+		}
+	}
+	return draft, nil
 }
 
 // -------------------------------------------------------------------------
@@ -1502,62 +2208,9 @@ type queryExpr struct {
 	pred     simplePredicate
 }
 
-// parseDialectNeutralExpr parses dialect-neutral boolean expressions recursively (P1-6):
-// OR -> AND -> parenthesized subexpression -> single predicate, strictly after ValidateQueryStructure passes.
+// parseDialectNeutralExpr delegates directly to the unified ParseQuery recursive-descent parser (INV-S04).
 func parseDialectNeutralExpr(query string) (queryExpr, error) {
-	trimmed := strings.TrimSpace(query)
-	if !ValidateQueryStructure(trimmed) {
-		return queryExpr{}, ErrInvalidPredicate
-	}
-	return parseDialectNeutralExprInner(trimmed, 0)
-}
-
-func parseDialectNeutralExprInner(expr string, depth int) (queryExpr, error) {
-	if depth > 32 {
-		return queryExpr{}, ErrInvalidPredicate
-	}
-	s := stripOuterParens(strings.TrimSpace(expr))
-	if s == "" {
-		return queryExpr{}, ErrInvalidPredicate
-	}
-	orParts := splitTopLevelKeyword(s, "OR")
-	if len(orParts) > 1 {
-		children := make([]queryExpr, 0, len(orParts))
-		for _, part := range orParts {
-			child, err := parseDialectNeutralExprInner(part, depth+1)
-			if err != nil {
-				return queryExpr{}, err
-			}
-			children = append(children, child)
-		}
-		return queryExpr{kind: exprKindOr, children: children}, nil
-	}
-	andParts := splitTopLevelKeyword(s, "AND")
-	if len(andParts) > 1 {
-		children := make([]queryExpr, 0, len(andParts))
-		for _, part := range andParts {
-			child, err := parseDialectNeutralExprInner(part, depth+1)
-			if err != nil {
-				return queryExpr{}, err
-			}
-			children = append(children, child)
-		}
-		return queryExpr{kind: exprKindAnd, children: children}, nil
-	}
-	return queryExpr{kind: exprKindPred, pred: parseSinglePredicate(s)}, nil
-}
-
-func parseSinglePredicate(term string) simplePredicate {
-	for _, op := range []string{"!=", "=", "~"} {
-		if idx := indexOutsideQuotes(term, op); idx > 0 {
-			field := strings.TrimSpace(term[:idx])
-			val := unquoteSimple(strings.TrimSpace(term[idx+len(op):]))
-			if field != "" {
-				return simplePredicate{field: field, op: op, value: val}
-			}
-		}
-	}
-	return simplePredicate{op: "text", value: unquoteSimple(term)}
+	return ParseQuery(query)
 }
 
 func matchDialectNeutralExpr(rec TelemetryRecord, expr queryExpr) bool {
@@ -1605,7 +2258,7 @@ func matchSinglePredicate(rec TelemetryRecord, p simplePredicate) bool {
 	}
 	actual := extractSafeFieldValue(rec, p.field)
 	switch p.op {
-	case "=":
+	case "=", ":":
 		return strings.EqualFold(actual, p.value)
 	case "!=":
 		return !strings.EqualFold(actual, p.value)
@@ -1641,135 +2294,6 @@ func extractSafeFieldValue(rec TelemetryRecord, field string) string {
 		}
 	}
 	return ""
-}
-
-func splitTopLevelKeyword(s, kw string) []string {
-	var parts []string
-	var quote rune
-	escaped := false
-	depth := 0
-	start := 0
-	n := len(s)
-	kLen := len(kw)
-	for i := 0; i < n; i++ {
-		c := rune(s[i])
-		if quote != 0 {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '\'', '"':
-			quote = c
-		case '(':
-			depth++
-		case ')':
-			if depth > 0 {
-				depth--
-			}
-		}
-		if depth == 0 && i+kLen <= n && strings.EqualFold(s[i:i+kLen], kw) {
-			prevOK := i > 0 && unicode.IsSpace(rune(s[i-1]))
-			nextOK := i+kLen < n && unicode.IsSpace(rune(s[i+kLen]))
-			if prevOK && nextOK {
-				parts = append(parts, strings.TrimSpace(s[start:i]))
-				i += kLen - 1
-				start = i + 1
-			}
-		}
-	}
-	parts = append(parts, strings.TrimSpace(s[start:]))
-	return parts
-}
-
-func stripOuterParens(s string) string {
-	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
-		depth := 0
-		wraps := true
-		var quote byte
-		escaped := false
-		for i := 0; i < len(s)-1; i++ {
-			c := s[i]
-			if quote != 0 {
-				if escaped {
-					escaped = false
-				} else if c == '\\' {
-					escaped = true
-				} else if c == quote {
-					quote = 0
-				}
-				continue
-			}
-			if c == '\'' || c == '"' {
-				quote = c
-				continue
-			}
-			if c == '(' {
-				depth++
-			} else if c == ')' {
-				depth--
-				if depth == 0 {
-					wraps = false
-					break
-				}
-			}
-		}
-		if !wraps || quote != 0 {
-			break
-		}
-		s = strings.TrimSpace(s[1 : len(s)-1])
-	}
-	return s
-}
-
-func indexOutsideQuotes(s, sub string) int {
-	var quote rune
-	escaped := false
-	for i := 0; i <= len(s)-len(sub); i++ {
-		c := rune(s[i])
-		if quote != 0 {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '\'' || c == '"' {
-			quote = c
-			continue
-		}
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
-}
-
-func unquoteSimple(s string) string {
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-		quote := s[0]
-		inner := s[1 : len(s)-1]
-		var b strings.Builder
-		b.Grow(len(inner))
-		for i := 0; i < len(inner); i++ {
-			if inner[i] == '\\' && i+1 < len(inner) && (inner[i+1] == quote || inner[i+1] == '\\') {
-				i++
-				b.WriteByte(inner[i])
-				continue
-			}
-			b.WriteByte(inner[i])
-		}
-		return b.String()
-	}
-	return s
 }
 
 func cloneStringMapLocal(m map[string]string) map[string]string {

@@ -162,18 +162,28 @@ func TestPhase3EventSearchEnginePersistenceAndCaseLink(t *testing.T) {
 		t.Fatalf("expected partial job with 2 hits and 1 failed source, got state=%s refs=%v failed=%v err=%v", doneJob.State, doneJob.ResultRefs, doneJob.FailedSources, err)
 	}
 
-	// Query authorized tabular & aggregated results: raw denied vs allowed, revoked source hidden!
+	// Query authorized tabular & aggregated results using canonical server-side TelemetryReadPolicy (INV-S01)!
+	readPolNoRaw := NewCanonicalTelemetryReadPolicy()
+	readPolNoRaw.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, false, true, true)
+	readPolNoRaw.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
+	readPolNoRaw.GrantSource("analyst-1", "tenant-a", "env-prod", "src-cloud")
+
 	pageNoRaw, err := QueryAuthorizedResults(ctx, jobStore, execStore, telStore, now.Add(time.Minute), ResultQueryRequest{
+		Policy: readPolNoRaw, ActorRef: "analyst-1",
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"src-edr", "src-cloud"}, Permissions: perms,
-		JobID: doneJob.ID, RawAccessAllowed: false, RenderedAccessAllowed: true,
+		JobID: doneJob.ID, RawAccessAllowed: true, RenderedAccessAllowed: true, // client RawAccessAllowed=true MUST NOT bypass policy!
 		AggregateByField: "action", Limit: 10,
 	})
 	if err != nil || pageNoRaw.TotalMatches != 2 || len(pageNoRaw.Rows) != 2 || pageNoRaw.Rows[0].RawPayload != "" || pageNoRaw.Rows[0].RenderedSummary == "" || len(pageNoRaw.Aggregations) != 2 {
 		t.Fatalf("QueryAuthorizedResults (no raw) mismatch: %#v err=%v", pageNoRaw, err)
 	}
+	readPolWithRaw := NewCanonicalTelemetryReadPolicy()
+	readPolWithRaw.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, true, true, true)
+	readPolWithRaw.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
 	pageWithRaw, err := QueryAuthorizedResults(ctx, jobStore, execStore, telStore, now.Add(time.Minute), ResultQueryRequest{
+		Policy: readPolWithRaw, ActorRef: "analyst-1",
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"src-edr"}, Permissions: perms,
@@ -184,6 +194,7 @@ func TestPhase3EventSearchEnginePersistenceAndCaseLink(t *testing.T) {
 	}
 	// Expired result check: advancing clock past TTL returns ErrResultsExpired + FunctionalState="expired"!
 	expPage, expErr := QueryAuthorizedResults(ctx, jobStore, execStore, telStore, now.Add(20*time.Minute), ResultQueryRequest{
+		Policy: readPolWithRaw, ActorRef: "analyst-1",
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"src-edr"}, Permissions: perms, JobID: doneJob.ID,
@@ -193,8 +204,12 @@ func TestPhase3EventSearchEnginePersistenceAndCaseLink(t *testing.T) {
 	}
 
 	// OPEN-013 & OPEN-014 Case Result Link preparation:
-	// 1. Fails closed when Class2PolicyPort is nil or denies!
+	// 1. Fails closed when Class2PolicyPort is nil or denies, or TelemetryReadPolicy is nil!
+	linkPol := NewCanonicalTelemetryReadPolicy()
+	linkPol.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, false, true, true)
+	linkPol.GrantSource("analyst-1", "tenant-a", "env-prod", "src-edr")
 	linkReq := CaseResultLinkRequest{
+		Policy: linkPol, ExecutionStore: execStore, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"src-edr"}, Permissions: perms,
@@ -208,8 +223,12 @@ func TestPhase3EventSearchEnginePersistenceAndCaseLink(t *testing.T) {
 	if _, err := PrepareCaseResultLink(ctx, jobStore, stubClass2Policy{allow: false}, linkReq); !errors.Is(err, ErrPolicyRequired) {
 		t.Fatalf("denied OPEN-013 policy must fail closed, got %v", err)
 	}
-	// 2. Rejects revoked source, non-member event, or raw secret rationale!
+	// 2. Rejects revoked source (via TelemetryReadPolicy), non-member event, or raw secret rationale!
+	revokedPol := NewCanonicalTelemetryReadPolicy()
+	revokedPol.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, false, true, true)
+	revokedPol.GrantSource("analyst-1", "tenant-a", "env-prod", "src-cloud")
 	revokedSrcReq := linkReq
+	revokedSrcReq.Policy = revokedPol
 	revokedSrcReq.AuthorizedSources = []string{"src-cloud"}
 	if _, err := PrepareCaseResultLink(ctx, jobStore, stubClass2Policy{allow: true}, revokedSrcReq); !errors.Is(err, ErrOperationUnauthorized) {
 		t.Fatalf("revoked source link must fail unauthorized, got %v", err)
@@ -349,6 +368,7 @@ func TestPhase3EventSearchEnginePersistenceAndCaseLink(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_, _ = QueryAuthorizedResults(ctx, jobStore, execStore, telStore, now.Add(time.Minute), ResultQueryRequest{
+				Policy: readPolWithRaw, ActorRef: "analyst-1",
 				TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 				EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 				AuthorizedSources: []string{"src-edr"}, Permissions: perms, JobID: doneJob.ID,
@@ -509,9 +529,11 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 
 	// Execution store duplicate, missing, invalid, multi-tenant sort, oversized rollback!
 	validExec := QueryExecutionRecord{
-		RunID: "run-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod", QueryText: "k=v",
+		JobID: "job-comp-clamp", RunID: "run-1", TenantRef: "tenant-a", EnvironmentRef: "env-prod", QueryText: "k=v",
 		QueryVersion: "v1", CorrelationID: "c1", TimeStart: now.Add(-time.Hour), TimeEnd: now,
-		RequestedSources: []string{"s1"}, ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
+		RequestedSources: []string{"s1"}, CompletedSources: []string{"s1"},
+		ResultRefs: []ResultReference{{Source: "s1", Ref: "e-a1"}},
+		ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
 	}
 	if err := fe.SaveExecution(ctx, QueryExecutionRecord{}); !errors.Is(err, ErrInvalidIdentity) {
 		t.Fatal("invalid execution record")
@@ -561,8 +583,8 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	if _, err := b.Execute(ctx, BackendRequest{TenantRef: "tenant-a", EnvironmentRef: "env-prod", Sources: []string{"s1"}, TimeStart: now.Add(-time.Hour), TimeEnd: now, QueryText: `(a="x\"y") AND (b='z')`}); err != nil {
 		t.Fatalf("escaped quotes predicate failed: %v", err)
 	}
-	if stripOuterParens("(a) OR (b)") != "(a) OR (b)" {
-		t.Fatal("stripOuterParens should not strip non-wrapping parens")
+	if _, err := ParseQuery("(a) OR (b)"); err != nil {
+		t.Fatalf("ParseQuery failed on (a) OR (b): %v", err)
 	}
 
 	// QueryAuthorizedResults & PrepareCaseResultLink full negative matrix!
@@ -591,7 +613,13 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	}
 	_ = js.Create(ctx, qJob)
 	perms := []string{PermissionSearchJobRead, PermissionTelemetryRead, PermissionCaseManage}
+	negPol := NewCanonicalTelemetryReadPolicy()
+	negPol.GrantScope("analyst-1", "tenant-a", "env-prod", true, true, false, true, true)
+	negPol.GrantSource("analyst-1", "tenant-a", "env-prod", "s1")
+	negPol.GrantScope("analyst-1", "tenant-a", "env-staging", true, true, false, true, true)
+	negPol.GrantSource("analyst-1", "tenant-a", "env-staging", "s1")
 	if _, err := QueryAuthorizedResults(ctx, js, fe, ft, now, ResultQueryRequest{
+		Policy: negPol, ActorRef: "analyst-1",
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"s1"}, Permissions: perms, JobID: "job-q1",
 	}); !errors.Is(err, ErrIllegalTransition) {
@@ -748,7 +776,18 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	dupEvJob.Version = 3
 	dupEvJob.ResultRefs = []ResultReference{{Source: "s1", Ref: "ev-shared-id"}, {Source: "s2", Ref: "ev-shared-id"}}
 	_, _ = js.CompareAndSwap(ctx, 2, dupEvJob)
+	_ = fe.SaveExecution(ctx, QueryExecutionRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "env-prod", JobID: "job-p2-2", RunID: "run-p2-2",
+		QueryText: "k=v", QueryVersion: "v1", CorrelationID: "c1",
+		TimeStart: now.Add(-time.Hour), TimeEnd: now, ExecutedAt: now, ExpiresAt: now.Add(time.Hour),
+		RequestedSources: []string{"s1", "s2"}, CompletedSources: []string{"s1", "s2"},
+		ResultRefs: dupEvJob.ResultRefs,
+	})
+	p22Pol := NewCanonicalTelemetryReadPolicy()
+	p22Pol.GrantScope("a1", "tenant-a", "env-prod", true, true, false, true, true)
+	p22Pol.GrantSource("a1", "tenant-a", "env-prod", "s1")
 	linkP22, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1",
 		Rationale: "P2-2 authorized source not shadowed by unauthorized source", SelectedEventRefs: []string{"ev-shared-id"}, JobID: "job-p2-2",
@@ -776,6 +815,7 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 		t.Fatalf("completed compJob failed: %v", err)
 	}
 	if _, err := QueryAuthorizedResults(ctx, js, fe, ft, now, ResultQueryRequest{
+		Policy: negPol, ActorRef: "analyst-1",
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-staging", AuthorizedEnvironments: []string{"env-staging"},
 		AuthorizedSources: []string{"s1"}, Permissions: perms, JobID: "job-comp-noexec",
 	}); !errors.Is(err, ErrJobNotFound) {
@@ -783,6 +823,7 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	}
 	// Missing execution record fails closed with ErrExecutionNotFound; existing execution record exercises limit/offset clamping!
 	if _, err := QueryAuthorizedResults(ctx, js, fe, ft, now, ResultQueryRequest{
+		Policy: negPol, ActorRef: "analyst-1",
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"s1"}, Permissions: perms, JobID: "job-comp-noexec", Offset: -5, Limit: 9999,
 	}); !errors.Is(err, ErrExecutionNotFound) {
@@ -803,6 +844,7 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	compJob2.ResultRefs = []ResultReference{{Source: "s1", Ref: "e-a1"}}
 	_, _ = js.CompareAndSwap(ctx, 2, compJob2)
 	pageClamp, err := QueryAuthorizedResults(ctx, js, fe, ft, now, ResultQueryRequest{
+		Policy: negPol, ActorRef: "analyst-1",
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
 		AuthorizedSources: []string{"s1"}, Permissions: perms, JobID: "job-comp-clamp", Offset: -5, Limit: 9999,
 	})
@@ -811,20 +853,23 @@ func TestPhase3EventSearchEngineNegativeAndBoundaryMatrix(t *testing.T) {
 	}
 	// PrepareCaseResultLink: policy denial, invalid secret rationale, unattached event ref, and env mismatch!
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: false}, CaseResultLinkRequest{
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-noexec",
+		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-clamp",
 	}); !errors.Is(err, ErrPolicyRequired) {
 		t.Fatalf("policy denial must fail ErrPolicyRequired, got %v", err)
 	}
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "password=" + "syntheticPass123", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-noexec",
+		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "password=" + "syntheticPass123", SelectedEventRefs: []string{"e-a1"}, JobID: "job-comp-clamp",
 	}); !errors.Is(err, ErrInvalidAuditContext) {
 		t.Fatalf("secret rationale must fail ErrInvalidAuditContext, got %v", err)
 	}
 	if _, err := PrepareCaseResultLink(ctx, js, stubClass2Policy{allow: true}, CaseResultLinkRequest{
+		Policy: p22Pol, ExecutionStore: fe, Now: func() time.Time { return now },
 		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
-		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"not-in-job"}, JobID: "job-comp-noexec",
+		Permissions: perms, AuthorizedSources: []string{"s1"}, ActorRef: "a1", CaseRef: "c1", CorrelationID: "corr1", Rationale: "ok", SelectedEventRefs: []string{"not-in-job"}, JobID: "job-comp-clamp",
 	}); !errors.Is(err, ErrTelemetryEventNotFound) {
 		t.Fatalf("unattached event ref must fail ErrTelemetryEventNotFound, got %v", err)
 	}

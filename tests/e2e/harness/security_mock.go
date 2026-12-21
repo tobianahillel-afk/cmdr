@@ -67,7 +67,7 @@ func SetupMockSecurityRepo(t *testing.T, syncSourceCommit bool) string {
 	if err := os.MkdirAll(frontendDir, 0755); err != nil {
 		t.Fatalf("failed to create event-search-frontend dir: %v", err)
 	}
-	for _, moduleFile := range []string{"state.mjs", "shell.mjs", "results.mjs", "integration.mjs", "inspection.mjs", "inspection-http.mjs"} {
+	for _, moduleFile := range []string{"state.mjs", "shell.mjs", "results.mjs", "integration.mjs", "inspection.mjs", "inspection-http.mjs", "search-http.mjs"} {
 		if err := os.WriteFile(filepath.Join(frontendDir, moduleFile), []byte("// stub\n"), 0644); err != nil {
 			t.Fatalf("failed to write %s in %s: %v", moduleFile, frontendDir, err)
 		}

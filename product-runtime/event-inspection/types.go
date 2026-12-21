@@ -102,6 +102,7 @@ type Input struct {
 	Permissions             []string
 	RawAccessDecision       AccessDecision
 	RenderedAccessDecision  AccessDecision
+	RedactedFields          map[string]bool
 	CorrelationID           string
 	MutationRequested       string
 	Event                   Event
@@ -153,6 +154,7 @@ type PivotTimeRange struct {
 type PivotReturnContext struct {
 	TenantRef      string
 	EnvironmentRef string
+	SourceRef      string
 	EventRef       string
 	CorrelationID  string
 	Origin         string
