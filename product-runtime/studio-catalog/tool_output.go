@@ -2046,6 +2046,8 @@ func validateAndNormalizeProvenance(ac AuthContext, tenantID string, contract *T
 func redactProvenance(p ToolCallProvenance, sortedSecrets []string) ToolCallProvenance {
 	cp := p.Clone()
 	cp.CallID = redactOutputText(cp.CallID, sortedSecrets)
+	cp.RunID = redactOutputText(cp.RunID, sortedSecrets)
+	cp.ReceiptID = redactOutputText(cp.ReceiptID, sortedSecrets)
 	cp.CallerPrincipalID = redactOutputText(cp.CallerPrincipalID, sortedSecrets)
 	cp.RuntimeSource = redactOutputText(cp.RuntimeSource, sortedSecrets)
 	for i, ref := range cp.InputRefs {

@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:066a279f725156105f57e8fa055451e53ea6cf4c8d297f0e96a9d690e95a9ef5",
+  "runtime_tree_digest": "sha256:69c7a03f4e7183852d35482cff0c1f35d68331fa482efd3b4208ef4fd4bfd19b",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",

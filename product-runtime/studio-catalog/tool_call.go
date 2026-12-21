@@ -530,7 +530,7 @@ func validateToolCallSnapshotEntry(c *ToolCallRecord) error {
 			validateStoreIdentifier(rc.AuthorityID, "authority_id") != nil ||
 			rc.CallID != c.CallID || rc.ToolID != c.ToolID || rc.ToolVersion != c.ToolVersion ||
 			rc.TenantID != c.TenantID || rc.EnvironmentID != c.EnvironmentID || rc.RuntimeSource != c.RuntimeSource ||
-			rc.RunID != c.RunID ||
+			rc.State != c.State || rc.RunID != c.RunID ||
 			!rc.StartedAt.Equal(c.StartedAt) || !rc.CompletedAt.Equal(c.CompletedAt) ||
 			!outputDigestPattern.MatchString(rc.OutputDigest) ||
 			looksLikeRawSecret(rc.ReceiptID) || looksLikeRawSecret(rc.AuthorityID) {
@@ -1458,7 +1458,7 @@ func (s *ToolCallService) MarkCallSubmitted(
 				if res.Revoked || res.Expired {
 					return nil, NewError(ErrorCodeStaleReference, fmt.Sprintf("bound secret reference for parameter %q is revoked or expired at submission (STD-06)", sb.ParameterName), corr, 409, false)
 				}
-				if (sb.PinnedVersion > 0 && res.Version != sb.PinnedVersion) || strings.Contains(strings.ToLower(res.Reason), "version mismatch") {
+				if (sb.PinnedVersion > 0 && res.Version > 0 && res.Version != sb.PinnedVersion) || strings.Contains(strings.ToLower(res.Reason), "version mismatch") {
 					return nil, NewError(ErrorCodeStaleReference, fmt.Sprintf("bound secret reference version changed since preparation for parameter %q (STD-06)", sb.ParameterName), corr, 409, false)
 				}
 				return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("bound secret reference for parameter %q is no longer authorized or version-matched at submission (STD-06)", sb.ParameterName), corr, 403, false)
@@ -1797,6 +1797,17 @@ func (s *ToolCallService) ReconcileRuntimeStatus(
 			return nil, NewError(ErrorCodePermissionDenied, "execution_receipt authority_id must match authenticated runtime observer when no external ExecutionResultAuthority is wired (STD-01)", corr, 403, false)
 		}
 		next.ExecutionReceipt = rc.Clone()
+	} else if cur.ExecutionReceipt != nil {
+		// Codex P1 / STD-01 / STD-08: When advancing a call without a replacement execution receipt
+		// (e.g. Partial -> Failed/Cancelled/Timeout/RuntimeUnavailable or Partial progress heartbeat),
+		// clear the obsolete non-terminal partial receipt so FileToolCallStore invariants remain valid
+		// and stale partial receipts can never attest a subsequent state, while preserving receipt ID
+		// traceability in ProvenanceChain.
+		if cur.ExecutionReceipt.State.IsTerminal() {
+			return nil, NewError(ErrorCodeConcurrencyConflict, "cannot advance terminal tool call with immutable execution receipt (STD-01)", corr, 409, false)
+		}
+		next.ExecutionReceipt = nil
+		next.ProvenanceChain = append(next.ProvenanceChain, fmt.Sprintf("v%d:partial-receipt-cleared:%s:%s", next.Version, cur.ExecutionReceipt.ReceiptID, corr))
 	}
 	next.StatusHistory = append(next.StatusHistory, ToolCallStatusEvent{
 		EventID:         req.EventID,

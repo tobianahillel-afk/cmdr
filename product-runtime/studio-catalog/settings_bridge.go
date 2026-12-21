@@ -199,13 +199,11 @@ func (a *PlatformSettingsRuntimeHealthAuthority) VerifyRuntimeHealthReport(
 			Reason:     fmt.Sprintf("tool %q (version %q) not found in canonical ToolStore", req.ToolID, reqVersion),
 		}, nil
 	}
-	if reqVersion == "" {
-		if stVer := strings.TrimSpace(req.Status.ToolVersion); stVer != "" && strings.TrimSpace(tool.Version.SemVer) != "" && stVer != strings.TrimSpace(tool.Version.SemVer) {
-			return RuntimeHealthVerificationResult{
-				Authorized: false,
-				Reason:     "reported status tool_version does not match canonical tool version (STD-09)",
-			}, nil
-		}
+	if stVer := strings.TrimSpace(req.Status.ToolVersion); stVer != "" && strings.TrimSpace(tool.Version.SemVer) != "" && stVer != strings.TrimSpace(tool.Version.SemVer) {
+		return RuntimeHealthVerificationResult{
+			Authorized: false,
+			Reason:     "reported status tool_version does not match canonical tool version (STD-09)",
+		}, nil
 	}
 	if strings.TrimSpace(tool.TenantID) != reqTenant {
 		return RuntimeHealthVerificationResult{

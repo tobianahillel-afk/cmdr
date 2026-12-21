@@ -2012,12 +2012,21 @@ func TestLot4_L2Round1_AdversarialSecurityAndIntegrityRegressions(t *testing.T) 
 			PermStudioLibraryRead, PermStudioArtifactManage,
 		).WithEnvironment("env-prod", "env-prod")
 
-		// P2-2a: Probing a Skill ID ("sk-hidden") by supplying AssetKind=Tool WITHOUT PermStudioSkillRead must return uniform 404 (no cross-kind/env existence oracle!).
+		// P2-2a: Probing a Skill ID ("sk-hidden") by supplying AssetKind=Tool or AssetKind=Workflow WITHOUT PermStudioSkillRead must return uniform 404 (no cross-kind/env existence oracle!).
 		if _, errEnv := boundSvc.BindDependencyReference(ctx, noSkillReader, BindDependencyRequest{
 			TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: "sk-hidden", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
-			RefID: "rt-p13", Kind: StudioDepKindRuntime, Purpose: "cross-kind probe",
+			RefID: "rt-p13", Kind: StudioDepKindRuntime, Purpose: "cross-kind probe tool",
 		}); errEnv == nil || errEnv.HTTPStatus != 404 {
-			t.Fatalf("P2-2: cross-kind unauthorized bind probe must return uniform 404, got %v", errEnv)
+			t.Fatalf("P2-2: cross-kind unauthorized bind probe (tool) must return uniform 404, got %v", errEnv)
+		}
+		workflowBinder := NewAuthContext("wf-binder", "tenant-a", []string{"tenant-a"},
+			PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage, PermStudioArtifactManage,
+		).WithEnvironment("env-prod", "env-prod")
+		if _, errEnv := boundSvc.BindDependencyReference(ctx, workflowBinder, BindDependencyRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: "sk-hidden", AssetKind: AssetKindWorkflow, AssetVersion: "1.0.0",
+			RefID: "rt-p13", Kind: StudioDepKindRuntime, Purpose: "cross-kind catalog probe",
+		}); errEnv == nil || errEnv.HTTPStatus != 404 {
+			t.Fatalf("P2-2: cross-kind catalog unauthorized bind probe (workflow->skill) must return uniform 404, got %v", errEnv)
 		}
 		// P2-2b: Blank AssetKind binding in store MUST fail closed (filtered out in ListBindings/ListBindingAudit).
 		_ = boundStore.createWithAudit(&StudioDependencyBinding{
@@ -2158,14 +2167,13 @@ func TestLot4_L2Round1_AdversarialSecurityAndIntegrityRegressions(t *testing.T) 
 		}, now, DefaultRuntimeHealthMaxAge); ok {
 			t.Fatal("P3-3: evaluateToolRuntimeHealthProof must reject RuntimeID not bound in tool dependencies")
 		}
-		// P3-3b: PlatformSettingsRuntimeHealthAuthority rejects mismatched req.Status.ToolVersion!
-		depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
-		healthAuth := NewPlatformSettingsRuntimeHealthAuthority(depSvc, mem)
+		// P3-3b: PlatformSettingsRuntimeHealthAuthority rejects mismatched req.Status.ToolVersion even when rt-nv is healthy and req.ToolVersion is supplied!
+		healthAuth := NewPlatformSettingsRuntimeHealthAuthority(depSvcNV, mem)
 		if res, _ := healthAuth.VerifyRuntimeHealthReport(ctx, RuntimeHealthVerificationRequest{
 			TenantID: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-nv", ToolVersion: "1.0.0",
 			Status: RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", ToolVersion: "2.0.0", CheckedAt: now},
-		}); res.Authorized {
-			t.Fatal("P3-3: PlatformSettingsRuntimeHealthAuthority must reject mismatched Status.ToolVersion")
+		}); res.Authorized || !strings.Contains(res.Reason, "tool_version") {
+			t.Fatalf("P3-3: PlatformSettingsRuntimeHealthAuthority must reject mismatched Status.ToolVersion specifically, got %#v", res)
 		}
 
 		// P2-4: MarkCallSubmitted fails closed when PinnedVersion > 0 and SecretAuthorizer returns Version == 0,
@@ -2234,6 +2242,166 @@ func TestLot4_L2Round1_AdversarialSecurityAndIntegrityRegressions(t *testing.T) 
 		}
 		if plain, ok := scrubAuditValue("  hello world  ").(string); !ok || plain != "  hello world  " {
 			t.Fatalf("P2-5: benign whitespace-padded string must stay plain string without false masked marker, got %#v", scrubAuditValue("  hello world  "))
+		}
+	})
+
+	t.Run("Codex_P1_DurableFileToolCallStore_PartialToTerminalAndHeartbeatClearsObsoleteReceipt", func(t *testing.T) {
+		tmp := t.TempDir()
+		callPath := filepath.Join(tmp, "durable_partial_calls.json")
+		fileCallStore, err := NewFileToolCallStore(callPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		depSvc := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(func() time.Time { return now })
+		secretSvc, _ := newTestStudioSecretService(func() time.Time { return now })
+		setAdmin := platformsettings.NewAuthContext("set-adm", "tenant-a", platformsettings.PermPlatformSettingsSandboxManage).WithEnvironment("env-prod", "env-prod")
+		_, _ = depSvc.UpsertProjection(ctx, setAdmin, platformsettings.UpsertDependencyProjectionRequest{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "rt-dur", Kind: platformsettings.DependencyKindRuntime,
+			DisplayName: "RT Durable", HealthState: platformsettings.DependencyStateAvailable,
+			CompatibleAssetKinds: []string{"tool"}, AllowedConsumers: []string{"cmdr-studio"},
+			CheckedAt: now, ExpiresAt: now.Add(30 * time.Minute), AuthoritativeSource: "settings", EvidenceRef: "ev-dur",
+		})
+		ts := NewInMemoryToolStore()
+		td := &ToolDefinition{
+			ID: "tool-dur", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "Durable Partial", Purpose: "p",
+			Owner: Owner{OwnerID: "o", OwnerName: "O"}, ExecutionNature: ExecutionNatureDeterministic,
+			Version:         VersionInfo{VersionID: "v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+			FunctionalState: ToolStateAvailableReference, ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+			Dependencies: []Dependency{{Kind: "runtime", RefID: "rt-dur"}},
+			RuntimeAvailability: RuntimeAvailabilityStatus{
+				IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(10 * time.Minute),
+				AuthoritativeSource: "settings", EvidenceRef: "ev-dur", ToolVersion: "1.0.0", RuntimeID: "rt-dur",
+			},
+		}
+		td.RuntimeAvailability.DependenciesDigest = computeToolDependenciesDigest(td)
+		_ = ts.Put(ctx, td)
+
+		bound := NewDependencyBoundaryService(nil, depSvc, secretSvc).WithClock(func() time.Time { return now })
+		elig := NewEligibilityService(ts, bound).WithClock(func() time.Time { return now })
+		obsAuth := NewDefaultRuntimeObserverAuthorizer()
+		obsAuth.AuthorizeObserver("obs-dur", "tenant-a", "env-prod", "rt-dur")
+		callSvc := NewToolCallService(fileCallStore, ts, NewDefaultToolInputService(ts), elig).
+			WithClock(func() time.Time { return now }).
+			WithRuntimeObserverAuthorizer(obsAuth)
+		outStore := NewInMemoryToolOutputContractStore()
+		_ = outStore.Put(ctx, ToolOutputContract{
+			ToolID: "tool-dur", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
+			Description: "Durable contract", SupportsPartial: true,
+			Fields: []OutputFieldDefinition{{Name: "chunk", FunctionalType: "string", Required: false}},
+		})
+		outSvc := NewDefaultToolOutputService(outStore, ts).WithToolCallProvenanceVerifier(NewCanonicalToolCallProvenanceVerifier(fileCallStore).WithClock(func() time.Time { return now }))
+
+		op := NewAuthContext("op-1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioDeploymentManage, PermStudioControlRoomRead).WithEnvironment("env-prod", "env-prod")
+		obsCaller := NewAuthContext("obs-dur", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+		obsCtx := WithAuthenticatedRuntimeReconciler(ctx, AuthenticatedRuntimeReconciler{
+			ReconcilerID: "obs-dur", TenantID: "tenant-a", EnvironmentID: "env-prod", RuntimeSource: "rt-dur",
+		})
+
+		preparePartial := func(corr string) *ToolCallRecord {
+			c, errEnv := callSvc.PrepareToolCall(ctx, op, PrepareToolCallRequest{
+				TenantRef: "tenant-a", EnvironmentID: "env-prod", ToolID: "tool-dur", ToolVersion: "1.0.0",
+				CallerProduct: "investigate", CallerObjectRef: "case-dur", Reason: "durable partial test",
+				RuntimeSource: "rt-dur", ReturnOrigin: "/investigate/cases/case-dur", CorrelationID: corr,
+			})
+			if errEnv != nil {
+				t.Fatalf("prepare (%s): %v", corr, errEnv)
+			}
+			if _, errEnv := callSvc.MarkCallSubmitted(ctx, op, "tenant-a", "env-prod", c.CallID, corr); errEnv != nil {
+				t.Fatalf("submit (%s): %v", corr, errEnv)
+			}
+			now = now.Add(time.Second)
+			if _, errEnv := callSvc.ReconcileRuntimeStatus(obsCtx, obsCaller, ReconcileRuntimeStatusRequest{
+				TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: c.CallID, RunID: "run-" + corr,
+				EventID: "ev-run-" + corr, RuntimeSource: "rt-dur", TargetState: CallStateRunning,
+				EventTime: now, CorrelationID: corr,
+			}); errEnv != nil {
+				t.Fatalf("running (%s): %v", corr, errEnv)
+			}
+			partDig, _ := computeCanonicalOutputDigest(ToolExecStatePartial, map[string]any{"chunk": "p1"}, "partial", nil, nil, nil)
+			now = now.Add(time.Second)
+			res, errEnv := callSvc.ReconcileRuntimeStatus(obsCtx, obsCaller, ReconcileRuntimeStatusRequest{
+				TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: c.CallID, RunID: "run-" + corr,
+				EventID: "ev-part-" + corr, RuntimeSource: "rt-dur", TargetState: CallStatePartial,
+				ProgressPercent: 40, OutputDigest: partDig, ReceiptID: "rcpt-part-" + corr,
+				EventTime: now, CorrelationID: corr,
+			})
+			if errEnv != nil || res.Call.ExecutionReceipt == nil {
+				t.Fatalf("partial (%s): %#v err=%v", corr, res, errEnv)
+			}
+			return res.Call
+		}
+
+		// 1. Durable Partial -> Failed without new receipt succeeds, clears obsolete partial receipt, records provenance, and survives reopen!
+		cFail := preparePartial("corr-dfail")
+		now = now.Add(2 * time.Second)
+		failRes, errEnv := callSvc.ReconcileRuntimeStatus(obsCtx, obsCaller, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: cFail.CallID, RunID: "run-corr-dfail",
+			EventID: "ev-fail-dur", RuntimeSource: "rt-dur", TargetState: CallStateFailed,
+			EventTime: now, CorrelationID: "corr-dfail",
+		})
+		if errEnv != nil || failRes.Call.State != CallStateFailed || failRes.Call.ExecutionReceipt != nil {
+			t.Fatalf("Codex P1: durable Partial->Failed must succeed and clear obsolete partial receipt, got %#v err=%v", failRes, errEnv)
+		}
+		// Stale partial outcome MUST NOT verify after call failed without new terminal receipt!
+		if _, errEnv := outSvc.EvaluateTechnicalOutcome(ctx, &op, "tenant-a", "tool-dur", RawTechnicalOutputInput{
+			State: ToolExecStateFailed, StructuredData: map[string]any{"chunk": "p1"}, HumanSummary: "partial",
+			Provenance: ToolCallProvenance{
+				CallID: cFail.CallID, RunID: "run-corr-dfail", ToolID: "tool-dur", ToolVersion: "1.0.0",
+				TenantID: "tenant-a", EnvironmentID: "env-prod", CallerPrincipalID: "op-1",
+				RuntimeSource: "rt-dur", CorrelationID: "corr-dfail", InputRefs: failRes.Call.InputRefs,
+				StartedAt: failRes.Call.StartedAt, CompletedAt: failRes.Call.CompletedAt,
+			},
+		}, nil); errEnv == nil || errEnv.Code != ErrorCodeUnverifiedToolCall {
+			t.Fatalf("Codex P1: failed call with cleared partial receipt must fail closed without new terminal receipt, got %v", errEnv)
+		}
+
+		// 2. Durable Partial -> Cancelled (which forbids attaching a receipt) MUST succeed cleanly on FileToolCallStore!
+		cCanc := preparePartial("corr-dcanc")
+		now = now.Add(2 * time.Second)
+		cancRes, errEnv := callSvc.ReconcileRuntimeStatus(obsCtx, obsCaller, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: cCanc.CallID, RunID: "run-corr-dcanc",
+			EventID: "ev-canc-dur", RuntimeSource: "rt-dur", TargetState: CallStateCancelled,
+			EventTime: now, CorrelationID: "corr-dcanc",
+		})
+		if errEnv != nil || cancRes.Call.State != CallStateCancelled || cancRes.Call.ExecutionReceipt != nil {
+			t.Fatalf("Codex P1: durable Partial->Cancelled must succeed and clear obsolete partial receipt, got %#v err=%v", cancRes, errEnv)
+		}
+
+		// 3. Durable Partial -> Partial heartbeat (no new receipt) -> Completed (with terminal receipt) succeeds!
+		cComp := preparePartial("corr-dcomp")
+		now = now.Add(2 * time.Second)
+		hbRes, errEnv := callSvc.ReconcileRuntimeStatus(obsCtx, obsCaller, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: cComp.CallID, RunID: "run-corr-dcomp",
+			EventID: "ev-hb-dur", RuntimeSource: "rt-dur", TargetState: CallStatePartial,
+			ProgressPercent: 75, EventTime: now, CorrelationID: "corr-dcomp",
+		})
+		if errEnv != nil || hbRes.Call.State != CallStatePartial || hbRes.Call.ExecutionReceipt != nil {
+			t.Fatalf("Codex P1: durable Partial->Partial heartbeat without receipt must clear stale partial receipt, got %#v err=%v", hbRes, errEnv)
+		}
+		compDig, _ := computeCanonicalOutputDigest(ToolExecStateComplete, map[string]any{"chunk": "final"}, "done", nil, nil, nil)
+		now = now.Add(2 * time.Second)
+		compRes, errEnv := callSvc.ReconcileRuntimeStatus(obsCtx, obsCaller, ReconcileRuntimeStatusRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", CallID: cComp.CallID, RunID: "run-corr-dcomp",
+			EventID: "ev-comp-dur", RuntimeSource: "rt-dur", TargetState: CallStateCompleted,
+			OutputDigest: compDig, ReceiptID: "rcpt-comp-dur", EventTime: now, CorrelationID: "corr-dcomp",
+		})
+		if errEnv != nil || compRes.Call.State != CallStateCompleted || compRes.Call.ExecutionReceipt == nil || compRes.Call.ExecutionReceipt.ReceiptID != "rcpt-comp-dur" {
+			t.Fatalf("Codex P1: durable Partial->Completed with replacement receipt failed: %#v err=%v", compRes, errEnv)
+		}
+
+		// 4. Reopen FileToolCallStore from disk and verify ALL three calls pass snapshot invariant validation!
+		reopened, err := NewFileToolCallStore(callPath)
+		if err != nil {
+			t.Fatalf("Codex P1: reopened FileToolCallStore failed snapshot validation: %v", err)
+		}
+		if r, err := reopened.Get(ctx, "tenant-a", cFail.CallID); err != nil || r.State != CallStateFailed || r.ExecutionReceipt != nil {
+			t.Fatalf("reopened failed call mismatch: %#v err=%v", r, err)
+		}
+		if r, err := reopened.Get(ctx, "tenant-a", cCanc.CallID); err != nil || r.State != CallStateCancelled || r.ExecutionReceipt != nil {
+			t.Fatalf("reopened cancelled call mismatch: %#v err=%v", r, err)
+		}
+		if r, err := reopened.Get(ctx, "tenant-a", cComp.CallID); err != nil || r.State != CallStateCompleted || r.ExecutionReceipt == nil {
+			t.Fatalf("reopened completed call mismatch: %#v err=%v", r, err)
 		}
 	})
 }
