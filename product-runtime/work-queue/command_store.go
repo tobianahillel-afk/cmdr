@@ -749,6 +749,7 @@ type commandStoreSnapshot struct {
 type FileCommandStore struct {
 	mu                 sync.RWMutex
 	path               string
+	maxWriteBytes      int
 	incidents          map[cmdScopedKey]CommandIncidentRecord
 	alerts             map[cmdScopedKey]CommandAlertRecord
 	tasks              map[cmdScopedKey]CommandTaskRecord
@@ -778,105 +779,112 @@ func NewInMemoryCommandStore() *FileCommandStore {
 }
 
 func NewFileCommandStore(path string) (*FileCommandStore, error) {
-	if !filepath.IsAbs(path) {
+	cleaned := filepath.Clean(strings.TrimSpace(path))
+	if cleaned == "" || !filepath.IsAbs(cleaned) {
 		return nil, fmt.Errorf("%w: path must be absolute", ErrCommandStoreInvalid)
 	}
-	s := newEmptyCommandStore(filepath.Clean(path))
-	raw, exists, err := cmdReadBoundedRegularSnapshot(s.path, maxCommandStoreBytes)
-	if err != nil {
-		return nil, err
+	s := newEmptyCommandStore(cleaned)
+	if statInfo, statErr := os.Lstat(filepath.Dir(cleaned)); statErr == nil && statInfo.IsDir() {
+		unlock, err := acquireCommandFileLock(context.Background(), cleaned)
+		if err != nil {
+			return nil, fmt.Errorf("%w: acquire lock: %v", ErrCommandStoreInvalid, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return nil, err
+		}
+	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: stat dir: %v", ErrCommandStoreInvalid, statErr)
 	}
-	if !exists {
-		return s, nil
+	return s, nil
+}
+
+func validateCommandAuditTrail(trail []CommandAuditEntry) error {
+	seen := make(map[string]bool, len(trail))
+	var prevTS time.Time
+	for _, ev := range trail {
+		if !cmdValidStrictID(ev.AuditID) || !cmdValidStrictID(ev.ActorRef) || seen[ev.AuditID] {
+			return fmt.Errorf("%w: invalid or duplicate audit entry", ErrCommandStoreInvalid)
+		}
+		if !prevTS.IsZero() && !ev.Timestamp.IsZero() && ev.Timestamp.Before(prevTS) {
+			return fmt.Errorf("%w: non-monotonic audit trail timestamp", ErrCommandStoreInvalid)
+		}
+		seen[ev.AuditID] = true
+		if !ev.Timestamp.IsZero() {
+			prevTS = ev.Timestamp
+		}
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: empty or truncated snapshot file", ErrCommandStoreInvalid)
+	return nil
+}
+
+func validateCommandOwnershipHistory(hist []OwnershipPeriod) error {
+	for i, p := range hist {
+		if !cmdValidStrictID(p.ChangedBy) || p.StartedAt.IsZero() {
+			return fmt.Errorf("%w: invalid ownership period", ErrCommandStoreInvalid)
+		}
+		if p.OwnerRef != "" && !cmdValidStrictID(p.OwnerRef) {
+			return fmt.Errorf("%w: invalid ownership period owner_ref", ErrCommandStoreInvalid)
+		}
+		if p.TeamRef != "" && !cmdValidStrictID(p.TeamRef) {
+			return fmt.Errorf("%w: invalid ownership period team_ref", ErrCommandStoreInvalid)
+		}
+		if p.EndedAt != nil {
+			if p.EndedAt.Before(p.StartedAt) {
+				return fmt.Errorf("%w: ownership period ended_at precedes started_at", ErrCommandStoreInvalid)
+			}
+		} else if i != len(hist)-1 {
+			return fmt.Errorf("%w: unclosed non-final ownership period", ErrCommandStoreInvalid)
+		}
 	}
-	var snap commandStoreSnapshot
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode snapshot: %v", ErrCommandStoreInvalid, err)
+	return nil
+}
+
+func validateCommandSLAPauses(pauses []SLAPauseInterval) error {
+	for i, p := range pauses {
+		if p.PausedAt.IsZero() || !cmdValidStrictID(p.ActorRef) {
+			return fmt.Errorf("%w: invalid sla pause interval", ErrCommandStoreInvalid)
+		}
+		if p.ResumedAt != nil {
+			if p.ResumedAt.Before(p.PausedAt) {
+				return fmt.Errorf("%w: sla pause resumed_at precedes paused_at", ErrCommandStoreInvalid)
+			}
+		} else if i != len(pauses)-1 {
+			return fmt.Errorf("%w: unclosed non-final sla pause", ErrCommandStoreInvalid)
+		}
 	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing snapshot data", ErrCommandStoreInvalid)
-	}
-	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrCommandStoreInvalid, snap.SchemaVersion)
-	}
+	return nil
+}
+
+func validateCommandSnapshotGraph(snap commandStoreSnapshot) (
+	map[cmdScopedKey]CommandIncidentRecord,
+	map[cmdScopedKey]CommandAlertRecord,
+	map[cmdScopedKey]CommandTaskRecord,
+	map[cmdScopedKey]SLAPolicyRecord,
+	map[cmdTypedKey]CanonicalOwnershipRecord,
+	map[cmdScopedKey]CommandSavedViewRecord,
+	map[cmdScopedKey]EscalationRecord,
+	map[cmdScopedKey]BulkJobRecord,
+	error,
+) {
+	incidents := make(map[cmdScopedKey]CommandIncidentRecord, len(snap.Incidents))
+	alerts := make(map[cmdScopedKey]CommandAlertRecord, len(snap.Alerts))
+	tasks := make(map[cmdScopedKey]CommandTaskRecord, len(snap.Tasks))
+	slaPolicies := make(map[cmdScopedKey]SLAPolicyRecord, len(snap.SLAPolicies))
+	canonicalOwnership := make(map[cmdTypedKey]CanonicalOwnershipRecord, len(snap.CanonicalOwnership))
+	savedViews := make(map[cmdScopedKey]CommandSavedViewRecord, len(snap.SavedViews))
+	escalations := make(map[cmdScopedKey]EscalationRecord, len(snap.Escalations))
+	bulkJobs := make(map[cmdScopedKey]BulkJobRecord, len(snap.BulkJobs))
+
 	nowCheck := time.Now().UTC()
-	for _, inc := range snap.Incidents {
-		k := cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, inc.IncidentID}
-		if !cmdValidStrictID(inc.TenantRef) || !cmdValidStrictID(inc.EnvironmentRef) || !cmdValidStrictID(inc.IncidentID) ||
-			!inc.State.IsValid() || !inc.DeploymentMode.IsValid() || !cmdValidFreeText(inc.Title, 256) || inc.Revision == 0 {
-			return nil, fmt.Errorf("%w: invalid incident record", ErrCommandStoreInvalid)
-		}
-		if inc.SourceFreshness != nil {
-			if _, fErr := sourceFreshness(inc.SourceFreshness, nowCheck); fErr != nil {
-				return nil, fmt.Errorf("%w: invalid incident source freshness", ErrCommandStoreInvalid)
-			}
-		}
-		for _, p := range inc.Proposals {
-			if p.Effective {
-				return nil, fmt.Errorf("%w: incident proposal invariant violation", ErrCommandStoreInvalid)
-			}
-		}
-		for _, fs := range inc.FactorSuggestions {
-			if fs.AutoApplied {
-				return nil, fmt.Errorf("%w: incident factor suggestion invariant violation", ErrCommandStoreInvalid)
-			}
-		}
-		for _, sc := range inc.SourceContests {
-			if sc.SourceMutated {
-				return nil, fmt.Errorf("%w: incident source contest invariant violation", ErrCommandStoreInvalid)
-			}
-		}
-		for _, ack := range inc.StalenessAcks {
-			if ack.MarkedCurrent {
-				return nil, fmt.Errorf("%w: incident staleness ack invariant violation", ErrCommandStoreInvalid)
-			}
-		}
-		if _, dup := s.incidents[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate incident record", ErrCommandStoreInvalid)
-		}
-		s.incidents[k] = cloneIncidentRecord(inc)
-	}
 	for _, al := range snap.Alerts {
 		k := cmdScopedKey{al.TenantRef, al.EnvironmentRef, al.AlertID}
 		if !cmdValidStrictID(al.TenantRef) || !cmdValidStrictID(al.EnvironmentRef) || !cmdValidStrictID(al.AlertID) || (al.Kind != "alert" && al.Kind != "signal") {
-			return nil, fmt.Errorf("%w: invalid alert record", ErrCommandStoreInvalid)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid alert record", ErrCommandStoreInvalid)
 		}
-		if _, dup := s.alerts[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate alert record", ErrCommandStoreInvalid)
+		if _, dup := alerts[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate alert record", ErrCommandStoreInvalid)
 		}
-		s.alerts[k] = al
-	}
-	for _, tsk := range snap.Tasks {
-		k := cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.TaskID}
-		if !cmdValidStrictID(tsk.TenantRef) || !cmdValidStrictID(tsk.EnvironmentRef) || !cmdValidStrictID(tsk.TaskID) ||
-			!tsk.State.IsValid() || !tsk.DeploymentMode.IsValid() || !cmdValidFreeText(tsk.ExpectedResult, 1000) || tsk.Revision == 0 || tsk.SourceMutated {
-			return nil, fmt.Errorf("%w: invalid task record", ErrCommandStoreInvalid)
-		}
-		if tsk.SourceFreshness != nil {
-			if _, fErr := sourceFreshness(tsk.SourceFreshness, nowCheck); fErr != nil {
-				return nil, fmt.Errorf("%w: invalid task source freshness", ErrCommandStoreInvalid)
-			}
-		}
-		for _, p := range tsk.Proposals {
-			if p.Effective {
-				return nil, fmt.Errorf("%w: task proposal invariant violation", ErrCommandStoreInvalid)
-			}
-		}
-		for _, ack := range tsk.StalenessAcks {
-			if ack.MarkedCurrent {
-				return nil, fmt.Errorf("%w: task staleness ack invariant violation", ErrCommandStoreInvalid)
-			}
-		}
-		if _, dup := s.tasks[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate task record", ErrCommandStoreInvalid)
-		}
-		s.tasks[k] = cloneTaskRecord(tsk)
+		alerts[k] = al
 	}
 	for _, pol := range snap.SLAPolicies {
 		k := cmdScopedKey{pol.TenantRef, pol.EnvironmentRef, pol.PolicyID}
@@ -884,16 +892,206 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 			!cmdValidBoundedID(pol.Version, 96) || !cmdValidStrictID(pol.PolicySource) || !cmdValidStrictID(pol.CalendarSource) ||
 			!pol.DeploymentMode.IsValid() || pol.TargetSeconds <= 0 || pol.AtRiskThresholdSeconds < 0 ||
 			pol.ApproachingSeconds < pol.AtRiskThresholdSeconds || pol.ApproachingSeconds > pol.TargetSeconds {
-			return nil, fmt.Errorf("%w: invalid sla policy", ErrCommandStoreInvalid)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid sla policy", ErrCommandStoreInvalid)
 		}
 		if _, tzErr := time.LoadLocation(pol.Timezone); pol.Timezone == "" || tzErr != nil {
-			return nil, fmt.Errorf("%w: invalid sla policy timezone", ErrCommandStoreInvalid)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid sla policy timezone", ErrCommandStoreInvalid)
 		}
-		if _, dup := s.slaPolicies[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate sla policy", ErrCommandStoreInvalid)
+		if _, dup := slaPolicies[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate sla policy", ErrCommandStoreInvalid)
 		}
-		s.slaPolicies[k] = pol
+		slaPolicies[k] = pol
 	}
+	for _, inc := range snap.Incidents {
+		k := cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, inc.IncidentID}
+		if !cmdValidStrictID(inc.TenantRef) || !cmdValidStrictID(inc.EnvironmentRef) || !cmdValidStrictID(inc.IncidentID) ||
+			!inc.State.IsValid() || !inc.DeploymentMode.IsValid() || !cmdValidFreeText(inc.Title, 256) || inc.Revision == 0 {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid incident record", ErrCommandStoreInvalid)
+		}
+		if (inc.OwnerRef != "" && !cmdValidStrictID(inc.OwnerRef)) || (inc.TeamRef != "" && !cmdValidStrictID(inc.TeamRef)) {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid incident ownership", ErrCommandStoreInvalid)
+		}
+		if !inc.CreatedAt.IsZero() && !inc.UpdatedAt.IsZero() && inc.UpdatedAt.Before(inc.CreatedAt) {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident updated_at precedes created_at", ErrCommandStoreInvalid)
+		}
+		if inc.State == IncidentClosed && strings.TrimSpace(inc.CloseReason) == "" {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: closed incident missing close_reason", ErrCommandStoreInvalid)
+		}
+		if inc.DuplicateOfID != "" && inc.State != IncidentClosed {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: non-closed incident cannot carry duplicate_of_id", ErrCommandStoreInvalid)
+		}
+		if inc.SLAPolicyID != "" {
+			if _, ok := slaPolicies[cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, inc.SLAPolicyID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident %s references missing sla policy %s", ErrCommandStoreInvalid, inc.IncidentID, inc.SLAPolicyID)
+			}
+		}
+		for _, aid := range inc.AlertIDs {
+			if _, ok := alerts[cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, aid}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident %s references missing alert %s", ErrCommandStoreInvalid, inc.IncidentID, aid)
+			}
+		}
+		if err := validateCommandOwnershipHistory(inc.OwnershipHistory); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+		if err := validateCommandSLAPauses(inc.SLAPauses); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+		if err := validateCommandAuditTrail(inc.AuditTrail); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+		if inc.SourceFreshness != nil {
+			if _, fErr := sourceFreshness(inc.SourceFreshness, nowCheck); fErr != nil {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid incident source freshness", ErrCommandStoreInvalid)
+			}
+		}
+		for _, p := range inc.Proposals {
+			if p.Effective {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident proposal invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, fs := range inc.FactorSuggestions {
+			if fs.AutoApplied {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident factor suggestion invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, sc := range inc.SourceContests {
+			if sc.SourceMutated {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident source contest invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, ack := range inc.StalenessAcks {
+			if ack.MarkedCurrent {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident staleness ack invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		if _, dup := incidents[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate incident record", ErrCommandStoreInvalid)
+		}
+		incidents[k] = cloneIncidentRecord(inc)
+	}
+	for _, tsk := range snap.Tasks {
+		k := cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.TaskID}
+		if !cmdValidStrictID(tsk.TenantRef) || !cmdValidStrictID(tsk.EnvironmentRef) || !cmdValidStrictID(tsk.TaskID) ||
+			!tsk.State.IsValid() || !tsk.DeploymentMode.IsValid() || !cmdValidFreeText(tsk.ExpectedResult, 1000) || tsk.Revision == 0 || tsk.SourceMutated {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid task record", ErrCommandStoreInvalid)
+		}
+		if (tsk.OwnerRef != "" && !cmdValidStrictID(tsk.OwnerRef)) || (tsk.TeamRef != "" && !cmdValidStrictID(tsk.TeamRef)) {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid task ownership", ErrCommandStoreInvalid)
+		}
+		if !tsk.CreatedAt.IsZero() && !tsk.UpdatedAt.IsZero() && tsk.UpdatedAt.Before(tsk.CreatedAt) {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: task updated_at precedes created_at", ErrCommandStoreInvalid)
+		}
+		if tsk.State.IsTerminal() && (strings.TrimSpace(tsk.CloseReason) == "" || strings.TrimSpace(tsk.Outcome) == "") {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: terminal task missing close_reason or outcome", ErrCommandStoreInvalid)
+		}
+		if tsk.IncidentID != "" {
+			if _, ok := incidents[cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.IncidentID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: task %s references missing incident %s", ErrCommandStoreInvalid, tsk.TaskID, tsk.IncidentID)
+			}
+		}
+		if tsk.SourceKind == "incident" && tsk.SourceID != "" {
+			if _, ok := incidents[cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.SourceID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: task %s references missing source incident %s", ErrCommandStoreInvalid, tsk.TaskID, tsk.SourceID)
+			}
+		}
+		if tsk.SourceKind == "alert" && tsk.SourceID != "" {
+			if _, ok := alerts[cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.SourceID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: task %s references missing source alert %s", ErrCommandStoreInvalid, tsk.TaskID, tsk.SourceID)
+			}
+		}
+		if tsk.SLAPolicyID != "" {
+			if _, ok := slaPolicies[cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.SLAPolicyID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: task %s references missing sla policy %s", ErrCommandStoreInvalid, tsk.TaskID, tsk.SLAPolicyID)
+			}
+		}
+		if err := validateCommandOwnershipHistory(tsk.OwnershipHistory); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+		if err := validateCommandSLAPauses(tsk.SLAPauses); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+		if err := validateCommandAuditTrail(tsk.AuditTrail); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+		if tsk.SourceFreshness != nil {
+			if _, fErr := sourceFreshness(tsk.SourceFreshness, nowCheck); fErr != nil {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid task source freshness", ErrCommandStoreInvalid)
+			}
+		}
+		for _, p := range tsk.Proposals {
+			if p.Effective {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: task proposal invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		for _, ack := range tsk.StalenessAcks {
+			if ack.MarkedCurrent {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: task staleness ack invariant violation", ErrCommandStoreInvalid)
+			}
+		}
+		if _, dup := tasks[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate task record", ErrCommandStoreInvalid)
+		}
+		tasks[k] = cloneTaskRecord(tsk)
+	}
+
+	// CMD-11 cross-record graph invariants: Incident duplicate targets, Incident->Task links, Task dependency DAG.
+	for _, inc := range incidents {
+		if inc.DuplicateOfID != "" {
+			if inc.DuplicateOfID == inc.IncidentID {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: self-duplicate incident %s", ErrCommandStoreInvalid, inc.IncidentID)
+			}
+			target, ok := incidents[cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, inc.DuplicateOfID}]
+			if !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident %s duplicate_of missing target %s", ErrCommandStoreInvalid, inc.IncidentID, inc.DuplicateOfID)
+			}
+			if target.DuplicateOfID != "" {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: chained or cyclic duplicate incident %s -> %s", ErrCommandStoreInvalid, inc.IncidentID, inc.DuplicateOfID)
+			}
+		}
+		for _, tid := range inc.LinkedTaskIDs {
+			if _, ok := tasks[cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, tid}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: incident %s linked to missing task %s", ErrCommandStoreInvalid, inc.IncidentID, tid)
+			}
+		}
+	}
+	const (
+		visitUnseen   = 0
+		visitVisiting = 1
+		visitDone     = 2
+	)
+	taskVisit := make(map[cmdScopedKey]int, len(tasks))
+	var checkTaskDAG func(k cmdScopedKey) error
+	checkTaskDAG = func(k cmdScopedKey) error {
+		taskVisit[k] = visitVisiting
+		t := tasks[k]
+		for _, depID := range t.DependsOnTaskIDs {
+			if depID == t.TaskID {
+				return fmt.Errorf("%w: self-dependent task %s", ErrCommandStoreInvalid, t.TaskID)
+			}
+			dk := cmdScopedKey{t.TenantRef, t.EnvironmentRef, depID}
+			if _, ok := tasks[dk]; !ok {
+				return fmt.Errorf("%w: task %s depends on missing task %s", ErrCommandStoreInvalid, t.TaskID, depID)
+			}
+			switch taskVisit[dk] {
+			case visitVisiting:
+				return fmt.Errorf("%w: cyclic task dependency involving %s -> %s", ErrCommandStoreInvalid, t.TaskID, depID)
+			case visitUnseen:
+				if err := checkTaskDAG(dk); err != nil {
+					return err
+				}
+			}
+		}
+		taskVisit[k] = visitDone
+		return nil
+	}
+	for k := range tasks {
+		if taskVisit[k] == visitUnseen {
+			if err := checkTaskDAG(k); err != nil {
+				return nil, nil, nil, nil, nil, nil, nil, nil, err
+			}
+		}
+	}
+
 	for _, co := range snap.CanonicalOwnership {
 		k := cmdTypedKey{co.TenantRef, co.EnvironmentRef, co.Kind, co.ObjectID}
 		if !cmdValidStrictID(co.TenantRef) || !cmdValidStrictID(co.EnvironmentRef) || !cmdValidStrictID(co.ObjectID) ||
@@ -901,52 +1099,174 @@ func NewFileCommandStore(path string) (*FileCommandStore, error) {
 			!cmdValidStrictID(co.RegisterSource) || !cmdValidBoundedID(co.RegisterVersion, 96) ||
 			(co.IdentityStatus != "resolved" && co.IdentityStatus != "identity-unresolved" && co.IdentityStatus != "unknown") ||
 			(co.IdentityStatus == "resolved" && !cmdValidStrictID(co.ProductOwner)) {
-			return nil, fmt.Errorf("%w: invalid canonical ownership", ErrCommandStoreInvalid)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid canonical ownership", ErrCommandStoreInvalid)
 		}
-		if _, dup := s.canonicalOwnership[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate canonical ownership", ErrCommandStoreInvalid)
+		if co.Kind == Incident {
+			if _, ok := incidents[cmdScopedKey{co.TenantRef, co.EnvironmentRef, co.ObjectID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: orphan canonical ownership for missing incident %s", ErrCommandStoreInvalid, co.ObjectID)
+			}
+		} else {
+			if _, ok := tasks[cmdScopedKey{co.TenantRef, co.EnvironmentRef, co.ObjectID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: orphan canonical ownership for missing task %s", ErrCommandStoreInvalid, co.ObjectID)
+			}
 		}
-		s.canonicalOwnership[k] = co
+		if _, dup := canonicalOwnership[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate canonical ownership", ErrCommandStoreInvalid)
+		}
+		canonicalOwnership[k] = co
 	}
 	for _, sv := range snap.SavedViews {
 		k := cmdScopedKey{sv.TenantRef, sv.EnvironmentRef, sv.ViewID}
 		if !cmdValidStrictID(sv.TenantRef) || !cmdValidStrictID(sv.EnvironmentRef) || !cmdValidStrictID(sv.ViewID) ||
 			!cmdValidStrictID(sv.OwnerRef) || !isCanonicalCommandView(sv.BaseView) || !cmdValidStrictID(sv.Version) || sv.Revision == 0 {
-			return nil, fmt.Errorf("%w: invalid saved view", ErrCommandStoreInvalid)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid saved view", ErrCommandStoreInvalid)
+		}
+		if !sv.CreatedAt.IsZero() && !sv.UpdatedAt.IsZero() && sv.UpdatedAt.Before(sv.CreatedAt) {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: saved view updated_at precedes created_at", ErrCommandStoreInvalid)
+		}
+		if err := validateCommandAuditTrail(sv.AuditTrail); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
 		}
 		for _, col := range sv.Columns {
 			if col.AccessDecision != "allow" || !cmdValidStrictID(col.Name) || (col.RequiredPerm != "" && !cmdValidStrictID(col.RequiredPerm)) {
-				return nil, fmt.Errorf("%w: invalid saved view column", ErrCommandStoreInvalid)
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid saved view column", ErrCommandStoreInvalid)
 			}
 		}
-		if _, dup := s.savedViews[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate saved view", ErrCommandStoreInvalid)
+		if _, dup := savedViews[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate saved view", ErrCommandStoreInvalid)
 		}
-		s.savedViews[k] = cloneCommandSavedView(sv)
+		savedViews[k] = cloneCommandSavedView(sv)
 	}
 	for _, esc := range snap.Escalations {
 		k := cmdScopedKey{esc.TenantRef, esc.EnvironmentRef, esc.EscalationID}
 		if !cmdValidStrictID(esc.TenantRef) || !cmdValidStrictID(esc.EnvironmentRef) || !cmdValidStrictID(esc.EscalationID) ||
+			!cmdValidStrictID(esc.InitiatedBy) || !cmdValidStrictID(esc.TargetRecipientRef) ||
 			!esc.Type.IsValid() || !esc.State.IsValid() || esc.Revision == 0 || esc.LocalDecisionMade || esc.LocalActionExecuted {
-			return nil, fmt.Errorf("%w: invalid escalation record", ErrCommandStoreInvalid)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid escalation record", ErrCommandStoreInvalid)
 		}
-		if _, dup := s.escalations[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate escalation record", ErrCommandStoreInvalid)
+		if !esc.CreatedAt.IsZero() && !esc.UpdatedAt.IsZero() && esc.UpdatedAt.Before(esc.CreatedAt) {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: escalation updated_at precedes created_at", ErrCommandStoreInvalid)
 		}
-		s.escalations[k] = cloneEscalationRecord(esc)
+		if err := validateCommandAuditTrail(esc.AuditTrail); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+		if esc.TargetKind == Incident {
+			if _, ok := incidents[cmdScopedKey{esc.TenantRef, esc.EnvironmentRef, esc.TargetID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: orphan escalation %s references missing incident %s", ErrCommandStoreInvalid, esc.EscalationID, esc.TargetID)
+			}
+		} else if esc.TargetKind == Task {
+			if _, ok := tasks[cmdScopedKey{esc.TenantRef, esc.EnvironmentRef, esc.TargetID}]; !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: orphan escalation %s references missing task %s", ErrCommandStoreInvalid, esc.EscalationID, esc.TargetID)
+			}
+		} else {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid escalation target kind", ErrCommandStoreInvalid)
+		}
+		if _, dup := escalations[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate escalation record", ErrCommandStoreInvalid)
+		}
+		escalations[k] = cloneEscalationRecord(esc)
 	}
 	for _, bj := range snap.BulkJobs {
 		k := cmdScopedKey{bj.TenantRef, bj.EnvironmentRef, bj.JobID}
 		if !cmdValidStrictID(bj.TenantRef) || !cmdValidStrictID(bj.EnvironmentRef) || !cmdValidStrictID(bj.JobID) ||
 			!cmdValidStrictID(bj.PreviewID) || !cmdValidStrictID(bj.ActorRef) || !isValidCanonicalBulkJobState(bj.State) {
-			return nil, fmt.Errorf("%w: invalid bulk job record", ErrCommandStoreInvalid)
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: invalid bulk job record", ErrCommandStoreInvalid)
 		}
-		if _, dup := s.bulkJobs[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate bulk job record", ErrCommandStoreInvalid)
+		if err := validateCommandAuditTrail(bj.AuditTrail); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, err
 		}
-		s.bulkJobs[k] = cloneBulkJobRecord(bj)
+		if _, dup := bulkJobs[k]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: duplicate bulk job record", ErrCommandStoreInvalid)
+		}
+		bulkJobs[k] = cloneBulkJobRecord(bj)
 	}
-	return s, nil
+	for _, bj := range bulkJobs {
+		seen := map[string]bool{bj.JobID: true}
+		cur := bj
+		for cur.RetryOfJobID != "" {
+			if seen[cur.RetryOfJobID] {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: cyclic bulk job retry chain involving %s", ErrCommandStoreInvalid, bj.JobID)
+			}
+			prev, ok := bulkJobs[cmdScopedKey{cur.TenantRef, cur.EnvironmentRef, cur.RetryOfJobID}]
+			if !ok {
+				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%w: bulk job %s references missing retry parent %s", ErrCommandStoreInvalid, cur.JobID, cur.RetryOfJobID)
+			}
+			seen[prev.JobID] = true
+			cur = prev
+		}
+	}
+	return incidents, alerts, tasks, slaPolicies, canonicalOwnership, savedViews, escalations, bulkJobs, nil
+}
+
+func (s *FileCommandStore) reloadLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	raw, exists, err := cmdReadBoundedRegularSnapshot(s.path, maxCommandStoreBytes)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		s.incidents = make(map[cmdScopedKey]CommandIncidentRecord)
+		s.alerts = make(map[cmdScopedKey]CommandAlertRecord)
+		s.tasks = make(map[cmdScopedKey]CommandTaskRecord)
+		s.slaPolicies = make(map[cmdScopedKey]SLAPolicyRecord)
+		s.canonicalOwnership = make(map[cmdTypedKey]CanonicalOwnershipRecord)
+		s.savedViews = make(map[cmdScopedKey]CommandSavedViewRecord)
+		s.escalations = make(map[cmdScopedKey]EscalationRecord)
+		s.bulkJobs = make(map[cmdScopedKey]BulkJobRecord)
+		return nil
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return fmt.Errorf("%w: empty or truncated snapshot file", ErrCommandStoreInvalid)
+	}
+	var snap commandStoreSnapshot
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return fmt.Errorf("%w: decode snapshot: %v", ErrCommandStoreInvalid, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: trailing snapshot data", ErrCommandStoreInvalid)
+	}
+	if snap.SchemaVersion != 1 {
+		return fmt.Errorf("%w: unsupported schema version %d", ErrCommandStoreInvalid, snap.SchemaVersion)
+	}
+	incidents, alerts, tasks, slaPolicies, canonicalOwnership, savedViews, escalations, bulkJobs, err := validateCommandSnapshotGraph(snap)
+	if err != nil {
+		return err
+	}
+	s.incidents = incidents
+	s.alerts = alerts
+	s.tasks = tasks
+	s.slaPolicies = slaPolicies
+	s.canonicalOwnership = canonicalOwnership
+	s.savedViews = savedViews
+	s.escalations = escalations
+	s.bulkJobs = bulkJobs
+	return nil
+}
+
+func (s *FileCommandStore) lockAndReload(ctx context.Context) (func(), error) {
+	s.mu.Lock()
+	if s.path == "" {
+		return func() { s.mu.Unlock() }, nil
+	}
+	unlockFile, err := acquireCommandFileLock(ctx, s.path)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if err := s.reloadLocked(); err != nil {
+		unlockFile()
+		s.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		s.mu.Unlock()
+	}, nil
 }
 
 func (s *FileCommandStore) persistLocked() error {
@@ -1053,12 +1373,22 @@ func (s *FileCommandStore) persistLocked() error {
 		}
 		return snap.BulkJobs[i].JobID < snap.BulkJobs[j].JobID
 	})
-	return cmdWriteBoundedRegularSnapshot(s.path, ".cmdr-command-*.tmp", snap, maxCommandStoreBytes)
+	if _, _, _, _, _, _, _, _, err := validateCommandSnapshotGraph(snap); err != nil {
+		return err
+	}
+	limit := s.maxWriteBytes
+	if limit <= 0 {
+		limit = maxCommandStoreBytes
+	}
+	return cmdWriteBoundedRegularSnapshot(s.path, ".cmdr-command-*.tmp", snap, limit)
 }
 
 func (s *FileCommandStore) GetIncident(tenantRef, envRef, incidentID string) (CommandIncidentRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return CommandIncidentRecord{}, false
+	}
+	defer unlock()
 	rec, ok := s.incidents[cmdScopedKey{tenantRef, envRef, incidentID}]
 	if !ok {
 		return CommandIncidentRecord{}, false
@@ -1067,8 +1397,11 @@ func (s *FileCommandStore) GetIncident(tenantRef, envRef, incidentID string) (Co
 }
 
 func (s *FileCommandStore) ListIncidents(tenantRef, envRef string) []CommandIncidentRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
 	out := make([]CommandIncidentRecord, 0)
 	for _, inc := range s.incidents {
 		if inc.TenantRef == tenantRef && inc.EnvironmentRef == envRef {
@@ -1080,8 +1413,11 @@ func (s *FileCommandStore) ListIncidents(tenantRef, envRef string) []CommandInci
 }
 
 func (s *FileCommandStore) GetTask(tenantRef, envRef, taskID string) (CommandTaskRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return CommandTaskRecord{}, false
+	}
+	defer unlock()
 	rec, ok := s.tasks[cmdScopedKey{tenantRef, envRef, taskID}]
 	if !ok {
 		return CommandTaskRecord{}, false
@@ -1090,8 +1426,11 @@ func (s *FileCommandStore) GetTask(tenantRef, envRef, taskID string) (CommandTas
 }
 
 func (s *FileCommandStore) ListTasks(tenantRef, envRef string) []CommandTaskRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
 	out := make([]CommandTaskRecord, 0)
 	for _, tsk := range s.tasks {
 		if tsk.TenantRef == tenantRef && tsk.EnvironmentRef == envRef {
@@ -1103,8 +1442,11 @@ func (s *FileCommandStore) ListTasks(tenantRef, envRef string) []CommandTaskReco
 }
 
 func (s *FileCommandStore) GetAlert(tenantRef, envRef, alertID string) (CommandAlertRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return CommandAlertRecord{}, false
+	}
+	defer unlock()
 	rec, ok := s.alerts[cmdScopedKey{tenantRef, envRef, alertID}]
 	if !ok {
 		return CommandAlertRecord{}, false
@@ -1113,8 +1455,11 @@ func (s *FileCommandStore) GetAlert(tenantRef, envRef, alertID string) (CommandA
 }
 
 func (s *FileCommandStore) GetEscalation(tenantRef, envRef, escID string) (EscalationRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return EscalationRecord{}, false
+	}
+	defer unlock()
 	rec, ok := s.escalations[cmdScopedKey{tenantRef, envRef, escID}]
 	if !ok {
 		return EscalationRecord{}, false
@@ -1123,8 +1468,11 @@ func (s *FileCommandStore) GetEscalation(tenantRef, envRef, escID string) (Escal
 }
 
 func (s *FileCommandStore) GetSavedView(tenantRef, envRef, viewID string) (CommandSavedViewRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return CommandSavedViewRecord{}, false
+	}
+	defer unlock()
 	rec, ok := s.savedViews[cmdScopedKey{tenantRef, envRef, viewID}]
 	if !ok {
 		return CommandSavedViewRecord{}, false
@@ -1133,8 +1481,11 @@ func (s *FileCommandStore) GetSavedView(tenantRef, envRef, viewID string) (Comma
 }
 
 func (s *FileCommandStore) GetBulkJob(tenantRef, envRef, jobID string) (BulkJobRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return BulkJobRecord{}, false
+	}
+	defer unlock()
 	rec, ok := s.bulkJobs[cmdScopedKey{tenantRef, envRef, jobID}]
 	if !ok {
 		return BulkJobRecord{}, false
@@ -1264,7 +1615,11 @@ func cloneBulkJobRecord(b BulkJobRecord) BulkJobRecord {
 }
 
 func cmdReadBoundedRegularSnapshot(path string, maxBytes int) ([]byte, bool, error) {
-	info, err := os.Lstat(path)
+	cleanPath := filepath.Clean(path)
+	if cleanPath == "" || cleanPath == "." {
+		return nil, false, fmt.Errorf("%w: invalid snapshot path", ErrCommandStoreInvalid)
+	}
+	info, err := os.Lstat(cleanPath) // #nosec G703 -- validated local durable command snapshot path
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
@@ -1274,7 +1629,7 @@ func cmdReadBoundedRegularSnapshot(path string, maxBytes int) ([]byte, bool, err
 	if !info.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("%w: snapshot must be a regular file", ErrCommandStoreInvalid)
 	}
-	f, err := os.Open(path) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
+	f, err := os.Open(cleanPath) // #nosec G304,G703 -- validated local durable regular-file snapshot path checked via Lstat + SameFile
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: open: %v", ErrCommandStoreInvalid, err)
 	}
@@ -1317,6 +1672,11 @@ func cmdWriteBoundedRegularSnapshot(path, tmpPattern string, v any, maxBytes int
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -1335,5 +1695,5 @@ func cmdWriteBoundedRegularSnapshot(path, tmpPattern string, v any, maxBytes int
 		cleanup()
 		return err
 	}
-	return nil
+	return syncCommandStoreDir(dir)
 }

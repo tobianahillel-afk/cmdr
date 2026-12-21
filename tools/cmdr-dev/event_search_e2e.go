@@ -459,10 +459,15 @@ func validateEventSearchRuntimeUnchangedOrReverified(root, evidenceHead, current
 	if err == nil {
 		return unchanged, nil
 	}
-	if followupErr := validateEventSearchHardeningFollowupProof(root, evidenceHead, currentHead); followupErr != nil {
-		return false, fmt.Errorf("%w; hardening follow-up proof rejected: %v", err, followupErr)
+	followupErr := validateEventSearchHardeningFollowupProof(root, evidenceHead, currentHead)
+	if followupErr == nil {
+		return false, nil
 	}
-	return false, nil
+	if succErr := validateRuntimeSuccessorReverificationProof(root, currentHead, eventSearchRuntimeDirectory, "E10-INV-002G"); succErr == nil {
+		return false, nil
+	} else {
+		return false, fmt.Errorf("%w; hardening follow-up proof rejected: %v; successor reverification rejected: %v", err, followupErr, succErr)
+	}
 }
 
 // validateEventSearchHardeningFollowupProof accepts only the exact L2-approved

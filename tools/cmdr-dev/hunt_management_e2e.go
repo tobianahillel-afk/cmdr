@@ -327,7 +327,11 @@ func validateHuntManagementRuntimeUnchangedOrReverified(root, evidenceHead, curr
 	if followupErr := validateHuntManagementHardeningFollowupProof(root, evidenceHead, currentHead); followupErr == nil {
 		return false, nil
 	}
-	return false, err
+	if succErr := validateRuntimeSuccessorReverificationProof(root, currentHead, huntManagementRuntimeDirectory, "E10-INV-005D"); succErr == nil {
+		return false, nil
+	} else {
+		return false, fmt.Errorf("%w; successor reverification rejected: %v", err, succErr)
+	}
 }
 
 // validateHuntManagementHardeningFollowupProof accepts only the exact L2-approved

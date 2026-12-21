@@ -197,63 +197,87 @@ type FileSourceSchemaCatalog struct {
 	sources          map[schemaSourceKey]SourceSchemaEntry
 }
 
-// NewFileSourceSchemaCatalog opens or initializes a durable FileSourceSchemaCatalog at an absolute path.
+// NewFileSourceSchemaCatalog opens or initializes a multi-instance durable FileSourceSchemaCatalog at an absolute path.
 func NewFileSourceSchemaCatalog(path string) (*FileSourceSchemaCatalog, error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("source schema catalog path must be absolute")
 	}
+	cleaned := filepath.Clean(path)
 	c := &FileSourceSchemaCatalog{
-		path:             filepath.Clean(path),
+		path:             cleaned,
 		maxSnapshotBytes: maxSchemaCatalogSnapshotBytes,
 		sources:          make(map[schemaSourceKey]SourceSchemaEntry),
 	}
+	if _, statErr := os.Lstat(filepath.Dir(cleaned)); statErr == nil {
+		unlock, err := acquireWorkbenchFileLock(context.Background(), cleaned)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		if err := c.reloadLocked(); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, statErr
+	}
+	return c, nil
+}
+
+func (c *FileSourceSchemaCatalog) reloadLocked() error {
+	limit := c.maxSnapshotBytes
+	if limit <= 0 {
+		limit = maxSchemaCatalogSnapshotBytes
+	}
 	info, err := os.Lstat(c.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return c, nil
+		c.sources = make(map[schemaSourceKey]SourceSchemaEntry)
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("source schema catalog must be regular file")
+		return errors.New("source schema catalog must be regular file")
 	}
 	f, err := os.Open(c.path) // #nosec G304 -- validated absolute regular file path
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
 	fInfo, err := f.Stat()
 	if err != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
-		return nil, errors.New("source schema catalog file changed during open")
+		return errors.New("source schema catalog file changed during open")
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxSchemaCatalogSnapshotBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(raw) == 0 || len(raw) > maxSchemaCatalogSnapshotBytes {
-		return nil, errors.New("source schema catalog snapshot empty or exceeds size limit")
+	if len(raw) == 0 || len(raw) > limit {
+		return errors.New("source schema catalog snapshot empty or exceeds size limit")
 	}
 	var snap schemaCatalogSnapshot
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil || snap.SchemaVersion != 1 {
-		return nil, errors.New("corrupt source schema catalog snapshot")
+		return errors.New("corrupt source schema catalog snapshot")
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, errors.New("corrupt source schema catalog snapshot: trailing data")
+		return errors.New("corrupt source schema catalog snapshot: trailing data")
 	}
+	loaded := make(map[schemaSourceKey]SourceSchemaEntry, len(snap.Sources))
 	for _, entry := range snap.Sources {
 		if err := validateSourceSchemaEntry(entry); err != nil {
-			return nil, err
+			return err
 		}
 		k := schemaSourceKey{tenantRef: entry.TenantRef, sourceID: entry.SourceID}
-		if _, dup := c.sources[k]; dup {
-			return nil, errors.New("duplicate source schema entry in snapshot")
+		if _, dup := loaded[k]; dup {
+			return errors.New("duplicate source schema entry in snapshot")
 		}
-		c.sources[k] = cloneSchemaEntry(entry)
+		loaded[k] = cloneSchemaEntry(entry)
 	}
-	return c, nil
+	c.sources = loaded
+	return nil
 }
 
 func validSchemaFieldName(v string) bool {
@@ -359,10 +383,10 @@ func (c *FileSourceSchemaCatalog) persistLocked() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	return nil
+	return syncWorkbenchDir(dir)
 }
 
-// RegisterSource durably registers or updates a tenant-scoped Data Source schema entry.
+// RegisterSource durably registers or updates a tenant-scoped Data Source schema entry under cross-instance file lock.
 func (c *FileSourceSchemaCatalog) RegisterSource(ctx context.Context, entry SourceSchemaEntry) error {
 	if c == nil || ctx == nil || ctx.Err() != nil {
 		return errors.New("source schema catalog unavailable")
@@ -372,6 +396,14 @@ func (c *FileSourceSchemaCatalog) RegisterSource(ctx context.Context, entry Sour
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	unlock, err := acquireWorkbenchFileLock(ctx, c.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := c.reloadLocked(); err != nil {
+		return err
+	}
 	k := schemaSourceKey{tenantRef: entry.TenantRef, sourceID: entry.SourceID}
 	prev, had := c.sources[k]
 	c.sources[k] = cloneSchemaEntry(entry)
@@ -386,13 +418,21 @@ func (c *FileSourceSchemaCatalog) RegisterSource(ctx context.Context, entry Sour
 	return nil
 }
 
-// RevokeSource marks a tenant-scoped Data Source as unauthorized durably.
+// RevokeSource marks a tenant-scoped Data Source as unauthorized durably under cross-instance file lock.
 func (c *FileSourceSchemaCatalog) RevokeSource(ctx context.Context, tenantRef, sourceID string) error {
 	if c == nil || ctx == nil || ctx.Err() != nil {
 		return errors.New("source schema catalog unavailable")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	unlock, err := acquireWorkbenchFileLock(ctx, c.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := c.reloadLocked(); err != nil {
+		return err
+	}
 	k := schemaSourceKey{tenantRef: tenantRef, sourceID: sourceID}
 	prev, ok := c.sources[k]
 	if !ok {
@@ -408,14 +448,24 @@ func (c *FileSourceSchemaCatalog) RevokeSource(ctx context.Context, tenantRef, s
 	return nil
 }
 
-// ResolveSourceSchema implements savedquery.SourceSchemaCatalog against live durable schema records.
+// ResolveSourceSchema implements savedquery.SourceSchemaCatalog against live durable schema records after reload.
 func (c *FileSourceSchemaCatalog) ResolveSourceSchema(ctx context.Context, tenantRef, sourceID string, fieldNames []string) (savedquery.ResolvedSource, error) {
 	if c == nil || ctx == nil || ctx.Err() != nil {
 		return savedquery.ResolvedSource{}, errors.New("source schema catalog unavailable")
 	}
-	c.mu.RLock()
+	c.mu.Lock()
+	unlock, err := acquireWorkbenchFileLock(ctx, c.path)
+	if err != nil {
+		c.mu.Unlock()
+		return savedquery.ResolvedSource{}, err
+	}
+	reloadErr := c.reloadLocked()
 	entry, ok := c.sources[schemaSourceKey{tenantRef: tenantRef, sourceID: sourceID}]
-	c.mu.RUnlock()
+	unlock()
+	c.mu.Unlock()
+	if reloadErr != nil {
+		return savedquery.ResolvedSource{}, reloadErr
+	}
 	if !ok {
 		return savedquery.ResolvedSource{Exists: false, Allowed: false, State: savedquery.SourceMissing}, nil
 	}

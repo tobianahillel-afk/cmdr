@@ -20,7 +20,6 @@
       "depends_on": [
         "E0-BOOTSTRAP-001"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E0-SPEC-001"
       ]
@@ -33,7 +32,6 @@
       "depends_on": [
         "E0-KERNEL-001"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E0-COVERAGE-001A"
       ]
@@ -46,7 +44,6 @@
       "depends_on": [
         "E0-SPEC-001"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E0-COVERAGE-001A"
       ]
@@ -59,7 +56,6 @@
       "depends_on": [
         "E0-SPEC-001"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E0-COVERAGE-001B"
       ]
@@ -72,7 +68,6 @@
       "depends_on": [
         "E0-COVERAGE-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E0-COVERAGE-001C"
       ]
@@ -85,7 +80,6 @@
       "depends_on": [
         "E0-COVERAGE-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E1-WORK-001A"
       ]
@@ -98,7 +92,6 @@
       "depends_on": [
         "E0-COVERAGE-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E1-WORK-001A"
       ]
@@ -111,7 +104,6 @@
       "depends_on": [
         "E0-COVERAGE-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E1-WORK-001B"
       ]
@@ -124,7 +116,6 @@
       "depends_on": [
         "E1-WORK-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E1-WORK-001C"
       ]
@@ -137,7 +128,6 @@
       "depends_on": [
         "E1-WORK-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E2-ARCH-001A"
       ]
@@ -150,7 +140,6 @@
       "depends_on": [
         "E1-WORK-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E2-ARCH-001A"
       ]
@@ -163,7 +152,6 @@
       "depends_on": [
         "E1-WORK-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E2-ARCH-001B"
       ]
@@ -176,7 +164,6 @@
       "depends_on": [
         "E2-ARCH-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E2-ARCH-001C"
       ]
@@ -189,7 +176,6 @@
       "depends_on": [
         "E2-ARCH-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E3-IMPACT-001A"
       ]
@@ -202,7 +188,6 @@
       "depends_on": [
         "E2-ARCH-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E3-IMPACT-001A"
       ]
@@ -215,7 +200,6 @@
       "depends_on": [
         "E2-ARCH-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E3-IMPACT-001B"
       ]
@@ -228,7 +212,6 @@
       "depends_on": [
         "E3-IMPACT-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E3-IMPACT-001C"
       ]
@@ -241,7 +224,6 @@
       "depends_on": [
         "E3-IMPACT-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E3-IMPACT-002A"
       ]
@@ -254,7 +236,6 @@
       "depends_on": [
         "E3-IMPACT-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E3-IMPACT-002A"
       ]
@@ -267,7 +248,6 @@
       "depends_on": [
         "E3-IMPACT-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E3-IMPACT-002B"
       ]
@@ -280,7 +260,6 @@
       "depends_on": [
         "E3-IMPACT-002A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -291,7 +270,6 @@
       "depends_on": [
         "E3-IMPACT-002B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E5-RES-001A"
       ]
@@ -304,7 +282,6 @@
       "depends_on": [
         "E3-IMPACT-002B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-001B"
       ]
@@ -317,7 +294,6 @@
       "depends_on": [
         "E4-SEC-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-002A"
       ]
@@ -330,7 +306,6 @@
       "depends_on": [
         "E4-SEC-002C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-001D"
       ]
@@ -343,7 +318,6 @@
       "depends_on": [
         "E4-SEC-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -354,7 +328,6 @@
       "depends_on": [
         "E4-SEC-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-002B"
       ]
@@ -367,7 +340,6 @@
       "depends_on": [
         "E4-SEC-002A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-002B-OUTPUT"
       ]
@@ -380,7 +352,6 @@
       "depends_on": [
         "E4-SEC-002B-ACTIVATE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-001C"
       ]
@@ -393,7 +364,6 @@
       "depends_on": [
         "E4-SEC-002B-READ"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-002C"
       ]
@@ -406,7 +376,6 @@
       "depends_on": [
         "E4-SEC-002A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-002B-READ"
       ]
@@ -419,7 +388,6 @@
       "depends_on": [
         "E4-SEC-002B-OUTPUT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-002B-ACTIVATE"
       ]
@@ -432,7 +400,6 @@
       "depends_on": [
         "E4-SEC-001"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E5-RES-001A"
       ]
@@ -445,7 +412,6 @@
       "depends_on": [
         "E4-SEC-001"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E5-RES-001B"
       ]
@@ -458,7 +424,6 @@
       "depends_on": [
         "E5-RES-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E5-RES-001C"
       ]
@@ -471,7 +436,6 @@
       "depends_on": [
         "E5-RES-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E5-RES-001D"
       ]
@@ -484,7 +448,6 @@
       "depends_on": [
         "E5-RES-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -495,7 +458,6 @@
       "depends_on": [
         "E5-RES-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E6-PERF-001A"
       ]
@@ -508,7 +470,6 @@
       "depends_on": [
         "E5-RES-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E6-PERF-001B"
       ]
@@ -521,7 +482,6 @@
       "depends_on": [
         "E6-PERF-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E6-PERF-001C"
       ]
@@ -534,7 +494,6 @@
       "depends_on": [
         "E6-PERF-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E6-PERF-001D"
       ]
@@ -547,7 +506,6 @@
       "depends_on": [
         "E6-PERF-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -558,7 +516,6 @@
       "depends_on": [
         "E6-PERF-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E7-REC-001A"
       ]
@@ -571,7 +528,6 @@
       "depends_on": [
         "E6-PERF-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E7-REC-001B"
       ]
@@ -584,7 +540,6 @@
       "depends_on": [
         "E7-REC-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E7-REC-001C"
       ]
@@ -597,7 +552,6 @@
       "depends_on": [
         "E7-REC-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E7-REC-001D"
       ]
@@ -610,7 +564,6 @@
       "depends_on": [
         "E7-REC-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -621,7 +574,6 @@
       "depends_on": [
         "E7-REC-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E8-MET-001A"
       ]
@@ -634,7 +586,6 @@
       "depends_on": [
         "E7-REC-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E8-MET-001B"
       ]
@@ -647,7 +598,6 @@
       "depends_on": [
         "E8-MET-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E8-MET-001C"
       ]
@@ -660,7 +610,6 @@
       "depends_on": [
         "E8-MET-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E8-MET-001D"
       ]
@@ -673,7 +622,6 @@
       "depends_on": [
         "E8-MET-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -684,7 +632,6 @@
       "depends_on": [
         "E8-MET-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E9-PILOT-001A"
       ]
@@ -697,7 +644,6 @@
       "depends_on": [
         "E8-MET-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E9-PILOT-001B"
       ]
@@ -710,7 +656,6 @@
       "depends_on": [
         "E9-PILOT-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E9-PILOT-001B-CONTRACT"
       ]
@@ -723,7 +668,6 @@
       "depends_on": [
         "E9-PILOT-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E9-PILOT-001C-RUNTIME"
       ]
@@ -738,7 +682,6 @@
         "E9-PILOT-001C-SECURITY",
         "E9-PILOT-001C-PERF"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -749,7 +692,6 @@
       "depends_on": [
         "E9-PILOT-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E9-PILOT-001B-SECURITY"
       ]
@@ -762,7 +704,6 @@
       "depends_on": [
         "E9-PILOT-001B-SECURITY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -773,7 +714,6 @@
       "depends_on": [
         "E9-PILOT-001B-CONTRACT"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E9-PILOT-001B-PERF"
       ]
@@ -786,7 +726,6 @@
       "depends_on": [
         "E9-PILOT-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E9-PILOT-001C-SECURITY"
       ]
@@ -799,7 +738,6 @@
       "depends_on": [
         "E9-PILOT-001C-RUNTIME"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E9-PILOT-001C-PERF"
       ]
@@ -812,7 +750,6 @@
       "depends_on": [
         "E9-PILOT-001C-SECURITY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -823,7 +760,6 @@
       "depends_on": [
         "E9-PILOT-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-001A"
       ]
@@ -836,7 +772,6 @@
       "depends_on": [
         "E9-PILOT-001D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-001B"
       ]
@@ -849,7 +784,6 @@
       "depends_on": [
         "E10-SCALE-001A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-001C"
       ]
@@ -862,7 +796,6 @@
       "depends_on": [
         "E10-SCALE-001B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002"
       ]
@@ -875,7 +808,6 @@
       "depends_on": [
         "E10-SCALE-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002A"
       ]
@@ -888,7 +820,6 @@
       "depends_on": [
         "E10-SCALE-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002A-BOUNDARY"
       ]
@@ -901,7 +832,6 @@
       "depends_on": [
         "E10-INV-002A-CONTRACT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002B-CONTROLS"
       ]
@@ -914,7 +844,6 @@
       "depends_on": [
         "E10-INV-002B-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002C-RUNTIME"
       ]
@@ -928,7 +857,6 @@
         "E10-INV-002C-RUNTIME",
         "E10-INV-002C-PERF"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002E"
       ]
@@ -941,7 +869,6 @@
       "depends_on": [
         "E10-SCALE-001C"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002A-CONTRACT"
       ]
@@ -954,7 +881,6 @@
       "depends_on": [
         "E10-INV-002A-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002B"
       ]
@@ -967,7 +893,6 @@
       "depends_on": [
         "E10-INV-002A-CONTRACT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002B-RUNTIME"
       ]
@@ -980,7 +905,6 @@
       "depends_on": [
         "E10-INV-002B-CONTROLS"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002C"
       ]
@@ -993,7 +917,6 @@
       "depends_on": [
         "E10-INV-002B-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002C-PERF"
       ]
@@ -1006,7 +929,6 @@
       "depends_on": [
         "E10-INV-002C-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -1017,7 +939,6 @@
       "depends_on": [
         "E10-INV-002D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002F"
       ]
@@ -1030,7 +951,6 @@
       "depends_on": [
         "E10-INV-002E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002F-BOUNDARY"
       ]
@@ -1043,7 +963,6 @@
       "depends_on": [
         "E10-INV-002E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002F-STATE"
       ]
@@ -1056,7 +975,6 @@
       "depends_on": [
         "E10-INV-002F-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002F-SHELL"
       ]
@@ -1069,7 +987,6 @@
       "depends_on": [
         "E10-INV-002F-STATE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002F-RESULTS"
       ]
@@ -1082,7 +999,6 @@
       "depends_on": [
         "E10-INV-002F-SHELL"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002F-INTEGRATION"
       ]
@@ -1095,7 +1011,6 @@
       "depends_on": [
         "E10-INV-002F-RESULTS"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002F-E2E"
       ]
@@ -1108,7 +1023,6 @@
       "depends_on": [
         "E10-INV-002F-INTEGRATION"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-002G"
       ]
@@ -1121,7 +1035,6 @@
       "depends_on": [
         "E10-INV-002F-E2E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-002A",
         "E10-INV-002H-REVERIFY"
@@ -1135,7 +1048,6 @@
       "depends_on": [
         "E10-INV-002G"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-002A"
       ]
@@ -1148,7 +1060,6 @@
       "depends_on": [
         "E10-INV-002G"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-002B"
       ]
@@ -1161,7 +1072,6 @@
       "depends_on": [
         "E10-SCALE-002A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -1172,7 +1082,6 @@
       "depends_on": [
         "E10-SCALE-002B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-004A-BOUNDARY"
       ]
@@ -1185,7 +1094,6 @@
       "depends_on": [
         "E10-SCALE-002B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-004A-CONTRACT"
       ]
@@ -1198,7 +1106,6 @@
       "depends_on": [
         "E10-INV-004A-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-004B-RUNTIME"
       ]
@@ -1211,7 +1118,6 @@
       "depends_on": [
         "E10-INV-004A-CONTRACT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-004C-PIVOT"
       ]
@@ -1224,7 +1130,6 @@
       "depends_on": [
         "E10-INV-004B-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-004D-CLOSURE"
       ]
@@ -1237,7 +1142,6 @@
       "depends_on": [
         "E10-INV-004C-PIVOT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-004E"
       ]
@@ -1250,7 +1154,6 @@
       "depends_on": [
         "E10-INV-004D-CLOSURE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-004F-REVERIFY"
       ]
@@ -1263,7 +1166,6 @@
       "depends_on": [
         "E10-INV-004E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-003A"
       ]
@@ -1276,7 +1178,6 @@
       "depends_on": [
         "E10-INV-004E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-003B"
       ]
@@ -1289,7 +1190,6 @@
       "depends_on": [
         "E10-SCALE-003A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -1300,7 +1200,6 @@
       "depends_on": [
         "E10-SCALE-003B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-005A-BOUNDARY"
       ]
@@ -1313,7 +1212,6 @@
       "depends_on": [
         "E10-SCALE-003B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-005A-CONTRACT"
       ]
@@ -1326,7 +1224,6 @@
       "depends_on": [
         "E10-INV-005A-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-005B-RUNTIME"
       ]
@@ -1339,7 +1236,6 @@
       "depends_on": [
         "E10-INV-005A-CONTRACT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-005C-CLOSURE"
       ]
@@ -1352,7 +1248,6 @@
       "depends_on": [
         "E10-INV-005B-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-005D"
       ]
@@ -1365,7 +1260,6 @@
       "depends_on": [
         "E10-INV-005C-CLOSURE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-004A",
         "E10-INV-005E-REVERIFY"
@@ -1379,7 +1273,6 @@
       "depends_on": [
         "E10-INV-005D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-004A"
       ]
@@ -1392,7 +1285,6 @@
       "depends_on": [
         "E10-INV-005D"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-004B"
       ]
@@ -1405,7 +1297,6 @@
       "depends_on": [
         "E10-SCALE-004A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-006"
       ]
@@ -1418,7 +1309,6 @@
       "depends_on": [
         "E10-SCALE-004B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-006A-BOUNDARY"
       ]
@@ -1431,7 +1321,6 @@
       "depends_on": [
         "E10-SCALE-004B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-006A-CONTRACT"
       ]
@@ -1444,7 +1333,6 @@
       "depends_on": [
         "E10-INV-006A-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-006B-RUNTIME"
       ]
@@ -1457,7 +1345,6 @@
       "depends_on": [
         "E10-INV-006A-CONTRACT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-006C-HANDOFF"
       ]
@@ -1470,7 +1357,6 @@
       "depends_on": [
         "E10-INV-006B-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-006D-CLOSURE"
       ]
@@ -1483,7 +1369,6 @@
       "depends_on": [
         "E10-INV-006C-HANDOFF"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-006E"
       ]
@@ -1496,7 +1381,6 @@
       "depends_on": [
         "E10-INV-006D-CLOSURE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-005A",
         "E10-INV-006F-REVERIFY"
@@ -1510,7 +1394,6 @@
       "depends_on": [
         "E10-INV-006E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-005A"
       ]
@@ -1523,7 +1406,6 @@
       "depends_on": [
         "E10-INV-006E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-005B"
       ]
@@ -1536,7 +1418,6 @@
       "depends_on": [
         "E10-SCALE-005A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101"
       ]
@@ -1549,7 +1430,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101A-BOUNDARY"
       ]
@@ -1562,7 +1442,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101A-CONTRACT"
       ]
@@ -1575,7 +1454,6 @@
       "depends_on": [
         "E10-INV-101A-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101B-RUNTIME"
       ]
@@ -1588,7 +1466,6 @@
       "depends_on": [
         "E10-INV-101A-CONTRACT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101C-VIEW"
       ]
@@ -1601,7 +1478,6 @@
       "depends_on": [
         "E10-INV-101B-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101D-HANDOFF"
       ]
@@ -1614,7 +1490,6 @@
       "depends_on": [
         "E10-INV-101C-VIEW"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101E-CLOSURE"
       ]
@@ -1627,7 +1502,6 @@
       "depends_on": [
         "E10-INV-101D-HANDOFF"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-101F"
       ]
@@ -1640,7 +1514,6 @@
       "depends_on": [
         "E10-INV-101E-CLOSURE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-006A",
         "E10-INV-101G-REVERIFY"
@@ -1654,7 +1527,6 @@
       "depends_on": [
         "E10-INV-101F"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-006A"
       ]
@@ -1667,7 +1539,6 @@
       "depends_on": [
         "E10-INV-101F"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-SCALE-006B"
       ]
@@ -1680,7 +1551,6 @@
       "depends_on": [
         "E10-SCALE-006A"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-110"
       ]
@@ -1693,7 +1563,6 @@
       "depends_on": [
         "E10-SCALE-006B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-110A-BOUNDARY"
       ]
@@ -1706,7 +1575,6 @@
       "depends_on": [
         "E10-SCALE-006B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-110A-CONTRACT"
       ]
@@ -1719,7 +1587,6 @@
       "depends_on": [
         "E10-INV-110A-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-110B-RUNTIME"
       ]
@@ -1732,7 +1599,6 @@
       "depends_on": [
         "E10-INV-110A-CONTRACT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-110C-NAV"
       ]
@@ -1745,7 +1611,6 @@
       "depends_on": [
         "E10-INV-110B-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-110D-CLOSURE"
       ]
@@ -1758,7 +1623,6 @@
       "depends_on": [
         "E10-INV-110C-NAV"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-110E"
       ]
@@ -1771,7 +1635,6 @@
       "depends_on": [
         "E10-INV-110D-CLOSURE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-120A-SNAPSHOT",
         "E10-INV-110F-SUPERSESSION"
@@ -1785,7 +1648,6 @@
       "depends_on": [
         "E10-INV-110E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -1796,7 +1658,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-101A-READONLY"
       ]
@@ -1809,7 +1670,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -1820,7 +1680,6 @@
       "depends_on": [
         "E4-SEC-002B-ACTIVATE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -1831,7 +1690,6 @@
       "depends_on": [
         "E10-CMD-101A-READONLY"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-101C-HTML"
       ]
@@ -1844,7 +1702,6 @@
       "depends_on": [
         "E10-CMD-101B-HTTP"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-101D-STATUS"
       ]
@@ -1857,7 +1714,6 @@
       "depends_on": [
         "E10-CMD-101C-HTML"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-101E-SORT"
       ]
@@ -1870,7 +1726,6 @@
       "depends_on": [
         "E10-CMD-101D-STATUS"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-101F-SELECTION"
       ]
@@ -1883,7 +1738,6 @@
       "depends_on": [
         "E10-CMD-101E-SORT"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -1894,7 +1748,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-109A-FRESHNESS"
       ]
@@ -1907,7 +1760,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-109B-VIEW"
       ]
@@ -1920,7 +1772,6 @@
       "depends_on": [
         "E10-CMD-101F-SELECTION"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -1931,7 +1782,6 @@
       "depends_on": [
         "E10-CMD-101G-PAGE"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-101I-SELECTION"
       ]
@@ -1944,7 +1794,6 @@
       "depends_on": [
         "E10-CMD-101H-RETURN"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -1955,7 +1804,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-104A-READONLY"
       ]
@@ -1968,7 +1816,6 @@
       "depends_on": [
         "E10-CMD-101I-SELECTION"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -1980,7 +1827,6 @@
         "E10-CMD-109A-FRESHNESS",
         "E10-CMD-101G-PAGE"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -1991,7 +1837,6 @@
       "depends_on": [
         "E10-CMD-101I-SELECTION"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2002,7 +1847,6 @@
       "depends_on": [
         "E10-CMD-101J-DIAGNOSTICS"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-101L-GROUP"
       ]
@@ -2015,7 +1859,6 @@
       "depends_on": [
         "E10-CMD-101K-OWNERFILTER"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-101M-MYWORK"
       ]
@@ -2028,7 +1871,6 @@
       "depends_on": [
         "E10-CMD-101L-GROUP"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2039,7 +1881,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-105A-READONLY"
       ]
@@ -2052,7 +1893,6 @@
       "depends_on": [
         "E10-CMD-101F-SELECTION"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2063,7 +1903,6 @@
       "depends_on": [
         "E10-CMD-105A-READONLY"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2074,7 +1913,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-103A-READONLY"
       ]
@@ -2087,7 +1925,6 @@
       "depends_on": [
         "E10-CMD-101M-MYWORK"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2098,7 +1935,6 @@
       "depends_on": [
         "E10-SCALE-005B"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-106A-CASELINKS"
       ]
@@ -2111,7 +1947,6 @@
       "depends_on": [
         "E10-CMD-101I-SELECTION"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2122,7 +1957,6 @@
       "depends_on": [
         "E10-CMD-106A-CASELINKS"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106C-FRESHNESS"
       ]
@@ -2135,7 +1969,6 @@
       "depends_on": [
         "E10-CMD-106B-SOURCEJOIN"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106D-NAVIGATION"
       ]
@@ -2148,7 +1981,6 @@
       "depends_on": [
         "E10-CMD-106C-FRESHNESS"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106E-HOST"
       ]
@@ -2161,7 +1993,6 @@
       "depends_on": [
         "E4-SEC-002B-ACTIVATE"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E4-SEC-002B-E2EREVAL"
       ]
@@ -2174,7 +2005,6 @@
       "depends_on": [
         "E4-SEC-002B-SCAID"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2186,7 +2016,6 @@
         "E10-CMD-106D-NAVIGATION",
         "E10-INV-110E"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106F-TIMELINE"
       ]
@@ -2199,7 +2028,6 @@
       "depends_on": [
         "E10-INV-110E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-CMD-106F-TIMELINE",
         "E10-INV-110J-CASEHTML"
@@ -2214,7 +2042,6 @@
         "E10-CMD-106E-HOST",
         "E10-INV-110F-SUPERSESSION"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-110J-CASEHTML",
         "E10-CMD-106G-LOCALBROWSER"
@@ -2229,7 +2056,6 @@
         "E10-INV-110F-SUPERSESSION",
         "E10-CMD-106F-TIMELINE"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-110K-HTMLFILTER"
       ]
@@ -2242,7 +2068,6 @@
       "depends_on": [
         "E10-INV-110J-CASEHTML"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106G-LOCALBROWSER",
         "E10-INV-110L-SOURCEOPEN"
@@ -2257,7 +2082,6 @@
         "E10-CMD-106F-TIMELINE",
         "E10-INV-110K-HTMLFILTER"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-110L-SOURCEOPEN",
         "E10-CMD-106H-RETURN"
@@ -2272,7 +2096,6 @@
         "E10-INV-110K-HTMLFILTER",
         "E10-CMD-106G-LOCALBROWSER"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-110N-SOURCEHTML"
       ]
@@ -2285,7 +2108,6 @@
       "depends_on": [
         "E10-INV-110L-SOURCEOPEN"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2296,7 +2118,6 @@
       "depends_on": [
         "E10-INV-110N-SOURCEHTML"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106H-RETURN",
         "E10-CMD-106N-DETAILRETURN"
@@ -2311,7 +2132,6 @@
         "E10-CMD-106G-LOCALBROWSER",
         "E10-INV-110O-RETURNCTX"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106I-DEEPRETURN"
       ]
@@ -2324,7 +2144,6 @@
       "depends_on": [
         "E10-CMD-106H-RETURN"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106J-DETAILREAD"
       ]
@@ -2338,7 +2157,6 @@
         "E10-CMD-106I-DEEPRETURN",
         "E10-CMD-106G-LOCALBROWSER"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106K-OVERVIEW"
       ]
@@ -2351,7 +2169,6 @@
       "depends_on": [
         "E10-CMD-106J-DETAILREAD"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106L-ALERTSRC"
       ]
@@ -2364,7 +2181,6 @@
       "depends_on": [
         "E10-CMD-106K-OVERVIEW"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106M-RESULTREAD"
       ]
@@ -2377,7 +2193,6 @@
       "depends_on": [
         "E10-CMD-106L-ALERTSRC"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106N-DETAILRETURN"
       ]
@@ -2391,7 +2206,6 @@
         "E10-CMD-106M-RESULTREAD",
         "E10-INV-110O-RETURNCTX"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106O-NEXTACTION"
       ]
@@ -2404,7 +2218,6 @@
       "depends_on": [
         "E10-CMD-106N-DETAILRETURN"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106P-TASKLINKS"
       ]
@@ -2417,7 +2230,6 @@
       "depends_on": [
         "E10-CMD-106O-NEXTACTION"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-CMD-106Q-TASKNAV"
       ]
@@ -2430,7 +2242,6 @@
       "depends_on": [
         "E10-CMD-106P-TASKLINKS"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2441,7 +2252,6 @@
       "depends_on": [
         "E10-INV-110E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-INV-120C-MITREFIX"
       ]
@@ -2454,7 +2264,6 @@
       "depends_on": [
         "E10-INV-120B-MITRE"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-120D-TECHNAV"
       ]
@@ -2467,7 +2276,6 @@
       "depends_on": [
         "E10-INV-120C-MITREFIX"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2478,7 +2286,6 @@
       "depends_on": [
         "E10-INV-004E"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -2490,7 +2297,6 @@
         "E10-INV-004G-HOST",
         "E10-INV-004C-PIVOT"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-004J-PIVOTFIX"
       ]
@@ -2503,7 +2309,6 @@
       "depends_on": [
         "E10-INV-004I-PIVOTHTTP"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-004K-BROWSERPIVOT"
       ]
@@ -2517,7 +2322,6 @@
         "E10-INV-004G-HOST",
         "E10-INV-002G"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": [
         "E10-INV-004K-BROWSERPIVOT"
       ]
@@ -2531,7 +2335,6 @@
         "E10-INV-004H-HTTPBRIDGE",
         "E10-INV-004J-PIVOTFIX"
       ],
-      "dependency_terminal_state": "IMPLEMENTED",
       "unlocks": []
     },
     {
@@ -2543,7 +2346,6 @@
         "E10-CMD-106Q-TASKNAV",
         "E10-INV-120A-SNAPSHOT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": []
     },
     {
@@ -2555,7 +2357,6 @@
         "E10-CMD-106Q-TASKNAV",
         "E10-INV-120A-SNAPSHOT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-STD-001B-CATALOG"
       ]
@@ -2568,7 +2369,6 @@
       "depends_on": [
         "E10-STD-001A-BOUNDARY"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-STD-001C-RUNTIME"
       ]
@@ -2581,7 +2381,6 @@
       "depends_on": [
         "E10-STD-001B-CATALOG"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-STD-002A-METADATA"
       ]
@@ -2594,7 +2393,6 @@
       "depends_on": [
         "E10-STD-001C-RUNTIME"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-STD-003A-TOOL"
       ]
@@ -2607,7 +2405,6 @@
       "depends_on": [
         "E10-STD-002A-METADATA"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-STD-004A-INPUT",
         "E10-STD-003B-REVERIFY"
@@ -2621,7 +2418,6 @@
       "depends_on": [
         "E10-STD-003A-TOOL"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-STD-005A-OUTPUT",
         "E10-STD-004B-REVERIFY"
@@ -2635,7 +2431,6 @@
       "depends_on": [
         "E10-STD-004A-INPUT"
       ],
-      "dependency_terminal_state": "ACCEPTED",
       "unlocks": [
         "E10-STD-005B-REVERIFY"
       ]
@@ -2742,7 +2537,7 @@
     },
     {
       "id": "E11-REMED-001A-ENG",
-      "title": "Lot 1 — Engineering Proof Integrity (ENG-01..08)",
+      "title": "Lot 1 \u2014 Engineering Proof Integrity (ENG-01..08)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2757,9 +2552,9 @@
     },
     {
       "id": "E11-REMED-002A-SEC",
-      "title": "Lot 2 — Transversal Security, Governance and Permission Catalog (SET-01, SET-04..07, NEW-01..02, CTX-04..05)",
+      "title": "Lot 2 \u2014 Transversal Security, Governance and Permission Catalog (SET-01, SET-04..07, NEW-01..02, CTX-04..05)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E11-REMED-001A-ENG"
       ],
@@ -2769,9 +2564,9 @@
     },
     {
       "id": "E11-REMED-003A-PERSIST",
-      "title": "Lot 3 — Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
+      "title": "Lot 3 \u2014 Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E11-REMED-002A-SEC"
       ],
@@ -2781,7 +2576,7 @@
     },
     {
       "id": "E11-REMED-004A-STUDIO",
-      "title": "Lot 4 — Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
+      "title": "Lot 4 \u2014 Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2793,7 +2588,7 @@
     },
     {
       "id": "E11-REMED-005A-INV",
-      "title": "Lot 5 — Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
+      "title": "Lot 5 \u2014 Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2805,7 +2600,7 @@
     },
     {
       "id": "E11-REMED-006A-CMD",
-      "title": "Lot 6 — Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
+      "title": "Lot 6 \u2014 Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2817,7 +2612,7 @@
     },
     {
       "id": "E11-REMED-007A-CTX",
-      "title": "Lot 7 — Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
+      "title": "Lot 7 \u2014 Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2829,7 +2624,7 @@
     },
     {
       "id": "E11-REMED-008A-CERT",
-      "title": "Lot 8 — Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
+      "title": "Lot 8 \u2014 Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
       "type": "task",
       "status": "PLANNED",
       "depends_on": [
@@ -2841,7 +2636,7 @@
       "id": "E10-STD-003C-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 2 (E11-REMED-002A-SEC)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-003B-REVERIFY",
         "E11-REMED-001A-ENG"
@@ -2852,7 +2647,7 @@
       "id": "E10-STD-004C-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 2 (E11-REMED-002A-SEC)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004B-REVERIFY",
         "E11-REMED-001A-ENG"
@@ -2863,10 +2658,87 @@
       "id": "E10-STD-005C-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 2 (E11-REMED-002A-SEC)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-005B-REVERIFY",
         "E11-REMED-001A-ENG"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-003D-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-003C-REVERIFY",
+        "E11-REMED-002A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-004D-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-004C-REVERIFY",
+        "E11-REMED-002A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-005D-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-005C-REVERIFY",
+        "E11-REMED-002A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-002I-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-002 (event-search-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-002H-REVERIFY",
+        "E11-REMED-002A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-005F-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-005E-REVERIFY",
+        "E11-REMED-002A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-006G-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-006 (saved-query-assets-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-006F-REVERIFY",
+        "E11-REMED-002A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-101H-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Lot 3 (E11-REMED-003A-PERSIST)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-101G-REVERIFY",
+        "E11-REMED-002A-SEC"
       ],
       "unlocks": []
     }

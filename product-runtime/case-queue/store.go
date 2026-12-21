@@ -715,133 +715,444 @@ func NewFileInvestigateCaseStore(path string) (*InvestigateCaseStore, error) {
 		return nil, fmt.Errorf("%w: absolute path required", ErrStoreInvalid)
 	}
 	s := newEmptyInvestigateStore(cleaned)
-	raw, exists, err := readBoundedRegularSnapshot(cleaned, maxCaseStoreBytes)
+	if _, statErr := os.Lstat(filepath.Dir(cleaned)); statErr == nil {
+		unlock, err := acquireCaseStoreFileLock(context.Background(), cleaned)
+		if err != nil {
+			return nil, fmt.Errorf("%w: acquire lock: %v", ErrStoreInvalid, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: stat dir: %v", ErrStoreInvalid, statErr)
+	}
+	return s, nil
+}
+
+func (s *InvestigateCaseStore) reloadLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	raw, exists, err := readBoundedRegularSnapshot(s.path, maxCaseStoreBytes)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !exists {
-		return s, nil
+		s.cases = make(map[scopedKey]CaseRecord)
+		s.savedViews = make(map[scopedKey]SavedViewRecord)
+		s.hypotheses = make(map[scopedKey]HypothesisRecord)
+		s.entities = make(map[scopedKey]EntityRefRecord)
+		s.objectLinks = make(map[scopedKey]ObjectLinkRecord)
+		s.mergeProps = make(map[scopedKey]EntityMergeProposal)
+		s.artifacts = make(map[scopedKey]ArtifactRecord)
+		s.evidence = make(map[scopedKey]EvidenceRecord)
+		s.findings = make(map[scopedKey]FindingRecord)
+		s.notifications = nil
+		return nil
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: empty or truncated snapshot file", ErrStoreInvalid)
+		return fmt.Errorf("%w: empty or truncated snapshot file", ErrStoreInvalid)
 	}
 	var snap investigateStoreSnapshot
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode snapshot: %v", ErrStoreInvalid, err)
+		return fmt.Errorf("%w: decode snapshot: %v", ErrStoreInvalid, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing snapshot data", ErrStoreInvalid)
+		return fmt.Errorf("%w: trailing snapshot data", ErrStoreInvalid)
 	}
 	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrStoreInvalid, snap.SchemaVersion)
+		return fmt.Errorf("%w: unsupported schema version %d", ErrStoreInvalid, snap.SchemaVersion)
 	}
+	loadedCases := make(map[scopedKey]CaseRecord, len(snap.Cases))
+	loadedViews := make(map[scopedKey]SavedViewRecord, len(snap.SavedViews))
+	loadedHyps := make(map[scopedKey]HypothesisRecord, len(snap.Hypotheses))
+	loadedEnts := make(map[scopedKey]EntityRefRecord, len(snap.Entities))
+	loadedLinks := make(map[scopedKey]ObjectLinkRecord, len(snap.ObjectLinks))
+	loadedMerges := make(map[scopedKey]EntityMergeProposal, len(snap.MergeProps))
+	loadedArts := make(map[scopedKey]ArtifactRecord, len(snap.Artifacts))
+	loadedEvs := make(map[scopedKey]EvidenceRecord, len(snap.Evidence))
+	loadedFinds := make(map[scopedKey]FindingRecord, len(snap.Findings))
+	loadedNotifs := make([]FindingNotification, 0, len(snap.Notifications))
+
 	for _, c := range snap.Cases {
 		k := scopedKey{c.TenantRef, c.CaseID}
 		if !validStrictID(c.TenantRef) || !validStrictID(c.EnvironmentRef) || !validStrictID(c.CaseID) || !c.State.IsValid() || c.Revision == 0 {
-			return nil, fmt.Errorf("%w: invalid case record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid case record", ErrStoreInvalid)
+		}
+		if !c.CreatedAt.IsZero() && !c.UpdatedAt.IsZero() && c.UpdatedAt.Before(c.CreatedAt) {
+			return fmt.Errorf("%w: case updated_at precedes created_at", ErrStoreInvalid)
 		}
 		for _, hl := range c.HuntLinks {
 			for _, ref := range hl.SelectedReferences {
 				if !validStrictID(ref.Kind) || !validStrictID(ref.ID) {
-					return nil, fmt.Errorf("%w: invalid promoted hunt reference", ErrStoreInvalid)
+					return fmt.Errorf("%w: invalid promoted hunt reference", ErrStoreInvalid)
 				}
 			}
 		}
-		if _, dup := s.cases[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate case record", ErrStoreInvalid)
+		if _, dup := loadedCases[k]; dup {
+			return fmt.Errorf("%w: duplicate case record", ErrStoreInvalid)
 		}
-		s.cases[k] = cloneCaseRecord(c)
+		loadedCases[k] = cloneCaseRecord(c)
 	}
 	for _, v := range snap.SavedViews {
 		k := scopedKey{v.TenantRef, v.ViewID}
 		if !validStrictID(v.TenantRef) || !validStrictID(v.EnvironmentRef) || !validStrictID(v.ViewID) || !validStrictID(v.Version) || v.Revision == 0 {
-			return nil, fmt.Errorf("%w: invalid saved view record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid saved view record", ErrStoreInvalid)
 		}
-		if _, dup := s.savedViews[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate saved view record", ErrStoreInvalid)
+		if _, dup := loadedViews[k]; dup {
+			return fmt.Errorf("%w: duplicate saved view record", ErrStoreInvalid)
 		}
-		s.savedViews[k] = cloneSavedViewRecord(v)
+		loadedViews[k] = cloneSavedViewRecord(v)
 	}
 	for _, h := range snap.Hypotheses {
 		k := scopedKey{h.TenantRef, h.HypothesisID}
 		if !validStrictID(h.TenantRef) || !validStrictID(h.EnvironmentRef) || !validStrictID(h.CaseID) || !validStrictID(h.HypothesisID) || !h.State.IsValid() || h.Revision == 0 || h.AutoConfirmedFinding || h.CreatedDecision {
-			return nil, fmt.Errorf("%w: invalid hypothesis record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid hypothesis record", ErrStoreInvalid)
 		}
-		if _, dup := s.hypotheses[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate hypothesis record", ErrStoreInvalid)
+		parentCase, hasCase := loadedCases[scopedKey{h.TenantRef, h.CaseID}]
+		if !hasCase || parentCase.EnvironmentRef != h.EnvironmentRef {
+			return fmt.Errorf("%w: orphan hypothesis %s references missing or cross-env case %s", ErrStoreInvalid, h.HypothesisID, h.CaseID)
 		}
-		s.hypotheses[k] = cloneHypothesisRecord(h)
+		if _, dup := loadedHyps[k]; dup {
+			return fmt.Errorf("%w: duplicate hypothesis record", ErrStoreInvalid)
+		}
+		loadedHyps[k] = cloneHypothesisRecord(h)
 	}
 	for _, e := range snap.Entities {
 		k := scopedKey{e.TenantRef, e.EntityID}
 		if !validStrictID(e.TenantRef) || !validStrictID(e.EnvironmentRef) || !validStrictID(e.CaseID) || !validStrictID(e.EntityID) || !e.State.IsValid() || e.Revision == 0 {
-			return nil, fmt.Errorf("%w: invalid entity record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid entity record", ErrStoreInvalid)
 		}
-		if _, dup := s.entities[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate entity record", ErrStoreInvalid)
+		parentCase, hasCase := loadedCases[scopedKey{e.TenantRef, e.CaseID}]
+		if !hasCase || parentCase.EnvironmentRef != e.EnvironmentRef {
+			return fmt.Errorf("%w: orphan entity %s references missing or cross-env case %s", ErrStoreInvalid, e.EntityID, e.CaseID)
 		}
-		s.entities[k] = cloneEntityRecord(e)
+		if _, dup := loadedEnts[k]; dup {
+			return fmt.Errorf("%w: duplicate entity record", ErrStoreInvalid)
+		}
+		loadedEnts[k] = cloneEntityRecord(e)
 	}
 	for _, l := range snap.ObjectLinks {
 		k := scopedKey{l.TenantRef, l.LinkID}
 		if !validStrictID(l.TenantRef) || !validStrictID(l.EnvironmentRef) || !validStrictID(l.CaseID) || !validStrictID(l.LinkID) {
-			return nil, fmt.Errorf("%w: invalid object link record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid object link record", ErrStoreInvalid)
 		}
-		if _, dup := s.objectLinks[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate object link record", ErrStoreInvalid)
+		parentCase, hasCase := loadedCases[scopedKey{l.TenantRef, l.CaseID}]
+		if !hasCase || parentCase.EnvironmentRef != l.EnvironmentRef {
+			return fmt.Errorf("%w: orphan object link %s references missing or cross-env case %s", ErrStoreInvalid, l.LinkID, l.CaseID)
 		}
-		s.objectLinks[k] = l
+		if _, dup := loadedLinks[k]; dup {
+			return fmt.Errorf("%w: duplicate object link record", ErrStoreInvalid)
+		}
+		loadedLinks[k] = l
 	}
 	for _, m := range snap.MergeProps {
 		k := scopedKey{m.TenantRef, m.ProposalID}
 		if !validStrictID(m.TenantRef) || !validStrictID(m.EnvironmentRef) || !validStrictID(m.CaseID) || !validStrictID(m.ProposalID) || !m.SilentMergeDenied {
-			return nil, fmt.Errorf("%w: invalid merge proposal", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid merge proposal", ErrStoreInvalid)
 		}
-		if _, dup := s.mergeProps[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate merge proposal", ErrStoreInvalid)
+		parentCase, hasCase := loadedCases[scopedKey{m.TenantRef, m.CaseID}]
+		if !hasCase || parentCase.EnvironmentRef != m.EnvironmentRef {
+			return fmt.Errorf("%w: orphan merge proposal %s references missing case %s", ErrStoreInvalid, m.ProposalID, m.CaseID)
 		}
-		s.mergeProps[k] = cloneMergeProposal(m)
+		srcEnt, hasSrc := loadedEnts[scopedKey{m.TenantRef, m.SourceEntityID}]
+		dstEnt, hasDst := loadedEnts[scopedKey{m.TenantRef, m.TargetEntityID}]
+		if !hasSrc || !hasDst || m.SourceEntityID == m.TargetEntityID ||
+			srcEnt.CaseID != m.CaseID || srcEnt.EnvironmentRef != m.EnvironmentRef ||
+			dstEnt.CaseID != m.CaseID || dstEnt.EnvironmentRef != m.EnvironmentRef {
+			return fmt.Errorf("%w: merge proposal %s references invalid or missing entities", ErrStoreInvalid, m.ProposalID)
+		}
+		if _, dup := loadedMerges[k]; dup {
+			return fmt.Errorf("%w: duplicate merge proposal", ErrStoreInvalid)
+		}
+		loadedMerges[k] = cloneMergeProposal(m)
 	}
 	for _, a := range snap.Artifacts {
 		k := scopedKey{a.TenantRef, a.ArtifactID}
 		if !validStrictID(a.TenantRef) || !validStrictID(a.EnvironmentRef) || !validStrictID(a.CaseID) || !validStrictID(a.ArtifactID) || !a.State.IsValid() || a.Revision == 0 || a.IsEvidence || a.IsAttachment {
-			return nil, fmt.Errorf("%w: invalid artifact record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid artifact record", ErrStoreInvalid)
 		}
-		if _, dup := s.artifacts[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate artifact record", ErrStoreInvalid)
+		parentCase, hasCase := loadedCases[scopedKey{a.TenantRef, a.CaseID}]
+		if !hasCase || parentCase.EnvironmentRef != a.EnvironmentRef {
+			return fmt.Errorf("%w: orphan artifact %s references missing case %s", ErrStoreInvalid, a.ArtifactID, a.CaseID)
 		}
-		s.artifacts[k] = cloneArtifactRecord(a)
+		if _, dup := loadedArts[k]; dup {
+			return fmt.Errorf("%w: duplicate artifact record", ErrStoreInvalid)
+		}
+		loadedArts[k] = cloneArtifactRecord(a)
 	}
 	for _, ev := range snap.Evidence {
 		k := scopedKey{ev.TenantRef, ev.EvidenceID}
 		if !validStrictID(ev.TenantRef) || !validStrictID(ev.EnvironmentRef) || !validStrictID(ev.CaseID) || !validStrictID(ev.EvidenceID) || !ev.State.IsValid() || !ev.QualificationState.IsValid() || ev.Revision == 0 {
-			return nil, fmt.Errorf("%w: invalid evidence record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid evidence record", ErrStoreInvalid)
 		}
-		if _, dup := s.evidence[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate evidence record", ErrStoreInvalid)
+		parentCase, hasCase := loadedCases[scopedKey{ev.TenantRef, ev.CaseID}]
+		if !hasCase || parentCase.EnvironmentRef != ev.EnvironmentRef {
+			return fmt.Errorf("%w: orphan evidence %s references missing case %s", ErrStoreInvalid, ev.EvidenceID, ev.CaseID)
 		}
-		s.evidence[k] = cloneEvidenceRecord(ev)
+		if ev.SourceKind == "artifact" {
+			art, hasArt := loadedArts[scopedKey{ev.TenantRef, ev.SourceID}]
+			if !hasArt || art.CaseID != ev.CaseID || art.EnvironmentRef != ev.EnvironmentRef {
+				return fmt.Errorf("%w: evidence %s references missing or mismatched backing artifact %s", ErrStoreInvalid, ev.EvidenceID, ev.SourceID)
+			}
+		}
+		// INV-C10: Qualified Evidence MUST have provenance basis and at least one reviewer assessment!
+		if ev.State == EvidenceQualified || ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete {
+			if strings.TrimSpace(ev.Origin) == "" || strings.TrimSpace(ev.AcquisitionMethod) == "" || len(ev.Assessments) == 0 {
+				return fmt.Errorf("%w: qualified evidence %s lacks mandatory provenance or qualification assessment", ErrStoreInvalid, ev.EvidenceID)
+			}
+			hasValidAssessment := false
+			for _, asmt := range ev.Assessments {
+				if validStrictID(asmt.ReviewerRef) && strings.TrimSpace(asmt.Integrity.Rating) != "" && strings.TrimSpace(asmt.Relevance.Rating) != "" {
+					hasValidAssessment = true
+					break
+				}
+			}
+			if !hasValidAssessment {
+				return fmt.Errorf("%w: qualified evidence %s lacks valid reviewer assessment", ErrStoreInvalid, ev.EvidenceID)
+			}
+		}
+		if _, dup := loadedEvs[k]; dup {
+			return fmt.Errorf("%w: duplicate evidence record", ErrStoreInvalid)
+		}
+		loadedEvs[k] = cloneEvidenceRecord(ev)
+	}
+	// INV-C10: Verify relational links across Artifacts, Entities, Hypotheses, Evidence, Findings, and ObjectLinks (no orphans/cycles/broken supersession).
+	for _, a := range loadedArts {
+		seen := map[string]bool{a.ArtifactID: true}
+		cur := a
+		for cur.ParentArtifactID != "" {
+			if seen[cur.ParentArtifactID] {
+				return fmt.Errorf("%w: artifact parent cycle involving %s", ErrStoreInvalid, a.ArtifactID)
+			}
+			pa, ok := loadedArts[scopedKey{cur.TenantRef, cur.ParentArtifactID}]
+			if !ok || pa.CaseID != a.CaseID || pa.EnvironmentRef != a.EnvironmentRef {
+				return fmt.Errorf("%w: artifact %s references missing parent artifact %s", ErrStoreInvalid, cur.ArtifactID, cur.ParentArtifactID)
+			}
+			seen[pa.ArtifactID] = true
+			cur = pa
+		}
+	}
+	for _, e := range loadedEnts {
+		seen := map[string]bool{e.EntityID: true}
+		cur := e
+		for cur.MergedIntoID != "" {
+			if seen[cur.MergedIntoID] {
+				return fmt.Errorf("%w: entity merge cycle involving %s", ErrStoreInvalid, e.EntityID)
+			}
+			te, ok := loadedEnts[scopedKey{cur.TenantRef, cur.MergedIntoID}]
+			if !ok || te.CaseID != e.CaseID || te.EnvironmentRef != e.EnvironmentRef {
+				return fmt.Errorf("%w: entity %s merged into missing target %s", ErrStoreInvalid, cur.EntityID, cur.MergedIntoID)
+			}
+			seen[te.EntityID] = true
+			cur = te
+		}
+	}
+	for _, h := range loadedHyps {
+		for _, el := range h.EvidenceLinks {
+			ev, ok := loadedEvs[scopedKey{h.TenantRef, el.EvidenceID}]
+			if !ok || ev.CaseID != h.CaseID || ev.EnvironmentRef != h.EnvironmentRef {
+				return fmt.Errorf("%w: hypothesis %s references missing evidence %s", ErrStoreInvalid, h.HypothesisID, el.EvidenceID)
+			}
+		}
+		if h.SupersedesID != "" {
+			pred, ok := loadedHyps[scopedKey{h.TenantRef, h.SupersedesID}]
+			if !ok || h.SupersedesID == h.HypothesisID || pred.CaseID != h.CaseID || pred.EnvironmentRef != h.EnvironmentRef || pred.SupersededByID != h.HypothesisID {
+				return fmt.Errorf("%w: inconsistent hypothesis supersession %s -> %s", ErrStoreInvalid, h.HypothesisID, h.SupersedesID)
+			}
+		}
+		if h.SupersededByID != "" {
+			succ, ok := loadedHyps[scopedKey{h.TenantRef, h.SupersededByID}]
+			if !ok || h.SupersededByID == h.HypothesisID || succ.CaseID != h.CaseID || succ.EnvironmentRef != h.EnvironmentRef || succ.SupersedesID != h.HypothesisID {
+				return fmt.Errorf("%w: inconsistent hypothesis superseded_by %s -> %s", ErrStoreInvalid, h.HypothesisID, h.SupersededByID)
+			}
+		}
+		seen := map[string]bool{h.HypothesisID: true}
+		cur := h
+		for cur.SupersedesID != "" {
+			if seen[cur.SupersedesID] {
+				return fmt.Errorf("%w: hypothesis supersession cycle involving %s", ErrStoreInvalid, h.HypothesisID)
+			}
+			pred := loadedHyps[scopedKey{cur.TenantRef, cur.SupersedesID}]
+			seen[pred.HypothesisID] = true
+			cur = pred
+		}
+	}
+	for _, ev := range loadedEvs {
+		if ev.SupersedesID != "" {
+			pred, ok := loadedEvs[scopedKey{ev.TenantRef, ev.SupersedesID}]
+			if !ok || ev.SupersedesID == ev.EvidenceID || pred.CaseID != ev.CaseID || pred.EnvironmentRef != ev.EnvironmentRef || pred.SupersededByID != ev.EvidenceID {
+				return fmt.Errorf("%w: inconsistent evidence supersession %s -> %s", ErrStoreInvalid, ev.EvidenceID, ev.SupersedesID)
+			}
+		}
+		if ev.SupersededByID != "" {
+			succ, ok := loadedEvs[scopedKey{ev.TenantRef, ev.SupersededByID}]
+			if !ok || ev.SupersededByID == ev.EvidenceID || succ.CaseID != ev.CaseID || succ.EnvironmentRef != ev.EnvironmentRef || succ.SupersedesID != ev.EvidenceID {
+				return fmt.Errorf("%w: inconsistent evidence superseded_by %s -> %s", ErrStoreInvalid, ev.EvidenceID, ev.SupersededByID)
+			}
+		}
+		seen := map[string]bool{ev.EvidenceID: true}
+		cur := ev
+		for cur.SupersedesID != "" {
+			if seen[cur.SupersedesID] {
+				return fmt.Errorf("%w: evidence supersession cycle involving %s", ErrStoreInvalid, ev.EvidenceID)
+			}
+			pred := loadedEvs[scopedKey{cur.TenantRef, cur.SupersedesID}]
+			seen[pred.EvidenceID] = true
+			cur = pred
+		}
 	}
 	for _, f := range snap.Findings {
 		k := scopedKey{f.TenantRef, f.FindingID}
 		if !validStrictID(f.TenantRef) || !validStrictID(f.EnvironmentRef) || !validStrictID(f.CaseID) || !validStrictID(f.FindingID) || !f.State.IsValid() || f.Revision == 0 || f.CreatedDecision || f.CreatedResult {
-			return nil, fmt.Errorf("%w: invalid finding record", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid finding record", ErrStoreInvalid)
 		}
-		if _, dup := s.findings[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate finding record", ErrStoreInvalid)
+		parentCase, hasCase := loadedCases[scopedKey{f.TenantRef, f.CaseID}]
+		if !hasCase || parentCase.EnvironmentRef != f.EnvironmentRef {
+			return fmt.Errorf("%w: orphan finding %s references missing case %s", ErrStoreInvalid, f.FindingID, f.CaseID)
 		}
-		s.findings[k] = cloneFindingRecord(f)
+		supportSet := make(map[string]bool, len(f.SupportingEvidenceIDs))
+		qualifiedSupport := 0
+		for _, evID := range f.SupportingEvidenceIDs {
+			ev, ok := loadedEvs[scopedKey{f.TenantRef, evID}]
+			if !ok || ev.CaseID != f.CaseID || ev.EnvironmentRef != f.EnvironmentRef {
+				return fmt.Errorf("%w: finding %s references missing supporting evidence %s", ErrStoreInvalid, f.FindingID, evID)
+			}
+			supportSet[evID] = true
+			if ev.State == EvidenceQualified && (ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
+				qualifiedSupport++
+			}
+		}
+		for _, evID := range f.ContradictingIDs {
+			ev, ok := loadedEvs[scopedKey{f.TenantRef, evID}]
+			if !ok || ev.CaseID != f.CaseID || ev.EnvironmentRef != f.EnvironmentRef {
+				return fmt.Errorf("%w: finding %s references missing contradicting evidence %s", ErrStoreInvalid, f.FindingID, evID)
+			}
+			if supportSet[evID] {
+				return fmt.Errorf("%w: finding %s lists evidence %s as both supporting and contradicting", ErrStoreInvalid, f.FindingID, evID)
+			}
+		}
+		for _, hypID := range f.HypothesisIDs {
+			hyp, ok := loadedHyps[scopedKey{f.TenantRef, hypID}]
+			if !ok || hyp.CaseID != f.CaseID || hyp.EnvironmentRef != f.EnvironmentRef {
+				return fmt.Errorf("%w: finding %s references missing hypothesis %s", ErrStoreInvalid, f.FindingID, hypID)
+			}
+		}
+		// INV-C10: Confirmed Finding MUST have SoD reviewer, supporting evidence, and live qualified backing unless flagged NeedsReReview!
+		if f.State == FindingConfirmed {
+			if len(f.SupportingEvidenceIDs) == 0 || !validStrictID(f.ReviewerRef) ||
+				f.ReviewerRef == f.AuthorRef || (f.AIProposed && f.ReviewerRef == f.AgentRef) {
+				return fmt.Errorf("%w: confirmed finding %s violates reviewer SoD or backing invariant", ErrStoreInvalid, f.FindingID)
+			}
+			if !f.NeedsReReview && qualifiedSupport == 0 {
+				return fmt.Errorf("%w: confirmed finding %s lacks qualified supporting evidence", ErrStoreInvalid, f.FindingID)
+			}
+		}
+		if _, dup := loadedFinds[k]; dup {
+			return fmt.Errorf("%w: duplicate finding record", ErrStoreInvalid)
+		}
+		loadedFinds[k] = cloneFindingRecord(f)
+	}
+	for _, f := range loadedFinds {
+		if f.SupersedesID != "" {
+			pred, ok := loadedFinds[scopedKey{f.TenantRef, f.SupersedesID}]
+			if !ok || f.SupersedesID == f.FindingID || pred.CaseID != f.CaseID || pred.EnvironmentRef != f.EnvironmentRef || pred.SupersededByID != f.FindingID {
+				return fmt.Errorf("%w: inconsistent finding supersession %s -> %s", ErrStoreInvalid, f.FindingID, f.SupersedesID)
+			}
+		}
+		if f.SupersededByID != "" {
+			succ, ok := loadedFinds[scopedKey{f.TenantRef, f.SupersededByID}]
+			if !ok || f.SupersededByID == f.FindingID || succ.CaseID != f.CaseID || succ.EnvironmentRef != f.EnvironmentRef || succ.SupersedesID != f.FindingID {
+				return fmt.Errorf("%w: inconsistent finding superseded_by %s -> %s", ErrStoreInvalid, f.FindingID, f.SupersededByID)
+			}
+		}
+		seen := map[string]bool{f.FindingID: true}
+		cur := f
+		for cur.SupersedesID != "" {
+			if seen[cur.SupersedesID] {
+				return fmt.Errorf("%w: finding supersession cycle involving %s", ErrStoreInvalid, f.FindingID)
+			}
+			pred := loadedFinds[scopedKey{cur.TenantRef, cur.SupersedesID}]
+			seen[pred.FindingID] = true
+			cur = pred
+		}
+	}
+	verifyLoadedEndpoint := func(tenantRef, envRef, caseID, kind, id string) bool {
+		switch kind {
+		case "case":
+			return id == caseID
+		case "entity":
+			e, ok := loadedEnts[scopedKey{tenantRef, id}]
+			return ok && e.EnvironmentRef == envRef && e.CaseID == caseID
+		case "artifact":
+			a, ok := loadedArts[scopedKey{tenantRef, id}]
+			return ok && a.EnvironmentRef == envRef && a.CaseID == caseID
+		case "evidence":
+			ev, ok := loadedEvs[scopedKey{tenantRef, id}]
+			return ok && ev.EnvironmentRef == envRef && ev.CaseID == caseID
+		case "hypothesis":
+			h, ok := loadedHyps[scopedKey{tenantRef, id}]
+			return ok && h.EnvironmentRef == envRef && h.CaseID == caseID
+		case "finding":
+			f, ok := loadedFinds[scopedKey{tenantRef, id}]
+			return ok && f.EnvironmentRef == envRef && f.CaseID == caseID
+		default:
+			return validStrictID(id)
+		}
+	}
+	for _, l := range loadedLinks {
+		if !validCanonicalObjectKind(l.FromKind) || !validCanonicalObjectKind(l.ToKind) ||
+			!verifyLoadedEndpoint(l.TenantRef, l.EnvironmentRef, l.CaseID, l.FromKind, l.FromID) ||
+			!verifyLoadedEndpoint(l.TenantRef, l.EnvironmentRef, l.CaseID, l.ToKind, l.ToID) {
+			return fmt.Errorf("%w: object link %s references invalid or missing endpoint", ErrStoreInvalid, l.LinkID)
+		}
 	}
 	for _, n := range snap.Notifications {
 		if !validStrictID(n.TenantRef) || !validStrictID(n.EnvironmentRef) || !validStrictID(n.FindingID) || !validStrictID(n.NotificationID) {
-			return nil, fmt.Errorf("%w: invalid finding notification", ErrStoreInvalid)
+			return fmt.Errorf("%w: invalid finding notification", ErrStoreInvalid)
 		}
-		s.notifications = append(s.notifications, n)
+		f, hasFind := loadedFinds[scopedKey{n.TenantRef, n.FindingID}]
+		if !hasFind || f.EnvironmentRef != n.EnvironmentRef {
+			return fmt.Errorf("%w: orphan finding notification %s references missing finding %s", ErrStoreInvalid, n.NotificationID, n.FindingID)
+		}
+		loadedNotifs = append(loadedNotifs, n)
 	}
-	return s, nil
+	s.cases = loadedCases
+	s.savedViews = loadedViews
+	s.hypotheses = loadedHyps
+	s.entities = loadedEnts
+	s.objectLinks = loadedLinks
+	s.mergeProps = loadedMerges
+	s.artifacts = loadedArts
+	s.evidence = loadedEvs
+	s.findings = loadedFinds
+	s.notifications = loadedNotifs
+	return nil
+}
+
+func (s *InvestigateCaseStore) lockAndReload(ctx context.Context) (func(), error) {
+	s.mu.Lock()
+	if s.path == "" {
+		return func() { s.mu.Unlock() }, nil
+	}
+	unlockFile, err := acquireCaseStoreFileLock(ctx, s.path)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if err := s.reloadLocked(); err != nil {
+		unlockFile()
+		s.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		s.mu.Unlock()
+	}, nil
 }
 
 func (s *InvestigateCaseStore) persistLocked() error {
@@ -902,8 +1213,11 @@ func (s *InvestigateCaseStore) persistLocked() error {
 }
 
 func (s *InvestigateCaseStore) GetCase(tenantRef, caseID string) (CaseRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return CaseRecord{}, false
+	}
+	defer unlock()
 	c, ok := s.cases[scopedKey{tenantRef, caseID}]
 	if !ok {
 		return CaseRecord{}, false
@@ -912,8 +1226,11 @@ func (s *InvestigateCaseStore) GetCase(tenantRef, caseID string) (CaseRecord, bo
 }
 
 func (s *InvestigateCaseStore) ListCases(tenantRef, envRef string) []CaseRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
 	out := make([]CaseRecord, 0)
 	for _, c := range s.cases {
 		if c.TenantRef == tenantRef && (envRef == "" || c.EnvironmentRef == envRef) {
@@ -925,8 +1242,11 @@ func (s *InvestigateCaseStore) ListCases(tenantRef, envRef string) []CaseRecord 
 }
 
 func (s *InvestigateCaseStore) ListFindingsForCase(tenantRef, caseID string) []FindingRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
 	out := make([]FindingRecord, 0)
 	for _, f := range s.findings {
 		if f.TenantRef == tenantRef && f.CaseID == caseID {
@@ -938,8 +1258,11 @@ func (s *InvestigateCaseStore) ListFindingsForCase(tenantRef, caseID string) []F
 }
 
 func (s *InvestigateCaseStore) GetArtifact(tenantRef, artifactID string) (ArtifactRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return ArtifactRecord{}, false
+	}
+	defer unlock()
 	a, ok := s.artifacts[scopedKey{tenantRef, artifactID}]
 	if !ok {
 		return ArtifactRecord{}, false
@@ -948,8 +1271,11 @@ func (s *InvestigateCaseStore) GetArtifact(tenantRef, artifactID string) (Artifa
 }
 
 func (s *InvestigateCaseStore) GetEvidence(tenantRef, evidenceID string) (EvidenceRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return EvidenceRecord{}, false
+	}
+	defer unlock()
 	e, ok := s.evidence[scopedKey{tenantRef, evidenceID}]
 	if !ok {
 		return EvidenceRecord{}, false
@@ -958,8 +1284,11 @@ func (s *InvestigateCaseStore) GetEvidence(tenantRef, evidenceID string) (Eviden
 }
 
 func (s *InvestigateCaseStore) GetHypothesis(tenantRef, hypothesisID string) (HypothesisRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return HypothesisRecord{}, false
+	}
+	defer unlock()
 	h, ok := s.hypotheses[scopedKey{tenantRef, hypothesisID}]
 	if !ok {
 		return HypothesisRecord{}, false
@@ -968,8 +1297,11 @@ func (s *InvestigateCaseStore) GetHypothesis(tenantRef, hypothesisID string) (Hy
 }
 
 func (s *InvestigateCaseStore) GetFinding(tenantRef, findingID string) (FindingRecord, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return FindingRecord{}, false
+	}
+	defer unlock()
 	f, ok := s.findings[scopedKey{tenantRef, findingID}]
 	if !ok {
 		return FindingRecord{}, false
@@ -989,8 +1321,11 @@ func (s *InvestigateCaseStore) requireOpenCaseLocked(tenantRef, envRef, caseID s
 }
 
 func (s *InvestigateCaseStore) NotificationsForFinding(tenantRef, envRef, findingID string) []FindingNotification {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
 	out := make([]FindingNotification, 0)
 	for _, n := range s.notifications {
 		if n.TenantRef == tenantRef && n.EnvironmentRef == envRef && n.FindingID == findingID {
@@ -1122,6 +1457,11 @@ func writeBoundedRegularSnapshot(path, tmpPattern string, v any, maxBytes int) e
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -1140,5 +1480,5 @@ func writeBoundedRegularSnapshot(path, tmpPattern string, v any, maxBytes int) e
 		cleanup()
 		return err
 	}
-	return nil
+	return syncCaseStoreDir(dir)
 }

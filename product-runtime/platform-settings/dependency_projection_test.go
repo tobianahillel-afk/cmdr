@@ -202,6 +202,7 @@ func TestFileDependencyProjectionStoreDurabilityAndRace(t *testing.T) {
 	}); !errors.Is(err, ErrSnapshotTooLarge) {
 		t.Fatalf("expected ErrSnapshotTooLarge, got %v", err)
 	}
+	reopened.maxSnapshotBytes = maxSnapshotBytes
 
 	// Corrupt snapshot fails closed.
 	badPath := filepath.Join(tmp, "bad.json")

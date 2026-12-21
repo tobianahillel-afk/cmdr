@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -68,29 +69,37 @@ const (
 
 // Sentinel errors for Platform Settings contracts.
 var (
-	ErrMissingTenant            = errors.New("missing-tenant")
-	ErrCrossTenant              = errors.New("cross-tenant-forbidden")
-	ErrCrossEnvironment         = errors.New("cross-environment-forbidden")
-	ErrWildcardScope            = errors.New("wildcard-scope-forbidden")
-	ErrInvalidIdentifier        = errors.New("invalid-identifier")
-	ErrPermissionDenied         = errors.New("permission-denied")
-	ErrRawSecretRejected        = errors.New("raw-secret-material-rejected")
-	ErrNotFound                 = errors.New("not-found")
-	ErrAlreadyExists            = errors.New("already-exists")
-	ErrVersionConflict          = errors.New("version-conflict")
-	ErrInvalidState             = errors.New("invalid-state")
-	ErrInvalidTransition        = errors.New("invalid-state-transition")
-	ErrSoDViolation             = errors.New("sod-violation")
-	ErrStepUpRequired           = errors.New("step-up-required")
-	ErrGovernancePolicyBlocked  = errors.New("governance-policy-blocked")
-	ErrExternalOwnerUnassigned  = errors.New("external-owner-unassigned")
-	ErrOfflineMutationForbidden = errors.New("offline-mutation-forbidden")
-	ErrSnapshotTooLarge         = errors.New("snapshot-too-large")
-	ErrCorruptSnapshot          = errors.New("corrupt-snapshot")
-	ErrInvalidTimestamp         = errors.New("invalid-timestamp")
-	ErrStaleHealthEvidence      = errors.New("stale-health-evidence")
-	ErrUnauthorizedHealthReport = errors.New("unauthorized-health-report")
-	ErrInvalidDependencyKind    = errors.New("invalid-dependency-kind")
+	ErrMissingTenant              = errors.New("missing-tenant")
+	ErrCrossTenant                = errors.New("cross-tenant-forbidden")
+	ErrCrossEnvironment           = errors.New("cross-environment-forbidden")
+	ErrWildcardScope              = errors.New("wildcard-scope-forbidden")
+	ErrInvalidIdentifier          = errors.New("invalid-identifier")
+	ErrPermissionDenied           = errors.New("permission-denied")
+	ErrRawSecretRejected          = errors.New("raw-secret-material-rejected")
+	ErrNotFound                   = errors.New("not-found")
+	ErrAlreadyExists              = errors.New("already-exists")
+	ErrVersionConflict            = errors.New("version-conflict")
+	ErrInvalidState               = errors.New("invalid-state")
+	ErrInvalidTransition          = errors.New("invalid-state-transition")
+	ErrSoDViolation               = errors.New("sod-violation")
+	ErrStepUpRequired             = errors.New("step-up-required")
+	ErrGovernancePolicyBlocked    = errors.New("governance-policy-blocked")
+	ErrExternalOwnerUnassigned    = errors.New("external-owner-unassigned")
+	ErrOfflineMutationForbidden   = errors.New("offline-mutation-forbidden")
+	ErrSnapshotTooLarge           = errors.New("snapshot-too-large")
+	ErrCorruptSnapshot            = errors.New("corrupt-snapshot")
+	ErrInvalidTimestamp           = errors.New("invalid-timestamp")
+	ErrStaleHealthEvidence        = errors.New("stale-health-evidence")
+	ErrUnauthorizedHealthReport   = errors.New("unauthorized-health-report")
+	ErrInvalidDependencyKind      = errors.New("invalid-dependency-kind")
+	ErrHandoffNotFound            = errors.New("handoff-not-found")
+	ErrHandoffExpired             = errors.New("handoff-expired")
+	ErrHandoffMismatch            = errors.New("handoff-mismatch")
+	ErrHandoffAlreadyCompleted    = errors.New("handoff-already-completed")
+	ErrUnauthorizedTechnicalOwner = errors.New("unauthorized-technical-owner")
+	ErrDuplicateIdentifier        = errors.New("duplicate-identifier")
+	ErrAuditPersistenceFailed     = errors.New("audit-persistence-failed")
+	ErrLockTimeout                = errors.New("store-lock-timeout")
 )
 
 // SecretReferenceState represents the exact 5 canonical states under CAP-SET-009 §14.
@@ -387,39 +396,221 @@ func (s *SecretReference) Clone() *SecretReference {
 	return &cp
 }
 
-// ExternalOperationHandoff represents a Settings handoff to an external canonical technical
-// owner for underlying secret rotation or revocation (CAP-SET-009 §16, §17, §25).
-type ExternalOperationHandoff struct {
-	HandoffID            string    `json:"handoff_id"`
-	RefID                string    `json:"ref_id"`
-	TenantID             string    `json:"tenant_id"`
-	EnvironmentID        string    `json:"environment_id,omitempty"`
-	ReferenceVersion     uint64    `json:"reference_version"`
-	Operation            string    `json:"operation"` // "rotate-underlying-secret" | "revoke-underlying-credential"
-	TargetTechnicalOwner string    `json:"target_technical_owner,omitempty"`
-	ActorPrincipalID     string    `json:"actor_principal_id"`
-	Constraints          []string  `json:"constraints,omitempty"`
-	CorrelationID        string    `json:"correlation_id"`
-	PreparedAt           time.Time `json:"prepared_at"`
-	Status               string    `json:"status"` // "handoff-prepared" | "blocked-no-canonical-owner"
-	ExecutedBySettings   bool      `json:"executed_by_settings"`
-	OwnershipRetainedBy  string    `json:"ownership_retained_by"`
+// Canonical lifecycle states for Settings external operation handoffs (SET-02 / §70).
+const (
+	HandoffStatusPrepared         = "handoff-prepared"
+	HandoffStatusBlockedNoOwner   = "blocked-no-canonical-owner"
+	HandoffStatusCompletedSuccess = "completed-success"
+	HandoffStatusCompletedError   = "completed-error"
+	HandoffStatusExpired          = "expired"
+)
+
+func isValidHandoffStatus(st string) bool {
+	switch st {
+	case HandoffStatusPrepared, HandoffStatusBlockedNoOwner,
+		HandoffStatusCompletedSuccess, HandoffStatusCompletedError, HandoffStatusExpired:
+		return true
+	default:
+		return false
+	}
 }
 
-// ObservedExternalOutcome records a real outcome reported by an external technical owner.
+func isValidExternalOpStatus(st ExternalOperationStatus) bool {
+	switch st {
+	case "", ExternalOpStatusUnknown, ExternalOpStatusPending,
+		ExternalOpStatusObservedSuccess, ExternalOpStatusObservedError:
+		return true
+	default:
+		return false
+	}
+}
+
+// ExternalOperationHandoff represents a durable Settings handoff to an external canonical technical
+// owner for underlying secret rotation or revocation (CAP-SET-009 §16, §17, §25; SET-02; §70).
+type ExternalOperationHandoff struct {
+	HandoffID            string                   `json:"handoff_id"`
+	RefID                string                   `json:"ref_id"`
+	TenantID             string                   `json:"tenant_id"`
+	EnvironmentID        string                   `json:"environment_id,omitempty"`
+	ReferenceVersion     uint64                   `json:"reference_version"`
+	Operation            string                   `json:"operation"` // "rotate-underlying-secret" | "revoke-underlying-credential"
+	TargetTechnicalOwner string                   `json:"target_technical_owner,omitempty"`
+	ActorPrincipalID     string                   `json:"actor_principal_id"`
+	Constraints          []string                 `json:"constraints,omitempty"`
+	CorrelationID        string                   `json:"correlation_id"`
+	IdempotencyKey       string                   `json:"idempotency_key,omitempty"`
+	PreparedAt           time.Time                `json:"prepared_at"`
+	ExpiresAt            time.Time                `json:"expires_at,omitempty"`
+	CompletedAt          time.Time                `json:"completed_at,omitempty"`
+	Status               string                   `json:"status"` // HandoffStatus*
+	ExecutedBySettings   bool                     `json:"executed_by_settings"`
+	OwnershipRetainedBy  string                   `json:"ownership_retained_by"`
+	ObservedOutcome      *ObservedExternalOutcome `json:"observed_outcome,omitempty"`
+}
+
+// Clone returns a deep copy of ExternalOperationHandoff.
+func (h *ExternalOperationHandoff) Clone() *ExternalOperationHandoff {
+	if h == nil {
+		return nil
+	}
+	cp := *h
+	if h.Constraints != nil {
+		cp.Constraints = append([]string(nil), h.Constraints...)
+	}
+	if h.ObservedOutcome != nil {
+		cp.ObservedOutcome = h.ObservedOutcome.Clone()
+	}
+	return &cp
+}
+
+// ObservedExternalOutcome records a real outcome reported by an authenticated external technical owner.
 // Settings never fabricates or infers external rotation/revocation success.
 type ObservedExternalOutcome struct {
 	OutcomeID      string    `json:"outcome_id"`
 	HandoffID      string    `json:"handoff_id"`
 	RefID          string    `json:"ref_id"`
 	TenantID       string    `json:"tenant_id"`
+	EnvironmentID  string    `json:"environment_id,omitempty"`
 	TechnicalOwner string    `json:"technical_owner"`
 	Operation      string    `json:"operation"`
 	Result         string    `json:"result"` // "success" | "error"
 	Summary        string    `json:"summary"`
+	EvidenceRef    string    `json:"evidence_ref,omitempty"`
+	IdempotencyKey string    `json:"idempotency_key,omitempty"`
 	CorrelationID  string    `json:"correlation_id"`
 	ObservedAt     time.Time `json:"observed_at"`
 	RecordedBy     string    `json:"recorded_by"`
+}
+
+// Clone returns a deep copy of ObservedExternalOutcome.
+func (o *ObservedExternalOutcome) Clone() *ObservedExternalOutcome {
+	if o == nil {
+		return nil
+	}
+	cp := *o
+	return &cp
+}
+
+// AuthenticatedTechnicalOwner carries server-verified external technical owner identity
+// for reporting observed external secret outcomes (SET-02). Self-declared request fields never suffice.
+type AuthenticatedTechnicalOwner struct {
+	OwnerID           string   `json:"owner_id"`
+	TenantID          string   `json:"tenant_id"`
+	EnvironmentID     string   `json:"environment_id,omitempty"`
+	AllowedOperations []string `json:"allowed_operations,omitempty"`
+}
+
+type authenticatedTechnicalOwnerCtxKey struct{}
+
+// WithAuthenticatedTechnicalOwner attaches server-verified external technical owner identity to ctx (SET-02).
+func WithAuthenticatedTechnicalOwner(ctx context.Context, owner AuthenticatedTechnicalOwner) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cp := owner
+	if owner.AllowedOperations != nil {
+		cp.AllowedOperations = make([]string, len(owner.AllowedOperations))
+		copy(cp.AllowedOperations, owner.AllowedOperations)
+	}
+	return context.WithValue(ctx, authenticatedTechnicalOwnerCtxKey{}, cp)
+}
+
+// AuthenticatedTechnicalOwnerFromContext extracts server-verified technical owner identity from ctx (SET-02).
+func AuthenticatedTechnicalOwnerFromContext(ctx context.Context) (AuthenticatedTechnicalOwner, bool) {
+	if ctx == nil {
+		return AuthenticatedTechnicalOwner{}, false
+	}
+	v, ok := ctx.Value(authenticatedTechnicalOwnerCtxKey{}).(AuthenticatedTechnicalOwner)
+	return v, ok
+}
+
+// TechnicalOwnerAuthorizer verifies server-side that an authenticated technical owner is authorized
+// to report an observed outcome for a persisted ExternalOperationHandoff (SET-02).
+type TechnicalOwnerAuthorizer interface {
+	AuthorizeTechnicalOwner(ctx context.Context, owner AuthenticatedTechnicalOwner, handoff *ExternalOperationHandoff) (bool, string, error)
+}
+
+type technicalOwnerScopeKey struct {
+	ownerID   string
+	tenantID  string
+	envID     string
+	operation string
+}
+
+// DefaultTechnicalOwnerAuthorizer is a first-party, fail-closed server-side registry of
+// authorized external technical owners for Settings secret handoffs (SET-02).
+type DefaultTechnicalOwnerAuthorizer struct {
+	mu      sync.RWMutex
+	allowed map[technicalOwnerScopeKey]bool
+}
+
+// NewDefaultTechnicalOwnerAuthorizer creates a fail-closed DefaultTechnicalOwnerAuthorizer.
+func NewDefaultTechnicalOwnerAuthorizer() *DefaultTechnicalOwnerAuthorizer {
+	return &DefaultTechnicalOwnerAuthorizer{allowed: make(map[technicalOwnerScopeKey]bool)}
+}
+
+// AuthorizeOwner grants a non-wildcard external technical owner authority for (tenant, env, operation).
+func (a *DefaultTechnicalOwnerAuthorizer) AuthorizeOwner(ownerID, tenantID, envID, operation string) {
+	if a == nil || !validIdentifier(ownerID) || isWildcardScope(ownerID) ||
+		!validIdentifier(tenantID) || isWildcardScope(tenantID) ||
+		!validIdentifier(operation) || isWildcardScope(operation) {
+		return
+	}
+	if envID != "" && (!validIdentifier(envID) || isWildcardScope(envID)) {
+		return
+	}
+	a.mu.Lock()
+	a.allowed[technicalOwnerScopeKey{ownerID: ownerID, tenantID: tenantID, envID: envID, operation: operation}] = true
+	a.mu.Unlock()
+}
+
+// RevokeOwner immediately revokes a previously authorized external technical owner scope.
+func (a *DefaultTechnicalOwnerAuthorizer) RevokeOwner(ownerID, tenantID, envID, operation string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.allowed, technicalOwnerScopeKey{ownerID: ownerID, tenantID: tenantID, envID: envID, operation: operation})
+	a.mu.Unlock()
+}
+
+// AuthorizeTechnicalOwner evaluates technical owner authority strictly fail-closed against handoff (SET-02).
+func (a *DefaultTechnicalOwnerAuthorizer) AuthorizeTechnicalOwner(
+	ctx context.Context,
+	owner AuthenticatedTechnicalOwner,
+	handoff *ExternalOperationHandoff,
+) (bool, string, error) {
+	if a == nil || ctx == nil || ctx.Err() != nil || handoff == nil {
+		return false, "technical owner authorization unavailable", ErrUnauthorizedTechnicalOwner
+	}
+	if !validIdentifier(owner.OwnerID) || isWildcardScope(owner.OwnerID) ||
+		!validIdentifier(owner.TenantID) || isWildcardScope(owner.TenantID) {
+		return false, "invalid authenticated technical owner", nil
+	}
+	if owner.OwnerID != handoff.TargetTechnicalOwner {
+		return false, "authenticated technical owner does not match handoff target", nil
+	}
+	if owner.TenantID != handoff.TenantID {
+		return false, "cross-tenant technical owner denied", nil
+	}
+	if handoff.EnvironmentID != "" && owner.EnvironmentID != handoff.EnvironmentID {
+		return false, "cross-environment technical owner denied", nil
+	}
+	if len(owner.AllowedOperations) > 0 && !containsExact(owner.AllowedOperations, handoff.Operation) {
+		return false, "technical owner not authorized for handoff operation", nil
+	}
+	a.mu.RLock()
+	ok := a.allowed[technicalOwnerScopeKey{
+		ownerID:   owner.OwnerID,
+		tenantID:  handoff.TenantID,
+		envID:     handoff.EnvironmentID,
+		operation: handoff.Operation,
+	}]
+	a.mu.RUnlock()
+	if !ok {
+		return false, "technical owner is not registered for this handoff scope", nil
+	}
+	return true, "technical-owner-authorized", nil
 }
 
 // AdministrativeAuditEvent is the immutable SET-AUD-001 audit record emitted for every operation.

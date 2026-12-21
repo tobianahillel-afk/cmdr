@@ -285,7 +285,7 @@ func TestFileCatalogToolAndUnifiedStoreFullLifecycleAndGuards(t *testing.T) {
 	if err := fc.CompareAndSwap(ctx, 99, cRec); !errors.Is(err, ErrConcurrencyConflict) {
 		t.Fatalf("stale CAS must fail: %v", err)
 	}
-	if err := fc.CompareAndSwap(ctx, 1, &ToolCallRecord{CallID: "missing", TenantID: "tenant-a", State: CallStateReady, Version: 2}); !errors.Is(err, ErrToolCallNotFound) {
+	if err := fc.CompareAndSwap(ctx, 1, &ToolCallRecord{CallID: "missing", TenantID: "tenant-a", ToolID: "tool-1", ToolVersion: "1.0.0", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1", State: CallStateReady, Version: 2}); !errors.Is(err, ErrToolCallNotFound) {
 		t.Fatalf("missing CAS must fail: %v", err)
 	}
 	if _, err := fc.Get(canceledCtx, "tenant-a", "c1"); !errors.Is(err, context.Canceled) {
@@ -301,7 +301,7 @@ func TestFileCatalogToolAndUnifiedStoreFullLifecycleAndGuards(t *testing.T) {
 		t.Fatal("expected canceled CAS")
 	}
 	fc.maxSnapshotBytes = 32
-	if err := fc.Create(ctx, &ToolCallRecord{CallID: "c2", TenantID: "tenant-a", State: CallStateReady, Version: 1}); !errors.Is(err, ErrStudioSnapshotTooLarge) {
+	if err := fc.Create(ctx, &ToolCallRecord{CallID: "c2", TenantID: "tenant-a", ToolID: "tool-1", ToolVersion: "1.0.0", RuntimeSource: "rt-1", ReturnOrigin: "/investigate/cases/case-1", State: CallStateReady, Version: 1}); !errors.Is(err, ErrStudioSnapshotTooLarge) {
 		t.Fatalf("oversized tool call write must fail: %v", err)
 	}
 	// InMemoryToolCallStore canceled/nil/error coverage + Clone nil.
@@ -770,7 +770,7 @@ func TestPR255ChangedSecurityCriticalBranchCoverage(t *testing.T) {
 
 	// UnifiedStudioStore error forwarding + OpenOwningSurface negative paths!
 	uMem := NewInMemoryUnifiedStudioStore()
-	if err := uMem.mirrorToolLocked(ctx, nil, false); err != nil {
+	if err := mirrorToolIntoCatalog(ctx, uMem.catalog.(*InMemoryStore), nil, false); err != nil {
 		t.Fatal("nil mirror must no-op")
 	}
 	if err := uMem.ToolStore().Create(ctx, nil); err == nil {

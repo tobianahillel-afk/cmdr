@@ -158,8 +158,11 @@ func (s *IncidentService) IngestAlertOrSignal(ctx context.Context, caller Comman
 		IngestedAt:     now,
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CommandAlertRecord{}, err
+	}
+	defer unlock()
 	if _, exists := s.store.alerts[k]; exists {
 		return CommandAlertRecord{}, ErrCommandConflict
 	}
@@ -233,10 +236,13 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermIncidentManage, "CAP-CMD-106", "incident.create", id); err != nil {
 		return CreateIncidentResult{}, err
 	}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CreateIncidentResult{}, err
+	}
+	defer unlock()
 	now := s.now()
 	ts := now.UTC().Format(time.RFC3339Nano)
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 
 	// Verify every referenced Alert/Signal exists in the same tenant/environment and caller holds matching read permission.
 	var srcSev, srcConf *Dimension
@@ -381,9 +387,12 @@ func (s *IncidentService) TransitionIncident(ctx context.Context, caller Command
 		return CommandIncidentRecord{}, err
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.IncidentID}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CommandIncidentRecord{}, err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	orig, ok := s.store.incidents[k]
 	if !ok {
 		return CommandIncidentRecord{}, ErrCommandNotFound
@@ -453,12 +462,12 @@ func (s *IncidentService) UpdateSourceFreshness(ctx context.Context, caller Comm
 		return err
 	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	return asgn.mutateTarget(caller, kind, targetID, 0, "freshness.update", "CAP-CMD-109", rationale,
-		func(inc *CommandIncidentRecord) error {
+	return asgn.mutateTarget(ctx, caller, kind, targetID, 0, "freshness.update", "CAP-CMD-109", rationale,
+		func(inc *CommandIncidentRecord, _ time.Time) error {
 			inc.SourceFreshness = cloneSourceFreshness(&fresh)
 			return nil
 		},
-		func(tsk *CommandTaskRecord) error {
+		func(tsk *CommandTaskRecord, _ time.Time) error {
 			tsk.SourceFreshness = cloneSourceFreshness(&fresh)
 			return nil
 		},
@@ -508,8 +517,8 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	}
 	res.CaseOwner = "Investigate"
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	if err := asgn.mutateTarget(caller, Incident, incidentID, incSnap.Revision, "incident.link-case", "CAP-CMD-106", rationale,
-		func(inc *CommandIncidentRecord) error {
+	if err := asgn.mutateTarget(ctx, caller, Incident, incidentID, incSnap.Revision, "incident.link-case", "CAP-CMD-106", rationale,
+		func(inc *CommandIncidentRecord, _ time.Time) error {
 			for _, cid := range inc.LinkedCaseIDs {
 				if cid == res.CaseID {
 					return nil
@@ -536,8 +545,8 @@ func (s *IncidentService) LinkGovernResultRef(ctx context.Context, caller Comman
 		return err
 	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	return asgn.mutateTarget(caller, Incident, incidentID, 0, "incident.link-govern-result", "CAP-CMD-106", rationale,
-		func(inc *CommandIncidentRecord) error {
+	return asgn.mutateTarget(ctx, caller, Incident, incidentID, 0, "incident.link-govern-result", "CAP-CMD-106", rationale,
+		func(inc *CommandIncidentRecord, _ time.Time) error {
 			for _, rid := range inc.LinkedResultIDs {
 				if rid == resultID {
 					return nil
@@ -672,11 +681,14 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermTaskManage, "CAP-CMD-107", "task.create", id); err != nil {
 		return CommandTaskRecord{}, err
 	}
+	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CommandTaskRecord{}, err
+	}
+	defer unlock()
 	now := s.now()
 	ts := now.UTC().Format(time.RFC3339Nano)
-	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, id}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	if _, exists := s.store.tasks[k]; exists {
 		return CommandTaskRecord{}, ErrCommandConflict
 	}
@@ -778,9 +790,12 @@ func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerCon
 		return CommandTaskRecord{}, err
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, taskID}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CommandTaskRecord{}, err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	orig, ok := s.store.tasks[k]
 	if !ok {
 		return CommandTaskRecord{}, ErrCommandNotFound
@@ -842,9 +857,12 @@ func (s *TaskService) TransitionTask(ctx context.Context, caller CommandCallerCo
 	// CAP-CMD-107 §12/§14: TaskReopened is strictly for reopening a terminal (done/cancelled) Task with rationale.
 	if target == TaskReopened {
 		k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, taskID}
+		unlock, err := s.store.lockAndReload(ctx)
+		if err != nil {
+			return CommandTaskRecord{}, err
+		}
+		defer unlock()
 		now := s.now()
-		s.store.mu.Lock()
-		defer s.store.mu.Unlock()
 		orig, ok := s.store.tasks[k]
 		if !ok {
 			return CommandTaskRecord{}, ErrCommandNotFound
@@ -874,8 +892,8 @@ func (s *TaskService) TransitionTask(ctx context.Context, caller CommandCallerCo
 		return cloneTaskRecord(upd), nil
 	}
 	asgn := &AssignmentService{store: s.store, policy: s.policy, now: s.now}
-	if err := asgn.mutateTarget(caller, Task, taskID, expectedRev, "task.transition:"+string(target), "CAP-CMD-107", rationale, nil,
-		func(tsk *CommandTaskRecord) error {
+	if err := asgn.mutateTarget(ctx, caller, Task, taskID, expectedRev, "task.transition:"+string(target), "CAP-CMD-107", rationale, nil,
+		func(tsk *CommandTaskRecord, _ time.Time) error {
 			tsk.State = target
 			if target == TaskBlocked {
 				tsk.BlockerReason = strings.TrimSpace(blockerReason)
@@ -912,9 +930,12 @@ func (s *TaskService) CloseTask(ctx context.Context, caller CommandCallerContext
 		return CommandTaskRecord{}, err
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.TaskID}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return CommandTaskRecord{}, err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	orig, ok := s.store.tasks[k]
 	if !ok {
 		return CommandTaskRecord{}, ErrCommandNotFound
@@ -1298,13 +1319,16 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 		}},
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, jobID}
-	s.store.mu.Lock()
+	unlock, lErr := s.store.lockAndReload(ctx)
+	if lErr != nil {
+		return BulkJobRecord{}, lErr
+	}
 	s.store.bulkJobs[k] = cloneBulkJobRecord(job)
 	pErr := s.store.persistLocked()
 	if pErr != nil {
 		delete(s.store.bulkJobs, k)
 	}
-	s.store.mu.Unlock()
+	unlock()
 	if pErr != nil {
 		return BulkJobRecord{}, pErr
 	}
@@ -1459,10 +1483,13 @@ func (s *EscalationService) CreateEscalation(ctx context.Context, caller Command
 	if err := authorizeCommandMutation(ctx, s.policy, caller, PermCommandCoordinate, "CAP-CMD-110", "escalation.create:"+string(req.Type), req.TargetID); err != nil {
 		return EscalationRecord{}, err
 	}
-	now := s.now()
 	id := newCommandID("esc")
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EscalationRecord{}, err
+	}
+	defer unlock()
+	now := s.now()
 	var preservedOwner string
 	if req.TargetKind == Incident {
 		inc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.TargetID}]
@@ -1538,9 +1565,12 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 		return EscalationRecord{}, err
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, escID}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EscalationRecord{}, err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	orig, ok := s.store.escalations[k]
 	if !ok {
 		return EscalationRecord{}, ErrCommandNotFound
@@ -1633,9 +1663,12 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 		return EscalationRecord{}, err
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, escID}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EscalationRecord{}, err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	orig, ok := s.store.escalations[k]
 	if !ok {
 		return EscalationRecord{}, ErrCommandNotFound
@@ -1729,9 +1762,12 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	if err != nil {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, err
 	}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EscalationRecord{}, CommandCaseHandoffResult{}, err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	cur, ok := s.store.escalations[k]
 	if !ok {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandNotFound
@@ -1809,9 +1845,12 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	if receipt.DecisionCreated || receipt.ExecutionTriggered || !cmdValidStrictID(receipt.ActionRequestID) {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandGovernBoundary
 	}
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, err
+	}
+	defer unlock()
 	now := s.now()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
 	cur, ok := s.store.escalations[k]
 	if !ok {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound

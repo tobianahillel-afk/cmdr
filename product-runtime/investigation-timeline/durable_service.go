@@ -146,9 +146,10 @@ type timelineStoreSnapshot struct {
 }
 
 type FileTimelineEntryStore struct {
-	mu      sync.RWMutex
-	path    string
-	entries map[timelineStoreKey]StoredTimelineEntry
+	mu            sync.RWMutex
+	path          string
+	entries       map[timelineStoreKey]StoredTimelineEntry
+	maxWriteBytes int
 }
 
 func NewInMemoryTimelineEntryStore() *FileTimelineEntryStore {
@@ -161,42 +162,130 @@ func NewFileTimelineEntryStore(path string) (*FileTimelineEntryStore, error) {
 		return nil, fmt.Errorf("%w: absolute path required", ErrTimelineStoreInvalid)
 	}
 	s := &FileTimelineEntryStore{path: cleaned, entries: make(map[timelineStoreKey]StoredTimelineEntry)}
-	raw, exists, err := readBoundedTimelineFile(cleaned, maxTimelineStoreBytes)
+	if _, statErr := os.Lstat(filepath.Dir(cleaned)); statErr == nil {
+		unlock, err := acquireTimelineFileLock(context.Background(), cleaned)
+		if err != nil {
+			return nil, fmt.Errorf("%w: acquire lock: %v", ErrTimelineStoreInvalid, err)
+		}
+		defer unlock()
+		if err := s.reloadLocked(); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: stat dir: %v", ErrTimelineStoreInvalid, statErr)
+	}
+	return s, nil
+}
+
+func (s *FileTimelineEntryStore) reloadLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	raw, exists, err := readBoundedTimelineFile(s.path, maxTimelineStoreBytes)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !exists {
-		return s, nil
+		s.entries = make(map[timelineStoreKey]StoredTimelineEntry)
+		return nil
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: empty or truncated snapshot file", ErrTimelineStoreInvalid)
+		return fmt.Errorf("%w: empty or truncated snapshot file", ErrTimelineStoreInvalid)
 	}
 	var snap timelineStoreSnapshot
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&snap); err != nil {
-		return nil, fmt.Errorf("%w: decode: %v", ErrTimelineStoreInvalid, err)
+		return fmt.Errorf("%w: decode: %v", ErrTimelineStoreInvalid, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: trailing snapshot data", ErrTimelineStoreInvalid)
+		return fmt.Errorf("%w: trailing snapshot data", ErrTimelineStoreInvalid)
 	}
 	if snap.SchemaVersion != 1 {
-		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrTimelineStoreInvalid, snap.SchemaVersion)
+		return fmt.Errorf("%w: unsupported schema version %d", ErrTimelineStoreInvalid, snap.SchemaVersion)
 	}
+	loaded := make(map[timelineStoreKey]StoredTimelineEntry, len(snap.Entries))
 	for _, rec := range snap.Entries {
 		k := timelineStoreKey{rec.Entry.Tenant, rec.Entry.ID}
 		if !tlValidStrictID(rec.Entry.Tenant) || !tlValidStrictID(rec.Entry.ID) || !tlValidStrictID(rec.CaseID) ||
 			!tlValidStrictID(rec.EnvironmentRef) || !validTimelineEntryBeforeSourceLookup(rec.Entry) ||
 			rec.Revision == 0 || rec.AutoPromotedToEvidence {
-			return nil, fmt.Errorf("%w: invalid persisted timeline entry", ErrTimelineStoreInvalid)
+			return fmt.Errorf("%w: invalid persisted timeline entry", ErrTimelineStoreInvalid)
 		}
-		if _, dup := s.entries[k]; dup {
-			return nil, fmt.Errorf("%w: duplicate timeline entry id", ErrTimelineStoreInvalid)
+		if !rec.CreatedAt.IsZero() && !rec.UpdatedAt.IsZero() && rec.UpdatedAt.Before(rec.CreatedAt) {
+			return fmt.Errorf("%w: persisted timeline entry updated_at precedes created_at", ErrTimelineStoreInvalid)
 		}
-		s.entries[k] = cloneStoredEntry(rec)
+		seenAudit := make(map[string]bool, len(rec.AuditTrail))
+		for _, ev := range rec.AuditTrail {
+			if !tlValidStrictID(ev.AuditID) || seenAudit[ev.AuditID] {
+				return fmt.Errorf("%w: invalid or duplicate timeline audit id", ErrTimelineStoreInvalid)
+			}
+			seenAudit[ev.AuditID] = true
+		}
+		if _, dup := loaded[k]; dup {
+			return fmt.Errorf("%w: duplicate timeline entry id", ErrTimelineStoreInvalid)
+		}
+		loaded[k] = cloneStoredEntry(rec)
 	}
-	return s, nil
+	// INV-C10: Validate full supersession graph integrity (existence, scope match, reciprocity, monotonic Version, acyclicity).
+	for k, rec := range loaded {
+		if rec.Entry.Supersedes != "" {
+			if rec.Entry.Supersedes == rec.Entry.ID {
+				return fmt.Errorf("%w: self-superseding timeline entry %s", ErrTimelineStoreInvalid, rec.Entry.ID)
+			}
+			pred, ok := loaded[timelineStoreKey{k.tenant, rec.Entry.Supersedes}]
+			if !ok || pred.EnvironmentRef != rec.EnvironmentRef || pred.CaseID != rec.CaseID ||
+				pred.SupersededByID != rec.Entry.ID || rec.Entry.Version <= pred.Entry.Version {
+				return fmt.Errorf("%w: inconsistent timeline supersedes link %s -> %s", ErrTimelineStoreInvalid, rec.Entry.ID, rec.Entry.Supersedes)
+			}
+		}
+		if rec.SupersededByID != "" {
+			if rec.SupersededByID == rec.Entry.ID {
+				return fmt.Errorf("%w: self-superseded timeline entry %s", ErrTimelineStoreInvalid, rec.Entry.ID)
+			}
+			succ, ok := loaded[timelineStoreKey{k.tenant, rec.SupersededByID}]
+			if !ok || succ.EnvironmentRef != rec.EnvironmentRef || succ.CaseID != rec.CaseID ||
+				succ.Entry.Supersedes != rec.Entry.ID || succ.Entry.Version <= rec.Entry.Version {
+				return fmt.Errorf("%w: inconsistent timeline superseded_by link %s -> %s", ErrTimelineStoreInvalid, rec.Entry.ID, rec.SupersededByID)
+			}
+		}
+		visited := map[string]bool{rec.Entry.ID: true}
+		for cur := rec.SupersededByID; cur != ""; {
+			if visited[cur] {
+				return fmt.Errorf("%w: cyclic timeline supersession chain involving %s", ErrTimelineStoreInvalid, rec.Entry.ID)
+			}
+			visited[cur] = true
+			next, ok := loaded[timelineStoreKey{k.tenant, cur}]
+			if !ok {
+				break
+			}
+			cur = next.SupersededByID
+		}
+	}
+	s.entries = loaded
+	return nil
+}
+
+func (s *FileTimelineEntryStore) lockAndReload(ctx context.Context) (func(), error) {
+	s.mu.Lock()
+	if s.path == "" {
+		return func() { s.mu.Unlock() }, nil
+	}
+	unlockFile, err := acquireTimelineFileLock(ctx, s.path)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if err := s.reloadLocked(); err != nil {
+		unlockFile()
+		s.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		s.mu.Unlock()
+	}, nil
 }
 
 func (s *FileTimelineEntryStore) persistLocked() error {
@@ -213,12 +302,19 @@ func (s *FileTimelineEntryStore) persistLocked() error {
 		}
 		return list[i].Entry.ID < list[j].Entry.ID
 	})
-	return writeBoundedTimelineFile(s.path, ".cmdr-timeline-*.tmp", timelineStoreSnapshot{SchemaVersion: 1, Entries: list}, maxTimelineStoreBytes)
+	limit := maxTimelineStoreBytes
+	if s.maxWriteBytes > 0 {
+		limit = s.maxWriteBytes
+	}
+	return writeBoundedTimelineFile(s.path, ".cmdr-timeline-*.tmp", timelineStoreSnapshot{SchemaVersion: 1, Entries: list}, limit)
 }
 
 func (s *FileTimelineEntryStore) Get(tenantRef, entryID string) (StoredTimelineEntry, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return StoredTimelineEntry{}, false
+	}
+	defer unlock()
 	rec, ok := s.entries[timelineStoreKey{tenantRef, entryID}]
 	if !ok {
 		return StoredTimelineEntry{}, false
@@ -227,8 +323,11 @@ func (s *FileTimelineEntryStore) Get(tenantRef, entryID string) (StoredTimelineE
 }
 
 func (s *FileTimelineEntryStore) ListCaseEntries(tenantRef, envRef, caseID string) []StoredTimelineEntry {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
 	out := make([]StoredTimelineEntry, 0)
 	for _, rec := range s.entries {
 		if rec.Entry.Tenant == tenantRef && rec.EnvironmentRef == envRef && rec.CaseID == caseID {
@@ -357,8 +456,11 @@ func (s *TimelineMutationService) CreateEntry(ctx context.Context, principal Pri
 		}},
 	}
 	k := timelineStoreKey{principal.TenantRef, id}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return StoredTimelineEntry{}, err
+	}
+	defer unlock()
 	s.store.entries[k] = cloneStoredEntry(rec)
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.entries, k)
@@ -398,8 +500,11 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 		return StoredTimelineEntry{}, err
 	}
 	oldKey := timelineStoreKey{principal.TenantRef, req.PredecessorID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return StoredTimelineEntry{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.entries[oldKey]
 	if !ok || orig.EnvironmentRef != principal.EnvironmentRef {
 		return StoredTimelineEntry{}, ErrTimelineNotFound
@@ -490,8 +595,11 @@ func (s *TimelineMutationService) DisputeEntry(ctx context.Context, principal Pr
 		return StoredTimelineEntry{}, err
 	}
 	k := timelineStoreKey{principal.TenantRef, entryID}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	unlock, err := s.store.lockAndReload(ctx)
+	if err != nil {
+		return StoredTimelineEntry{}, err
+	}
+	defer unlock()
 	orig, ok := s.store.entries[k]
 	if !ok || orig.EnvironmentRef != principal.EnvironmentRef {
 		return StoredTimelineEntry{}, ErrTimelineNotFound
@@ -946,7 +1054,11 @@ func tlValidOptionalText(s string, maxLen int) bool {
 }
 
 func readBoundedTimelineFile(path string, maxBytes int) ([]byte, bool, error) {
-	info, err := os.Lstat(path)
+	cleanPath := filepath.Clean(path)
+	if cleanPath == "" || cleanPath == "." {
+		return nil, false, fmt.Errorf("%w: invalid snapshot path", ErrTimelineStoreInvalid)
+	}
+	info, err := os.Lstat(cleanPath) // #nosec G703 -- validated local durable timeline snapshot path
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
@@ -956,7 +1068,7 @@ func readBoundedTimelineFile(path string, maxBytes int) ([]byte, bool, error) {
 	if !info.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("%w: non-regular snapshot", ErrTimelineStoreInvalid)
 	}
-	f, err := os.Open(path) // #nosec G304 -- validated absolute regular-file snapshot path checked via Lstat + SameFile.
+	f, err := os.Open(cleanPath) // #nosec G304,G703 -- validated local durable regular-file snapshot path checked via Lstat + SameFile
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: open: %v", ErrTimelineStoreInvalid, err)
 	}
@@ -999,6 +1111,11 @@ func writeBoundedTimelineFile(path, tmpPattern string, v any, maxBytes int) erro
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		cleanup()
@@ -1017,5 +1134,5 @@ func writeBoundedTimelineFile(path, tmpPattern string, v any, maxBytes int) erro
 		cleanup()
 		return err
 	}
-	return nil
+	return syncTimelineDir(dir)
 }

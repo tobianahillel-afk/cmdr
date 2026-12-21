@@ -66,10 +66,11 @@ type durableWorkspaceSessionSnapshot struct {
 // - NewWorkspaceSessionResolver() is strictly process-ephemeral (in-memory only; revocations do NOT survive restart).
 // - NewDurableWorkspaceSessionResolver(path) atomically persists SHA-256 digests and revocations to disk (0600) so revocations survive restart.
 type WorkspaceSessionResolver struct {
-	mu        sync.RWMutex
-	sessions  map[[32]byte]registeredSession
-	now       func() time.Time
-	storePath string
+	mu           sync.RWMutex
+	sessions     map[[32]byte]registeredSession
+	localRevoked map[[32]byte]bool
+	now          func() time.Time
+	storePath    string
 }
 
 // NewWorkspaceSessionResolver constructs an in-memory, process-ephemeral fail-closed WorkspaceSessionResolver.
@@ -77,8 +78,9 @@ type WorkspaceSessionResolver struct {
 // NewDurableWorkspaceSessionResolver(path) when restart-durable revocation is required (CTX-05).
 func NewWorkspaceSessionResolver() *WorkspaceSessionResolver {
 	return &WorkspaceSessionResolver{
-		sessions: make(map[[32]byte]registeredSession),
-		now:      func() time.Time { return time.Now().UTC() },
+		sessions:     make(map[[32]byte]registeredSession),
+		localRevoked: make(map[[32]byte]bool),
+		now:          func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -90,14 +92,45 @@ func NewDurableWorkspaceSessionResolver(path string) (*WorkspaceSessionResolver,
 	}
 	clean := filepath.Clean(path)
 	r := &WorkspaceSessionResolver{
-		sessions:  make(map[[32]byte]registeredSession),
-		now:       func() time.Time { return time.Now().UTC() },
-		storePath: clean,
+		sessions:     make(map[[32]byte]registeredSession),
+		localRevoked: make(map[[32]byte]bool),
+		now:          func() time.Time { return time.Now().UTC() },
+		storePath:    clean,
 	}
-	if err := r.loadLocked(); err != nil {
-		return nil, err
+	if statInfo, statErr := os.Lstat(filepath.Dir(clean)); statErr == nil && statInfo.IsDir() {
+		unlock, err := acquireHostFileLock(context.Background(), clean)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		if err := r.loadLocked(); err != nil {
+			return nil, err
+		}
+	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, statErr
 	}
 	return r, nil
+}
+
+func (r *WorkspaceSessionResolver) lockAndReload(ctx context.Context) (func(), error) {
+	r.mu.Lock()
+	if r.storePath == "" {
+		return func() { r.mu.Unlock() }, nil
+	}
+	unlockFile, err := acquireHostFileLock(ctx, r.storePath)
+	if err != nil {
+		r.mu.Unlock()
+		return nil, err
+	}
+	if err := r.loadLocked(); err != nil {
+		unlockFile()
+		r.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		r.mu.Unlock()
+	}, nil
 }
 
 // IsDurable reports whether this resolver persists sessions and revocations across restarts.
@@ -168,6 +201,12 @@ func (r *WorkspaceSessionResolver) loadLocked() error {
 			revoked:   rec.Revoked,
 		}
 	}
+	for d := range r.localRevoked {
+		if s, exists := loaded[d]; exists {
+			s.revoked = true
+			loaded[d] = s
+		}
+	}
 	r.sessions = loaded
 	return nil
 }
@@ -230,11 +269,7 @@ func (r *WorkspaceSessionResolver) persistLocked(sessions map[[32]byte]registere
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if df, err := os.Open(filepath.Clean(dir)); err == nil { // #nosec G304 -- cleaned parent directory of server-configured session store opened solely for fsync.
-		_ = df.Sync()
-		_ = df.Close()
-	}
-	return nil
+	return syncHostStoreDir(dir)
 }
 
 // WithClock overrides the clock safely under mutex synchronization.
@@ -256,9 +291,12 @@ func (r *WorkspaceSessionResolver) RegisterSession(token string, scope queue.Ses
 		return ErrSessionUnauthorized
 	}
 	digest := sha256.Sum256([]byte(token))
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, exists := r.sessions[digest]; exists {
+	unlock, err := r.lockAndReload(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, exists := r.sessions[digest]; exists || r.localRevoked[digest] {
 		return ErrSessionUnauthorized
 	}
 	next := make(map[[32]byte]registeredSession, len(r.sessions)+1)
@@ -282,10 +320,13 @@ func (r *WorkspaceSessionResolver) RotateSession(oldToken, newToken string, scop
 	}
 	oldDigest := sha256.Sum256([]byte(oldToken))
 	newDigest := sha256.Sum256([]byte(newToken))
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	unlock, err := r.lockAndReload(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	prev, exists := r.sessions[oldDigest]
-	if !exists || prev.revoked {
+	if !exists || prev.revoked || r.localRevoked[oldDigest] {
 		return ErrSessionUnauthorized
 	}
 	if !r.now().UTC().Before(prev.expiresAt) {
@@ -295,7 +336,7 @@ func (r *WorkspaceSessionResolver) RotateSession(oldToken, newToken string, scop
 	if scope.Principal != prev.scope.Principal || scope.Tenant != prev.scope.Tenant {
 		return ErrSessionUnauthorized
 	}
-	if _, used := r.sessions[newDigest]; used {
+	if _, used := r.sessions[newDigest]; used || r.localRevoked[newDigest] {
 		return ErrSessionUnauthorized
 	}
 	next := make(map[[32]byte]registeredSession, len(r.sessions)+1)
@@ -308,6 +349,10 @@ func (r *WorkspaceSessionResolver) RotateSession(oldToken, newToken string, scop
 	if err := r.persistLocked(next); err != nil {
 		return err
 	}
+	if r.localRevoked == nil {
+		r.localRevoked = make(map[[32]byte]bool)
+	}
+	r.localRevoked[oldDigest] = true
 	r.sessions = next
 	return nil
 }
@@ -328,8 +373,28 @@ func (r *WorkspaceSessionResolver) RevokeSessionErr(token string) error {
 	digest := sha256.Sum256([]byte(token))
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Codex P1 / Lot 3 P1-1 fail-closed: record monotonic in-process revocation BEFORE any lock/disk I/O
+	// so even an unloaded cross-instance token or a later reload after transient disk failure can NEVER resurrect it.
+	if r.localRevoked == nil {
+		r.localRevoked = make(map[[32]byte]bool)
+	}
+	r.localRevoked[digest] = true
+	if s, ok := r.sessions[digest]; ok && !s.revoked {
+		s.revoked = true
+		r.sessions[digest] = s
+	}
+	if r.storePath != "" {
+		unlockFile, lockErr := acquireHostFileLock(context.Background(), r.storePath)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer unlockFile()
+		if loadErr := r.loadLocked(); loadErr != nil {
+			return loadErr
+		}
+	}
 	s, ok := r.sessions[digest]
-	if !ok || s.revoked {
+	if !ok {
 		return nil
 	}
 	next := make(map[[32]byte]registeredSession, len(r.sessions))
@@ -429,11 +494,27 @@ func (r *WorkspaceSessionResolver) ResolveSession(ctx context.Context, req *http
 		return queue.SessionScope{}, ErrSessionUnauthorized
 	}
 	digest := sha256.Sum256([]byte(tok))
-	r.mu.RLock()
-	entry, ok := r.sessions[digest]
-	nowFn := r.now
-	r.mu.RUnlock()
-	if !ok || entry.revoked {
+	var entry registeredSession
+	var ok bool
+	var locallyRevoked bool
+	var nowFn func() time.Time
+	if r.storePath != "" {
+		unlock, err := r.lockAndReload(ctx)
+		if err != nil {
+			return queue.SessionScope{}, ErrSessionUnauthorized
+		}
+		entry, ok = r.sessions[digest]
+		locallyRevoked = r.localRevoked[digest]
+		nowFn = r.now
+		unlock()
+	} else {
+		r.mu.RLock()
+		entry, ok = r.sessions[digest]
+		locallyRevoked = r.localRevoked[digest]
+		nowFn = r.now
+		r.mu.RUnlock()
+	}
+	if !ok || entry.revoked || locallyRevoked {
 		return queue.SessionScope{}, ErrSessionUnauthorized
 	}
 	if !nowFn().UTC().Before(entry.expiresAt) {

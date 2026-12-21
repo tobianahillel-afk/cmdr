@@ -5,18 +5,18 @@
   "predecessor_work_unit": "E10-STD-005A-OUTPUT",
   "runtime_boundary": "studio-catalog-runtime",
   "runtime_root": "product-runtime/studio-catalog/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "e72b7a653386be80a6446f46986353cc5d4310e3",
+  "attested_tree_sha": "2e1773b6669dd42bdd24e1869653c3cc661fbe2b",
   "runtime_tree_digest": "sha256:9d832ae22abea45b73f887dfd353166e5cf6c9913404167e67444b7face8675c",
-  "pull_request": 0,
+  "pull_request": 262,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 50629955344,
+    "pull_request_run": 50627011837,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/studio-catalog test -race -count=1 -cover ./...",
       "go -C product-runtime/studio-catalog vet ./...",
@@ -33,14 +33,15 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
-      "local:go-test-race-studio-catalog-lot2",
-      "branch:fix/post-pr260-lot2-security-governance-permissions"
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50629955344",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50627011837"
     ]
   },
   "invariants": [
     "historical E10-STD-005A-OUTPUT/HANDOFF.json and prior settled E10-STD-005B-REVERIFY/HANDOFF.json preserved untouched",
-    "in_flight attestation borrows zero prior attested_commit, attested_tree_sha, or CI run IDs",
-    "must be settled with exact post-merge main SHA, tree SHA, and GitHub Actions run IDs before E11-REMED-008A-CERT"
+    "attested_commit e72b7a653386be80a6446f46986353cc5d4310e3 is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha 2e1773b6669dd42bdd24e1869653c3cc661fbe2b matches git rev-parse e72b7a653386be80a6446f46986353cc5d4310e3^{tree}",
+    "runtime_tree_digest sha256:9d832ae22abea45b73f887dfd353166e5cf6c9913404167e67444b7face8675c matches attested_commit for product-runtime/studio-catalog"
   ],
   "product_spec_mutated": false,
   "next_unlocked": []

@@ -2,10 +2,10 @@ package platformsettings
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -76,20 +76,22 @@ type TransitionSecretReferenceRequest struct {
 	CorrelationID    string               `json:"correlation_id,omitempty"`
 }
 
-// ExternalOperationHandoffRequest requests a handoff to an external canonical technical owner
-// for underlying secret rotation or external credential revocation (CAP-SET-009 §16, §17, §25).
+// ExternalOperationHandoffRequest requests a durable handoff to an external canonical technical
+// owner for underlying secret rotation or external credential revocation (CAP-SET-009 §16, §17, §25; SET-02).
 type ExternalOperationHandoffRequest struct {
-	TenantID             string   `json:"tenant_id"`
-	EnvironmentID        string   `json:"environment_id,omitempty"`
-	RefID                string   `json:"ref_id"`
-	Operation            string   `json:"operation"` // "rotate-underlying-secret" | "revoke-underlying-credential"
-	TargetTechnicalOwner string   `json:"target_technical_owner,omitempty"`
-	Constraints          []string `json:"constraints,omitempty"`
-	Reason               string   `json:"reason"`
-	CorrelationID        string   `json:"correlation_id,omitempty"`
+	TenantID             string    `json:"tenant_id"`
+	EnvironmentID        string    `json:"environment_id,omitempty"`
+	RefID                string    `json:"ref_id"`
+	Operation            string    `json:"operation"` // "rotate-underlying-secret" | "revoke-underlying-credential"
+	TargetTechnicalOwner string    `json:"target_technical_owner,omitempty"`
+	Constraints          []string  `json:"constraints,omitempty"`
+	Reason               string    `json:"reason"`
+	ExpiresAt            time.Time `json:"expires_at,omitempty"`
+	IdempotencyKey       string    `json:"idempotency_key,omitempty"`
+	CorrelationID        string    `json:"correlation_id,omitempty"`
 }
 
-// RecordObservedExternalOutcomeRequest records a real observed outcome from an external technical owner.
+// RecordObservedExternalOutcomeRequest records a real observed outcome from an authenticated external technical owner (SET-02).
 type RecordObservedExternalOutcomeRequest struct {
 	TenantID        string    `json:"tenant_id"`
 	EnvironmentID   string    `json:"environment_id,omitempty"`
@@ -100,6 +102,8 @@ type RecordObservedExternalOutcomeRequest struct {
 	Operation       string    `json:"operation"` // "rotate-underlying-secret" | "revoke-underlying-credential"
 	Result          string    `json:"result"`    // "success" | "error"
 	Summary         string    `json:"summary"`
+	EvidenceRef     string    `json:"evidence_ref,omitempty"`
+	IdempotencyKey  string    `json:"idempotency_key,omitempty"`
 	ObservedAt      time.Time `json:"observed_at"`
 	CorrelationID   string    `json:"correlation_id,omitempty"`
 }
@@ -291,25 +295,43 @@ type ConsumerSecretCheckResult struct {
 // Governed Class-2 mutations fail CLOSED unless sodPolicy, stepUpPolicy (when required),
 // and governanceGate are explicitly configured and return positive decisions (SET-01).
 type SecretReferenceService struct {
-	store          SecretReferenceStore
-	now            func() time.Time
-	sodPolicy      SoDPolicy
-	stepUpPolicy   StepUpPolicy
-	governanceGate Class2GovernanceGate
-	consumerPolicy ConsumerAccessPolicy
-	seq            uint64
+	store              SecretReferenceStore
+	now                func() time.Time
+	sodPolicy          SoDPolicy
+	stepUpPolicy       StepUpPolicy
+	governanceGate     Class2GovernanceGate
+	consumerPolicy     ConsumerAccessPolicy
+	technicalOwnerAuth TechnicalOwnerAuthorizer
+	handoffTTL         time.Duration
+	seq                uint64
 }
 
 // NewSecretReferenceService creates a CAP-SET-009 service backed by the given store.
 // Class-2 mutations fail closed until SoDPolicy, StepUpPolicy, and Class2GovernanceGate are configured (SET-01).
+// Recording observed external outcomes fails closed until TechnicalOwnerAuthorizer is configured (SET-02).
 func NewSecretReferenceService(store SecretReferenceStore) *SecretReferenceService {
 	if store == nil {
 		store = NewInMemorySecretReferenceStore()
 	}
 	return &SecretReferenceService{
-		store: store,
-		now:   func() time.Time { return time.Now().UTC() },
+		store:      store,
+		now:        func() time.Time { return time.Now().UTC() },
+		handoffTTL: 24 * time.Hour,
 	}
+}
+
+// WithTechnicalOwnerAuthorizer attaches a server-side technical owner authorizer for SET-02 handoff outcomes.
+func (s *SecretReferenceService) WithTechnicalOwnerAuthorizer(authz TechnicalOwnerAuthorizer) *SecretReferenceService {
+	s.technicalOwnerAuth = authz
+	return s
+}
+
+// WithHandoffTTL configures the default expiration duration for prepared external handoffs.
+func (s *SecretReferenceService) WithHandoffTTL(ttl time.Duration) *SecretReferenceService {
+	if ttl > 0 {
+		s.handoffTTL = ttl
+	}
+	return s
 }
 
 // WithConsumerAccessPolicy attaches a server-side policy evaluator for consumer secret resolution (SET-06).
@@ -345,8 +367,7 @@ func (s *SecretReferenceService) WithClass2GovernanceGate(gate Class2GovernanceG
 }
 
 func (s *SecretReferenceService) nextID(prefix string) string {
-	n := atomic.AddUint64(&s.seq, 1)
-	return fmt.Sprintf("%s-%d", prefix, n)
+	return generateRestartSafeID(prefix, &s.seq)
 }
 
 func (s *SecretReferenceService) normalizeCorrelation(corr string) string {
@@ -817,7 +838,10 @@ func (s *SecretReferenceService) TransitionSecretReference(
 
 	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return recordDeny("transition-reference", "", 0, "secret reference not found or unauthorized", ErrNotFound)
+		if errors.Is(err, ErrNotFound) {
+			return recordDeny("transition-reference", "", 0, "secret reference not found or unauthorized", ErrNotFound)
+		}
+		return recordDeny("transition-reference", "", 0, err.Error(), err)
 	}
 	if cur.EnvironmentID != "" {
 		// SET-07: Return uniform ErrNotFound and do NOT record target state/version/environment in audit on cross-env denial.
@@ -987,10 +1011,21 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 			return recordDeny("", 0, "invalid target_technical_owner", err)
 		}
 	}
+	if req.IdempotencyKey != "" {
+		if err := validateIdentifierOrSecret(req.IdempotencyKey, "idempotency_key"); err != nil {
+			return recordDeny("", 0, "invalid idempotency_key", err)
+		}
+	}
+	if !req.ExpiresAt.IsZero() && !req.ExpiresAt.After(now) {
+		return recordDeny("", 0, "handoff expires_at must be in the future", ErrInvalidTimestamp)
+	}
 
 	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
+		if errors.Is(err, ErrNotFound) {
+			return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
+		}
+		return recordDeny("", 0, err.Error(), err)
 	}
 	if cur.EnvironmentID != "" {
 		// SET-07: Uniform anti-oracle response without leaking target state/version/env.
@@ -1010,6 +1045,39 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 		return recordDeny(cur.State, cur.Version, "cannot rotate revoked secret reference", fmt.Errorf("%w: cannot prepare rotation handoff for revoked secret reference", ErrInvalidTransition))
 	}
 
+	// SET-02: Idempotent handoff preparation when IdempotencyKey is supplied.
+	// Codex P2: preserve ErrExternalOwnerUnassigned whenever replaying a blocked-no-canonical-owner handoff.
+	replayExistingHandoff := func(existingHandoff *ExternalOperationHandoff) (*ExternalOperationHandoff, error) {
+		if existingHandoff.RefID == cur.RefID &&
+			existingHandoff.EnvironmentID == cur.EnvironmentID &&
+			existingHandoff.Operation == req.Operation &&
+			existingHandoff.TargetTechnicalOwner == strings.TrimSpace(req.TargetTechnicalOwner) {
+			if existingHandoff.Status == HandoffStatusBlockedNoOwner {
+				return existingHandoff.Clone(), ErrExternalOwnerUnassigned
+			}
+			return existingHandoff.Clone(), nil
+		}
+		return recordDeny(cur.State, cur.Version, "conflicting idempotency_key reuse", ErrAlreadyExists)
+	}
+	if req.IdempotencyKey != "" {
+		existingHandoff, lookupErr := s.store.GetHandoffByIdempotencyKey(ctx, cur.TenantID, req.IdempotencyKey)
+		if lookupErr == nil && existingHandoff != nil {
+			return replayExistingHandoff(existingHandoff)
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, ErrHandoffNotFound) {
+			return recordDeny(cur.State, cur.Version, lookupErr.Error(), lookupErr)
+		}
+	}
+
+	ttl := s.handoffTTL
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	expiresAt := req.ExpiresAt.UTC()
+	if req.ExpiresAt.IsZero() {
+		expiresAt = now.Add(ttl)
+	}
+
 	handoff := &ExternalOperationHandoff{
 		HandoffID:           s.nextID("hnd-set009"),
 		RefID:               cur.RefID,
@@ -1020,32 +1088,115 @@ func (s *SecretReferenceService) PrepareExternalOperationHandoff(
 		ActorPrincipalID:    auth.PrincipalID,
 		Constraints:         constraints,
 		CorrelationID:       corr,
+		IdempotencyKey:      req.IdempotencyKey,
 		PreparedAt:          now,
+		ExpiresAt:           expiresAt,
 		ExecutedBySettings:  false,
 		OwnershipRetainedBy: CanonicalOwnerSettings,
 	}
 	if strings.TrimSpace(req.TargetTechnicalOwner) == "" {
-		handoff.Status = "blocked-no-canonical-owner"
-		s.emitAudit(ctx, AdministrativeAuditEvent{
+		handoff.Status = HandoffStatusBlockedNoOwner
+		auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 			CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: cur.TenantID, EnvironmentID: cur.EnvironmentID,
 			RefID: cur.RefID, Action: action, Outcome: "denied",
 			Reason: "no canonical external technical owner assigned", BeforeState: cur.State, BeforeVersion: cur.Version, Timestamp: now,
 		})
-		return handoff, ErrExternalOwnerUnassigned
+		if err := s.store.SaveHandoffWithAudit(ctx, handoff, auditEv); err != nil {
+			if req.IdempotencyKey != "" && errors.Is(err, ErrAlreadyExists) {
+				if existingHandoff, lookupErr := s.store.GetHandoffByIdempotencyKey(ctx, cur.TenantID, req.IdempotencyKey); lookupErr == nil && existingHandoff != nil {
+					return replayExistingHandoff(existingHandoff)
+				}
+			}
+			return nil, fmt.Errorf("%w: %v", ErrAuditPersistenceFailed, err)
+		}
+		return handoff.Clone(), ErrExternalOwnerUnassigned
 	}
 	handoff.TargetTechnicalOwner = req.TargetTechnicalOwner
-	handoff.Status = "handoff-prepared"
-	s.emitAudit(ctx, AdministrativeAuditEvent{
+	handoff.Status = HandoffStatusPrepared
+	auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 		CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: cur.TenantID, EnvironmentID: cur.EnvironmentID,
 		RefID: cur.RefID, Action: action, Outcome: "allowed",
 		Reason: "handoff prepared for " + req.TargetTechnicalOwner, BeforeState: cur.State, AfterState: cur.State,
 		BeforeVersion: cur.Version, AfterVersion: cur.Version, Timestamp: now,
 	})
-	return handoff, nil
+	// SET-02: Never return a prepared handoff if durable persistence or mandatory audit fails!
+	if err := s.store.SaveHandoffWithAudit(ctx, handoff, auditEv); err != nil {
+		if req.IdempotencyKey != "" && errors.Is(err, ErrAlreadyExists) {
+			if existingHandoff, lookupErr := s.store.GetHandoffByIdempotencyKey(ctx, cur.TenantID, req.IdempotencyKey); lookupErr == nil && existingHandoff != nil {
+				return replayExistingHandoff(existingHandoff)
+			}
+		}
+		return nil, fmt.Errorf("%w: %v", ErrAuditPersistenceFailed, err)
+	}
+	return handoff.Clone(), nil
+}
+
+// GetExternalOperationHandoff retrieves a durable external operation handoff scoped strictly to caller tenant/env.
+func (s *SecretReferenceService) GetExternalOperationHandoff(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, envID, handoffID string,
+) (*ExternalOperationHandoff, error) {
+	if err := validateCallerScope(auth, tenantID, envID); err != nil {
+		return nil, err
+	}
+	if !auth.CanReadSecretReference() {
+		return nil, ErrPermissionDenied
+	}
+	if err := validateIdentifierOrSecret(handoffID, "handoff_id"); err != nil {
+		return nil, err
+	}
+	h, err := s.store.GetHandoff(ctx, tenantID, handoffID)
+	if err != nil {
+		return nil, err
+	}
+	if h.EnvironmentID != "" {
+		if err := validateCallerScope(auth, h.TenantID, h.EnvironmentID); err != nil {
+			return nil, ErrHandoffNotFound
+		}
+		if envID != "" && envID != h.EnvironmentID {
+			return nil, ErrHandoffNotFound
+		}
+	}
+	return h.Clone(), nil
+}
+
+// ListExternalOperationHandoffs lists durable handoffs visible within the caller's tenant and environment scope.
+func (s *SecretReferenceService) ListExternalOperationHandoffs(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, refID string,
+) ([]*ExternalOperationHandoff, error) {
+	if err := validateCallerScope(auth, tenantID, ""); err != nil {
+		return nil, err
+	}
+	if !auth.CanReadSecretReference() {
+		return nil, ErrPermissionDenied
+	}
+	if refID != "" {
+		if err := validateIdentifierOrSecret(refID, "ref_id"); err != nil {
+			return nil, err
+		}
+	}
+	raw, err := s.store.ListHandoffs(ctx, tenantID, refID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*ExternalOperationHandoff, 0, len(raw))
+	for _, h := range raw {
+		if h.EnvironmentID != "" {
+			if err := validateCallerScope(auth, h.TenantID, h.EnvironmentID); err != nil {
+				continue
+			}
+		}
+		out = append(out, h.Clone())
+	}
+	return out, nil
 }
 
 // RecordObservedExternalOutcome projects a genuinely observed external operation result
-// reported by a canonical technical owner without accepting or storing any secret material.
+// reported by a server-authenticated canonical technical owner against a persisted handoff (SET-02).
+// Unauthenticated, unknown, expired, tampered, mismatched, or conflicting outcomes are rejected fail-closed.
 func (s *SecretReferenceService) RecordObservedExternalOutcome(
 	ctx context.Context,
 	auth AuthContext,
@@ -1105,13 +1256,27 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 		}
 		return recordDeny("", 0, "invalid summary", fmt.Errorf("%w: summary", ErrInvalidIdentifier))
 	}
+	if req.EvidenceRef != "" && !validSafeText(req.EvidenceRef) {
+		if containsRawSecretMaterial(req.EvidenceRef) {
+			return recordDeny("", 0, "raw secret rejected in evidence_ref", ErrRawSecretRejected)
+		}
+		return recordDeny("", 0, "invalid evidence_ref", fmt.Errorf("%w: evidence_ref", ErrInvalidIdentifier))
+	}
+	if req.IdempotencyKey != "" {
+		if err := validateIdentifierOrSecret(req.IdempotencyKey, "idempotency_key"); err != nil {
+			return recordDeny("", 0, "invalid idempotency_key", err)
+		}
+	}
 	if req.ObservedAt.IsZero() || req.ObservedAt.After(now.Add(1*time.Minute)) {
 		return recordDeny("", 0, "invalid observed_at timestamp", ErrInvalidTimestamp)
 	}
 
 	cur, err := s.store.Get(ctx, req.TenantID, req.RefID)
 	if err != nil {
-		return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
+		if errors.Is(err, ErrNotFound) {
+			return recordDeny("", 0, "secret reference not found or unauthorized", ErrNotFound)
+		}
+		return recordDeny("", 0, err.Error(), err)
 	}
 	if cur.EnvironmentID != "" {
 		// SET-07: Uniform anti-oracle response without leaking target state/version/env.
@@ -1126,6 +1291,81 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 	if err := s.checkPolicyControls(ctx, auth, cur.TenantID, cur.EnvironmentID, cur.RefID, ActionSecretRecordExternalOutcome, cur.CreatedBy, cur.UpdatedBy, req.Summary, false); err != nil {
 		return recordDeny(cur.State, cur.Version, err.Error(), err)
 	}
+
+	// SET-02: Require server-verified external technical owner identity on ctx AND configured authorizer.
+	// Self-declared req.TechnicalOwner alone MUST NEVER authorize recording an external outcome!
+	authOwner, hasOwner := AuthenticatedTechnicalOwnerFromContext(ctx)
+	if !hasOwner || s.technicalOwnerAuth == nil {
+		return recordDeny(cur.State, cur.Version, "authenticated external technical owner is required", ErrUnauthorizedTechnicalOwner)
+	}
+	if authOwner.OwnerID != req.TechnicalOwner {
+		return recordDeny(cur.State, cur.Version, "technical owner identity mismatch", ErrUnauthorizedTechnicalOwner)
+	}
+
+	// SET-02: Resolve persisted handoff in canonical store and verify full reference concordance.
+	handoff, err := s.store.GetHandoff(ctx, cur.TenantID, req.HandoffID)
+	if err != nil {
+		if errors.Is(err, ErrHandoffNotFound) {
+			return recordDeny(cur.State, cur.Version, "handoff not found in canonical registry", ErrHandoffNotFound)
+		}
+		return recordDeny(cur.State, cur.Version, err.Error(), err)
+	}
+	if handoff.Status == HandoffStatusBlockedNoOwner {
+		return recordDeny(cur.State, cur.Version, "handoff had no canonical external owner", ErrExternalOwnerUnassigned)
+	}
+	if handoff.TenantID != cur.TenantID ||
+		handoff.EnvironmentID != cur.EnvironmentID ||
+		handoff.RefID != cur.RefID ||
+		handoff.Operation != req.Operation ||
+		handoff.TargetTechnicalOwner != req.TechnicalOwner ||
+		handoff.ReferenceVersion > cur.Version {
+		return recordDeny(cur.State, cur.Version, "handoff reference concordance check failed", ErrHandoffMismatch)
+	}
+
+	ownerAllowed, ownerReason, ownerErr := s.technicalOwnerAuth.AuthorizeTechnicalOwner(ctx, authOwner, handoff)
+	if ownerErr != nil || !ownerAllowed {
+		if ownerReason == "" {
+			ownerReason = "technical owner authorization denied"
+		}
+		return recordDeny(cur.State, cur.Version, ownerReason, ErrUnauthorizedTechnicalOwner)
+	}
+
+	// Chronology invariant: observed external outcome cannot predate handoff creation.
+	if req.ObservedAt.UTC().Before(handoff.PreparedAt.UTC()) {
+		return recordDeny(cur.State, cur.Version, "observed_at precedes handoff prepared_at", ErrInvalidTimestamp)
+	}
+
+	// Idempotent replay vs conflicting outcome handling for already-completed handoffs (SET-02).
+	if handoff.Status == HandoffStatusCompletedSuccess || handoff.Status == HandoffStatusCompletedError {
+		prev := handoff.ObservedOutcome
+		samePayload := prev != nil &&
+			prev.Result == req.Result &&
+			prev.Operation == req.Operation &&
+			prev.TechnicalOwner == req.TechnicalOwner &&
+			prev.Summary == strings.TrimSpace(req.Summary) &&
+			prev.EvidenceRef == strings.TrimSpace(req.EvidenceRef)
+		sameReplayKey := false
+		if prev != nil {
+			if req.IdempotencyKey != "" {
+				sameReplayKey = prev.IdempotencyKey == req.IdempotencyKey
+			} else if prev.IdempotencyKey == "" {
+				sameReplayKey = prev.ObservedAt.UTC().Equal(req.ObservedAt.UTC())
+			}
+		}
+		if samePayload && sameReplayKey {
+			return cur.Clone(), nil
+		}
+		return recordDeny(cur.State, cur.Version, "handoff already completed with conflicting outcome", ErrHandoffAlreadyCompleted)
+	}
+
+	// Expiration check (SET-02): expired handoffs are strictly refused.
+	if handoff.Status == HandoffStatusExpired || (!handoff.ExpiresAt.IsZero() && (now.After(handoff.ExpiresAt.UTC()) || req.ObservedAt.UTC().After(handoff.ExpiresAt.UTC()))) {
+		return recordDeny(cur.State, cur.Version, "handoff has expired", ErrHandoffExpired)
+	}
+	if handoff.Status != HandoffStatusPrepared {
+		return recordDeny(cur.State, cur.Version, "handoff is not in prepared state", ErrInvalidState)
+	}
+
 	if req.Operation == "rotate-underlying-secret" && (cur.State == SecretRefStatePending || cur.State == SecretRefStateRevoked) {
 		return recordDeny(cur.State, cur.Version, "rotation outcome invalid for pending or revoked reference", fmt.Errorf("%w: cannot record rotation outcome for %s secret reference", ErrInvalidTransition, cur.State))
 	}
@@ -1135,13 +1375,16 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 
 	outcome := &ObservedExternalOutcome{
 		OutcomeID:      s.nextID("out-set009"),
-		HandoffID:      req.HandoffID,
+		HandoffID:      handoff.HandoffID,
 		RefID:          cur.RefID,
 		TenantID:       cur.TenantID,
-		TechnicalOwner: req.TechnicalOwner,
+		EnvironmentID:  cur.EnvironmentID,
+		TechnicalOwner: authOwner.OwnerID,
 		Operation:      req.Operation,
 		Result:         req.Result,
 		Summary:        strings.TrimSpace(req.Summary),
+		EvidenceRef:    strings.TrimSpace(req.EvidenceRef),
+		IdempotencyKey: req.IdempotencyKey,
 		CorrelationID:  corr,
 		ObservedAt:     req.ObservedAt.UTC(),
 		RecordedBy:     auth.PrincipalID,
@@ -1150,17 +1393,24 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 	next.Version = cur.Version + 1
 	next.UpdatedBy = auth.PrincipalID
 	next.UpdatedAt = now
-	next.LastObservedExternalOutcome = outcome
+	next.LastObservedExternalOutcome = outcome.Clone()
 	status := ExternalOpStatusObservedError
+	completedHandoffStatus := HandoffStatusCompletedError
 	if req.Result == "success" {
 		status = ExternalOpStatusObservedSuccess
+		completedHandoffStatus = HandoffStatusCompletedSuccess
 	}
 	if req.Operation == "rotate-underlying-secret" {
 		next.ExternalRotationStatus = status
 	} else {
 		next.ExternalRevocationStatus = status
 	}
-	next.ProvenanceChain = append(next.ProvenanceChain, fmt.Sprintf("v%d:external-outcome:%s:%s:%s:%s", next.Version, req.Operation, req.Result, req.TechnicalOwner, corr))
+	next.ProvenanceChain = append(next.ProvenanceChain, fmt.Sprintf("v%d:external-outcome:%s:%s:%s:%s", next.Version, req.Operation, req.Result, authOwner.OwnerID, corr))
+
+	completedHandoff := handoff.Clone()
+	completedHandoff.Status = completedHandoffStatus
+	completedHandoff.CompletedAt = now
+	completedHandoff.ObservedOutcome = outcome.Clone()
 
 	auditEv := s.sanitizeAuditEvent(AdministrativeAuditEvent{
 		CorrelationID: corr, ActorPrincipalID: auth.PrincipalID, TenantID: next.TenantID, EnvironmentID: next.EnvironmentID,
@@ -1168,7 +1418,7 @@ func (s *SecretReferenceService) RecordObservedExternalOutcome(
 		Reason: outcome.Summary, BeforeState: cur.State, AfterState: next.State,
 		BeforeVersion: cur.Version, AfterVersion: next.Version, Timestamp: now,
 	})
-	if err := s.store.CompareAndSwapWithAudit(ctx, req.ExpectedVersion, next, auditEv); err != nil {
+	if err := s.store.RecordHandoffOutcomeWithAudit(ctx, req.ExpectedVersion, next, completedHandoff, auditEv); err != nil {
 		return recordDeny(cur.State, cur.Version, err.Error(), err)
 	}
 	return next.Clone(), nil

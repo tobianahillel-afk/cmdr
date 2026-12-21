@@ -382,16 +382,22 @@ type FileToolCallStore struct {
 	calls            map[toolCallKey]*ToolCallRecord
 }
 
-// NewFileToolCallStore opens or initializes a durable FileToolCallStore at path.
+// NewFileToolCallStore opens or initializes a multi-instance durable FileToolCallStore at path (STD-02 / STD-10 / R-07).
 func NewFileToolCallStore(path string) (*FileToolCallStore, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, ErrInvalidIdentifier
 	}
+	cleaned := filepath.Clean(path)
 	s := &FileToolCallStore{
-		path:             filepath.Clean(path),
+		path:             cleaned,
 		maxSnapshotBytes: maxStudioSnapshotBytes,
 		calls:            make(map[toolCallKey]*ToolCallRecord),
 	}
+	unlock, err := acquireStudioFileLock(context.Background(), cleaned)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := s.loadLocked(); err != nil {
 		return nil, err
 	}
@@ -415,8 +421,14 @@ func validateToolCallSnapshotEntry(c *ToolCallRecord) error {
 	if validateStoreIdentifier(c.ToolID, "tool_id") != nil || !isPinnedToolVersion(c.ToolVersion) || validateStoreIdentifier(c.RuntimeSource, "runtime_source") != nil {
 		return fmt.Errorf("%w: invalid tool or runtime identifiers in tool-call snapshot", ErrStudioCorruptSnapshot)
 	}
+	if c.InitiatorPrincipalID != "" && validateStoreIdentifier(c.InitiatorPrincipalID, "initiator_principal_id") != nil {
+		return fmt.Errorf("%w: invalid initiator_principal_id in tool-call snapshot", ErrStudioCorruptSnapshot)
+	}
 	if c.Version == 0 {
 		return fmt.Errorf("%w: tool-call version must be >= 1", ErrStudioCorruptSnapshot)
+	}
+	if !c.CreatedAt.IsZero() && !c.UpdatedAt.IsZero() && c.UpdatedAt.Before(c.CreatedAt) {
+		return fmt.Errorf("%w: tool-call updated_at precedes created_at", ErrStudioCorruptSnapshot)
 	}
 	if err := validateCanonicalReturnOrigin(c.ReturnOrigin); err != nil {
 		return fmt.Errorf("%w: invalid return_origin in tool-call snapshot: %v", ErrStudioCorruptSnapshot, err)
@@ -430,14 +442,18 @@ func validateToolCallSnapshotEntry(c *ToolCallRecord) error {
 
 func (s *FileToolCallStore) loadLocked() error {
 	data, exists, err := readBoundedStudioSnapshot(s.path, s.snapshotLimit())
-	if err != nil || !exists {
+	if err != nil {
 		return err
+	}
+	if !exists {
+		s.calls = make(map[toolCallKey]*ToolCallRecord)
+		return nil
 	}
 	if len(data) == 0 {
 		return fmt.Errorf("%w: truncated empty tool-call snapshot", ErrStudioCorruptSnapshot)
 	}
 	var snap toolCallFileSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
+	if err := unmarshalStrictStudioJSON(data, &snap); err != nil {
 		return fmt.Errorf("%w: %v", ErrStudioCorruptSnapshot, err)
 	}
 	if snap.SchemaVersion != 1 {
@@ -481,11 +497,20 @@ func (s *FileToolCallStore) Create(ctx context.Context, call *ToolCallRecord) er
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if call == nil || validateStoreIdentifier(call.TenantID, "tenant_id") != nil || validateStoreIdentifier(call.CallID, "call_id") != nil {
-		return ErrInvalidIdentifier
+	// STD-10: Enforce identical central record validation on Create and on reopen!
+	if err := validateToolCallSnapshotEntry(call); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
 	k := toolCallKey{tenantID: call.TenantID, callID: call.CallID}
 	if _, exists := s.calls[k]; exists {
 		return ErrToolCallAlreadyExists
@@ -508,6 +533,14 @@ func (s *FileToolCallStore) Get(ctx context.Context, tenantID, callID string) (*
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
 	c, ok := s.calls[toolCallKey{tenantID: tenantID, callID: callID}]
 	if !ok {
 		return nil, ErrToolCallNotFound
@@ -521,6 +554,14 @@ func (s *FileToolCallStore) List(ctx context.Context, tenantID string) ([]*ToolC
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
 	out := make([]*ToolCallRecord, 0)
 	for k, c := range s.calls {
 		if k.tenantID == tenantID {
@@ -535,11 +576,20 @@ func (s *FileToolCallStore) CompareAndSwap(ctx context.Context, expectedVersion 
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if call == nil || validateStoreIdentifier(call.TenantID, "tenant_id") != nil || validateStoreIdentifier(call.CallID, "call_id") != nil {
-		return ErrInvalidIdentifier
+	// STD-10: Enforce identical central record validation on CompareAndSwap and on reopen!
+	if err := validateToolCallSnapshotEntry(call); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
 	k := toolCallKey{tenantID: call.TenantID, callID: call.CallID}
 	cur, ok := s.calls[k]
 	if !ok {

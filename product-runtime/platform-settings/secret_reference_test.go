@@ -64,6 +64,29 @@ func newTestGovernanceGate(tenants []string, envs []string) *DefaultClass2Govern
 	return gate
 }
 
+func newTestTechnicalOwnerAuthorizer() *DefaultTechnicalOwnerAuthorizer {
+	authz := NewDefaultTechnicalOwnerAuthorizer()
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		for _, env := range []string{"", "env-prod", "env-dev"} {
+			for _, owner := range []string{"security-credential-owner", "sec-owner", "owner"} {
+				for _, op := range []string{"rotate-underlying-secret", "revoke-underlying-credential"} {
+					authz.AuthorizeOwner(owner, tenant, env, op)
+				}
+			}
+		}
+	}
+	return authz
+}
+
+func withTestTechnicalOwner(ctx context.Context, ownerID, tenantID, envID string, ops ...string) context.Context {
+	return WithAuthenticatedTechnicalOwner(ctx, AuthenticatedTechnicalOwner{
+		OwnerID:           ownerID,
+		TenantID:          tenantID,
+		EnvironmentID:     envID,
+		AllowedOperations: ops,
+	})
+}
+
 func newTestConfiguredSecretService(store SecretReferenceStore, now func() time.Time) (*SecretReferenceService, *DefaultClass2GovernanceGate, *DefaultConsumerAccessPolicy) {
 	gate := newTestGovernanceGate([]string{"tenant-a", "tenant-b"}, []string{"", "env-prod", "env-dev"})
 	consumerPolicy := NewDefaultConsumerAccessPolicy()
@@ -72,7 +95,8 @@ func newTestConfiguredSecretService(store SecretReferenceStore, now func() time.
 		WithSoDPolicy(CreatorDistinctSoDPolicy{}).
 		WithStepUpPolicy(DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
 		WithClass2GovernanceGate(gate).
-		WithConsumerAccessPolicy(consumerPolicy)
+		WithConsumerAccessPolicy(consumerPolicy).
+		WithTechnicalOwnerAuthorizer(newTestTechnicalOwnerAuthorizer())
 	return svc, gate, consumerPolicy
 }
 
@@ -454,7 +478,8 @@ func TestSecretReferenceLifecycleExternalHandoffAndAudit(t *testing.T) {
 	}); !errors.Is(err, ErrRawSecretRejected) {
 		t.Fatalf("raw secret in outcome summary must be rejected, got %v", err)
 	}
-	ref, err = svc.RecordObservedExternalOutcome(ctx, admin, RecordObservedExternalOutcomeRequest{
+	ownerCtx := withTestTechnicalOwner(ctx, "security-credential-owner", "tenant-a", "", "rotate-underlying-secret")
+	ref, err = svc.RecordObservedExternalOutcome(ownerCtx, admin, RecordObservedExternalOutcomeRequest{
 		TenantID: "tenant-a", RefID: "sec-life", ExpectedVersion: 2, HandoffID: okHandoff.HandoffID,
 		TechnicalOwner: "security-credential-owner", Operation: "rotate-underlying-secret",
 		Result: "success", Summary: "external credential rotated by security owner", ObservedAt: now,
@@ -768,19 +793,34 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	if _, err := svc.PrepareExternalOperationHandoff(ctx, admin, ExternalOperationHandoffRequest{TenantID: "tenant-a", RefID: "sec-all", Operation: "revoke-underlying-credential", TargetTechnicalOwner: "bad/owner", Reason: "ok"}); !errors.Is(err, ErrInvalidIdentifier) {
 		t.Fatalf("bad handoff owner: %v", err)
 	}
-	if _, err := svc.RecordObservedExternalOutcome(ctx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 4, HandoffID: "h1", TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "error", Summary: "provider timeout", ObservedAt: now}); err != nil {
+	revokeHandoff, err := svc.PrepareExternalOperationHandoff(ctx, admin, ExternalOperationHandoffRequest{
+		TenantID: "tenant-a", RefID: "sec-all", Operation: "revoke-underlying-credential",
+		TargetTechnicalOwner: "sec-owner", Reason: "revoke credential",
+	})
+	if err != nil {
+		t.Fatalf("prepare revoke handoff failed: %v", err)
+	}
+	revokeOwnerCtx := withTestTechnicalOwner(ctx, "sec-owner", "tenant-a", "env-prod", "revoke-underlying-credential")
+	if _, err := svc.RecordObservedExternalOutcome(revokeOwnerCtx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 4, HandoffID: revokeHandoff.HandoffID, TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "error", Summary: "provider timeout", ObservedAt: now}); err != nil {
 		t.Fatalf("expected observed error outcome to succeed, got %v", err)
 	}
-	if _, err := svc.RecordObservedExternalOutcome(ctx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 5, HandoffID: "h1", TechnicalOwner: "sec-owner", Operation: "bad-op", Result: "error", Summary: "x", ObservedAt: now}); !errors.Is(err, ErrInvalidIdentifier) {
+	if _, err := svc.RecordObservedExternalOutcome(revokeOwnerCtx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 5, HandoffID: revokeHandoff.HandoffID, TechnicalOwner: "sec-owner", Operation: "bad-op", Result: "error", Summary: "x", ObservedAt: now}); !errors.Is(err, ErrInvalidIdentifier) {
 		t.Fatalf("bad outcome op: %v", err)
 	}
-	if _, err := svc.RecordObservedExternalOutcome(ctx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 5, HandoffID: "h1", TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "maybe", Summary: "x", ObservedAt: now}); !errors.Is(err, ErrInvalidState) {
+	if _, err := svc.RecordObservedExternalOutcome(revokeOwnerCtx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 5, HandoffID: revokeHandoff.HandoffID, TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "maybe", Summary: "x", ObservedAt: now}); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("bad outcome result: %v", err)
 	}
-	if _, err := svc.RecordObservedExternalOutcome(ctx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 5, HandoffID: "h1", TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "error", Summary: "x", ObservedAt: now.Add(5 * time.Minute)}); !errors.Is(err, ErrInvalidTimestamp) {
+	if _, err := svc.RecordObservedExternalOutcome(revokeOwnerCtx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 5, HandoffID: revokeHandoff.HandoffID, TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "error", Summary: "x", ObservedAt: now.Add(5 * time.Minute)}); !errors.Is(err, ErrInvalidTimestamp) {
 		t.Fatalf("future outcome timestamp: %v", err)
 	}
-	if _, err := svc.RecordObservedExternalOutcome(ctx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 99, HandoffID: "h1", TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "error", Summary: "x", ObservedAt: now}); !errors.Is(err, ErrVersionConflict) {
+	revokeHandoff2, err := svc.PrepareExternalOperationHandoff(ctx, admin, ExternalOperationHandoffRequest{
+		TenantID: "tenant-a", RefID: "sec-all", Operation: "revoke-underlying-credential",
+		TargetTechnicalOwner: "sec-owner", Reason: "revoke credential retry",
+	})
+	if err != nil {
+		t.Fatalf("prepare second revoke handoff failed: %v", err)
+	}
+	if _, err := svc.RecordObservedExternalOutcome(revokeOwnerCtx, admin, RecordObservedExternalOutcomeRequest{TenantID: "tenant-a", RefID: "sec-all", ExpectedVersion: 99, HandoffID: revokeHandoff2.HandoffID, TechnicalOwner: "sec-owner", Operation: "revoke-underlying-credential", Result: "error", Summary: "x", ObservedAt: now}); !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("stale outcome version: %v", err)
 	}
 
@@ -809,7 +849,7 @@ func TestSecretReferenceEdgeCasesAndStoreCoverage(t *testing.T) {
 	if _, err := mem.List(canceledCtx, "t"); !errors.Is(err, context.Canceled) {
 		t.Fatal("expected canceled list")
 	}
-	if err := mem.CompareAndSwap(ctx, 1, &SecretReference{TenantID: "tenant-a", RefID: "missing"}); !errors.Is(err, ErrNotFound) {
+	if err := mem.CompareAndSwap(ctx, 1, &SecretReference{TenantID: "tenant-a", RefID: "missing", State: SecretRefStateActive, Version: 2}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on CAS missing, got %v", err)
 	}
 	if err := mem.AppendAudit(canceledCtx, AdministrativeAuditEvent{}); !errors.Is(err, context.Canceled) {
@@ -1058,9 +1098,17 @@ func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
 	}
 
 	// P3-2: Recording rotation outcome on a pending reference must fail with ErrInvalidTransition.
-	if _, err := svc.RecordObservedExternalOutcome(ctx, adminProdB, RecordObservedExternalOutcomeRequest{
+	pendHandoff, err := svc.PrepareExternalOperationHandoff(ctx, adminProdB, ExternalOperationHandoffRequest{
 		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
-		ExpectedVersion: 1, HandoffID: "h1", TechnicalOwner: "sec-owner",
+		Operation: "rotate-underlying-secret", TargetTechnicalOwner: "sec-owner", Reason: "prepare on pending",
+	})
+	if err != nil {
+		t.Fatalf("prepare handoff on pending ref failed: %v", err)
+	}
+	prodOwnerCtx := withTestTechnicalOwner(ctx, "sec-owner", "tenant-a", "env-prod", "rotate-underlying-secret")
+	if _, err := svc.RecordObservedExternalOutcome(prodOwnerCtx, adminProdB, RecordObservedExternalOutcomeRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-prod-pend",
+		ExpectedVersion: 1, HandoffID: pendHandoff.HandoffID, TechnicalOwner: "sec-owner",
 		Operation: "rotate-underlying-secret", Result: "success", Summary: "ok", ObservedAt: now,
 	}); !errors.Is(err, ErrInvalidTransition) {
 		t.Fatalf("P3-2: rotation outcome on pending ref must return ErrInvalidTransition, got %v", err)
@@ -1154,6 +1202,7 @@ func TestL2Round1SecretReferenceSecurityRegressions(t *testing.T) {
 	}); !errors.Is(err, ErrSnapshotTooLarge) {
 		t.Fatalf("P2-3: expected ErrSnapshotTooLarge, got %v", err)
 	}
+	fileStore.maxSnapshotBytes = maxSnapshotBytes
 	if _, err := fileStore.Get(ctx, "tenant-a", "sec-atomic-fail"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("P2-3: failed atomic CreateWithAudit must NOT persist reference, got %v", err)
 	}
