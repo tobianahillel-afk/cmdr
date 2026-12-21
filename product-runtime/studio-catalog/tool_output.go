@@ -1420,6 +1420,8 @@ func (s *DefaultToolOutputService) EvaluateTechnicalOutcome(
 	}
 	// Apply display redaction ONLY to the emitted outcome provenance after owner verification completes.
 	prov := redactProvenance(rawProv, sortedSecrets)
+	runID = prov.RunID
+	receiptID = prov.ReceiptID
 
 	warnings := make([]TechnicalWarning, 0, len(raw.Warnings))
 	stale := raw.Stale || prov.FreshnessStatus == "stale"

@@ -749,20 +749,32 @@ type RuntimeObserverAuthorizer interface {
 	AuthorizeRuntimeObserver(ctx context.Context, observer AuthenticatedRuntimeReconciler, call *ToolCallRecord) (bool, string, error)
 }
 
+type runtimeObserverGrantKey struct {
+	observerID    string
+	tenantID      string
+	envID         string
+	runtimeSource string
+}
+
 // DefaultRuntimeObserverAuthorizer is a fail-closed, thread-safe registry of server-authorized
 // runtime observers bound strictly to (observerID, tenantID, envID, runtimeSource) (STD-07).
 type DefaultRuntimeObserverAuthorizer struct {
 	mu      sync.RWMutex
-	allowed map[string]bool
+	allowed map[runtimeObserverGrantKey]bool
 }
 
 // NewDefaultRuntimeObserverAuthorizer constructs an empty fail-closed RuntimeObserverAuthorizer.
 func NewDefaultRuntimeObserverAuthorizer() *DefaultRuntimeObserverAuthorizer {
-	return &DefaultRuntimeObserverAuthorizer{allowed: make(map[string]bool)}
+	return &DefaultRuntimeObserverAuthorizer{allowed: make(map[runtimeObserverGrantKey]bool)}
 }
 
-func runtimeObserverKey(observerID, tenantID, envID, runtimeSource string) string {
-	return strings.TrimSpace(observerID) + "|" + strings.TrimSpace(tenantID) + "|" + strings.TrimSpace(envID) + "|" + strings.TrimSpace(runtimeSource)
+func runtimeObserverKey(observerID, tenantID, envID, runtimeSource string) runtimeObserverGrantKey {
+	return runtimeObserverGrantKey{
+		observerID:    strings.TrimSpace(observerID),
+		tenantID:      strings.TrimSpace(tenantID),
+		envID:         strings.TrimSpace(envID),
+		runtimeSource: strings.TrimSpace(runtimeSource),
+	}
 }
 
 // AuthorizeObserver grants runtime observation/reconciliation authority for an exact non-wildcard tuple.

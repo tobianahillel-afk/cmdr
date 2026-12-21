@@ -2404,4 +2404,24 @@ func TestLot4_L2Round1_AdversarialSecurityAndIntegrityRegressions(t *testing.T) 
 			t.Fatalf("reopened completed call mismatch: %#v err=%v", r, err)
 		}
 	})
+
+	t.Run("Codex_P2_RuntimeObserverGrantKeyNoDelimiterCollision", func(t *testing.T) {
+		obs := NewDefaultRuntimeObserverAuthorizer()
+		// Register (obs, tenant-a, prod|x, rt) — MUST NOT collide with (obs, tenant-a, prod, x|rt)!
+		obs.AuthorizeObserver("obs-1", "tenant-a", "prod|x", "rt")
+		okExact, _, err := obs.AuthorizeRuntimeObserver(ctx,
+			AuthenticatedRuntimeReconciler{ReconcilerID: "obs-1", TenantID: "tenant-a", EnvironmentID: "prod|x", RuntimeSource: "rt"},
+			&ToolCallRecord{TenantID: "tenant-a", EnvironmentID: "prod|x", RuntimeSource: "rt"},
+		)
+		if err != nil || !okExact {
+			t.Fatalf("exact registered tuple must be authorized: ok=%v err=%v", okExact, err)
+		}
+		okCollision, _, err := obs.AuthorizeRuntimeObserver(ctx,
+			AuthenticatedRuntimeReconciler{ReconcilerID: "obs-1", TenantID: "tenant-a", EnvironmentID: "prod", RuntimeSource: "x|rt"},
+			&ToolCallRecord{TenantID: "tenant-a", EnvironmentID: "prod", RuntimeSource: "x|rt"},
+		)
+		if err != nil || okCollision {
+			t.Fatalf("Codex P2: pipe-delimiter collision tuple (prod, x|rt) must NEVER match (prod|x, rt): ok=%v err=%v", okCollision, err)
+		}
+	})
 }

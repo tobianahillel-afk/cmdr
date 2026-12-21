@@ -641,17 +641,28 @@ func (s *EligibilityService) EvaluateEligibility(
 		requiredScope      string
 		envID              string
 	}
+	type depBaseKey struct {
+		kind  StudioDependencyKind
+		refID string
+	}
+	type depTupleKey struct {
+		kind       StudioDependencyKind
+		refID      string
+		secretType string
+		reqScope   string
+		envID      string
+	}
 	targets := make([]depCheckTarget, 0, len(tool.Dependencies)+len(tool.ProviderRefs))
-	targetIdx := make(map[string]int)
-	mandatoryByDepKey := make(map[string]bool)
+	targetIdx := make(map[depTupleKey]int)
+	mandatoryByDepKey := make(map[depBaseKey]bool)
 	addTarget := func(kind StudioDependencyKind, refID string, optional bool, secretType, reqScope, envID string) {
-		depKey := string(kind) + ":" + refID
+		depKey := depBaseKey{kind: kind, refID: refID}
 		if !optional {
 			mandatoryByDepKey[depKey] = true
 		}
-		// P1-4: Deduplicate by full constraint tuple so multiple bindings for the same (Kind, RefID)
-		// with distinct RequiredScope / ExpectedSecretType / EnvironmentID are ALL verified independently!
-		tupleKey := string(kind) + "\x00" + refID + "\x00" + secretType + "\x00" + reqScope + "\x00" + envID
+		// P1-4: Deduplicate by full typed constraint-tuple struct so multiple bindings for the same (Kind, RefID)
+		// with distinct RequiredScope / ExpectedSecretType / EnvironmentID are ALL verified independently without delimiter collisions.
+		tupleKey := depTupleKey{kind: kind, refID: refID, secretType: secretType, reqScope: reqScope, envID: envID}
 		if idx, exists := targetIdx[tupleKey]; exists {
 			if !optional {
 				targets[idx].optional = false
@@ -733,7 +744,7 @@ func (s *EligibilityService) EvaluateEligibility(
 	// STD-04 / P1-4: Mandatory ALWAYS dominates optional across all constraint tuples for the same (kind, refID).
 	hasMandatoryTarget := false
 	for i := range targets {
-		if mandatoryByDepKey[string(targets[i].kind)+":"+targets[i].refID] {
+		if mandatoryByDepKey[depBaseKey{kind: targets[i].kind, refID: targets[i].refID}] {
 			targets[i].optional = false
 		}
 		if !targets[i].optional {
