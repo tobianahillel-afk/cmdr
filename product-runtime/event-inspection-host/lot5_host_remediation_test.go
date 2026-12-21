@@ -185,6 +185,7 @@ func TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer searchHandler.(interface{ Close() }).Close()
 	auditRec := &recordingAuditStore{}
 	caseVer := &stubCaseVerifier{allow: true}
 	actionsHandler, err := NewActionsHandler(InspectionActionsConfig{
@@ -251,7 +252,7 @@ func TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds(t *testi
 		t.Fatalf("unexpected HTTP results response: %+v", resOut)
 	}
 
-	// Async execute + HTTP cancel + HTTP retry!
+	// Async execute genuinely dispatches in the background and completes!
 	asyncRec := postJSON(searchExecuteRoute, map[string]any{
 		"tenantRef": "tenant-a", "environmentRef": "env-prod",
 		"timeStart": tStart, "timeEnd": tEnd,
@@ -266,21 +267,54 @@ func TestLot5_UnifiedPolicySearchHTTPActionsHTTPAndCanonicalPivotBounds(t *testi
 	if asyncOut.State != eventsearch.JobQueued {
 		t.Fatalf("expected queued async job, got %+v", asyncOut)
 	}
+	asyncCompleted := false
+	asyncDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(asyncDeadline) {
+		sr := postJSON(searchStatusRoute, map[string]any{
+			"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": asyncOut.JobID,
+		})
+		if sr.Code == http.StatusOK {
+			var st browserSearchJobResponse
+			_ = json.Unmarshal(sr.Body.Bytes(), &st)
+			if st.State == eventsearch.JobCompleted {
+				asyncCompleted = true
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !asyncCompleted {
+		t.Fatalf("async execute job %s did not reach completed before deadline", asyncOut.JobID)
+	}
+
+	// Deterministic HTTP cancel + HTTP retry against an explicitly queued job (no async completion race)!
+	queuedJob, err := coord.Create(ctx, eventsearch.Input{
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+		TimeStart: tStart, TimeEnd: tEnd,
+		Sources: []string{"src-edr"}, AuthorizedSources: []string{"src-edr", "src-cloud"},
+		Permissions:  pol.GrantedPermissions("analyst-1", "tenant-a", "env-prod"),
+		QueryPresent: true, QueryValid: true, QueryText: "action=login", RequireQueryText: true,
+		QueryVersion: "v1", CorrelationID: "corr-http-cancel",
+	}, eventsearch.AuditContext{ActorRef: "analyst-1", Rationale: "queued-for-http-cancel"})
+	if err != nil {
+		t.Fatalf("coord.Create queued job: %v", err)
+	}
 	cancelRec := postJSON(searchCancelRoute, map[string]any{
-		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": asyncOut.JobID,
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": queuedJob.ID,
 	})
 	if cancelRec.Code != http.StatusOK {
 		t.Fatalf("HTTP cancel failed %d: %s", cancelRec.Code, cancelRec.Body.String())
 	}
 	retryRec := postJSON(searchRetryRoute, map[string]any{
-		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": asyncOut.JobID,
+		"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": queuedJob.ID,
 	})
 	if retryRec.Code != http.StatusOK {
 		t.Fatalf("HTTP retry failed %d: %s", retryRec.Code, retryRec.Body.String())
 	}
 	var retryOut browserSearchJobResponse
 	_ = json.Unmarshal(retryRec.Body.Bytes(), &retryOut)
-	if retryOut.ParentRunID != asyncOut.RunID || retryOut.State != eventsearch.JobCompleted {
+	if retryOut.ParentRunID != queuedJob.RunID || retryOut.State != eventsearch.JobCompleted {
 		t.Fatalf("HTTP retry mismatch: %+v", retryOut)
 	}
 
@@ -502,6 +536,7 @@ func TestLot5_HTTPNegativeAndEdgeBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer sh.(*searchHandler).Close()
 	auditRec := &recordingAuditStore{}
 	c2Pol := &stubClass2HostPolicy{allow: true}
 	caseVer := &stubCaseVerifier{allow: true}
@@ -598,15 +633,25 @@ func TestLot5_HTTPNegativeAndEdgeBranches(t *testing.T) {
 	if r := send(sh, http.MethodPost, searchCancelRoute, "application/json", tok, string(cancelDone)); r.Code != http.StatusConflict {
 		t.Fatalf("cancel partial terminal job expected 409, got %d", r.Code)
 	}
-	// Async retry on partial job -> 200 Queued (new job ID), then retrying THAT queued job -> 409 Conflict!
+	// Async retry on partial job -> 200 Queued (new job ID); retrying a deterministically queued job -> 409 Conflict!
 	retryAsync, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": partJob.JobID, "async": true})
 	retryAsyncRec := send(sh, http.MethodPost, searchRetryRoute, "application/json", tok, string(retryAsync))
 	if retryAsyncRec.Code != http.StatusOK {
 		t.Fatalf("async retry expected 200, got %d %s", retryAsyncRec.Code, retryAsyncRec.Body.String())
 	}
-	var queuedRetryJob browserSearchJobResponse
-	_ = json.Unmarshal(retryAsyncRec.Body.Bytes(), &queuedRetryJob)
-	retryQueuedBody, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": queuedRetryJob.JobID, "async": true})
+	queuedOnlyJob, err := coord.Create(ctx, eventsearch.Input{
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "env-prod", AuthorizedEnvironments: []string{"env-prod"},
+		TimeStart: tStart, TimeEnd: tEnd,
+		Sources: []string{"src-edr"}, AuthorizedSources: []string{"src-edr", "src-down"},
+		Permissions:  pol.GrantedPermissions("analyst-1", "tenant-a", "env-prod"),
+		QueryPresent: true, QueryValid: true, QueryText: `host="ws-1"`, RequireQueryText: true,
+		QueryVersion: "v1", CorrelationID: "corr-neg-queued",
+	}, eventsearch.AuditContext{ActorRef: "analyst-1", Rationale: "queued-retry-conflict"})
+	if err != nil {
+		t.Fatalf("coord.Create queuedOnlyJob: %v", err)
+	}
+	retryQueuedBody, _ := json.Marshal(map[string]any{"tenantRef": "tenant-a", "environmentRef": "env-prod", "jobId": queuedOnlyJob.ID, "async": true})
 	if r := send(sh, http.MethodPost, searchRetryRoute, "application/json", tok, string(retryQueuedBody)); r.Code != http.StatusConflict {
 		t.Fatalf("retry queued job expected 409, got %d", r.Code)
 	}
