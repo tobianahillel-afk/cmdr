@@ -1,0 +1,67 @@
+{
+  "schema_version": 2,
+  "work_unit": "E11-REMED-005A-INV",
+  "title": "Lot 5 — Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C09, R-06, R-08..R-12)",
+  "result": "ACCEPTED",
+  "pull_request": 266,
+  "pr_head_commit": "86ed21dccb2b38305c3212ef8c64af6be68cf9f4",
+  "merged_commit": "f308e08a35409bb08cf6871f203b98721d40f3d4",
+  "merged_tree_sha": "e98a759351f192e9e7e6469d2e52f51026a75401",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "a4771318-4ade-41e8-92af-59f20568c694",
+    "blocking_findings": 0
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 50901739056,
+      "engineering-kernel-full": 50901739043
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 50906862721,
+      "engineering-kernel-full": 50906862806,
+      "command-investigate-readonly-host": 50906862619,
+      "event-inspection-http-host": 50906862738,
+      "joint-tree-tests": 50906862564,
+      "case-queue-closure": 50906862754,
+      "event-search-inspection-live-http": 50906862706,
+      "investigation-timeline-runtime": 50906862751
+    },
+    "findings_closed": [
+      "INV-S01",
+      "INV-S02",
+      "INV-S03",
+      "INV-S04",
+      "INV-S05",
+      "INV-S06",
+      "INV-S07",
+      "INV-S08",
+      "INV-S09",
+      "INV-S10",
+      "INV-S11",
+      "INV-C01",
+      "INV-C02",
+      "INV-C03",
+      "INV-C04",
+      "INV-C05",
+      "INV-C06",
+      "INV-C07",
+      "INV-C08",
+      "INV-C09",
+      "R-06",
+      "R-08",
+      "R-09",
+      "R-10",
+      "R-11",
+      "R-12"
+    ],
+    "findings_partial": [
+      "INV-S12 (backend/HTTP/transport wired and verified; UI wiring completed in Lot 7 E11-REMED-007A-CTX)"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E11-REMED-006A-CMD"
+  ]
+}
