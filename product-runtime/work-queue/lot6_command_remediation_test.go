@@ -3515,6 +3515,61 @@ func TestLot6_L2R1_AdversarialBranchesAndRollbackCoverage(t *testing.T) {
 	if err := revalidateCaseHandoffAccess(ctx, f.owner, minimalCaseHandoffOnly{}, alice, "case-1"); !errors.Is(err, ErrCommandExternalUnavailable) {
 		t.Fatalf("L2 P3-R3-1: handoff port without InvestigateCaseReadPort must fail closed ErrCommandExternalUnavailable, got %v", err)
 	}
+
+	// 11. Codex P2 (PRRT_kwDOR7G4ec7HUvZX): Registering a 2nd SLA policy version pins legacy unversioned
+	// Incident/Task references to the existing single version (with atomic rollback on persist failure)!
+	legPath := filepath.Join(t.TempDir(), "legacy-sla.json")
+	legJSON := fmt.Sprintf(`{
+		"schema_version": 1,
+		"sla_policies": [{"policy_id":"pol-leg","version":"v1","tenant_ref":"tenant-a","environment_ref":"prod","deployment_mode":"internal","policy_source":"settings","calendar_source":"24x7","timezone":"UTC","target_seconds":3600,"at_risk_threshold_seconds":600,"approaching_seconds":1800,"applicable":true,"pause_allowed":true,"created_at":%q}],
+		"incidents": [{"incident_id":"inc-leg-1","tenant_ref":"tenant-a","environment_ref":"prod","deployment_mode":"internal","title":"Legacy Inc","sla_policy_id":"pol-leg","state":"new","revision":1,"created_at":%q,"updated_at":%q}],
+		"tasks": [{"task_id":"tsk-leg-1","tenant_ref":"tenant-a","environment_ref":"prod","deployment_mode":"internal","title":"Legacy Task","expected_result":"Done","source_kind":"standalone","sla_policy_id":"pol-leg","state":"open","revision":1,"created_at":%q,"updated_at":%q}]
+	}`, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+	if err := os.WriteFile(legPath, []byte(legJSON), 0o600); err != nil {
+		t.Fatalf("write legacy-sla.json: %v", err)
+	}
+	legStore, err := NewFileCommandStore(legPath)
+	if err != nil {
+		t.Fatalf("load legacy-sla.json: %v", err)
+	}
+	legOwner, _ := NewCanonicalCommandOwner(legStore, f.auth, f.casePort)
+	legSLA, _ := NewSLAService(legStore, f.pol)
+	legSLA.WithAuthorizer(legOwner).WithOwnerServiceAuthorizer(f.auth)
+	polV2 := SLAPolicyRecord{
+		PolicyID: "pol-leg", Version: "v2", PolicySource: "settings", CalendarSource: "24x7",
+		Timezone: "UTC", DeploymentMode: DeploymentInternal, TargetSeconds: 7200,
+		AtRiskThresholdSeconds: 900, ApproachingSeconds: 3600, Applicable: true, PauseAllowed: true,
+	}
+	// First verify atomic rollback if persistLocked() fails while pinning legacy items!
+	legStore.mu.Lock()
+	legStore.beforePersist = func() error { return errors.New("legacy pin persist fail") }
+	legStore.mu.Unlock()
+	if _, err := legSLA.RegisterPolicy(ctx, ownerSvc, polV2); err == nil {
+		t.Fatal("expected RegisterPolicy persist failure")
+	}
+	legStore.mu.Lock()
+	legStore.beforePersist = nil
+	legStore.mu.Unlock()
+	if li, _ := legStore.GetIncident("tenant-a", "prod", "inc-leg-1"); li.SLAPolicyVersion != "" {
+		t.Fatalf("failed RegisterPolicy must roll back legacy Incident pin, got %q", li.SLAPolicyVersion)
+	}
+	if lt, _ := legStore.GetTask("tenant-a", "prod", "tsk-leg-1"); lt.SLAPolicyVersion != "" {
+		t.Fatalf("failed RegisterPolicy must roll back legacy Task pin, got %q", lt.SLAPolicyVersion)
+	}
+	// Now register v2 cleanly -> succeeds, pins legacy Incident & Task to v1, and reloads cleanly from disk!
+	if _, err := legSLA.RegisterPolicy(ctx, ownerSvc, polV2); err != nil {
+		t.Fatalf("Codex P2 RegisterPolicy v2 with legacy unversioned refs failed: %v", err)
+	}
+	legReload, err := NewFileCommandStore(legPath)
+	if err != nil {
+		t.Fatalf("reload legacy-sla.json after v2: %v", err)
+	}
+	if li, _ := legReload.GetIncident("tenant-a", "prod", "inc-leg-1"); li.SLAPolicyVersion != "v1" {
+		t.Fatalf("legacy Incident must be pinned to v1, got %q", li.SLAPolicyVersion)
+	}
+	if lt, _ := legReload.GetTask("tenant-a", "prod", "tsk-leg-1"); lt.SLAPolicyVersion != "v1" {
+		t.Fatalf("legacy Task must be pinned to v1, got %q", lt.SLAPolicyVersion)
+	}
 }
 
 type minimalCaseHandoffOnly struct{}

@@ -2496,10 +2496,52 @@ func (s *SLAService) RegisterPolicy(ctx context.Context, caller CommandCallerCon
 	if _, exists := s.store.slaPolicies[k]; exists {
 		return SLAPolicyRecord{}, fmt.Errorf("%w: immutable SLA policy %s version %s already registered", ErrCommandConflict, pol.PolicyID, pol.Version)
 	}
+	// Pin legacy unversioned (SLAPolicyVersion == "") Incident/Task references to the existing single
+	// unambiguous policy version before adding a second version, preserving their original SLA semantics.
+	var prevSingleVer string
+	existingCount := 0
+	for pk := range s.store.slaPolicies {
+		if pk.tenant == caller.TenantRef && pk.env == caller.EnvironmentRef && pk.id == pol.PolicyID {
+			existingCount++
+			prevSingleVer = pk.version
+		}
+	}
+	var rbIncs map[cmdScopedKey]CommandIncidentRecord
+	var rbTsks map[cmdScopedKey]CommandTaskRecord
+	if existingCount == 1 && prevSingleVer != "" {
+		for ik, inc := range s.store.incidents {
+			if ik.tenant == caller.TenantRef && ik.env == caller.EnvironmentRef && inc.SLAPolicyID == pol.PolicyID && inc.SLAPolicyVersion == "" {
+				if rbIncs == nil {
+					rbIncs = make(map[cmdScopedKey]CommandIncidentRecord)
+				}
+				rbIncs[ik] = cloneIncidentRecord(inc)
+				upd := cloneIncidentRecord(inc)
+				upd.SLAPolicyVersion = prevSingleVer
+				s.store.incidents[ik] = upd
+			}
+		}
+		for tk, tsk := range s.store.tasks {
+			if tk.tenant == caller.TenantRef && tk.env == caller.EnvironmentRef && tsk.SLAPolicyID == pol.PolicyID && tsk.SLAPolicyVersion == "" {
+				if rbTsks == nil {
+					rbTsks = make(map[cmdScopedKey]CommandTaskRecord)
+				}
+				rbTsks[tk] = cloneTaskRecord(tsk)
+				upd := cloneTaskRecord(tsk)
+				upd.SLAPolicyVersion = prevSingleVer
+				s.store.tasks[tk] = upd
+			}
+		}
+	}
 	pol.CreatedAt = s.now()
 	s.store.slaPolicies[k] = cloneSLAPolicyRecord(pol)
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.slaPolicies, k)
+		for ik, orig := range rbIncs {
+			s.store.incidents[ik] = orig
+		}
+		for tk, orig := range rbTsks {
+			s.store.tasks[tk] = orig
+		}
 		return SLAPolicyRecord{}, err
 	}
 	return cloneSLAPolicyRecord(pol), nil
