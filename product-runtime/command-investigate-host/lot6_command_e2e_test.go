@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,29 +18,36 @@ import (
 )
 
 type failingOrForgedGovernBackend struct {
+	mu            sync.Mutex
 	failErr       error
 	forgedDec     bool
 	unconfirmed   bool
 	calls         int
 	actionReqPref string
+	delay         time.Duration
 }
 
 func (b *failingOrForgedGovernBackend) CreateActionRequest(_ context.Context, _ queue.CommandCallerContext, req queue.CommandActionRequestInput) (queue.GovernActionRequestReceipt, error) {
+	b.mu.Lock()
 	b.calls++
-	if b.failErr != nil {
-		return queue.GovernActionRequestReceipt{State: "unavailable"}, b.failErr
+	failErr, forgedDec, unconfirmed, pref, delay := b.failErr, b.forgedDec, b.unconfirmed, b.actionReqPref, b.delay
+	b.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
 	}
-	if b.forgedDec {
+	if failErr != nil {
+		return queue.GovernActionRequestReceipt{State: "unavailable"}, failErr
+	}
+	if forgedDec {
 		return queue.GovernActionRequestReceipt{
 			ActionRequestID: "forged-1", State: "approved", DecisionCreated: true, AuthoritativeOwnerConfirmed: true,
 		}, nil
 	}
-	if b.unconfirmed {
+	if unconfirmed {
 		return queue.GovernActionRequestReceipt{
 			ActionRequestID: "", State: "blocked-no-canonical-owner", AuthoritativeOwnerConfirmed: false,
 		}, nil
 	}
-	pref := b.actionReqPref
 	if pref == "" {
 		pref = "gov-e2e-req"
 	}
@@ -56,21 +64,29 @@ func (b *failingOrForgedGovernBackend) CreateActionRequest(_ context.Context, _ 
 }
 
 type failingOrForgedExportBackend struct {
+	mu          sync.Mutex
 	failErr     error
 	forgedOwned bool
 	unconfirmed bool
 	calls       int
+	delay       time.Duration
 }
 
 func (b *failingOrForgedExportBackend) CreateExportJob(_ context.Context, _ queue.CommandCallerContext, req queue.CommandExportRequest) (queue.CommandExportReceipt, error) {
+	b.mu.Lock()
 	b.calls++
-	if b.failErr != nil {
-		return queue.CommandExportReceipt{Status: "unavailable"}, b.failErr
+	failErr, forgedOwned, unconfirmed, delay := b.failErr, b.forgedOwned, b.unconfirmed, b.delay
+	b.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
 	}
-	if b.forgedOwned {
+	if failErr != nil {
+		return queue.CommandExportReceipt{Status: "unavailable"}, failErr
+	}
+	if forgedOwned {
 		return queue.CommandExportReceipt{ExportJobID: "bad-exp", ExportEngineOwned: true, AuthoritativeOwnerConfirmed: true}, nil
 	}
-	if b.unconfirmed {
+	if unconfirmed {
 		return queue.CommandExportReceipt{Status: "blocked-no-canonical-owner", AuthoritativeOwnerConfirmed: false}, nil
 	}
 	return queue.CommandExportReceipt{
@@ -404,11 +420,25 @@ func TestLot6_Section77_FullCommandE2EAndAdversarialMatrix(t *testing.T) {
 		t.Fatalf("ciso-1 not yet granted in ws2 must fail Unauthorized")
 	}
 	ws2.Auth.Grant("ciso-1", "tenant-a", "prod", perms...)
-	replayGov, err := ws2.Govern.SubmitActionRequest(ctx, ciso1, queue.CommandActionRequestInput{
+	// P1-5: Mismatched payload on same IdempotencyKey MUST reject with ErrCommandConflict!
+	if _, err := ws2.Govern.SubmitActionRequest(ctx, ciso1, queue.CommandActionRequestInput{
 		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-e2e-1", IdempotencyKey: govRec.IdempotencyKey,
+	}); !errors.Is(err, queue.ErrCommandConflict) {
+		t.Fatalf("P1-5 Govern payload mismatch replay must fail ErrCommandConflict, got %v", err)
+	}
+	replayGov, err := ws2.Govern.SubmitActionRequest(ctx, ciso1, queue.CommandActionRequestInput{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-e2e-1",
+		EscalationID: escGov.EscalationID, ProposedAction: "isolate-dc", TargetScope: "dc-01",
+		Rationale: "authoritative submit", RequestedBy: "ciso-1", IdempotencyKey: govRec.IdempotencyKey,
 	})
 	if err != nil || replayGov.ActionRequestID != govRec.ActionRequestID || govBE.calls != prevGovCalls {
 		t.Fatalf("§77 Govern durable idempotent replay failed: %+v calls=%d/%d err=%v", replayGov, govBE.calls, prevGovCalls, err)
+	}
+	// P1-5: Mismatched actor on same Export IdempotencyKey MUST reject with ErrCommandConflict!
+	if _, err := ws2.Export.PrepareExportJob(ctx, bob, queue.CommandExportRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Format: "json", ItemRefs: []string{"Incident:inc-e2e-1"}, IdempotencyKey: expRec.IdempotencyKey,
+	}); !errors.Is(err, queue.ErrCommandConflict) {
+		t.Fatalf("P1-5 Export cross-actor replay must fail ErrCommandConflict, got %v", err)
 	}
 	prevExpCalls := expBE.calls
 	replayExp, err := ws2.Export.PrepareExportJob(ctx, alice, queue.CommandExportRequest{
@@ -863,5 +893,370 @@ func TestLot6_HostAdaptersDurabilityAndEdgeCoverage(t *testing.T) {
 	}
 	if _, err := wsEdge.NewSameOriginHTTPHandler(sessRes, nil); err == nil {
 		t.Fatal("nil resolveTimeline NewSameOriginHTTPHandler must fail")
+	}
+}
+
+// driftAfterCaseHandoffPort delegates to the REAL durable CaseBridge (creating a real Case on disk),
+// then triggers a real concurrent callback (e.g. advancing Escalation revision) BEFORE Phase-3 runs!
+type driftAfterCaseHandoffPort struct {
+	inner      queue.InvestigateCaseHandoffPort
+	onDisposed func(res queue.CommandCaseHandoffResult)
+	calls      int
+}
+
+func (p *driftAfterCaseHandoffPort) OpenOrLinkCaseFromCommand(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandCaseHandoffRequest) (queue.CommandCaseHandoffResult, error) {
+	p.calls++
+	res, err := p.inner.OpenOrLinkCaseFromCommand(ctx, caller, req)
+	if err == nil && p.onDisposed != nil {
+		p.onDisposed(res)
+	}
+	return res, err
+}
+
+// driftAfterGovernSubmitPort delegates to the REAL durable GovernBoundaryAdapter, then triggers a real concurrent callback BEFORE Phase-3 runs!
+type driftAfterGovernSubmitPort struct {
+	inner      queue.GovernActionRequestPort
+	onDisposed func(rec queue.GovernActionRequestReceipt)
+	calls      int
+}
+
+func (p *driftAfterGovernSubmitPort) SubmitActionRequest(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandActionRequestInput) (queue.GovernActionRequestReceipt, error) {
+	p.calls++
+	rec, err := p.inner.SubmitActionRequest(ctx, caller, req)
+	if err == nil && p.onDisposed != nil {
+		p.onDisposed(rec)
+	}
+	return rec, err
+}
+
+// cancelOnSecondIdentityLookup wraps WorkspaceIdentityDirectory and cancels ctx on the Nth ResolvePrincipal
+// call so BulkService.ExecuteBulkAction aborts mid-batch leaving a REAL durable "executing" job on disk!
+type cancelOnNthIdentityLookup struct {
+	inner   queue.CommandIdentityResolverPort
+	cancel  context.CancelFunc
+	trigger int
+	mu      sync.Mutex
+	seen    int
+}
+
+func (c *cancelOnNthIdentityLookup) ResolvePrincipal(ctx context.Context, tenantRef, envRef, principalRef string) (queue.ResolvedCommandPrincipal, error) {
+	res, err := c.inner.ResolvePrincipal(ctx, tenantRef, envRef, principalRef)
+	c.mu.Lock()
+	c.seen++
+	hit := c.seen == c.trigger
+	c.mu.Unlock()
+	if hit && c.cancel != nil {
+		c.cancel()
+	}
+	return res, err
+}
+
+func (c *cancelOnNthIdentityLookup) ResolveTeam(ctx context.Context, tenantRef, envRef, teamRef string) (queue.ResolvedCommandTeam, error) {
+	return c.inner.ResolveTeam(ctx, tenantRef, envRef, teamRef)
+}
+
+// TestLot6_Section77_RealPostHandoffFailureAndInterruptedBulkRecovery proves §77 real end-to-end
+// Post-Handoff Commit Failure Reconciliation (Case + Govern), real Mid-Batch Interrupted Bulk Recovery
+// across full disk restarts WITHOUT any map injection, plus P1-5 & P3-4 host adapter hardening.
+func TestLot6_Section77_RealPostHandoffFailureAndInterruptedBulkRecovery(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	ws, err := NewCommandInvestigateWorkspace(dir)
+	if err != nil {
+		t.Fatalf("NewCommandInvestigateWorkspace: %v", err)
+	}
+	perms := fullJourneyPerms()
+	for _, u := range []string{"owner-svc", "alice", "bob"} {
+		ws.Auth.Grant(u, "tenant-a", "prod", perms...)
+		_ = ws.IdentityDir.RegisterPrincipal(queue.ResolvedCommandPrincipal{
+			PrincipalRef: u, TenantRef: "tenant-a", EnvironmentRef: "prod",
+			Exists: true, Active: true, EligibleForAssignment: true, EligibleForOwnership: true, Availability: "available",
+		})
+	}
+	ws.Auth.GrantOwnerService("owner-svc", "tenant-a", "prod", queue.OwnerDomainAlertProducer)
+	ws.Auth.GrantOwnerService("owner-svc", "tenant-a", "prod", queue.OwnerDomainFreshnessPublisher)
+	now := time.Now().UTC()
+	fresh := &queue.SourceFreshness{
+		Source: "edr", SourceVersion: "v1", ObservedAt: now.Format(time.RFC3339Nano),
+		Health: "available", PolicyVersion: "v1", AgingAfterSeconds: 3600, StaleAfterSeconds: 7200,
+	}
+	mkCaller := func(actor string) queue.CommandCallerContext {
+		return queue.CommandCallerContext{
+			ActorRef: actor, TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+			EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+			DeploymentMode: queue.DeploymentInternal, Permissions: perms,
+		}
+	}
+	ownerSvc := mkCaller("owner-svc")
+	alice := mkCaller("alice")
+	bob := mkCaller("bob")
+
+	for _, id := range []string{"inc-rec-1", "inc-blk-1", "inc-blk-2", "inc-blk-3"} {
+		if _, err := ws.IncidentSvc.CreateOrDeduplicateIncident(ctx, ownerSvc, queue.CreateIncidentRequest{
+			IncidentID: id, Title: "E2E " + id, Priority: "p2",
+			SourceRef: "edr", SourceVersion: "v1", SourceFreshness: fresh, Rationale: "seed",
+		}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+
+	// 1. REAL §77 Post-Handoff Commit Failure Reconciliation (Investigate Case + Govern ActionRequest) across full workspace disk restart!
+	escInv, err := ws.EscalationSvc.CreateEscalation(ctx, alice, queue.CreateEscalationRequest{
+		TargetKind: queue.Incident, TargetID: "inc-rec-1", Type: queue.EscalationInvestigate, TargetRecipientRef: "bob",
+		DeadlineAt: now.Add(time.Hour), Rationale: "handoff crash test",
+	})
+	if err != nil {
+		t.Fatalf("CreateEscalation inv: %v", err)
+	}
+	var createdCaseID, createdOutboxCaseID string
+	caseDrifter := &driftAfterCaseHandoffPort{
+		inner: ws.CaseBridge,
+		onDisposed: func(res queue.CommandCaseHandoffResult) {
+			createdCaseID = res.CaseID
+			createdOutboxCaseID = res.OutboxID
+			// Concurrent mutation drifts escInv.Revision AFTER real durable Case was written to disk, BEFORE Phase-3 runs!
+			_, _ = ws.EscalationSvc.AcceptEscalation(ctx, bob, escInv.EscalationID, false, "concurrent accept drift")
+		},
+	}
+	escGov, err := ws.EscalationSvc.CreateEscalation(ctx, alice, queue.CreateEscalationRequest{
+		TargetKind: queue.Incident, TargetID: "inc-rec-1", Type: queue.EscalationGovern, TargetRecipientRef: "bob",
+		DeadlineAt: now.Add(time.Hour), Rationale: "govern crash test",
+	})
+	if err != nil {
+		t.Fatalf("CreateEscalation gov: %v", err)
+	}
+	govBE := &failingOrForgedGovernBackend{actionReqPref: "gov-real-p17"}
+	ws.Govern.SetBackend(govBE)
+	var createdARID, createdOutboxGovID string
+	govDrifter := &driftAfterGovernSubmitPort{
+		inner: ws.Govern,
+		onDisposed: func(rec queue.GovernActionRequestReceipt) {
+			createdARID = rec.ActionRequestID
+			createdOutboxGovID = rec.OutboxID
+			_, _ = ws.EscalationSvc.AcceptEscalation(ctx, bob, escGov.EscalationID, false, "concurrent accept govern drift")
+		},
+	}
+	driftEscSvc, err := queue.NewEscalationService(ws.CommandStore, ws.Policy, caseDrifter, govDrifter)
+	if err != nil {
+		t.Fatalf("NewEscalationService drifter: %v", err)
+	}
+	driftEscSvc.WithAuthorizer(ws.CommandOwner).WithIdentityResolver(ws.IdentityDir)
+
+	// Trigger real Phase-3 commit conflict AFTER real Phase-2 durable Case creation!
+	if _, _, err := driftEscSvc.HandoffToInvestigate(ctx, bob, escInv.EscalationID, "", "Real Crash Case", "Investigate crash", "real crash"); !errors.Is(err, queue.ErrCommandConflict) {
+		t.Fatalf("§77 expected real Phase-3 ErrCommandConflict after Case creation, got %v", err)
+	}
+	if createdCaseID == "" || createdOutboxCaseID == "" || caseDrifter.calls != 1 {
+		t.Fatalf("§77 expected 1 real Case created before Phase-3 conflict: case=%q ob=%q calls=%d", createdCaseID, createdOutboxCaseID, caseDrifter.calls)
+	}
+	// Trigger real Phase-3 commit conflict AFTER real Phase-2 durable Govern submission!
+	if _, _, err := driftEscSvc.SubmitGovernActionRequest(ctx, bob, escGov.EscalationID, "isolate-host", "host-1", "real crash gov"); !errors.Is(err, queue.ErrCommandConflict) {
+		t.Fatalf("§77 expected real Phase-3 ErrCommandConflict after Govern submission, got %v", err)
+	}
+	if createdARID != "gov-real-p17" || createdOutboxGovID == "" || govBE.calls != 1 {
+		t.Fatalf("§77 expected 1 real Govern AR before Phase-3 conflict: ar=%q ob=%q calls=%d", createdARID, createdOutboxGovID, govBE.calls)
+	}
+
+	// 2. REAL §77 Mid-Batch Interrupted Bulk Execution leaving durable "executing" job on disk (ZERO map injection)!
+	blkPrev, err := ws.BulkSvc.PreviewBulkAction(ctx, alice, queue.BulkAssign, "bob", []queue.BulkTarget{
+		{Kind: queue.Incident, ID: "inc-blk-1"}, {Kind: queue.Incident, ID: "inc-blk-2"}, {Kind: queue.Incident, ID: "inc-blk-3"},
+	})
+	if err != nil || len(blkPrev.Included) != 3 {
+		t.Fatalf("§77 PreviewBulkAction: %+v err=%v", blkPrev, err)
+	}
+	bulkCtx, bulkCancel := context.WithCancel(ctx)
+	// Assign calls ResolvePrincipal once per item; cancelling on item 2's lookup aborts item 2's checkpoint lockAndReload(bulkCtx)
+	// AFTER item 1 was durably checkpointed as "succeeded" -> leaves durable State=="executing" on disk!
+	cancellingID := &cancelOnNthIdentityLookup{inner: ws.IdentityDir, cancel: bulkCancel, trigger: 2}
+	intBulkSvc, err := queue.NewBulkService(ws.CommandStore, ws.CommandOwner, ws.Policy, ws.Export)
+	if err != nil {
+		t.Fatalf("NewBulkService: %v", err)
+	}
+	intBulkSvc.WithIdentityResolver(cancellingID)
+	if _, err := intBulkSvc.ExecuteBulkAction(bulkCtx, alice, blkPrev.PreviewID, "real mid-batch cancel", ""); err == nil {
+		t.Fatal("§77 expected mid-batch cancellation error leaving executing job on disk")
+	}
+	// Discover the interrupted BulkJobID from the persisted JSON store on disk (no map mutation!).
+	rawCmdBytes, err := os.ReadFile(filepath.Join(dir, "command.json"))
+	if err != nil {
+		t.Fatalf("read command.json: %v", err)
+	}
+	var diskSnap struct {
+		BulkJobs []queue.BulkJobRecord `json:"bulk_jobs"`
+	}
+	if err := json.Unmarshal(rawCmdBytes, &diskSnap); err != nil {
+		t.Fatalf("unmarshal command_store.json: %v", err)
+	}
+	var interruptedJobID string
+	for _, j := range diskSnap.BulkJobs {
+		if j.PreviewID == blkPrev.PreviewID && j.State == "executing" {
+			interruptedJobID = j.JobID
+		}
+	}
+	if interruptedJobID == "" {
+		t.Fatalf("§77 expected durable executing BulkJob on disk after real mid-batch interruption, got %+v", diskSnap.BulkJobs)
+	}
+
+	// 3. FULL DISK RESTART -> Reconcile BOTH dispatched handoffs AND recover + retry interrupted Bulk job!
+	ws2, err := NewCommandInvestigateWorkspace(dir)
+	if err != nil {
+		t.Fatalf("restart ws2: %v", err)
+	}
+	for _, u := range []string{"owner-svc", "alice", "bob"} {
+		ws2.Auth.Grant(u, "tenant-a", "prod", perms...)
+	}
+	ws2.Govern.SetBackend(govBE)
+
+	// Verify Incident is NOT yet linked before reconciliation, while Case already exists durably on disk!
+	if incPre, ok := ws2.CommandStore.GetIncident("tenant-a", "prod", "inc-rec-1"); !ok || len(incPre.LinkedCaseIDs) != 0 {
+		t.Fatalf("§77 pre-reconcile Incident must have 0 linked cases, got %+v", incPre.LinkedCaseIDs)
+	}
+	// Reconcile Case handoff -> Incident linked, Case count remains EXACTLY 1!
+	recCaseOB, err := ws2.IncidentSvc.ReconcileOutboxEntry(ctx, bob, createdOutboxCaseID)
+	if err != nil || recCaseOB.State != "reconciled" || recCaseOB.ExternalRef != createdCaseID {
+		t.Fatalf("§77 post-restart ReconcileOutboxEntry Case failed: %+v err=%v", recCaseOB, err)
+	}
+	if incPost, ok := ws2.CommandStore.GetIncident("tenant-a", "prod", "inc-rec-1"); !ok || len(incPost.LinkedCaseIDs) != 1 || incPost.LinkedCaseIDs[0] != createdCaseID {
+		t.Fatalf("§77 post-reconcile Incident must link exact case %q, got %+v", createdCaseID, incPost.LinkedCaseIDs)
+	}
+	// Verify cases.json contains EXACTLY 1 Case (zero duplicates)!
+	if len(ws2.CaseBridge.cases) != 1 {
+		t.Fatalf("§77 expected exactly 1 canonical Case on disk after reconciliation, got %d", len(ws2.CaseBridge.cases))
+	}
+	// Reconcile Govern handoff -> Escalation linked, Govern backend call count remains EXACTLY 1!
+	recGovOB, err := ws2.IncidentSvc.ReconcileOutboxEntry(ctx, bob, createdOutboxGovID)
+	if err != nil || recGovOB.State != "reconciled" || recGovOB.ExternalRef != createdARID || govBE.calls != 1 {
+		t.Fatalf("§77 post-restart ReconcileOutboxEntry Govern failed: %+v calls=%d err=%v", recGovOB, govBE.calls, err)
+	}
+
+	// Recover interrupted Bulk job after restart -> PreviewRetryFailedItems -> ExecuteBulkAction!
+	if _, err := ws2.BulkSvc.PreviewRetryFailedItems(ctx, alice, interruptedJobID, queue.BulkAssign, "bob"); !errors.Is(err, queue.ErrCommandConflict) {
+		t.Fatalf("§77 PreviewRetryFailedItems on unrecovered executing job must conflict, got %v", err)
+	}
+	recBulk, err := ws2.BulkSvc.RecoverInterruptedBulkJob(ctx, alice, interruptedJobID, "post-restart recovery")
+	if err != nil || recBulk.State != "partial-success" || recBulk.Results[0].Status != "succeeded" || recBulk.Results[1].Status != "interrupted" || recBulk.Results[2].Status != "interrupted" {
+		t.Fatalf("§77 post-restart RecoverInterruptedBulkJob: %+v err=%v", recBulk, err)
+	}
+	incBlk1Pre, _ := ws2.CommandStore.GetIncident("tenant-a", "prod", "inc-blk-1")
+	retryPrev, err := ws2.BulkSvc.PreviewRetryFailedItems(ctx, alice, interruptedJobID, queue.BulkAssign, "bob")
+	if err != nil || len(retryPrev.Included) != 2 {
+		t.Fatalf("§77 post-restart PreviewRetryFailedItems expected 2 items, got %+v err=%v", retryPrev, err)
+	}
+	retryDone, err := ws2.BulkSvc.ExecuteBulkAction(ctx, alice, retryPrev.PreviewID, "complete interrupted bulk", interruptedJobID)
+	if err != nil || retryDone.State != "completed" {
+		t.Fatalf("§77 post-restart ExecuteBulkAction retry: %+v err=%v", retryDone, err)
+	}
+	incBlk1Post, _ := ws2.CommandStore.GetIncident("tenant-a", "prod", "inc-blk-1")
+	incBlk2Post, _ := ws2.CommandStore.GetIncident("tenant-a", "prod", "inc-blk-2")
+	incBlk3Post, _ := ws2.CommandStore.GetIncident("tenant-a", "prod", "inc-blk-3")
+	if incBlk1Post.Revision != incBlk1Pre.Revision || incBlk1Post.OwnerRef != "bob" || incBlk2Post.OwnerRef != "bob" || incBlk3Post.OwnerRef != "bob" {
+		t.Fatalf("§77 bulk recovery convergence failed: b1=(%s rev %d->%d) b2=%s b3=%s",
+			incBlk1Post.OwnerRef, incBlk1Pre.Revision, incBlk1Post.Revision, incBlk2Post.OwnerRef, incBlk3Post.OwnerRef)
+	}
+
+	// 4. P1-5 & P3-4 Host Adapter Hardening: fail-closed nil auth, payload/actor/revoked replay checks, concurrent single-flight, bounded dedup blocked!
+	nilCB := NewWorkspaceInvestigateCaseBridge(nil)
+	if _, err := nilCB.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", IdempotencyKey: "nil-1"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatalf("P1-5 CaseBridge nil auth must fail closed ErrCommandUnauthorized, got %v", err)
+	}
+	nilGov := NewGovernBoundaryAdapter(nil)
+	if _, err := nilGov.SubmitActionRequest(ctx, alice, queue.CommandActionRequestInput{TenantRef: "tenant-a", EnvironmentRef: "prod", IdempotencyKey: "nil-g"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatalf("P1-5 GovernBoundaryAdapter nil auth must fail closed ErrCommandUnauthorized, got %v", err)
+	}
+	if _, err := nilGov.ReadAuthorizedGovernResult(ctx, "alice", "tenant-a", "prod", "r1"); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatalf("P1-5 GovernBoundaryAdapter nil auth ReadAuthorizedGovernResult must fail closed, got %v", err)
+	}
+	nilExp := &WorkspaceSharedExportAdapter{}
+	if _, err := nilExp.PrepareExportJob(ctx, alice, queue.CommandExportRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", Format: "json", ItemRefs: []string{"Incident:1"}, IdempotencyKey: "nil-e"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatalf("P1-5 WorkspaceSharedExportAdapter nil auth must fail closed ErrCommandUnauthorized, got %v", err)
+	}
+
+	// CaseBridge replay rejects payload mismatch, cross-actor mismatch, and revoked Case!
+	cbHard, _ := NewFileWorkspaceInvestigateCaseBridge(filepath.Join(t.TempDir(), "cb-hard.json"), ws2.Auth)
+	cOrig, err := cbHard.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-1", Title: "T1", Objective: "O1", IdempotencyKey: "k-hard",
+	})
+	if err != nil {
+		t.Fatalf("cbHard create: %v", err)
+	}
+	if _, err := cbHard.OpenOrLinkCaseFromCommand(ctx, bob, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-1", Title: "T1", Objective: "O1", IdempotencyKey: "k-hard",
+	}); !errors.Is(err, queue.ErrCommandConflict) {
+		t.Fatalf("P1-5 CaseBridge cross-actor replay must conflict, got %v", err)
+	}
+	if _, err := cbHard.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-2", Title: "T2", Objective: "O2", IdempotencyKey: "k-hard",
+	}); !errors.Is(err, queue.ErrCommandConflict) {
+		t.Fatalf("P1-5 CaseBridge payload-mismatch replay must conflict, got %v", err)
+	}
+	_ = cbHard.RevokeCase("tenant-a", "prod", cOrig.CaseID)
+	if _, err := cbHard.OpenOrLinkCaseFromCommand(ctx, alice, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-1", Title: "T1", Objective: "O1", IdempotencyKey: "k-hard",
+	}); !errors.Is(err, queue.ErrCommandNotFound) {
+		t.Fatalf("P1-5 CaseBridge revoked Case replay must fail ErrCommandNotFound, got %v", err)
+	}
+
+	// Concurrent single-flight on GovernBoundaryAdapter & WorkspaceSharedExportAdapter -> EXACTLY 1 backend call!
+	sfGov, _ := NewFileGovernBoundaryAdapter(filepath.Join(t.TempDir(), "sf-gov.json"), ws2.Auth)
+	slowGovBE := &failingOrForgedGovernBackend{actionReqPref: "sf-gov-1", delay: 25 * time.Millisecond}
+	sfGov.SetBackend(slowGovBE)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	govOK, govConf := 0, 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := sfGov.SubmitActionRequest(ctx, alice, queue.CommandActionRequestInput{
+				TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-sf", ProposedAction: "act", IdempotencyKey: "sf-key-gov",
+			})
+			mu.Lock()
+			if err == nil {
+				govOK++
+			} else if errors.Is(err, queue.ErrCommandConflict) {
+				govConf++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if slowGovBE.calls != 1 || govOK < 1 || govOK+govConf != 8 {
+		t.Fatalf("P1-5 Govern single-flight failed: calls=%d ok=%d conflict=%d", slowGovBE.calls, govOK, govConf)
+	}
+
+	sfExp, _ := NewFileWorkspaceSharedExportAdapter(filepath.Join(t.TempDir(), "sf-exp.json"), ws2.Auth)
+	slowExpBE := &failingOrForgedExportBackend{delay: 25 * time.Millisecond}
+	sfExp.SetBackend(slowExpBE)
+	expOK, expConf := 0, 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := sfExp.PrepareExportJob(ctx, alice, queue.CommandExportRequest{
+				TenantRef: "tenant-a", EnvironmentRef: "prod", Format: "json", ItemRefs: []string{"Incident:inc-sf"}, IdempotencyKey: "sf-key-exp",
+			})
+			mu.Lock()
+			if err == nil {
+				expOK++
+			} else if errors.Is(err, queue.ErrCommandConflict) {
+				expConf++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if slowExpBE.calls != 1 || expOK < 1 || expOK+expConf != 8 {
+		t.Fatalf("P1-5 Export single-flight failed: calls=%d ok=%d conflict=%d", slowExpBE.calls, expOK, expConf)
+	}
+
+	// P3-4: Bounded deduplicated GovernBoundaryAdapter.blocked stays <= maxBlockedRecords (256) under 300 unwired calls!
+	unwiredGov, _ := NewFileGovernBoundaryAdapter(filepath.Join(t.TempDir(), "unwired-gov.json"), ws2.Auth)
+	for i := 0; i < 300; i++ {
+		_, _ = unwiredGov.SubmitActionRequest(ctx, alice, queue.CommandActionRequestInput{
+			TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-unw", IdempotencyKey: "k-unw-" + time.Duration(i).String(),
+		})
+	}
+	if len(unwiredGov.blocked) > 256 {
+		t.Fatalf("P3-4 GovernBoundaryAdapter.blocked must remain bounded <= 256, got %d", len(unwiredGov.blocked))
 	}
 }

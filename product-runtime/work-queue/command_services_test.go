@@ -1356,14 +1356,14 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 	if qr, err := queueSvc.QueryWorkQueue(ctx, alice, QueryWorkQueueRequest{SavedViewID: svA.ViewID}); err != nil || len(qr.Result.Rows) != 1 {
 		t.Fatalf("QueryWorkQueue task search: %+v err=%v", qr, err)
 	}
-	if _, err := queueSvc.QueryWorkQueue(ctx, bob, QueryWorkQueueRequest{SavedViewID: svA.ViewID}); !errors.Is(err, ErrCommandUnauthorized) {
-		t.Fatalf("unshared saved view must deny bob, got %v", err)
+	if _, err := queueSvc.QueryWorkQueue(ctx, bob, QueryWorkQueueRequest{SavedViewID: svA.ViewID}); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("unshared saved view must deny bob uniformly with ErrCommandNotFound, got %v", err)
 	}
 	if _, err := queueSvc.QueryWorkQueue(ctx, alice, QueryWorkQueueRequest{SelectedToken: "Incident:missing"}); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatalf("missing selected token must fail, got %v", err)
 	}
-	if _, err := queueSvc.RevokeView(ctx, bob, "sv-a", "hijack"); !errors.Is(err, ErrCommandUnauthorized) {
-		t.Fatalf("non-owner RevokeView must fail, got %v", err)
+	if _, err := queueSvc.RevokeView(ctx, bob, "sv-a", "hijack"); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("non-owner RevokeView must deny uniformly with ErrCommandNotFound, got %v", err)
 	}
 	_, _ = queueSvc.RevokeView(ctx, alice, "sv-a", "done")
 	if _, err := queueSvc.RevokeView(ctx, alice, "sv-a", "twice"); !errors.Is(err, ErrCommandConflict) {
@@ -1387,11 +1387,14 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 		t.Fatalf("mutating cancelled Task must fail, got %v", err)
 	}
 
-	// Verify Escalation wrong-type handoff & persist multi-tenant snapshot cleanly to disk!
-	if _, _, err := escSvc.HandoffToInvestigate(ctx, alice, escTask.EscalationID, "", "T", "O", "wrong type"); !errors.Is(err, ErrCommandInvariant) {
+	// Verify Escalation wrong-type handoff (as recipient bob) & non-recipient rejection (as initiator alice) & persist multi-tenant snapshot cleanly to disk!
+	if _, _, err := escSvc.HandoffToInvestigate(ctx, alice, escTask.EscalationID, "", "T", "O", "non-recipient"); !errors.Is(err, ErrCommandUnauthorized) {
+		t.Fatalf("HandoffToInvestigate by non-recipient must fail ErrCommandUnauthorized, got %v", err)
+	}
+	if _, _, err := escSvc.HandoffToInvestigate(ctx, bob, escTask.EscalationID, "", "T", "O", "wrong type"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("HandoffToInvestigate on functional escalation must fail, got %v", err)
 	}
-	if _, _, err := escSvc.SubmitGovernActionRequest(ctx, alice, escTask.EscalationID, "act", "scope", "wrong type"); !errors.Is(err, ErrCommandInvariant) {
+	if _, _, err := escSvc.SubmitGovernActionRequest(ctx, bob, escTask.EscalationID, "act", "scope", "wrong type"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("SubmitGovernActionRequest on functional escalation must fail, got %v", err)
 	}
 	// Persist a full multi-tenant store to disk and reload (hits all multi-tenant sort comparators in persistLocked!).
@@ -2668,8 +2671,12 @@ func TestCommandConcurrentRaceHardening(t *testing.T) {
 	}
 
 	// 5. Concurrent AddDependency A->B vs B->A -> at most 1 succeeds (zero cycle)!
-	_, _ = tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-race-a", Title: "A", ExpectedResult: "E", SourceKind: "standalone"})
-	_, _ = tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-race-b", Title: "B", ExpectedResult: "E", SourceKind: "standalone"})
+	freshDepRace := &SourceFreshness{
+		Source: "command", SourceVersion: "v1", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Health: "available", PolicyVersion: "v1", AgingAfterSeconds: 3600, StaleAfterSeconds: 7200,
+	}
+	_, _ = tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-race-a", Title: "A", ExpectedResult: "E", SourceKind: "standalone", SourceFreshness: freshDepRace})
+	_, _ = tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-race-b", Title: "B", ExpectedResult: "E", SourceKind: "standalone", SourceFreshness: freshDepRace})
 	depOK := 0
 	wg.Add(2)
 	go func() {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 )
@@ -362,34 +363,54 @@ func authorizeOwnerServiceOp(ctx context.Context, ownerAuth CommandOwnerServiceA
 // CMD-02 Unified Live Authorized Projections for Mutation Responses
 // -------------------------------------------------------------------------
 
+// CommandSourceObjectAuthorizer optionally allows checking per-object Alert/Signal
+// revocations in addition to coarse kind-level permissions (CMD-02 / P1-4).
+type CommandSourceObjectAuthorizer interface {
+	CanReadSourceObject(ctx context.Context, principal, tenant, environment, kind, id string) (bool, error)
+}
+
+func canReadSingleAlertLive(ctx context.Context, auth CommandAccessAuthorizer, caller CommandCallerContext, al CommandAlertRecord, canAlert, canSignal bool) (bool, error) {
+	if al.Kind == "signal" {
+		if !canSignal {
+			return false, nil
+		}
+	} else {
+		if !canAlert {
+			return false, nil
+		}
+	}
+	if srcObjAuth, ok := auth.(CommandSourceObjectAuthorizer); ok {
+		return srcObjAuth.CanReadSourceObject(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, al.Kind, al.AlertID)
+	}
+	return true, nil
+}
+
 func canReadSourceFactorsLive(ctx context.Context, auth CommandAccessAuthorizer, store *FileCommandStore, caller CommandCallerContext, alertIDs []string) (bool, error) {
 	if auth == nil || store == nil {
 		return false, ErrCommandUnauthorized
 	}
-	hasAlert, hasSignal := false, false
+	canAlert, err := liveHasPerm(ctx, auth, caller, PermAlertRead)
+	if err != nil {
+		return false, err
+	}
+	canSignal, err := liveHasPerm(ctx, auth, caller, PermSignalRead)
+	if err != nil {
+		return false, err
+	}
+	hasFound := false
 	for _, aid := range alertIDs {
-		if al, ok := store.GetAlert(caller.TenantRef, caller.EnvironmentRef, aid); ok {
-			if al.Kind == "signal" {
-				hasSignal = true
-			} else {
-				hasAlert = true
-			}
+		al, ok := store.GetAlert(caller.TenantRef, caller.EnvironmentRef, aid)
+		if !ok {
+			continue
+		}
+		hasFound = true
+		allowed, rErr := canReadSingleAlertLive(ctx, auth, caller, al, canAlert, canSignal)
+		if rErr != nil || !allowed {
+			return false, rErr
 		}
 	}
-	if !hasAlert && !hasSignal {
-		hasAlert = true
-	}
-	if hasAlert {
-		ok, err := liveHasPerm(ctx, auth, caller, PermAlertRead)
-		if err != nil || !ok {
-			return false, err
-		}
-	}
-	if hasSignal {
-		ok, err := liveHasPerm(ctx, auth, caller, PermSignalRead)
-		if err != nil || !ok {
-			return false, err
-		}
+	if !hasFound {
+		return canAlert, nil
 	}
 	return true, nil
 }
@@ -451,7 +472,11 @@ func maskIncidentRecordLive(ctx context.Context, auth CommandAccessAuthorizer, s
 			if !ok {
 				continue
 			}
-			if (al.Kind == "alert" && canAlert) || (al.Kind == "signal" && canSignal) {
+			allowed, aErr := canReadSingleAlertLive(ctx, auth, caller, al, canAlert, canSignal)
+			if aErr != nil {
+				return CommandIncidentRecord{}, aErr
+			}
+			if allowed {
 				filtered = append(filtered, aid)
 			}
 		}
@@ -485,6 +510,16 @@ func maskIncidentRecordLive(ctx context.Context, auth CommandAccessAuthorizer, s
 		masked.LinkedResultIDs = nil
 	}
 
+	if masked.DuplicateOfID != "" {
+		okDup, dErr := canReadTargetLive(ctx, auth, caller, Incident, masked.DuplicateOfID)
+		if dErr != nil {
+			return CommandIncidentRecord{}, dErr
+		}
+		if !okDup {
+			masked.DuplicateOfID = ""
+		}
+	}
+
 	if len(rec.LinkedTaskIDs) > 0 {
 		filteredTasks := make([]string, 0, len(rec.LinkedTaskIDs))
 		for _, tid := range rec.LinkedTaskIDs {
@@ -501,9 +536,23 @@ func maskIncidentRecordLive(ctx context.Context, auth CommandAccessAuthorizer, s
 	return masked, nil
 }
 
+func taskSourceAlertIDs(store *FileCommandStore, tenantRef, envRef string, rec CommandTaskRecord) []string {
+	var ids []string
+	if rec.SourceKind == "alert" && rec.SourceID != "" {
+		ids = append(ids, rec.SourceID)
+	}
+	if rec.IncidentID != "" && store != nil {
+		if inc, ok := store.GetIncident(tenantRef, envRef, rec.IncidentID); ok {
+			ids = append(ids, inc.AlertIDs...)
+		}
+	}
+	return ids
+}
+
 func maskTaskRecordLive(ctx context.Context, auth CommandAccessAuthorizer, store *FileCommandStore, caller CommandCallerContext, rec CommandTaskRecord) (CommandTaskRecord, error) {
 	masked := cloneTaskRecord(rec)
-	factors, err := maskAuthorizedFactorsLive(ctx, auth, store, caller, rec.Factors, nil)
+	srcAlertIDs := taskSourceAlertIDs(store, caller.TenantRef, caller.EnvironmentRef, rec)
+	factors, err := maskAuthorizedFactorsLive(ctx, auth, store, caller, rec.Factors, srcAlertIDs)
 	if err != nil {
 		return CommandTaskRecord{}, err
 	}
@@ -540,9 +589,49 @@ func maskTaskRecordLive(ctx context.Context, auth CommandAccessAuthorizer, store
 		}
 		if !ok {
 			masked.IncidentID = ""
-			if masked.SourceKind == "incident" {
+			if masked.SourceKind == "incident" || (masked.SourceKind == "sla" && masked.SourceID == rec.IncidentID) {
 				masked.SourceID = ""
 			}
+		}
+	}
+	if masked.SourceKind == "sla" && masked.SourceID != "" {
+		if _, isInc := store.GetIncident(caller.TenantRef, caller.EnvironmentRef, masked.SourceID); isInc {
+			ok, iErr := canReadTargetLive(ctx, auth, caller, Incident, masked.SourceID)
+			if iErr != nil {
+				return CommandTaskRecord{}, iErr
+			}
+			if !ok {
+				masked.SourceID = ""
+			}
+		} else if _, isTsk := store.GetTask(caller.TenantRef, caller.EnvironmentRef, masked.SourceID); isTsk {
+			ok, tErr := canReadTargetLive(ctx, auth, caller, Task, masked.SourceID)
+			if tErr != nil {
+				return CommandTaskRecord{}, tErr
+			}
+			if !ok {
+				masked.SourceID = ""
+			}
+		}
+	}
+	if masked.SourceKind == "improvement" && masked.SourceID != "" {
+		if _, isInc := store.GetIncident(caller.TenantRef, caller.EnvironmentRef, masked.SourceID); isInc {
+			ok, iErr := canReadTargetLive(ctx, auth, caller, Incident, masked.SourceID)
+			if iErr != nil {
+				return CommandTaskRecord{}, iErr
+			}
+			if !ok {
+				masked.SourceID = ""
+			}
+		} else if _, isTsk := store.GetTask(caller.TenantRef, caller.EnvironmentRef, masked.SourceID); isTsk {
+			ok, tErr := canReadTargetLive(ctx, auth, caller, Task, masked.SourceID)
+			if tErr != nil {
+				return CommandTaskRecord{}, tErr
+			}
+			if !ok {
+				masked.SourceID = ""
+			}
+		} else if !canResult {
+			masked.SourceID = ""
 		}
 	}
 	if masked.SourceKind == "alert" && masked.SourceID != "" {
@@ -550,11 +639,15 @@ func maskTaskRecordLive(ctx context.Context, auth CommandAccessAuthorizer, store
 		if !ok {
 			masked.SourceID = ""
 		} else {
-			perm := PermAlertRead
-			if al.Kind == "signal" {
-				perm = PermSignalRead
+			canAlert, aErr := liveHasPerm(ctx, auth, caller, PermAlertRead)
+			if aErr != nil {
+				return CommandTaskRecord{}, aErr
 			}
-			allowed, pErr := liveHasPerm(ctx, auth, caller, perm)
+			canSignal, sErr := liveHasPerm(ctx, auth, caller, PermSignalRead)
+			if sErr != nil {
+				return CommandTaskRecord{}, sErr
+			}
+			allowed, pErr := canReadSingleAlertLive(ctx, auth, caller, al, canAlert, canSignal)
 			if pErr != nil {
 				return CommandTaskRecord{}, pErr
 			}
@@ -562,6 +655,19 @@ func maskTaskRecordLive(ctx context.Context, auth CommandAccessAuthorizer, store
 				masked.SourceID = ""
 			}
 		}
+	}
+	if len(rec.DependsOnTaskIDs) > 0 {
+		filteredDeps := make([]string, 0, len(rec.DependsOnTaskIDs))
+		for _, depID := range rec.DependsOnTaskIDs {
+			ok, dErr := canReadTargetLive(ctx, auth, caller, Task, depID)
+			if dErr != nil {
+				return CommandTaskRecord{}, dErr
+			}
+			if ok {
+				filteredDeps = append(filteredDeps, depID)
+			}
+		}
+		masked.DependsOnTaskIDs = filteredDeps
 	}
 	return masked, nil
 }
@@ -939,13 +1045,19 @@ func evaluateSLADeterministicV2(pol SLAPolicyRecord, startedAt time.Time, closed
 	}
 	var pausedWork int64
 	var activePause *SLAPauseInterval
-	for i := range pauses {
-		p := pauses[i]
+	sortedPauses := append([]SLAPauseInterval(nil), pauses...)
+	sort.Slice(sortedPauses, func(i, j int) bool {
+		return sortedPauses[i].PausedAt.Before(sortedPauses[j].PausedAt)
+	})
+	var pauseHighWater time.Time
+	for i := range sortedPauses {
+		p := sortedPauses[i]
 		pStart := p.PausedAt.UTC()
 		var pEnd time.Time
 		if p.ResumedAt == nil {
 			if !isClosed {
-				activePause = &p
+				pCopy := p
+				activePause = &pCopy
 			}
 			pEnd = effectiveNow
 		} else {
@@ -953,6 +1065,9 @@ func evaluateSLADeterministicV2(pol SLAPolicyRecord, startedAt time.Time, closed
 		}
 		if pStart.Before(startedAt.UTC()) {
 			pStart = startedAt.UTC()
+		}
+		if !pauseHighWater.IsZero() && pStart.Before(pauseHighWater) {
+			pStart = pauseHighWater
 		}
 		if pEnd.After(effectiveNow) {
 			pEnd = effectiveNow
@@ -972,6 +1087,7 @@ func evaluateSLADeterministicV2(pol SLAPolicyRecord, startedAt time.Time, closed
 					CalendarSource: pol.CalendarSource, ObservedAt: obs,
 				}
 			}
+			pauseHighWater = pEnd
 		}
 	}
 	elapsedEffective := totalWork - pausedWork

@@ -105,6 +105,21 @@ func (o *CanonicalCommandOwner) CanReadObject(ctx context.Context, principal, te
 	return o.auth.CanReadObject(ctx, principal, tenant, environment, kind, id)
 }
 
+// CanReadSourceObject implements CommandSourceObjectAuthorizer, honoring per-object Alert/Signal revocations (CMD-02 / P1-4).
+func (o *CanonicalCommandOwner) CanReadSourceObject(ctx context.Context, principal, tenant, environment, kind, id string) (bool, error) {
+	if o == nil || o.auth == nil || ctx == nil || ctx.Err() != nil {
+		return false, ErrOwner
+	}
+	if o.isRevoked(tenant, environment, kind, id) {
+		return false, nil
+	}
+	perm := PermAlertRead
+	if kind == "signal" {
+		perm = PermSignalRead
+	}
+	return o.auth.HasPermission(ctx, principal, tenant, environment, perm)
+}
+
 func (o *CanonicalCommandOwner) List(ctx context.Context, tenant, environment string) ([]Item, error) {
 	if o == nil || o.store == nil || ctx == nil || ctx.Err() != nil {
 		return nil, ErrOwner
@@ -172,30 +187,23 @@ func (o *CanonicalCommandOwner) CanRead(ctx context.Context, principal, tenant, 
 	return o.auth.CanReadObject(ctx, principal, tenant, environment, kind, id)
 }
 
-// canReadSourceFactors resolves the independent Alert/Signal read permission(s) required
-// to disclose source-derived Severity/Confidence for the given Incident source IDs.
+// canReadSourceFactors resolves the independent Alert/Signal read permission(s) and per-object
+// revocations required to disclose source-derived Severity/Confidence (CMD-02 / P1-4).
 func (o *CanonicalCommandOwner) canReadSourceFactors(ctx context.Context, principal, tenant, environment string, alertIDs []string) (bool, error) {
-	hasAlert, hasSignal := false, false
+	hasFound := false
 	for _, aid := range alertIDs {
-		if al, ok := o.store.GetAlert(tenant, environment, aid); ok {
-			if al.Kind == "signal" {
-				hasSignal = true
-			} else {
-				hasAlert = true
-			}
+		al, ok := o.store.GetAlert(tenant, environment, aid)
+		if !ok {
+			continue
 		}
-	}
-	if !hasAlert && !hasSignal {
-		hasAlert = true
-	}
-	if hasAlert {
-		ok, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermAlertRead)
-		if err != nil || !ok {
+		hasFound = true
+		allowed, err := o.CanReadSourceObject(ctx, principal, tenant, environment, al.Kind, al.AlertID)
+		if err != nil || !allowed {
 			return false, err
 		}
 	}
-	if hasSignal {
-		ok, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermSignalRead)
+	if !hasFound {
+		ok, err := o.auth.HasPermission(ctx, principal, tenant, environment, PermAlertRead)
 		if err != nil || !ok {
 			return false, err
 		}
@@ -241,6 +249,7 @@ func (o *CanonicalCommandOwner) ReadAuthorizedFactors(ctx context.Context, princ
 		createdAt = tsk.CreatedAt
 		closedAt = taskSLAClosureTime(tsk)
 		pauses = tsk.SLAPauses
+		alertIDs = taskSourceAlertIDs(o.store, tenant, environment, tsk)
 	}
 	out := AuthorizedFactors{
 		Priority: cloneDimension(raw.Priority),
@@ -710,11 +719,8 @@ func (s *CommandQueueService) RevokeView(ctx context.Context, caller CommandCall
 	}
 	defer unlock()
 	orig, ok := s.store.savedViews[k]
-	if !ok {
+	if !ok || orig.OwnerRef != caller.ActorRef {
 		return CommandSavedViewRecord{}, ErrCommandNotFound
-	}
-	if orig.OwnerRef != caller.ActorRef {
-		return CommandSavedViewRecord{}, ErrCommandUnauthorized
 	}
 	if orig.Revoked {
 		return CommandSavedViewRecord{}, ErrCommandConflict
@@ -816,12 +822,8 @@ func (s *CommandQueueService) QueryWorkQueue(ctx context.Context, caller Command
 			return WorkQueueQueryResponse{}, ErrCommandUnauthorized
 		}
 		sv, ok := s.store.GetSavedView(caller.TenantRef, caller.EnvironmentRef, req.SavedViewID)
-		if !ok || sv.Revoked {
+		if !ok || sv.Revoked || (sv.OwnerRef != caller.ActorRef && !cmdHasScope(sv.SharedWith, caller.ActorRef)) {
 			return WorkQueueQueryResponse{}, ErrCommandNotFound
-		}
-		canUse := sv.OwnerRef == caller.ActorRef || cmdHasScope(sv.SharedWith, caller.ActorRef)
-		if !canUse {
-			return WorkQueueQueryResponse{}, ErrCommandUnauthorized
 		}
 		if view == "" {
 			view = sv.BaseView
@@ -1101,7 +1103,7 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 		TargetID:       id,
 		ActorRef:       caller.ActorRef,
 		CorrelationID:  caller.CorrelationID,
-		PayloadDigest:  computeCanonicalDigest("freshness-refresh", string(kind), id, proj.Source, ack.AckID),
+		PayloadDigest:  computeCanonicalDigest("freshness-refresh", caller.ActorRef, string(kind), id, proj.Source, ack.AckID),
 		State:          obState,
 		CreatedAt:      now,
 		UpdatedAt:      now,
@@ -1114,6 +1116,10 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 		valTaskID = newCommandID("tsk")
 		ack.ValidationTask = valTaskID
 		tk := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, valTaskID}
+		taskSourceKind := "incident"
+		if kind == Task {
+			taskSourceKind = "improvement"
+		}
 		tRec := CommandTaskRecord{
 			TaskID:         valTaskID,
 			TenantRef:      caller.TenantRef,
@@ -1121,7 +1127,7 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 			DeploymentMode: caller.DeploymentMode,
 			Title:          "Validate stale source for " + id,
 			ExpectedResult: "Confirm fresh source snapshot before unsafe coordination mutations",
-			SourceKind:     strings.ToLower(string(kind)),
+			SourceKind:     taskSourceKind,
 			SourceID:       id,
 			OwnerRef:       caller.ActorRef,
 			State:          TaskOpen,
@@ -1146,12 +1152,19 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 		}
 		s.store.tasks[tk] = cloneTaskRecord(tRec)
 		createdTaskKey = &tk
+		createdRelID = newCommandID("rel")
 		if kind == Incident {
-			createdRelID = newCommandID("rel")
 			s.store.relations[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, createdRelID}] = CommandRelationRecord{
 				RelationID: createdRelID, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 				RelationType: "incident-task", FromKind: string(Incident), FromID: id,
 				ToKind: string(Task), ToID: valTaskID, ToOwner: "Command", Status: "active",
+				CreatedBy: caller.ActorRef, CreatedAt: now,
+			}
+		} else {
+			s.store.relations[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, createdRelID}] = CommandRelationRecord{
+				RelationID: createdRelID, TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+				RelationType: "task-source-improvement", FromKind: string(Task), FromID: valTaskID,
+				ToKind: string(Task), ToID: id, ToOwner: "Command", Status: "active",
 				CreatedBy: caller.ActorRef, CreatedAt: now,
 			}
 		}
@@ -1200,6 +1213,9 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 			if createdTaskKey != nil {
 				delete(s.store.tasks, *createdTaskKey)
 			}
+			if createdRelID != "" {
+				delete(s.store.relations, cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, createdRelID})
+			}
 			unlock()
 			return AcknowledgeStalenessResult{}, err
 		}
@@ -1218,33 +1234,39 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 			CorrelationID: caller.CorrelationID,
 		})
 		unlock2, lErr := s.store.lockAndReload(ctx)
-		if lErr == nil {
-			curOB := s.store.outbox[obKey]
-			curOB.Attempts++
-			curOB.UpdatedAt = s.now()
-			if rErr == nil && recpt.AuthoritativeOwnerConfirmed && recpt.Status == "transmitted" && cmdValidStrictID(recpt.ReceiptID) {
-				refreshTransmitted = true
-				refreshStatus = "transmitted"
-				refreshReceiptID = recpt.ReceiptID
-				curOB.State = "reconciled"
-				curOB.ExternalRef = recpt.ReceiptID
-				curOB.LastError = ""
-			} else {
-				refreshStatus = "unavailable"
-				if recpt.Status == "blocked-no-canonical-owner" {
-					refreshStatus = "blocked-no-canonical-owner"
-				}
-				curOB.State = refreshStatus
-				if rErr != nil {
-					curOB.LastError = rErr.Error()
-				} else {
-					curOB.LastError = "unconfirmed refresh receipt"
-				}
-			}
-			s.store.outbox[obKey] = curOB
-			_ = s.store.persistLocked()
-			unlock2()
+		if lErr != nil {
+			return AcknowledgeStalenessResult{}, lErr
 		}
+		prevOB := s.store.outbox[obKey]
+		curOB := prevOB
+		curOB.Attempts++
+		curOB.UpdatedAt = s.now()
+		if rErr == nil && recpt.AuthoritativeOwnerConfirmed && recpt.Status == "transmitted" && cmdValidStrictID(recpt.ReceiptID) {
+			refreshTransmitted = true
+			refreshStatus = "transmitted"
+			refreshReceiptID = recpt.ReceiptID
+			curOB.State = "reconciled"
+			curOB.ExternalRef = recpt.ReceiptID
+			curOB.LastError = ""
+		} else {
+			refreshStatus = "unavailable"
+			if recpt.Status == "blocked-no-canonical-owner" {
+				refreshStatus = "blocked-no-canonical-owner"
+			}
+			curOB.State = refreshStatus
+			if rErr != nil {
+				curOB.LastError = rErr.Error()
+			} else {
+				curOB.LastError = "unconfirmed refresh receipt"
+			}
+		}
+		s.store.outbox[obKey] = curOB
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.outbox[obKey] = prevOB
+			unlock2()
+			return AcknowledgeStalenessResult{}, pErr
+		}
+		unlock2()
 	}
 	return AcknowledgeStalenessResult{
 		Ack:                   ack,
@@ -1407,7 +1429,16 @@ func (s *AssignmentService) Assign(ctx context.Context, caller CommandCallerCont
 	err := s.mutateTargetWithOptions(ctx, caller, req.Kind, req.TargetID, req.ExpectedRevision, true, true, "assignment.assign", "CAP-CMD-102", req.Rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if req.ProposalID != "" {
-				if err := validatePendingProposalMatch(inc.Proposals, req.ProposalID, req.NewOwner, req.NewTeam, string(inc.State), now); err != nil {
+				if err := validatePendingProposalMatch(inc.Proposals, req.ProposalID, req.NewOwner, req.NewTeam, inc.Revision, string(inc.State), now); err != nil {
+					return err
+				}
+			}
+			effectiveTeam := req.NewTeam
+			if effectiveTeam == "" {
+				effectiveTeam = inc.TeamRef
+			}
+			if effectiveTeam != "" && req.NewTeam == "" {
+				if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, req.NewOwner, effectiveTeam, false); err != nil {
 					return err
 				}
 			}
@@ -1431,7 +1462,16 @@ func (s *AssignmentService) Assign(ctx context.Context, caller CommandCallerCont
 		},
 		func(tsk *CommandTaskRecord, now time.Time) error {
 			if req.ProposalID != "" {
-				if err := validatePendingProposalMatch(tsk.Proposals, req.ProposalID, req.NewOwner, req.NewTeam, string(tsk.State), now); err != nil {
+				if err := validatePendingProposalMatch(tsk.Proposals, req.ProposalID, req.NewOwner, req.NewTeam, tsk.Revision, string(tsk.State), now); err != nil {
+					return err
+				}
+			}
+			effectiveTeam := req.NewTeam
+			if effectiveTeam == "" {
+				effectiveTeam = tsk.TeamRef
+			}
+			if effectiveTeam != "" && req.NewTeam == "" {
+				if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, req.NewOwner, effectiveTeam, false); err != nil {
 					return err
 				}
 			}
@@ -1478,13 +1518,15 @@ func (s *AssignmentService) AcceptAssignment(ctx context.Context, caller Command
 					return err
 				}
 				if prop.ProposedTeam != "" {
-					if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, prop.ProposedTeam, false); err != nil {
-						return err
-					}
 					team = prop.ProposedTeam
 				}
 			} else if inc.OwnerRef != "" && inc.OwnerRef != caller.ActorRef {
 				return ErrCommandUnauthorized
+			}
+			if team != "" {
+				if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, team, false); err != nil {
+					return err
+				}
 			}
 			inc.OwnerRef = caller.ActorRef
 			inc.TeamRef = team
@@ -1509,13 +1551,15 @@ func (s *AssignmentService) AcceptAssignment(ctx context.Context, caller Command
 					return err
 				}
 				if prop.ProposedTeam != "" {
-					if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, prop.ProposedTeam, false); err != nil {
-						return err
-					}
 					team = prop.ProposedTeam
 				}
 			} else if tsk.OwnerRef != "" && tsk.OwnerRef != caller.ActorRef {
 				return ErrCommandUnauthorized
+			}
+			if team != "" {
+				if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, team, false); err != nil {
+					return err
+				}
 			}
 			tsk.OwnerRef = caller.ActorRef
 			tsk.TeamRef = team
@@ -1545,7 +1589,7 @@ func (s *AssignmentService) DeclineAssignmentProposal(ctx context.Context, calle
 	return s.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, true, "assignment.decline", "CAP-CMD-102", rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if _, err := findValidPendingProposalFor(inc.Proposals, proposalID, caller.ActorRef, inc.Revision, string(inc.State), now); err != nil {
-				return ErrCommandNotFound
+				return err
 			}
 			markProposalStatus(inc.Proposals, proposalID, "declined")
 			if inc.OwnerRef == "" {
@@ -1555,7 +1599,7 @@ func (s *AssignmentService) DeclineAssignmentProposal(ctx context.Context, calle
 		},
 		func(tsk *CommandTaskRecord, now time.Time) error {
 			if _, err := findValidPendingProposalFor(tsk.Proposals, proposalID, caller.ActorRef, tsk.Revision, string(tsk.State), now); err != nil {
-				return ErrCommandNotFound
+				return err
 			}
 			markProposalStatus(tsk.Proposals, proposalID, "declined")
 			if tsk.OwnerRef == "" {
@@ -1659,7 +1703,7 @@ func findValidPendingProposalFor(props []AssignmentProposal, proposalID, actor s
 	return AssignmentProposal{}, ErrCommandNotFound
 }
 
-func validatePendingProposalMatch(props []AssignmentProposal, proposalID, expectedOwner, expectedTeam, currentState string, now time.Time) error {
+func validatePendingProposalMatch(props []AssignmentProposal, proposalID, expectedOwner, expectedTeam string, currentRev uint64, currentState string, now time.Time) error {
 	for _, p := range props {
 		if p.ProposalID == proposalID {
 			if p.Status != "pending" || p.ProposedOwner != expectedOwner {
@@ -1675,6 +1719,9 @@ func validatePendingProposalMatch(props []AssignmentProposal, proposalID, expect
 				return ErrCommandConflict
 			}
 			if p.TargetState != "" && p.TargetState != currentState {
+				return ErrCommandConflict
+			}
+			if p.TargetRevision != 0 && p.TargetRevision != currentRev {
 				return ErrCommandConflict
 			}
 			return nil
@@ -1728,8 +1775,10 @@ func (s *AssignmentService) mutateTargetWithOptions(
 				return fErr
 			}
 		}
+		prevRels := snapshotRelationsLocked(s.store)
 		upd := cloneIncidentRecord(orig)
 		if err := onIncident(&upd, now); err != nil {
+			restoreRelationsLocked(s.store, prevRels)
 			return err
 		}
 		upd.Revision++
@@ -1742,6 +1791,7 @@ func (s *AssignmentService) mutateTargetWithOptions(
 		s.store.incidents[k] = cloneIncidentRecord(upd)
 		if err := s.store.persistLocked(); err != nil {
 			s.store.incidents[k] = orig
+			restoreRelationsLocked(s.store, prevRels)
 			return err
 		}
 		return nil
@@ -1761,8 +1811,10 @@ func (s *AssignmentService) mutateTargetWithOptions(
 			return fErr
 		}
 	}
+	prevRels := snapshotRelationsLocked(s.store)
 	upd := cloneTaskRecord(orig)
 	if err := onTask(&upd, now); err != nil {
+		restoreRelationsLocked(s.store, prevRels)
 		return err
 	}
 	upd.Revision++
@@ -1775,6 +1827,7 @@ func (s *AssignmentService) mutateTargetWithOptions(
 	s.store.tasks[k] = cloneTaskRecord(upd)
 	if err := s.store.persistLocked(); err != nil {
 		s.store.tasks[k] = orig
+		restoreRelationsLocked(s.store, prevRels)
 		return err
 	}
 	return nil
@@ -2064,6 +2117,14 @@ func (s *PriorityService) UpdateCommandFactorsWithRevision(ctx context.Context, 
 			if req.Priority != "" {
 				tsk.Priority = req.Priority
 			}
+			if tsk.SourceKind == "alert" && tsk.SourceID != "" {
+				alertIDs = append(alertIDs, tsk.SourceID)
+			}
+			if tsk.IncidentID != "" {
+				if inc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, tsk.IncidentID}]; ok {
+					alertIDs = append(alertIDs, inc.AlertIDs...)
+				}
+			}
 			newRev = tsk.Revision + 1
 			return nil
 		},
@@ -2259,54 +2320,62 @@ func (s *PriorityService) ContestSourceFactor(ctx context.Context, caller Comman
 			RequestedBy: caller.ActorRef, CorrelationID: caller.CorrelationID,
 		})
 		unlock2, lErr := s.store.lockAndReload(ctx)
-		if lErr == nil {
-			curOB := s.store.outbox[obKey]
-			curOB.Attempts++
-			curOB.UpdatedAt = s.now()
-			curInc := cloneIncidentRecord(s.store.incidents[k])
-			if recpt.SourceMutated {
-				curOB.State = "conflict"
-				curOB.LastError = "source factor contest illegally claimed source mutation"
-				s.store.outbox[obKey] = curOB
-				_ = s.store.persistLocked()
-				unlock2()
-				return SourceFactorContest{}, ErrCommandInvariant
-			}
-			if cErr == nil && recpt.AuthoritativeOwnerConfirmed && recpt.Status == "transmitted" && cmdValidStrictID(recpt.ReceiptID) {
-				ts := recpt.TransmittedAt
-				if ts.IsZero() {
-					ts = s.now()
-				}
-				out.DeliveryStatus = "transmitted"
-				out.OwnerReceiptID = recpt.ReceiptID
-				out.TransmittedAt = &ts
-				curOB.State = "reconciled"
-				curOB.ExternalRef = recpt.ReceiptID
-				curOB.LastError = ""
-			} else {
-				status := "unavailable"
-				if recpt.Status == "blocked-no-canonical-owner" {
-					status = "blocked-no-canonical-owner"
-				}
-				out.DeliveryStatus = status
-				curOB.State = status
-				if cErr != nil {
-					curOB.LastError = cErr.Error()
-				} else {
-					curOB.LastError = "unconfirmed source contest receipt"
-				}
-			}
-			for i := range curInc.SourceContests {
-				if curInc.SourceContests[i].ContestID == contestID {
-					curInc.SourceContests[i] = out
-					break
-				}
-			}
-			s.store.incidents[k] = curInc
+		if lErr != nil {
+			return SourceFactorContest{}, lErr
+		}
+		prevOB := s.store.outbox[obKey]
+		prevInc := s.store.incidents[k]
+		curOB := prevOB
+		curOB.Attempts++
+		curOB.UpdatedAt = s.now()
+		curInc := cloneIncidentRecord(prevInc)
+		if recpt.SourceMutated {
+			curOB.State = "conflict"
+			curOB.LastError = "source factor contest illegally claimed source mutation"
 			s.store.outbox[obKey] = curOB
 			_ = s.store.persistLocked()
 			unlock2()
+			return SourceFactorContest{}, ErrCommandInvariant
 		}
+		if cErr == nil && recpt.AuthoritativeOwnerConfirmed && recpt.Status == "transmitted" && cmdValidStrictID(recpt.ReceiptID) {
+			ts := recpt.TransmittedAt
+			if ts.IsZero() {
+				ts = s.now()
+			}
+			out.DeliveryStatus = "transmitted"
+			out.OwnerReceiptID = recpt.ReceiptID
+			out.TransmittedAt = &ts
+			curOB.State = "reconciled"
+			curOB.ExternalRef = recpt.ReceiptID
+			curOB.LastError = ""
+		} else {
+			status := "unavailable"
+			if recpt.Status == "blocked-no-canonical-owner" {
+				status = "blocked-no-canonical-owner"
+			}
+			out.DeliveryStatus = status
+			curOB.State = status
+			if cErr != nil {
+				curOB.LastError = cErr.Error()
+			} else {
+				curOB.LastError = "unconfirmed source contest receipt"
+			}
+		}
+		for i := range curInc.SourceContests {
+			if curInc.SourceContests[i].ContestID == contestID {
+				curInc.SourceContests[i] = out
+				break
+			}
+		}
+		s.store.incidents[k] = curInc
+		s.store.outbox[obKey] = curOB
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.incidents[k] = prevInc
+			s.store.outbox[obKey] = prevOB
+			unlock2()
+			return SourceFactorContest{}, pErr
+		}
+		unlock2()
 	}
 	return out, nil
 }
@@ -2570,6 +2639,10 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 		parentImpact = cloneDimension(tsk.Factors.Impact)
 		targetSF = cloneSourceFreshness(tsk.SourceFreshness)
 	}
+	if _, fErr := checkFreshnessForMutation(targetSF, now); fErr != nil {
+		unlock()
+		return SLABreachFollowUpResult{}, fErr
+	}
 	pol, ok := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, policyID, policyVersion)
 	if !ok {
 		unlock()
@@ -2638,7 +2711,7 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 	slaRel := CommandRelationRecord{
 		RelationID: newCommandID("rel"), TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 		RelationType: "task-source-sla", FromKind: string(Task), FromID: taskID, FromVersion: "1",
-		ToKind: string(kind), ToID: targetID, ToOwner: "Settings", ToVersion: pol.Version,
+		ToKind: string(kind), ToID: targetID, ToOwner: "Command", ToVersion: pol.Version,
 		Status: "active", CreatedBy: caller.ActorRef, CreatedAt: now,
 	}
 	slaRelKey := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, slaRel.RelationID}
@@ -2734,7 +2807,11 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 
 	// Dispatch notification honestly outside lock if NotificationDeliveryPort is wired (CMD-09).
 	if s.notifPort != nil {
-		escRec = dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, recipientRef, notifMsg)
+		dispatched, dErr := dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, recipientRef, notifMsg)
+		if dErr != nil {
+			return SLABreachFollowUpResult{}, dErr
+		}
+		escRec = dispatched
 	}
 	maskedTask, mErr := maskTaskRecordLive(ctx, s.auth, s.store, caller, taskRec)
 	if mErr != nil {
@@ -2744,6 +2821,18 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 }
 
 func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, timezone, reason string) (*AuthorizedSLA, error) {
+	return s.pauseSLAInternal(ctx, caller, kind, targetID, 0, false, timezone, reason)
+}
+
+// PauseSLAWithRevision enforces optimistic concurrency via ExpectedRevision > 0 (CMD-07 / CMD-08 / P2-2).
+func (s *SLAService) PauseSLAWithRevision(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, timezone, reason string) (*AuthorizedSLA, error) {
+	if expectedRev == 0 {
+		return nil, ErrCommandInvalidInput
+	}
+	return s.pauseSLAInternal(ctx, caller, kind, targetID, expectedRev, true, timezone, reason)
+}
+
+func (s *SLAService) pauseSLAInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, requireRev bool, timezone, reason string) (*AuthorizedSLA, error) {
 	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
 		return nil, ErrCommandInvalidInput
 	}
@@ -2760,14 +2849,28 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 	}
 	var evaluated *AuthorizedSLA
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, 0, false, true, "sla.pause", "CAP-CMD-105", reason,
+	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, requireRev, true, "sla.pause", "CAP-CMD-105", reason,
 		func(inc *CommandIncidentRecord, now time.Time) error {
+			if inc.State == IncidentClosed || inc.State == IncidentResolved {
+				return fmt.Errorf("%w: cannot pause SLA on resolved or closed incident", ErrCommandInvariant)
+			}
 			pol, ok := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, inc.SLAPolicyID, inc.SLAPolicyVersion)
 			if !ok || !pol.Applicable || !pol.PauseAllowed {
 				return fmt.Errorf("%w: SLA policy does not allow pause", ErrCommandInvariant)
 			}
 			if len(inc.SLAPauses) > 0 && inc.SLAPauses[len(inc.SLAPauses)-1].ResumedAt == nil {
 				return ErrCommandConflict
+			}
+			currentSLA := evaluateSLADeterministicV2(pol, inc.CreatedAt, incidentSLAClosureTime(*inc), inc.SLAPauses, now)
+			if currentSLA == nil || currentSLA.State == "breached" || currentSLA.State == "not-applicable" || currentSLA.State == "unknown" {
+				st := "nil"
+				if currentSLA != nil {
+					st = currentSLA.State
+				}
+				return fmt.Errorf("%w: cannot pause SLA in state %s", ErrCommandInvariant, st)
+			}
+			if n := len(inc.SLAPauses); n > 0 && inc.SLAPauses[n-1].ResumedAt != nil && now.Before(*inc.SLAPauses[n-1].ResumedAt) {
+				return ErrCommandInvariant
 			}
 			inc.SLAPauses = append(inc.SLAPauses, SLAPauseInterval{
 				PausedAt: now, ActorRef: caller.ActorRef, Reason: strings.TrimSpace(reason), Timezone: timezone,
@@ -2776,12 +2879,26 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 			return nil
 		},
 		func(tsk *CommandTaskRecord, now time.Time) error {
+			if tsk.State.IsTerminal() {
+				return fmt.Errorf("%w: cannot pause SLA on terminal task", ErrCommandInvariant)
+			}
 			pol, ok := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, tsk.SLAPolicyID, tsk.SLAPolicyVersion)
 			if !ok || !pol.Applicable || !pol.PauseAllowed {
 				return fmt.Errorf("%w: SLA policy does not allow pause", ErrCommandInvariant)
 			}
 			if len(tsk.SLAPauses) > 0 && tsk.SLAPauses[len(tsk.SLAPauses)-1].ResumedAt == nil {
 				return ErrCommandConflict
+			}
+			currentSLA := evaluateSLADeterministicV2(pol, tsk.CreatedAt, taskSLAClosureTime(*tsk), tsk.SLAPauses, now)
+			if currentSLA == nil || currentSLA.State == "breached" || currentSLA.State == "not-applicable" || currentSLA.State == "unknown" {
+				st := "nil"
+				if currentSLA != nil {
+					st = currentSLA.State
+				}
+				return fmt.Errorf("%w: cannot pause SLA in state %s", ErrCommandInvariant, st)
+			}
+			if n := len(tsk.SLAPauses); n > 0 && tsk.SLAPauses[n-1].ResumedAt != nil && now.Before(*tsk.SLAPauses[n-1].ResumedAt) {
+				return ErrCommandInvariant
 			}
 			tsk.SLAPauses = append(tsk.SLAPauses, SLAPauseInterval{
 				PausedAt: now, ActorRef: caller.ActorRef, Reason: strings.TrimSpace(reason), Timezone: timezone,
@@ -2794,6 +2911,18 @@ func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, 
 }
 
 func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, reason string) (*AuthorizedSLA, error) {
+	return s.resumeSLAInternal(ctx, caller, kind, targetID, 0, false, reason)
+}
+
+// ResumeSLAWithRevision enforces optimistic concurrency via ExpectedRevision > 0 (CMD-07 / CMD-08 / P2-2).
+func (s *SLAService) ResumeSLAWithRevision(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, reason string) (*AuthorizedSLA, error) {
+	if expectedRev == 0 {
+		return nil, ErrCommandInvalidInput
+	}
+	return s.resumeSLAInternal(ctx, caller, kind, targetID, expectedRev, true, reason)
+}
+
+func (s *SLAService) resumeSLAInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, requireRev bool, reason string) (*AuthorizedSLA, error) {
 	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
 		return nil, ErrCommandInvalidInput
 	}
@@ -2807,8 +2936,11 @@ func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext,
 	}
 	var evaluated *AuthorizedSLA
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, 0, false, true, "sla.resume", "CAP-CMD-105", reason,
+	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, requireRev, true, "sla.resume", "CAP-CMD-105", reason,
 		func(inc *CommandIncidentRecord, now time.Time) error {
+			if inc.State == IncidentClosed || inc.State == IncidentResolved {
+				return fmt.Errorf("%w: cannot resume SLA on resolved or closed incident", ErrCommandInvariant)
+			}
 			pol, ok := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, inc.SLAPolicyID, inc.SLAPolicyVersion)
 			if !ok {
 				return ErrCommandNotFound
@@ -2817,12 +2949,18 @@ func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext,
 			if n == 0 || inc.SLAPauses[n-1].ResumedAt != nil {
 				return ErrCommandConflict
 			}
+			if now.Before(inc.SLAPauses[n-1].PausedAt) {
+				return ErrCommandInvariant
+			}
 			t := now
 			inc.SLAPauses[n-1].ResumedAt = &t
 			evaluated = evaluateSLADeterministicV2(pol, inc.CreatedAt, incidentSLAClosureTime(*inc), inc.SLAPauses, now)
 			return nil
 		},
 		func(tsk *CommandTaskRecord, now time.Time) error {
+			if tsk.State.IsTerminal() {
+				return fmt.Errorf("%w: cannot resume SLA on terminal task", ErrCommandInvariant)
+			}
 			pol, ok := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, tsk.SLAPolicyID, tsk.SLAPolicyVersion)
 			if !ok {
 				return ErrCommandNotFound
@@ -2830,6 +2968,9 @@ func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext,
 			n := len(tsk.SLAPauses)
 			if n == 0 || tsk.SLAPauses[n-1].ResumedAt != nil {
 				return ErrCommandConflict
+			}
+			if now.Before(tsk.SLAPauses[n-1].PausedAt) {
+				return ErrCommandInvariant
 			}
 			t := now
 			tsk.SLAPauses[n-1].ResumedAt = &t

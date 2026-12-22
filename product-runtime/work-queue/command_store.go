@@ -714,6 +714,7 @@ type FileCommandStore struct {
 	outboxFlight       map[cmdScopedKey]bool
 	path               string
 	maxWriteBytes      int
+	beforePersist      func() error
 	incidents          map[cmdScopedKey]CommandIncidentRecord
 	alerts             map[cmdScopedKey]CommandAlertRecord
 	tasks              map[cmdScopedKey]CommandTaskRecord
@@ -838,6 +839,15 @@ func validateCommandSLAPauses(pauses []SLAPauseInterval) error {
 			}
 		} else if i != len(pauses)-1 {
 			return fmt.Errorf("%w: unclosed non-final sla pause", ErrCommandStoreInvalid)
+		}
+		if i > 0 {
+			prev := pauses[i-1]
+			if p.PausedAt.Before(prev.PausedAt) {
+				return fmt.Errorf("%w: sla pauses out of chronological order", ErrCommandStoreInvalid)
+			}
+			if prev.ResumedAt != nil && p.PausedAt.Before(*prev.ResumedAt) {
+				return fmt.Errorf("%w: overlapping sla pause intervals", ErrCommandStoreInvalid)
+			}
 		}
 	}
 	return nil
@@ -994,7 +1004,8 @@ func validateCommandSnapshotGraph(snap commandStoreSnapshot) (validatedCommandSn
 	for _, tsk := range snap.Tasks {
 		k := cmdScopedKey{tsk.TenantRef, tsk.EnvironmentRef, tsk.TaskID}
 		if !cmdValidStrictID(tsk.TenantRef) || !cmdValidStrictID(tsk.EnvironmentRef) || !cmdValidStrictID(tsk.TaskID) ||
-			!tsk.State.IsValid() || !tsk.DeploymentMode.IsValid() || !cmdValidFreeText(tsk.ExpectedResult, 1000) || tsk.Revision == 0 || tsk.SourceMutated {
+			!tsk.State.IsValid() || !tsk.DeploymentMode.IsValid() || !cmdValidFreeText(tsk.ExpectedResult, 1000) ||
+			(tsk.SourceKind != "" && !validTaskSourceKind(tsk.SourceKind)) || tsk.Revision == 0 || tsk.SourceMutated {
 			return out, fmt.Errorf("%w: invalid task record", ErrCommandStoreInvalid)
 		}
 		if (tsk.OwnerRef != "" && !cmdValidStrictID(tsk.OwnerRef)) || (tsk.TeamRef != "" && !cmdValidStrictID(tsk.TeamRef)) {
@@ -1081,8 +1092,12 @@ func validateCommandSnapshotGraph(snap commandStoreSnapshot) (validatedCommandSn
 			}
 		}
 		for _, tid := range inc.LinkedTaskIDs {
-			if _, ok := tasks[cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, tid}]; !ok {
+			linkedTsk, ok := tasks[cmdScopedKey{inc.TenantRef, inc.EnvironmentRef, tid}]
+			if !ok {
 				return out, fmt.Errorf("%w: incident %s linked to missing task %s", ErrCommandStoreInvalid, inc.IncidentID, tid)
+			}
+			if linkedTsk.IncidentID != inc.IncidentID {
+				return out, fmt.Errorf("%w: incident %s linked to task %s with mismatched IncidentID %q", ErrCommandStoreInvalid, inc.IncidentID, tid, linkedTsk.IncidentID)
 			}
 		}
 	}
@@ -1285,6 +1300,30 @@ func validateCommandSnapshotGraph(snap commandStoreSnapshot) (validatedCommandSn
 		}
 		if _, dup := relations[k]; dup {
 			return out, fmt.Errorf("%w: duplicate relation record", ErrCommandStoreInvalid)
+		}
+		if rel.Status == "active" {
+			checkEndpoint := func(kind, id string) bool {
+				ek := cmdScopedKey{rel.TenantRef, rel.EnvironmentRef, id}
+				switch kind {
+				case string(Incident):
+					_, ok := incidents[ek]
+					return ok
+				case string(Task):
+					_, ok := tasks[ek]
+					return ok
+				case "alert", "signal":
+					_, ok := alerts[ek]
+					return ok
+				default:
+					return true
+				}
+			}
+			if !checkEndpoint(rel.FromKind, rel.FromID) {
+				return out, fmt.Errorf("%w: active relation %s references missing Command source %s:%s", ErrCommandStoreInvalid, rel.RelationID, rel.FromKind, rel.FromID)
+			}
+			if rel.ToOwner == "Command" && !checkEndpoint(rel.ToKind, rel.ToID) {
+				return out, fmt.Errorf("%w: active relation %s references missing Command target %s:%s", ErrCommandStoreInvalid, rel.RelationID, rel.ToKind, rel.ToID)
+			}
 		}
 		relations[k] = cloneCommandRelation(rel)
 	}
@@ -1527,11 +1566,28 @@ func (s *FileCommandStore) persistLocked() error {
 	if _, err := validateCommandSnapshotGraph(snap); err != nil {
 		return err
 	}
+	if s.beforePersist != nil {
+		if err := s.beforePersist(); err != nil {
+			return err
+		}
+	}
 	limit := s.maxWriteBytes
 	if limit <= 0 {
 		limit = maxCommandStoreBytes
 	}
 	return cmdWriteBoundedRegularSnapshot(s.path, ".cmdr-command-*.tmp", snap, limit)
+}
+
+func snapshotRelationsLocked(s *FileCommandStore) map[cmdScopedKey]CommandRelationRecord {
+	cp := make(map[cmdScopedKey]CommandRelationRecord, len(s.relations))
+	for k, v := range s.relations {
+		cp[k] = cloneCommandRelation(v)
+	}
+	return cp
+}
+
+func restoreRelationsLocked(s *FileCommandStore, snap map[cmdScopedKey]CommandRelationRecord) {
+	s.relations = snap
 }
 
 func (s *FileCommandStore) GetIncident(tenantRef, envRef, incidentID string) (CommandIncidentRecord, bool) {

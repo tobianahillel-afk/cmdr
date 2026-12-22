@@ -3,6 +3,8 @@ package commandinvestigatehost
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,17 @@ import (
 )
 
 const maxCaseBridgeSnapshotBytes = 1 << 20
+
+func computeHostAdapterDigest(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		_, _ = h.Write([]byte(strconv.Itoa(len(p))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(p))
+		_, _ = h.Write([]byte{'|'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // UnifiedCommandPolicy enforces OPEN-013 across all Command and Timeline mutation services,
 // validating required request fields and supporting targeted actor/tenant/capability denials (CMD-01).
@@ -470,7 +483,7 @@ type WorkspaceInvestigateCaseBridge struct {
 	path            string
 	mu              sync.RWMutex
 	cases           map[wsScopedIDKey]bridgedCase
-	idempotencyKeys map[wsScopedIDKey]string
+	idempotencyKeys map[wsScopedIDKey]caseBridgeIdemEntry
 	seq             int
 }
 
@@ -486,6 +499,8 @@ type caseBridgeIdemEntry struct {
 	Tenant         string `json:"tenant"`
 	Environment    string `json:"environment"`
 	IdempotencyKey string `json:"idempotency_key"`
+	ActorRef       string `json:"actor_ref,omitempty"`
+	PayloadDigest  string `json:"payload_digest,omitempty"`
 	CaseID         string `json:"case_id"`
 }
 
@@ -500,7 +515,7 @@ func NewWorkspaceInvestigateCaseBridge(auth *WorkspaceCommandAuthorizer) *Worksp
 	return &WorkspaceInvestigateCaseBridge{
 		auth:            auth,
 		cases:           make(map[wsScopedIDKey]bridgedCase),
-		idempotencyKeys: make(map[wsScopedIDKey]string),
+		idempotencyKeys: make(map[wsScopedIDKey]caseBridgeIdemEntry),
 	}
 }
 
@@ -514,7 +529,7 @@ func NewFileWorkspaceInvestigateCaseBridge(path string, auth *WorkspaceCommandAu
 		auth:            auth,
 		path:            cleaned,
 		cases:           make(map[wsScopedIDKey]bridgedCase),
-		idempotencyKeys: make(map[wsScopedIDKey]string),
+		idempotencyKeys: make(map[wsScopedIDKey]caseBridgeIdemEntry),
 	}
 	if statInfo, statErr := os.Lstat(filepath.Dir(cleaned)); statErr == nil && statInfo.IsDir() {
 		unlock, err := acquireHostFileLock(context.Background(), cleaned)
@@ -541,7 +556,7 @@ func (b *WorkspaceInvestigateCaseBridge) reloadLocked() error {
 	}
 	if !exists {
 		b.cases = make(map[wsScopedIDKey]bridgedCase)
-		b.idempotencyKeys = make(map[wsScopedIDKey]string)
+		b.idempotencyKeys = make(map[wsScopedIDKey]caseBridgeIdemEntry)
 		b.seq = 0
 		return nil
 	}
@@ -578,12 +593,12 @@ func (b *WorkspaceInvestigateCaseBridge) reloadLocked() error {
 		}
 		loaded[k] = c
 	}
-	loadedIdem := make(map[wsScopedIDKey]string, len(snap.IdempotencyKeys))
+	loadedIdem := make(map[wsScopedIDKey]caseBridgeIdemEntry, len(snap.IdempotencyKeys))
 	for _, e := range snap.IdempotencyKeys {
 		if strings.TrimSpace(e.Tenant) == "" || strings.TrimSpace(e.Environment) == "" || strings.TrimSpace(e.IdempotencyKey) == "" || strings.TrimSpace(e.CaseID) == "" {
 			return errors.New("invalid case bridge idempotency entry")
 		}
-		loadedIdem[wsScopedIDKey{tenant: e.Tenant, env: e.Environment, id: e.IdempotencyKey}] = e.CaseID
+		loadedIdem[wsScopedIDKey{tenant: e.Tenant, env: e.Environment, id: e.IdempotencyKey}] = e
 	}
 	b.cases = loaded
 	b.idempotencyKeys = loadedIdem
@@ -629,10 +644,8 @@ func (b *WorkspaceInvestigateCaseBridge) persistLocked() error {
 		}
 		return snap.Cases[i].CaseID < snap.Cases[j].CaseID
 	})
-	for ik, cid := range b.idempotencyKeys {
-		snap.IdempotencyKeys = append(snap.IdempotencyKeys, caseBridgeIdemEntry{
-			Tenant: ik.tenant, Environment: ik.env, IdempotencyKey: ik.id, CaseID: cid,
-		})
+	for _, entry := range b.idempotencyKeys {
+		snap.IdempotencyKeys = append(snap.IdempotencyKeys, entry)
 	}
 	sort.Slice(snap.IdempotencyKeys, func(i, j int) bool {
 		if snap.IdempotencyKeys[i].Tenant != snap.IdempotencyKeys[j].Tenant {
@@ -775,6 +788,9 @@ func (b *WorkspaceInvestigateCaseBridge) RevokeCase(tenant, env, caseID string) 
 }
 
 func (b *WorkspaceInvestigateCaseBridge) ReadAuthorizedCaseSummary(ctx context.Context, principal, tenant, env, caseID string) (*queue.LinkedCaseSummary, error) {
+	if b == nil || b.auth == nil || ctx == nil || ctx.Err() != nil {
+		return nil, queue.ErrCommandUnauthorized
+	}
 	hasPerm, err := b.auth.HasPermission(ctx, principal, tenant, env, queue.PermInvestigateCaseRead)
 	if err != nil || !hasPerm {
 		return nil, err
@@ -797,7 +813,7 @@ func (b *WorkspaceInvestigateCaseBridge) ReadAuthorizedCaseSummary(ctx context.C
 }
 
 func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandCaseHandoffRequest) (queue.CommandCaseHandoffResult, error) {
-	if ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
+	if b == nil || b.auth == nil || ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
 		return queue.CommandCaseHandoffResult{}, queue.ErrCommandUnauthorized
 	}
 	wantPerm := queue.PermInvestigateCaseCreate
@@ -813,11 +829,19 @@ func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.C
 		return queue.CommandCaseHandoffResult{}, err
 	}
 	defer unlock()
-	// CMD-04: Durable idempotency check prevents duplicate Case creation on retry after Command crash!
+	reqDigest := computeHostAdapterDigest("case-handoff", req.TenantRef, req.EnvironmentRef, caller.ActorRef, req.IncidentID, req.ExistingCaseID, strings.TrimSpace(req.Title), strings.TrimSpace(req.Objective))
+	// CMD-04 / P1-5: Durable payload-, actor-, and revocation-bound idempotency check!
 	if req.IdempotencyKey != "" {
 		ik := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}
-		if existingCID, seen := b.idempotencyKeys[ik]; seen {
-			return queue.CommandCaseHandoffResult{CaseID: existingCID, CaseOwner: "Investigate", CreatedNew: false, IncidentMutated: false, OutboxID: req.OutboxID}, nil
+		if entry, seen := b.idempotencyKeys[ik]; seen {
+			if (entry.ActorRef != "" && entry.ActorRef != caller.ActorRef) || (entry.PayloadDigest != "" && entry.PayloadDigest != reqDigest) {
+				return queue.CommandCaseHandoffResult{}, queue.ErrCommandConflict
+			}
+			cRec, cExists := b.cases[wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: entry.CaseID}]
+			if !cExists || cRec.Revoked {
+				return queue.CommandCaseHandoffResult{}, queue.ErrCommandNotFound
+			}
+			return queue.CommandCaseHandoffResult{CaseID: entry.CaseID, CaseOwner: "Investigate", CreatedNew: false, IncidentMutated: false, OutboxID: req.OutboxID}, nil
 		}
 	}
 	cid := req.ExistingCaseID
@@ -832,7 +856,10 @@ func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.C
 		var ik wsScopedIDKey
 		if req.IdempotencyKey != "" {
 			ik = wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}
-			b.idempotencyKeys[ik] = cid
+			b.idempotencyKeys[ik] = caseBridgeIdemEntry{
+				Tenant: req.TenantRef, Environment: req.EnvironmentRef, IdempotencyKey: req.IdempotencyKey,
+				ActorRef: caller.ActorRef, PayloadDigest: reqDigest, CaseID: cid,
+			}
 		}
 		if err := b.persistLocked(); err != nil {
 			delete(b.cases, k)
@@ -850,7 +877,10 @@ func (b *WorkspaceInvestigateCaseBridge) OpenOrLinkCaseFromCommand(ctx context.C
 		}
 		if req.IdempotencyKey != "" {
 			ik := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}
-			b.idempotencyKeys[ik] = cid
+			b.idempotencyKeys[ik] = caseBridgeIdemEntry{
+				Tenant: req.TenantRef, Environment: req.EnvironmentRef, IdempotencyKey: req.IdempotencyKey,
+				ActorRef: caller.ActorRef, PayloadDigest: reqDigest, CaseID: cid,
+			}
 			if err := b.persistLocked(); err != nil {
 				delete(b.idempotencyKeys, ik)
 				return queue.CommandCaseHandoffResult{}, err
@@ -953,6 +983,8 @@ type governPersistedReceipt struct {
 	Tenant         string                           `json:"tenant"`
 	Environment    string                           `json:"environment"`
 	IdempotencyKey string                           `json:"idempotency_key"`
+	ActorRef       string                           `json:"actor_ref,omitempty"`
+	PayloadDigest  string                           `json:"payload_digest,omitempty"`
 	Receipt        queue.GovernActionRequestReceipt `json:"receipt"`
 }
 
@@ -964,17 +996,41 @@ type GovernBoundaryAdapter struct {
 	path     string
 	backend  GovernExternalBackend
 	mu       sync.RWMutex
+	flightMu sync.Mutex
+	inFlight map[wsScopedIDKey]bool
 	results  map[wsScopedIDKey]queue.AuthorizedGovernResult
-	receipts map[wsScopedIDKey]queue.GovernActionRequestReceipt
+	receipts map[wsScopedIDKey]governPersistedReceipt
 	blocked  []queue.CommandActionRequestInput
 }
 
 func NewGovernBoundaryAdapter(auth *WorkspaceCommandAuthorizer) *GovernBoundaryAdapter {
 	return &GovernBoundaryAdapter{
 		auth:     auth,
+		inFlight: make(map[wsScopedIDKey]bool),
 		results:  make(map[wsScopedIDKey]queue.AuthorizedGovernResult),
-		receipts: make(map[wsScopedIDKey]queue.GovernActionRequestReceipt),
+		receipts: make(map[wsScopedIDKey]governPersistedReceipt),
 	}
+}
+
+func (g *GovernBoundaryAdapter) acquireFlight(tenant, env, key string) (func(), bool) {
+	if key == "" {
+		return func() {}, true
+	}
+	g.flightMu.Lock()
+	defer g.flightMu.Unlock()
+	if g.inFlight == nil {
+		g.inFlight = make(map[wsScopedIDKey]bool)
+	}
+	fk := wsScopedIDKey{tenant: tenant, env: env, id: key}
+	if g.inFlight[fk] {
+		return nil, false
+	}
+	g.inFlight[fk] = true
+	return func() {
+		g.flightMu.Lock()
+		delete(g.inFlight, fk)
+		g.flightMu.Unlock()
+	}, true
 }
 
 func NewFileGovernBoundaryAdapter(path string, auth *WorkspaceCommandAuthorizer) (*GovernBoundaryAdapter, error) {
@@ -1014,7 +1070,7 @@ func (g *GovernBoundaryAdapter) reloadLocked() error {
 	}
 	if !exists {
 		g.results = make(map[wsScopedIDKey]queue.AuthorizedGovernResult)
-		g.receipts = make(map[wsScopedIDKey]queue.GovernActionRequestReceipt)
+		g.receipts = make(map[wsScopedIDKey]governPersistedReceipt)
 		g.blocked = nil
 		return nil
 	}
@@ -1031,9 +1087,9 @@ func (g *GovernBoundaryAdapter) reloadLocked() error {
 	for _, r := range snap.Results {
 		resMap[wsScopedIDKey{tenant: r.Tenant, env: r.Environment, id: r.ID}] = r
 	}
-	recMap := make(map[wsScopedIDKey]queue.GovernActionRequestReceipt, len(snap.Receipts))
+	recMap := make(map[wsScopedIDKey]governPersistedReceipt, len(snap.Receipts))
 	for _, r := range snap.Receipts {
-		recMap[wsScopedIDKey{tenant: r.Tenant, env: r.Environment, id: r.IdempotencyKey}] = r.Receipt
+		recMap[wsScopedIDKey{tenant: r.Tenant, env: r.Environment, id: r.IdempotencyKey}] = r
 	}
 	g.results = resMap
 	g.receipts = recMap
@@ -1058,10 +1114,8 @@ func (g *GovernBoundaryAdapter) persistLocked() error {
 		}
 		return snap.Results[i].ID < snap.Results[j].ID
 	})
-	for k, rec := range g.receipts {
-		snap.Receipts = append(snap.Receipts, governPersistedReceipt{
-			Tenant: k.tenant, Environment: k.env, IdempotencyKey: k.id, Receipt: rec,
-		})
+	for _, rec := range g.receipts {
+		snap.Receipts = append(snap.Receipts, rec)
 	}
 	sort.Slice(snap.Receipts, func(i, j int) bool {
 		if snap.Receipts[i].Tenant != snap.Receipts[j].Tenant {
@@ -1089,14 +1143,37 @@ func (g *GovernBoundaryAdapter) RegisterResult(res queue.AuthorizedGovernResult)
 	_ = g.persistLocked()
 }
 
+func (g *GovernBoundaryAdapter) appendBlockedDedupLocked(req queue.CommandActionRequestInput) {
+	for _, existing := range g.blocked {
+		if existing.TenantRef == req.TenantRef && existing.EnvironmentRef == req.EnvironmentRef &&
+			existing.IdempotencyKey != "" && existing.IdempotencyKey == req.IdempotencyKey {
+			return
+		}
+	}
+	const maxBlockedRecords = 256
+	if len(g.blocked) >= maxBlockedRecords {
+		g.blocked = append(g.blocked[1:], req)
+		return
+	}
+	g.blocked = append(g.blocked, req)
+}
+
 func (g *GovernBoundaryAdapter) SubmitActionRequest(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandActionRequestInput) (queue.GovernActionRequestReceipt, error) {
-	if ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
+	if g == nil || g.auth == nil || ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
 		return queue.GovernActionRequestReceipt{}, queue.ErrCommandUnauthorized
 	}
 	hasPerm, err := g.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, queue.PermGovernActionRequestCreate)
 	if err != nil || !hasPerm {
 		return queue.GovernActionRequestReceipt{}, queue.ErrCommandUnauthorized
 	}
+	releaseFlight, acquired := g.acquireFlight(req.TenantRef, req.EnvironmentRef, req.IdempotencyKey)
+	if !acquired {
+		return queue.GovernActionRequestReceipt{}, queue.ErrCommandConflict
+	}
+	defer releaseFlight()
+
+	reqDigest := computeHostAdapterDigest("govern-action-req", req.TenantRef, req.EnvironmentRef, caller.ActorRef, req.IncidentID, req.EscalationID, req.ProposedAction, strings.TrimSpace(req.TargetScope))
+
 	g.mu.Lock()
 	backend := g.backend
 	if g.path != "" {
@@ -1114,11 +1191,14 @@ func (g *GovernBoundaryAdapter) SubmitActionRequest(ctx context.Context, caller 
 			if cached, ok := g.receipts[wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}]; ok {
 				unlock()
 				g.mu.Unlock()
-				return cached, nil
+				if (cached.ActorRef != "" && cached.ActorRef != caller.ActorRef) || (cached.PayloadDigest != "" && cached.PayloadDigest != reqDigest) {
+					return queue.GovernActionRequestReceipt{}, queue.ErrCommandConflict
+				}
+				return cached.Receipt, nil
 			}
 		}
 		if backend == nil {
-			g.blocked = append(g.blocked, req)
+			g.appendBlockedDedupLocked(req)
 			_ = g.persistLocked()
 			unlock()
 			g.mu.Unlock()
@@ -1136,11 +1216,14 @@ func (g *GovernBoundaryAdapter) SubmitActionRequest(ctx context.Context, caller 
 		if req.IdempotencyKey != "" {
 			if cached, ok := g.receipts[wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}]; ok {
 				g.mu.Unlock()
-				return cached, nil
+				if (cached.ActorRef != "" && cached.ActorRef != caller.ActorRef) || (cached.PayloadDigest != "" && cached.PayloadDigest != reqDigest) {
+					return queue.GovernActionRequestReceipt{}, queue.ErrCommandConflict
+				}
+				return cached.Receipt, nil
 			}
 		}
 		if backend == nil {
-			g.blocked = append(g.blocked, req)
+			g.appendBlockedDedupLocked(req)
 			g.mu.Unlock()
 			return queue.GovernActionRequestReceipt{
 				State:                       "blocked-no-canonical-owner",
@@ -1154,7 +1237,7 @@ func (g *GovernBoundaryAdapter) SubmitActionRequest(ctx context.Context, caller 
 	}
 	g.mu.Unlock()
 
-	// Call authoritative GovernExternalBackend outside lock!
+	// Call authoritative GovernExternalBackend outside lock (serialized per IdempotencyKey via acquireFlight)!
 	rec, err := backend.CreateActionRequest(ctx, caller, req)
 	if err != nil {
 		return rec, err
@@ -1181,7 +1264,11 @@ func (g *GovernBoundaryAdapter) SubmitActionRequest(ctx context.Context, caller 
 		}
 	}
 	if req.IdempotencyKey != "" {
-		g.receipts[wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}] = rec
+		rk := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}
+		g.receipts[rk] = governPersistedReceipt{
+			Tenant: req.TenantRef, Environment: req.EnvironmentRef, IdempotencyKey: req.IdempotencyKey,
+			ActorRef: caller.ActorRef, PayloadDigest: reqDigest, Receipt: rec,
+		}
 	}
 	if err := g.persistLocked(); err != nil {
 		return queue.GovernActionRequestReceipt{}, err
@@ -1190,6 +1277,9 @@ func (g *GovernBoundaryAdapter) SubmitActionRequest(ctx context.Context, caller 
 }
 
 func (g *GovernBoundaryAdapter) ReadAuthorizedGovernResult(ctx context.Context, principal, tenant, env, resultID string) (*queue.AuthorizedGovernResult, error) {
+	if g == nil || g.auth == nil || ctx == nil || ctx.Err() != nil {
+		return nil, queue.ErrCommandUnauthorized
+	}
 	hasPerm, err := g.auth.HasPermission(ctx, principal, tenant, env, queue.PermGovernResultRead)
 	if err != nil || !hasPerm {
 		return nil, err
@@ -1218,6 +1308,8 @@ type exportPersistedReceipt struct {
 	Tenant         string                     `json:"tenant"`
 	Environment    string                     `json:"environment"`
 	IdempotencyKey string                     `json:"idempotency_key"`
+	ActorRef       string                     `json:"actor_ref,omitempty"`
+	PayloadDigest  string                     `json:"payload_digest,omitempty"`
 	Receipt        queue.CommandExportReceipt `json:"receipt"`
 }
 
@@ -1234,7 +1326,9 @@ type WorkspaceSharedExportAdapter struct {
 	path     string
 	backend  SharedExportExternalBackend
 	mu       sync.Mutex
-	receipts map[wsScopedIDKey]queue.CommandExportReceipt
+	flightMu sync.Mutex
+	inFlight map[wsScopedIDKey]bool
+	receipts map[wsScopedIDKey]exportPersistedReceipt
 }
 
 func NewFileWorkspaceSharedExportAdapter(path string, auth *WorkspaceCommandAuthorizer) (*WorkspaceSharedExportAdapter, error) {
@@ -1244,7 +1338,8 @@ func NewFileWorkspaceSharedExportAdapter(path string, auth *WorkspaceCommandAuth
 	e := &WorkspaceSharedExportAdapter{
 		auth:     auth,
 		path:     filepath.Clean(path),
-		receipts: make(map[wsScopedIDKey]queue.CommandExportReceipt),
+		inFlight: make(map[wsScopedIDKey]bool),
+		receipts: make(map[wsScopedIDKey]exportPersistedReceipt),
 	}
 	if statInfo, statErr := os.Lstat(filepath.Dir(e.path)); statErr == nil && statInfo.IsDir() {
 		unlock, err := acquireHostFileLock(context.Background(), e.path)
@@ -1259,6 +1354,27 @@ func NewFileWorkspaceSharedExportAdapter(path string, auth *WorkspaceCommandAuth
 		return nil, statErr
 	}
 	return e, nil
+}
+
+func (e *WorkspaceSharedExportAdapter) acquireFlight(tenant, env, key string) (func(), bool) {
+	if key == "" {
+		return func() {}, true
+	}
+	e.flightMu.Lock()
+	defer e.flightMu.Unlock()
+	if e.inFlight == nil {
+		e.inFlight = make(map[wsScopedIDKey]bool)
+	}
+	fk := wsScopedIDKey{tenant: tenant, env: env, id: key}
+	if e.inFlight[fk] {
+		return nil, false
+	}
+	e.inFlight[fk] = true
+	return func() {
+		e.flightMu.Lock()
+		delete(e.inFlight, fk)
+		e.flightMu.Unlock()
+	}, true
 }
 
 func (e *WorkspaceSharedExportAdapter) SetBackend(backend SharedExportExternalBackend) {
@@ -1276,7 +1392,7 @@ func (e *WorkspaceSharedExportAdapter) reloadLocked() error {
 		return err
 	}
 	if !exists {
-		e.receipts = make(map[wsScopedIDKey]queue.CommandExportReceipt)
+		e.receipts = make(map[wsScopedIDKey]exportPersistedReceipt)
 		return nil
 	}
 	var snap exportHandoffSnapshot
@@ -1288,9 +1404,9 @@ func (e *WorkspaceSharedExportAdapter) reloadLocked() error {
 	if snap.SchemaVersion != 1 {
 		return errors.New("invalid export handoff snapshot schema")
 	}
-	m := make(map[wsScopedIDKey]queue.CommandExportReceipt, len(snap.Receipts))
+	m := make(map[wsScopedIDKey]exportPersistedReceipt, len(snap.Receipts))
 	for _, r := range snap.Receipts {
-		m[wsScopedIDKey{tenant: r.Tenant, env: r.Environment, id: r.IdempotencyKey}] = r.Receipt
+		m[wsScopedIDKey{tenant: r.Tenant, env: r.Environment, id: r.IdempotencyKey}] = r
 	}
 	e.receipts = m
 	return nil
@@ -1301,10 +1417,8 @@ func (e *WorkspaceSharedExportAdapter) persistLocked() error {
 		return nil
 	}
 	snap := exportHandoffSnapshot{SchemaVersion: 1}
-	for k, r := range e.receipts {
-		snap.Receipts = append(snap.Receipts, exportPersistedReceipt{
-			Tenant: k.tenant, Environment: k.env, IdempotencyKey: k.id, Receipt: r,
-		})
+	for _, r := range e.receipts {
+		snap.Receipts = append(snap.Receipts, r)
 	}
 	sort.Slice(snap.Receipts, func(i, j int) bool {
 		if snap.Receipts[i].Tenant != snap.Receipts[j].Tenant {
@@ -1319,19 +1433,27 @@ func (e *WorkspaceSharedExportAdapter) persistLocked() error {
 }
 
 func (e *WorkspaceSharedExportAdapter) PrepareExportJob(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandExportRequest) (queue.CommandExportReceipt, error) {
-	if ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
+	if e == nil || e.auth == nil || ctx == nil || ctx.Err() != nil || caller.TenantRef != req.TenantRef || caller.EnvironmentRef != req.EnvironmentRef {
 		return queue.CommandExportReceipt{}, queue.ErrCommandUnauthorized
 	}
-	if e.auth != nil {
-		hasPerm, err := e.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, queue.PermSharedReportExport)
-		if err != nil || !hasPerm {
-			return queue.CommandExportReceipt{}, queue.ErrCommandUnauthorized
-		}
+	hasPerm, err := e.auth.HasPermission(ctx, caller.ActorRef, req.TenantRef, req.EnvironmentRef, queue.PermSharedReportExport)
+	if err != nil || !hasPerm {
+		return queue.CommandExportReceipt{}, queue.ErrCommandUnauthorized
 	}
+	releaseFlight, acquired := e.acquireFlight(req.TenantRef, req.EnvironmentRef, req.IdempotencyKey)
+	if !acquired {
+		return queue.CommandExportReceipt{}, queue.ErrCommandConflict
+	}
+	defer releaseFlight()
+
+	refs := append([]string(nil), req.ItemRefs...)
+	sort.Strings(refs)
+	reqDigest := computeHostAdapterDigest("shared-export-job", req.TenantRef, req.EnvironmentRef, caller.ActorRef, req.Format, strings.Join(refs, ","))
+
 	e.mu.Lock()
 	backend := e.backend
 	if e.receipts == nil {
-		e.receipts = make(map[wsScopedIDKey]queue.CommandExportReceipt)
+		e.receipts = make(map[wsScopedIDKey]exportPersistedReceipt)
 	}
 	if e.path != "" {
 		unlock, lErr := acquireHostFileLock(ctx, e.path)
@@ -1349,7 +1471,10 @@ func (e *WorkspaceSharedExportAdapter) PrepareExportJob(ctx context.Context, cal
 	if req.IdempotencyKey != "" {
 		if cached, ok := e.receipts[wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}]; ok {
 			e.mu.Unlock()
-			return cached, nil
+			if (cached.ActorRef != "" && cached.ActorRef != caller.ActorRef) || (cached.PayloadDigest != "" && cached.PayloadDigest != reqDigest) {
+				return queue.CommandExportReceipt{}, queue.ErrCommandConflict
+			}
+			return cached.Receipt, nil
 		}
 	}
 	e.mu.Unlock()
@@ -1388,7 +1513,11 @@ func (e *WorkspaceSharedExportAdapter) PrepareExportJob(ctx context.Context, cal
 		}
 	}
 	if req.IdempotencyKey != "" {
-		e.receipts[wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}] = rec
+		rk := wsScopedIDKey{tenant: req.TenantRef, env: req.EnvironmentRef, id: req.IdempotencyKey}
+		e.receipts[rk] = exportPersistedReceipt{
+			Tenant: req.TenantRef, Environment: req.EnvironmentRef, IdempotencyKey: req.IdempotencyKey,
+			ActorRef: caller.ActorRef, PayloadDigest: reqDigest, Receipt: rec,
+		}
 	}
 	if err := e.persistLocked(); err != nil {
 		return queue.CommandExportReceipt{}, err

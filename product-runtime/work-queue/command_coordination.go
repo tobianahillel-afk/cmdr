@@ -301,9 +301,11 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 			unlock()
 			return CreateIncidentResult{}, ErrCommandNotFound
 		}
-		if (al.Kind == "alert" && !canAlert) || (al.Kind == "signal" && !canSignal) {
+		allowedAl, alErr := canReadSingleAlertLive(ctx, s.auth, caller, al, canAlert, canSignal)
+		if alErr != nil || !allowedAl {
+			// P1-4: Return uniform ErrCommandNotFound to close Signal/revoked-Alert existence oracle.
 			unlock()
-			return CreateIncidentResult{}, ErrCommandUnauthorized
+			return CreateIncidentResult{}, ErrCommandNotFound
 		}
 		if !seenAl[aid] {
 			seenAl[aid] = true
@@ -342,7 +344,13 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 				unlock()
 				return CreateIncidentResult{}, ErrCommandUnauthorized
 			}
+			// P2-3: Enforce strict freshness before mutating an existing Incident via dedup!
+			if _, fErr := checkFreshnessForMutation(existing.SourceFreshness, now); fErr != nil {
+				unlock()
+				return CreateIncidentResult{}, fErr
+			}
 			dk := cmdScopedKey{existing.TenantRef, existing.EnvironmentRef, existing.IncidentID}
+			prevRels := snapshotRelationsLocked(s.store)
 			upd := cloneIncidentRecord(existing)
 			existingSet := make(map[string]bool, len(upd.AlertIDs))
 			for _, a := range upd.AlertIDs {
@@ -375,6 +383,7 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 			}
 			if err := s.store.persistLocked(); err != nil {
 				s.store.incidents[dk] = existing
+				restoreRelationsLocked(s.store, prevRels)
 				unlock()
 				return CreateIncidentResult{}, err
 			}
@@ -428,6 +437,7 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 			Rationale: strings.TrimSpace(req.Rationale), CorrelationID: caller.CorrelationID,
 		}},
 	}
+	prevRels := snapshotRelationsLocked(s.store)
 	s.store.incidents[k] = cloneIncidentRecord(rec)
 	for _, aid := range alertIDs {
 		addOrUpdateRelationLocked(s.store, CommandRelationRecord{
@@ -440,6 +450,7 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 	}
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.incidents, k)
+		restoreRelationsLocked(s.store, prevRels)
 		unlock()
 		return CreateIncidentResult{}, err
 	}
@@ -506,6 +517,17 @@ func (s *IncidentService) TransitionIncident(ctx context.Context, caller Command
 		if req.DuplicateOfID == req.IncidentID {
 			unlock()
 			return CommandIncidentRecord{}, ErrCommandInvalidInput
+		}
+		// P1-2: Enforce LIVE PermIncidentRead + object read authorization on DuplicateOfID BEFORE touching store (uniform ErrCommandNotFound anti-oracle)!
+		okIncRead, rErr := liveHasPerm(ctx, s.auth, caller, PermIncidentRead)
+		if rErr != nil || !okIncRead {
+			unlock()
+			return CommandIncidentRecord{}, ErrCommandUnauthorized
+		}
+		canDup, dErr := canReadTargetLive(ctx, s.auth, caller, Incident, req.DuplicateOfID)
+		if dErr != nil || !canDup {
+			unlock()
+			return CommandIncidentRecord{}, ErrCommandNotFound
 		}
 		dupTarget, dupOK := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.DuplicateOfID}]
 		if !dupOK {
@@ -617,8 +639,8 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	trimTitle := strings.TrimSpace(title)
 	trimObj := strings.TrimSpace(objective)
 	trimRat := strings.TrimSpace(rationale)
-	payloadDigest := computeCanonicalDigest("investigate-case-handoff", caller.TenantRef, caller.EnvironmentRef, incidentID, existingCaseID, trimTitle, trimObj)
-	idemKey := "inc-case-" + incidentID + "-" + computeCanonicalDigest(incidentID, existingCaseID, trimTitle, trimObj, caller.CorrelationID)[:16]
+	payloadDigest := computeCanonicalDigest("investigate-case-handoff", caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, incidentID, existingCaseID, trimTitle, trimObj)
+	idemKey := "inc-case-" + incidentID + "-" + computeCanonicalDigest(caller.ActorRef, incidentID, existingCaseID, trimTitle, trimObj, caller.CorrelationID)[:16]
 	releaseFlight, acquired := s.store.acquireOutboxFlight(caller.TenantRef, caller.EnvironmentRef, "investigate-case-handoff:"+idemKey)
 	if !acquired {
 		return CommandCaseHandoffResult{}, ErrCommandConflict
@@ -646,14 +668,18 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 		return CommandCaseHandoffResult{}, fErr
 	}
 	ob, obKey, foundOB := findOutboxByIdempotencyLocked(s.store, caller.TenantRef, caller.EnvironmentRef, "investigate-case-handoff", idemKey)
+	var preDispatchedCaseID string
 	if foundOB {
-		if ob.PayloadDigest != payloadDigest {
+		if ob.ActorRef != caller.ActorRef || ob.PayloadDigest != payloadDigest {
 			unlock()
 			return CommandCaseHandoffResult{}, ErrCommandConflict
 		}
 		if ob.State == "reconciled" && ob.ExternalRef != "" {
 			unlock()
 			return CommandCaseHandoffResult{CaseID: ob.ExternalRef, CaseOwner: "Investigate", CreatedNew: false, IncidentMutated: false, OutboxID: ob.OutboxID}, nil
+		}
+		if ob.State == "dispatched" && ob.ExternalRef != "" {
+			preDispatchedCaseID = ob.ExternalRef
 		}
 	} else {
 		ob = CommandOutboxRecord{
@@ -673,36 +699,61 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	}
 	unlock()
 
-	// Phase 2 (outside lock): call Investigate handoff port with stable (OutboxID, IdempotencyKey)!
-	res, err := s.caseHand.OpenOrLinkCaseFromCommand(ctx, caller, CommandCaseHandoffRequest{
-		OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
-		TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
-		IncidentID: incidentID, ExistingCaseID: existingCaseID,
-		Title: trimTitle, Objective: trimObj,
-		Rationale: trimRat, ActorRef: caller.ActorRef, CorrelationID: caller.CorrelationID,
-	})
-	if err != nil || !cmdValidStrictID(res.CaseID) {
-		unlockErr, lErr := s.store.lockAndReload(ctx)
-		if lErr == nil {
-			cur := s.store.outbox[obKey]
-			cur.Attempts++
-			cur.UpdatedAt = s.now()
-			if err != nil {
-				cur.LastError = err.Error()
-			} else {
-				cur.LastError = "invalid external case id"
+	// Phase 2 (outside lock): call Investigate handoff port ONLY if not already dispatched!
+	var res CommandCaseHandoffResult
+	if preDispatchedCaseID != "" {
+		res = CommandCaseHandoffResult{CaseID: preDispatchedCaseID, CaseOwner: "Investigate", CreatedNew: false, OutboxID: ob.OutboxID}
+	} else {
+		var err error
+		res, err = s.caseHand.OpenOrLinkCaseFromCommand(ctx, caller, CommandCaseHandoffRequest{
+			OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			IncidentID: incidentID, ExistingCaseID: existingCaseID,
+			Title: trimTitle, Objective: trimObj,
+			Rationale: trimRat, ActorRef: caller.ActorRef, CorrelationID: caller.CorrelationID,
+		})
+		if err != nil || !cmdValidStrictID(res.CaseID) {
+			unlockErr, lErr := s.store.lockAndReload(ctx)
+			if lErr == nil {
+				cur := s.store.outbox[obKey]
+				cur.Attempts++
+				cur.UpdatedAt = s.now()
+				if err != nil {
+					cur.LastError = err.Error()
+				} else {
+					cur.LastError = "invalid external case id"
+				}
+				s.store.outbox[obKey] = cur
+				_ = s.store.persistLocked()
+				unlockErr()
 			}
-			s.store.outbox[obKey] = cur
-			_ = s.store.persistLocked()
-			unlockErr()
+			if err != nil {
+				return CommandCaseHandoffResult{}, err
+			}
+			return CommandCaseHandoffResult{}, ErrCommandInvariant
 		}
-		if err != nil {
-			return CommandCaseHandoffResult{}, err
+		res.CaseOwner = "Investigate"
+		res.OutboxID = ob.OutboxID
+		// Phase 2.5 (durable dispatched checkpoint): record ExternalRef BEFORE Phase-3 domain commit so crash/failure is reconcilable!
+		unlock25, lErr := s.store.lockAndReload(ctx)
+		if lErr != nil {
+			return CommandCaseHandoffResult{}, lErr
 		}
-		return CommandCaseHandoffResult{}, ErrCommandInvariant
+		prevOB25 := s.store.outbox[obKey]
+		dispOB := prevOB25
+		dispOB.Attempts++
+		dispOB.State = "dispatched"
+		dispOB.ExternalRef = res.CaseID
+		dispOB.UpdatedAt = s.now()
+		s.store.outbox[obKey] = dispOB
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.outbox[obKey] = prevOB25
+			unlock25()
+			return CommandCaseHandoffResult{}, pErr
+		}
+		ob = dispOB
+		unlock25()
 	}
-	res.CaseOwner = "Investigate"
-	res.OutboxID = ob.OutboxID
 
 	// Phase 3 (under lock): atomically link Case, persist Relation, and mark Outbox reconciled!
 	unlock3, err := s.store.lockAndReload(ctx)
@@ -712,17 +763,21 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	defer unlock3()
 	now3 := s.now()
 	curInc, ok := s.store.incidents[incKey]
-	curOB := s.store.outbox[obKey]
-	curOB.Attempts++
+	prevOB3 := s.store.outbox[obKey]
+	curOB := prevOB3
 	curOB.ExternalRef = res.CaseID
 	curOB.UpdatedAt = now3
 	if !ok || curInc.State == IncidentClosed {
 		curOB.State = "dispatched"
 		curOB.LastError = "reconcile-conflict: incident closed or missing after external handoff"
 		s.store.outbox[obKey] = curOB
-		_ = s.store.persistLocked()
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.outbox[obKey] = prevOB3
+			return CommandCaseHandoffResult{}, pErr
+		}
 		return CommandCaseHandoffResult{}, ErrCommandConflict
 	}
+	prevRels := snapshotRelationsLocked(s.store)
 	updInc := cloneIncidentRecord(curInc)
 	if !cmdHasScope(updInc.LinkedCaseIDs, res.CaseID) {
 		updInc.LinkedCaseIDs = append(updInc.LinkedCaseIDs, res.CaseID)
@@ -747,7 +802,8 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	})
 	if err := s.store.persistLocked(); err != nil {
 		s.store.incidents[incKey] = curInc
-		s.store.outbox[obKey] = ob
+		s.store.outbox[obKey] = prevOB3
+		restoreRelationsLocked(s.store, prevRels)
 		return CommandCaseHandoffResult{}, err
 	}
 	return res, nil
@@ -805,8 +861,8 @@ func (s *IncidentService) SubmitActionRequest(ctx context.Context, caller Comman
 	}
 	trimScope := strings.TrimSpace(targetScope)
 	trimRat := strings.TrimSpace(rationale)
-	payloadDigest := computeCanonicalDigest("govern-action-request", caller.TenantRef, caller.EnvironmentRef, incidentID, proposedAction, trimScope)
-	idemKey := "inc-gov-" + incidentID + "-" + computeCanonicalDigest(incidentID, proposedAction, trimScope, caller.CorrelationID)[:16]
+	payloadDigest := computeCanonicalDigest("govern-action-request", caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, incidentID, proposedAction, trimScope)
+	idemKey := "inc-gov-" + incidentID + "-" + computeCanonicalDigest(caller.ActorRef, incidentID, proposedAction, trimScope, caller.CorrelationID)[:16]
 	releaseFlight, acquired := s.store.acquireOutboxFlight(caller.TenantRef, caller.EnvironmentRef, "govern-action-request:"+idemKey)
 	if !acquired {
 		return GovernActionRequestReceipt{}, ErrCommandConflict
@@ -835,7 +891,7 @@ func (s *IncidentService) SubmitActionRequest(ctx context.Context, caller Comman
 	}
 	ob, obKey, foundOB := findOutboxByIdempotencyLocked(s.store, caller.TenantRef, caller.EnvironmentRef, "govern-action-request", idemKey)
 	if foundOB {
-		if ob.PayloadDigest != payloadDigest {
+		if ob.ActorRef != caller.ActorRef || ob.PayloadDigest != payloadDigest {
 			unlock()
 			return GovernActionRequestReceipt{}, ErrCommandConflict
 		}
@@ -929,7 +985,8 @@ func (s *IncidentService) SubmitActionRequest(ctx context.Context, caller Comman
 }
 
 // ReconcileOutboxEntry completes durable local state for an interrupted "dispatched" outbox entry
-// after a crash or transient Phase-3 persistence failure (CMD-04).
+// after a crash or transient Phase-3 persistence failure, enforcing LIVE target ACL, external domain
+// permissions, audit logging, and full atomic rollback (CMD-01, CMD-02, CMD-04, P1-1).
 func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller CommandCallerContext, outboxID string) (CommandOutboxRecord, error) {
 	if !cmdValidStrictID(outboxID) {
 		return CommandOutboxRecord{}, ErrCommandInvalidInput
@@ -947,19 +1004,63 @@ func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller Comma
 	if !ok {
 		return CommandOutboxRecord{}, ErrCommandNotFound
 	}
+	// P1-1: Verify LIVE target-object read authority BEFORE disclosing ob or ExternalRef (uniform 404 anti-oracle)!
+	if ob.TargetKind == string(Incident) || ob.TargetKind == string(Task) {
+		canTarget, tErr := canReadTargetLive(ctx, s.auth, caller, Kind(ob.TargetKind), ob.TargetID)
+		if tErr != nil || !canTarget {
+			return CommandOutboxRecord{}, ErrCommandNotFound
+		}
+	}
+	// P1-1: Verify external-domain permission AND actor/escalation-recipient authority!
+	switch ob.Kind {
+	case "investigate-case-handoff":
+		okCreate, e1 := liveHasPerm(ctx, s.auth, caller, PermInvestigateCaseCreate)
+		okRead, e2 := liveHasPerm(ctx, s.auth, caller, PermInvestigateCaseRead)
+		if e1 != nil || e2 != nil || (!okCreate && !okRead) {
+			return CommandOutboxRecord{}, ErrCommandUnauthorized
+		}
+	case "govern-action-request":
+		okGov, gErr := liveHasPerm(ctx, s.auth, caller, PermGovernActionRequestCreate)
+		if gErr != nil || !okGov {
+			return CommandOutboxRecord{}, ErrCommandUnauthorized
+		}
+	case "shared-export-handoff":
+		okExp, exErr := liveHasPerm(ctx, s.auth, caller, PermSharedReportExport)
+		if exErr != nil || !okExp {
+			return CommandOutboxRecord{}, ErrCommandUnauthorized
+		}
+	}
+	actorOK := ob.ActorRef == caller.ActorRef
+	if !actorOK && ob.EscalationID != "" {
+		if esc, eOK := s.store.escalations[cmdScopedKey{ob.TenantRef, ob.EnvironmentRef, ob.EscalationID}]; eOK && esc.TargetRecipientRef == caller.ActorRef {
+			actorOK = true
+		}
+	}
+	if !actorOK {
+		return CommandOutboxRecord{}, ErrCommandUnauthorized
+	}
 	if ob.State == "reconciled" {
 		return ob, nil
 	}
 	if ob.State != "dispatched" || ob.ExternalRef == "" {
-		return ob, ErrCommandConflict
+		return CommandOutboxRecord{}, ErrCommandConflict
 	}
 	now := s.now()
+	origOB := ob
+	var rollbackIncKey *cmdScopedKey
+	var rollbackInc CommandIncidentRecord
+	var rollbackEscKey *cmdScopedKey
+	var rollbackEsc EscalationRecord
+	prevRels := snapshotRelationsLocked(s.store)
+
 	if ob.Kind == "investigate-case-handoff" {
 		incKey := cmdScopedKey{ob.TenantRef, ob.EnvironmentRef, ob.TargetID}
 		inc, iOK := s.store.incidents[incKey]
 		if !iOK || inc.State == IncidentClosed {
-			return ob, ErrCommandConflict
+			return CommandOutboxRecord{}, ErrCommandConflict
 		}
+		rollbackIncKey = &incKey
+		rollbackInc = inc
 		updInc := cloneIncidentRecord(inc)
 		if !cmdHasScope(updInc.LinkedCaseIDs, ob.ExternalRef) {
 			updInc.LinkedCaseIDs = append(updInc.LinkedCaseIDs, ob.ExternalRef)
@@ -967,14 +1068,31 @@ func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller Comma
 		}
 		updInc.Revision++
 		updInc.UpdatedAt = now
+		updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
+			AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "incident.reconcile-outbox-case", Capability: "CAP-CMD-106",
+			TargetKind: "incident", TargetID: ob.TargetID,
+			Rationale: "reconcile dispatched outbox " + outboxID, CorrelationID: caller.CorrelationID,
+		})
 		s.store.incidents[incKey] = updInc
 		if ob.EscalationID != "" {
 			eKey := cmdScopedKey{ob.TenantRef, ob.EnvironmentRef, ob.EscalationID}
 			if esc, eOK := s.store.escalations[eKey]; eOK {
+				rollbackEscKey = &eKey
+				rollbackEsc = esc
 				updEsc := cloneEscalationRecord(esc)
 				updEsc.LinkedCaseID = ob.ExternalRef
+				if updEsc.State == EscalationSent && caller.ActorRef == updEsc.TargetRecipientRef {
+					updEsc.State = EscalationAccepted
+				}
 				updEsc.Revision++
 				updEsc.UpdatedAt = now
+				updEsc.AuditTrail = append(updEsc.AuditTrail, CommandAuditEntry{
+					AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+					Action: "escalation.reconcile-outbox-case", Capability: "CAP-CMD-110",
+					TargetKind: "escalation", TargetID: ob.EscalationID,
+					Rationale: "reconcile dispatched outbox " + outboxID, CorrelationID: caller.CorrelationID,
+				})
 				s.store.escalations[eKey] = updEsc
 			}
 		}
@@ -988,12 +1106,23 @@ func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller Comma
 		eKey := cmdScopedKey{ob.TenantRef, ob.EnvironmentRef, ob.EscalationID}
 		esc, eOK := s.store.escalations[eKey]
 		if !eOK {
-			return ob, ErrCommandConflict
+			return CommandOutboxRecord{}, ErrCommandConflict
 		}
+		rollbackEscKey = &eKey
+		rollbackEsc = esc
 		updEsc := cloneEscalationRecord(esc)
 		updEsc.GovernActionReqID = ob.ExternalRef
+		if updEsc.State == EscalationSent && caller.ActorRef == updEsc.TargetRecipientRef {
+			updEsc.State = EscalationAccepted
+		}
 		updEsc.Revision++
 		updEsc.UpdatedAt = now
+		updEsc.AuditTrail = append(updEsc.AuditTrail, CommandAuditEntry{
+			AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "escalation.reconcile-outbox-govern", Capability: "CAP-CMD-110",
+			TargetKind: "escalation", TargetID: ob.EscalationID,
+			Rationale: "reconcile dispatched outbox " + outboxID, CorrelationID: caller.CorrelationID,
+		})
 		s.store.escalations[eKey] = updEsc
 	}
 	ob.State = "reconciled"
@@ -1001,6 +1130,14 @@ func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller Comma
 	ob.UpdatedAt = now
 	s.store.outbox[obKey] = ob
 	if err := s.store.persistLocked(); err != nil {
+		s.store.outbox[obKey] = origOB
+		if rollbackIncKey != nil {
+			s.store.incidents[*rollbackIncKey] = rollbackInc
+		}
+		if rollbackEscKey != nil {
+			s.store.escalations[*rollbackEscKey] = rollbackEsc
+		}
+		restoreRelationsLocked(s.store, prevRels)
 		return CommandOutboxRecord{}, err
 	}
 	return ob, nil
@@ -1199,14 +1336,13 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 			unlock()
 			return CommandTaskRecord{}, ErrCommandNotFound
 		}
-		reqAlPerm := PermAlertRead
-		if srcAl.Kind == "signal" {
-			reqAlPerm = PermSignalRead
-		}
-		okAl, alErr := liveHasPerm(ctx, s.auth, caller, reqAlPerm)
-		if alErr != nil || !okAl {
+		canAl, e1 := liveHasPerm(ctx, s.auth, caller, PermAlertRead)
+		canSig, e2 := liveHasPerm(ctx, s.auth, caller, PermSignalRead)
+		allowedAl, alErr := canReadSingleAlertLive(ctx, s.auth, caller, srcAl, canAl, canSig)
+		if e1 != nil || e2 != nil || alErr != nil || !allowedAl {
+			// P1-4: Uniform ErrCommandNotFound to close Signal/revoked-Alert existence oracle.
 			unlock()
-			return CommandTaskRecord{}, ErrCommandUnauthorized
+			return CommandTaskRecord{}, ErrCommandNotFound
 		}
 		pendingRelations = append(pendingRelations, CommandRelationRecord{
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
@@ -1224,11 +1360,11 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 	case "sla":
 		// CMD-10: SourceID must resolve to an SLA-tracked Incident/Task (with live ACL) or registered SLA policy in scope.
 		resolved := false
-		var slaToKind, slaToVer string
+		var slaToKind, slaToOwner, slaToVer string
 		if inc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.SourceID}]; ok && inc.SLAPolicyID != "" {
 			if canRead, cErr := canReadTargetLive(ctx, s.auth, caller, Incident, inc.IncidentID); cErr == nil && canRead {
 				if pol, pOK := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, inc.SLAPolicyID, inc.SLAPolicyVersion); pOK {
-					resolved, slaToKind, slaToVer = true, string(Incident), pol.Version
+					resolved, slaToKind, slaToOwner, slaToVer = true, string(Incident), "Command", pol.Version
 					if incidentID == "" {
 						incidentID = inc.IncidentID
 					}
@@ -1237,11 +1373,11 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 		} else if tsk, ok := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.SourceID}]; ok && tsk.SLAPolicyID != "" {
 			if canRead, cErr := canReadTargetLive(ctx, s.auth, caller, Task, tsk.TaskID); cErr == nil && canRead {
 				if pol, pOK := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, tsk.SLAPolicyID, tsk.SLAPolicyVersion); pOK {
-					resolved, slaToKind, slaToVer = true, string(Task), pol.Version
+					resolved, slaToKind, slaToOwner, slaToVer = true, string(Task), "Command", pol.Version
 				}
 			}
 		} else if pol, pOK := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, req.SourceID, ""); pOK {
-			resolved, slaToKind, slaToVer = true, "sla-policy", pol.Version
+			resolved, slaToKind, slaToOwner, slaToVer = true, "sla-policy", "Settings", pol.Version
 		}
 		if !resolved {
 			unlock()
@@ -1250,24 +1386,21 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 		pendingRelations = append(pendingRelations, CommandRelationRecord{
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 			RelationType: "task-source-sla", FromKind: string(Task), FromID: id, FromVersion: "1",
-			ToKind: slaToKind, ToID: req.SourceID, ToOwner: "Settings", ToVersion: slaToVer,
+			ToKind: slaToKind, ToID: req.SourceID, ToOwner: slaToOwner, ToVersion: slaToVer,
 			Status: "active", CreatedBy: caller.ActorRef, CreatedAt: now,
 		})
 	case "improvement":
-		// CMD-10: Improvement task SourceID must resolve to a real authorized Incident, Task, or Govern Result!
+		// CMD-10 / P1-4: Improvement task SourceID must resolve to a real authorized Incident, Task, or Govern Result;
+		// unauthorized Incidents/Tasks return uniform ErrCommandNotFound (zero existence oracle!).
 		var toKind, toOwner, toVer string
 		if inc, ok := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.SourceID}]; ok {
-			if canRead, cErr := canReadTargetLive(ctx, s.auth, caller, Incident, inc.IncidentID); cErr != nil || !canRead {
-				unlock()
-				return CommandTaskRecord{}, ErrCommandUnauthorized
+			if canRead, cErr := canReadTargetLive(ctx, s.auth, caller, Incident, inc.IncidentID); cErr == nil && canRead {
+				toKind, toOwner, toVer = string(Incident), "Command", fmt.Sprintf("%d", inc.Revision)
 			}
-			toKind, toOwner, toVer = string(Incident), "Command", fmt.Sprintf("%d", inc.Revision)
 		} else if tsk, ok := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, req.SourceID}]; ok {
-			if canRead, cErr := canReadTargetLive(ctx, s.auth, caller, Task, tsk.TaskID); cErr != nil || !canRead {
-				unlock()
-				return CommandTaskRecord{}, ErrCommandUnauthorized
+			if canRead, cErr := canReadTargetLive(ctx, s.auth, caller, Task, tsk.TaskID); cErr == nil && canRead {
+				toKind, toOwner, toVer = string(Task), "Command", fmt.Sprintf("%d", tsk.Revision)
 			}
-			toKind, toOwner, toVer = string(Task), "Command", fmt.Sprintf("%d", tsk.Revision)
 		} else if s.govResultOwner != nil {
 			canRes, rErr := liveHasPerm(ctx, s.auth, caller, PermGovernResultRead)
 			if rErr == nil && canRes {
@@ -1424,6 +1557,10 @@ func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerCon
 	if orig.State.IsTerminal() {
 		unlock()
 		return CommandTaskRecord{}, ErrCommandInvariant
+	}
+	if _, fErr := checkFreshnessForMutation(orig.SourceFreshness, now); fErr != nil {
+		unlock()
+		return CommandTaskRecord{}, fErr
 	}
 	depTask, depOK := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, dependsOnTaskID}]
 	if !depOK {
@@ -1596,12 +1733,16 @@ func (s *TaskService) CloseTask(ctx context.Context, caller CommandCallerContext
 		unlock()
 		return CommandTaskRecord{}, ErrCommandConflict
 	}
+	if _, fErr := checkFreshnessForMutation(orig.SourceFreshness, now); fErr != nil {
+		unlock()
+		return CommandTaskRecord{}, fErr
+	}
 	if req.TerminalState == TaskDone {
 		for _, depID := range orig.DependsOnTaskIDs {
 			dep, depOK := s.store.tasks[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, depID}]
 			if !depOK || dep.State != TaskDone {
 				unlock()
-				return CommandTaskRecord{}, fmt.Errorf("%w: dependency task %s is not done", ErrCommandInvariant, depID)
+				return CommandTaskRecord{}, fmt.Errorf("%w: uncompleted dependency blocks task completion", ErrCommandInvariant)
 			}
 		}
 	}
@@ -1651,7 +1792,8 @@ func (s *TaskService) CloseTask(ctx context.Context, caller CommandCallerContext
 	return maskTaskRecordLive(ctx, s.auth, s.store, caller, upd)
 }
 
-// InvalidateRelation explicitly invalidates a persisted Command relation when a referenced source becomes invalid (CMD-10).
+// InvalidateRelation explicitly invalidates a persisted Command relation when a referenced source becomes invalid,
+// enforcing LIVE endpoint read/manage and external-domain authorization before any mutation or disclosure (CMD-01, CMD-02, CMD-10, P1-2).
 func (s *TaskService) InvalidateRelation(ctx context.Context, caller CommandCallerContext, relationID, reason string) (CommandRelationRecord, error) {
 	if !cmdValidStrictID(relationID) || !cmdValidFreeText(reason, 500) {
 		return CommandRelationRecord{}, ErrCommandInvalidInput
@@ -1668,6 +1810,69 @@ func (s *TaskService) InvalidateRelation(ctx context.Context, caller CommandCall
 	orig, ok := s.store.relations[rk]
 	if !ok {
 		return CommandRelationRecord{}, ErrCommandNotFound
+	}
+	checkCmdEndpoint := func(kindStr, objID string) (bool, bool, error) {
+		switch kindStr {
+		case string(Incident):
+			canRead, err := canReadTargetLive(ctx, s.auth, caller, Incident, objID)
+			if err != nil || !canRead {
+				return false, false, err
+			}
+			canMgr, err := liveHasPerm(ctx, s.auth, caller, PermIncidentManage)
+			return true, canMgr, err
+		case string(Task):
+			canRead, err := canReadTargetLive(ctx, s.auth, caller, Task, objID)
+			if err != nil || !canRead {
+				return false, false, err
+			}
+			canMgr, err := liveHasPerm(ctx, s.auth, caller, PermTaskManage)
+			return true, canMgr, err
+		case "alert", "signal":
+			al, exists := s.store.alerts[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, objID}]
+			if !exists {
+				al = CommandAlertRecord{AlertID: objID, Kind: kindStr}
+			}
+			canAl, e1 := liveHasPerm(ctx, s.auth, caller, PermAlertRead)
+			canSig, e2 := liveHasPerm(ctx, s.auth, caller, PermSignalRead)
+			if e1 != nil || e2 != nil {
+				return false, false, ErrCommandUnauthorized
+			}
+			allowed, aErr := canReadSingleAlertLive(ctx, s.auth, caller, al, canAl, canSig)
+			return allowed, allowed, aErr
+		default:
+			return true, true, nil
+		}
+	}
+	// P1-2: Enforce LIVE ACL on From endpoint (uniform ErrCommandNotFound if unreadable, ErrCommandUnauthorized if read-only).
+	fromRead, fromMgr, fErr := checkCmdEndpoint(orig.FromKind, orig.FromID)
+	if fErr != nil || !fromRead {
+		return CommandRelationRecord{}, ErrCommandNotFound
+	}
+	if !fromMgr {
+		return CommandRelationRecord{}, ErrCommandUnauthorized
+	}
+	// Enforce LIVE ACL on To endpoint (Command object or external owner domain permission).
+	if orig.ToOwner == "Command" {
+		toRead, _, tErr := checkCmdEndpoint(orig.ToKind, orig.ToID)
+		if tErr != nil || !toRead {
+			return CommandRelationRecord{}, ErrCommandNotFound
+		}
+	} else {
+		var extPerm string
+		switch orig.ToOwner {
+		case "Investigate":
+			extPerm = PermInvestigateCaseRead
+		case "Govern":
+			extPerm = PermGovernResultRead
+		case "Settings":
+			extPerm = PermSettingsTenantRead
+		}
+		if extPerm != "" {
+			okExt, eErr := liveHasPerm(ctx, s.auth, caller, extPerm)
+			if eErr != nil || !okExt {
+				return CommandRelationRecord{}, ErrCommandUnauthorized
+			}
+		}
 	}
 	if orig.Status == "invalidated" {
 		return cloneCommandRelation(orig), nil
@@ -1989,13 +2194,13 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 	}
 	if retryOfJobID != "" {
 		prior, pOK := s.store.bulkJobs[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, retryOfJobID}]
-		if !pOK {
+		if !pOK || prior.ActorRef != caller.ActorRef {
 			unlock()
 			return BulkJobRecord{}, ErrCommandNotFound
 		}
-		if prior.ActorRef != caller.ActorRef {
+		if prior.State == "executing" {
 			unlock()
-			return BulkJobRecord{}, ErrCommandUnauthorized
+			return BulkJobRecord{}, ErrCommandConflict
 		}
 		// CMD-05: Strict retry binding to the exact prior job, action, parameters, and unrecovered failed items!
 		if stored.RetryOfJobID != retryOfJobID || string(stored.Action) != prior.Action ||
@@ -2128,17 +2333,23 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 			}
 		}
 		job.Results[resIdx] = itemRes
-		// Durable per-item checkpoint after EVERY item so crashes never lose progress (CMD-05)!
+		// Durable per-item checkpoint after EVERY item so crashes never lose progress; abort cleanly on persist failure (CMD-05 / P2-4)!
 		uItem, lErr := s.store.lockAndReload(ctx)
-		if lErr == nil {
-			curJob := cloneBulkJobRecord(s.store.bulkJobs[jk])
-			if resIdx < len(curJob.Results) {
-				curJob.Results[resIdx] = itemRes
-			}
-			s.store.bulkJobs[jk] = curJob
-			_ = s.store.persistLocked()
-			uItem()
+		if lErr != nil {
+			return BulkJobRecord{}, lErr
 		}
+		prevJob := s.store.bulkJobs[jk]
+		curJob := cloneBulkJobRecord(prevJob)
+		if resIdx < len(curJob.Results) {
+			curJob.Results[resIdx] = itemRes
+		}
+		s.store.bulkJobs[jk] = curJob
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.bulkJobs[jk] = prevJob
+			uItem()
+			return BulkJobRecord{}, pErr
+		}
+		uItem()
 	}
 
 	state := "completed"
@@ -2159,12 +2370,19 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 	if lErr != nil {
 		return BulkJobRecord{}, lErr
 	}
+	curFin, fOK := s.store.bulkJobs[jk]
+	if !fOK || curFin.State != "executing" {
+		uFin()
+		return BulkJobRecord{}, ErrCommandConflict
+	}
 	s.store.bulkJobs[jk] = cloneBulkJobRecord(job)
 	pErr := s.store.persistLocked()
-	uFin()
 	if pErr != nil {
+		s.store.bulkJobs[jk] = curFin
+		uFin()
 		return BulkJobRecord{}, pErr
 	}
+	uFin()
 	return cloneBulkJobRecord(job), nil
 }
 
@@ -2184,29 +2402,34 @@ func (s *BulkService) RecoverInterruptedBulkJob(ctx context.Context, caller Comm
 	}
 	defer unlock()
 	orig, ok := s.store.bulkJobs[jk]
-	if !ok {
+	if !ok || orig.ActorRef != caller.ActorRef {
 		return BulkJobRecord{}, ErrCommandNotFound
-	}
-	if orig.ActorRef != caller.ActorRef {
-		return BulkJobRecord{}, ErrCommandUnauthorized
 	}
 	if orig.State != "executing" {
 		return cloneBulkJobRecord(orig), nil
 	}
 	now := s.now()
 	upd := cloneBulkJobRecord(orig)
-	succeeded := 0
+	succeeded, failed, interrupted := 0, 0, 0
 	for i := range upd.Results {
-		if upd.Results[i].Status == "succeeded" {
+		switch upd.Results[i].Status {
+		case "succeeded":
 			succeeded++
-		} else if upd.Results[i].Status == "pending" {
+		case "failed":
+			failed++
+		case "interrupted":
+			interrupted++
+		case "pending":
+			interrupted++
 			ts := now
 			upd.Results[i].Status = "interrupted"
 			upd.Results[i].Reason = strings.TrimSpace(reason)
 			upd.Results[i].ProcessedAt = &ts
 		}
 	}
-	if succeeded > 0 {
+	if succeeded > 0 && failed == 0 && interrupted == 0 {
+		upd.State = "completed"
+	} else if succeeded > 0 {
 		upd.State = "partial-success"
 	} else {
 		upd.State = "conflicted"
@@ -2248,13 +2471,13 @@ func (s *BulkService) PreviewRetryFailedItems(ctx context.Context, caller Comman
 		return BulkPreview{}, err
 	}
 	job, ok := s.store.bulkJobs[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, priorJobID}]
-	if !ok {
+	if !ok || job.ActorRef != caller.ActorRef {
 		unlock()
 		return BulkPreview{}, ErrCommandNotFound
 	}
-	if job.ActorRef != caller.ActorRef {
+	if job.State == "executing" {
 		unlock()
-		return BulkPreview{}, ErrCommandUnauthorized
+		return BulkPreview{}, ErrCommandConflict
 	}
 	if string(action) != job.Action || (job.Value != "" && value != job.Value) {
 		unlock()
@@ -2313,8 +2536,8 @@ func (s *BulkService) PrepareBulkExport(ctx context.Context, caller CommandCalle
 	}
 	sort.Strings(authorizedRefs)
 	trimRat := strings.TrimSpace(rationale)
-	payloadDigest := computeCanonicalDigest("shared-export-handoff", caller.TenantRef, caller.EnvironmentRef, format, strings.Join(authorizedRefs, ","))
-	idemKey := "exp-" + format + "-" + computeCanonicalDigest(format, strings.Join(authorizedRefs, ","), caller.CorrelationID)[:16]
+	payloadDigest := computeCanonicalDigest("shared-export-handoff", caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, format, strings.Join(authorizedRefs, ","))
+	idemKey := "exp-" + format + "-" + computeCanonicalDigest(caller.ActorRef, format, strings.Join(authorizedRefs, ","), caller.CorrelationID)[:16]
 	releaseFlight, acquired := s.store.acquireOutboxFlight(caller.TenantRef, caller.EnvironmentRef, "shared-export-handoff:"+idemKey)
 	if !acquired {
 		return CommandExportReceipt{}, ErrCommandConflict
@@ -2329,7 +2552,7 @@ func (s *BulkService) PrepareBulkExport(ctx context.Context, caller CommandCalle
 	now := s.now()
 	ob, obKey, foundOB := findOutboxByIdempotencyLocked(s.store, caller.TenantRef, caller.EnvironmentRef, "shared-export-handoff", idemKey)
 	if foundOB {
-		if ob.PayloadDigest != payloadDigest {
+		if ob.ActorRef != caller.ActorRef || ob.PayloadDigest != payloadDigest {
 			unlock()
 			return CommandExportReceipt{}, ErrCommandConflict
 		}
@@ -2467,7 +2690,7 @@ func dispatchEscalationNotification(
 	nowFn func() time.Time,
 	caller CommandCallerContext,
 	escID, notifID, outboxID, idemKey, recipientRef, message string,
-) EscalationRecord {
+) (EscalationRecord, error) {
 	eKey := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, escID}
 	obKey := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, outboxID}
 	recpt, err := notifPort.DeliverNotification(ctx, caller, NotificationDeliveryRequest{
@@ -2478,15 +2701,16 @@ func dispatchEscalationNotification(
 	})
 	unlock, lErr := store.lockAndReload(ctx)
 	if lErr != nil {
-		esc, _ := store.GetEscalation(caller.TenantRef, caller.EnvironmentRef, escID)
-		return esc
+		return EscalationRecord{}, lErr
 	}
 	defer unlock()
 	now := nowFn()
-	curOB := store.outbox[obKey]
+	prevOB := store.outbox[obKey]
+	prevEsc := store.escalations[eKey]
+	curOB := prevOB
 	curOB.Attempts++
 	curOB.UpdatedAt = now
-	curEsc := cloneEscalationRecord(store.escalations[eKey])
+	curEsc := cloneEscalationRecord(prevEsc)
 	status := "unavailable"
 	var deliveredAt *time.Time
 	var receiptID string
@@ -2529,8 +2753,12 @@ func dispatchEscalationNotification(
 	}
 	store.escalations[eKey] = cloneEscalationRecord(curEsc)
 	store.outbox[obKey] = curOB
-	_ = store.persistLocked()
-	return curEsc
+	if pErr := store.persistLocked(); pErr != nil {
+		store.escalations[eKey] = prevEsc
+		store.outbox[obKey] = prevOB
+		return EscalationRecord{}, pErr
+	}
+	return curEsc, nil
 }
 
 type CreateEscalationRequest struct {
@@ -2672,13 +2900,14 @@ func (s *EscalationService) CreateEscalation(ctx context.Context, caller Command
 	}
 	unlock()
 	if !req.Draft && s.notifPort != nil {
-		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, id, notifID, outboxID, idemKey, req.TargetRecipientRef, notifMsg), nil
+		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, id, notifID, outboxID, idemKey, req.TargetRecipientRef, notifMsg)
 	}
 	return cloneEscalationRecord(rec), nil
 }
 
 // SendEscalation transitions an Escalation from "drafted" or "returned-for-information" to "sent",
-// verifying initiator/manager authority, live recipient eligibility, future deadline, and honest delivery (CMD-09).
+// verifying LIVE target ACL & initiator authority BEFORE state/revision checks, target open/freshness,
+// live recipient eligibility, future deadline, and honest delivery (CMD-01, CMD-09, P1-3).
 func (s *EscalationService) SendEscalation(ctx context.Context, caller CommandCallerContext, escID string, expectedRev uint64, newDeadlineAt time.Time, note string) (EscalationRecord, error) {
 	if !cmdValidStrictID(escID) || expectedRev == 0 || !cmdValidFreeText(note, 500) {
 		return EscalationRecord{}, ErrCommandInvalidInput
@@ -2697,17 +2926,41 @@ func (s *EscalationService) SendEscalation(ctx context.Context, caller CommandCa
 		unlock()
 		return EscalationRecord{}, ErrCommandNotFound
 	}
-	if orig.Revision != expectedRev || (orig.State != EscalationDrafted && orig.State != EscalationReturnedForInfo) {
+	// P1-3: Check LIVE target-object ACL BEFORE state/revision/deadline checks (uniform ErrCommandNotFound anti-oracle)!
+	if canObj, cErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); cErr != nil || !canObj {
 		unlock()
-		return EscalationRecord{}, ErrCommandConflict
+		return EscalationRecord{}, ErrCommandNotFound
 	}
 	if caller.ActorRef != orig.InitiatedBy {
 		unlock()
 		return EscalationRecord{}, ErrCommandUnauthorized
 	}
-	if canObj, cErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); cErr != nil || !canObj {
+	if orig.Revision != expectedRev || (orig.State != EscalationDrafted && orig.State != EscalationReturnedForInfo) {
 		unlock()
-		return EscalationRecord{}, ErrCommandUnauthorized
+		return EscalationRecord{}, ErrCommandConflict
+	}
+	// P1-3: Enforce open/non-terminal target AND strict freshness before sending a drafted/returned escalation!
+	tk := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, orig.TargetID}
+	if orig.TargetKind == Incident {
+		inc, iOK := s.store.incidents[tk]
+		if !iOK || inc.State == IncidentClosed || inc.State == IncidentResolved {
+			unlock()
+			return EscalationRecord{}, ErrCommandInvariant
+		}
+		if _, fErr := checkFreshnessForMutation(inc.SourceFreshness, now); fErr != nil {
+			unlock()
+			return EscalationRecord{}, fErr
+		}
+	} else {
+		tsk, tOK := s.store.tasks[tk]
+		if !tOK || tsk.State.IsTerminal() {
+			unlock()
+			return EscalationRecord{}, ErrCommandInvariant
+		}
+		if _, fErr := checkFreshnessForMutation(tsk.SourceFreshness, now); fErr != nil {
+			unlock()
+			return EscalationRecord{}, fErr
+		}
 	}
 	if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, orig.TargetRecipientRef, "", false); err != nil {
 		unlock()
@@ -2764,14 +3017,14 @@ func (s *EscalationService) SendEscalation(ctx context.Context, caller CommandCa
 	}
 	unlock()
 	if s.notifPort != nil {
-		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, orig.TargetRecipientRef, notifMsg), nil
+		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, orig.TargetRecipientRef, notifMsg)
 	}
 	return cloneEscalationRecord(upd), nil
 }
 
-// AcceptEscalation marks the escalation accepted (verifying recipient identity, active eligibility,
-// and unexpired deadline) and optionally transfers operational ownership ONLY on explicit acceptance
-// with live manage permission and superseding stale assignment proposals (CAP-CMD-110, CMD-07, CMD-09).
+// AcceptEscalation marks the escalation accepted (verifying LIVE target ACL & recipient authority FIRST,
+// open/fresh target, active eligibility with team-membership check, and unexpired deadline) and optionally
+// transfers operational ownership ONLY on explicit acceptance (CAP-CMD-110, CMD-07, CMD-09, P1-3, P1-6).
 func (s *EscalationService) AcceptEscalation(ctx context.Context, caller CommandCallerContext, escID string, takeOwnership bool, note string) (EscalationRecord, error) {
 	if !cmdValidStrictID(escID) || !cmdValidFreeText(note, 500) {
 		return EscalationRecord{}, ErrCommandInvalidInput
@@ -2790,19 +3043,56 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	if !ok {
 		return EscalationRecord{}, ErrCommandNotFound
 	}
-	if orig.State != EscalationSent {
-		return EscalationRecord{}, ErrCommandConflict
+	// P1-3: Enforce LIVE target-object ACL & recipient authority BEFORE state/deadline checks!
+	if canObj, cErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); cErr != nil || !canObj {
+		return EscalationRecord{}, ErrCommandNotFound
 	}
 	if caller.ActorRef != orig.TargetRecipientRef {
 		return EscalationRecord{}, ErrCommandUnauthorized
 	}
+	if orig.State != EscalationSent {
+		return EscalationRecord{}, ErrCommandConflict
+	}
 	if !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
 		return EscalationRecord{}, fmt.Errorf("%w: escalation %s has expired past deadline", ErrCommandConflict, escID)
 	}
-	if canObj, cErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); cErr != nil || !canObj {
-		return EscalationRecord{}, ErrCommandUnauthorized
+	// P1-3 & P1-6: Load target Incident/Task unconditionally to enforce open/non-terminal state, freshness, and team membership!
+	tk := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, orig.TargetID}
+	var targetTeam string
+	var origInc CommandIncidentRecord
+	var origTsk CommandTaskRecord
+	if orig.TargetKind == Incident {
+		inc, iOK := s.store.incidents[tk]
+		if !iOK {
+			return EscalationRecord{}, ErrCommandNotFound
+		}
+		if inc.State == IncidentClosed || inc.State == IncidentResolved {
+			return EscalationRecord{}, ErrCommandInvariant
+		}
+		if _, fErr := checkFreshnessForMutation(inc.SourceFreshness, now); fErr != nil {
+			return EscalationRecord{}, fErr
+		}
+		origInc = inc
+		targetTeam = inc.TeamRef
+	} else {
+		tsk, tOK := s.store.tasks[tk]
+		if !tOK {
+			return EscalationRecord{}, ErrCommandNotFound
+		}
+		if tsk.State.IsTerminal() {
+			return EscalationRecord{}, ErrCommandInvariant
+		}
+		if _, fErr := checkFreshnessForMutation(tsk.SourceFreshness, now); fErr != nil {
+			return EscalationRecord{}, fErr
+		}
+		origTsk = tsk
+		targetTeam = tsk.TeamRef
 	}
-	if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, "", takeOwnership); err != nil {
+	effectiveTeam := ""
+	if takeOwnership {
+		effectiveTeam = targetTeam
+	}
+	if err := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, effectiveTeam, takeOwnership); err != nil {
 		return EscalationRecord{}, err
 	}
 	upd := cloneEscalationRecord(orig)
@@ -2817,7 +3107,6 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	})
 	var rollbackInc *CommandIncidentRecord
 	var rollbackTsk *CommandTaskRecord
-	tk := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, orig.TargetID}
 	if takeOwnership {
 		mgrPerm := PermIncidentManage
 		if orig.TargetKind == Task {
@@ -2828,19 +3117,9 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 			return EscalationRecord{}, ErrCommandUnauthorized
 		}
 		if orig.TargetKind == Incident {
-			inc, iOK := s.store.incidents[tk]
-			if !iOK {
-				return EscalationRecord{}, ErrCommandNotFound
-			}
-			if inc.State == IncidentClosed {
-				return EscalationRecord{}, ErrCommandInvariant
-			}
-			if _, fErr := checkFreshnessForMutation(inc.SourceFreshness, now); fErr != nil {
-				return EscalationRecord{}, fErr
-			}
-			cp := cloneIncidentRecord(inc)
+			cp := cloneIncidentRecord(origInc)
 			rollbackInc = &cp
-			updInc := cloneIncidentRecord(inc)
+			updInc := cloneIncidentRecord(origInc)
 			updInc.OwnerRef = caller.ActorRef
 			updInc.AssignmentState = "accepted"
 			if err := closeAndAppendOwnershipPeriod(&updInc.OwnershipHistory, updInc.OwnerRef, updInc.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now); err != nil {
@@ -2856,19 +3135,9 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 			})
 			s.store.incidents[tk] = updInc
 		} else {
-			tsk, tOK := s.store.tasks[tk]
-			if !tOK {
-				return EscalationRecord{}, ErrCommandNotFound
-			}
-			if tsk.State.IsTerminal() {
-				return EscalationRecord{}, ErrCommandInvariant
-			}
-			if _, fErr := checkFreshnessForMutation(tsk.SourceFreshness, now); fErr != nil {
-				return EscalationRecord{}, fErr
-			}
-			cp := cloneTaskRecord(tsk)
+			cp := cloneTaskRecord(origTsk)
 			rollbackTsk = &cp
-			updTsk := cloneTaskRecord(tsk)
+			updTsk := cloneTaskRecord(origTsk)
 			updTsk.OwnerRef = caller.ActorRef
 			updTsk.AssignmentState = "accepted"
 			if err := closeAndAppendOwnershipPeriod(&updTsk.OwnershipHistory, updTsk.OwnerRef, updTsk.TeamRef, caller.ActorRef, "CAP-CMD-110:escalation-accept", note, now); err != nil {
@@ -2921,51 +3190,60 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 		unlock()
 		return EscalationRecord{}, ErrCommandNotFound
 	}
+	// P1-3: Uniform ErrCommandNotFound if caller cannot read underlying target!
 	if canObj, cErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); cErr != nil || !canObj {
 		unlock()
-		return EscalationRecord{}, ErrCommandUnauthorized
+		return EscalationRecord{}, ErrCommandNotFound
 	}
 	mgrPerm := PermIncidentManage
 	if orig.TargetKind == Task {
 		mgrPerm = PermTaskManage
 	}
+	// P1-3: Verify caller role authority BEFORE checking state/deadline!
 	switch targetState {
 	case EscalationDeclined:
-		if orig.State != EscalationSent {
-			unlock()
-			return EscalationRecord{}, ErrCommandConflict
-		}
 		if caller.ActorRef != orig.TargetRecipientRef {
 			unlock()
 			return EscalationRecord{}, ErrCommandUnauthorized
+		}
+		if orig.State != EscalationSent {
+			unlock()
+			return EscalationRecord{}, ErrCommandConflict
 		}
 		if !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
 			unlock()
 			return EscalationRecord{}, ErrCommandConflict
 		}
 	case EscalationReturnedForInfo:
-		if orig.State != EscalationSent && orig.State != EscalationAccepted {
-			unlock()
-			return EscalationRecord{}, ErrCommandConflict
-		}
 		if caller.ActorRef != orig.TargetRecipientRef {
 			unlock()
 			return EscalationRecord{}, ErrCommandUnauthorized
+		}
+		if orig.State != EscalationSent && orig.State != EscalationAccepted {
+			unlock()
+			return EscalationRecord{}, ErrCommandConflict
 		}
 		if orig.State == EscalationSent && !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
 			unlock()
 			return EscalationRecord{}, ErrCommandConflict
 		}
 	case EscalationCancelled:
-		if orig.State != EscalationDrafted && orig.State != EscalationSent && orig.State != EscalationReturnedForInfo {
-			unlock()
-			return EscalationRecord{}, ErrCommandConflict
-		}
 		if caller.ActorRef != orig.InitiatedBy {
 			unlock()
 			return EscalationRecord{}, ErrCommandUnauthorized
 		}
+		if orig.State != EscalationDrafted && orig.State != EscalationSent && orig.State != EscalationReturnedForInfo {
+			unlock()
+			return EscalationRecord{}, ErrCommandConflict
+		}
 	case EscalationExpired:
+		if caller.ActorRef != orig.InitiatedBy && caller.ActorRef != orig.TargetRecipientRef {
+			okMgr, mErr := liveHasPerm(ctx, s.auth, caller, mgrPerm)
+			if mErr != nil || !okMgr {
+				unlock()
+				return EscalationRecord{}, ErrCommandUnauthorized
+			}
+		}
 		if orig.State != EscalationSent {
 			unlock()
 			return EscalationRecord{}, ErrCommandConflict
@@ -2975,13 +3253,11 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 			unlock()
 			return EscalationRecord{}, fmt.Errorf("%w: escalation %s cannot expire before deadline", ErrCommandConflict, escID)
 		}
-		if caller.ActorRef != orig.InitiatedBy && caller.ActorRef != orig.TargetRecipientRef {
-			okMgr, mErr := liveHasPerm(ctx, s.auth, caller, mgrPerm)
-			if mErr != nil || !okMgr {
-				unlock()
-				return EscalationRecord{}, ErrCommandUnauthorized
-			}
-		}
+	}
+	notifRecipient := orig.InitiatedBy
+	if targetState == EscalationCancelled {
+		// P3-1: Cancellation notifies the recipient rather than echoing back to the initiator.
+		notifRecipient = orig.TargetRecipientRef
 	}
 	notifID := newCommandID("enot")
 	outboxID := newCommandID("outbox")
@@ -2998,7 +3274,7 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 	upd.ResponseNote = strings.TrimSpace(note)
 	upd.Notifications = append(upd.Notifications, EscalationNotification{
 		NotificationID: notifID,
-		RecipientRef:   orig.InitiatedBy,
+		RecipientRef:   notifRecipient,
 		Message:        notifMsg,
 		DeliveryStatus: nStatus,
 		OutboxID:       outboxID,
@@ -3016,7 +3292,7 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 		TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 		TargetKind: string(orig.TargetKind), TargetID: orig.TargetID, EscalationID: escID,
 		ActorRef: caller.ActorRef, CorrelationID: caller.CorrelationID,
-		PayloadDigest: computeCanonicalDigest("escalation-notification", escID, notifID, orig.InitiatedBy, notifMsg),
+		PayloadDigest: computeCanonicalDigest("escalation-notification", escID, notifID, notifRecipient, notifMsg),
 		State:         obState, CreatedAt: now, UpdatedAt: now,
 	}
 	s.store.escalations[k] = cloneEscalationRecord(upd)
@@ -3028,7 +3304,7 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 	}
 	unlock()
 	if s.notifPort != nil {
-		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, orig.InitiatedBy, notifMsg), nil
+		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, notifRecipient, notifMsg)
 	}
 	return cloneEscalationRecord(upd), nil
 }
@@ -3076,6 +3352,15 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		unlock()
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandNotFound
 	}
+	// P1-3: Enforce LIVE target-object ACL & strict recipient authority BEFORE Type/State/Deadline checks!
+	if canInc, iErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); iErr != nil || !canInc {
+		unlock()
+		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandNotFound
+	}
+	if caller.ActorRef != orig.TargetRecipientRef {
+		unlock()
+		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandUnauthorized
+	}
 	if orig.Type != EscalationInvestigate || orig.TargetKind != Incident {
 		unlock()
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandInvariant
@@ -3084,20 +3369,9 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		unlock()
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
-	if orig.State == EscalationSent {
-		if !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
-			unlock()
-			return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
-		}
-		// CMD-09: Only the legitimate TargetRecipientRef may accept-and-handoff from "sent"!
-		if caller.ActorRef != orig.TargetRecipientRef {
-			unlock()
-			return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandUnauthorized
-		}
-	}
-	if canInc, iErr := canReadTargetLive(ctx, s.auth, caller, Incident, orig.TargetID); iErr != nil || !canInc {
+	if orig.State == EscalationSent && !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
 		unlock()
-		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandUnauthorized
+		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
 	incKey := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, orig.TargetID}
 	incSnap, iOK := s.store.incidents[incKey]
@@ -3113,7 +3387,7 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		unlock()
 		return EscalationRecord{}, CommandCaseHandoffResult{}, fErr
 	}
-	payloadDigest := computeCanonicalDigest("esc-investigate-case", caller.TenantRef, caller.EnvironmentRef, escID, orig.TargetID, existingCaseID, trimTitle, trimObj)
+	payloadDigest := computeCanonicalDigest("esc-investigate-case", caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, escID, orig.TargetID, existingCaseID, trimTitle, trimObj)
 	idemKey := "esc-case-" + escID
 	ob, obKey, foundOB := findOutboxByIdempotencyLocked(s.store, caller.TenantRef, caller.EnvironmentRef, "investigate-case-handoff", idemKey)
 	if orig.LinkedCaseID != "" {
@@ -3121,14 +3395,18 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		unlock()
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
+	var preDispatchedCaseID string
 	if foundOB {
-		if ob.PayloadDigest != payloadDigest {
+		if ob.ActorRef != caller.ActorRef || ob.PayloadDigest != payloadDigest {
 			unlock()
 			return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 		}
 		if ob.State == "reconciled" && ob.ExternalRef != "" {
 			unlock()
 			return cloneEscalationRecord(orig), CommandCaseHandoffResult{CaseID: ob.ExternalRef, CaseOwner: "Investigate", CreatedNew: false, OutboxID: ob.OutboxID}, nil
+		}
+		if ob.State == "dispatched" && ob.ExternalRef != "" {
+			preDispatchedCaseID = ob.ExternalRef
 		}
 	} else {
 		ob = CommandOutboxRecord{
@@ -3148,36 +3426,61 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	}
 	unlock()
 
-	// Phase 2 (outside lock): invoke Investigate handoff port with stable (OutboxID, IdempotencyKey).
-	handoff, err := s.caseHand.OpenOrLinkCaseFromCommand(ctx, caller, CommandCaseHandoffRequest{
-		OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
-		TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
-		IncidentID: orig.TargetID, ExistingCaseID: existingCaseID,
-		Title: trimTitle, Objective: trimObj,
-		Rationale: trimRat, ActorRef: caller.ActorRef, CorrelationID: caller.CorrelationID,
-	})
-	if err != nil || !cmdValidStrictID(handoff.CaseID) {
-		uErr, lErr := s.store.lockAndReload(ctx)
-		if lErr == nil {
-			curOB := s.store.outbox[obKey]
-			curOB.Attempts++
-			curOB.UpdatedAt = s.now()
-			if err != nil {
-				curOB.LastError = err.Error()
-			} else {
-				curOB.LastError = "invalid case id"
+	// Phase 2 (outside lock): invoke Investigate handoff port ONLY if not already dispatched!
+	var handoff CommandCaseHandoffResult
+	if preDispatchedCaseID != "" {
+		handoff = CommandCaseHandoffResult{CaseID: preDispatchedCaseID, CaseOwner: "Investigate", CreatedNew: false, OutboxID: ob.OutboxID}
+	} else {
+		var err error
+		handoff, err = s.caseHand.OpenOrLinkCaseFromCommand(ctx, caller, CommandCaseHandoffRequest{
+			OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			IncidentID: orig.TargetID, ExistingCaseID: existingCaseID,
+			Title: trimTitle, Objective: trimObj,
+			Rationale: trimRat, ActorRef: caller.ActorRef, CorrelationID: caller.CorrelationID,
+		})
+		if err != nil || !cmdValidStrictID(handoff.CaseID) {
+			uErr, lErr := s.store.lockAndReload(ctx)
+			if lErr == nil {
+				curOB := s.store.outbox[obKey]
+				curOB.Attempts++
+				curOB.UpdatedAt = s.now()
+				if err != nil {
+					curOB.LastError = err.Error()
+				} else {
+					curOB.LastError = "invalid case id"
+				}
+				s.store.outbox[obKey] = curOB
+				_ = s.store.persistLocked()
+				uErr()
 			}
-			s.store.outbox[obKey] = curOB
-			_ = s.store.persistLocked()
-			uErr()
+			if err != nil {
+				return EscalationRecord{}, CommandCaseHandoffResult{}, err
+			}
+			return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandInvariant
 		}
-		if err != nil {
-			return EscalationRecord{}, CommandCaseHandoffResult{}, err
+		handoff.CaseOwner = "Investigate"
+		handoff.OutboxID = ob.OutboxID
+		// Phase 2.5 (durable dispatched checkpoint): persist ExternalRef BEFORE Phase-3 domain commit!
+		unlock25, lErr := s.store.lockAndReload(ctx)
+		if lErr != nil {
+			return EscalationRecord{}, CommandCaseHandoffResult{}, lErr
 		}
-		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandInvariant
+		prevOB25 := s.store.outbox[obKey]
+		dispOB := prevOB25
+		dispOB.Attempts++
+		dispOB.State = "dispatched"
+		dispOB.ExternalRef = handoff.CaseID
+		dispOB.UpdatedAt = s.now()
+		s.store.outbox[obKey] = dispOB
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.outbox[obKey] = prevOB25
+			unlock25()
+			return EscalationRecord{}, CommandCaseHandoffResult{}, pErr
+		}
+		ob = dispOB
+		unlock25()
 	}
-	handoff.CaseOwner = "Investigate"
-	handoff.OutboxID = ob.OutboxID
 
 	// Phase 3 (under lock): atomically update BOTH Incident AND Escalation AND Relation AND Outbox in ONE write!
 	unlock3, err := s.store.lockAndReload(ctx)
@@ -3188,8 +3491,8 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	now3 := s.now()
 	curEsc, ok := s.store.escalations[k]
 	curInc, iOK := s.store.incidents[incKey]
-	curOB := s.store.outbox[obKey]
-	curOB.Attempts++
+	prevOB3 := s.store.outbox[obKey]
+	curOB := prevOB3
 	curOB.ExternalRef = handoff.CaseID
 	curOB.UpdatedAt = now3
 	if !ok || !iOK || curEsc.Revision != orig.Revision || curEsc.LinkedCaseID != "" || curInc.State == IncidentClosed ||
@@ -3197,9 +3500,13 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		curOB.State = "dispatched"
 		curOB.LastError = "reconcile-conflict: escalation or incident drifted during handoff"
 		s.store.outbox[obKey] = curOB
-		_ = s.store.persistLocked()
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.outbox[obKey] = prevOB3
+			return EscalationRecord{}, CommandCaseHandoffResult{}, pErr
+		}
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
+	prevRels := snapshotRelationsLocked(s.store)
 	updInc := cloneIncidentRecord(curInc)
 	if !cmdHasScope(updInc.LinkedCaseIDs, handoff.CaseID) {
 		updInc.LinkedCaseIDs = append(updInc.LinkedCaseIDs, handoff.CaseID)
@@ -3238,7 +3545,8 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	if err := s.store.persistLocked(); err != nil {
 		s.store.incidents[incKey] = curInc
 		s.store.escalations[k] = curEsc
-		s.store.outbox[obKey] = ob
+		s.store.outbox[obKey] = prevOB3
+		restoreRelationsLocked(s.store, prevRels)
 		return EscalationRecord{}, CommandCaseHandoffResult{}, err
 	}
 	return cloneEscalationRecord(updEsc), handoff, nil
@@ -3273,6 +3581,15 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 		unlock()
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
 	}
+	// P1-3: Enforce LIVE target-object ACL & strict recipient authority BEFORE Type/State/Deadline checks!
+	if canInc, iErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); iErr != nil || !canInc {
+		unlock()
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandNotFound
+	}
+	if caller.ActorRef != orig.TargetRecipientRef {
+		unlock()
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandUnauthorized
+	}
 	if orig.Type != EscalationGovern || orig.TargetKind != Incident {
 		unlock()
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandInvariant
@@ -3281,19 +3598,9 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 		unlock()
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
 	}
-	if orig.State == EscalationSent {
-		if !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
-			unlock()
-			return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
-		}
-		if caller.ActorRef != orig.TargetRecipientRef {
-			unlock()
-			return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandUnauthorized
-		}
-	}
-	if canInc, iErr := canReadTargetLive(ctx, s.auth, caller, Incident, orig.TargetID); iErr != nil || !canInc {
+	if orig.State == EscalationSent && !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
 		unlock()
-		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandUnauthorized
+		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
 	}
 	incSnap, iOK := s.store.incidents[cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, orig.TargetID}]
 	if !iOK {
@@ -3308,13 +3615,17 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 		unlock()
 		return EscalationRecord{}, GovernActionRequestReceipt{}, fErr
 	}
-	payloadDigest := computeCanonicalDigest("esc-govern-action", caller.TenantRef, caller.EnvironmentRef, escID, orig.TargetID, proposedAction, trimScope)
+	payloadDigest := computeCanonicalDigest("esc-govern-action", caller.TenantRef, caller.EnvironmentRef, caller.ActorRef, escID, orig.TargetID, proposedAction, trimScope)
 	idemKey := "esc-gov-" + escID
 	ob, obKey, foundOB := findOutboxByIdempotencyLocked(s.store, caller.TenantRef, caller.EnvironmentRef, "govern-action-request", idemKey)
+	var preDispatchedARID string
 	if foundOB {
-		if ob.PayloadDigest != payloadDigest {
+		if ob.ActorRef != caller.ActorRef || ob.PayloadDigest != payloadDigest {
 			unlock()
 			return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
+		}
+		if ob.State == "dispatched" && ob.ExternalRef != "" {
+			preDispatchedARID = ob.ExternalRef
 		}
 	} else {
 		initState := "pending"
@@ -3338,24 +3649,79 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	}
 	unlock()
 
-	if s.governPort == nil {
+	if s.governPort == nil && preDispatchedARID == "" {
 		return EscalationRecord{}, GovernActionRequestReceipt{
 			State: "blocked-no-canonical-owner", DecisionCreated: false, ExecutionTriggered: false,
 			AuthoritativeOwnerConfirmed: false, OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
 		}, ErrCommandExternalUnavailable
 	}
 
-	// Phase 2 (outside lock): call authoritative Govern port with stable (OutboxID, IdempotencyKey).
-	receipt, err := s.governPort.SubmitActionRequest(ctx, caller, CommandActionRequestInput{
-		OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
-		TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, IncidentID: orig.TargetID,
-		EscalationID: escID, ProposedAction: proposedAction, TargetScope: trimScope,
-		Rationale: trimRat, RequestedBy: caller.ActorRef, CorrelationID: caller.CorrelationID,
-	})
-	receipt.OutboxID = ob.OutboxID
-	receipt.IdempotencyKey = ob.IdempotencyKey
-	if receipt.DecisionCreated || receipt.ExecutionTriggered {
-		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandGovernBoundary
+	// Phase 2 (outside lock): call authoritative Govern port ONLY if not already dispatched!
+	var receipt GovernActionRequestReceipt
+	if preDispatchedARID != "" {
+		receipt = GovernActionRequestReceipt{
+			ActionRequestID: preDispatchedARID, State: "pending-govern-decision",
+			DecisionCreated: false, ExecutionTriggered: false,
+			AuthoritativeOwnerConfirmed: true, OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
+		}
+	} else {
+		var p2Err error
+		receipt, p2Err = s.governPort.SubmitActionRequest(ctx, caller, CommandActionRequestInput{
+			OutboxID: ob.OutboxID, IdempotencyKey: ob.IdempotencyKey,
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef, IncidentID: orig.TargetID,
+			EscalationID: escID, ProposedAction: proposedAction, TargetScope: trimScope,
+			Rationale: trimRat, RequestedBy: caller.ActorRef, CorrelationID: caller.CorrelationID,
+		})
+		receipt.OutboxID = ob.OutboxID
+		receipt.IdempotencyKey = ob.IdempotencyKey
+		if receipt.DecisionCreated || receipt.ExecutionTriggered {
+			return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandGovernBoundary
+		}
+		if p2Err != nil || !receipt.AuthoritativeOwnerConfirmed || !cmdValidStrictID(receipt.ActionRequestID) {
+			uErr, lErr := s.store.lockAndReload(ctx)
+			if lErr == nil {
+				curOB := s.store.outbox[obKey]
+				curOB.Attempts++
+				curOB.UpdatedAt = s.now()
+				if p2Err != nil {
+					if receipt.State == "blocked-no-canonical-owner" {
+						curOB.State = "blocked-no-canonical-owner"
+					} else {
+						curOB.State = "unavailable"
+					}
+					curOB.LastError = p2Err.Error()
+				} else {
+					curOB.State = "blocked-no-canonical-owner"
+					curOB.LastError = "govern receipt lacks authoritative owner confirmation"
+				}
+				s.store.outbox[obKey] = curOB
+				_ = s.store.persistLocked()
+				uErr()
+			}
+			if p2Err != nil {
+				return EscalationRecord{}, receipt, p2Err
+			}
+			return EscalationRecord{}, receipt, ErrCommandExternalUnavailable
+		}
+		// Phase 2.5 (durable dispatched checkpoint): record ActionRequestID BEFORE Phase-3 Escalation update!
+		unlock25, lErr := s.store.lockAndReload(ctx)
+		if lErr != nil {
+			return EscalationRecord{}, GovernActionRequestReceipt{}, lErr
+		}
+		prevOB25 := s.store.outbox[obKey]
+		dispOB := prevOB25
+		dispOB.Attempts++
+		dispOB.State = "dispatched"
+		dispOB.ExternalRef = receipt.ActionRequestID
+		dispOB.UpdatedAt = s.now()
+		s.store.outbox[obKey] = dispOB
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.outbox[obKey] = prevOB25
+			unlock25()
+			return EscalationRecord{}, GovernActionRequestReceipt{}, pErr
+		}
+		ob = dispOB
+		unlock25()
 	}
 
 	// Phase 3 (under lock): atomically reconcile Escalation + Outbox.
@@ -3365,34 +3731,19 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	}
 	defer unlock3()
 	now3 := s.now()
-	curOB := s.store.outbox[obKey]
-	curOB.Attempts++
+	prevOB3 := s.store.outbox[obKey]
+	curOB := prevOB3
 	curOB.UpdatedAt = now3
-	if err != nil {
-		if receipt.State == "blocked-no-canonical-owner" {
-			curOB.State = "blocked-no-canonical-owner"
-		} else {
-			curOB.State = "unavailable"
-		}
-		curOB.LastError = err.Error()
-		s.store.outbox[obKey] = curOB
-		_ = s.store.persistLocked()
-		return EscalationRecord{}, receipt, err
-	}
-	if !receipt.AuthoritativeOwnerConfirmed || !cmdValidStrictID(receipt.ActionRequestID) {
-		curOB.State = "blocked-no-canonical-owner"
-		curOB.LastError = "govern receipt lacks authoritative owner confirmation"
-		s.store.outbox[obKey] = curOB
-		_ = s.store.persistLocked()
-		return EscalationRecord{}, receipt, ErrCommandExternalUnavailable
-	}
 	cur, ok := s.store.escalations[k]
 	curOB.ExternalRef = receipt.ActionRequestID
 	if !ok || cur.Revision != orig.Revision || cur.GovernActionReqID != "" || (cur.State != EscalationSent && cur.State != EscalationAccepted) {
 		curOB.State = "dispatched"
 		curOB.LastError = "reconcile-conflict: escalation drifted during govern submission"
 		s.store.outbox[obKey] = curOB
-		_ = s.store.persistLocked()
+		if pErr := s.store.persistLocked(); pErr != nil {
+			s.store.outbox[obKey] = prevOB3
+			return EscalationRecord{}, GovernActionRequestReceipt{}, pErr
+		}
 		return EscalationRecord{}, GovernActionRequestReceipt{}, ErrCommandConflict
 	}
 	upd := cloneEscalationRecord(cur)
@@ -3415,7 +3766,7 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	s.store.outbox[obKey] = curOB
 	if err := s.store.persistLocked(); err != nil {
 		s.store.escalations[k] = cur
-		s.store.outbox[obKey] = ob
+		s.store.outbox[obKey] = prevOB3
 		return EscalationRecord{}, GovernActionRequestReceipt{}, err
 	}
 	return cloneEscalationRecord(upd), receipt, nil

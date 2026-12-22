@@ -45,14 +45,18 @@ func sourceFreshness(value *SourceFreshness, now time.Time) (*FreshnessProjectio
 		len(value.PolicyVersion) > 64 || (value.PolicyVersion != "" && (invalidScope(value.PolicyVersion) || !utf8.ValidString(value.PolicyVersion))) {
 		return nil, errFreshness
 	}
+	var exp time.Time
+	hasExp := false
 	if value.ExpiresAt != "" {
 		if len(value.ExpiresAt) > 48 || strings.TrimSpace(value.ExpiresAt) != value.ExpiresAt {
 			return nil, errFreshness
 		}
-		exp, expErr := time.Parse(time.RFC3339Nano, value.ExpiresAt)
+		var expErr error
+		exp, expErr = time.Parse(time.RFC3339Nano, value.ExpiresAt)
 		if expErr != nil || exp.IsZero() {
 			return nil, errFreshness
 		}
+		hasExp = true
 	}
 	result := &FreshnessProjection{State: "unknown", Source: value.Source, PolicyVersion: value.PolicyVersion}
 	switch value.Health {
@@ -67,13 +71,23 @@ func sourceFreshness(value *SourceFreshness, now time.Time) (*FreshnessProjectio
 		return nil, errFreshness
 	}
 	if value.ObservedAt == "" {
+		if hasExp && result.State != "source-unavailable" && !now.Before(exp) {
+			result.State = "stale"
+		}
 		return result, nil
 	}
 	observed, err := time.Parse(time.RFC3339Nano, value.ObservedAt)
 	if err != nil || observed.IsZero() || strings.TrimSpace(value.ObservedAt) != value.ObservedAt {
 		return nil, errFreshness
 	}
+	if hasExp && !exp.After(observed) {
+		return nil, errFreshness
+	}
 	result.ObservedAt = observed.UTC().Format(time.RFC3339Nano)
+	if hasExp && result.State != "source-unavailable" && !now.Before(exp) {
+		result.State = "stale"
+		return result, nil
+	}
 	if result.State != "unknown" {
 		return result, nil // explicit owner health takes precedence
 	}
