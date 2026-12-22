@@ -782,7 +782,7 @@ func resolveCommandIdentity(
 		if !tm.Exists || !tm.Active || !tm.Eligible || tm.TenantRef != tenantRef || tm.EnvironmentRef != envRef {
 			return ErrCommandInvalidInput
 		}
-		if ownerRef != "" && len(tm.MemberRefs) > 0 && !cmdHasScope(tm.MemberRefs, ownerRef) && !cmdHasScope(resolvedUser.TeamRefs, teamRef) {
+		if ownerRef != "" && !cmdHasScope(tm.MemberRefs, ownerRef) && !cmdHasScope(resolvedUser.TeamRefs, teamRef) {
 			return ErrCommandConflict
 		}
 	}

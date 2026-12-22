@@ -614,6 +614,29 @@ func (s *IncidentService) UpdateSourceFreshness(ctx context.Context, caller Comm
 	)
 }
 
+// revalidateCaseHandoffAccess re-verifies LIVE Investigate Case access through the authoritative
+// Investigate owner before returning any cached ("reconciled" or "dispatched") Case handoff,
+// ensuring idempotency NEVER bypasses Case revocation or permission revocation (incident-coordination §16).
+func revalidateCaseHandoffAccess(ctx context.Context, auth CommandAccessAuthorizer, caseHand InvestigateCaseHandoffPort, caller CommandCallerContext, caseID string) error {
+	if caseHand == nil || !cmdValidStrictID(caseID) {
+		return ErrCommandNotFound
+	}
+	okRead, rErr := liveHasPerm(ctx, auth, caller, PermInvestigateCaseRead)
+	if rErr != nil || !okRead {
+		return ErrCommandUnauthorized
+	}
+	if summaryOwner, ok := caseHand.(InvestigateCaseReadPort); ok {
+		sum, err := summaryOwner.ReadAuthorizedCaseSummary(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, caseID)
+		if err != nil {
+			return err
+		}
+		if sum == nil {
+			return ErrCommandNotFound
+		}
+	}
+	return nil
+}
+
 // OpenOrLinkInvestigateCase hands off an Incident to Investigate using a 3-phase durable outbox
 // with stable pre-send identity, idempotency, and crash reconciliation (CMD-04, CMD-10).
 func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller CommandCallerContext, incidentID, existingCaseID, title, objective, rationale string) (CommandCaseHandoffResult, error) {
@@ -669,16 +692,15 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	}
 	ob, obKey, foundOB := findOutboxByIdempotencyLocked(s.store, caller.TenantRef, caller.EnvironmentRef, "investigate-case-handoff", idemKey)
 	var preDispatchedCaseID string
+	var cachedReconciledCaseID string
 	if foundOB {
 		if ob.ActorRef != caller.ActorRef || ob.PayloadDigest != payloadDigest {
 			unlock()
 			return CommandCaseHandoffResult{}, ErrCommandConflict
 		}
 		if ob.State == "reconciled" && ob.ExternalRef != "" {
-			unlock()
-			return CommandCaseHandoffResult{CaseID: ob.ExternalRef, CaseOwner: "Investigate", CreatedNew: false, IncidentMutated: false, OutboxID: ob.OutboxID}, nil
-		}
-		if ob.State == "dispatched" && ob.ExternalRef != "" {
+			cachedReconciledCaseID = ob.ExternalRef
+		} else if ob.State == "dispatched" && ob.ExternalRef != "" {
 			preDispatchedCaseID = ob.ExternalRef
 		}
 	} else {
@@ -699,9 +721,19 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 	}
 	unlock()
 
+	if cachedReconciledCaseID != "" {
+		if err := revalidateCaseHandoffAccess(ctx, s.auth, s.caseHand, caller, cachedReconciledCaseID); err != nil {
+			return CommandCaseHandoffResult{}, err
+		}
+		return CommandCaseHandoffResult{CaseID: cachedReconciledCaseID, CaseOwner: "Investigate", CreatedNew: false, IncidentMutated: false, OutboxID: ob.OutboxID}, nil
+	}
+
 	// Phase 2 (outside lock): call Investigate handoff port ONLY if not already dispatched!
 	var res CommandCaseHandoffResult
 	if preDispatchedCaseID != "" {
+		if err := revalidateCaseHandoffAccess(ctx, s.auth, s.caseHand, caller, preDispatchedCaseID); err != nil {
+			return CommandCaseHandoffResult{}, err
+		}
 		res = CommandCaseHandoffResult{CaseID: preDispatchedCaseID, CaseOwner: "Investigate", CreatedNew: false, OutboxID: ob.OutboxID}
 	} else {
 		var err error
@@ -999,15 +1031,16 @@ func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller Comma
 	if err != nil {
 		return CommandOutboxRecord{}, err
 	}
-	defer unlock()
 	ob, ok := s.store.outbox[obKey]
 	if !ok {
+		unlock()
 		return CommandOutboxRecord{}, ErrCommandNotFound
 	}
 	// P1-1: Verify LIVE target-object read authority BEFORE disclosing ob or ExternalRef (uniform 404 anti-oracle)!
 	if ob.TargetKind == string(Incident) || ob.TargetKind == string(Task) {
 		canTarget, tErr := canReadTargetLive(ctx, s.auth, caller, Kind(ob.TargetKind), ob.TargetID)
 		if tErr != nil || !canTarget {
+			unlock()
 			return CommandOutboxRecord{}, ErrCommandNotFound
 		}
 	}
@@ -1017,16 +1050,19 @@ func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller Comma
 		okCreate, e1 := liveHasPerm(ctx, s.auth, caller, PermInvestigateCaseCreate)
 		okRead, e2 := liveHasPerm(ctx, s.auth, caller, PermInvestigateCaseRead)
 		if e1 != nil || e2 != nil || (!okCreate && !okRead) {
+			unlock()
 			return CommandOutboxRecord{}, ErrCommandUnauthorized
 		}
 	case "govern-action-request":
 		okGov, gErr := liveHasPerm(ctx, s.auth, caller, PermGovernActionRequestCreate)
 		if gErr != nil || !okGov {
+			unlock()
 			return CommandOutboxRecord{}, ErrCommandUnauthorized
 		}
 	case "shared-export-handoff":
 		okExp, exErr := liveHasPerm(ctx, s.auth, caller, PermSharedReportExport)
 		if exErr != nil || !okExp {
+			unlock()
 			return CommandOutboxRecord{}, ErrCommandUnauthorized
 		}
 	}
@@ -1037,14 +1073,47 @@ func (s *IncidentService) ReconcileOutboxEntry(ctx context.Context, caller Comma
 		}
 	}
 	if !actorOK {
+		unlock()
 		return CommandOutboxRecord{}, ErrCommandUnauthorized
 	}
-	if ob.State == "reconciled" {
-		return ob, nil
-	}
-	if ob.State != "dispatched" || ob.ExternalRef == "" {
+	if ob.State != "reconciled" && (ob.State != "dispatched" || ob.ExternalRef == "") {
+		unlock()
 		return CommandOutboxRecord{}, ErrCommandConflict
 	}
+	// Revalidate live Investigate Case access OUTSIDE s.store lock to prevent returning/linking a revoked Case!
+	if ob.Kind == "investigate-case-handoff" && ob.ExternalRef != "" {
+		caseIDToVerify := ob.ExternalRef
+		wasReconciled := ob.State == "reconciled"
+		reconciledOB := ob
+		unlock()
+		if err := revalidateCaseHandoffAccess(ctx, s.auth, s.caseHand, caller, caseIDToVerify); err != nil {
+			return CommandOutboxRecord{}, err
+		}
+		if wasReconciled {
+			return reconciledOB, nil
+		}
+		unlock, err = s.store.lockAndReload(ctx)
+		if err != nil {
+			return CommandOutboxRecord{}, err
+		}
+		ob, ok = s.store.outbox[obKey]
+		if !ok {
+			unlock()
+			return CommandOutboxRecord{}, ErrCommandNotFound
+		}
+		if ob.State == "reconciled" {
+			unlock()
+			return ob, nil
+		}
+		if ob.State != "dispatched" || ob.ExternalRef != caseIDToVerify {
+			unlock()
+			return CommandOutboxRecord{}, ErrCommandConflict
+		}
+	} else if ob.State == "reconciled" {
+		unlock()
+		return ob, nil
+	}
+	defer unlock()
 	now := s.now()
 	origOB := ob
 	var rollbackIncKey *cmdScopedKey
@@ -2273,10 +2342,10 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 	}
 	unlock()
 
-	// Phase 2: Execute each included item using live-wired services & checkpoint durable per-item results!
-	asgnSvc := &AssignmentService{store: s.store, auth: s.auth, idRes: s.idRes, policy: s.policy, now: s.now}
-	prioSvc := &PriorityService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-
+	// Phase 2: Execute EACH included item AND checkpoint its durable BulkJobResult ATOMICALLY
+	// in ONE single persistLocked() commit so a crash or persist failure can NEVER leave a mutated
+	// Incident/Task with a "pending" BulkItemResult (zero double-mutation on recovery/retry, bulk-coordination §16)!
+	trimRat := strings.TrimSpace(rationale)
 	succeeded, failed, interrupted := 0, 0, 0
 	for idx, item := range prev.Included {
 		resIdx := includedOffset + idx
@@ -2292,64 +2361,176 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 		}
 		itemNow := s.now()
 		var itemRes BulkItemResult
+		var preErrReason string
 		if !s.canReadLive(ctx, caller, item.Kind, item.ID) || !s.canMutateLive(ctx, caller, prev.Action, item.Kind) {
-			failed++
-			itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "live-acl-revoked", BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			preErrReason = "live-acl-revoked"
 		} else {
-			var itemFresh *SourceFreshness
-			if item.Kind == Incident {
-				if inc, iOK := s.store.GetIncident(caller.TenantRef, caller.EnvironmentRef, item.ID); iOK {
-					itemFresh = inc.SourceFreshness
+			// Enforce per-item Class-2 policy + live mutation permission matching Assign / UpdateCommandFactors!
+			var reqPerm, capID, actName string
+			if prev.Action == BulkAssign {
+				reqPerm, capID, actName = PermIncidentManage, "CAP-CMD-102", "assignment.assign"
+				if item.Kind == Task {
+					reqPerm = PermTaskManage
 				}
 			} else {
-				if tsk, tOK := s.store.GetTask(caller.TenantRef, caller.EnvironmentRef, item.ID); tOK {
-					itemFresh = tsk.SourceFreshness
-				}
+				reqPerm, capID, actName = PermCommandCoordinate, "CAP-CMD-104", "factors.update-command"
 			}
-			if _, fErr := checkFreshnessForMutation(itemFresh, itemNow); fErr != nil {
-				failed++
-				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
-			} else {
-				var execErr error
-				var afterRev uint64
-				if prev.Action == BulkAssign {
-					afterRev, execErr = asgnSvc.Assign(ctx, caller, AssignRequest{
-						Kind: item.Kind, TargetID: item.ID, ExpectedRevision: item.ExpectedRevision,
-						NewOwner: prev.Value, Rationale: rationale,
-					})
-				} else {
-					_, afterRev, execErr = prioSvc.UpdateCommandFactorsWithRevision(ctx, caller, UpdateCommandFactorsRequest{
-						Kind: item.Kind, ObjectID: item.ID, ExpectedRevision: item.ExpectedRevision,
-						Priority: prev.Value, Rationale: rationale,
-					})
-				}
-				if execErr != nil {
-					failed++
-					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: execErr.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
-				} else {
-					succeeded++
-					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "succeeded", BeforeRev: item.ExpectedRevision, AfterRev: afterRev, ProcessedAt: &itemNow}
-				}
+			if aErr := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, reqPerm, item.Kind, item.ID, capID, actName); aErr != nil {
+				preErrReason = aErr.Error()
 			}
 		}
-		job.Results[resIdx] = itemRes
-		// Durable per-item checkpoint after EVERY item so crashes never lose progress; abort cleanly on persist failure (CMD-05 / P2-4)!
+		// Resolve target principal outside lock for BulkAssign (team membership checked with effective team inside lock).
+		if preErrReason == "" && prev.Action == BulkAssign {
+			if idErr := resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, prev.Value, "", false); idErr != nil {
+				preErrReason = idErr.Error()
+			}
+		}
+
+		// Atomic single-commit lock for BOTH target item mutation AND BulkJob per-item checkpoint!
 		uItem, lErr := s.store.lockAndReload(ctx)
 		if lErr != nil {
 			return BulkJobRecord{}, lErr
 		}
-		prevJob := s.store.bulkJobs[jk]
+		prevJob, jOK := s.store.bulkJobs[jk]
+		if !jOK || prevJob.State != "executing" {
+			uItem()
+			return BulkJobRecord{}, ErrCommandConflict
+		}
 		curJob := cloneBulkJobRecord(prevJob)
+		tk := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, item.ID}
+		var rbInc *CommandIncidentRecord
+		var rbTsk *CommandTaskRecord
+
+		if preErrReason != "" {
+			itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: preErrReason, BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+		} else if item.Kind == Incident {
+			origInc, iOK := s.store.incidents[tk]
+			if !iOK {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandNotFound.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if _, fErr := checkFreshnessForMutation(origInc.SourceFreshness, itemNow); fErr != nil {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if origInc.State == IncidentClosed {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandInvariant.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if origInc.Revision != item.ExpectedRevision {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandConflict.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else {
+				var mutErr error
+				updInc := cloneIncidentRecord(origInc)
+				if prev.Action == BulkAssign {
+					if origInc.TeamRef != "" {
+						mutErr = resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, prev.Value, origInc.TeamRef, false)
+					}
+					if mutErr == nil {
+						updInc.OwnerRef = prev.Value
+						updInc.AssignmentState = "assigned"
+						mutErr = closeAndAppendOwnershipPeriod(&updInc.OwnershipHistory, updInc.OwnerRef, updInc.TeamRef, caller.ActorRef, "CAP-CMD-102:assign", trimRat, itemNow)
+					}
+					if mutErr == nil {
+						supersedePendingProposals(updInc.Proposals, "", "superseded-by-reassignment")
+						updInc.Revision++
+						updInc.UpdatedAt = itemNow
+						updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
+							AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+							Action: "assignment.assign", Capability: "CAP-CMD-102", TargetKind: "incident", TargetID: item.ID,
+							Rationale: trimRat, CorrelationID: caller.CorrelationID,
+						})
+					}
+				} else {
+					updInc.Factors.Priority = &Dimension{Value: prev.Value, Source: "command:" + caller.ActorRef, ObservedAt: itemNow.UTC().Format(time.RFC3339Nano)}
+					updInc.Revision++
+					updInc.UpdatedAt = itemNow
+					updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
+						AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+						Action: "factors.update-command", Capability: "CAP-CMD-104", TargetKind: "incident", TargetID: item.ID,
+						Rationale: trimRat, CorrelationID: caller.CorrelationID,
+					})
+				}
+				if mutErr != nil {
+					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: mutErr.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+				} else {
+					cp := cloneIncidentRecord(origInc)
+					rbInc = &cp
+					s.store.incidents[tk] = updInc
+					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "succeeded", BeforeRev: item.ExpectedRevision, AfterRev: updInc.Revision, ProcessedAt: &itemNow}
+				}
+			}
+		} else {
+			origTsk, tOK := s.store.tasks[tk]
+			if !tOK {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandNotFound.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if _, fErr := checkFreshnessForMutation(origTsk.SourceFreshness, itemNow); fErr != nil {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if origTsk.State.IsTerminal() {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandInvariant.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if origTsk.Revision != item.ExpectedRevision {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandConflict.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else {
+				var mutErr error
+				updTsk := cloneTaskRecord(origTsk)
+				if prev.Action == BulkAssign {
+					if origTsk.TeamRef != "" {
+						mutErr = resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, prev.Value, origTsk.TeamRef, false)
+					}
+					if mutErr == nil {
+						updTsk.OwnerRef = prev.Value
+						updTsk.AssignmentState = "assigned"
+						mutErr = closeAndAppendOwnershipPeriod(&updTsk.OwnershipHistory, updTsk.OwnerRef, updTsk.TeamRef, caller.ActorRef, "CAP-CMD-102:assign", trimRat, itemNow)
+					}
+					if mutErr == nil {
+						supersedePendingProposals(updTsk.Proposals, "", "superseded-by-reassignment")
+						updTsk.Revision++
+						updTsk.UpdatedAt = itemNow
+						updTsk.AuditTrail = append(updTsk.AuditTrail, CommandAuditEntry{
+							AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+							Action: "assignment.assign", Capability: "CAP-CMD-102", TargetKind: "task", TargetID: item.ID,
+							Rationale: trimRat, CorrelationID: caller.CorrelationID,
+						})
+					}
+				} else {
+					updTsk.Priority = prev.Value
+					updTsk.Factors.Priority = &Dimension{Value: prev.Value, Source: "command:" + caller.ActorRef, ObservedAt: itemNow.UTC().Format(time.RFC3339Nano)}
+					updTsk.Revision++
+					updTsk.UpdatedAt = itemNow
+					updTsk.AuditTrail = append(updTsk.AuditTrail, CommandAuditEntry{
+						AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+						Action: "factors.update-command", Capability: "CAP-CMD-104", TargetKind: "task", TargetID: item.ID,
+						Rationale: trimRat, CorrelationID: caller.CorrelationID,
+					})
+				}
+				if mutErr != nil {
+					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: mutErr.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+				} else {
+					cp := cloneTaskRecord(origTsk)
+					rbTsk = &cp
+					s.store.tasks[tk] = updTsk
+					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "succeeded", BeforeRev: item.ExpectedRevision, AfterRev: updTsk.Revision, ProcessedAt: &itemNow}
+				}
+			}
+		}
+
 		if resIdx < len(curJob.Results) {
 			curJob.Results[resIdx] = itemRes
 		}
 		s.store.bulkJobs[jk] = curJob
 		if pErr := s.store.persistLocked(); pErr != nil {
+			// Atomic rollback of BOTH target item mutation AND BulkJob checkpoint!
+			if rbInc != nil {
+				s.store.incidents[tk] = *rbInc
+			}
+			if rbTsk != nil {
+				s.store.tasks[tk] = *rbTsk
+			}
 			s.store.bulkJobs[jk] = prevJob
 			uItem()
 			return BulkJobRecord{}, pErr
 		}
 		uItem()
+		if itemRes.Status == "succeeded" {
+			succeeded++
+		} else {
+			failed++
+		}
+		job.Results[resIdx] = itemRes
 	}
 
 	state := "completed"
@@ -3396,16 +3577,15 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 	}
 	var preDispatchedCaseID string
+	var cachedEscCaseID string
 	if foundOB {
 		if ob.ActorRef != caller.ActorRef || ob.PayloadDigest != payloadDigest {
 			unlock()
 			return EscalationRecord{}, CommandCaseHandoffResult{}, ErrCommandConflict
 		}
 		if ob.State == "reconciled" && ob.ExternalRef != "" {
-			unlock()
-			return cloneEscalationRecord(orig), CommandCaseHandoffResult{CaseID: ob.ExternalRef, CaseOwner: "Investigate", CreatedNew: false, OutboxID: ob.OutboxID}, nil
-		}
-		if ob.State == "dispatched" && ob.ExternalRef != "" {
+			cachedEscCaseID = ob.ExternalRef
+		} else if ob.State == "dispatched" && ob.ExternalRef != "" {
 			preDispatchedCaseID = ob.ExternalRef
 		}
 	} else {
@@ -3426,9 +3606,19 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	}
 	unlock()
 
+	if cachedEscCaseID != "" {
+		if err := revalidateCaseHandoffAccess(ctx, s.auth, s.caseHand, caller, cachedEscCaseID); err != nil {
+			return EscalationRecord{}, CommandCaseHandoffResult{}, err
+		}
+		return cloneEscalationRecord(orig), CommandCaseHandoffResult{CaseID: cachedEscCaseID, CaseOwner: "Investigate", CreatedNew: false, OutboxID: ob.OutboxID}, nil
+	}
+
 	// Phase 2 (outside lock): invoke Investigate handoff port ONLY if not already dispatched!
 	var handoff CommandCaseHandoffResult
 	if preDispatchedCaseID != "" {
+		if err := revalidateCaseHandoffAccess(ctx, s.auth, s.caseHand, caller, preDispatchedCaseID); err != nil {
+			return EscalationRecord{}, CommandCaseHandoffResult{}, err
+		}
 		handoff = CommandCaseHandoffResult{CaseID: preDispatchedCaseID, CaseOwner: "Investigate", CreatedNew: false, OutboxID: ob.OutboxID}
 	} else {
 		var err error

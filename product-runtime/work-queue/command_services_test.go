@@ -195,7 +195,7 @@ func (r *stubCmdIdentityResolver) AddScopeDefaults(tenant, env string) {
 	for _, tm := range []string{"soc-tier2", "soc-tier3", "soc-ir", "soc-1", "soc-2"} {
 		r.teams[cmdScopedKey{tenant, env, tm}] = ResolvedCommandTeam{
 			TeamRef: tm, TenantRef: tenant, EnvironmentRef: env,
-			Exists: true, Active: true, Eligible: true,
+			Exists: true, Active: true, Eligible: true, MemberRefs: append([]string(nil), actors...),
 		}
 	}
 }

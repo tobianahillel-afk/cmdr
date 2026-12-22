@@ -899,9 +899,13 @@ func TestLot6_HostAdaptersDurabilityAndEdgeCoverage(t *testing.T) {
 // driftAfterCaseHandoffPort delegates to the REAL durable CaseBridge (creating a real Case on disk),
 // then triggers a real concurrent callback (e.g. advancing Escalation revision) BEFORE Phase-3 runs!
 type driftAfterCaseHandoffPort struct {
-	inner      queue.InvestigateCaseHandoffPort
+	inner      *WorkspaceInvestigateCaseBridge
 	onDisposed func(res queue.CommandCaseHandoffResult)
 	calls      int
+}
+
+func (p *driftAfterCaseHandoffPort) ReadAuthorizedCaseSummary(ctx context.Context, principal, tenant, env, caseID string) (*queue.LinkedCaseSummary, error) {
+	return p.inner.ReadAuthorizedCaseSummary(ctx, principal, tenant, env, caseID)
 }
 
 func (p *driftAfterCaseHandoffPort) OpenOrLinkCaseFromCommand(ctx context.Context, caller queue.CommandCallerContext, req queue.CommandCaseHandoffRequest) (queue.CommandCaseHandoffResult, error) {
@@ -1119,9 +1123,20 @@ func TestLot6_Section77_RealPostHandoffFailureAndInterruptedBulkRecovery(t *test
 	if incPost, ok := ws2.CommandStore.GetIncident("tenant-a", "prod", "inc-rec-1"); !ok || len(incPost.LinkedCaseIDs) != 1 || incPost.LinkedCaseIDs[0] != createdCaseID {
 		t.Fatalf("§77 post-reconcile Incident must link exact case %q, got %+v", createdCaseID, incPost.LinkedCaseIDs)
 	}
-	// Verify cases.json contains EXACTLY 1 Case (zero duplicates)!
+	// Verify case_bridge.json contains EXACTLY 1 Case (zero duplicates), and revoking Case blocks cached handoff replay!
 	if len(ws2.CaseBridge.cases) != 1 {
 		t.Fatalf("§77 expected exactly 1 canonical Case on disk after reconciliation, got %d", len(ws2.CaseBridge.cases))
+	}
+	// Codex P1 E2E: OpenOrLinkInvestigateCase -> revoke Case in WorkspaceInvestigateCaseBridge -> cached replay MUST fail ErrCommandNotFound!
+	e2eOpen, err := ws2.IncidentSvc.OpenOrLinkInvestigateCase(ctx, alice, "inc-rec-1", "", "Revoke Check E2E", "Obj", "codex e2e")
+	if err != nil || e2eOpen.CaseID == "" {
+		t.Fatalf("OpenOrLinkInvestigateCase revoke check: %+v err=%v", e2eOpen, err)
+	}
+	if err := ws2.CaseBridge.RevokeCase("tenant-a", "prod", e2eOpen.CaseID); err != nil {
+		t.Fatalf("RevokeCase: %v", err)
+	}
+	if leaked, err := ws2.IncidentSvc.OpenOrLinkInvestigateCase(ctx, alice, "inc-rec-1", "", "Revoke Check E2E", "Obj", "codex e2e"); !errors.Is(err, queue.ErrCommandNotFound) || leaked.CaseID != "" {
+		t.Fatalf("Codex P1 E2E: cached handoff replay after CaseBridge.RevokeCase must fail ErrCommandNotFound without leak, got %+v err=%v", leaked, err)
 	}
 	// Reconcile Govern handoff -> Escalation linked, Govern backend call count remains EXACTLY 1!
 	recGovOB, err := ws2.IncidentSvc.ReconcileOutboxEntry(ctx, bob, createdOutboxGovID)

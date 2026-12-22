@@ -467,6 +467,13 @@ func TestLot6_CMD04_TransactionalOutboxIdempotencyAndReconciliation(t *testing.T
 	if err != nil {
 		t.Fatalf("reload store: %v", err)
 	}
+	// Seed authoritative Investigate Case so live revalidation on ReconcileOutboxEntry passes!
+	f.casePort.mu.Lock()
+	if f.casePort.cases == nil {
+		f.casePort.cases = make(map[string]*LinkedCaseSummary)
+	}
+	f.casePort.cases["case-external-99"] = &LinkedCaseSummary{CaseID: "case-external-99", Status: "investigating", LinkSource: "Shared", StatusSource: "Investigate"}
+	f.casePort.mu.Unlock()
 	reloadedIncSvc, _ := NewIncidentService(reloadedStore, f.pol, f.casePort, f.govPort)
 	reloadedIncSvc.WithAuthorizer(f.owner).WithOwnerServiceAuthorizer(f.auth).WithGovernResultOwner(f.govRes)
 	recCaseOB, err := reloadedIncSvc.ReconcileOutboxEntry(ctx, alice, "ob-crash-case")
@@ -1474,6 +1481,13 @@ func TestLot6_CoverageHardeningEdgePaths(t *testing.T) {
 	escRecTarget, _ := f.escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{
 		TargetKind: Incident, TargetID: "inc-cov", Type: EscalationInvestigate, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "rec",
 	})
+	// Seed authoritative Investigate Case so live revalidation on ReconcileOutboxEntry passes!
+	f.casePort.mu.Lock()
+	if f.casePort.cases == nil {
+		f.casePort.cases = make(map[string]*LinkedCaseSummary)
+	}
+	f.casePort.cases["case-esc-rec"] = &LinkedCaseSummary{CaseID: "case-esc-rec", Status: "investigating", LinkSource: "Shared", StatusSource: "Investigate"}
+	f.casePort.mu.Unlock()
 	f.store.mu.Lock()
 	f.store.outbox[cmdScopedKey{"tenant-a", "prod", "ob-esc-rec"}] = CommandOutboxRecord{
 		OutboxID: "ob-esc-rec", IdempotencyKey: "k-esc-rec", Kind: "investigate-case-handoff",
@@ -2697,9 +2711,9 @@ func TestLot6_L2R1_P1_5_To_P1_7_And_P2_RealFailureInjectionAndInvariants(t *test
 	bkWrites := 0
 	f.store.beforePersist = func() error {
 		bkWrites++
-		// 1=Phase1 executing, 2=item1 mutation, 3=item1 checkpoint, 4=item2 mutation, 5=item2 checkpoint FAIL!
-		if bkWrites == 5 {
-			return errors.New("injected crash on item2 checkpoint")
+		// 1=Phase1 executing, 2=item1 atomic mut+ckpt, 3=item2 atomic mut+ckpt FAIL!
+		if bkWrites == 3 {
+			return errors.New("injected crash on item2 atomic commit")
 		}
 		return nil
 	}
@@ -2762,8 +2776,8 @@ func TestLot6_L2R1_P1_5_To_P1_7_And_P2_RealFailureInjectionAndInvariants(t *test
 	finWrites := 0
 	diskStoreA.beforePersist = func() error {
 		finWrites++
-		// 1=executing, 2=item1 mut, 3=item1 ckpt, 4=item2 mut, 5=item2 ckpt, 6=finalize FAIL!
-		if finWrites == 6 {
+		// 1=executing, 2=item1 atomic mut+ckpt, 3=item2 atomic mut+ckpt, 4=finalize FAIL!
+		if finWrites == 4 {
 			return errors.New("injected crash on finalize")
 		}
 		return nil
@@ -3262,4 +3276,232 @@ func TestLot6_L2R1_AdversarialBranchesAndRollbackCoverage(t *testing.T) {
 	if obRec, err := f.incSvc.ReconcileOutboxEntry(ctx, bob, govOBID); err != nil || obRec.State != "reconciled" {
 		t.Fatalf("P1-1 ReconcileOutboxEntry govern valid failed: %+v err=%v", obRec, err)
 	}
+
+	// 7. Codex PR #267 Regression 1 (P1): Revoked Case MUST fail live revalidation on cached OpenOrLinkInvestigateCase,
+	// HandoffToInvestigate, and ReconcileOutboxEntry (idempotency NEVER bypasses revocation)!
+	openRes, err := f.incSvc.OpenOrLinkInvestigateCase(ctx, alice, incRelRes.Incident.IncidentID, "", "Codex Revoke Case", "Obj", "codex p1")
+	if err != nil || openRes.CaseID == "" {
+		t.Fatalf("OpenOrLinkInvestigateCase codex p1: %+v err=%v", openRes, err)
+	}
+	// Repeat while valid -> succeeds!
+	if repOK, err := f.incSvc.OpenOrLinkInvestigateCase(ctx, alice, incRelRes.Incident.IncidentID, "", "Codex Revoke Case", "Obj", "codex p1"); err != nil || repOK.CaseID != openRes.CaseID {
+		t.Fatalf("valid cached handoff replay failed: %+v err=%v", repOK, err)
+	}
+	// Revoke the Case in Investigate -> repeating OpenOrLinkInvestigateCase MUST fail ErrCommandNotFound with zero CaseID leak!
+	f.casePort.mu.Lock()
+	delete(f.casePort.cases, openRes.CaseID)
+	f.casePort.mu.Unlock()
+	if leaked, err := f.incSvc.OpenOrLinkInvestigateCase(ctx, alice, incRelRes.Incident.IncidentID, "", "Codex Revoke Case", "Obj", "codex p1"); !errors.Is(err, ErrCommandNotFound) || leaked.CaseID != "" {
+		t.Fatalf("Codex P1: revoked Case replay must fail ErrCommandNotFound without leak, got %+v err=%v", leaked, err)
+	}
+	// Revoked Case on ReconcileOutboxEntry must ALSO fail ErrCommandNotFound without leaking ExternalRef!
+	if leakedOB, err := f.incSvc.ReconcileOutboxEntry(ctx, alice, openRes.OutboxID); !errors.Is(err, ErrCommandNotFound) || leakedOB.ExternalRef != "" {
+		t.Fatalf("Codex P1: revoked Case ReconcileOutboxEntry must fail ErrCommandNotFound without leak, got %+v err=%v", leakedOB, err)
+	}
+
+	// 8. Codex PR #267 Regression 2 (P2): Atomic BulkAssign commit — crash on item 2 commit rolls back item 2 completely;
+	// recovery + retry mutates item 2 EXACTLY ONCE (exact Revision==2, exact 1 OwnershipPeriod, ZERO double-mutation)!
+	for _, id := range []string{"inc-cdx-b1", "inc-cdx-b2"} {
+		if _, err := f.incSvc.CreateOrDeduplicateIncident(ctx, ownerSvc, CreateIncidentRequest{
+			IncidentID: id, Title: "Codex Bulk " + id, Priority: "p2",
+			SourceRef: "edr", SourceVersion: "v1", SourceFreshness: freshOwnerSource(time.Now().UTC(), "edr"), Rationale: "cdx bulk",
+		}); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	cdxPrev, err := f.bulkSvc.PreviewBulkAction(ctx, alice, BulkAssign, "bob", []BulkTarget{
+		{Kind: Incident, ID: "inc-cdx-b1"}, {Kind: Incident, ID: "inc-cdx-b2"},
+	})
+	if err != nil {
+		t.Fatalf("PreviewBulkAction cdx: %v", err)
+	}
+	f.store.mu.Lock()
+	cdxWrites := 0
+	f.store.beforePersist = func() error {
+		cdxWrites++
+		if cdxWrites == 3 { // 1=executing, 2=item1 atomic commit, 3=item2 atomic commit FAIL!
+			return errors.New("codex item2 atomic commit fail")
+		}
+		return nil
+	}
+	f.store.mu.Unlock()
+	if _, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, cdxPrev.PreviewID, "codex bulk assign", ""); err == nil {
+		t.Fatal("expected Codex item2 atomic commit failure")
+	}
+	f.store.mu.Lock()
+	f.store.beforePersist = nil
+	var cdxJobID string
+	for _, j := range f.store.bulkJobs {
+		if j.PreviewID == cdxPrev.PreviewID {
+			cdxJobID = j.JobID
+		}
+	}
+	f.store.mu.Unlock()
+	// Verify item 2 was rolled back completely (still Revision 1, 0 OwnershipHistory periods)!
+	if b2Mid, _ := f.store.GetIncident("tenant-a", "prod", "inc-cdx-b2"); b2Mid.Revision != 1 || len(b2Mid.OwnershipHistory) != 0 {
+		t.Fatalf("Codex P2: failed atomic commit must roll back item 2 completely: rev=%d history=%d", b2Mid.Revision, len(b2Mid.OwnershipHistory))
+	}
+	if _, err := f.bulkSvc.RecoverInterruptedBulkJob(ctx, alice, cdxJobID, "recover cdx"); err != nil {
+		t.Fatalf("RecoverInterruptedBulkJob cdx: %v", err)
+	}
+	cdxRetryPrev, err := f.bulkSvc.PreviewRetryFailedItems(ctx, alice, cdxJobID, BulkAssign, "bob")
+	if err != nil || len(cdxRetryPrev.Included) != 1 || cdxRetryPrev.Included[0].ID != "inc-cdx-b2" {
+		t.Fatalf("Codex P2 retry preview expected only inc-cdx-b2, got %+v err=%v", cdxRetryPrev, err)
+	}
+	if _, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, cdxRetryPrev.PreviewID, "retry cdx", cdxJobID); err != nil {
+		t.Fatalf("ExecuteBulkAction retry cdx: %v", err)
+	}
+	b1Fin, _ := f.store.GetIncident("tenant-a", "prod", "inc-cdx-b1")
+	b2Fin, _ := f.store.GetIncident("tenant-a", "prod", "inc-cdx-b2")
+	if b1Fin.Revision != 2 || len(b1Fin.OwnershipHistory) != 1 || b2Fin.Revision != 2 || len(b2Fin.OwnershipHistory) != 1 {
+		t.Fatalf("Codex P2: both items must have exact rev=2 and 1 ownership period, got b1=(rev=%d hist=%d) b2=(rev=%d hist=%d)",
+			b1Fin.Revision, len(b1Fin.OwnershipHistory), b2Fin.Revision, len(b2Fin.OwnershipHistory))
+	}
+
+	// 9. Codex PR #267 Regression 3 (P2): Empty MemberRefs team MUST reject non-member principal with empty TeamRefs!
+	f.idRes.SetTeam(ResolvedCommandTeam{
+		TeamRef: "empty-roster-team", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		Exists: true, Active: true, Eligible: true, MemberRefs: nil,
+	})
+	if _, err := f.asgnSvc.Assign(ctx, alice, AssignRequest{
+		Kind: Incident, TargetID: "inc-cdx-b1", ExpectedRevision: b1Fin.Revision,
+		NewOwner: "bob", NewTeam: "empty-roster-team", Rationale: "empty team bypass",
+	}); !errors.Is(err, ErrCommandConflict) {
+		t.Fatalf("Codex P2: Assign with empty MemberRefs team & no TeamRefs on principal must fail ErrCommandConflict, got %v", err)
+	}
+
+	// 10. Atomic BulkAssign + BulkUpdatePriority on Tasks (success, atomic rollback on persist fail, revision drift, closed task)!
+	nowTaskBulk := time.Now().UTC()
+	tBulk1, err := f.tskSvc.CreateTask(ctx, ownerSvc, CreateTaskRequest{
+		TaskID: "tsk-cdx-b1", Title: "Task Bulk 1", ExpectedResult: "E", SourceKind: "standalone", SourceFreshness: freshOwnerSource(nowTaskBulk, "command"),
+	})
+	if err != nil {
+		t.Fatalf("create tsk-cdx-b1: %v", err)
+	}
+	tBulk2, err := f.tskSvc.CreateTask(ctx, ownerSvc, CreateTaskRequest{
+		TaskID: "tsk-cdx-b2", Title: "Task Bulk 2", ExpectedResult: "E", SourceKind: "standalone", SourceFreshness: freshOwnerSource(nowTaskBulk, "command"),
+	})
+	if err != nil {
+		t.Fatalf("create tsk-cdx-b2: %v", err)
+	}
+	tPrevA, err := f.bulkSvc.PreviewBulkAction(ctx, alice, BulkAssign, "bob", []BulkTarget{
+		{Kind: Task, ID: tBulk1.TaskID}, {Kind: Task, ID: tBulk2.TaskID},
+	})
+	if err != nil {
+		t.Fatalf("PreviewBulkAction Task Assign: %v", err)
+	}
+	// Inject atomic commit failure on Task 2 -> Task 1 succeeds, Task 2 rolls back cleanly (rev 1, 0 ownership periods)!
+	f.store.mu.Lock()
+	tbWrites := 0
+	f.store.beforePersist = func() error {
+		tbWrites++
+		if tbWrites == 3 {
+			return errors.New("task2 atomic commit fail")
+		}
+		return nil
+	}
+	f.store.mu.Unlock()
+	if _, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, tPrevA.PreviewID, "task bulk assign", ""); err == nil {
+		t.Fatal("expected Task 2 atomic commit fail")
+	}
+	f.store.mu.Lock()
+	f.store.beforePersist = nil
+	var tJobID string
+	for _, j := range f.store.bulkJobs {
+		if j.PreviewID == tPrevA.PreviewID {
+			tJobID = j.JobID
+		}
+	}
+	f.store.mu.Unlock()
+	if t2Mid, _ := f.store.GetTask("tenant-a", "prod", tBulk2.TaskID); t2Mid.Revision != 1 || len(t2Mid.OwnershipHistory) != 0 {
+		t.Fatalf("Codex P2 Task atomic rollback failed: rev=%d hist=%d", t2Mid.Revision, len(t2Mid.OwnershipHistory))
+	}
+	_, _ = f.bulkSvc.RecoverInterruptedBulkJob(ctx, alice, tJobID, "recover task bulk")
+	tRetryPrev, err := f.bulkSvc.PreviewRetryFailedItems(ctx, alice, tJobID, BulkAssign, "bob")
+	if err != nil || len(tRetryPrev.Included) != 1 || tRetryPrev.Included[0].ID != tBulk2.TaskID {
+		t.Fatalf("Task retry preview failed: %+v err=%v", tRetryPrev, err)
+	}
+	if _, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, tRetryPrev.PreviewID, "retry task bulk", tJobID); err != nil {
+		t.Fatalf("Task retry execute failed: %v", err)
+	}
+	// BulkUpdatePriority on Tasks including closed Task & revision-drifted Task!
+	tPrevP, err := f.bulkSvc.PreviewBulkAction(ctx, alice, BulkUpdatePriority, "p1", []BulkTarget{
+		{Kind: Task, ID: tBulk1.TaskID}, {Kind: Task, ID: tBulk2.TaskID},
+	})
+	if err != nil {
+		t.Fatalf("PreviewBulkAction Task Priority: %v", err)
+	}
+	// Close tBulk2 between preview and execute -> partial-success (tBulk1 updated, tBulk2 failed)!
+	curTB2, _ := f.store.GetTask("tenant-a", "prod", tBulk2.TaskID)
+	_, _ = f.tskSvc.CloseTask(ctx, alice, CloseTaskRequest{
+		TaskID: tBulk2.TaskID, ExpectedRevision: curTB2.Revision, TerminalState: TaskDone, Outcome: "done", CloseReason: "close before bulk",
+	})
+	tPrioJob, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, tPrevP.PreviewID, "task bulk prio", "")
+	if err != nil || tPrioJob.State != "partial-success" {
+		t.Fatalf("Task bulk priority with 1 closed task expected partial-success, got %+v err=%v", tPrioJob, err)
+	}
+	// Cover remaining atomic BulkAssign/BulkUpdatePriority branches (TeamRef check on Incident & Task, rev drift, closed Incident, policy deny, ghost user, & revalidateCaseHandoffAccess error/unauth)!
+	f.idRes.SetTeam(ResolvedCommandTeam{
+		TeamRef: "strict-team", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		Exists: true, Active: true, Eligible: true, MemberRefs: []string{"alice"},
+	})
+	incTeamBulk, _ := f.incSvc.CreateOrDeduplicateIncident(ctx, ownerSvc, CreateIncidentRequest{
+		IncidentID: "inc-cdx-team", Title: "Inc Team Bulk", Priority: "p2",
+		SourceRef: "edr", SourceVersion: "v1", SourceFreshness: freshOwnerSource(nowTaskBulk, "edr"), Rationale: "team",
+	})
+	if _, err := f.asgnSvc.Assign(ctx, alice, AssignRequest{
+		Kind: Incident, TargetID: incTeamBulk.Incident.IncidentID, ExpectedRevision: incTeamBulk.Incident.Revision,
+		NewOwner: "alice", NewTeam: "strict-team", Rationale: "set team",
+	}); err != nil {
+		t.Fatalf("assign strict-team on inc-cdx-team: %v", err)
+	}
+	tskTeamBulk, _ := f.tskSvc.CreateTask(ctx, ownerSvc, CreateTaskRequest{
+		TaskID: "tsk-cdx-team", Title: "Task Team Bulk", ExpectedResult: "E", SourceKind: "standalone", SourceFreshness: freshOwnerSource(nowTaskBulk, "command"),
+	})
+	if _, err := f.asgnSvc.Assign(ctx, alice, AssignRequest{
+		Kind: Task, TargetID: tskTeamBulk.TaskID, ExpectedRevision: tskTeamBulk.Revision,
+		NewOwner: "alice", NewTeam: "strict-team", Rationale: "set task team",
+	}); err != nil {
+		t.Fatalf("assign strict-team on tsk-cdx-team: %v", err)
+	}
+	// BulkAssign non-member bob onto strict-team Incident & Task -> fails cleanly per-item inside atomic commit!
+	tbTeamPrev, err := f.bulkSvc.PreviewBulkAction(ctx, alice, BulkAssign, "bob", []BulkTarget{
+		{Kind: Incident, ID: incTeamBulk.Incident.IncidentID}, {Kind: Task, ID: tskTeamBulk.TaskID},
+	})
+	if err != nil {
+		t.Fatalf("PreviewBulkAction team fail: %v", err)
+	}
+	if jTeam, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, tbTeamPrev.PreviewID, "non-member bulk", ""); err != nil || jTeam.State != "conflicted" {
+		t.Fatalf("BulkAssign non-member on strict-team items expected conflicted, got %+v err=%v", jTeam, err)
+	}
+	// Revision drift & closed Incident between preview and execute!
+	tbDriftPrev, err := f.bulkSvc.PreviewBulkAction(ctx, alice, BulkUpdatePriority, "p0", []BulkTarget{
+		{Kind: Incident, ID: incTeamBulk.Incident.IncidentID}, {Kind: Task, ID: tskTeamBulk.TaskID},
+	})
+	if err != nil {
+		t.Fatalf("PreviewBulkAction drift: %v", err)
+	}
+	curIncTB, _ := f.store.GetIncident("tenant-a", "prod", incTeamBulk.Incident.IncidentID)
+	_, _ = f.incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{
+		IncidentID: incTeamBulk.Incident.IncidentID, ExpectedRevision: curIncTB.Revision, TargetState: IncidentClosed, Rationale: "close",
+	})
+	curTskTB, _ := f.store.GetTask("tenant-a", "prod", tskTeamBulk.TaskID)
+	_, _, _ = f.prioSvc.UpdateCommandFactorsWithRevision(ctx, alice, UpdateCommandFactorsRequest{
+		Kind: Task, ObjectID: tskTeamBulk.TaskID, ExpectedRevision: curTskTB.Revision, Priority: "p3", Rationale: "drift rev",
+	})
+	if jDrift, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, tbDriftPrev.PreviewID, "drift bulk", ""); err != nil || jDrift.State != "conflicted" {
+		t.Fatalf("BulkUpdatePriority on closed inc + drifted task expected conflicted, got %+v err=%v", jDrift, err)
+	}
+	// Policy deny & revalidateCaseHandoffAccess unauthorized/nil/backend-error edges!
+	if err := revalidateCaseHandoffAccess(ctx, f.owner, nil, alice, "case-1"); !errors.Is(err, ErrCommandNotFound) {
+		t.Fatalf("nil caseHand must fail ErrCommandNotFound, got %v", err)
+	}
+	if err := revalidateCaseHandoffAccess(ctx, f.owner, f.casePort, noGovRead, "case-1"); !errors.Is(err, ErrCommandUnauthorized) {
+		t.Fatalf("missing PermInvestigateCaseRead must fail ErrCommandUnauthorized, got %v", err)
+	}
+	f.casePort.failNext = true
+	if err := revalidateCaseHandoffAccess(ctx, f.owner, f.casePort, alice, "case-1"); err == nil {
+		t.Fatal("casePort ReadAuthorizedCaseSummary error must propagate")
+	}
+	f.casePort.failNext = false
 }
