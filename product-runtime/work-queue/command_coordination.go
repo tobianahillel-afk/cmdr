@@ -625,14 +625,16 @@ func revalidateCaseHandoffAccess(ctx context.Context, auth CommandAccessAuthoriz
 	if rErr != nil || !okRead {
 		return ErrCommandUnauthorized
 	}
-	if summaryOwner, ok := caseHand.(InvestigateCaseReadPort); ok {
-		sum, err := summaryOwner.ReadAuthorizedCaseSummary(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, caseID)
-		if err != nil {
-			return err
-		}
-		if sum == nil {
-			return ErrCommandNotFound
-		}
+	summaryOwner, ok := caseHand.(InvestigateCaseReadPort)
+	if !ok {
+		return ErrCommandExternalUnavailable
+	}
+	sum, err := summaryOwner.ReadAuthorizedCaseSummary(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, caseID)
+	if err != nil {
+		return err
+	}
+	if sum == nil {
+		return ErrCommandNotFound
 	}
 	return nil
 }
@@ -2423,10 +2425,14 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 					if mutErr == nil {
 						updInc.OwnerRef = prev.Value
 						updInc.AssignmentState = "assigned"
+						if updInc.State == IncidentNew || updInc.State == IncidentTriaged {
+							updInc.PriorState = updInc.State
+							updInc.State = IncidentAssigned
+						}
 						mutErr = closeAndAppendOwnershipPeriod(&updInc.OwnershipHistory, updInc.OwnerRef, updInc.TeamRef, caller.ActorRef, "CAP-CMD-102:assign", trimRat, itemNow)
 					}
 					if mutErr == nil {
-						supersedePendingProposals(updInc.Proposals, "", "superseded-by-reassignment")
+						supersedePendingProposals(updInc.Proposals, "", "superseded-by-assignment")
 						updInc.Revision++
 						updInc.UpdatedAt = itemNow
 						updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
@@ -2474,10 +2480,13 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 					if mutErr == nil {
 						updTsk.OwnerRef = prev.Value
 						updTsk.AssignmentState = "assigned"
+						if updTsk.State == TaskOpen {
+							updTsk.State = TaskAssigned
+						}
 						mutErr = closeAndAppendOwnershipPeriod(&updTsk.OwnershipHistory, updTsk.OwnerRef, updTsk.TeamRef, caller.ActorRef, "CAP-CMD-102:assign", trimRat, itemNow)
 					}
 					if mutErr == nil {
-						supersedePendingProposals(updTsk.Proposals, "", "superseded-by-reassignment")
+						supersedePendingProposals(updTsk.Proposals, "", "superseded-by-assignment")
 						updTsk.Revision++
 						updTsk.UpdatedAt = itemNow
 						updTsk.AuditTrail = append(updTsk.AuditTrail, CommandAuditEntry{

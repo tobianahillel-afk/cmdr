@@ -3353,9 +3353,11 @@ func TestLot6_L2R1_AdversarialBranchesAndRollbackCoverage(t *testing.T) {
 	}
 	b1Fin, _ := f.store.GetIncident("tenant-a", "prod", "inc-cdx-b1")
 	b2Fin, _ := f.store.GetIncident("tenant-a", "prod", "inc-cdx-b2")
-	if b1Fin.Revision != 2 || len(b1Fin.OwnershipHistory) != 1 || b2Fin.Revision != 2 || len(b2Fin.OwnershipHistory) != 1 {
-		t.Fatalf("Codex P2: both items must have exact rev=2 and 1 ownership period, got b1=(rev=%d hist=%d) b2=(rev=%d hist=%d)",
-			b1Fin.Revision, len(b1Fin.OwnershipHistory), b2Fin.Revision, len(b2Fin.OwnershipHistory))
+	if b1Fin.Revision != 2 || len(b1Fin.OwnershipHistory) != 1 || b1Fin.State != IncidentAssigned || b1Fin.PriorState != IncidentNew ||
+		b2Fin.Revision != 2 || len(b2Fin.OwnershipHistory) != 1 || b2Fin.State != IncidentAssigned || b2Fin.PriorState != IncidentNew {
+		t.Fatalf("Codex P2 / L2 P2-R3-1: both items must have rev=2, 1 ownership period, State=assigned, PriorState=new; got b1=(rev=%d hist=%d state=%s prior=%s) b2=(rev=%d hist=%d state=%s prior=%s)",
+			b1Fin.Revision, len(b1Fin.OwnershipHistory), b1Fin.State, b1Fin.PriorState,
+			b2Fin.Revision, len(b2Fin.OwnershipHistory), b2Fin.State, b2Fin.PriorState)
 	}
 
 	// 9. Codex PR #267 Regression 3 (P2): Empty MemberRefs team MUST reject non-member principal with empty TeamRefs!
@@ -3423,6 +3425,12 @@ func TestLot6_L2R1_AdversarialBranchesAndRollbackCoverage(t *testing.T) {
 	}
 	if _, err := f.bulkSvc.ExecuteBulkAction(ctx, alice, tRetryPrev.PreviewID, "retry task bulk", tJobID); err != nil {
 		t.Fatalf("Task retry execute failed: %v", err)
+	}
+	if tb1Post, _ := f.store.GetTask("tenant-a", "prod", tBulk1.TaskID); tb1Post.State != TaskAssigned {
+		t.Fatalf("L2 P2-R3-1: bulk-assigned Task 1 must transition TaskOpen -> TaskAssigned, got %s", tb1Post.State)
+	}
+	if tb2Post, _ := f.store.GetTask("tenant-a", "prod", tBulk2.TaskID); tb2Post.State != TaskAssigned || tb2Post.Revision != 2 || len(tb2Post.OwnershipHistory) != 1 {
+		t.Fatalf("L2 P2-R3-1: retried bulk-assigned Task 2 must have State=assigned, rev=2, 1 ownership period; got state=%s rev=%d hist=%d", tb2Post.State, tb2Post.Revision, len(tb2Post.OwnershipHistory))
 	}
 	// BulkUpdatePriority on Tasks including closed Task & revision-drifted Task!
 	tPrevP, err := f.bulkSvc.PreviewBulkAction(ctx, alice, BulkUpdatePriority, "p1", []BulkTarget{
@@ -3504,4 +3512,13 @@ func TestLot6_L2R1_AdversarialBranchesAndRollbackCoverage(t *testing.T) {
 		t.Fatal("casePort ReadAuthorizedCaseSummary error must propagate")
 	}
 	f.casePort.failNext = false
+	if err := revalidateCaseHandoffAccess(ctx, f.owner, minimalCaseHandoffOnly{}, alice, "case-1"); !errors.Is(err, ErrCommandExternalUnavailable) {
+		t.Fatalf("L2 P3-R3-1: handoff port without InvestigateCaseReadPort must fail closed ErrCommandExternalUnavailable, got %v", err)
+	}
+}
+
+type minimalCaseHandoffOnly struct{}
+
+func (minimalCaseHandoffOnly) OpenOrLinkCaseFromCommand(context.Context, CommandCallerContext, CommandCaseHandoffRequest) (CommandCaseHandoffResult, error) {
+	return CommandCaseHandoffResult{}, nil
 }
