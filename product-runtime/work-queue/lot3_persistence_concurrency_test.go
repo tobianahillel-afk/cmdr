@@ -28,14 +28,22 @@ func TestLot3CommandStoreMultiInstanceConcurrencyAndCAS(t *testing.T) {
 	}
 
 	pol := &stubCmdPolicy{}
+	auth := newStubCmdAuth()
+	auth.Grant("alice", "tenant-a", "prod", fullCmdPerms()...)
+	auth.Grant("bob", "tenant-a", "prod", fullCmdPerms()...)
+	auth.GrantOwnerService("alice", "tenant-a", "prod", OwnerDomainAlertProducer, OwnerDomainFreshnessPublisher, OwnerDomainOwnershipRegister, OwnerDomainSLAPolicyOwner)
+	auth.GrantOwnerService("bob", "tenant-a", "prod", OwnerDomainAlertProducer, OwnerDomainFreshnessPublisher, OwnerDomainOwnershipRegister, OwnerDomainSLAPolicyOwner)
+	idRes := newDefaultStubCmdIdentityResolver("tenant-a", "prod")
 	incSvcA, err := NewIncidentService(storeA, pol, nil, nil)
 	if err != nil {
 		t.Fatalf("incSvcA: %v", err)
 	}
+	incSvcA.WithAuthorizer(auth).WithOwnerServiceAuthorizer(auth)
 	incSvcB, err := NewIncidentService(storeB, pol, nil, nil)
 	if err != nil {
 		t.Fatalf("incSvcB: %v", err)
 	}
+	incSvcB.WithAuthorizer(auth).WithOwnerServiceAuthorizer(auth)
 
 	alice := makeCmdCaller("alice", "tenant-a", "prod", DeploymentInternal)
 	bob := makeCmdCaller("bob", "tenant-a", "prod", DeploymentInternal)
@@ -79,8 +87,12 @@ func TestLot3CommandStoreMultiInstanceConcurrencyAndCAS(t *testing.T) {
 		t.Fatalf("expected %d incidents visible from both instances, got A=%d B=%d", perInst*2, len(listA), len(listB))
 	}
 
-	// Competing CAS TransitionIncident across two instances on the same incident at revision 1: exactly 1 succeeds, 1 gets ErrCommandConflict.
+	// Competing CAS TransitionIncident across two instances on the same incident at revision 2: exactly 1 succeeds, 1 gets ErrCommandConflict.
 	target := listA[0]
+	if err := incSvcA.UpdateSourceFreshness(ctx, alice, Incident, target.IncidentID, *freshOwnerSource(time.Now().UTC(), "siem"), "seed fresh for CAS"); err != nil {
+		t.Fatalf("UpdateSourceFreshness: %v", err)
+	}
+	target, _ = storeA.GetIncident("tenant-a", "prod", target.IncidentID)
 	var wins, conflicts int32
 	var casWG sync.WaitGroup
 	casWG.Add(2)
@@ -119,6 +131,7 @@ func TestLot3CommandStoreMultiInstanceConcurrencyAndCAS(t *testing.T) {
 
 	// Verify CanonicalCommandOwner on instance B immediately sees Task created on instance A.
 	tskSvcA, _ := NewTaskService(storeA, pol)
+	tskSvcA.WithAuthorizer(auth).WithOwnerServiceAuthorizer(auth).WithIdentityResolver(idRes)
 	createdTask, err := tskSvcA.CreateTask(ctx, alice, CreateTaskRequest{
 		TaskID: "tsk-multi-1", Title: "Follow up", ExpectedResult: "Verified",
 		SourceKind: "incident", SourceID: target.IncidentID, IncidentID: target.IncidentID,
@@ -764,7 +777,7 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 		},
 	}
 	for i, bs := range badSnaps {
-		if _, _, _, _, _, _, _, _, err := validateCommandSnapshotGraph(bs); !errors.Is(err, ErrCommandStoreInvalid) {
+		if _, err := validateCommandSnapshotGraph(bs); !errors.Is(err, ErrCommandStoreInvalid) {
 			t.Fatalf("badSnap[%d]: expected ErrCommandStoreInvalid, got %v", i, err)
 		}
 	}
@@ -778,14 +791,23 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	pol := &stubCmdPolicy{}
 	auth := newStubCmdAuth()
 	auth.Grant("alice", "tenant-a", "prod", fullCmdPerms()...)
+	auth.GrantOwnerService("alice", "tenant-a", "prod", OwnerDomainAlertProducer, OwnerDomainFreshnessPublisher, OwnerDomainOwnershipRegister, OwnerDomainSLAPolicyOwner)
+	idRes := newDefaultStubCmdIdentityResolver("tenant-a", "prod")
 	owner, _ := NewCanonicalCommandOwner(svcStore, auth, nil)
 	incSvc, _ := NewIncidentService(svcStore, pol, nil, nil)
+	incSvc.WithAuthorizer(owner).WithOwnerServiceAuthorizer(auth)
 	tskSvc, _ := NewTaskService(svcStore, pol)
+	tskSvc.WithAuthorizer(owner).WithOwnerServiceAuthorizer(auth).WithIdentityResolver(idRes)
 	queueSvc, _ := NewCommandQueueService(svcStore, owner, pol)
+	queueSvc.WithAuthorizer(owner)
 	assignSvc, _ := NewAssignmentService(svcStore, pol)
+	assignSvc.WithAuthorizer(owner).WithIdentityResolver(idRes)
 	ownSvc, _ := NewOwnershipService(svcStore, pol)
+	ownSvc.WithAuthorizer(owner).WithOwnerServiceAuthorizer(auth).WithIdentityResolver(idRes)
 	slaSvc, _ := NewSLAService(svcStore, pol)
+	slaSvc.WithAuthorizer(owner).WithOwnerServiceAuthorizer(auth).WithIdentityResolver(idRes)
 	escSvc, _ := NewEscalationService(svcStore, pol, nil, nil)
+	escSvc.WithAuthorizer(owner).WithIdentityResolver(idRes)
 	alice := makeCmdCaller("alice", "tenant-a", "prod", DeploymentInternal)
 	ctx := context.Background()
 
@@ -803,7 +825,7 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	if _, err := incSvc.CreateOrDeduplicateIncident(ctx, alice, CreateIncidentRequest{IncidentID: "inc-l", Title: "L", SourceRef: "s", SourceVersion: "v1"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("CreateOrDeduplicateIncident lock timeout: %v", err)
 	}
-	if _, err := incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{IncidentID: "inc-l", TargetState: IncidentTriaged, Rationale: "r"}); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{IncidentID: "inc-l", ExpectedRevision: 1, TargetState: IncidentTriaged, Rationale: "r"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("TransitionIncident lock timeout: %v", err)
 	}
 	if _, err := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-l", Title: "L", ExpectedResult: "E", SourceKind: "standalone"}); !errors.Is(err, ErrCommandLockTimeout) {
@@ -812,10 +834,10 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-l", "tsk-d", "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("AddDependency lock timeout: %v", err)
 	}
-	if _, err := tskSvc.TransitionTask(ctx, alice, "tsk-l", 0, TaskReopened, "", "r"); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := tskSvc.TransitionTask(ctx, alice, "tsk-l", 1, TaskReopened, "", "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("TransitionTask(Reopened) lock timeout: %v", err)
 	}
-	if _, err := tskSvc.CloseTask(ctx, alice, CloseTaskRequest{TaskID: "tsk-l", TerminalState: TaskDone, Outcome: "ok", CloseReason: "done"}); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := tskSvc.CloseTask(ctx, alice, CloseTaskRequest{TaskID: "tsk-l", ExpectedRevision: 1, TerminalState: TaskDone, Outcome: "ok", CloseReason: "done"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("CloseTask lock timeout: %v", err)
 	}
 	if _, err := queueSvc.SaveView(ctx, alice, SaveCommandViewRequest{ViewID: "sv-l", Name: "V", BaseView: All, Version: "v1"}); !errors.Is(err, ErrCommandLockTimeout) {
@@ -827,14 +849,14 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "inc-l", "r", false); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("AcknowledgeStaleness lock timeout: %v", err)
 	}
-	if err := assignSvc.mutateTarget(ctx, alice, Incident, "inc-l", 0, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, ErrCommandLockTimeout) {
-		t.Fatalf("mutateTarget lock timeout: %v", err)
+	if err := assignSvc.mutateTargetWithOptions(ctx, alice, Incident, "inc-l", 1, true, false, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, ErrCommandLockTimeout) {
+		t.Fatalf("mutateTargetWithOptions lock timeout: %v", err)
 	}
-	// Lot 3 P2-1 regression: mutateTarget MUST honor caller ctx cancellation during file-lock contention!
+	// Lot 3 P2-1 regression: mutateTargetWithOptions MUST honor caller ctx cancellation during file-lock contention!
 	canceledMutCtx, cancelMut := context.WithCancel(ctx)
 	cancelMut()
-	if err := assignSvc.mutateTarget(canceledMutCtx, alice, Incident, "inc-l", 0, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, context.Canceled) {
-		t.Fatalf("P2-1: expected context.Canceled in mutateTarget, got %v", err)
+	if err := assignSvc.mutateTargetWithOptions(canceledMutCtx, alice, Incident, "inc-l", 1, true, false, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("P2-1: expected context.Canceled in mutateTargetWithOptions, got %v", err)
 	}
 	if _, err := ownSvc.RegisterCanonicalOwnership(ctx, alice, RegisterCanonicalOwnershipRequest{Kind: Incident, ObjectID: "inc-l", ProductOwner: "alice", RegisterSource: "cmdb", RegisterVersion: "v1", IdentityStatus: "resolved"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("RegisterCanonicalOwnership lock timeout: %v", err)
@@ -845,7 +867,7 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-l", "bob", "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("CreateBreachFollowUp lock timeout: %v", err)
 	}
-	if _, err := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-l", Type: EscalationFunctional, TargetRecipientRef: "bob", Rationale: "r"}); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-l", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "r"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("CreateEscalation lock timeout: %v", err)
 	}
 	if _, err := escSvc.AcceptEscalation(ctx, alice, "esc-l", true, "r"); !errors.Is(err, ErrCommandLockTimeout) {

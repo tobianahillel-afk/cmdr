@@ -4,16 +4,61 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
 	queue "github.com/tobianahillel-afk/cmdr/product-runtime/work-queue"
 )
+
+type journeyGovernBackend struct {
+	mu  sync.Mutex
+	seq int
+}
+
+func (b *journeyGovernBackend) CreateActionRequest(_ context.Context, _ queue.CommandCallerContext, req queue.CommandActionRequestInput) (queue.GovernActionRequestReceipt, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.seq++
+	return queue.GovernActionRequestReceipt{
+		ActionRequestID:             fmt.Sprintf("gov-auth-req-%d", b.seq),
+		State:                       "pending-govern-decision",
+		DecisionCreated:             false,
+		ExecutionTriggered:          false,
+		AuthoritativeOwnerConfirmed: true,
+		OutboxID:                    req.OutboxID,
+		IdempotencyKey:              req.IdempotencyKey,
+		ReceivedAt:                  time.Now().UTC(),
+	}, nil
+}
+
+type journeyExportBackend struct {
+	mu  sync.Mutex
+	seq int
+}
+
+func (b *journeyExportBackend) CreateExportJob(_ context.Context, _ queue.CommandCallerContext, req queue.CommandExportRequest) (queue.CommandExportReceipt, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.seq++
+	return queue.CommandExportReceipt{
+		ExportJobID:                 fmt.Sprintf("shared-auth-exp-%d", b.seq),
+		OwnerModule:                 "Shared",
+		Status:                      "queued",
+		ExportEngineOwned:           false,
+		AuthoritativeOwnerConfirmed: true,
+		OutboxID:                    req.OutboxID,
+		IdempotencyKey:              req.IdempotencyKey,
+		ItemCount:                   len(req.ItemRefs),
+		QueuedAt:                    time.Now().UTC(),
+	}, nil
+}
 
 type journeyCmdSessions struct {
 	scopes map[string]queue.SessionScope
@@ -55,7 +100,22 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	perms := fullJourneyPerms()
 	ws.Auth.Grant("alice", "tenant-a", "prod", perms...)
 	ws.Auth.Grant("bob", "tenant-a", "prod", perms...)
+	ws.Auth.Grant("ciso-1", "tenant-a", "prod", perms...)
 	ws.Auth.Grant("cmd-only", "tenant-a", "prod", queue.PermCommandRead, queue.PermIncidentRead)
+	ws.Auth.GrantOwnerService("alice", "tenant-a", "prod",
+		queue.OwnerDomainAlertProducer,
+		queue.OwnerDomainFreshnessPublisher,
+		queue.OwnerDomainOwnershipRegister,
+		queue.OwnerDomainSLAPolicyOwner,
+	)
+	for _, principal := range []string{"alice", "bob", "ciso-1"} {
+		if err := ws.IdentityDir.RegisterPrincipal(queue.ResolvedCommandPrincipal{
+			PrincipalRef: principal, TenantRef: "tenant-a", EnvironmentRef: "prod",
+			Active: true, EligibleForAssignment: true, EligibleForOwnership: true, Availability: "available",
+		}); err != nil {
+			t.Fatalf("RegisterPrincipal %s: %v", principal, err)
+		}
+	}
 
 	alice := queue.CommandCallerContext{
 		ActorRef: "alice", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
@@ -64,6 +124,8 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	}
 	bob := alice
 	bob.ActorRef = "bob"
+	ciso1 := alice
+	ciso1.ActorRef = "ciso-1"
 	aliceTL := timeline.PrincipalIdentity{
 		ActorRef: "alice", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
@@ -82,7 +144,7 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 		t.Fatalf("IngestAlert: %v", err)
 	}
 	freshNow := &queue.SourceFreshness{
-		Source: "edr-prod", ObservedAt: now.Format(time.RFC3339Nano), Health: "available",
+		Source: "edr-prod", SourceVersion: "v2", ObservedAt: now.Format(time.RFC3339Nano), Health: "available",
 		PolicyVersion: "v1", AgingAfterSeconds: 300, StaleAfterSeconds: 900,
 	}
 	incRes, err := ws.IncidentSvc.CreateOrDeduplicateIncident(ctx, alice, queue.CreateIncidentRequest{
@@ -95,15 +157,16 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	if err != nil || incRes.Deduplicated {
 		t.Fatalf("CreateIncident: %v", err)
 	}
-	// Assignment (CAP-CMD-102): AI proposal non-effective -> manual Assign -> Accept.
+	// Assignment (CAP-CMD-102): AI proposal non-effective -> manual Accept with explicit revision.
 	prop, err := ws.AssignmentSvc.ProposeAssignment(ctx, alice, queue.ProposeAssignmentRequest{
-		Kind: queue.Incident, TargetID: "inc-j1", ProposedOwner: "alice", Rationale: "ai route",
+		Kind: queue.Incident, TargetID: "inc-j1", ExpectedRevision: incRes.Incident.Revision, ProposedOwner: "alice", Rationale: "ai route",
 		AIProposed: true, AgentRef: "agent-triage", AgentVersion: "v1",
 	})
 	if err != nil || prop.Effective {
 		t.Fatalf("ProposeAssignment: %v", err)
 	}
-	rev, err := ws.AssignmentSvc.AcceptAssignment(ctx, alice, queue.Incident, "inc-j1", 0, prop.ProposalID, "accepted command")
+	curIncBeforeAccept, _ := ws.CommandStore.GetIncident("tenant-a", "prod", "inc-j1")
+	rev, err := ws.AssignmentSvc.AcceptAssignment(ctx, alice, queue.Incident, "inc-j1", curIncBeforeAccept.Revision, prop.ProposalID, "accepted command")
 	if err != nil {
 		t.Fatalf("AcceptAssignment: %v", err)
 	}
@@ -134,6 +197,7 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	if _, err := ws.TaskSvc.CreateTask(ctx, alice, queue.CreateTaskRequest{
 		TaskID: "tsk-j1", Title: "Isolate staging proxy check", ExpectedResult: "Confirm proxy isolation readiness",
 		SourceKind: "incident", SourceID: "inc-j1", IncidentID: "inc-j1", OwnerRef: "bob", Priority: "p1",
+		SourceFreshness: freshNow,
 	}); err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
@@ -150,12 +214,16 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	// Escalation -> Investigate Case Handoff + Action Request -> Govern Boundary (CAP-CMD-110)!
 	escInv, err := ws.EscalationSvc.CreateEscalation(ctx, alice, queue.CreateEscalationRequest{
 		TargetKind: queue.Incident, TargetID: "inc-j1", Type: queue.EscalationInvestigate,
-		TargetRecipientRef: "bob", Rationale: "need forensic timeline",
+		TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "need forensic timeline",
 	})
 	if err != nil || escInv.PreservedOwnerRef != "alice" {
 		t.Fatalf("CreateEscalation Investigate: %v", err)
 	}
-	_, caseHandoff, err := ws.EscalationSvc.HandoffToInvestigate(ctx, alice, escInv.EscalationID, "", "Payment C2 Case", "Trace C2", "handoff to investigate")
+	// CMD-09: Non-recipient alice cannot force sent->accepted handoff; legitimate recipient bob accepts & hands off!
+	if _, _, err := ws.EscalationSvc.HandoffToInvestigate(ctx, alice, escInv.EscalationID, "", "Payment C2 Case", "Trace C2", "unauthorized non-recipient"); !errors.Is(err, queue.ErrCommandUnauthorized) {
+		t.Fatalf("CMD-09 non-recipient handoff from sent must fail, got %v", err)
+	}
+	_, caseHandoff, err := ws.EscalationSvc.HandoffToInvestigate(ctx, bob, escInv.EscalationID, "", "Payment C2 Case", "Trace C2", "handoff to investigate")
 	if err != nil || caseHandoff.CaseOwner != "Investigate" {
 		t.Fatalf("HandoffToInvestigate: %v", err)
 	}
@@ -168,13 +236,23 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	}
 	escGov, err := ws.EscalationSvc.CreateEscalation(ctx, alice, queue.CreateEscalationRequest{
 		TargetKind: queue.Incident, TargetID: "inc-j1", Type: queue.EscalationGovern,
-		TargetRecipientRef: "ciso-1", Rationale: "request host isolation",
+		TargetRecipientRef: "ciso-1", DeadlineAt: now.Add(time.Hour), Rationale: "request host isolation",
 	})
 	if err != nil {
 		t.Fatalf("CreateEscalation Govern: %v", err)
 	}
-	_, govReceipt, err := ws.EscalationSvc.SubmitGovernActionRequest(ctx, alice, escGov.EscalationID, "isolate-host", "ws-01", "contain C2 host")
-	if err != nil || govReceipt.DecisionCreated || govReceipt.ExecutionTriggered || govReceipt.State != "pending-govern-decision" {
+	// CMD-03: Unwired Govern & Export adapters NEVER fabricate IDs — they fail honestly with blocked-no-canonical-owner!
+	if _, blockedGov, err := ws.EscalationSvc.SubmitGovernActionRequest(ctx, ciso1, escGov.EscalationID, "isolate-host", "ws-01", "contain C2 host"); !errors.Is(err, queue.ErrCommandExternalUnavailable) || blockedGov.ActionRequestID != "" || blockedGov.State != "blocked-no-canonical-owner" {
+		t.Fatalf("CMD-03 unwired Govern must fail honestly without fabricating ID: %+v err=%v", blockedGov, err)
+	}
+	if blockedExp, err := ws.BulkSvc.PrepareBulkExport(ctx, alice, "json", []queue.BulkTarget{{Kind: queue.Incident, ID: "inc-j1"}}, "unwired export"); !errors.Is(err, queue.ErrCommandExternalUnavailable) || blockedExp.ExportJobID != "" || blockedExp.Status != "blocked-no-canonical-owner" {
+		t.Fatalf("CMD-03 unwired Export must fail honestly without fabricating ID: %+v err=%v", blockedExp, err)
+	}
+	// Now wire authoritative Govern & Shared Export backends for the certified end-to-end journey!
+	ws.Govern.SetBackend(&journeyGovernBackend{})
+	ws.Export.SetBackend(&journeyExportBackend{})
+	_, govReceipt, err := ws.EscalationSvc.SubmitGovernActionRequest(ctx, ciso1, escGov.EscalationID, "isolate-host", "ws-01", "contain C2 host")
+	if err != nil || govReceipt.DecisionCreated || govReceipt.ExecutionTriggered || !govReceipt.AuthoritativeOwnerConfirmed || govReceipt.State != "pending-govern-decision" {
 		t.Fatalf("SubmitGovernActionRequest: %+v err=%v", govReceipt, err)
 	}
 	// Bulk Coordination Preview -> Execute -> Export (CAP-CMD-108).
@@ -185,7 +263,7 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	if bJob, err := ws.BulkSvc.ExecuteBulkAction(ctx, alice, prev.PreviewID, "elevate task priority", ""); err != nil || bJob.State != "completed" {
 		t.Fatalf("Bulk Execute: %+v err=%v", bJob, err)
 	}
-	if expRec, err := ws.BulkSvc.PrepareBulkExport(ctx, alice, "json", []queue.BulkTarget{{Kind: queue.Incident, ID: "inc-j1"}}, "briefing export"); err != nil || expRec.ExportEngineOwned {
+	if expRec, err := ws.BulkSvc.PrepareBulkExport(ctx, alice, "json", []queue.BulkTarget{{Kind: queue.Incident, ID: "inc-j1"}}, "briefing export"); err != nil || expRec.ExportEngineOwned || !expRec.AuthoritativeOwnerConfirmed {
 		t.Fatalf("Bulk Export: %+v err=%v", expRec, err)
 	}
 
@@ -327,7 +405,8 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	}
 	// OPEN-013 Policy deny blocks Command & Timeline mutations!
 	ws.Policy.SetDenied(true)
-	if _, err := ws.IncidentSvc.TransitionIncident(ctx, alice, queue.TransitionIncidentRequest{IncidentID: "inc-j1", TargetState: queue.IncidentInProgress, Rationale: "denied"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
+	curJ1, _ := ws.CommandStore.GetIncident("tenant-a", "prod", "inc-j1")
+	if _, err := ws.IncidentSvc.TransitionIncident(ctx, alice, queue.TransitionIncidentRequest{IncidentID: "inc-j1", ExpectedRevision: curJ1.Revision, TargetState: queue.IncidentInProgress, Rationale: "denied"}); !errors.Is(err, queue.ErrCommandUnauthorized) {
 		t.Fatalf("OPEN-013 denied policy must block TransitionIncident, got %v", err)
 	}
 	cctx, cancel := context.WithCancel(ctx)

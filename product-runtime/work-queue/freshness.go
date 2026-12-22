@@ -11,10 +11,13 @@ import (
 // item. Health and explicit tenant/module policy thresholds must come from
 // their authoritative sources; the browser never selects them.
 type SourceFreshness struct {
-	Source string
-	ObservedAt string
-	Health string // available, partial, unavailable
-	PolicyVersion string
+	Source            string
+	SourceVersion     string
+	ObservedAt        string
+	ExpiresAt         string
+	PublishedBy       string
+	Health            string // available, partial, unavailable
+	PolicyVersion     string
 	AgingAfterSeconds int64
 	StaleAfterSeconds int64
 }
@@ -22,9 +25,9 @@ type SourceFreshness struct {
 // FreshnessProjection is a read-only, explainable source projection.
 // No global stale threshold is invented when policy data is missing.
 type FreshnessProjection struct {
-	State string `json:"state"`
-	Source string `json:"source"`
-	ObservedAt string `json:"observed_at,omitempty"`
+	State         string `json:"state"`
+	Source        string `json:"source"`
+	ObservedAt    string `json:"observed_at,omitempty"`
 	PolicyVersion string `json:"policy_version,omitempty"`
 }
 
@@ -37,10 +40,21 @@ func sourceFreshness(value *SourceFreshness, now time.Time) (*FreshnessProjectio
 		return nil, nil // old clients get the same JSON field set
 	}
 	if len(value.Source) > 128 || invalidScope(value.Source) || !utf8.ValidString(value.Source) ||
+		len(value.SourceVersion) > 96 || (value.SourceVersion != "" && (invalidScope(value.SourceVersion) || !utf8.ValidString(value.SourceVersion))) ||
+		len(value.PublishedBy) > 128 || (value.PublishedBy != "" && (invalidScope(value.PublishedBy) || !utf8.ValidString(value.PublishedBy))) ||
 		len(value.PolicyVersion) > 64 || (value.PolicyVersion != "" && (invalidScope(value.PolicyVersion) || !utf8.ValidString(value.PolicyVersion))) {
 		return nil, errFreshness
 	}
-	result := &FreshnessProjection{State:"unknown", Source:value.Source, PolicyVersion:value.PolicyVersion}
+	if value.ExpiresAt != "" {
+		if len(value.ExpiresAt) > 48 || strings.TrimSpace(value.ExpiresAt) != value.ExpiresAt {
+			return nil, errFreshness
+		}
+		exp, expErr := time.Parse(time.RFC3339Nano, value.ExpiresAt)
+		if expErr != nil || exp.IsZero() {
+			return nil, errFreshness
+		}
+	}
+	result := &FreshnessProjection{State: "unknown", Source: value.Source, PolicyVersion: value.PolicyVersion}
 	switch value.Health {
 	case "unavailable":
 		result.State = "source-unavailable"
@@ -86,11 +100,11 @@ func sourceFreshness(value *SourceFreshness, now time.Time) (*FreshnessProjectio
 // rows after the selected status filter, including authorized later pages.
 // It never includes denied/cross-tenant objects or claims a global threshold.
 type ViewFreshness struct {
-	Total int `json:"total"`
-	Current int `json:"current"`
-	Aging int `json:"aging"`
-	Stale int `json:"stale"`
-	Unknown int `json:"unknown"`
-	Partial int `json:"partial"`
+	Total       int `json:"total"`
+	Current     int `json:"current"`
+	Aging       int `json:"aging"`
+	Stale       int `json:"stale"`
+	Unknown     int `json:"unknown"`
+	Partial     int `json:"partial"`
 	Unavailable int `json:"source_unavailable"`
 }

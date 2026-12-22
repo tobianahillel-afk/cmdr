@@ -139,6 +139,12 @@ func TestCommandInvestigateContextPreservationAndReturnScrubbing(t *testing.T) {
 		queue.PermIncidentRead, queue.PermIncidentManage,
 		queue.PermTaskManage, queue.PermInvestigateCaseRead,
 	)
+	if err := ws.IdentityDir.RegisterPrincipal(queue.ResolvedCommandPrincipal{
+		PrincipalRef: "op-1", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		Active: true, EligibleForAssignment: true, EligibleForOwnership: true, Availability: "available",
+	}); err != nil {
+		t.Fatalf("register op-1 identity: %v", err)
+	}
 	now := time.Now().UTC()
 	caller := queue.CommandCallerContext{
 		ActorRef: "op-1", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
