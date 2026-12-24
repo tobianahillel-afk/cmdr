@@ -296,4 +296,117 @@ func TestLot7CTX01Through03ServerComputedDestinationAuthRouteRegistryAndExpiry(t
 	if u := ws.BuildAuthorizedWorkQueueReturnURL(ctx, "alice", "tenant-a", "prod", evalScrub, "all", "", "", "", "", "", "Incident:x"); u != "" {
 		t.Fatalf("scrubbed eval must return empty URL, got %q", u)
 	}
+
+	// P3-3 & Coverage: exercise base64url cursor up to 256 bytes (>128 bytes allowed!), task auto-view, empty query,
+	// and AuthorizeDestinationContext / AuthorizeReturnRoute branches (safeCommandFallback, nil/cancelled/cross-tenant/
+	// empty-env/investigate/default/case-timeline/incident-detail/incidents-collection)!
+	longCursor := strings.Repeat("AbCdEf0123456789_-", 10) // 180 bytes (>128, <=256)
+	if u := ws.BuildAuthorizedWorkQueueReturnURL(ctx, "alice", "tenant-a", "prod", evalOK, "", "", "", "", "", longCursor, ""); !strings.Contains(u, "cursor="+longCursor) {
+		t.Fatalf("P3-3: 180-byte base64url cursor should be preserved, got %q", u)
+	}
+	if u := ws.BuildAuthorizedWorkQueueReturnURL(ctx, "alice", "tenant-a", "prod", evalOK, "", "", "", "", "", strings.Repeat("a", 257), ""); u != "/command/work-queue" {
+		t.Fatalf("P3-3: >256-byte cursor must be stripped, got %q", u)
+	}
+	if isValidQueueCursor("bad+cursor=") || isValidQueueCursor("") {
+		t.Fatal("P3-3: invalid base64url cursor characters must be rejected")
+	}
+	// Seed a real Incident + Task via IncidentSvc/TaskSvc to test Task auto-view (view=tasks + restore=1) in BuildAuthorizedWorkQueueReturnURL!
+	ws.Auth.Grant("alice", "tenant-a", "prod", queue.PermIncidentManage, queue.PermTaskManage, queue.PermCommandCoordinate)
+	if err := ws.IdentityDir.RegisterPrincipal(queue.ResolvedCommandPrincipal{
+		PrincipalRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		Active: true, EligibleForAssignment: true, EligibleForOwnership: true, Availability: "available",
+	}); err != nil {
+		t.Fatalf("register alice: %v", err)
+	}
+	aliceCaller := queue.CommandCallerContext{
+		ActorRef: "alice", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		CorrelationID:  "corr-lot7-cov",
+		DeploymentMode: queue.DeploymentInternal,
+		Permissions:    []string{queue.PermCommandRead, queue.PermCommandCoordinate, queue.PermIncidentRead, queue.PermIncidentManage, queue.PermTaskManage},
+	}
+	incNow := time.Now().UTC()
+	if _, err := ws.IncidentSvc.CreateOrDeduplicateIncident(ctx, aliceCaller, queue.CreateIncidentRequest{
+		IncidentID: "inc-cov-1", DedupKey: "ddk-cov-1", Title: "Cov incident",
+		BusinessImpact: "impact", NextAction: "verify", NextActionDueAt: incNow.Add(time.Hour).Format(time.RFC3339Nano),
+		Priority: "p2", Urgency: "medium", Impact: "medium", SourceRef: "command-intake", SourceVersion: "v1", Rationale: "cov",
+	}); err != nil {
+		t.Fatalf("CreateIncident: %v", err)
+	}
+	if _, err := ws.TaskSvc.CreateTask(ctx, aliceCaller, queue.CreateTaskRequest{
+		TaskID: "tsk-cov-1", Title: "Cov task", ExpectedResult: "done",
+		SourceKind: "incident", SourceID: "inc-cov-1", IncidentID: "inc-cov-1", OwnerRef: "alice", Priority: "p2",
+	}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if u := ws.BuildAuthorizedWorkQueueReturnURL(ctx, "alice", "tenant-a", "prod", evalOK, "", "", "", "", "", "", "Task:tsk-cov-1"); !strings.Contains(u, "view=tasks") || !strings.Contains(u, "restore=1") || !strings.HasSuffix(u, "#selected-context") {
+		t.Fatalf("expected auto view=tasks + restore=1 for task selection, got %q", u)
+	}
+
+	// AuthorizeDestinationContext & AuthorizeReturnRoute exhaustive branches!
+	var nilAuthz *CommandInvestigateReturnAuthorizer
+	if d, _ := nilAuthz.AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{}); d.Allowed {
+		t.Fatal("nil authorizer must deny destination context")
+	}
+	if d, _ := nilAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{}); d.Allowed {
+		t.Fatal("nil authorizer must deny return route")
+	}
+	noAuthz := NewCommandInvestigateReturnAuthorizer("bob", "tenant-a", "prod", nil, nil, nil, nil)
+	if noAuthz.canReadWorkQueue(ctx, "tenant-a", "prod") || noAuthz.safeCommandFallback(ctx, "tenant-a", "prod") != "" {
+		t.Fatal("nil auth must deny work-queue read and return empty fallback")
+	}
+	if d, _ := authz.AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{
+		DestinationProduct: "Command", DestinationTenantRef: "tenant-b", EnvironmentRef: "prod",
+	}); d.Allowed {
+		t.Fatal("cross-tenant destination must fail closed")
+	}
+	if d, _ := authz.AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{
+		DestinationProduct: "Command", DestinationTenantRef: "tenant-a", EnvironmentRef: "",
+	}); !d.Allowed || d.EnvironmentCompatible {
+		t.Fatalf("empty env should check active env and report envCompat=false, got %+v", d)
+	}
+	if d, _ := authz.AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{
+		DestinationProduct: "Investigate", DestinationTenantRef: "tenant-a", EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+	}); !d.Allowed || !d.EnvironmentCompatible {
+		t.Fatalf("investigate destination with PermInvestigateCaseRead should allow, got %+v", d)
+	}
+	if d, _ := authz.AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{
+		DestinationProduct: "Govern", DestinationTenantRef: "tenant-a", EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+	}); d.Allowed {
+		t.Fatal("unsupported destination product Govern must fail closed")
+	}
+	// AuthorizeReturnRoute branches: /case-timeline extra ref, /command/incident-detail, /command/incidents collection!
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "case-timeline", EmbeddedObjectRefs: []string{"extra"},
+	}); d.Allowed {
+		t.Fatal("/case-timeline with embedded object refs must fail closed")
+	}
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "command", Collection: "incident-detail",
+	}); !d.Allowed {
+		t.Fatalf("/command/incident-detail with PermIncidentRead should allow, got %+v", d)
+	}
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "command", Collection: "incident-detail", EmbeddedObjectRefs: []string{"inc-1"},
+	}); d.Allowed || d.SafeFallbackRoute != "/command/work-queue" {
+		t.Fatalf("/command/incident-detail with path ref must deny with fallback, got %+v", d)
+	}
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "command", Collection: "incidents",
+	}); !d.Allowed {
+		t.Fatalf("/command/incidents collection with PermIncidentRead should allow, got %+v", d)
+	}
+	// Caller with CommandRead only (no IncidentRead) gets fallback on /command/incidents!
+	ws.Auth.Grant("cmd-only", "tenant-a", "prod", queue.PermCommandRead)
+	cmdOnlyAuthz := NewCommandInvestigateReturnAuthorizer("cmd-only", "tenant-a", "prod", ws.Auth, ws.CommandStore, ws.CommandOwner, ws.CaseBridge)
+	if d, _ := cmdOnlyAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "command", Collection: "incidents",
+	}); d.Allowed || d.SafeFallbackRoute != "/command/work-queue" {
+		t.Fatalf("cmd-only caller on /command/incidents must deny with fallback, got %+v", d)
+	}
+	if d, _ := cmdOnlyAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "command", Collection: "work-queue", EmbeddedObjectRefs: []string{"x"},
+	}); d.Allowed || d.SafeFallbackRoute != "/command/work-queue" {
+		t.Fatalf("/command/work-queue with path ref must deny with fallback, got %+v", d)
+	}
 }

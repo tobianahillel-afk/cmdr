@@ -60,6 +60,46 @@ func TestLot7CTX01Through02SettingsServerComputedDestinationAuthAndRouteRegistry
 		t.Fatalf("CTX-01/02: expected valid server-authorized settings context, got %+v", okRes)
 	}
 
+	// P1-1 Regression: Settings-only principal MUST NOT self-authorize foreign DestinationProduct
+	// transitions (Studio, Command, Investigate, Govern) when authorizer is nil or lacks DestinationContextAuthorizer!
+	for _, foreign := range []string{"Studio", "Command", "Investigate", "Govern"} {
+		deniedForeign := svc.ProjectCrossProductContext(ctx, adminCaller, contextenvelope.Input{
+			SourceProduct: "Settings", DestinationProduct: foreign,
+			SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+			EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+			DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
+			DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
+			ReturnOrigin: "/settings/secrets",
+		}, nil)
+		if deniedForeign.State != contextenvelope.StatePermissionDenied || deniedForeign.ServerAuthorized || deniedForeign.ProtectedRefsVisible {
+			t.Fatalf("P1-1: Settings must not self-authorize foreign destination %q, got %+v", foreign, deniedForeign)
+		}
+	}
+	// Passing a return-only authorizer (without DestinationContextAuthorizer) for a foreign product MUST fail closed!
+	retOnly := stubSettingsReturnOnly{}
+	if deniedRetOnly := svc.ProjectCrossProductContext(ctx, adminCaller, contextenvelope.Input{
+		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
+		ReturnOrigin: "/settings/secrets",
+	}, retOnly); deniedRetOnly.State != contextenvelope.StatePermissionDenied || deniedRetOnly.ServerAuthorized {
+		t.Fatalf("P1-1: return-only authorizer for foreign product must fail closed, got %+v", deniedRetOnly)
+	}
+	// Explicit destination-owned DestinationContextAuthorizer via ProjectCrossProductContextWithDestination succeeds!
+	crossOK := svc.ProjectCrossProductContextWithDestination(ctx, adminCaller, contextenvelope.Input{
+		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		ReturnOrigin: "/settings/secrets",
+	}, stubSettingsForeignDest{allow: true}, nil)
+	if crossOK.State != contextenvelope.StateContextValid || !crossOK.ServerAuthorized || crossOK.ReturnOrigin != "/settings/secrets" {
+		t.Fatalf("P1-1: ProjectCrossProductContextWithDestination with destination authorizer should succeed, got %+v", crossOK)
+	}
+	if (*ContextPreservationService)(nil).ProjectCrossProductContextWithDestination(ctx, adminCaller, contextenvelope.Input{}, stubSettingsForeignDest{allow: true}, nil).State != contextenvelope.StatePermissionDenied {
+		t.Fatal("nil service ProjectCrossProductContextWithDestination must fail closed")
+	}
+
 	// Expired Settings envelope MUST scrub with context-expired!
 	authz := NewSettingsReturnRouteAuthorizer(adminCaller, nil, nil)
 	if len(authz.RouteRegistry().Entries()) != len(reg.Entries()) {
@@ -72,4 +112,21 @@ func TestLot7CTX01Through02SettingsServerComputedDestinationAuthAndRouteRegistry
 	if expEval.Allowed || !expEval.Scrubbed || expEval.Reason != "context-expired" {
 		t.Fatalf("CTX-01: expired settings envelope must fail closed with context-expired, got %+v", expEval)
 	}
+}
+
+type stubSettingsReturnOnly struct{}
+
+func (stubSettingsReturnOnly) AuthorizeReturnRoute(context.Context, contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+	return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+}
+
+type stubSettingsForeignDest struct{ allow bool }
+
+func (s stubSettingsForeignDest) AuthorizeDestinationContext(_ context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        s.allow,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: req.EnvironmentRef != "",
+		EnvironmentCompatible:          true,
+	}, nil
 }

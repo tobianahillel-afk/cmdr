@@ -614,7 +614,7 @@ func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
 			Product:             "command",
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
-			AllowedQueryParams:  []string{"incident", "return_view", "return_status", "return_owner", "return_group", "return_sort", "return_cursor"},
+			AllowedQueryParams:  []string{"incident", "return_view", "return_status", "return_owner", "return_group", "return_sort"},
 			RequiredPermissions: []string{queue.PermIncidentRead},
 		},
 		{
@@ -623,7 +623,7 @@ func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
 			Product:             "investigate",
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
-			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "origin_incident", "origin_view", "return_view", "return_status", "return_owner", "return_group", "return_sort", "return_cursor"},
+			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "origin_incident", "origin_view", "return_view", "return_status", "return_owner", "return_group", "return_sort"},
 			RequiredPermissions: []string{queue.PermInvestigateCaseRead},
 		},
 	}
@@ -886,10 +886,25 @@ func isValidWorkQueueSelection(sel string) bool {
 	return validScopeRef(id) && !strings.Contains(id, ":")
 }
 
-// BuildWorkQueueReturnURL composes a safe /command/work-queue return URL guaranteed to satisfy
-// workqueue.NewHTTPHandler's strict query grammar, preserving validated view/status/owner/sort/selected
-// presentation parameters ONLY when the context-envelope return evaluation succeeded without scrubbing.
-func BuildWorkQueueReturnURL(eval contextenvelope.ReturnEvaluation, view, status, owner, sortBy, selected string) string {
+func isValidQueueCursor(cursor string) bool {
+	if cursor == "" || len(cursor) > 256 {
+		return false
+	}
+	for i := 0; i < len(cursor); i++ {
+		c := cursor[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// BuildWorkQueueReturnURL composes a safe, presentation-only /command/work-queue return URL
+// guaranteed to satisfy workqueue.NewHTTPHandler's strict query grammar, preserving ONLY validated
+// view/status/owner/sort presentation parameters when the context-envelope return evaluation succeeded
+// without scrubbing. Object-bearing `selected` tokens are NEVER injected here without live authorization;
+// callers preserving object selection MUST use CommandInvestigateWorkspace.BuildAuthorizedWorkQueueReturnURL (CTX-03).
+func BuildWorkQueueReturnURL(eval contextenvelope.ReturnEvaluation, view, status, owner, sortBy, _ string) string {
 	if !eval.Allowed || eval.Scrubbed {
 		return eval.ReturnOrigin
 	}
@@ -908,9 +923,6 @@ func BuildWorkQueueReturnURL(eval contextenvelope.ReturnEvaluation, view, status
 	}
 	if sortBy == "newest" || sortBy == "oldest" {
 		q.Set("sort", sortBy)
-	}
-	if isValidWorkQueueSelection(selected) {
-		q.Set("selected", selected)
 	}
 	if len(q) == 0 {
 		return eval.ReturnOrigin
@@ -982,7 +994,7 @@ func (w *CommandInvestigateWorkspace) BuildAuthorizedWorkQueueReturnURL(
 			}
 			q.Set("restore", "1")
 		}
-	} else if cursor != "" && len(cursor) <= 512 && validScopeRef(cursor) {
+	} else if isValidQueueCursor(cursor) {
 		q.Set("cursor", cursor)
 	}
 	if len(q) == 0 {

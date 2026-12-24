@@ -99,14 +99,33 @@ func TestLot7CTX01Through03InspectionRouteRegistryDestinationAuthAndSearchJobRet
 		t.Fatal("expected RouteRegistry accessor to return inspection registry")
 	}
 
-	// Mounted event-search sub-routes (execute, status, results) allowed with live grants!
-	for _, sub := range []string{"execute", "status", "results"} {
+	// P1-4 Regression: /investigate/event-search/cancel MUST fail closed with Execute alone (requires PermissionSearchManage + JobRead)!
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
+		Collection: "event-search", EmbeddedObjectRefs: []string{"cancel"},
+	}); d.Allowed {
+		t.Fatalf("P1-4: /investigate/event-search/cancel without PermissionSearchManage must fail closed, got %+v", d)
+	}
+	pol.Grant("inv-1", "tenant-a", "prod", eventsearch.PermissionSearchManage)
+	// Mounted event-search sub-routes (execute, cancel, retry, status, results) allowed with live grants!
+	for _, sub := range []string{"execute", "cancel", "retry", "status", "results"} {
 		if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
 			TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
 			Collection: "event-search", EmbeddedObjectRefs: []string{sub},
 		}); !d.Allowed {
 			t.Fatalf("expected /investigate/event-search/%s allowed, got %+v", sub, d)
 		}
+	}
+	// P2-3 Regression: empty EnvironmentRef MUST fail closed in InspectionReturnRouteAuthorizer.AuthorizeReturnRoute!
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "", ProductRoot: "investigate", Collection: "event-search",
+	}); d.Allowed {
+		t.Fatalf("P2-3: empty EnvironmentRef must fail closed on InspectionReturnRouteAuthorizer, got %+v", d)
+	}
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "", ProductRoot: "investigate", Collection: "event-inspection",
+	}); d.Allowed {
+		t.Fatalf("P2-3: empty EnvironmentRef must fail closed on /investigate/event-inspection, got %+v", d)
 	}
 
 	// Valid Search Job return allowed!

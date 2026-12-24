@@ -149,6 +149,12 @@ func (s *memoryTimelineProvider) sourcePreviewHandler() http.Handler {
 	})
 }
 
+// CanonicalSourcePreviewKey builds a tenant/environment/case/kind/object-scoped key
+// for NewCanonicalSourcePreviewHTTPHandler so loopback demonstration previews never collide across tenants or cases.
+func CanonicalSourcePreviewKey(tenant, env, caseID, kind, objectID string) string {
+	return tenant + "|" + env + "|" + caseID + "|" + kind + "|" + objectID
+}
+
 // NewCanonicalSourcePreviewHTTPHandler serves a loopback-only demonstration source preview
 // route (/demo-source-open) backed by a real durable CanonicalTimelineProvider (FileTimelineEntryStore
 // + CaseAuthorityPort + SourceAuthorityPort). It is explicitly labeled synthetic and is NOT a
@@ -229,7 +235,11 @@ func NewCanonicalSourcePreviewHTTPHandler(provider *CanonicalTimelineProvider, p
 			writeCaseTimelineError(w, http.StatusNotFound)
 			return
 		}
-		previewText, exists := copied[draft.ObjectID]
+		scopedKey := CanonicalSourcePreviewKey(scope.Tenant, scope.Environment, caseID, draft.Kind, draft.ObjectID)
+		previewText, exists := copied[scopedKey]
+		if !exists {
+			previewText, exists = copied[draft.ObjectID]
+		}
 		if !exists {
 			writeCaseTimelineError(w, http.StatusNotFound)
 			return

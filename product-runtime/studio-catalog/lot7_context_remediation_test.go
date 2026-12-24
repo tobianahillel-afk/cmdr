@@ -59,6 +59,40 @@ func TestLot7CTX01Through04StudioContextServerAuthRouteRegistryAndExplicitEmptyE
 		t.Fatalf("CTX-01/02: expected valid server-authorized studio context, got %+v", okRes)
 	}
 
+	// P1-1 Regression: StudioReturnRouteAuthorizer MUST reject foreign DestinationProduct transitions
+	// (Investigate, Command, Settings, Govern) instead of self-authorizing them with Studio permissions!
+	for _, foreign := range []string{"Investigate", "Command", "Settings", "Govern"} {
+		deniedForeign := ProjectStudioContext(ctx, stdCaller, nil, nil, nil, contextenvelope.Input{
+			SourceProduct: "Studio", DestinationProduct: foreign,
+			SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+			EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+			DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
+			DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
+			ReturnOrigin: "/studio/library",
+		})
+		if deniedForeign.State != contextenvelope.StatePermissionDenied || deniedForeign.ServerAuthorized || deniedForeign.ProtectedRefsVisible {
+			t.Fatalf("P1-1: StudioReturnRouteAuthorizer must deny foreign destination %q, got %+v", foreign, deniedForeign)
+		}
+	}
+	// Cross-product projection succeeds ONLY when an explicit destination-owned DestinationContextAuthorizer authorizes it!
+	destAuth := stubForeignDestAuth{allow: true}
+	crossOK := ProjectStudioCrossProductContext(ctx, stdCaller, nil, nil, nil, destAuth, contextenvelope.Input{
+		SourceProduct: "Studio", DestinationProduct: "Investigate",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		ReturnOrigin: "/studio/library",
+	})
+	if crossOK.State != contextenvelope.StateContextValid || !crossOK.ServerAuthorized || crossOK.ReturnOrigin != "/studio/library" {
+		t.Fatalf("P1-1: ProjectStudioCrossProductContext with destination authorizer should succeed, got %+v", crossOK)
+	}
+	if badScope := ProjectStudioCrossProductContext(ctx, zeroCaller, nil, nil, nil, destAuth, contextenvelope.Input{
+		SourceProduct: "Studio", DestinationProduct: "Investigate",
+		SourceTenantRef: "tenant-b", DestinationTenantRef: "tenant-b",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-b",
+	}); badScope.State != contextenvelope.StatePermissionDenied || badScope.ServerAuthorized {
+		t.Fatalf("P1-1: cross-tenant ProjectStudioCrossProductContext must fail closed, got %+v", badScope)
+	}
+
 	// RouteRegistry accessor check!
 	if len(NewStudioReturnRouteAuthorizer(stdCaller, nil, nil, nil).RouteRegistry().Entries()) != len(reg.Entries()) {
 		t.Fatal("expected StudioReturnRouteAuthorizer to expose StudioRouteRegistry")
@@ -73,4 +107,15 @@ func TestLot7CTX01Through04StudioContextServerAuthRouteRegistryAndExplicitEmptyE
 	if !toolMatchesCallerEnvironment("prod", []string{"prod"}, tool, contract) {
 		t.Fatal("CTX-04: matching authorizedEnvs slice must succeed in toolMatchesCallerEnvironment")
 	}
+}
+
+type stubForeignDestAuth struct{ allow bool }
+
+func (s stubForeignDestAuth) AuthorizeDestinationContext(_ context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        s.allow,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: req.EnvironmentRef != "",
+		EnvironmentCompatible:          true,
+	}, nil
 }

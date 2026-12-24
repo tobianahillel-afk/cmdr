@@ -507,12 +507,25 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 		}
 	}
 
+	liveAuth := &stubLivePermAuth{
+		scopeOK: true,
+		allowed: map[string]bool{
+			search.PermissionSearchExecute: true,
+			search.PermissionSearchJobRead: true,
+			search.PermissionSearchManage:  true,
+			search.PermissionTelemetryRead: true,
+			casequeue.PermCaseRead:         true,
+			hunt.PermissionHypothesisRead:  true,
+			savedquery.PermissionQueryRead: true,
+		},
+	}
 	caller := InvestigateCallerScope{
 		PrincipalID: "inv-1", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
 		AuthorizedSources: []string{"edr"},
 		Teams:             []string{"team-ir"},
 		SourceAuthorizer:  opAuth,
+		LiveAuthorizer:    liveAuth,
 		Permissions: []string{
 			search.PermissionSearchExecute, search.PermissionSearchJobRead, search.PermissionTelemetryRead,
 			casequeue.PermCaseRead, hunt.PermissionHypothesisRead, savedquery.PermissionQueryRead,
@@ -521,7 +534,7 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 
 	// Cross-tenant & cross-env ProjectInvestigateContext bypass MUST fail closed with StatePermissionDenied!
 	if bypass := ws.ProjectInvestigateContext(ctx, caller, contextenvelope.Input{
-		SourceProduct: "Investigate", DestinationProduct: "Command",
+		SourceProduct: "Investigate", DestinationProduct: "Investigate",
 		SourceTenantRef: "tenant-b", DestinationTenantRef: "tenant-b",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-b",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
@@ -530,7 +543,7 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 		t.Fatalf("cross-tenant projection must fail closed, got %+v", bypass)
 	}
 	if bypassEnv := ws.ProjectInvestigateContext(ctx, caller, contextenvelope.Input{
-		SourceProduct: "Investigate", DestinationProduct: "Command",
+		SourceProduct: "Investigate", DestinationProduct: "Investigate",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "staging", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
@@ -539,9 +552,10 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 		t.Fatalf("cross-env projection must fail closed, got %+v", bypassEnv)
 	}
 
-	// CTX-01: Investigate-only caller lacking Command permissions MUST be denied when targeting DestinationProduct "Command",
-	// even when client supplies forged DestinationAuthorization=AuthorizationAllow!
-	if deniedCmd := ws.ProjectInvestigateContext(ctx, caller, contextenvelope.Input{
+	// CTX-01 / P1-2: InvestigateReturnRouteAuthorizer MUST NOT self-authorize foreign "Command" destinations!
+	crossProductCaller := caller
+	crossProductCaller.Permissions = append(append([]string(nil), caller.Permissions...), workqueue.PermCommandRead)
+	if deniedCmd := ws.ProjectInvestigateContext(ctx, crossProductCaller, contextenvelope.Input{
 		SourceProduct: "Investigate", DestinationProduct: "Command",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
@@ -549,14 +563,12 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 		DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
 		ReturnOrigin: "/investigate/cases/" + cRec.CaseID,
 	}); deniedCmd.State != contextenvelope.StatePermissionDenied || deniedCmd.ServerAuthorized {
-		t.Fatalf("CTX-01: caller without Command permission must be denied Command destination, got %+v", deniedCmd)
+		t.Fatalf("CTX-01/P1-2: InvestigateReturnRouteAuthorizer must deny foreign Command destination, got %+v", deniedCmd)
 	}
 
-	// Project Investigate Case -> Command with real Command read permission (server-computed auth ignores forged client flags)!
-	crossProductCaller := caller
-	crossProductCaller.Permissions = append(append([]string(nil), caller.Permissions...), workqueue.PermCommandRead)
-	envCase := ws.ProjectInvestigateContext(ctx, crossProductCaller, contextenvelope.Input{
-		SourceProduct: "Investigate", DestinationProduct: "Command",
+	// Project Investigate context with live server-computed auth (ignoring forged client flags)!
+	envCase := ws.ProjectInvestigateContext(ctx, caller, contextenvelope.Input{
+		SourceProduct: "Investigate", DestinationProduct: "Investigate",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: false, EnvironmentCompatible: false,
@@ -659,7 +671,8 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 	caseOnlyCaller := InvestigateCallerScope{
 		PrincipalID: "inv-2", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
-		Permissions: []string{casequeue.PermCaseRead},
+		LiveAuthorizer: liveAuth,
+		Permissions:    []string{casequeue.PermCaseRead},
 	}
 	caseOnlyAuthz := NewInvestigateReturnRouteAuthorizer(caseOnlyCaller, ws)
 	if d, _ := caseOnlyAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "saved-queries"}); d.Allowed || d.SafeFallbackRoute != "/investigate/cases" {
@@ -671,7 +684,8 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 	queryOnlyAuthz := NewInvestigateReturnRouteAuthorizer(InvestigateCallerScope{
 		PrincipalID: "inv-q", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
-		Permissions: []string{savedquery.PermissionQueryRead},
+		LiveAuthorizer: liveAuth,
+		Permissions:    []string{savedquery.PermissionQueryRead},
 	}, ws)
 	if d, _ := queryOnlyAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "cases"}); d.Allowed || d.SafeFallbackRoute != "/investigate/saved-queries" {
 		t.Fatalf("query-only fallback mismatch: %+v", d)
@@ -679,12 +693,13 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 	hypOnlyAuthz := NewInvestigateReturnRouteAuthorizer(InvestigateCallerScope{
 		PrincipalID: "inv-h", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
-		Permissions: []string{hunt.PermissionHypothesisRead},
+		LiveAuthorizer: liveAuth,
+		Permissions:    []string{hunt.PermissionHypothesisRead},
 	}, ws)
 	if d, _ := hypOnlyAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "cases"}); d.Allowed || d.SafeFallbackRoute != "/investigate/hunts" {
 		t.Fatalf("hyp-only fallback mismatch: %+v", d)
 	}
-	noPermCaller := InvestigateCallerScope{PrincipalID: "inv-0", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"}}
+	noPermCaller := InvestigateCallerScope{PrincipalID: "inv-0", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"}, LiveAuthorizer: liveAuth}
 	noPermAuthz := NewInvestigateReturnRouteAuthorizer(noPermCaller, ws)
 	if d, _ := noPermAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "cases"}); d.Allowed || d.SafeFallbackRoute != "" {
 		t.Fatalf("no-perm cases must deny with empty fallback, got %+v", d)

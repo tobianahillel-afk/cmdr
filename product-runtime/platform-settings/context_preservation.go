@@ -249,10 +249,24 @@ func (a *SettingsReturnRouteAuthorizer) RouteRegistry() *contextenvelope.RouteRe
 	return settingsRegistry
 }
 
+func isSettingsDestinationProduct(dest string) bool {
+	switch strings.ToLower(strings.TrimSpace(dest)) {
+	case "", "settings", "platform settings", "platform-settings":
+		return true
+	default:
+		return false
+	}
+}
+
 // AuthorizeDestinationContext computes destination authorization, freshness, and environment
 // compatibility strictly server-side from live Settings AuthContext (even when ReturnOrigin == "", CTX-01).
+// SettingsReturnRouteAuthorizer authorizes ONLY Settings destinations — foreign DestinationProduct
+// transitions MUST supply the destination product's own DestinationContextAuthorizer.
 func (a *SettingsReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
 	if a == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !isSettingsDestinationProduct(req.DestinationProduct) {
 		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
 	}
 	if err := validateCallerScope(a.auth, req.DestinationTenantRef, req.EnvironmentRef); err != nil {
@@ -332,8 +346,9 @@ func NewContextPreservationService(secrets SecretReferenceStore, deps Dependency
 }
 
 // ProjectCrossProductContext computes destination authorization, freshness, environment compatibility,
-// and return-route authorization strictly server-side via SettingsReturnRouteAuthorizer (or a caller-provided
-// DestinationContextAuthorizer), NEVER trusting declarative client Allow flags (CTX-01 / CTX-02).
+// and return-route authorization strictly server-side via SettingsReturnRouteAuthorizer (ONLY for Settings
+// destinations) or a caller-provided DestinationContextAuthorizer for foreign DestinationProduct transitions,
+// NEVER falling back to Settings read permissions to self-authorize foreign products (CTX-01 / CTX-02).
 func (s *ContextPreservationService) ProjectCrossProductContext(
 	ctx context.Context,
 	auth AuthContext,
@@ -344,7 +359,10 @@ func (s *ContextPreservationService) ProjectCrossProductContext(
 		return contextenvelope.ProjectAuthorized(ctx, in, nil)
 	}
 	settingsAuthz := NewSettingsReturnRouteAuthorizer(auth, s.secrets, s.deps)
-	var destAuth contextenvelope.DestinationContextAuthorizer = settingsAuthz
+	var destAuth contextenvelope.DestinationContextAuthorizer
+	if isSettingsDestinationProduct(in.DestinationProduct) {
+		destAuth = settingsAuthz
+	}
 	var reg *contextenvelope.RouteRegistry = settingsRegistry
 	if authorizer == nil {
 		authorizer = settingsAuthz
@@ -356,12 +374,46 @@ func (s *ContextPreservationService) ProjectCrossProductContext(
 			reg = rp.RouteRegistry()
 		}
 	}
+	return s.projectAndAudit(ctx, auth, in, destAuth, authorizer, reg)
+}
+
+// ProjectCrossProductContextWithDestination projects a Context Envelope to a foreign destination
+// product using an explicit destination-owned DestinationContextAuthorizer while verifying Settings
+// return routes against SettingsReturnRouteAuthorizer (or a caller-supplied returnAuth) and RouteRegistry (CTX-01 / CTX-02).
+func (s *ContextPreservationService) ProjectCrossProductContextWithDestination(
+	ctx context.Context,
+	auth AuthContext,
+	in contextenvelope.Input,
+	destAuth contextenvelope.DestinationContextAuthorizer,
+	returnAuth contextenvelope.ReturnRouteAuthorizer,
+) contextenvelope.Result {
+	if s == nil {
+		return contextenvelope.ProjectAuthorized(ctx, in, nil)
+	}
+	settingsAuthz := NewSettingsReturnRouteAuthorizer(auth, s.secrets, s.deps)
+	var reg *contextenvelope.RouteRegistry = settingsRegistry
+	if returnAuth == nil {
+		returnAuth = settingsAuthz
+	} else if rp, ok := returnAuth.(contextenvelope.RouteRegistryProvider); ok {
+		reg = rp.RouteRegistry()
+	}
+	return s.projectAndAudit(ctx, auth, in, destAuth, returnAuth, reg)
+}
+
+func (s *ContextPreservationService) projectAndAudit(
+	ctx context.Context,
+	auth AuthContext,
+	in contextenvelope.Input,
+	destAuth contextenvelope.DestinationContextAuthorizer,
+	returnAuth contextenvelope.ReturnRouteAuthorizer,
+	reg *contextenvelope.RouteRegistry,
+) contextenvelope.Result {
 	var res contextenvelope.Result
 	if err := validateCallerScope(auth, in.DestinationTenantRef, in.EnvironmentRef); err != nil {
 		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
 		res = contextenvelope.ProjectAuthorized(ctx, in, nil)
 	} else {
-		res = contextenvelope.ProjectServerAuthorized(ctx, in, destAuth, authorizer, reg)
+		res = contextenvelope.ProjectServerAuthorized(ctx, in, destAuth, returnAuth, reg)
 	}
 	scrubbed := in.ReturnOrigin != "" && res.ReturnOrigin != in.ReturnOrigin
 	reason := string(res.Error)

@@ -25,7 +25,7 @@
       "command-investigate-readonly-host": 51620714993,
       "command-work-queue-runtime": 51620715015,
       "joint-tree-tests": 51620715163,
-      "engineering-kernel_note": "Run 51620715290 failed solely on wall-clock quarterly date-expiry of ENG-DEC-0001 (fresh_until 2026-12-23 vs merge date 2026-12-24); refreshed cleanly in Lot 7 PR #268"
+      "engineering-kernel_note": "Run 51620715290 failed solely on wall-clock quarterly date-expiry of ENG-DEC-0001 (fresh_until 2026-12-23 vs merge date 2026-12-24); refreshed cleanly in Lot 7 (E11-REMED-007A-CTX)"
     },
     "findings_closed": [
       "CMD-01",

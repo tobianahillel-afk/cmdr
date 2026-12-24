@@ -114,29 +114,30 @@ func isSafeCollectionReturnRoute(route string) bool {
 	return len(segments) >= 1 && len(segments) <= 2
 }
 
-// ProjectAuthorized runs server-side destination authorization (whenever authorizer
-// implements DestinationContextAuthorizer, EVEN when ReturnOrigin is empty — CTX-01),
-// runs Project, enforces any attached RouteRegistry (CTX-02 / R-15), and re-authorizes
+// ProjectAuthorized runs server-side destination authorization (requiring authorizer
+// to implement DestinationContextAuthorizer, EVEN when ReturnOrigin is empty — CTX-01),
+// runs Project, enforces a non-nil RouteRegistry (CTX-02 / R-15), and re-authorizes
 // any surviving ReturnOrigin (and its embedded object references) through authorizer,
 // scrubbing inaccessible or unregistered return routes without leaking denied object IDs.
 func ProjectAuthorized(ctx context.Context, in Input, authorizer ReturnRouteAuthorizer) Result {
 	if ctx == nil || ctx.Err() != nil || isNilInterface(authorizer) {
 		return masked(StatePermissionDenied, "return-authorizer-required")
 	}
+	destAuth, ok := authorizer.(DestinationContextAuthorizer)
+	if !ok || isNilInterface(destAuth) {
+		return masked(StatePermissionDenied, "destination-authorizer-required")
+	}
 	var reg *RouteRegistry
 	if rp, ok := authorizer.(RouteRegistryProvider); ok && !isNilInterface(rp) {
 		reg = rp.RouteRegistry()
 	}
-	if destAuth, ok := authorizer.(DestinationContextAuthorizer); ok && !isNilInterface(destAuth) {
-		return projectWithServerAuth(ctx, in, destAuth, authorizer, reg)
-	}
-	return projectReturnOnly(ctx, in, authorizer, reg)
+	return projectWithServerAuth(ctx, in, destAuth, authorizer, reg)
 }
 
 // ProjectServerAuthorized is the strict server-computed projection entry point required
-// by CTX-01 & CTX-02: it REQUIRES a non-nil DestinationContextAuthorizer, ignores all
-// client-supplied Allow/ContextFresh/EnvironmentCompatible flags (even when ReturnOrigin == ""),
-// and enforces RouteRegistry validation whenever reg != nil.
+// by CTX-01 & CTX-02: it REQUIRES a non-nil DestinationContextAuthorizer, ReturnRouteAuthorizer,
+// and RouteRegistry (never bypassing registry validation via reg == nil), and ignores all
+// client-supplied Allow/ContextFresh/EnvironmentCompatible flags (even when ReturnOrigin == "").
 func ProjectServerAuthorized(
 	ctx context.Context,
 	in Input,
@@ -144,7 +145,7 @@ func ProjectServerAuthorized(
 	returnAuth ReturnRouteAuthorizer,
 	reg *RouteRegistry,
 ) Result {
-	if ctx == nil || ctx.Err() != nil || isNilInterface(destAuth) || isNilInterface(returnAuth) {
+	if ctx == nil || ctx.Err() != nil || isNilInterface(destAuth) || isNilInterface(returnAuth) || reg == nil {
 		return masked(StatePermissionDenied, "server-authorizer-required")
 	}
 	return projectWithServerAuth(ctx, in, destAuth, returnAuth, reg)
@@ -157,6 +158,9 @@ func projectWithServerAuth(
 	returnAuth ReturnRouteAuthorizer,
 	reg *RouteRegistry,
 ) Result {
+	if reg == nil {
+		return masked(StatePermissionDenied, "route-registry-required")
+	}
 	// Syntactic & source-missing guards run before server PDP calls so malformed inputs
 	// return deterministic contract ErrorCodes without probing owners.
 	if !validReturnOrigin(in.ReturnOrigin) {

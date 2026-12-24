@@ -324,8 +324,10 @@ func newLocalDemoHandlerInDir(secrets demoSecrets, workspaceDir string) (http.Ha
 			return timeline.PrincipalIdentity{}, errors.New("no verified Investigate principal")
 		}
 		var perms []string
-		if principal == "analyst" {
-			perms = analystTimelinePerms()
+		for _, candidate := range analystTimelinePerms() {
+			if ok, err := ws.Auth.HasPermission(r.Context(), principal, demoTenant, demoEnvironment, candidate); err == nil && ok {
+				perms = append(perms, candidate)
+			}
 		}
 		return timeline.PrincipalIdentity{
 			ActorRef: principal, TenantRef: demoTenant, AuthorizedTenants: []string{demoTenant},
@@ -342,8 +344,8 @@ func newLocalDemoHandlerInDir(secrets demoSecrets, workspaceDir string) (http.Ha
 		return nil, nil, err
 	}
 	demoSourcePreview := timeline.NewCanonicalSourcePreviewHTTPHandler(tlProvider, map[string]string{
-		"object-v1": "Synthetic source: original observed event, version 1 (not production evidence)",
-		"object-v2": "Synthetic source: corrected observed event, version 2 (not production evidence)",
+		timeline.CanonicalSourcePreviewKey(demoTenant, demoEnvironment, "case-a", "telemetry-event", "object-v1"): "Synthetic source: original observed event, version 1 (not production evidence)",
+		timeline.CanonicalSourcePreviewKey(demoTenant, demoEnvironment, "case-a", "telemetry-event", "object-v2"): "Synthetic source: corrected observed event, version 2 (not production evidence)",
 	})
 	routes, err := host.NewHandler(command, timeline.WithLocalSourceLinks(tlHandlers.Timeline), details)
 	if err != nil {

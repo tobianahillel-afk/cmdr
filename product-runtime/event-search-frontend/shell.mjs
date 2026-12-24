@@ -1,4 +1,4 @@
-import { normalizeDeepLinkState } from "./state.mjs";
+import { isRegisteredCMDRReturnPathname, normalizeDeepLinkState } from "./state.mjs";
 
 const SHELL_STATES = new Set([
   "loading",
@@ -409,12 +409,15 @@ function normalizeInternalPath(value) {
     return undefined;
   }
   const path = requiredText("internal path", value);
-  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) {
-    throw invalid("unsafe-internal-path", "internal path must stay inside the CMDR origin");
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("..")) {
+    throw invalid("unsafe-internal-path", "internal path must stay inside registered CMDR routes");
   }
   const resolved = new URL(path, SAFE_PATH_ORIGIN);
   if (resolved.origin !== SAFE_PATH_ORIGIN) {
     throw invalid("unsafe-internal-path", "internal path must stay inside the CMDR origin");
+  }
+  if (resolved.pathname !== "/access/request" && !isRegisteredCMDRReturnPathname(resolved.pathname)) {
+    throw invalid("unsafe-internal-path", "internal path must match a registered CMDR route");
   }
   return `${resolved.pathname}${resolved.search}${resolved.hash}`;
 }

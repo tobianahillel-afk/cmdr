@@ -67,7 +67,7 @@ func TestLot7_CTX01_CTX02_ServerAuthAndRouteRegistry(t *testing.T) {
 	}
 	regSettings, err := NewRouteRegistry(
 		RouteEntry{Path: "/settings/tenants", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: SurfaceDomainContract, RequiredPermissions: []string{"perm.platform-settings.tenant.read"}},
-		RouteEntry{Path: "/settings/secrets", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{"perm.platform-settings.secret.read"}},
+		RouteEntry{Path: "/settings/secrets", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{"perm.platform-settings.secret-reference.read"}},
 	)
 	if err != nil {
 		t.Fatalf("NewRouteRegistry settings: %v", err)

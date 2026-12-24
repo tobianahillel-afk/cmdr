@@ -8,7 +8,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { createShellModel, renderEventSearchShell } from "./shell.mjs";
+import { normalizeDeepLinkState, StateValidationError } from "./state.mjs";
+import { createShellModel, renderEventSearchShell, ShellValidationError } from "./shell.mjs";
 import { createResultRenderer, createResultWindow } from "./results.mjs";
 import { createEventSearchController } from "./integration.mjs";
 import {
@@ -386,4 +387,71 @@ test("REAL durable Go stack end-to-end (INV-S12 + §73 + INV-S07): Inspection jo
   assert.equal(scrubbed.kind, "unavailable");
   assert.equal(scrubbed.inspection, undefined);
   assert.equal(journey.getView().kind, "unavailable");
+});
+
+test("P2-2: state.mjs and shell.mjs reject unregistered ghost routes, /govern/*, and .. path traversal", () => {
+  const base = {
+    tenantId: "tenant-a", environmentId: "prod",
+    from: "2026-12-21T11:00:00Z", to: "2026-12-21T12:00:00Z",
+    sources: ["edr"], query: "action=login",
+  };
+  for (const ghost of [
+    "/investigate/case-timeline",
+    "/investigate/nonexistent",
+    "/govern/decisions",
+    "/command",
+    "/command/incident-detail/inc-1",
+    "/studio/nonexistent",
+    "/settings/unknown",
+    "/investigate/cases/c1/extra",
+  ]) {
+    assert.throws(
+      () => normalizeDeepLinkState({ ...base, returnTo: ghost }),
+      (e) => e instanceof StateValidationError && e.code === "unsafe-return-path",
+      `state.mjs must reject ghost/unregistered route ${ghost}`,
+    );
+  }
+  for (const badInternal of ["/evil/../admin", "/admin", "/govern/decisions", "/investigate/nonexistent"]) {
+    assert.throws(
+      () => createShellModel(base, {
+        kind: "permission-denied",
+        capability: "event-search",
+        reasonCode: "forbidden",
+        requestAccessPath: badInternal,
+      }),
+      (e) => e instanceof ShellValidationError && e.code === "unsafe-internal-path",
+      `shell.mjs must reject unsafe requestAccessPath ${badInternal}`,
+    );
+  }
+});
+
+test("P2-4: results.mjs role=grid keyboard navigation tracks DOM row order after prepend and reorder", () => {
+  const doc = new FakeDocument();
+  const mount = new FakeElement("div");
+  const list = createResultRenderer(doc, mount, {});
+  const rowA = { ref: "ev-a", source: "edr", tenantRef: "tenant-a", environmentRef: "prod", eventTime: "2026-12-21T11:00:00Z", summary: { host: "A" } };
+  const rowB = { ref: "ev-b", source: "edr", tenantRef: "tenant-a", environmentRef: "prod", eventTime: "2026-12-21T11:01:00Z", summary: { host: "B" } };
+  const rowC = { ref: "ev-c", source: "edr", tenantRef: "tenant-a", environmentRef: "prod", eventTime: "2026-12-21T11:02:00Z", summary: { host: "C" } };
+
+  // Initial render: [A, B]
+  list.render(createResultWindow([rowA, rowB]));
+  // Re-render prepending C and reversing A/B: [C, B, A]
+  list.render(createResultWindow([rowC, rowB, rowA]));
+
+  const nodeC = list.getRowNode({ source: "edr", ref: "ev-c" });
+  const nodeB = list.getRowNode({ source: "edr", ref: "ev-b" });
+  const nodeA = list.getRowNode({ source: "edr", ref: "ev-a" });
+  nodeC.focused = false;
+  nodeB.focused = false;
+  nodeA.focused = false;
+  nodeC.dispatch("keydown", { key: "ArrowDown", preventDefault() {} });
+  assert.equal(nodeB.focused, true, "ArrowDown from prepended row C must focus B");
+  nodeB.dispatch("keydown", { key: "ArrowDown", preventDefault() {} });
+  assert.equal(nodeA.focused, true, "ArrowDown from B must focus reordered row A");
+  nodeC.focused = false;
+  nodeA.dispatch("keydown", { key: "Home", preventDefault() {} });
+  assert.equal(nodeC.focused, true, "Home must focus prepended first row C");
+  nodeA.focused = false;
+  nodeC.dispatch("keydown", { key: "End", preventDefault() {} });
+  assert.equal(nodeA.focused, true, "End must focus reordered last row A");
 });

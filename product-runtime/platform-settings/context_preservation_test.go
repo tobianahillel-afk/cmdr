@@ -144,10 +144,10 @@ func TestContextPreservationServiceAndSettingsReturnRouteAuthorizer(t *testing.T
 		t.Fatalf("L2 #1/#5: active env mismatch must fail closed, got %+v", crossEnvProj)
 	}
 
-	// 1. Authorized projection preserves active secret ref ReturnOrigin across Settings -> Studio!
+	// 1. Authorized projection preserves active secret ref ReturnOrigin within Platform Settings!
 	res := svc.ProjectCrossProductContext(ctx, adminAuth, contextenvelope.Input{
 		SourceProduct:                  "Settings",
-		DestinationProduct:             "Studio",
+		DestinationProduct:             "Settings",
 		SourceTenantRef:                "tenant-a",
 		DestinationTenantRef:           "tenant-a",
 		EnvironmentRef:                 "prod",
@@ -159,7 +159,7 @@ func TestContextPreservationServiceAndSettingsReturnRouteAuthorizer(t *testing.T
 		ReturnOrigin:                   "/settings/secrets/sec-prod-1",
 	}, nil)
 	if res.State != contextenvelope.StateContextValid || res.ReturnOrigin != "/settings/secrets/sec-prod-1" {
-		t.Fatalf("expected valid settings->studio projection, got %+v", res)
+		t.Fatalf("expected valid settings projection, got %+v", res)
 	}
 
 	// 2. Return evaluation succeeds under same live scope and scrubs on tenant change, env change, and permission loss!
@@ -192,7 +192,7 @@ func TestContextPreservationServiceAndSettingsReturnRouteAuthorizer(t *testing.T
 
 	// 3. Revoked secret, active dep, and exhaustive authorizer checks!
 	resRevoked := svc.ProjectCrossProductContext(ctx, adminAuth, contextenvelope.Input{
-		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceProduct: "Settings", DestinationProduct: "Settings",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
@@ -203,7 +203,7 @@ func TestContextPreservationServiceAndSettingsReturnRouteAuthorizer(t *testing.T
 		t.Fatalf("revoked secret must scrub to /settings/secrets, got %q", resRevoked.ReturnOrigin)
 	}
 	resDep := svc.ProjectCrossProductContext(ctx, adminAuth, contextenvelope.Input{
-		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceProduct: "Settings", DestinationProduct: "Settings",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,

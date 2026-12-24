@@ -202,9 +202,7 @@ test("scope-change-scrubs-active-object-and-incompatible-return-path", () => {
   for (const unsafeReturn of [
     "/settings/secrets?ref=prod-sec-1#obj=42",
     "/settings/secrets#obj=42",
-    "/settings/secrets%2Fsec-prod-1",
     "/settings/secrets/sec-prod-1",
-    "/settings/",
   ]) {
     const scrubbed = scrubContextOnScopeChange(
       { ...base, returnTo: unsafeReturn },
@@ -212,8 +210,8 @@ test("scope-change-scrubs-active-object-and-incompatible-return-path", () => {
     );
     assert.equal(scrubbed.state.returnTo, undefined, `must scrub ${unsafeReturn}`);
   }
-  // CTX-02: traversal and unregistered return routes fail closed upfront during deep-link normalization!
-  for (const invalidReturn of ["/settings/..", "/admin/panel", "/debug/vars"]) {
+  // CTX-02: traversal, encoded-slash, trailing-slash, and unregistered return routes fail closed upfront during deep-link normalization!
+  for (const invalidReturn of ["/settings/..", "/settings/", "/settings/secrets%2Fsec-prod-1", "/admin/panel", "/debug/vars"]) {
     assert.throws(
       () => normalizeDeepLinkState({ ...base, returnTo: invalidReturn }),
       (error) => error instanceof StateValidationError && error.code === "unsafe-return-path",

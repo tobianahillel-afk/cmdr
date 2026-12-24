@@ -116,7 +116,7 @@ func TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJob
 		AuthorizedSources: []string{"edr"},
 		SourceAuthorizer:  opAuth,
 		LiveAuthorizer:    liveAuth,
-		Permissions:       []string{search.PermissionSearchExecute, search.PermissionSearchJobRead, search.PermissionTelemetryRead, casequeue.PermCaseRead},
+		Permissions:       []string{search.PermissionSearchExecute, search.PermissionSearchJobRead, search.PermissionSearchManage, search.PermissionTelemetryRead, casequeue.PermCaseRead},
 	}
 	okProj := ws.ProjectInvestigateContext(ctx, liveCaller, contextenvelope.Input{
 		SourceProduct: "Investigate", DestinationProduct: "Investigate",
@@ -207,10 +207,65 @@ func TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJob
 	if ev := nilWS.EvaluateInvestigateReturn(ctx, liveCaller, okProj); ev.Allowed {
 		t.Fatalf("nil workspace EvaluateInvestigateReturn must fail closed, got %+v", ev)
 	}
-	// Mounted event-search sub-routes coverage (execute/status/results)!
+	// P1-2 Regression: nil LiveAuthorizer MUST fail closed even when static caller slices are populated!
+	nilLiveCaller := liveCaller
+	nilLiveCaller.LiveAuthorizer = nil
+	if res := ws.ProjectInvestigateContext(ctx, nilLiveCaller, contextenvelope.Input{
+		SourceProduct: "Investigate", DestinationProduct: "Investigate",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
+		ReturnOrigin: "/investigate/event-search",
+	}); res.State != contextenvelope.StatePermissionDenied || res.ServerAuthorized {
+		t.Fatalf("P1-2: nil LiveAuthorizer must fail closed, got %+v", res)
+	}
+	if d, _ := NewInvestigateReturnRouteAuthorizer(nilLiveCaller, ws).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "event-search",
+	}); d.Allowed {
+		t.Fatalf("P1-2: nil LiveAuthorizer must deny return route, got %+v", d)
+	}
+	// P1-2 Regression: cross-product transition requires explicit destination DestinationContextAuthorizer!
+	crossDestOK := ws.ProjectInvestigateCrossProductContext(ctx, liveCaller, stubInvForeignDest{allow: true}, contextenvelope.Input{
+		SourceProduct: "Investigate", DestinationProduct: "Command",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		ReturnOrigin: "/investigate/event-search",
+	})
+	if crossDestOK.State != contextenvelope.StateContextValid || !crossDestOK.ServerAuthorized || crossDestOK.ReturnOrigin != "/investigate/event-search" {
+		t.Fatalf("P1-2: ProjectInvestigateCrossProductContext should succeed with destination authorizer, got %+v", crossDestOK)
+	}
+	if badScope := ws.ProjectInvestigateCrossProductContext(ctx, nilLiveCaller, stubInvForeignDest{allow: true}, contextenvelope.Input{
+		SourceProduct: "Investigate", DestinationProduct: "Command",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+	}); badScope.State != contextenvelope.StatePermissionDenied {
+		t.Fatalf("P1-2: cross-product projection without live scope must fail closed, got %+v", badScope)
+	}
+	if (*InvestigateWorkspace)(nil).ProjectInvestigateCrossProductContext(ctx, liveCaller, stubInvForeignDest{allow: true}, contextenvelope.Input{}).State != contextenvelope.StatePermissionDenied {
+		t.Fatal("nil ws ProjectInvestigateCrossProductContext must fail closed")
+	}
+
+	// P1-4 Regression: /investigate/event-search/cancel MUST require PermissionSearchManage + PermissionSearchJobRead!
 	liveAuth.allowed[search.PermissionSearchExecute] = true
 	liveAuth.allowed[search.PermissionSearchJobRead] = true
+	liveAuth.allowed[search.PermissionSearchManage] = false
 	liveAuth.allowed[search.PermissionTelemetryRead] = true
+	if d, _ := NewInvestigateReturnRouteAuthorizer(liveCaller, ws).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
+		Collection: "event-search", EmbeddedObjectRefs: []string{"cancel"},
+	}); d.Allowed {
+		t.Fatalf("P1-4: /investigate/event-search/cancel without PermissionSearchManage must fail closed, got %+v", d)
+	}
+	// /investigate/event-search/retry requires BOTH Execute AND JobRead!
+	liveAuth.allowed[search.PermissionSearchJobRead] = false
+	if d, _ := NewInvestigateReturnRouteAuthorizer(liveCaller, ws).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
+		Collection: "event-search", EmbeddedObjectRefs: []string{"retry"},
+	}); d.Allowed {
+		t.Fatalf("P1-4: /investigate/event-search/retry without PermissionSearchJobRead must fail closed, got %+v", d)
+	}
+	liveAuth.allowed[search.PermissionSearchJobRead] = true
+	liveAuth.allowed[search.PermissionSearchManage] = true
 	for _, sub := range []string{"execute", "cancel", "retry", "status", "results"} {
 		if d, _ := NewInvestigateReturnRouteAuthorizer(liveCaller, ws).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
 			TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
@@ -218,6 +273,62 @@ func TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJob
 		}); !d.Allowed {
 			t.Fatalf("expected /investigate/event-search/%s allowed, got %+v", sub, d)
 		}
+	}
+
+	// P1-5 Regression: telemetry-source revocation, FreshnessUnauthorized, and nil TelemetryStore MUST deny /investigate/jobs/<id>!
+	freshSA := NewStoreSourceAuthority(ws.TelemetryStore, ws.CaseStore)
+	srcRevWS := *ws
+	srcRevWS.SourceAuthority = freshSA
+	freshSA.RevokeObject("tenant-a", "prod", "telemetry-source", "edr")
+	if d, _ := NewInvestigateReturnRouteAuthorizer(liveCaller, &srcRevWS).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
+		Collection: "jobs", EmbeddedObjectRefs: []string{jobRec.ID},
+	}); d.Allowed {
+		t.Fatalf("P1-5: revoked telemetry-source must deny /investigate/jobs/<id>, got %+v", d)
+	}
+	cleanWS := *ws
+	cleanWS.SourceAuthority = NewStoreSourceAuthority(ws.TelemetryStore, ws.CaseStore)
+	if err := cleanWS.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", Status: search.FreshnessUnauthorized, Available: false, Stale: false, FailureCode: "unauthorized", CheckedAt: now,
+	}); err != nil {
+		t.Fatalf("SetSourceFreshness unauthorized: %v", err)
+	}
+	if d, _ := NewInvestigateReturnRouteAuthorizer(liveCaller, &cleanWS).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
+		Collection: "jobs", EmbeddedObjectRefs: []string{jobRec.ID},
+	}); d.Allowed {
+		t.Fatalf("P1-5: FreshnessUnauthorized source must deny /investigate/jobs/<id>, got %+v", d)
+	}
+	noTelWS := cleanWS
+	noTelWS.TelemetryStore = nil
+	if d, _ := NewInvestigateReturnRouteAuthorizer(liveCaller, &noTelWS).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate",
+		Collection: "jobs", EmbeddedObjectRefs: []string{jobRec.ID},
+	}); d.Allowed {
+		t.Fatalf("P1-5: nil TelemetryStore must fail closed on /investigate/jobs/<id>, got %+v", d)
+	}
+	// Verify RefResolver denies FreshnessUnauthorized execution record (immutable execution store -> fresh store copy)!
+	unauthExecStore := search.NewInMemoryQueryExecutionStore()
+	execRec, err := cleanWS.ExecutionStore.GetExecution(ctx, "tenant-a", jobRec.RunID)
+	if err != nil {
+		t.Fatalf("GetExecution: %v", err)
+	}
+	execRec.SourceFreshness = []search.SourceFreshness{{TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", Status: search.FreshnessUnauthorized, Available: false, FailureCode: "unauthorized", CheckedAt: now}}
+	if err := unauthExecStore.SaveExecution(ctx, execRec); err != nil {
+		t.Fatalf("SaveExecution: %v", err)
+	}
+	unauthResolver := NewWorkspaceReferenceResolver(cleanWS.JobStore, cleanWS.AssetStore, cleanWS.CaseStore)
+	unauthResolver.execs = unauthExecStore
+	unauthResolver.sourceAuth = cleanWS.SourceAuth
+	huntCaller := hunt.CallerContext{
+		PrincipalID: "inv-1", ActiveTenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		ActiveEnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		Permissions: liveCaller.Permissions,
+	}
+	if rr, err := unauthResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceSearchJob, ID: jobRec.ID, Caller: &huntCaller,
+	}); err != nil || rr.Allowed {
+		t.Fatalf("P1-5: RefResolver must deny FreshnessUnauthorized Search Job, got %+v err=%v", rr, err)
 	}
 	// Additional fail-closed branches: nil SourceAuthority, unknown destination product, nil authorizer, cancelled ctx, missing AuthorizedSources!
 	var nilSA *StoreSourceAuthority
@@ -252,4 +363,15 @@ func TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJob
 		t.Fatal("unknown event-search subroute must fail closed")
 	}
 	_ = hunt.HuntStateActive
+}
+
+type stubInvForeignDest struct{ allow bool }
+
+func (s stubInvForeignDest) AuthorizeDestinationContext(_ context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        s.allow,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: req.EnvironmentRef != "",
+		EnvironmentCompatible:          true,
+	}, nil
 }

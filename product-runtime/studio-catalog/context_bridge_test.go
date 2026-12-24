@@ -270,9 +270,9 @@ func TestStudioReturnRouteAuthorizerAndContextEnvelopeBridge(t *testing.T) {
 		t.Fatalf("L2 #1: cross-tenant studio projection must fail closed, got %+v", crossProj)
 	}
 
-	// 1. Authorized Studio -> Investigate projection preserves /studio/library/skill/sk-1!
+	// 1. Authorized Studio projection preserves /studio/library/skill/sk-1!
 	proj := ProjectStudioContext(ctx, auth, catStore, toolStore, callStore, contextenvelope.Input{
-		SourceProduct: "Studio", DestinationProduct: "Investigate",
+		SourceProduct: "Studio", DestinationProduct: "Studio",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,

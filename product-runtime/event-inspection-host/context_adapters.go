@@ -1111,13 +1111,13 @@ func MountedRoutes() []contextenvelope.RouteEntry {
 		{Path: pivotRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead, eventsearch.PermissionSearchExecute}},
 		{Path: searchExecuteRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute}},
 		{Path: searchStatusRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead}},
-		{Path: searchCancelRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute}},
-		{Path: searchRetryRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute}},
+		{Path: searchCancelRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionSearchManage}},
+		{Path: searchRetryRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionSearchExecute}},
 		{Path: searchResultsRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
-		{Path: actionFieldCopyRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionTelemetryRead}},
-		{Path: actionCaseLinkRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
-		{Path: actionArtifactProposalRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionTelemetryRead}},
-		{Path: actionEvidenceCandidateRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionTelemetryRead}},
+		{Path: actionFieldCopyRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
+		{Path: actionCaseLinkRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead, inspection.PermissionCaseManage}},
+		{Path: actionArtifactProposalRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead, inspection.PermissionArtifactManage}},
+		{Path: actionEvidenceCandidateRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead, inspection.PermissionEvidenceManage}},
 	}
 }
 
@@ -1193,7 +1193,7 @@ func (a pivotReturnAuthorizer) AuthorizeDestinationContext(ctx context.Context, 
 }
 
 func (a pivotReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
-	if ctx == nil || ctx.Err() != nil || nilAuthority(a.search) {
+	if ctx == nil || ctx.Err() != nil || nilAuthority(a.search) || req.EnvironmentRef == "" {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
 	if !validInspectionSessionScope(a.session, req.TenantRef, req.EnvironmentRef) {
@@ -1302,7 +1302,7 @@ func (a *InspectionReturnRouteAuthorizer) AuthorizeDestinationContext(ctx contex
 
 // AuthorizeReturnRoute re-authorizes Investigate Event Search, Event Inspection, and Search Job routes.
 func (a *InspectionReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
-	if a == nil || a.policy == nil || ctx == nil || ctx.Err() != nil {
+	if a == nil || a.policy == nil || ctx == nil || ctx.Err() != nil || req.EnvironmentRef == "" {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
 	if !validInspectionSessionScope(a.session, req.TenantRef, req.EnvironmentRef) || req.ProductRoot != "investigate" {
@@ -1311,6 +1311,7 @@ func (a *InspectionReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Conte
 	a.policy.mu.RLock()
 	canExec := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchExecute)
 	canJobRead := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchJobRead)
+	canManage := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchManage)
 	canEvent := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionTelemetryRead)
 	hasAnySource := false
 	for sk, on := range a.policy.sources {
@@ -1329,8 +1330,16 @@ func (a *InspectionReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Conte
 		}
 		if len(req.EmbeddedObjectRefs) == 1 {
 			switch req.EmbeddedObjectRefs[0] {
-			case "execute", "cancel", "retry":
+			case "execute":
 				if canExec && hasAnySource {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "cancel":
+				if canManage && canJobRead && hasAnySource {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "retry":
+				if canExec && canJobRead && hasAnySource {
 					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 				}
 			case "status":

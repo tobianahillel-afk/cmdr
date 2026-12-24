@@ -473,7 +473,7 @@ func TestLot2_SET07_AntiOracleUniformErrorsAndScopedContextDiagnostics(t *testin
 	authB := NewAuthContext("b1", "tenant-b", PermSettingsTenantRead).WithEnvironment("env-prod", "env-prod")
 
 	_ = ephemeralSvc.ProjectCrossProductContext(ctx, authProd, contextenvelope.Input{
-		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceProduct: "Settings", DestinationProduct: "Settings",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "env-prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
@@ -484,14 +484,14 @@ func TestLot2_SET07_AntiOracleUniformErrorsAndScopedContextDiagnostics(t *testin
 	}
 
 	_ = ctxSvc.ProjectCrossProductContext(ctx, authProd, contextenvelope.Input{
-		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceProduct: "Settings", DestinationProduct: "Settings",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "env-prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
 		DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
 	}, nil)
 	_ = ctxSvc.ProjectCrossProductContext(ctx, authB, contextenvelope.Input{
-		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceProduct: "Settings", DestinationProduct: "Settings",
 		SourceTenantRef: "tenant-b", DestinationTenantRef: "tenant-b",
 		EnvironmentRef: "env-prod", EnvironmentTenantRef: "tenant-b",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
@@ -565,7 +565,7 @@ func TestLot2_CTX04_EmptyAuthorizedScopesAndLastTenantEnvRevocationFailClosed(t 
 	ctxSvc := NewContextPreservationService(nil, nil)
 	baseAuth := NewAuthContext("admin-a", "tenant-a", PermSettingsTenantRead).WithAuthorizedTenants("tenant-a").WithEnvironment("env-prod", "env-prod")
 	envRes := ctxSvc.ProjectCrossProductContext(ctx, baseAuth, contextenvelope.Input{
-		SourceProduct: "Settings", DestinationProduct: "Studio",
+		SourceProduct: "Settings", DestinationProduct: "Settings",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "env-prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,

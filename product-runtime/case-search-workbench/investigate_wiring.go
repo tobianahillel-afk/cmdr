@@ -698,12 +698,14 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 				state = hunt.ReferenceStale
 			} else {
 				for _, fr := range execRec.SourceFreshness {
+					if fr.Status == search.FreshnessUnauthorized {
+						return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+					}
 					if fr.Stale || !fr.Available ||
 						fr.Status == search.FreshnessStale ||
 						fr.Status == search.FreshnessUnknown ||
 						fr.Status == search.FreshnessUnavailable ||
-						fr.Status == search.FreshnessReadFailed ||
-						fr.Status == search.FreshnessUnauthorized {
+						fr.Status == search.FreshnessReadFailed {
 						state = hunt.ReferenceStale
 						break
 					}

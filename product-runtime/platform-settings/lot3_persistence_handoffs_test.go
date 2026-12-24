@@ -515,7 +515,7 @@ func TestLot3_FileLockRecoveryAndStrictSnapshotValidation(t *testing.T) {
 	auth := NewAuthContext("admin-a", "tenant-a", PermPlatformSettingsSecretRefRead).WithEnvironment("env-prod", "env-prod")
 	proj := ctxSvc.ProjectCrossProductContext(ctx, auth, contextenvelope.Input{
 		SourceProduct:            "settings",
-		DestinationProduct:       "studio",
+		DestinationProduct:       "settings",
 		SourceTenantRef:          "tenant-a",
 		DestinationTenantRef:     "tenant-a",
 		EnvironmentRef:           "env-prod",

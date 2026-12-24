@@ -19,17 +19,17 @@
 | `GET /case-timeline` | `mounted-http` | `investigation-timeline` / `command-investigate-host` | `CommandInvestigateWorkspace.NewSameOriginHTTPHandler` & `cmd/local-browser` | `PRODUCT_VERIFIED` |
 | `POST /investigate/event-inspection` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` & `InvestigateWorkspace.NewInspectionHTTPHandlerWithPivot` | `PRODUCT_VERIFIED` |
 | `POST /investigate/event-inspection/pivot` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` & `InvestigateWorkspace.NewInspectionHTTPHandlerWithPivot` | `PRODUCT_VERIFIED` |
-| `POST /investigate/event-search/execute` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHTTPHandler`) | `PRODUCT_VERIFIED` |
-| `POST /investigate/event-search/status` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHTTPHandler`) | `PRODUCT_VERIFIED` |
-| `POST /investigate/event-search/cancel` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHTTPHandler`) | `PRODUCT_VERIFIED` |
-| `POST /investigate/event-search/retry` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHTTPHandler`) | `PRODUCT_VERIFIED` |
-| `POST /investigate/event-search/results` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHTTPHandler`) | `PRODUCT_VERIFIED` |
+| `POST /investigate/event-search/execute` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHandler`) | `PRODUCT_VERIFIED` |
+| `POST /investigate/event-search/status` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHandler`) | `PRODUCT_VERIFIED` |
+| `POST /investigate/event-search/cancel` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHandler`) | `PRODUCT_VERIFIED` |
+| `POST /investigate/event-search/retry` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHandler`) | `PRODUCT_VERIFIED` |
+| `POST /investigate/event-search/results` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewSearchHandler`) | `PRODUCT_VERIFIED` |
 | `POST /investigate/event-inspection/field-copy` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewActionsHandler`) | `PRODUCT_VERIFIED` |
 | `POST /investigate/event-inspection/case-link` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewActionsHandler`) | `PRODUCT_VERIFIED` |
 | `POST /investigate/event-inspection/artifact-proposal` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewActionsHandler`) | `PRODUCT_VERIFIED` |
 | `POST /investigate/event-inspection/evidence-candidate` | `mounted-http` | `event-inspection-host` | `NewUnifiedInvestigateHandler` (`NewActionsHandler`) | `PRODUCT_VERIFIED` |
 | `GET /demo-source-open` | **Loopback demo only (NOT registered in `RouteRegistry`)** | `cmd/local-browser` | `cmd/local-browser/main.go` (`NewCanonicalSourcePreviewHTTPHandler`, explicitly synthetic) | `PRODUCT_WIRED` (demo-only) |
-| `/investigate/{event-search,event-inspection,cases,hunts,saved-queries,jobs}` | `domain-surface-contract` | `case-search-workbench` / `event-inspection-host` | `InvestigateRouteRegistry()`, `InspectionRouteRegistry()` (logical UI/domain routes; no dedicated Go HTML page handler yet) | `INTEGRATION_TESTED` |
+| `/investigate/{event-search,cases,hunts,saved-queries,jobs}` | `domain-surface-contract` | `case-search-workbench` / `event-inspection-host` | `InvestigateRouteRegistry()`, `InspectionRouteRegistry()` (logical UI/domain routes; no dedicated Go HTML page handler yet) | `INTEGRATION_TESTED` |
 | `/studio`, `/studio/{library,tools,tool-calls,builder,control-room}` | `domain-surface-contract` | `studio-catalog` | `StudioRouteRegistry()` (no mounted Go HTTP server in `studio-catalog` yet) | `INTEGRATION_TESTED` |
 | `/settings`, `/settings/{general,context,tenants,environments,secrets,dependencies}` | `domain-surface-contract` | `platform-settings` | `SettingsRouteRegistry()` (no mounted Go HTTP server in `platform-settings` yet) | `INTEGRATION_TESTED` |
 

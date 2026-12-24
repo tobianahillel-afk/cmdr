@@ -213,12 +213,12 @@ export function createResultRenderer(document, mount, options = {}) {
   mount.append(section);
 
   const nodes = new Map(); // composite key -> { node, ref, source }
+  let renderedOrder = []; // exact DOM row order matching current render(windowState)
 
   function focusRowAtIndex(nextIndex) {
-    const ordered = [...nodes.values()];
-    if (ordered.length === 0) return false;
-    const clamped = Math.max(0, Math.min(ordered.length - 1, nextIndex));
-    const target = ordered[clamped]?.node;
+    if (renderedOrder.length === 0) return false;
+    const clamped = Math.max(0, Math.min(renderedOrder.length - 1, nextIndex));
+    const target = renderedOrder[clamped]?.node;
     if (target && typeof target.focus === "function") {
       target.focus();
       return true;
@@ -231,14 +231,13 @@ export function createResultRenderer(document, mount, options = {}) {
     if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") {
       return false;
     }
-    const ordered = [...nodes.values()];
-    const currentIndex = ordered.findIndex((entry) => entry.node === currentNode);
+    const currentIndex = renderedOrder.findIndex((entry) => entry.node === currentNode);
     if (currentIndex < 0) return false;
     event.preventDefault?.();
     if (key === "ArrowDown") return focusRowAtIndex(currentIndex + 1);
     if (key === "ArrowUp") return focusRowAtIndex(currentIndex - 1);
     if (key === "Home") return focusRowAtIndex(0);
-    if (key === "End") return focusRowAtIndex(ordered.length - 1);
+    if (key === "End") return focusRowAtIndex(renderedOrder.length - 1);
     return false;
   }
 
@@ -295,6 +294,7 @@ export function createResultRenderer(document, mount, options = {}) {
         : `Showing results ${windowState.start + 1}–${windowState.end} of ${windowState.total}.`;
 
       const desired = new Set();
+      const nextOrder = [];
       for (let index = 0; index < windowState.rows.length; index += 1) {
         const result = windowState.rows[index];
         const key = resultIdentityKey(result);
@@ -307,9 +307,11 @@ export function createResultRenderer(document, mount, options = {}) {
         } else {
           updateResultRow(entry.node, result);
         }
+        nextOrder.push(entry);
         entry.node.setAttribute("aria-rowindex", String(windowState.start + index + 1));
         body.append(entry.node);
       }
+      renderedOrder = nextOrder;
 
       for (const [key, entry] of [...nodes.entries()]) {
         if (!desired.has(key)) {

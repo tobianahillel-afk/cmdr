@@ -560,10 +560,24 @@ func (a *StudioReturnRouteAuthorizer) RouteRegistry() *contextenvelope.RouteRegi
 	return studioRegistry
 }
 
+func isStudioDestinationProduct(dest string) bool {
+	switch strings.ToLower(strings.TrimSpace(dest)) {
+	case "", "studio", "cmdr studio", "cmdr-studio":
+		return true
+	default:
+		return false
+	}
+}
+
 // AuthorizeDestinationContext computes destination authorization, freshness, and environment
 // compatibility strictly server-side from live Studio AuthContext (even when ReturnOrigin == "", CTX-01).
+// StudioReturnRouteAuthorizer authorizes ONLY Studio destinations — foreign DestinationProduct
+// transitions MUST supply the destination product's own DestinationContextAuthorizer.
 func (a *StudioReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
 	if a == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !isStudioDestinationProduct(req.DestinationProduct) {
 		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
 	}
 	if !authorizeStudioCallerScope(a.auth, req.DestinationTenantRef, req.EnvironmentRef) {
@@ -590,6 +604,8 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Co
 
 // ProjectStudioContext computes destination authorization, freshness, environment compatibility,
 // and return-route authorization strictly server-side via StudioReturnRouteAuthorizer & StudioRouteRegistry (CTX-01 / CTX-02).
+// For cross-product transitions targeting a foreign DestinationProduct, use ProjectStudioCrossProductContext
+// with the destination product's own DestinationContextAuthorizer.
 func ProjectStudioContext(
 	ctx context.Context,
 	auth AuthContext,
@@ -600,6 +616,25 @@ func ProjectStudioContext(
 ) contextenvelope.Result {
 	authz := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls)
 	return contextenvelope.ProjectServerAuthorized(ctx, in, authz, authz, studioRegistry)
+}
+
+// ProjectStudioCrossProductContext projects a Studio context envelope to a foreign destination product
+// using an explicit destination-owned DestinationContextAuthorizer while preserving live Studio
+// return-route authorization against StudioRouteRegistry (CTX-01 / CTX-02).
+func ProjectStudioCrossProductContext(
+	ctx context.Context,
+	auth AuthContext,
+	catalog Store,
+	tools ToolStore,
+	calls ToolCallStore,
+	destAuth contextenvelope.DestinationContextAuthorizer,
+	in contextenvelope.Input,
+) contextenvelope.Result {
+	if !authorizeStudioCallerScope(auth, in.SourceTenantRef, in.EnvironmentRef) {
+		return contextenvelope.ProjectServerAuthorized(ctx, in, nil, nil, nil)
+	}
+	returnAuth := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls)
+	return contextenvelope.ProjectServerAuthorized(ctx, in, destAuth, returnAuth, studioRegistry)
 }
 
 // EvaluateStudioReturn re-authorizes a previously projected Studio Context Envelope on return
