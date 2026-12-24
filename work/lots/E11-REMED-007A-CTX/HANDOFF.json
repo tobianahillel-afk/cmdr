@@ -1,0 +1,58 @@
+{
+  "schema_version": 2,
+  "work_unit": "E11-REMED-007A-CTX",
+  "title": "Lot 7 — Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
+  "result": "ACCEPTED",
+  "pull_request": 268,
+  "pr_head_commit": "14cbd0ebe9c6abb43b5f15eec1529a9388456eab",
+  "merged_commit": "7996f9db9399b5fc57dfa3a66d157a48345c5c64",
+  "merged_tree_sha": "8e25f52474f6db3f3f1b213757c6c52c50e46842",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "6f3a41b0-024b-4ca2-86e6-a2f2cdb3d491",
+    "rounds": 4,
+    "blocking_findings": 0,
+    "external_codex_note": "chatgpt-codex-connector reported external usage quota limit (0 review threads); full 4-round adversarial read-only L2 review completed on exact candidate HEAD 14cbd0eb"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 51677048941,
+      "engineering-kernel-full": 51677048980,
+      "command-investigate-readonly-host": 51677048950,
+      "command-work-queue-runtime": 51677048927,
+      "investigation-timeline-runtime": 51677048943,
+      "event-inspection-http-host": 51677048916,
+      "event-search-frontend-live": 51677048969,
+      "joint-tree-tests": 51677048926
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 51681999316,
+      "engineering-kernel-full": 51681999329,
+      "command-investigate-readonly-host": 51681999372,
+      "command-work-queue-runtime": 51681999282,
+      "investigation-timeline-runtime": 51681999268,
+      "event-inspection-http-host": 51681999235,
+      "event-search-frontend-live": 51681999423,
+      "joint-tree-tests": 51681999313
+    },
+    "findings_closed": [
+      "CTX-01",
+      "CTX-02",
+      "CTX-03",
+      "CMD-12",
+      "INV-S12",
+      "R-14",
+      "R-15"
+    ],
+    "additional_closures": [
+      "ENG-DEC-0001 quarterly freshness renewed 2026-12-24 -> 2027-03-24 (FRESH-0001)",
+      "§72/§73 INTERFACE-INTEGRATION-INVENTORY.md published",
+      "Lot 6 (E11-REMED-006A-CMD / PR #267) settled and reconciled"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E11-REMED-008A-CERT"
+  ]
+}

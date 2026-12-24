@@ -751,6 +751,12 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
+	case "certification-matrix-audit":
+		summary, err := runCertificationMatrixAudit(root)
+		printValue(summary, *jsonFlag)
+		if err != nil {
+			fail(err)
+		}
 	case "implementation-readiness":
 		if err := validateState(root, state, graph); err != nil {
 			fail(err)
@@ -1410,6 +1416,13 @@ func printValue(v any, asJSON bool) {
 		fmt.Printf("selected checks: %d\n", x.SelectedChecks)
 		fmt.Printf("executed checks: %d\n", x.ExecutedChecks)
 		fmt.Printf("preflight satisfied: %d\n", x.PreflightSatisfied)
+	case CertificationMatrixAuditSummary:
+		fmt.Printf("certification matrix dataset: %s\n", x.DatasetPath)
+		fmt.Printf("engaged: %d CAPs / %d obligations (%d complete, %d partial, %d absent, %d external_blocked, %d unverified; strict=%.2f%%)\n",
+			x.EngagedCapabilities, x.EngagedObligations, x.EngagedComplete, x.EngagedPartial, x.EngagedAbsent, x.EngagedExternalBlocked, x.EngagedUnverified, x.StrictCompletenessPercent)
+		fmt.Printf("separate bounded preparations: %d CAPs / %d obligations\n", x.BoundedPrepCapabilities, x.BoundedPrepObligations)
+		fmt.Printf("verified canonical spec paths: %d\n", x.VerifiedSpecPaths)
+		fmt.Printf("status: %s\n", x.Status)
 	default:
 		b, _ := json.MarshalIndent(v, "", "  ")
 		fmt.Println(string(b))
@@ -1417,7 +1430,7 @@ func printValue(v any, asJSON bool) {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: cmdr-dev <doctor|status|next|mainline-health-gate|permission-catalog-audit|spec-index|spec-baseline|coverage-graph|obligations|coverage-audit|validate-manifests|complexity-audit|context|architecture-audit|dependency-audit|boundary-edge-audit|check-catalog-audit|impact|validation-plan|security-gate-audit|security-test-audit|deep-security-audit|decision-registry-audit|research-packet-audit|decision-gate-audit|decision-freshness-audit|performance-registry-audit|performance-benchmark-audit|deep-performance-audit|performance-cache-audit|lease-audit|lease-evaluate|recovery-journal-audit|resume-checkpoint|recovery-reconcile|recovery-reconcile-audit|coordination-audit|coordination-handoff|metrics-registry-audit|decision-cache|decision-freshness-snapshot|research-context|secret-scan|sast-go|sca-go|sbom|pilot-scope-audit|pilot-contract-audit|pilot-e2e-audit|implementation-ledger-audit|implementation-readiness|implementation-wave|event-search-contract-audit|event-inspection-contract-audit|hunt-management-contract-audit|saved-query-assets-contract-audit|case-queue-contract-audit|git-changes|validation-run> [--root PATH] [--json] [--check] [--output PATH]")
+	fmt.Fprintln(w, "usage: cmdr-dev <doctor|status|next|mainline-health-gate|permission-catalog-audit|certification-matrix-audit|spec-index|spec-baseline|coverage-graph|obligations|coverage-audit|validate-manifests|complexity-audit|context|architecture-audit|dependency-audit|boundary-edge-audit|check-catalog-audit|impact|validation-plan|security-gate-audit|security-test-audit|deep-security-audit|decision-registry-audit|research-packet-audit|decision-gate-audit|decision-freshness-audit|performance-registry-audit|performance-benchmark-audit|deep-performance-audit|performance-cache-audit|lease-audit|lease-evaluate|recovery-journal-audit|resume-checkpoint|recovery-reconcile|recovery-reconcile-audit|coordination-audit|coordination-handoff|metrics-registry-audit|decision-cache|decision-freshness-snapshot|research-context|secret-scan|sast-go|sca-go|sbom|pilot-scope-audit|pilot-contract-audit|pilot-e2e-audit|implementation-ledger-audit|implementation-readiness|implementation-wave|event-search-contract-audit|event-inspection-contract-audit|hunt-management-contract-audit|saved-query-assets-contract-audit|case-queue-contract-audit|git-changes|validation-run> [--root PATH] [--json] [--check] [--output PATH]")
 }
 
 func fail(err error) {
