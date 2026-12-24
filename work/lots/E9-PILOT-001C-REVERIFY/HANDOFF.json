@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:4bddc26245029f94a8a2b8f015a6b1c0222b6ba11acbe564d8ef3f96b38bb5cb",
+  "runtime_tree_digest": "sha256:cfebc2bbc592b9ce9a8727ce09677cc827e5911e668befe74576f381733b4582",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -28,7 +28,7 @@
       "passed": 32,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 90.81,
+      "runtime_global_coverage_percent": 90.86,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },
