@@ -1,0 +1,110 @@
+{
+  "schema_version": 2,
+  "id": "E9-PILOT-001C-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-SET-004 (pilot-context-envelope-runtime) in Lot 7 (E11-REMED-007A-CTX)",
+  "type": "task",
+  "parent": "E9-PILOT-001C",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/context-envelope modifications in Lot 7 (E11-REMED-007A-CTX: CTX-01 server-side destination authorization and registered route allowlist, CTX-02/R-15 mounted route registry, CTX-03 fail-closed return-path validation) without borrowing prior CI runs or mutating historical E9-PILOT-001C-RUNTIME/HANDOFF.json; settle post-merge in Lot 8.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-SET-004"
+    ],
+    "requirements": [
+      "REQ-PROD-008",
+      "REQ-SEC-001",
+      "REQ-UX-006",
+      "REQ-UX-007",
+      "REQ-UX-009"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.platform-settings.environment.read",
+      "perm.platform-settings.tenant.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/environment.md",
+      "cmdr-product-spec/05-domain-model/objects/tenant.md"
+    ]
+  },
+  "depends_on": [
+    "E9-PILOT-001C-PERF",
+    "E11-REMED-006A-CMD"
+  ],
+  "allowed_paths": [
+    "product-runtime/context-envelope/**",
+    "work/lots/E9-PILOT-001C-REVERIFY/**",
+    "work/lots/E9-PILOT-001C-RUNTIME/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E9-PILOT-001C-RUNTIME/HANDOFF.json",
+    "work/lots/E9-PILOT-001C-PERF/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E9-PILOT-001C-RUNTIME/HANDOFF.json and E9-PILOT-001C-PERF/HANDOFF.json",
+    "Lot 7 (E11-REMED-007A-CTX) Context Envelope registered route allowlist and CTX-01..03 remediation on product-runtime/context-envelope"
+  ],
+  "outputs": [
+    "work/lots/E9-PILOT-001C-REVERIFY/HANDOFF.json (in_flight during Lot 7 PR, settled post-merge in Lot 8)",
+    "work/lots/E9-PILOT-001C-RUNTIME/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E9-PILOT-001C-RUNTIME/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes after Lot 8 settlement",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E9-PILOT-001C-PERF and E11-REMED-006A-CMD are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E9-PILOT-001C-REVERIFY/HANDOFF.json matches exact Lot 7 product-runtime/context-envelope runtime_tree_digest (in_flight) and is settled against post-merge main SHA and CI runs in Lot 8"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

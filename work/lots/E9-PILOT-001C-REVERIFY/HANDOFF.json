@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "handoff_kind": "runtime-tree-reverification",
+  "work_unit": "E9-PILOT-001C-REVERIFY",
+  "predecessor_work_unit": "E9-PILOT-001C-RUNTIME",
+  "runtime_boundary": "pilot-context-envelope-runtime",
+  "runtime_root": "product-runtime/context-envelope/**",
+  "result": "IN_FLIGHT",
+  "attestation_state": "in_flight",
+  "attested_commit": "",
+  "attested_tree_sha": "",
+  "runtime_tree_digest": "sha256:4bddc26245029f94a8a2b8f015a6b1c0222b6ba11acbe564d8ef3f96b38bb5cb",
+  "pull_request": 0,
+  "evidence": {
+    "workflow_name": "engineering-kernel-full",
+    "push_run": 0,
+    "pull_request_run": 0,
+    "trigger_event": "pull_request",
+    "conclusion": "in_flight_local_verified",
+    "commands_executed": [
+      "go -C product-runtime/context-envelope test -race -count=1 -cover ./...",
+      "go -C product-runtime/context-envelope vet ./...",
+      "go -C tools/cmdr-dev run . permission-catalog-audit --root ../.. --json",
+      "go -C tools/cmdr-dev run . security-test-audit --root ../.. --measure --json",
+      "go -C tools/cmdr-dev run . mainline-health-gate --root ../.. --json"
+    ],
+    "test_results": {
+      "passed": 32,
+      "failed": 0,
+      "skipped": 0,
+      "runtime_global_coverage_percent": 90.81,
+      "sast_findings": 0,
+      "sca_actionable_findings": 0
+    },
+    "artifacts": [
+      "local:go-test-race-pilot-context-envelope-runtime-lot7",
+      "branch:fix/post-pr260-lot7-context-frontend"
+    ]
+  },
+  "invariants": [
+    "historical E9-PILOT-001C-RUNTIME/HANDOFF.json and E9-PILOT-001C-PERF/HANDOFF.json preserved untouched",
+    "in_flight attestation borrows zero prior attested_commit, attested_tree_sha, or CI run IDs",
+    "must be settled with exact post-merge main SHA, tree SHA, and GitHub Actions run IDs in E11-REMED-008A-CERT"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}

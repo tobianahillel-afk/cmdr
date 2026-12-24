@@ -2,7 +2,7 @@
   "schema_version": 2,
   "evidence_kind": "runtime-tree-reverification",
   "predecessor_work_unit": "E10-STD-003A-TOOL",
-  "successor_work_unit": "E10-STD-003E-REVERIFY",
-  "manifest_path": "work/lots/E10-STD-003E-REVERIFY/manifest.json",
-  "handoff_path": "work/lots/E10-STD-003E-REVERIFY/HANDOFF.json"
+  "successor_work_unit": "E10-STD-003F-REVERIFY",
+  "manifest_path": "work/lots/E10-STD-003F-REVERIFY/manifest.json",
+  "handoff_path": "work/lots/E10-STD-003F-REVERIFY/HANDOFF.json"
 }
