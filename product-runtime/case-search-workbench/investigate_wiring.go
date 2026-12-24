@@ -707,7 +707,6 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 						fr.Status == search.FreshnessUnavailable ||
 						fr.Status == search.FreshnessReadFailed {
 						state = hunt.ReferenceStale
-						break
 					}
 				}
 			}

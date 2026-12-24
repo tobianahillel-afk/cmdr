@@ -980,7 +980,7 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeDestinationContext(ctx conte
 // AuthorizeReturnRoute re-authorizes Investigate return routes and embedded Case, Hunt,
 // Saved Query Asset, or Search Job references against live canonical services and durable stores (CTX-02 / CTX-03).
 func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
-	if a == nil || a.ws == nil || ctx == nil || ctx.Err() != nil {
+	if a == nil || a.ws == nil || ctx == nil || ctx.Err() != nil || req.EnvironmentRef == "" {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
 	if !a.inAuthorizedScope(ctx, req.TenantRef, req.EnvironmentRef) {

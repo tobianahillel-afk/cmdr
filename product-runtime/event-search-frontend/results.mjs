@@ -357,10 +357,10 @@ export function createResultRenderer(document, mount, options = {}) {
       return false;
     },
     visibleRefs() {
-      return Object.freeze([...nodes.values()].map((entry) => entry.ref));
+      return Object.freeze(renderedOrder.map((entry) => entry.ref));
     },
     visibleIdentities() {
-      return Object.freeze([...nodes.values()].map((entry) => Object.freeze({ source: entry.source, ref: entry.ref })));
+      return Object.freeze(renderedOrder.map((entry) => Object.freeze({ source: entry.source, ref: entry.ref })));
     },
   });
 }

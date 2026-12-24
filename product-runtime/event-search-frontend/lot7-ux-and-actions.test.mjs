@@ -454,4 +454,6 @@ test("P2-4: results.mjs role=grid keyboard navigation tracks DOM row order after
   nodeA.focused = false;
   nodeC.dispatch("keydown", { key: "End", preventDefault() {} });
   assert.equal(nodeA.focused, true, "End must focus reordered last row A");
+  assert.deepEqual(list.visibleRefs(), ["ev-c", "ev-b", "ev-a"]);
+  assert.deepEqual(list.visibleIdentities().map((i) => i.ref), ["ev-c", "ev-b", "ev-a"]);
 });

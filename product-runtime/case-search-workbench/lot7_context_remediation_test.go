@@ -307,17 +307,49 @@ func TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJob
 	}); d.Allowed {
 		t.Fatalf("P1-5: nil TelemetryStore must fail closed on /investigate/jobs/<id>, got %+v", d)
 	}
-	// Verify RefResolver denies FreshnessUnauthorized execution record (immutable execution store -> fresh store copy)!
+	// R2-P1 Regression: [FreshnessStale, FreshnessUnauthorized] multi-source order MUST NOT short-circuit before denying unauthorized!
+	unauthJobStore := search.NewInMemorySearchJobStore()
 	unauthExecStore := search.NewInMemoryQueryExecutionStore()
+	opAuth.AllowSource("inv-1", "tenant-a", "prod", "cloud")
+	multiJob := jobRec
+	multiJob.ID = "job-multi-unauth"
+	multiJob.RunID = "run-multi-unauth"
+	multiJob.State = search.JobQueued
+	multiJob.Version = 1
+	multiJob.ResultRefs = nil
+	multiJob.Provenance.Sources = []string{"edr", "cloud"}
+	if err := unauthJobStore.Create(ctx, multiJob); err != nil {
+		t.Fatalf("Create multiJob: %v", err)
+	}
+	multiJob.State = search.JobRunning
+	multiJob.Version = 2
+	if multiJob, err = unauthJobStore.CompareAndSwap(ctx, 1, multiJob); err != nil {
+		t.Fatalf("CAS running multiJob: %v", err)
+	}
+	multiJob.State = search.JobPartial
+	multiJob.Version = 3
+	multiJob.ResultRefs = jobRec.ResultRefs
+	multiJob.FailedSources = []search.SourceFailure{{Source: "cloud", Code: "unauthorized"}}
+	if multiJob, err = unauthJobStore.CompareAndSwap(ctx, 2, multiJob); err != nil {
+		t.Fatalf("CAS partial multiJob: %v", err)
+	}
 	execRec, err := cleanWS.ExecutionStore.GetExecution(ctx, "tenant-a", jobRec.RunID)
 	if err != nil {
 		t.Fatalf("GetExecution: %v", err)
 	}
-	execRec.SourceFreshness = []search.SourceFreshness{{TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", Status: search.FreshnessUnauthorized, Available: false, FailureCode: "unauthorized", CheckedAt: now}}
+	execRec.JobID = multiJob.ID
+	execRec.RunID = multiJob.RunID
+	execRec.RequestedSources = []string{"edr", "cloud"}
+	execRec.CompletedSources = []string{"edr"}
+	execRec.FailedSources = []search.SourceFailure{{Source: "cloud", Code: "unauthorized"}}
+	execRec.SourceFreshness = []search.SourceFreshness{
+		{TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", Status: search.FreshnessStale, Available: true, Stale: true, CheckedAt: now},
+		{TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "cloud", Status: search.FreshnessUnauthorized, Available: false, FailureCode: "unauthorized", CheckedAt: now},
+	}
 	if err := unauthExecStore.SaveExecution(ctx, execRec); err != nil {
 		t.Fatalf("SaveExecution: %v", err)
 	}
-	unauthResolver := NewWorkspaceReferenceResolver(cleanWS.JobStore, cleanWS.AssetStore, cleanWS.CaseStore)
+	unauthResolver := NewWorkspaceReferenceResolver(unauthJobStore, cleanWS.AssetStore, cleanWS.CaseStore)
 	unauthResolver.execs = unauthExecStore
 	unauthResolver.sourceAuth = cleanWS.SourceAuth
 	huntCaller := hunt.CallerContext{
@@ -326,9 +358,15 @@ func TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJob
 		Permissions: liveCaller.Permissions,
 	}
 	if rr, err := unauthResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
-		TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceSearchJob, ID: jobRec.ID, Caller: &huntCaller,
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Kind: hunt.ReferenceSearchJob, ID: multiJob.ID, Caller: &huntCaller,
 	}); err != nil || rr.Allowed {
-		t.Fatalf("P1-5: RefResolver must deny FreshnessUnauthorized Search Job, got %+v err=%v", rr, err)
+		t.Fatalf("R2-P1: RefResolver must deny [FreshnessStale, FreshnessUnauthorized] Search Job without short-circuiting, got %+v err=%v", rr, err)
+	}
+	// R2-P2 Regression: empty EnvironmentRef MUST fail closed in InvestigateReturnRouteAuthorizer.AuthorizeReturnRoute!
+	if d, _ := NewInvestigateReturnRouteAuthorizer(liveCaller, ws).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "", ProductRoot: "investigate", Collection: "event-search",
+	}); d.Allowed {
+		t.Fatalf("R2-P2: empty EnvironmentRef must fail closed on InvestigateReturnRouteAuthorizer, got %+v", d)
 	}
 	// Additional fail-closed branches: nil SourceAuthority, unknown destination product, nil authorizer, cancelled ctx, missing AuthorizedSources!
 	var nilSA *StoreSourceAuthority
