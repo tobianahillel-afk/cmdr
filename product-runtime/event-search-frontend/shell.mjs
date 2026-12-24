@@ -1,4 +1,4 @@
-import { normalizeDeepLinkState } from "./state.mjs";
+import { isRegisteredCMDRReturnPathname, normalizeDeepLinkState } from "./state.mjs";
 
 const SHELL_STATES = new Set([
   "loading",
@@ -129,7 +129,7 @@ export function renderEventSearchShell(document, mount, model, handlers = {}) {
   root.append(header);
 
   const nav = element(document, "nav", { "aria-label": "Investigate navigation" });
-  nav.append(element(document, "a", { href: "/investigate" }, "Investigate home"));
+  nav.append(element(document, "a", { href: "/investigate/event-search" }, "Event Search"));
   root.append(nav);
 
   const context = element(document, "section", {
@@ -196,10 +196,12 @@ export function renderEventSearchShell(document, mount, model, handlers = {}) {
 function renderStatus(document, ui, handlers) {
   const role = ui.kind === "error" || ui.kind === "permission-denied" ? "alert" : "status";
   const live = role === "alert" ? "assertive" : "polite";
+  const stateAttr = ui.kind === "partial" && ui.stale === true ? "partial-stale" : ui.kind;
   const region = element(document, "section", {
     "aria-labelledby": "event-search-state-heading",
     role,
     "aria-live": live,
+    "data-ui-state": stateAttr,
   });
   const heading = element(document, "h2", {
     id: "event-search-state-heading",
@@ -222,6 +224,11 @@ function renderStatus(document, ui, handlers) {
       region.append(element(document, "p", {}, "Some sources did not return complete data."));
       if (ui.stale === true) {
         region.append(element(document, "p", {}, "Available partial results are also stale."));
+        if (ui.staleSince !== undefined) {
+          region.append(element(document, "p", {}, "Stale since:"));
+          region.append(element(document, "time", { datetime: ui.staleSince }, ui.staleSince));
+        }
+        region.append(actionButton(document, "Refresh search", handlers.onRefresh ?? handlers.onRetry));
       }
       region.append(textList(document, "Missing sources", ui.failedSources));
       region.append(freshnessList(document, ui.freshness));
@@ -288,7 +295,8 @@ function stateTitle(kind) {
   }[kind];
 }
 
-// WCAG 2.2 AA canonical Esc dismissal order: modal -> popover -> unpinned inspector -> selection.
+// First-party keyboard Escape dismissal order: modal -> popover -> unpinned inspector -> selection
+// (scoped to keyboard-handler semantics; does not claim full external WCAG 2.2 AA certification).
 export function handleWorkspaceEscape(layers = {}) {
   if (!isPlainObject(layers)) {
     return null;
@@ -401,12 +409,15 @@ function normalizeInternalPath(value) {
     return undefined;
   }
   const path = requiredText("internal path", value);
-  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) {
-    throw invalid("unsafe-internal-path", "internal path must stay inside the CMDR origin");
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("..")) {
+    throw invalid("unsafe-internal-path", "internal path must stay inside registered CMDR routes");
   }
   const resolved = new URL(path, SAFE_PATH_ORIGIN);
   if (resolved.origin !== SAFE_PATH_ORIGIN) {
     throw invalid("unsafe-internal-path", "internal path must stay inside the CMDR origin");
+  }
+  if (resolved.pathname !== "/access/request" && !isRegisteredCMDRReturnPathname(resolved.pathname)) {
+    throw invalid("unsafe-internal-path", "internal path must match a registered CMDR route");
   }
   return `${resolved.pathname}${resolved.search}${resolved.hash}`;
 }

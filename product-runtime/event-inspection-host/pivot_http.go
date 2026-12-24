@@ -156,19 +156,16 @@ func (h *handler) servePivot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := result.Draft
-	envProj := contextenvelope.ProjectAuthorized(ctx, contextenvelope.Input{
-		SourceProduct:                  "Investigate",
-		DestinationProduct:             "Investigate",
-		SourceTenantRef:                session.Tenant,
-		DestinationTenantRef:           session.Tenant,
-		EnvironmentRef:                 session.Environment,
-		EnvironmentTenantRef:           session.Tenant,
-		DestinationRequiresEnvironment: true,
-		EnvironmentCompatible:          true,
-		DestinationAuthorization:       contextenvelope.AuthorizationAllow,
-		ContextFresh:                   true,
-		ReturnOrigin:                   "/investigate/event-search",
-	}, pivotReturnAuthorizer{session: session})
+	pivotAuthz := pivotReturnAuthorizer{session: session, req: q.Request, search: h.search, searchPreVerified: true}
+	envProj := contextenvelope.ProjectServerAuthorized(ctx, contextenvelope.Input{
+		SourceProduct:        "Investigate",
+		DestinationProduct:   "Investigate",
+		SourceTenantRef:      session.Tenant,
+		DestinationTenantRef: session.Tenant,
+		EnvironmentRef:       session.Environment,
+		EnvironmentTenantRef: session.Tenant,
+		ReturnOrigin:         "/investigate/event-search",
+	}, pivotAuthz, pivotAuthz, inspectionRegistry)
 	if envProj.Error != "" || envProj.State != contextenvelope.StateContextValid || !envProj.ProtectedRefsVisible {
 		unavailable(w, http.StatusNotFound)
 		return

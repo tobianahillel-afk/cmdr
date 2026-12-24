@@ -188,9 +188,133 @@ export function normalizePivotDraft(input, request, inspected) {
   });
 }
 
-export function createEventInspectionJourney({ searchController, transport, onView = () => {} }) {
+// Normalize CAP-INV-004 Class-0 field-copy server response (INV-S12).
+export function normalizeFieldCopy(input, request, inspected) {
+  if (!record(input) || input.kind !== "field-copy" ||
+      input.eventMutated !== false || input.auditRequired !== true ||
+      input.field !== request.field || !text(input.value) ||
+      !text(input.fieldOrigin, 256) || !text(input.classification, 256) ||
+      !text(input.actorRef, 256) || input.sourceRef !== inspected.source.sourceRef) {
+    fail("invalid-field-copy");
+  }
+  for (const key of ["tenantRef", "environmentRef", "eventRef", "correlationId"]) {
+    if (input[key] !== request[key]) fail("action-scope-mismatch");
+  }
+  return immutable({
+    kind: "field-copy",
+    tenantRef: input.tenantRef,
+    environmentRef: input.environmentRef,
+    sourceRef: input.sourceRef,
+    eventRef: input.eventRef,
+    correlationId: input.correlationId,
+    actorRef: input.actorRef,
+    field: input.field,
+    value: input.value,
+    fieldOrigin: input.fieldOrigin,
+    classification: input.classification,
+    eventMutated: false,
+    auditRequired: true,
+  });
+}
+
+function validateCommonProposalDraft(draft, request, inspected, code) {
+  if (!record(draft) || !ref(draft.draft_id) ||
+      draft.tenant_ref !== request.tenantRef ||
+      draft.environment_ref !== request.environmentRef ||
+      draft.case_ref !== request.caseRef ||
+      draft.event_ref !== request.eventRef ||
+      draft.source_ref !== inspected.source.sourceRef ||
+      draft.correlation_id !== request.correlationId ||
+      !text(draft.actor_ref, 256) || !text(draft.rationale, 2048) ||
+      exactInstant(draft.prepared_at) === null || exactInstant(draft.expires_at) === null ||
+      !ref(draft.payload_digest) || draft.event_mutated !== false) {
+    fail(code);
+  }
+}
+
+// Normalize CAP-INV-004 Class-2 Case-link draft response (INV-S12 / OPEN-013 / OPEN-014).
+export function normalizeCaseLinkDraft(input, request, inspected) {
+  if (!record(input) || input.kind !== "case-link-draft" || input.auditRequired !== true) {
+    fail("invalid-case-link-draft");
+  }
+  const d = input.draft;
+  validateCommonProposalDraft(d, request, inspected, "invalid-case-link-draft");
+  if (d.auto_promoted !== false || d.open014_ref_only !== true) {
+    fail("invalid-case-link-draft");
+  }
+  return immutable({
+    kind: "case-link-draft",
+    draft: {
+      draftId: d.draft_id, tenantRef: d.tenant_ref, environmentRef: d.environment_ref,
+      caseRef: d.case_ref, eventRef: d.event_ref, sourceRef: d.source_ref,
+      dataSourceRef: d.data_source_ref ?? "", actorRef: d.actor_ref, rationale: d.rationale,
+      correlationId: d.correlation_id, preparedAt: d.prepared_at, expiresAt: d.expires_at,
+      payloadDigest: d.payload_digest, eventMutated: false, autoPromoted: false, open014RefOnly: true,
+    },
+    auditRequired: true,
+  });
+}
+
+// Normalize CAP-INV-004 Class-2 Artifact-proposal draft response (INV-S12 / OPEN-014).
+export function normalizeArtifactProposalDraft(input, request, inspected) {
+  if (!record(input) || input.kind !== "artifact-proposal-draft" || input.auditRequired !== true) {
+    fail("invalid-artifact-proposal-draft");
+  }
+  const d = input.draft;
+  validateCommonProposalDraft(d, request, inspected, "invalid-artifact-proposal-draft");
+  if (d.artifact_auto_created !== false || d.open014_reference_only !== true) {
+    fail("invalid-artifact-proposal-draft");
+  }
+  return immutable({
+    kind: "artifact-proposal-draft",
+    draft: {
+      draftId: d.draft_id, tenantRef: d.tenant_ref, environmentRef: d.environment_ref,
+      caseRef: d.case_ref, eventRef: d.event_ref, sourceRef: d.source_ref,
+      dataSourceRef: d.data_source_ref ?? "", actorRef: d.actor_ref, rationale: d.rationale,
+      correlationId: d.correlation_id, preparedAt: d.prepared_at, expiresAt: d.expires_at,
+      payloadDigest: d.payload_digest, eventMutated: false, artifactAutoCreated: false, open014ReferenceOnly: true,
+    },
+    auditRequired: true,
+  });
+}
+
+// Normalize CAP-INV-004 Class-2 Evidence-candidate draft response (INV-S12 / CAP-INV-107).
+export function normalizeEvidenceCandidateDraft(input, request, inspected) {
+  if (!record(input) || input.kind !== "evidence-candidate-draft" || input.auditRequired !== true) {
+    fail("invalid-evidence-candidate-draft");
+  }
+  const d = input.draft;
+  validateCommonProposalDraft(d, request, inspected, "invalid-evidence-candidate-draft");
+  if (d.qualified !== false || d.auto_promoted_to_evidence !== false ||
+      d.requires_cap_inv_107 !== true || !Array.isArray(d.provenance_checklist) ||
+      d.provenance_checklist.length === 0 || !d.provenance_checklist.every((item) => text(item, 512))) {
+    fail("invalid-evidence-candidate-draft");
+  }
+  return immutable({
+    kind: "evidence-candidate-draft",
+    draft: {
+      draftId: d.draft_id, tenantRef: d.tenant_ref, environmentRef: d.environment_ref,
+      caseRef: d.case_ref, eventRef: d.event_ref, sourceRef: d.source_ref,
+      dataSourceRef: d.data_source_ref ?? "", actorRef: d.actor_ref, rationale: d.rationale,
+      correlationId: d.correlation_id, preparedAt: d.prepared_at, expiresAt: d.expires_at,
+      payloadDigest: d.payload_digest, provenanceChecklist: [...d.provenance_checklist],
+      eventMutated: false, qualified: false, autoPromotedToEvidence: false, requiresCapInv107: true,
+    },
+    auditRequired: true,
+  });
+}
+
+function visibleFieldExists(inspected, field) {
+  return Object.hasOwn(inspected.sourceFields, field) ||
+    Object.hasOwn(inspected.normalizedFields, field) ||
+    Object.hasOwn(inspected.rawDerivedSensitive, field) ||
+    inspected.enrichments.some((e) => Object.hasOwn(e.values, field));
+}
+
+export function createEventInspectionJourney({ searchController, transport, actionsTransport, onView = () => {} }) {
   if (typeof searchController?.getView !== "function" || typeof transport?.inspect !== "function" ||
       typeof onView !== "function") fail("invalid-journey");
+  const actions = actionsTransport ?? transport;
   let sequence = 0;
   let abort;
   let view = immutable({ kind: "search" });
@@ -458,14 +582,138 @@ export function createEventInspectionJourney({ searchController, transport, onVi
     return view;
   }
 
+  // INV-S12: First-party Inspection actions (fieldCopy, proposeCaseLink, proposeArtifact, proposeEvidenceCandidate)
+  // wired with strict pre/post Search validity, strict server contract assertions, and fail-closed INV-S07
+  // live server re-authorization scrubbing on ambiguous refusal.
+  async function runInspectionAction({ actionName, transportFn, request, normalizeFn, stateKey }) {
+    const prior = view;
+    const origin = openedFrom;
+    if (prior.kind !== "inspected" || !origin ||
+        typeof transportFn !== "function" || !validSearch(origin.start)) {
+      fail("action-not-available");
+    }
+    abort?.abort();
+    const generation = ++sequence;
+    const control = new AbortController();
+    abort = control;
+    publish({ ...prior, actionStatus: "loading", actionError: undefined });
+    try {
+      const response = await transportFn(request, { signal: control.signal });
+      if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+      if (!validSearch(origin.start)) {
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
+      const normalized = normalizeFn(response, request, prior.inspection);
+      return publish({
+        ...prior,
+        actionStatus: "ready",
+        actionError: undefined,
+        [stateKey]: normalized,
+      });
+    } catch (error) {
+      if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+      if (!validSearch(origin.start)) {
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
+      if (error?.code === "revoked" || error?.code === "inspection-denied") {
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
+      try {
+        const reauth = await transport.inspect(origin.request, { signal: control.signal });
+        if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+        if (!validSearch(origin.start) || (record(reauth) && reauth.kind === "permission-denied")) {
+          openedFrom = undefined;
+          return publish({ kind: "unavailable" });
+        }
+        const freshInspection = normalizeInspection(reauth, origin.request);
+        return publish({
+          kind: "inspected",
+          inspection: freshInspection,
+          actionStatus: "unavailable",
+          actionError: actionName,
+        });
+      } catch {
+        if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
+    } finally {
+      if (generation === sequence) abort = undefined;
+    }
+  }
+
+  async function copyField(field) {
+    const prior = view;
+    const origin = openedFrom;
+    if (prior.kind !== "inspected" || !origin || !FIELD.test(field ?? "") ||
+        !visibleFieldExists(prior.inspection, field)) {
+      fail("action-not-available");
+    }
+    return runInspectionAction({
+      actionName: "field-copy",
+      transportFn: actions?.fieldCopy,
+      request: immutable({ ...origin.request, field }),
+      normalizeFn: normalizeFieldCopy,
+      stateKey: "lastFieldCopy",
+    });
+  }
+
+  async function proposeCaseLink(caseRef, rationale) {
+    const origin = openedFrom;
+    if (!origin || !ref(caseRef) || caseRef === "*" || !text(rationale, 2048) || rationale.trim() === "") {
+      fail("invalid-action-request");
+    }
+    return runInspectionAction({
+      actionName: "case-link",
+      transportFn: actions?.caseLink,
+      request: immutable({ ...origin.request, caseRef, rationale: rationale.trim() }),
+      normalizeFn: normalizeCaseLinkDraft,
+      stateKey: "caseLinkDraft",
+    });
+  }
+
+  async function proposeArtifact(caseRef, rationale) {
+    const origin = openedFrom;
+    if (!origin || !ref(caseRef) || caseRef === "*" || !text(rationale, 2048) || rationale.trim() === "") {
+      fail("invalid-action-request");
+    }
+    return runInspectionAction({
+      actionName: "artifact-proposal",
+      transportFn: actions?.artifactProposal,
+      request: immutable({ ...origin.request, caseRef, rationale: rationale.trim() }),
+      normalizeFn: normalizeArtifactProposalDraft,
+      stateKey: "artifactProposalDraft",
+    });
+  }
+
+  async function proposeEvidenceCandidate(caseRef, rationale) {
+    const origin = openedFrom;
+    if (!origin || !ref(caseRef) || caseRef === "*" || !text(rationale, 2048) || rationale.trim() === "") {
+      fail("invalid-action-request");
+    }
+    return runInspectionAction({
+      actionName: "evidence-candidate",
+      transportFn: actions?.evidenceCandidate,
+      request: immutable({ ...origin.request, caseRef, rationale: rationale.trim() }),
+      normalizeFn: normalizeEvidenceCandidateDraft,
+      stateKey: "evidenceCandidateDraft",
+    });
+  }
+
   return Object.freeze({ open, draftPivot, continuePivotInSearch,
-    returnToInspectedEvent, back, close, getView });
+    returnToInspectedEvent, copyField, proposeCaseLink, proposeArtifact,
+    proposeEvidenceCandidate, back, close, getView });
 }
 
 // Render with native DOM text-only sinks. This is a view of server-authorized
 // content, never an authorization mechanism or a parser/decoding engine.
 export function renderEventInspection(document, mount, current,
-  { onDraftPivot, onContinuePivotInSearch, onReturnToInspectedEvent, onClose } = {}) {
+  { onDraftPivot, onContinuePivotInSearch, onReturnToInspectedEvent,
+    onCopyField, onProposeCaseLink, onProposeArtifact, onProposeEvidenceCandidate,
+    onClose } = {}) {
   if (typeof document?.createElement !== "function" ||
       typeof mount?.replaceChildren !== "function") fail("invalid-dom");
   const make = (tag, value = "", attrs = {}) => {
@@ -476,26 +724,53 @@ export function renderEventInspection(document, mount, current,
     el.textContent = value;
     return el;
   };
+  const degradedStates = new Set(["loading", "empty", "error", "offline", "permission-denied", "unavailable"]);
+  let uiStateAttr = current.kind;
+  if (current.kind === "inspected") {
+    const p = current.inspection;
+    const isPartial = p.state === "partial" || p.state === "source-unavailable" || p.state === "restricted";
+    const isStale = p.freshnessStatus === "stale" || p.enrichments.some((e) => e.stale === true);
+    if (isPartial && isStale) uiStateAttr = "partial-stale";
+    else if (isStale) uiStateAttr = "stale";
+    else if (isPartial) uiStateAttr = "partial";
+    else uiStateAttr = "available";
+  }
   const section = make("section", "", {
     role: "region",
     "aria-label": "Event inspection",
+    "data-ui-state": uiStateAttr,
     ...(current.kind === "loading" ? { "aria-busy": "true" } : {}),
   });
-  const heading = make("h2", current.kind === "inspected" ? "Event inspection" :
-    current.kind === "search" ? "Event Search" :
-    current.kind === "loading" ? "Loading event inspection" : "Event inspection unavailable", {
+  const headingText = {
+    inspected: "Event inspection",
+    search: "Event Search",
+    loading: "Loading event inspection",
+    empty: "No event selected",
+    offline: "Event inspection offline (read-only)",
+    error: "Event inspection error",
+    "permission-denied": "Event inspection permission denied",
+  }[current.kind] ?? "Event inspection unavailable";
+  const heading = make("h2", headingText, {
     id: "event-inspection-heading",
     tabindex: "-1",
   });
   section.append(heading);
-  const statusRole = current.kind === "unavailable" ? "alert" : "status";
-  const statusLive = statusRole === "alert" ? "assertive" : "polite";
-  if (current.kind === "loading" || current.kind === "unavailable") {
-    section.append(make("p", current.kind === "loading"
-      ? "Loading authorized event inspection projection."
-      : "Event inspection unavailable under current authorization or source state.", {
+  const isAlert = current.kind === "unavailable" || current.kind === "error" || current.kind === "permission-denied";
+  const statusRole = isAlert ? "alert" : "status";
+  const statusLive = isAlert ? "assertive" : "polite";
+  if (degradedStates.has(current.kind)) {
+    const degradedCopy = {
+      loading: "Loading authorized event inspection projection.",
+      empty: "No authorized event is currently selected for inspection.",
+      offline: "Offline mode is read-only. Event inspection re-authorization and actions are unavailable.",
+      error: current.message ?? "Event inspection failed under server or transport error.",
+      "permission-denied": "Permission denied. Protected event fields and references are hidden.",
+      unavailable: "Event inspection unavailable under current authorization or source state.",
+    }[current.kind];
+    section.append(make("p", degradedCopy, {
       role: statusRole,
       "aria-live": statusLive,
+      "data-ui-state": uiStateAttr,
     }));
   }
   if (typeof onClose === "function") {
@@ -514,11 +789,23 @@ export function renderEventInspection(document, mount, current,
   }
   if (current.kind === "inspected") {
     const p = current.inspection;
+    const isPartial = p.state === "partial" || p.state === "source-unavailable" || p.state === "restricted";
+    const isStale = p.freshnessStatus === "stale" || p.enrichments.some((e) => e.stale === true);
     section.append(make("p", `Event: ${p.eventRef} | State: ${p.state}`, {
       role: "status",
       "aria-live": "polite",
+      "data-ui-state": uiStateAttr,
     }));
-    if (p.enrichments.some((e) => e.stale === true)) {
+    if (isPartial && isStale) {
+      section.append(make("p",
+        "Partial and stale inspection projection — some source fields are missing or restricted and freshness has expired.",
+        { role: "status", "aria-live": "polite", "data-ui-state": "partial-stale" }));
+    } else if (isPartial) {
+      section.append(make("p",
+        `Partial inspection projection (${p.state}) — some source data or fields are restricted or unavailable.`,
+        { role: "status", "aria-live": "polite", "data-ui-state": "partial" }));
+    }
+    if (p.enrichments.some((e) => e.stale === true) || p.freshnessStatus === "stale") {
       section.append(make("p",
         "Stale enrichment data — freshness expired; do not treat as current source truth.",
         { role: "status", "aria-live": "polite" }));
@@ -531,6 +818,12 @@ export function renderEventInspection(document, mount, current,
       group.append(make("h3", label));
       for (const [field, value] of Object.entries(source)) {
         group.append(make("p", `${field}: ${value}`));
+        if (typeof onCopyField === "function") {
+          const copyBtn = make("button", `Copy field: ${field}`, { type: "button", "data-action": "field-copy" });
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", () => onCopyField(field));
+          group.append(copyBtn);
+        }
       }
       section.append(group);
     }
@@ -545,6 +838,59 @@ export function renderEventInspection(document, mount, current,
         group.append(make("p", `${field}: ${value}`));
       }
       section.append(group);
+    }
+    if (typeof onProposeCaseLink === "function" || typeof onProposeArtifact === "function" ||
+        typeof onProposeEvidenceCandidate === "function") {
+      const actionsSec = make("section", "", { "aria-label": "Event inspection actions" });
+      actionsSec.append(make("h3", "Governed Case handoff drafts (no auto-promotion)"));
+      if (typeof onProposeCaseLink === "function") {
+        const btn = make("button", "Prepare Case link draft", { type: "button", "data-action": "case-link" });
+        btn.type = "button";
+        btn.addEventListener("click", () => onProposeCaseLink());
+        actionsSec.append(btn);
+      }
+      if (typeof onProposeArtifact === "function") {
+        const btn = make("button", "Prepare Artifact proposal draft", { type: "button", "data-action": "artifact-proposal" });
+        btn.type = "button";
+        btn.addEventListener("click", () => onProposeArtifact());
+        actionsSec.append(btn);
+      }
+      if (typeof onProposeEvidenceCandidate === "function") {
+        const btn = make("button", "Prepare Evidence candidate draft", { type: "button", "data-action": "evidence-candidate" });
+        btn.type = "button";
+        btn.addEventListener("click", () => onProposeEvidenceCandidate());
+        actionsSec.append(btn);
+      }
+      section.append(actionsSec);
+    }
+    if (current.lastFieldCopy) {
+      const fc = current.lastFieldCopy;
+      section.append(make("p",
+        `Copied field ${fc.field} (${fc.classification}, origin ${fc.fieldOrigin}; eventMutated=false; auditRequired=true)`,
+        { role: "status", "aria-live": "polite", "data-action-result": "field-copy" }));
+    }
+    if (current.caseLinkDraft) {
+      const d = current.caseLinkDraft.draft;
+      section.append(make("p",
+        `Case link draft ${d.draftId} for Case ${d.caseRef} (reference-only, autoPromoted=false, eventMutated=false, auditRequired=true)`,
+        { role: "status", "aria-live": "polite", "data-action-result": "case-link" }));
+    }
+    if (current.artifactProposalDraft) {
+      const d = current.artifactProposalDraft.draft;
+      section.append(make("p",
+        `Artifact proposal draft ${d.draftId} for Case ${d.caseRef} (artifactAutoCreated=false, reference-only, eventMutated=false, auditRequired=true)`,
+        { role: "status", "aria-live": "polite", "data-action-result": "artifact-proposal" }));
+    }
+    if (current.evidenceCandidateDraft) {
+      const d = current.evidenceCandidateDraft.draft;
+      section.append(make("p",
+        `Evidence candidate draft ${d.draftId} for Case ${d.caseRef} (qualified=false, autoPromotedToEvidence=false, requires CAP-INV-107, eventMutated=false, auditRequired=true)`,
+        { role: "status", "aria-live": "polite", "data-action-result": "evidence-candidate" }));
+    }
+    if (current.actionStatus === "unavailable") {
+      section.append(make("p",
+        `Inspection action unavailable (${current.actionError ?? "action"}); no event or case was mutated.`,
+        { role: "alert", "aria-live": "assertive" }));
     }
     if (typeof onDraftPivot === "function") {
       const pivot = make("section");

@@ -4,7 +4,40 @@ import (
 	"context"
 	"reflect"
 	"strings"
+	"time"
 )
+
+// DestinationContextAuthRequest carries the raw context transition parameters to a
+// server-side DestinationContextAuthorizer so destination authorization, freshness,
+// and environment compatibility are ALWAYS computed server-side (CTX-01).
+type DestinationContextAuthRequest struct {
+	SourceProduct        string
+	DestinationProduct   string
+	SourceTenantRef      string
+	DestinationTenantRef string
+	EnvironmentRef       string
+	EnvironmentTenantRef string
+	ReturnOrigin         string
+}
+
+// DestinationContextAuthDecision is the authoritative server-computed verdict for a
+// cross-product navigation projection. Client-supplied Allow/ContextFresh/EnvironmentCompatible
+// flags are NEVER accepted when a DestinationContextAuthorizer is wired (CTX-01).
+type DestinationContextAuthDecision struct {
+	Allowed                        bool
+	ContextFresh                   bool
+	DestinationRequiresEnvironment bool
+	EnvironmentCompatible          bool
+	IssuedAt                       *time.Time
+	ExpiresAt                      *time.Time
+}
+
+// DestinationContextAuthorizer independently computes destination authorization,
+// context freshness, environment requirements, and environment compatibility server-side,
+// even when ReturnOrigin is empty (CTX-01).
+type DestinationContextAuthorizer interface {
+	AuthorizeDestinationContext(ctx context.Context, req DestinationContextAuthRequest) (DestinationContextAuthDecision, error)
+}
 
 // ReturnRouteAuthRequest carries canonical route components and any embedded
 // object reference segments to a server-side ReturnRouteAuthorizer (AUDIT-L).
@@ -44,12 +77,13 @@ type ReturnScope struct {
 
 // ReturnEvaluation is the deterministic outcome of re-authorizing a ReturnOrigin on return.
 type ReturnEvaluation struct {
-	Allowed              bool   `json:"allowed"`
-	ReturnOrigin         string `json:"return_origin"`
-	Scrubbed             bool   `json:"scrubbed"`
-	Reason               string `json:"reason"`
-	ProtectedRefsVisible bool   `json:"protected_refs_visible"`
-	TraceMinimalOnly     bool   `json:"trace_minimal_only"`
+	Allowed              bool             `json:"allowed"`
+	ReturnOrigin         string           `json:"return_origin"`
+	Scrubbed             bool             `json:"scrubbed"`
+	Reason               string           `json:"reason"`
+	ProtectedRefsVisible bool             `json:"protected_refs_visible"`
+	TraceMinimalOnly     bool             `json:"trace_minimal_only"`
+	ReturnSurfaceKind    RouteSurfaceKind `json:"return_surface_kind,omitempty"`
 }
 
 // ExtractReturnRouteRefs validates origin against the canonical route allowlist and
@@ -80,16 +114,128 @@ func isSafeCollectionReturnRoute(route string) bool {
 	return len(segments) >= 1 && len(segments) <= 2
 }
 
-// ProjectAuthorized runs Project and re-authorizes any surviving ReturnOrigin (and its
-// embedded object references) through authorizer, scrubbing inaccessible return routes
-// without leaking denied object IDs (AUDIT-L).
+// ProjectAuthorized runs server-side destination authorization (requiring authorizer
+// to implement DestinationContextAuthorizer, EVEN when ReturnOrigin is empty — CTX-01),
+// runs Project, enforces a non-nil RouteRegistry (CTX-02 / R-15), and re-authorizes
+// any surviving ReturnOrigin (and its embedded object references) through authorizer,
+// scrubbing inaccessible or unregistered return routes without leaking denied object IDs.
 func ProjectAuthorized(ctx context.Context, in Input, authorizer ReturnRouteAuthorizer) Result {
 	if ctx == nil || ctx.Err() != nil || isNilInterface(authorizer) {
 		return masked(StatePermissionDenied, "return-authorizer-required")
 	}
+	destAuth, ok := authorizer.(DestinationContextAuthorizer)
+	if !ok || isNilInterface(destAuth) {
+		return masked(StatePermissionDenied, "destination-authorizer-required")
+	}
+	var reg *RouteRegistry
+	if rp, ok := authorizer.(RouteRegistryProvider); ok && !isNilInterface(rp) {
+		reg = rp.RouteRegistry()
+	}
+	return projectWithServerAuth(ctx, in, destAuth, authorizer, reg)
+}
+
+// ProjectServerAuthorized is the strict server-computed projection entry point required
+// by CTX-01 & CTX-02: it REQUIRES a non-nil DestinationContextAuthorizer, ReturnRouteAuthorizer,
+// and RouteRegistry (never bypassing registry validation via reg == nil), and ignores all
+// client-supplied Allow/ContextFresh/EnvironmentCompatible flags (even when ReturnOrigin == "").
+func ProjectServerAuthorized(
+	ctx context.Context,
+	in Input,
+	destAuth DestinationContextAuthorizer,
+	returnAuth ReturnRouteAuthorizer,
+	reg *RouteRegistry,
+) Result {
+	if ctx == nil || ctx.Err() != nil || isNilInterface(destAuth) || isNilInterface(returnAuth) || reg == nil {
+		return masked(StatePermissionDenied, "server-authorizer-required")
+	}
+	return projectWithServerAuth(ctx, in, destAuth, returnAuth, reg)
+}
+
+func projectWithServerAuth(
+	ctx context.Context,
+	in Input,
+	destAuth DestinationContextAuthorizer,
+	returnAuth ReturnRouteAuthorizer,
+	reg *RouteRegistry,
+) Result {
+	if reg == nil {
+		return masked(StatePermissionDenied, "route-registry-required")
+	}
+	// Syntactic & source-missing guards run before server PDP calls so malformed inputs
+	// return deterministic contract ErrorCodes without probing owners.
+	if !validReturnOrigin(in.ReturnOrigin) {
+		return invalid(ErrorUnsafeReturnOrigin)
+	}
+	if in.SourceTenantRef == "" {
+		return masked(StateSourceMissing, "source-missing")
+	}
+	if !validReference(in.SourceTenantRef) || !validReference(in.DestinationTenantRef) {
+		return invalid(ErrorInvalidTenantRef)
+	}
+
+	// CTX-01: Overwrite ALL declarative client flags with server-computed authority,
+	// unconditionally even when in.ReturnOrigin == "".
+	decision, err := destAuth.AuthorizeDestinationContext(ctx, DestinationContextAuthRequest{
+		SourceProduct:        in.SourceProduct,
+		DestinationProduct:   in.DestinationProduct,
+		SourceTenantRef:      in.SourceTenantRef,
+		DestinationTenantRef: in.DestinationTenantRef,
+		EnvironmentRef:       in.EnvironmentRef,
+		EnvironmentTenantRef: in.EnvironmentTenantRef,
+		ReturnOrigin:         in.ReturnOrigin,
+	})
+	if err != nil || !decision.Allowed {
+		return masked(StatePermissionDenied, "permission-denied")
+	}
+	if decision.IssuedAt != nil && decision.ExpiresAt != nil && !decision.ExpiresAt.After(*decision.IssuedAt) {
+		return masked(StateExpired, "expired")
+	}
+	in.DestinationAuthorization = AuthorizationAllow
+	in.ContextFresh = decision.ContextFresh
+	in.DestinationRequiresEnvironment = decision.DestinationRequiresEnvironment
+	in.EnvironmentCompatible = decision.EnvironmentCompatible
+
+	res := projectReturnOnly(ctx, in, returnAuth, reg)
+	if res.Error == "" && res.ProtectedRefsVisible {
+		res.ServerAuthorized = true
+		if decision.IssuedAt != nil {
+			t := decision.IssuedAt.UTC()
+			res.IssuedAt = &t
+		}
+		if decision.ExpiresAt != nil {
+			t := decision.ExpiresAt.UTC()
+			res.ExpiresAt = &t
+		}
+	}
+	return res
+}
+
+func projectReturnOnly(ctx context.Context, in Input, authorizer ReturnRouteAuthorizer, reg *RouteRegistry) Result {
 	res := Project(in)
 	if res.Error != "" || !res.ProtectedRefsVisible || res.ReturnOrigin == "" {
 		return res
+	}
+	acceptFallback := func(route string) (string, RouteSurfaceKind) {
+		if !isSafeCollectionReturnRoute(route) {
+			return "", ""
+		}
+		if reg != nil {
+			entry, suffix, ok := reg.Lookup(route)
+			if !ok || len(suffix) != 0 {
+				return "", ""
+			}
+			return route, entry.SurfaceKind
+		}
+		return route, ""
+	}
+	var surfaceKind RouteSurfaceKind
+	if reg != nil {
+		entry, _, registered := reg.Lookup(res.ReturnOrigin)
+		if !registered {
+			res.ReturnOrigin = ""
+			return res
+		}
+		surfaceKind = entry.SurfaceKind
 	}
 	root, collection, refs, ok := ExtractReturnRouteRefs(res.ReturnOrigin)
 	if !ok {
@@ -107,25 +253,43 @@ func ProjectAuthorized(ctx context.Context, in Input, authorizer ReturnRouteAuth
 		EmbeddedObjectRefs: refs,
 	})
 	if err != nil || !decision.Allowed {
-		if err == nil && isSafeCollectionReturnRoute(decision.SafeFallbackRoute) {
-			res.ReturnOrigin = decision.SafeFallbackRoute
+		if err == nil {
+			fb, fbKind := acceptFallback(decision.SafeFallbackRoute)
+			res.ReturnOrigin = fb
+			res.ReturnSurfaceKind = fbKind
 		} else {
 			res.ReturnOrigin = ""
+			res.ReturnSurfaceKind = ""
 		}
 		return res
 	}
+	res.ReturnSurfaceKind = surfaceKind
 	return res
 }
 
-// EvaluateReturn re-validates scope continuity and re-authorizes the ReturnOrigin
-// and any embedded object references at navigation-return time (AUDIT-L).
-// Revocation, tenant/environment drift, or inaccessible object references fail closed
-// and scrub the protected return route.
+// EvaluateReturn re-validates scope continuity, server-issued expiry, RouteRegistry
+// membership (when provided), and live re-authorization of the ReturnOrigin and any
+// embedded object references at navigation-return time (AUDIT-L / CTX-01..03).
 func EvaluateReturn(ctx context.Context, envelope Result, current ReturnScope, authorizer ReturnRouteAuthorizer) ReturnEvaluation {
+	return EvaluateReturnAt(ctx, time.Now().UTC(), envelope, current, authorizer)
+}
+
+// EvaluateReturnAt executes EvaluateReturn deterministically at a caller-supplied clock instant.
+func EvaluateReturnAt(ctx context.Context, now time.Time, envelope Result, current ReturnScope, authorizer ReturnRouteAuthorizer) ReturnEvaluation {
+	var reg *RouteRegistry
+	if rp, ok := authorizer.(RouteRegistryProvider); ok && !isNilInterface(rp) {
+		reg = rp.RouteRegistry()
+	}
 	scrub := func(reason, fallback string) ReturnEvaluation {
 		safe := ""
+		var safeKind RouteSurfaceKind
 		if isSafeCollectionReturnRoute(fallback) {
-			safe = fallback
+			if reg == nil {
+				safe = fallback
+			} else if entry, suffix, ok := reg.Lookup(fallback); ok && len(suffix) == 0 {
+				safe = fallback
+				safeKind = entry.SurfaceKind
+			}
 		}
 		return ReturnEvaluation{
 			Allowed:              false,
@@ -134,6 +298,7 @@ func EvaluateReturn(ctx context.Context, envelope Result, current ReturnScope, a
 			Reason:               reason,
 			ProtectedRefsVisible: false,
 			TraceMinimalOnly:     true,
+			ReturnSurfaceKind:    safeKind,
 		}
 	}
 
@@ -144,6 +309,12 @@ func EvaluateReturn(ctx context.Context, envelope Result, current ReturnScope, a
 		(envelope.State != StateContextValid && envelope.State != StateContextIncompatible) ||
 		envelope.ReturnOrigin == "" || !validReturnOrigin(envelope.ReturnOrigin) {
 		return scrub("return-origin-unavailable", "")
+	}
+	if envelope.IssuedAt != nil && envelope.ExpiresAt != nil && !envelope.ExpiresAt.After(*envelope.IssuedAt) {
+		return scrub("context-expired", "")
+	}
+	if envelope.ExpiresAt != nil && !now.UTC().Before(envelope.ExpiresAt.UTC()) {
+		return scrub("context-expired", "")
 	}
 	if envelope.State == StateContextIncompatible && scrubObjectReturnOrigin(envelope.ReturnOrigin) != envelope.ReturnOrigin {
 		return scrub("return-origin-unavailable", "")
@@ -162,6 +333,15 @@ func EvaluateReturn(ctx context.Context, envelope Result, current ReturnScope, a
 		if current.EnvironmentRef == "" || envelope.EnvironmentRef != current.EnvironmentRef {
 			return scrub("environment-changed", "")
 		}
+	}
+
+	var surfaceKind RouteSurfaceKind
+	if reg != nil {
+		entry, _, registered := reg.Lookup(envelope.ReturnOrigin)
+		if !registered {
+			return scrub("route-unregistered", "")
+		}
+		surfaceKind = entry.SurfaceKind
 	}
 
 	root, collection, refs, ok := ExtractReturnRouteRefs(envelope.ReturnOrigin)
@@ -189,6 +369,7 @@ func EvaluateReturn(ctx context.Context, envelope Result, current ReturnScope, a
 		Reason:               "",
 		ProtectedRefsVisible: true,
 		TraceMinimalOnly:     false,
+		ReturnSurfaceKind:    surfaceKind,
 	}
 }
 

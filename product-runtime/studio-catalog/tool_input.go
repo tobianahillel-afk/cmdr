@@ -2535,8 +2535,9 @@ func toolMatchesCallerEnvironment(callerEnv string, authorizedEnvs []string, too
 		effectiveToolEnv = contractEnv
 	}
 	ac := AuthContext{
-		EnvironmentID:          strings.TrimSpace(callerEnv),
-		AuthorizedEnvironments: authorizedEnvs,
+		EnvironmentID:                  strings.TrimSpace(callerEnv),
+		AuthorizedEnvironments:         authorizedEnvs,
+		ExplicitAuthorizedEnvironments: authorizedEnvs != nil,
 	}
 	if ValidateEnvironmentContext(ac, "env-match") != nil {
 		return false

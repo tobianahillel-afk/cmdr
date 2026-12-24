@@ -213,6 +213,33 @@ export function createResultRenderer(document, mount, options = {}) {
   mount.append(section);
 
   const nodes = new Map(); // composite key -> { node, ref, source }
+  let renderedOrder = []; // exact DOM row order matching current render(windowState)
+
+  function focusRowAtIndex(nextIndex) {
+    if (renderedOrder.length === 0) return false;
+    const clamped = Math.max(0, Math.min(renderedOrder.length - 1, nextIndex));
+    const target = renderedOrder[clamped]?.node;
+    if (target && typeof target.focus === "function") {
+      target.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function handleRowKeyNavigation(currentNode, event) {
+    const key = event?.key;
+    if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") {
+      return false;
+    }
+    const currentIndex = renderedOrder.findIndex((entry) => entry.node === currentNode);
+    if (currentIndex < 0) return false;
+    event.preventDefault?.();
+    if (key === "ArrowDown") return focusRowAtIndex(currentIndex + 1);
+    if (key === "ArrowUp") return focusRowAtIndex(currentIndex - 1);
+    if (key === "Home") return focusRowAtIndex(0);
+    if (key === "End") return focusRowAtIndex(renderedOrder.length - 1);
+    return false;
+  }
 
   function resolveKey(refOrSelector) {
     if (refOrSelector === undefined || refOrSelector === null) {
@@ -267,21 +294,24 @@ export function createResultRenderer(document, mount, options = {}) {
         : `Showing results ${windowState.start + 1}–${windowState.end} of ${windowState.total}.`;
 
       const desired = new Set();
+      const nextOrder = [];
       for (let index = 0; index < windowState.rows.length; index += 1) {
         const result = windowState.rows[index];
         const key = resultIdentityKey(result);
         desired.add(key);
         let entry = nodes.get(key);
         if (entry === undefined) {
-          const row = createResultRow(document, result, onSelect);
+          const row = createResultRow(document, result, onSelect, handleRowKeyNavigation);
           entry = { node: row, ref: result.ref, source: result.source };
           nodes.set(key, entry);
         } else {
           updateResultRow(entry.node, result);
         }
+        nextOrder.push(entry);
         entry.node.setAttribute("aria-rowindex", String(windowState.start + index + 1));
         body.append(entry.node);
       }
+      renderedOrder = nextOrder;
 
       for (const [key, entry] of [...nodes.entries()]) {
         if (!desired.has(key)) {
@@ -327,15 +357,15 @@ export function createResultRenderer(document, mount, options = {}) {
       return false;
     },
     visibleRefs() {
-      return Object.freeze([...nodes.values()].map((entry) => entry.ref));
+      return Object.freeze(renderedOrder.map((entry) => entry.ref));
     },
     visibleIdentities() {
-      return Object.freeze([...nodes.values()].map((entry) => Object.freeze({ source: entry.source, ref: entry.ref })));
+      return Object.freeze(renderedOrder.map((entry) => Object.freeze({ source: entry.source, ref: entry.ref })));
     },
   });
 }
 
-function createResultRow(document, result, onSelect) {
+function createResultRow(document, result, onSelect, onKeyNav) {
   const row = element(document, "tr", {
     "data-result-ref": result.ref,
     "data-result-source": result.source,
@@ -349,10 +379,15 @@ function createResultRow(document, result, onSelect) {
     element(document, "td"),
   );
   updateResultRow(row, result);
-  if (typeof onSelect === "function" && typeof row.addEventListener === "function") {
-    row.addEventListener("click", () => onSelect(result.ref, row, { source: result.source, ref: result.ref }));
+  if (typeof row.addEventListener === "function") {
+    if (typeof onSelect === "function") {
+      row.addEventListener("click", () => onSelect(result.ref, row, { source: result.source, ref: result.ref }));
+    }
     row.addEventListener("keydown", (event) => {
-      if (event?.key === "Enter" || event?.key === " ") {
+      if (typeof onKeyNav === "function" && onKeyNav(row, event)) {
+        return;
+      }
+      if (typeof onSelect === "function" && (event?.key === "Enter" || event?.key === " ")) {
         event.preventDefault?.();
         onSelect(result.ref, row, { source: result.source, ref: result.ref });
       }

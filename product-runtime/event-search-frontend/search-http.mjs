@@ -207,6 +207,13 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
       : "One or more telemetry sources returned stale data.";
     if (hasStale) {
       out.stale = true;
+      const staleTimestamps = rawFreshness
+        .filter((fr) => (fr.stale === true || fr.status === "stale") && typeof fr.checkedAt === "string" && Number.isFinite(Date.parse(fr.checkedAt)))
+        .map((fr) => new Date(Date.parse(fr.checkedAt)).toISOString())
+        .sort();
+      if (staleTimestamps.length > 0) {
+        out.staleSince = staleTimestamps[0];
+      }
     }
   }
   return out;

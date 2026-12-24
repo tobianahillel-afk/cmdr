@@ -712,6 +712,14 @@ func (a *CommandStoreIncidentReadAdapter) ResolveIncidentReadOnly(ctx context.Co
 // CAP-SET-004 — Investigate Context Envelope Integration & Pivot HTTP Wiring
 // -------------------------------------------------------------------------
 
+// InvestigateLivePermissionAuthorizer provides live server-side permission & scope
+// verification so Investigate context projections and return checks never rely solely
+// on stale client/caller permission slices (CTX-01 / CTX-03).
+type InvestigateLivePermissionAuthorizer interface {
+	HasPermission(ctx context.Context, actor, tenant, env, permission string) (bool, error)
+	AuthorizeScope(ctx context.Context, actor, tenant, env string) (bool, error)
+}
+
 // InvestigateSourceAuthorizer verifies live per-source telemetry read access for Search Job return routes.
 type InvestigateSourceAuthorizer interface {
 	AuthorizeSource(ctx context.Context, actor, tenant, env, source string) bool
@@ -729,22 +737,112 @@ type InvestigateCallerScope struct {
 	Teams                  []string
 	Permissions            []string
 	SourceAuthorizer       InvestigateSourceAuthorizer
+	LiveAuthorizer         InvestigateLivePermissionAuthorizer
 }
 
-// InvestigateReturnRouteAuthorizer implements contextenvelope.ReturnRouteAuthorizer across
-// Investigate Event Search, Event Inspection, Cases, Hunts, Saved Queries, and Search Jobs.
+// InvestigateRouteRegistry binds Investigate context transitions to the exact mounted HTTP routes
+// (from event-inspection-host + /case-timeline) plus explicitly labeled logical domain surface contracts (CTX-02 / R-15).
+func InvestigateRouteRegistry() *contextenvelope.RouteRegistry {
+	entries := append(inspectionhost.MountedRoutes(),
+		contextenvelope.RouteEntry{
+			Path:                "/case-timeline",
+			OwnerModule:         "command-investigate-host",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "origin_incident", "origin_view", "return_view", "return_status", "return_owner", "return_group", "return_sort"},
+			RequiredPermissions: []string{casequeue.PermCaseRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/event-search",
+			OwnerModule:         "event-search-frontend",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			RequiredPermissions: []string{search.PermissionSearchExecute, search.PermissionSearchJobRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/cases",
+			OwnerModule:         "case-queue",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{casequeue.PermCaseRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/hunts",
+			OwnerModule:         "hunt-management",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{hunt.PermissionHypothesisRead, hunt.PermissionQueryRead, hunt.PermissionCaseRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/saved-queries",
+			OwnerModule:         "saved-query-assets",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{savedquery.PermissionQueryRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/jobs",
+			OwnerModule:         "event-search",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{search.PermissionSearchJobRead, search.PermissionTelemetryRead},
+		},
+	)
+	reg, err := contextenvelope.NewRouteRegistry(entries...)
+	if err != nil {
+		panic("invalid InvestigateRouteRegistry: " + err.Error())
+	}
+	return reg
+}
+
+var investigateRegistry = InvestigateRouteRegistry()
+
+// InvestigateReturnRouteAuthorizer implements contextenvelope.ReturnRouteAuthorizer,
+// DestinationContextAuthorizer, and RouteRegistryProvider across Investigate surfaces.
 type InvestigateReturnRouteAuthorizer struct {
 	caller InvestigateCallerScope
 	ws     *InvestigateWorkspace
+	now    func() time.Time
 }
 
 // NewInvestigateReturnRouteAuthorizer constructs a fail-closed ReturnRouteAuthorizer for InvestigateWorkspace.
 func NewInvestigateReturnRouteAuthorizer(caller InvestigateCallerScope, ws *InvestigateWorkspace) *InvestigateReturnRouteAuthorizer {
-	return &InvestigateReturnRouteAuthorizer{caller: caller, ws: ws}
+	return &InvestigateReturnRouteAuthorizer{
+		caller: caller,
+		ws:     ws,
+		now:    func() time.Time { return time.Now().UTC() },
+	}
 }
 
-func (a *InvestigateReturnRouteAuthorizer) hasPerm(want string) bool {
-	return principalHasPerm(a.caller.Permissions, want)
+// RouteRegistry implements contextenvelope.RouteRegistryProvider (CTX-02 / R-15).
+func (a *InvestigateReturnRouteAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
+	return investigateRegistry
+}
+
+func (a *InvestigateReturnRouteAuthorizer) hasPerm(ctx context.Context, tenantRef, envRef, want string) bool {
+	if a.caller.LiveAuthorizer == nil || !principalHasPerm(a.caller.Permissions, want) {
+		return false
+	}
+	ok, err := a.caller.LiveAuthorizer.HasPermission(ctx, a.caller.PrincipalID, tenantRef, envRef, want)
+	return err == nil && ok
+}
+
+func (a *InvestigateReturnRouteAuthorizer) hasAnyAuthorizedSource(ctx context.Context, tenantRef, envRef string) bool {
+	for _, src := range a.caller.AuthorizedSources {
+		if a.callerHasSource(ctx, tenantRef, envRef, src) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *InvestigateReturnRouteAuthorizer) callerHasSource(ctx context.Context, tenantRef, envRef, src string) bool {
@@ -761,13 +859,24 @@ func (a *InvestigateReturnRouteAuthorizer) callerHasSource(ctx context.Context, 
 	if !inList {
 		return false
 	}
-	if a.caller.SourceAuthorizer != nil && !a.caller.SourceAuthorizer.AuthorizeSource(ctx, a.caller.PrincipalID, tenantRef, envRef, src) {
-		return false
+	// CTX-03: Require a live source authorizer (caller-supplied OR workspace SourceAuth) — NEVER trust static slice alone!
+	liveChecked := false
+	if a.caller.SourceAuthorizer != nil {
+		liveChecked = true
+		if !a.caller.SourceAuthorizer.AuthorizeSource(ctx, a.caller.PrincipalID, tenantRef, envRef, src) {
+			return false
+		}
 	}
-	return true
+	if a.ws != nil && a.ws.SourceAuth != nil {
+		liveChecked = true
+		if !a.ws.SourceAuth.AuthorizeSource(ctx, a.caller.PrincipalID, tenantRef, envRef, src) {
+			return false
+		}
+	}
+	return liveChecked
 }
 
-func (a *InvestigateReturnRouteAuthorizer) inAuthorizedScope(tenantRef, envRef string) bool {
+func (a *InvestigateReturnRouteAuthorizer) inAuthorizedScope(ctx context.Context, tenantRef, envRef string) bool {
 	if !validWorkbenchRef(a.caller.PrincipalID) || !validWorkbenchRef(tenantRef) || a.caller.TenantRef != tenantRef {
 		return false
 	}
@@ -796,56 +905,148 @@ func (a *InvestigateReturnRouteAuthorizer) inAuthorizedScope(tenantRef, envRef s
 			return false
 		}
 	}
+	if a.caller.LiveAuthorizer == nil {
+		return false
+	}
+	scopeEnv := envRef
+	if scopeEnv == "" {
+		scopeEnv = a.caller.EnvironmentRef
+	}
+	if ok, err := a.caller.LiveAuthorizer.AuthorizeScope(ctx, a.caller.PrincipalID, tenantRef, scopeEnv); err != nil || !ok {
+		return false
+	}
 	return true
 }
 
-func (a *InvestigateReturnRouteAuthorizer) safeInvestigateFallback() string {
-	if a.hasPerm(search.PermissionSearchExecute) || a.hasPerm(search.PermissionSearchJobRead) {
+func (a *InvestigateReturnRouteAuthorizer) safeInvestigateFallback(ctx context.Context, tenantRef, envRef string) string {
+	if a.hasPerm(ctx, tenantRef, envRef, search.PermissionSearchExecute) || a.hasPerm(ctx, tenantRef, envRef, search.PermissionSearchJobRead) {
 		return "/investigate/event-search"
 	}
-	if a.hasPerm(casequeue.PermCaseRead) {
+	if a.hasPerm(ctx, tenantRef, envRef, casequeue.PermCaseRead) {
 		return "/investigate/cases"
 	}
-	if a.hasPerm(savedquery.PermissionQueryRead) {
+	if a.hasPerm(ctx, tenantRef, envRef, savedquery.PermissionQueryRead) {
 		return "/investigate/saved-queries"
 	}
-	if a.hasPerm(hunt.PermissionHypothesisRead) {
+	if a.hasPerm(ctx, tenantRef, envRef, hunt.PermissionHypothesisRead) {
 		return "/investigate/hunts"
 	}
 	return ""
 }
 
-// AuthorizeReturnRoute re-authorizes Investigate return routes and embedded Case, Hunt,
-// Saved Query Asset, or Search Job references against live canonical services and durable stores.
-func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+// AuthorizeDestinationContext computes destination authorization, freshness, and environment
+// compatibility strictly server-side (even when ReturnOrigin == "", CTX-01).
+func (a *InvestigateReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
 	if a == nil || a.ws == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !a.inAuthorizedScope(ctx, req.DestinationTenantRef, req.EnvironmentRef) {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	checkEnv := req.EnvironmentRef
+	if checkEnv == "" {
+		checkEnv = a.caller.EnvironmentRef
+	}
+	destProd := strings.ToLower(strings.TrimSpace(req.DestinationProduct))
+	if destProd != "" && destProd != "investigate" {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	allowed := a.hasPerm(ctx, req.DestinationTenantRef, checkEnv, search.PermissionSearchExecute) ||
+		a.hasPerm(ctx, req.DestinationTenantRef, checkEnv, search.PermissionSearchJobRead) ||
+		a.hasPerm(ctx, req.DestinationTenantRef, checkEnv, search.PermissionTelemetryRead) ||
+		a.hasPerm(ctx, req.DestinationTenantRef, checkEnv, casequeue.PermCaseRead) ||
+		a.hasPerm(ctx, req.DestinationTenantRef, checkEnv, hunt.PermissionHypothesisRead) ||
+		a.hasPerm(ctx, req.DestinationTenantRef, checkEnv, hunt.PermissionQueryRead) ||
+		a.hasPerm(ctx, req.DestinationTenantRef, checkEnv, savedquery.PermissionQueryRead)
+	if !allowed {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	now := time.Now().UTC()
+	if a.now != nil {
+		now = a.now().UTC()
+	}
+	exp := now.Add(15 * time.Minute)
+	envCompat := req.EnvironmentRef != "" && req.EnvironmentRef == a.caller.EnvironmentRef && req.EnvironmentTenantRef == req.DestinationTenantRef
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        true,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: true,
+		EnvironmentCompatible:          envCompat,
+		IssuedAt:                       &now,
+		ExpiresAt:                      &exp,
+	}, nil
+}
+
+// AuthorizeReturnRoute re-authorizes Investigate return routes and embedded Case, Hunt,
+// Saved Query Asset, or Search Job references against live canonical services and durable stores (CTX-02 / CTX-03).
+func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+	if a == nil || a.ws == nil || ctx == nil || ctx.Err() != nil || req.EnvironmentRef == "" {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	if !a.inAuthorizedScope(req.TenantRef, req.EnvironmentRef) || req.ProductRoot != "investigate" {
+	if !a.inAuthorizedScope(ctx, req.TenantRef, req.EnvironmentRef) {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	canSearch := a.hasPerm(search.PermissionSearchExecute) || a.hasPerm(search.PermissionSearchJobRead)
-	canJobRead := a.hasPerm(search.PermissionSearchJobRead)
-	canCase := a.hasPerm(casequeue.PermCaseRead)
-	canHunt := a.hasPerm(hunt.PermissionQueryRead) || a.hasPerm(hunt.PermissionHypothesisRead) || a.hasPerm(hunt.PermissionCaseRead)
-	canAsset := a.hasPerm(savedquery.PermissionQueryRead)
+	canSearch := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, search.PermissionSearchExecute) || a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, search.PermissionSearchJobRead)
+	canJobRead := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, search.PermissionSearchJobRead)
+	canTelemetry := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, search.PermissionTelemetryRead)
+	canCase := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, casequeue.PermCaseRead)
+	canHunt := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, hunt.PermissionQueryRead) || a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, hunt.PermissionHypothesisRead) || a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, hunt.PermissionCaseRead)
+	canAsset := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, savedquery.PermissionQueryRead)
+	fb := a.safeInvestigateFallback(ctx, req.TenantRef, req.EnvironmentRef)
+
+	if req.ProductRoot == "case-timeline" {
+		if len(req.EmbeddedObjectRefs) == 0 && canCase {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+	}
+	if req.ProductRoot != "investigate" {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
 
 	switch req.Collection {
-	case "", "event-search":
+	case "event-search":
+		hasSrc := a.hasAnyAuthorizedSource(ctx, req.TenantRef, req.EnvironmentRef)
 		if len(req.EmbeddedObjectRefs) == 0 && canSearch {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 		}
-		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		if len(req.EmbeddedObjectRefs) == 1 && hasSrc {
+			canExec := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, search.PermissionSearchExecute)
+			canManage := a.hasPerm(ctx, req.TenantRef, req.EnvironmentRef, search.PermissionSearchManage)
+			switch req.EmbeddedObjectRefs[0] {
+			case "execute":
+				if canExec {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "cancel":
+				if canManage && canJobRead {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "retry":
+				if canExec && canJobRead {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "status":
+				if canJobRead {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "results":
+				if canJobRead && canTelemetry {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			}
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 
 	case "event-inspection":
-		if len(req.EmbeddedObjectRefs) == 0 && a.hasPerm(search.PermissionTelemetryRead) {
+		if len(req.EmbeddedObjectRefs) == 0 && canJobRead && canTelemetry && a.hasAnyAuthorizedSource(ctx, req.TenantRef, req.EnvironmentRef) {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 		}
-		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 
-	case "cases", "case-timeline":
+	case "cases":
 		if !canCase {
-			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 		}
 		if len(req.EmbeddedObjectRefs) == 0 {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
@@ -866,7 +1067,7 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 
 	case "hunts":
 		if !canHunt {
-			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 		}
 		if len(req.EmbeddedObjectRefs) == 0 {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
@@ -890,7 +1091,7 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 
 	case "saved-queries":
 		if !canAsset {
-			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 		}
 		if len(req.EmbeddedObjectRefs) == 0 {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
@@ -916,64 +1117,118 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 
 	case "jobs":
-		if !canJobRead {
-			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		// CTX-03: Search Job return MUST require BOTH PermissionSearchJobRead AND PermissionTelemetryRead,
+		// valid completed/partial job state, durable ExecutionStore binding + non-expired TTL,
+		// ReferenceAuthorized state from RefResolver (fail-closed if nil!), and live source authorization
+		// across EVERY provenance source AND result reference!
+		if !canJobRead || !canTelemetry {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 		}
 		if len(req.EmbeddedObjectRefs) == 0 {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 		}
-		if len(req.EmbeddedObjectRefs) != 1 || a.ws.JobStore == nil {
-			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		if len(req.EmbeddedObjectRefs) != 1 || a.ws.JobStore == nil || a.ws.ExecutionStore == nil || a.ws.RefResolver == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 		}
 		job, err := a.ws.JobStore.Get(ctx, req.TenantRef, req.EmbeddedObjectRefs[0])
 		if err != nil || job.Provenance.TenantRef != req.TenantRef || job.Provenance.EnvironmentRef != req.EnvironmentRef || len(job.Provenance.Sources) == 0 {
-			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 		}
-		if a.ws.RefResolver != nil {
-			huntCaller := hunt.CallerContext{
-				PrincipalID:            a.caller.PrincipalID,
-				ActiveTenantRef:        req.TenantRef,
-				AuthorizedTenants:      a.caller.AuthorizedTenants,
-				ActiveEnvironmentRef:   req.EnvironmentRef,
-				AuthorizedEnvironments: a.caller.AuthorizedEnvironments,
-				Teams:                  a.caller.Teams,
-				Permissions:            a.caller.Permissions,
-			}
-			res, rErr := a.ws.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
-				TenantRef:      req.TenantRef,
-				EnvironmentRef: req.EnvironmentRef,
-				Kind:           hunt.ReferenceSearchJob,
-				ID:             req.EmbeddedObjectRefs[0],
-				Caller:         &huntCaller,
-			})
-			if rErr != nil || !res.Exists || !res.Allowed || res.TenantRef != req.TenantRef || res.EnvironmentRef != req.EnvironmentRef {
-				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
-			}
+		if job.State != search.JobCompleted && job.State != search.JobPartial {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+		}
+		execRec, eErr := a.ws.ExecutionStore.GetExecution(ctx, req.TenantRef, job.RunID)
+		now := time.Now().UTC()
+		if a.now != nil {
+			now = a.now().UTC()
+		}
+		if eErr != nil || search.ValidateExecutionBinding(job, execRec) != nil || execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+		}
+		huntCaller := hunt.CallerContext{
+			PrincipalID:            a.caller.PrincipalID,
+			ActiveTenantRef:        req.TenantRef,
+			AuthorizedTenants:      a.caller.AuthorizedTenants,
+			ActiveEnvironmentRef:   req.EnvironmentRef,
+			AuthorizedEnvironments: a.caller.AuthorizedEnvironments,
+			Teams:                  a.caller.Teams,
+			Permissions:            a.caller.Permissions,
+		}
+		res, rErr := a.ws.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
+			TenantRef:      req.TenantRef,
+			EnvironmentRef: req.EnvironmentRef,
+			Kind:           hunt.ReferenceSearchJob,
+			ID:             req.EmbeddedObjectRefs[0],
+			Caller:         &huntCaller,
+		})
+		if rErr != nil || !res.Exists || !res.Allowed ||
+			res.State == hunt.ReferenceUnavailable ||
+			res.TenantRef != req.TenantRef || res.EnvironmentRef != req.EnvironmentRef {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+		}
+		if a.ws.TelemetryStore == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 		}
 		for _, src := range job.Provenance.Sources {
 			if !a.callerHasSource(ctx, req.TenantRef, req.EnvironmentRef, src) {
-				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+			}
+			if a.ws.SourceAuthority != nil && a.ws.SourceAuthority.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "telemetry-source", src) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+			}
+			if fr, found, fErr := a.ws.TelemetryStore.GetSourceFreshness(ctx, req.TenantRef, req.EnvironmentRef, src); fErr != nil || (found && fr.Status == search.FreshnessUnauthorized) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+			}
+		}
+		for _, rr := range job.ResultRefs {
+			if !a.callerHasSource(ctx, req.TenantRef, req.EnvironmentRef, rr.Source) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+			}
+			if a.ws.SourceAuthority != nil && (a.ws.SourceAuthority.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "telemetry-source", rr.Source) ||
+				a.ws.SourceAuthority.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "telemetry-event", rr.Source+"@"+rr.Ref) ||
+				a.ws.SourceAuthority.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "telemetry-event", rr.Ref)) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+			}
+			if _, tErr := a.ws.TelemetryStore.GetEvent(ctx, req.TenantRef, req.EnvironmentRef, rr.Source, rr.Ref); tErr != nil {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 			}
 		}
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 
 	default:
-		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeInvestigateFallback()}, nil
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
 	}
 }
 
-// ProjectInvestigateContext enforces caller scope BEFORE projecting cross-product context
-// for an Investigate transition via contextenvelope.ProjectAuthorized.
+// ProjectInvestigateContext computes destination authorization, freshness, environment compatibility,
+// and return-route authorization strictly server-side via InvestigateReturnRouteAuthorizer & RouteRegistry (CTX-01 / CTX-02).
+// For transitions targeting a foreign product (e.g. Command), use ProjectInvestigateCrossProductContext
+// with the destination product's own DestinationContextAuthorizer.
 func (w *InvestigateWorkspace) ProjectInvestigateContext(ctx context.Context, caller InvestigateCallerScope, in contextenvelope.Input) contextenvelope.Result {
 	if w == nil {
-		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
 		return contextenvelope.ProjectAuthorized(ctx, in, nil)
 	}
 	authz := NewInvestigateReturnRouteAuthorizer(caller, w)
-	if !authz.inAuthorizedScope(in.DestinationTenantRef, in.EnvironmentRef) {
-		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
+	return contextenvelope.ProjectServerAuthorized(ctx, in, authz, authz, investigateRegistry)
+}
+
+// ProjectInvestigateCrossProductContext projects an Investigate context envelope to a foreign destination
+// product using an explicit destination-owned DestinationContextAuthorizer while enforcing live
+// Investigate return-route authorization against InvestigateRouteRegistry (CTX-01 / CTX-02).
+func (w *InvestigateWorkspace) ProjectInvestigateCrossProductContext(
+	ctx context.Context,
+	caller InvestigateCallerScope,
+	destAuth contextenvelope.DestinationContextAuthorizer,
+	in contextenvelope.Input,
+) contextenvelope.Result {
+	if w == nil {
+		return contextenvelope.ProjectServerAuthorized(ctx, in, nil, nil, nil)
 	}
-	return contextenvelope.ProjectAuthorized(ctx, in, authz)
+	authz := NewInvestigateReturnRouteAuthorizer(caller, w)
+	if !authz.inAuthorizedScope(ctx, in.SourceTenantRef, in.EnvironmentRef) {
+		return contextenvelope.ProjectServerAuthorized(ctx, in, nil, nil, nil)
+	}
+	return contextenvelope.ProjectServerAuthorized(ctx, in, destAuth, authz, investigateRegistry)
 }
 
 // EvaluateInvestigateReturn re-authorizes a projected Investigate Context Envelope on return.

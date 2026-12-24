@@ -6,6 +6,7 @@ package contextenvelope
 import (
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -60,16 +61,20 @@ type Input struct {
 
 // Result is the deterministic projected context envelope.
 type Result struct {
-	State                     State     `json:"state"`
-	TenantRef                 string    `json:"tenant_ref"`
-	EnvironmentRef            string    `json:"environment_ref"`
-	ReturnOrigin              string    `json:"return_origin"`
-	EnvironmentChoiceRequired bool      `json:"environment_choice_required"`
-	Cleared                   bool      `json:"cleared"`
-	ClearedReason             string    `json:"cleared_reason"`
-	ProtectedRefsVisible      bool      `json:"protected_refs_visible"`
-	TraceMinimalOnly          bool      `json:"trace_minimal_only"`
-	Error                     ErrorCode `json:"error"`
+	State                     State            `json:"state"`
+	TenantRef                 string           `json:"tenant_ref"`
+	EnvironmentRef            string           `json:"environment_ref"`
+	ReturnOrigin              string           `json:"return_origin"`
+	EnvironmentChoiceRequired bool             `json:"environment_choice_required"`
+	Cleared                   bool             `json:"cleared"`
+	ClearedReason             string           `json:"cleared_reason"`
+	ProtectedRefsVisible      bool             `json:"protected_refs_visible"`
+	TraceMinimalOnly          bool             `json:"trace_minimal_only"`
+	Error                     ErrorCode        `json:"error"`
+	ServerAuthorized          bool             `json:"server_authorized,omitempty"`
+	IssuedAt                  *time.Time       `json:"issued_at,omitempty"`
+	ExpiresAt                 *time.Time       `json:"expires_at,omitempty"`
+	ReturnSurfaceKind         RouteSurfaceKind `json:"return_surface_kind,omitempty"`
 }
 
 // Project applies PILOT-CONTEXT-ENVELOPE-V1 without performing authorization,
@@ -235,7 +240,14 @@ func validReturnOrigin(value string) bool {
 		return false
 	}
 	segments := strings.Split(value[1:], "/")
-	if len(segments) == 0 || !canonicalRouteRoots[segments[0]] {
+	if len(segments) == 0 {
+		return false
+	}
+	// /case-timeline is a real mounted same-origin HTTP route (query ?case_id=..., no path suffixes).
+	if segments[0] == "case-timeline" {
+		return len(segments) == 1
+	}
+	if !canonicalRouteRoots[segments[0]] {
 		return false
 	}
 	for _, seg := range segments {

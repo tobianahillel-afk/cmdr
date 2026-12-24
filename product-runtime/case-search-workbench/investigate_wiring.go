@@ -212,9 +212,23 @@ func (a *StoreSourceAuthority) WithSourceAuthorizer(auth hunt.SourceReadAuthoriz
 }
 
 func (a *StoreSourceAuthority) RevokeObject(tenantRef, envRef, kind, objectID string) {
+	if a == nil {
+		return
+	}
 	a.mu.Lock()
 	a.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: kind, id: objectID}] = true
 	a.mu.Unlock()
+}
+
+// IsObjectRevoked reports whether a scoped object has been explicitly revoked in this authority.
+func (a *StoreSourceAuthority) IsObjectRevoked(tenantRef, envRef, kind, objectID string) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.RLock()
+	rev := a.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: kind, id: objectID}]
+	a.mu.RUnlock()
+	return rev
 }
 
 func caseHasLinkedEvent(c casequeue.CaseRecord, source, eventRef string) bool {
@@ -684,14 +698,15 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 				state = hunt.ReferenceStale
 			} else {
 				for _, fr := range execRec.SourceFreshness {
+					if fr.Status == search.FreshnessUnauthorized {
+						return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+					}
 					if fr.Stale || !fr.Available ||
 						fr.Status == search.FreshnessStale ||
 						fr.Status == search.FreshnessUnknown ||
 						fr.Status == search.FreshnessUnavailable ||
-						fr.Status == search.FreshnessReadFailed ||
-						fr.Status == search.FreshnessUnauthorized {
+						fr.Status == search.FreshnessReadFailed {
 						state = hunt.ReferenceStale
-						break
 					}
 				}
 			}

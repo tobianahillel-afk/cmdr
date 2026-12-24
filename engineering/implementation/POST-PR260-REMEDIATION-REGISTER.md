@@ -70,7 +70,7 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 | `INV-S09` | P2 | `event-search/*` — async `execute/status/cancel/retry/results` & job lifecycle parity. | Lot 5 | `FIXED_AND_MERGED (PR #266 / f308e08a)` |
 | `INV-S10` | P2 | `event-search/*` — `QueryExecutionRecord` / `SearchJob` atomic binding. | Lot 5 | `FIXED_AND_MERGED (PR #266 / f308e08a)` |
 | `INV-S11` | P1 | `event-search/coordinator.go` — coordinator auth/fencing & fail-closed final `Get`. | Lot 5 | `FIXED_AND_MERGED (PR #266 / f308e08a)` |
-| `INV-S12` | P2 | `event-inspection/*`, `event-inspection-host/*`, `event-search-frontend/*` — wired Inspection actions & UI integration. | Lots 5 & 7 | `PARTIAL_LOT5_MERGED_PENDING_LOT7_UI (PR #266 / f308e08a)` |
+| `INV-S12` | P2 | `event-inspection/*`, `event-inspection-host/*`, `event-search-frontend/*` — wired Inspection actions & UI integration. | Lots 5 & 7 | `IN_PROGRESS (Lot 7 — backend PR #266 + frontend/UI Lot 7)` |
 
 ## 6. Investigate Hunt, Cases, Evidence, Findings & Timeline Findings (`INV-C01`..`INV-C10` — Lots 3 & 5)
 
@@ -91,26 +91,26 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
-| `CMD-01` | P1 | `work-queue/*` — live auth/ACL/governance/freshness checks on all individual mutations. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-02` | P1 | `work-queue/*` — consistent masking on mutation/dedup/SLA-filter responses. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-03` | P1 | `work-queue/*` — eliminate simulated Govern/Shared receipts; real durable handoffs or explicit `BLOCKED`/`UNAVAILABLE`. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-04` | P1 | `work-queue/*` — durable outbox/idempotency/reconciliation. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-05` | P1 | `work-queue/*` — persist Bulk Job before mutations + per-item results + strict preview/retry binding. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-06` | P2 | `work-queue/*` — owner-authenticated freshness & real refresh/contest requests. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-07` | P1 | `work-queue/*` — identity-verified assignees, mandatory revisions, stale proposal invalidation. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-08` | P2 | `work-queue/*` — versioned SLA policies, calendar/timezone/closure/overflow. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-09` | P1 | `work-queue/*` — authenticated escalation recipients, deadlines, transitions, honest delivery. | Lot 6 | `IN_PROGRESS (Lot 6)` |
-| `CMD-10` | P2 | `work-queue/*` — canonical Task/Incident/Result/SLA link verification & backlinks. | Lot 6 | `IN_PROGRESS (Lot 6)` |
+| `CMD-01` | P1 | `work-queue/*` — live auth/ACL/governance/freshness checks on all individual mutations. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-02` | P1 | `work-queue/*` — consistent masking on mutation/dedup/SLA-filter responses. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-03` | P1 | `work-queue/*` — eliminate simulated Govern/Shared receipts; real durable handoffs or explicit `BLOCKED`/`UNAVAILABLE`. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-04` | P1 | `work-queue/*` — durable outbox/idempotency/reconciliation. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-05` | P1 | `work-queue/*` — persist Bulk Job before mutations + per-item results + strict preview/retry binding. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-06` | P2 | `work-queue/*` — owner-authenticated freshness & real refresh/contest requests. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-07` | P1 | `work-queue/*` — identity-verified assignees, mandatory revisions, stale proposal invalidation. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-08` | P2 | `work-queue/*` — versioned SLA policies, calendar/timezone/closure/overflow. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-09` | P1 | `work-queue/*` — authenticated escalation recipients, deadlines, transitions, honest delivery. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
+| `CMD-10` | P2 | `work-queue/*` — canonical Task/Incident/Result/SLA link verification & backlinks. | Lot 6 | `FIXED_AND_MERGED (PR #267 / 7e6cb640)` |
 | `CMD-11` | P1 | `work-queue/command_store.go` — cross-instance file locking, CAS, fsync, reload invariants. | Lot 3 | `FIXED_AND_MERGED (PR #263 / 74d27b15)` |
-| `CMD-12` | P2 | `work-queue/*`, `command-investigate-host/*` — real HTTP wiring & filter/pagination/selection/focus restore without GET mutations. | Lot 7 | `OPEN` |
+| `CMD-12` | P2 | `work-queue/*`, `command-investigate-host/*` — real HTTP wiring & filter/pagination/selection/focus restore without GET mutations. | Lot 7 | `IN_PROGRESS (Lot 7)` |
 
 ## 8. Context Envelope & Cross-Product Integration Findings (`CTX-01`..`CTX-05` — Lots 2 & 7)
 
 | ID | Priority | Scope | Lot | Status |
 |---|---|---|---|---|
-| `CTX-01` | P1 | `context-envelope/*`, hosts — server-side owner-derived destination & return authorization even when `ReturnOrigin == ""`. | Lot 7 | `OPEN` |
-| `CTX-02` | P1 | `context-envelope/*`, hosts — route registry bound to real mounted routes/handlers. | Lot 7 | `OPEN` |
-| `CTX-03` | P1 | `event-inspection-host/*`, `case-search-workbench/*` — `TelemetryRead` + live source revocation + per-object URL ref auth on returns. | Lot 7 | `OPEN` |
+| `CTX-01` | P1 | `context-envelope/*`, hosts — server-side owner-derived destination & return authorization even when `ReturnOrigin == ""`. | Lot 7 | `IN_PROGRESS (Lot 7)` |
+| `CTX-02` | P1 | `context-envelope/*`, hosts — route registry bound to real mounted routes/handlers. | Lot 7 | `IN_PROGRESS (Lot 7)` |
+| `CTX-03` | P1 | `event-inspection-host/*`, `case-search-workbench/*` — `TelemetryRead` + live source revocation + per-object URL ref auth on returns. | Lot 7 | `IN_PROGRESS (Lot 7)` |
 | `CTX-04` | P1 | `platform-settings/types.go`, `studio-catalog/{auth,context_bridge}.go` — fail-closed explicitly empty `AuthorizedTenants`/`AuthorizedEnvironments`. | Lot 2 | `FIXED_AND_MERGED (PR #262 / e72b7a65)` |
 | `CTX-05` | P1 | `command-investigate-host/*`, `event-inspection-host/*` — unambiguous session credentials, token immutability, revocation durability. | Lot 2 | `FIXED_AND_MERGED (PR #262 / e72b7a65)` |
 
@@ -131,5 +131,5 @@ This register tracks all **64 independent audit finding families**, **2 newly di
 | `R-11` | Canonical Case–Incident bidirectional link validation | Lot 5 | `FIXED_AND_MERGED (PR #266 / f308e08a)` |
 | `R-12` | Exact Saved View version pinning & re-evaluation | Lot 5 | `FIXED_AND_MERGED (PR #266 / f308e08a)` |
 | `R-13` | Execution-authority-bound `OutputDigest` & `ProducedRefs` | Lot 4 | `FIXED_AND_MERGED (PR #264 / 4c267afa; anchor PR #265 / b50dd3a0)` |
-| `R-14` | Honest scoped UX/accessibility claims (no blanket WCAG 2.2 AA claim) | Lot 7 | `OPEN` |
-| `R-15` | Route registry bound to real mounted HTTP handlers | Lot 7 | `OPEN` |
+| `R-14` | Honest scoped UX/accessibility claims (no blanket WCAG 2.2 AA claim) & real owning services integrated | Lot 7 | `IN_PROGRESS (Lot 7)` |
+| `R-15` | Route registry bound to real mounted HTTP handlers vs domain contracts | Lot 7 | `IN_PROGRESS (Lot 7)` |

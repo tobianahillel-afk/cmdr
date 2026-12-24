@@ -31,11 +31,17 @@ var timelineHTMLTemplate = template.Must(template.New("case-timeline-html").Func
 <h1>Chronologie du Case</h1>
 <p>Case : {{.CaseID}}</p>
 <p role="status" aria-live="polite">État autorisé : {{.Result.Status}}. Les sources peuvent être partielles ou manquantes. Les périodes à horloge incertaine ne prouvent aucun ordre causal.</p>
+{{if .UIStateBannerHTML}}{{.UIStateBannerHTML}}{{end}}
 <p>Éléments autorisés après filtres : {{.Result.Page.TotalVisible}}. Affichage : {{.Result.Page.Limit}} lignes maximum. La chronologie est réévaluée avec les permissions serveur à chaque requête ; la pagination n'est pas un instantané transactionnel.</p>
 <form method="get" action="/case-timeline" aria-label="Filtrer les entrées autorisées">
 <input type="hidden" name="case_id" value="{{.CaseID}}">
 {{if .OriginIncident}}<input type="hidden" name="origin_incident" value="{{.OriginIncident}}">{{end}}
 {{if .DetailReturn}}<input type="hidden" name="origin_view" value="detail">{{end}}
+{{if .ReturnFilters.View}}<input type="hidden" name="return_view" value="{{.ReturnFilters.View}}">{{end}}
+{{if .ReturnFilters.Status}}<input type="hidden" name="return_status" value="{{.ReturnFilters.Status}}">{{end}}
+{{if .ReturnFilters.Owner}}<input type="hidden" name="return_owner" value="{{.ReturnFilters.Owner}}">{{end}}
+{{if .ReturnFilters.Group}}<input type="hidden" name="return_group" value="{{.ReturnFilters.Group}}">{{end}}
+{{if .ReturnFilters.Sort}}<input type="hidden" name="return_sort" value="{{.ReturnFilters.Sort}}">{{end}}
 <label for="timeline-kind">Type</label>
 <select id="timeline-kind" name="kind">
 <option value="">Tous les types</option>
@@ -101,7 +107,9 @@ type timelineHTMLView struct {
 	IncidentReturnURL string
 	OriginIncident    string
 	DetailReturn      bool
+	ReturnFilters     workQueueReturnFilters
 	SourceLinks       bool
+	UIStateBannerHTML template.HTML
 	Result            timelinePagedHTTPResult
 	HasPrevious       bool
 	HasNext           bool
@@ -180,10 +188,39 @@ func renderTimelineHTMLWithScope(w io.Writer, values url.Values, scope Scope, ca
 	if incident := values.Get("origin_incident"); validIncidentReturnID(incident) {
 		view.OriginIncident = incident
 		view.DetailReturn = values.Get("origin_view") == "detail"
-		view.IncidentReturnURL = commandIncidentReturnURL(incident, view.DetailReturn)
+		filterCopy := make(url.Values, len(values))
+		for k, v := range values {
+			filterCopy[k] = append([]string(nil), v...)
+		}
+		if rf, ok := extractWorkQueueReturnFilters(filterCopy, true); ok {
+			view.ReturnFilters = rf
+		}
+		view.IncidentReturnURL = commandIncidentReturnURLWithFilters(incident, view.DetailReturn, view.ReturnFilters)
 		resetValues.Set("origin_incident", incident)
 		if view.DetailReturn {
 			resetValues.Set("origin_view", "detail")
+		}
+		view.ReturnFilters.applyToQuery(resetValues)
+	}
+	// Render canonical §73 UI state banner directly in the live Case Timeline HTML page.
+	bannerState := ""
+	bannerDetail := ""
+	switch page.Status {
+	case "partial":
+		bannerState = "partial"
+		bannerDetail = "Certaines sources de chronologie sont partielles ou indisponibles ; les horaires incertains ne prouvent aucun ordre causal."
+	case "empty":
+		bannerState = "empty"
+		bannerDetail = "Aucune entrée autorisée ne correspond aux filtres sélectionnés."
+	default:
+		if len(page.Entries) == 0 {
+			bannerState = "empty"
+			bannerDetail = "Aucune entrée autorisée visible sur cette page."
+		}
+	}
+	if bannerState != "" {
+		if renderedBanner, bErr := RenderTimelineUIStateBanner(bannerState, bannerDetail); bErr == nil {
+			view.UIStateBannerHTML = template.HTML(renderedBanner) //nolint:gosec // output of html/template escaping
 		}
 	}
 	view.ResetURL = timelineHTMLPageURL(resetValues, page.Page.Limit, 0)
@@ -206,7 +243,9 @@ func renderTimelineHTMLWithScope(w io.Writer, values url.Values, scope Scope, ca
 var timelineUIStateBannerTemplate = template.Must(template.New("timeline-ui-state").Parse(
 	`<section role="{{.Role}}" aria-live="{{.Live}}"{{if .Busy}} aria-busy="true"{{end}} data-ui-state="{{.State}}"><h2>{{.Label}}</h2>{{if .Detail}}<p>{{.Detail}}</p>{{end}}</section>`))
 
-// RenderTimelineUIStateBanner renders a WCAG 2.2 AA escaped banner for all 7 mandatory CMDR UI states (§50).
+// RenderTimelineUIStateBanner renders an escaped semantic HTML banner (ARIA status/alert
+// live regions and aria-busy) for the 7 canonical CMDR UI states plus coexisting partial+stale (§73).
+// Scoped to first-party server-rendered HTML markup; does not claim external WCAG 2.2 AA certification.
 func RenderTimelineUIStateBanner(state, detail string) (string, error) {
 	type banner struct {
 		State, Role, Live, Label, Detail string
@@ -222,6 +261,8 @@ func RenderTimelineUIStateBanner(state, detail string) (string, error) {
 		b = banner{State: state, Role: "status", Live: "polite", Label: "Chronologie partielle", Detail: detail}
 	case "stale":
 		b = banner{State: state, Role: "status", Live: "polite", Label: "Chronologie périmée (stale)", Detail: detail}
+	case "partial+stale", "partial-stale":
+		b = banner{State: "partial-stale", Role: "status", Live: "polite", Label: "Chronologie partielle et périmée (stale)", Detail: detail}
 	case "error":
 		b = banner{State: state, Role: "alert", Live: "assertive", Label: "Erreur de lecture", Detail: detail}
 	case "offline":

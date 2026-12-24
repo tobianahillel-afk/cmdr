@@ -222,7 +222,8 @@ func TestCommandInvestigateContextPreservationAndReturnScrubbing(t *testing.T) {
 		t.Fatalf("env change must scrub, got %+v", evalEnv)
 	}
 
-	// 2. L2 #8 Regression: BuildWorkQueueReturnURL emits strictly valid /command/work-queue URLs that round-trip HTTP 200!
+	// 2. L2 #8 & P1-5 Regression: legacy BuildWorkQueueReturnURL strips unverified `selected` tokens,
+	// while BuildAuthorizedWorkQueueReturnURL re-verifies live CommandOwner access and round-trips HTTP 200!
 	envWQ := ws.ProjectCommandContext(ctx, "op-1", "tenant-a", "prod", contextenvelope.Input{
 		SourceProduct: "Command", DestinationProduct: "Investigate",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
@@ -232,10 +233,14 @@ func TestCommandInvestigateContextPreservationAndReturnScrubbing(t *testing.T) {
 		ReturnOrigin: "/command/work-queue",
 	})
 	evalWQ := ws.EvaluateCommandReturn(ctx, "op-1", "tenant-a", "prod", []string{"tenant-a"}, []string{"prod"}, envWQ)
-	retTaskURL := BuildWorkQueueReturnURL(evalWQ, "tasks", string(tsk.State), "op-1", "newest", "Task:"+tsk.TaskID)
-	for _, want := range []string{"/command/work-queue?", "view=tasks", "status=" + string(tsk.State), "owner=op-1", "sort=newest", "selected=Task%3A" + tsk.TaskID} {
+	presOnlyURL := BuildWorkQueueReturnURL(evalWQ, "tasks", string(tsk.State), "op-1", "newest", "Task:"+tsk.TaskID)
+	if strings.Contains(presOnlyURL, "selected=") {
+		t.Fatalf("P1-5: legacy BuildWorkQueueReturnURL must NEVER inject unverified selected token, got %q", presOnlyURL)
+	}
+	retTaskURL := ws.BuildAuthorizedWorkQueueReturnURL(ctx, "op-1", "tenant-a", "prod", evalWQ, "tasks", string(tsk.State), "op-1", "", "newest", "", "Task:"+tsk.TaskID)
+	for _, want := range []string{"/command/work-queue?", "view=tasks", "status=" + string(tsk.State), "owner=op-1", "sort=newest", "selected=Task%3A" + tsk.TaskID, "restore=1", "#selected-context"} {
 		if !strings.Contains(retTaskURL, want) {
-			t.Fatalf("expected preserved work-queue return URL with %q, got %q", want, retTaskURL)
+			t.Fatalf("expected preserved authorized work-queue return URL with %q, got %q", want, retTaskURL)
 		}
 	}
 	// Invalid view/sort/unprefixed selected are stripped cleanly!
@@ -248,7 +253,7 @@ func TestCommandInvestigateContextPreservationAndReturnScrubbing(t *testing.T) {
 	tok := "wq-roundtrip-" + "opaque-tok-1"
 	_ = sessRes.RegisterSession(tok, queue.SessionScope{Principal: "op-1", Tenant: "tenant-a", Environment: "prod"}, now.Add(time.Hour))
 	wqHandler := queue.NewHTTPHandler(sessRes, ws.CommandOwner)
-	rtReq := httptest.NewRequest(http.MethodGet, retTaskURL, nil)
+	rtReq := httptest.NewRequest(http.MethodGet, strings.Split(retTaskURL, "#")[0], nil)
 	rtReq.Header.Set("Authorization", "Bearer "+tok)
 	rtReq.Header.Set("Accept", "text/html")
 	rtRec := httptest.NewRecorder()

@@ -341,17 +341,94 @@ function normalizeInstant(label, value) {
   return new Date(milliseconds).toISOString();
 }
 
+// Exact canonical CMDR route registry alignment (CTX-02 / R-15):
+// distinguishes registered mounted HTTP routes & domain surface contracts from ghost/unregistered routes.
+const REGISTERED_EXACT_RETURN_ROUTES = new Set([
+  "/command/work-queue",
+  "/command/incident-detail",
+  "/command/incidents",
+  "/command/tasks",
+  "/case-timeline",
+  "/investigate/event-search",
+  "/investigate/event-search/execute",
+  "/investigate/event-search/status",
+  "/investigate/event-search/cancel",
+  "/investigate/event-search/retry",
+  "/investigate/event-search/results",
+  "/investigate/event-inspection",
+  "/investigate/event-inspection/pivot",
+  "/investigate/event-inspection/field-copy",
+  "/investigate/event-inspection/case-link",
+  "/investigate/event-inspection/artifact-proposal",
+  "/investigate/event-inspection/evidence-candidate",
+  "/investigate/cases",
+  "/investigate/hunts",
+  "/investigate/saved-queries",
+  "/investigate/jobs",
+  "/studio",
+  "/studio/library",
+  "/studio/tools",
+  "/studio/tool-calls",
+  "/studio/builder",
+  "/studio/control-room",
+  "/settings",
+  "/settings/general",
+  "/settings/context",
+  "/settings/tenants",
+  "/settings/environments",
+  "/settings/secrets",
+  "/settings/dependencies",
+]);
+
+const REGISTERED_OBJECT_ROUTE_PREFIXES = new Map([
+  ["/command/incidents/", 1],
+  ["/command/tasks/", 1],
+  ["/investigate/cases/", 1],
+  ["/investigate/case/", 1],
+  ["/investigate/hunts/", 1],
+  ["/investigate/saved-queries/", 1],
+  ["/investigate/jobs/", 1],
+  ["/studio/library/", 2],
+  ["/studio/tools/", 1],
+  ["/studio/tool-calls/", 1],
+  ["/settings/secrets/", 1],
+  ["/settings/dependencies/", 1],
+]);
+
+export function isRegisteredCMDRReturnPathname(pathname) {
+  if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.includes("..")) {
+    return false;
+  }
+  if (REGISTERED_EXACT_RETURN_ROUTES.has(pathname)) {
+    return true;
+  }
+  for (const [prefix, maxSegments] of REGISTERED_OBJECT_ROUTE_PREFIXES.entries()) {
+    if (pathname.startsWith(prefix)) {
+      const rest = pathname.slice(prefix.length);
+      if (rest.length === 0 || rest.endsWith("/")) {
+        return false;
+      }
+      const segments = rest.split("/");
+      if (segments.length <= maxSegments && segments.every((s) => s.length > 0 && !s.includes("%"))) {
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
 function normalizeReturnPath(value) {
   if (value === undefined || value === null || value === "") {
     return undefined;
   }
   const path = requiredText("return path", value);
-  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) {
-    throw invalid("unsafe-return-path", "return path must stay inside the CMDR origin");
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("..")) {
+    throw invalid("unsafe-return-path", "return path must stay inside registered CMDR surface routes");
   }
   const resolved = new URL(path, "https://cmdr.invalid");
-  if (resolved.origin !== "https://cmdr.invalid") {
-    throw invalid("unsafe-return-path", "return path must stay inside the CMDR origin");
+  if (resolved.origin !== "https://cmdr.invalid" || !isRegisteredCMDRReturnPathname(resolved.pathname)) {
+    throw invalid("unsafe-return-path", "return path must match a registered CMDR route contract");
   }
   return `${resolved.pathname}${resolved.search}${resolved.hash}`;
 }

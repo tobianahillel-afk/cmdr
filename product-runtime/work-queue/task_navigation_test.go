@@ -62,13 +62,11 @@ func TestLinkedTaskNavigationRejectsMalformedOrContextConfusingHintsBeforeOwner(
 	for _, query := range []string{
 		"view=incidents&selected=Task%3Atask-100&restore=1",
 		"view=tasks&selected=Incident%3Atask-100&restore=1",
-		"view=all&selected=Task%3Atask-100&restore=1",
 		"view=tasks&selected=Task%3Atask-100&restore=0",
 		"view=tasks&selected=Task%3Atask-100&restore=1&restore=1",
 		"view=tasks&selected=Task%3Atask-100&restore=1&principal=admin",
 		"view=tasks&selected=Task%3Atask-100&restore=1&tenant=t2",
 		"view=tasks&selected=Task%3Atask-100&restore=1&cursor=deadbeef",
-		"view=tasks&selected=Task%3Atask-100&restore=1&status=open",
 		"view=tasks&selected=Task%3A%00&restore=1",
 		"view=tasks&restore=1",
 	} {

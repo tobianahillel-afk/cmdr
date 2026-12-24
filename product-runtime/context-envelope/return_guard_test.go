@@ -8,10 +8,46 @@ import (
 )
 
 type stubReturnAuthorizer struct {
-	fn func(ctx context.Context, req ReturnRouteAuthRequest) (ReturnRouteAuthDecision, error)
+	fn     func(ctx context.Context, req ReturnRouteAuthRequest) (ReturnRouteAuthDecision, error)
+	destFn func(ctx context.Context, req DestinationContextAuthRequest) (DestinationContextAuthDecision, error)
+	reg    *RouteRegistry
 }
 
 func (s *stubReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, req ReturnRouteAuthRequest) (ReturnRouteAuthDecision, error) {
+	return s.fn(ctx, req)
+}
+
+func (s *stubReturnAuthorizer) AuthorizeDestinationContext(ctx context.Context, req DestinationContextAuthRequest) (DestinationContextAuthDecision, error) {
+	if s.destFn != nil {
+		return s.destFn(ctx, req)
+	}
+	return DestinationContextAuthDecision{
+		Allowed:                        true,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: true,
+		EnvironmentCompatible:          true,
+	}, nil
+}
+
+func (s *stubReturnAuthorizer) RouteRegistry() *RouteRegistry {
+	if s.reg != nil {
+		return s.reg
+	}
+	reg, err := NewRouteRegistry(
+		RouteEntry{Path: "/investigate/cases", OwnerModule: "case-queue", Product: "investigate", SurfaceKind: SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{"perm.investigate.case.read"}},
+		RouteEntry{Path: "/settings/tenants", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: SurfaceDomainContract, RequiredPermissions: []string{"perm.platform-settings.tenant.read"}},
+	)
+	if err != nil {
+		panic(err)
+	}
+	return reg
+}
+
+type legacyReturnOnlyAuthorizer struct {
+	fn func(ctx context.Context, req ReturnRouteAuthRequest) (ReturnRouteAuthDecision, error)
+}
+
+func (s *legacyReturnOnlyAuthorizer) AuthorizeReturnRoute(ctx context.Context, req ReturnRouteAuthRequest) (ReturnRouteAuthDecision, error) {
 	return s.fn(ctx, req)
 }
 
@@ -145,6 +181,17 @@ func TestAUDIT_L_ReturnContextHardening(t *testing.T) {
 	}}
 	if res := ProjectAuthorized(ctx, base, errAuth); res.ReturnOrigin != "" {
 		t.Fatalf("authorizer error must scrub return route, got %#v", res)
+	}
+	// P1-3 Regression: legacy ReturnRouteAuthorizer without DestinationContextAuthorizer MUST fail closed in ProjectAuthorized!
+	legacyOnly := &legacyReturnOnlyAuthorizer{fn: func(context.Context, ReturnRouteAuthRequest) (ReturnRouteAuthDecision, error) {
+		return ReturnRouteAuthDecision{Allowed: true}, nil
+	}}
+	if res := ProjectAuthorized(ctx, base, legacyOnly); res.State != StatePermissionDenied || res.ServerAuthorized || res.ProtectedRefsVisible || res.ReturnOrigin != "" {
+		t.Fatalf("P1-3: legacy non-DestinationContextAuthorizer must fail closed, got %#v", res)
+	}
+	// P1-3 Regression: ProjectServerAuthorized with nil RouteRegistry MUST fail closed!
+	if res := ProjectServerAuthorized(ctx, base, allowAuth, allowAuth, nil); res.State != StatePermissionDenied || res.ServerAuthorized || res.ProtectedRefsVisible {
+		t.Fatalf("P1-3: ProjectServerAuthorized with nil RouteRegistry must fail closed, got %#v", res)
 	}
 
 	// 4. EvaluateReturn re-checks tenant/environment drift & live revocation on return navigation.

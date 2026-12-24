@@ -153,32 +153,44 @@ func TestWorkQueueUIStateBannersAndIncidentDetailReturnHref(t *testing.T) {
 		t.Fatal("unknown UI state must fail closed")
 	}
 
-	// L2 #8 Regression: generated URLs MUST round-trip with HTTP 200 on workqueue.NewHTTPHandler!
+	// L2 #8 / CMD-12 Regression: generated URLs MUST preserve filters + restore=1 + #selected-context
+	// and round-trip with HTTP 200 on workqueue.NewHTTPHandler!
 	h := NewHTTPHandler(trustedHost(), fixture())
 	restoreHref := BuildIncidentDetailReturnHref("inc-a", "incidents", "", "", "", "")
-	if !strings.Contains(restoreHref, "restore=1") || !strings.Contains(restoreHref, "selected=Incident%3Ainc-a") || !strings.Contains(restoreHref, "view=incidents") {
-		t.Fatalf("expected 3-param restore href, got %s", restoreHref)
+	if !strings.Contains(restoreHref, "restore=1") || !strings.Contains(restoreHref, "selected=Incident%3Ainc-a") ||
+		!strings.Contains(restoreHref, "view=incidents") || !strings.HasSuffix(restoreHref, "#selected-context") {
+		t.Fatalf("expected canonical restore href with focus anchor, got %s", restoreHref)
 	}
 	filteredHref := BuildIncidentDetailReturnHref("inc-a", "all", "active", "analyst", "status", "oldest")
-	for _, want := range []string{"/command/work-queue?", "selected=Incident%3Ainc-a", "view=all", "status=active", "owner=analyst", "group=status", "sort=oldest"} {
+	for _, want := range []string{"/command/work-queue?", "restore=1", "selected=Incident%3Ainc-a", "view=all", "status=active", "owner=analyst", "group=status", "sort=oldest", "#selected-context"} {
 		if !strings.Contains(filteredHref, want) {
 			t.Fatalf("BuildIncidentDetailReturnHref missing %q: %s", want, filteredHref)
 		}
-	}
-	if strings.Contains(filteredHref, "restore=") {
-		t.Fatalf("filtered return href must omit restore=1 to satisfy /command/work-queue grammar: %s", filteredHref)
 	}
 	defaultHref := BuildIncidentDetailReturnHref("", "invalid-view", "", "", "invalid", "invalid")
 	if !strings.Contains(defaultHref, "view=incidents") || strings.Contains(defaultHref, "restore=") || strings.Contains(defaultHref, "group=") || strings.Contains(defaultHref, "sort=") {
 		t.Fatalf("unexpected fallback return href: %s", defaultHref)
 	}
 	for _, target := range []string{restoreHref, filteredHref, defaultHref} {
-		req := httptest.NewRequest(http.MethodGet, target, nil)
+		// Strip fragment as browsers do on HTTP wire requests.
+		wireTarget, _, _ := strings.Cut(target, "#")
+		req := httptest.NewRequest(http.MethodGet, wireTarget, nil)
 		req.Header.Set("Accept", "text/html")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("L2 #8: generated return URL %q was rejected with HTTP %d: %s", target, rec.Code, rec.Body.String())
+			t.Fatalf("L2 #8 / CMD-12: generated return URL %q was rejected with HTTP %d: %s", target, rec.Code, rec.Body.String())
 		}
+		if strings.Contains(target, "selected=Incident%3Ainc-a") {
+			body := rec.Body.String()
+			if !strings.Contains(body, `aria-selected="true"`) || !strings.Contains(body, `id="selected-context" tabindex="-1"`) {
+				t.Fatalf("CMD-12: restored Work Queue missing selected row ARIA or focus anchor: %s", body)
+			}
+		}
+	}
+	// Verify partial+stale banner support (§73).
+	psHTML, err := RenderWorkQueueUIStateBanner("partial+stale", "stale partial detail")
+	if err != nil || !strings.Contains(psHTML, `data-ui-state="partial-stale"`) || !strings.Contains(psHTML, `role="status"`) {
+		t.Fatalf("expected coexisting partial+stale banner, got %q err=%v", psHTML, err)
 	}
 }

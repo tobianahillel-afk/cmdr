@@ -473,7 +473,7 @@ func validScopeRef(v string) bool {
 	if len(v) == 0 || len(v) > 128 || strings.TrimSpace(v) != v || !utf8.ValidString(v) {
 		return false
 	}
-	if strings.EqualFold(v, "all") {
+	if strings.EqualFold(v, "all") || strings.Contains(v, "..") {
 		return false
 	}
 	for _, r := range v {
@@ -595,6 +595,132 @@ func (a *CommandInvestigateReturnAuthorizer) safeCommandFallback(ctx context.Con
 	return ""
 }
 
+// CommandInvestigateMountedRoutes returns the exact HTTP routes genuinely mounted by
+// command-investigate-host/host.go (NewHandler) — never claiming unmounted paths (CMD-12 / CTX-02 / R-15).
+func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
+	return []contextenvelope.RouteEntry{
+		{
+			Path:                "/command/work-queue",
+			OwnerModule:         "command-investigate-host",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"view", "status", "owner", "group", "sort", "selected", "cursor", "restore"},
+			RequiredPermissions: []string{queue.PermCommandRead, queue.PermIncidentRead},
+		},
+		{
+			Path:                "/command/incident-detail",
+			OwnerModule:         "command-investigate-host",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"incident", "return_view", "return_status", "return_owner", "return_group", "return_sort"},
+			RequiredPermissions: []string{queue.PermIncidentRead},
+		},
+		{
+			Path:                "/case-timeline",
+			OwnerModule:         "command-investigate-host",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "origin_incident", "origin_view", "return_view", "return_status", "return_owner", "return_group", "return_sort"},
+			RequiredPermissions: []string{queue.PermInvestigateCaseRead},
+		},
+	}
+}
+
+// CommandInvestigateRouteRegistry returns the canonical RouteRegistry for Command & Investigate
+// host navigation, separating mounted HTTP routes from logical domain surface contracts (CTX-02 / R-15).
+func CommandInvestigateRouteRegistry() *contextenvelope.RouteRegistry {
+	entries := append(CommandInvestigateMountedRoutes(),
+		contextenvelope.RouteEntry{
+			Path:                "/command/incidents",
+			OwnerModule:         "work-queue",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{queue.PermIncidentRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/command/tasks",
+			OwnerModule:         "work-queue",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{queue.PermCommandRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/cases",
+			OwnerModule:         "case-queue",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{queue.PermInvestigateCaseRead},
+		},
+	)
+	reg, err := contextenvelope.NewRouteRegistry(entries...)
+	if err != nil {
+		panic("invalid CommandInvestigateRouteRegistry: " + err.Error())
+	}
+	return reg
+}
+
+var commandInvestigateRegistry = CommandInvestigateRouteRegistry()
+
+// RouteRegistry implements contextenvelope.RouteRegistryProvider (CTX-02 / R-15).
+func (a *CommandInvestigateReturnAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
+	return commandInvestigateRegistry
+}
+
+// AuthorizeDestinationContext computes destination authorization, freshness, and environment
+// compatibility strictly server-side from live WorkspaceCommandAuthorizer (even when ReturnOrigin == "", CTX-01).
+func (a *CommandInvestigateReturnAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	if a == nil || ctx == nil || ctx.Err() != nil || a.auth == nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !validScopeRef(a.principal) || !validScopeRef(req.DestinationTenantRef) || req.DestinationTenantRef != a.tenant {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	checkEnv := req.EnvironmentRef
+	if checkEnv == "" {
+		checkEnv = a.env
+	}
+	if !validScopeRef(checkEnv) {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if scopeOK, err := a.auth.AuthorizeScope(ctx, a.principal, req.DestinationTenantRef, checkEnv); err != nil || !scopeOK {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	destProd := strings.ToLower(strings.TrimSpace(req.DestinationProduct))
+	var allowed bool
+	switch destProd {
+	case "", "command":
+		allowed = a.canReadWorkQueue(ctx, req.DestinationTenantRef, checkEnv)
+	case "investigate":
+		ok, err := a.auth.HasPermission(ctx, a.principal, req.DestinationTenantRef, checkEnv, queue.PermInvestigateCaseRead)
+		allowed = err == nil && ok
+	default:
+		allowed = false
+	}
+	if !allowed {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	envCompat := req.EnvironmentRef != "" && req.EnvironmentRef == a.env && req.EnvironmentTenantRef == req.DestinationTenantRef
+	now := time.Now().UTC()
+	exp := now.Add(15 * time.Minute)
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        true,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: true,
+		EnvironmentCompatible:          envCompat,
+		IssuedAt:                       &now,
+		ExpiresAt:                      &exp,
+	}, nil
+}
+
 // AuthorizeReturnRoute re-authorizes Command and Investigate return routes and embedded
 // Incident, Task, or Case identifiers without transferring permissions between products.
 func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
@@ -607,16 +733,34 @@ func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Co
 	if a.tenant != req.TenantRef || a.env != req.EnvironmentRef {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
+	if scopeOK, err := a.auth.AuthorizeScope(ctx, a.principal, req.TenantRef, req.EnvironmentRef); err != nil || !scopeOK {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
 
 	switch req.ProductRoot {
+	case "case-timeline":
+		hasCaseRead, err := a.auth.HasPermission(ctx, a.principal, req.TenantRef, req.EnvironmentRef, queue.PermInvestigateCaseRead)
+		if err != nil || !hasCaseRead || len(req.EmbeddedObjectRefs) != 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
 	case "command":
 		switch req.Collection {
-		case "", "work-queue":
+		case "work-queue":
 			if len(req.EmbeddedObjectRefs) == 0 && a.canReadWorkQueue(ctx, req.TenantRef, req.EnvironmentRef) {
 				return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 			}
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeCommandFallback(ctx, req.TenantRef, req.EnvironmentRef)}, nil
-		case "incidents", "incident-detail":
+		case "incident-detail":
+			if len(req.EmbeddedObjectRefs) == 0 {
+				ok, err := a.auth.HasPermission(ctx, a.principal, req.TenantRef, req.EnvironmentRef, queue.PermIncidentRead)
+				if err == nil && ok {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			}
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeCommandFallback(ctx, req.TenantRef, req.EnvironmentRef)}, nil
+		case "incidents":
 			if len(req.EmbeddedObjectRefs) == 0 {
 				ok, err := a.auth.HasPermission(ctx, a.principal, req.TenantRef, req.EnvironmentRef, queue.PermIncidentRead)
 				if err == nil && ok {
@@ -664,7 +808,7 @@ func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Co
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 		}
 		switch req.Collection {
-		case "cases", "case-timeline":
+		case "cases":
 			if len(req.EmbeddedObjectRefs) == 0 {
 				return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 			}
@@ -689,8 +833,8 @@ func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Co
 	}
 }
 
-// ProjectCommandContext validates live caller identity & tenant/environment scope BEFORE
-// invoking contextenvelope.ProjectAuthorized, failing closed on any scope mismatch.
+// ProjectCommandContext computes destination authorization, freshness, environment compatibility,
+// and return-route authorization strictly server-side via WorkspaceCommandAuthorizer & RouteRegistry (CTX-01 / CTX-02).
 func (w *CommandInvestigateWorkspace) ProjectCommandContext(
 	ctx context.Context,
 	principal, tenant, env string,
@@ -699,22 +843,20 @@ func (w *CommandInvestigateWorkspace) ProjectCommandContext(
 	if w == nil {
 		return contextenvelope.ProjectAuthorized(ctx, in, nil)
 	}
-	if !validScopeRef(principal) || !validScopeRef(tenant) || !validScopeRef(env) ||
-		in.DestinationTenantRef != tenant || (in.EnvironmentRef != "" && in.EnvironmentRef != env) {
-		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
-	}
 	authz := NewCommandInvestigateReturnAuthorizer(principal, tenant, env, w.Auth, w.CommandStore, w.CommandOwner, w.CaseBridge)
-	return contextenvelope.ProjectAuthorized(ctx, in, authz)
+	return contextenvelope.ProjectServerAuthorized(ctx, in, authz, authz, commandInvestigateRegistry)
 }
 
-// EvaluateCommandReturn re-authorizes a projected Context Envelope on return navigation.
+// EvaluateCommandReturn re-authorizes a projected Context Envelope on return navigation,
+// preserving deterministic tenant/environment drift reasons while enforcing live
+// WorkspaceCommandAuthorizer scope & route permissions fail-closed (CTX-01..03).
 func (w *CommandInvestigateWorkspace) EvaluateCommandReturn(
 	ctx context.Context,
 	principal, tenant, env string,
 	authorizedTenants, authorizedEnvs []string,
 	envelope contextenvelope.Result,
 ) contextenvelope.ReturnEvaluation {
-	if w == nil {
+	if w == nil || w.Auth == nil {
 		return contextenvelope.EvaluateReturn(ctx, envelope, contextenvelope.ReturnScope{}, nil)
 	}
 	authz := NewCommandInvestigateReturnAuthorizer(principal, tenant, env, w.Auth, w.CommandStore, w.CommandOwner, w.CaseBridge)
@@ -744,10 +886,25 @@ func isValidWorkQueueSelection(sel string) bool {
 	return validScopeRef(id) && !strings.Contains(id, ":")
 }
 
-// BuildWorkQueueReturnURL composes a safe /command/work-queue return URL guaranteed to satisfy
-// workqueue.NewHTTPHandler's strict query grammar, preserving validated view/status/owner/sort/selected
-// presentation parameters ONLY when the context-envelope return evaluation succeeded without scrubbing.
-func BuildWorkQueueReturnURL(eval contextenvelope.ReturnEvaluation, view, status, owner, sortBy, selected string) string {
+func isValidQueueCursor(cursor string) bool {
+	if cursor == "" || len(cursor) > 256 {
+		return false
+	}
+	for i := 0; i < len(cursor); i++ {
+		c := cursor[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// BuildWorkQueueReturnURL composes a safe, presentation-only /command/work-queue return URL
+// guaranteed to satisfy workqueue.NewHTTPHandler's strict query grammar, preserving ONLY validated
+// view/status/owner/sort presentation parameters when the context-envelope return evaluation succeeded
+// without scrubbing. Object-bearing `selected` tokens are NEVER injected here without live authorization;
+// callers preserving object selection MUST use CommandInvestigateWorkspace.BuildAuthorizedWorkQueueReturnURL (CTX-03).
+func BuildWorkQueueReturnURL(eval contextenvelope.ReturnEvaluation, view, status, owner, sortBy, _ string) string {
 	if !eval.Allowed || eval.Scrubbed {
 		return eval.ReturnOrigin
 	}
@@ -767,11 +924,85 @@ func BuildWorkQueueReturnURL(eval contextenvelope.ReturnEvaluation, view, status
 	if sortBy == "newest" || sortBy == "oldest" {
 		q.Set("sort", sortBy)
 	}
-	if isValidWorkQueueSelection(selected) {
-		q.Set("selected", selected)
-	}
 	if len(q) == 0 {
 		return eval.ReturnOrigin
 	}
 	return eval.ReturnOrigin + "?" + q.Encode()
+}
+
+// BuildAuthorizedWorkQueueReturnURL re-verifies LIVE object read authorization and store existence
+// on any selected Incident/Task before building a /command/work-queue return URL (CTX-03 / CMD-12).
+// If selected has been revoked or deleted, selected is cleanly stripped rather than reinjected.
+// Validated view, status, owner, group, sort, and page restoration (restore=1 + #selected-context
+// focus anchor when selected is authorized and no cursor is set, or cursor otherwise) are preserved.
+func (w *CommandInvestigateWorkspace) BuildAuthorizedWorkQueueReturnURL(
+	ctx context.Context,
+	principal, tenant, env string,
+	eval contextenvelope.ReturnEvaluation,
+	view, status, ownerFilter, group, sortBy, cursor, selected string,
+) string {
+	if w == nil || ctx == nil || ctx.Err() != nil || !eval.Allowed || eval.Scrubbed || eval.ReturnOrigin != "/command/work-queue" {
+		return eval.ReturnOrigin
+	}
+	q := url.Values{}
+	if isValidWorkQueueView(view) {
+		q.Set("view", view)
+	}
+	if len(status) <= 64 && validScopeRef(status) {
+		q.Set("status", status)
+	}
+	if validScopeRef(ownerFilter) {
+		q.Set("owner", ownerFilter)
+	}
+	if group == "type" || group == "status" {
+		q.Set("group", group)
+	}
+	if sortBy == "newest" || sortBy == "oldest" {
+		q.Set("sort", sortBy)
+	}
+	selAuthorized := false
+	if isValidWorkQueueSelection(selected) && w.CommandOwner != nil && w.CommandStore != nil {
+		kindStr, id, _ := strings.Cut(selected, ":")
+		k := queue.Kind(kindStr)
+		okRead, err := w.CommandOwner.CanRead(ctx, principal, tenant, env, k, id)
+		if err == nil && okRead {
+			exists := false
+			if k == queue.Incident {
+				_, exists = w.CommandStore.GetIncident(tenant, env, id)
+			} else if k == queue.Task {
+				_, exists = w.CommandStore.GetTask(tenant, env, id)
+			}
+			if exists {
+				selAuthorized = true
+				q.Set("selected", selected)
+			}
+		}
+	}
+	if selAuthorized && cursor == "" && (view == "" || isValidWorkQueueView(view)) {
+		// Compatible view check so restore=1 never triggers 400 on cross-kind view.
+		kindStr, _, _ := strings.Cut(selected, ":")
+		compatible := view == "" || view == string(queue.All) ||
+			(kindStr == string(queue.Incident) && view != string(queue.Tasks)) ||
+			(kindStr == string(queue.Task) && view != string(queue.Incidents))
+		if compatible {
+			if view == "" {
+				if kindStr == string(queue.Incident) {
+					q.Set("view", string(queue.Incidents))
+				} else {
+					q.Set("view", string(queue.Tasks))
+				}
+			}
+			q.Set("restore", "1")
+		}
+	} else if isValidQueueCursor(cursor) {
+		q.Set("cursor", cursor)
+	}
+	if len(q) == 0 {
+		return eval.ReturnOrigin
+	}
+	out := eval.ReturnOrigin + "?" + q.Encode()
+	if selAuthorized {
+		out += "#selected-context"
+	}
+	return out
 }

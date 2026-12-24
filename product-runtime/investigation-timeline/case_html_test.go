@@ -258,6 +258,7 @@ func TestTimelineUIStateBannersAndContextHeader(t *testing.T) {
 		{"empty", `role="status"`, `aria-live="polite"`, false},
 		{"partial", `role="status"`, `aria-live="polite"`, false},
 		{"stale", `role="status"`, `aria-live="polite"`, false},
+		{"partial+stale", `role="status"`, `aria-live="polite"`, false},
 		{"error", `role="alert"`, `aria-live="assertive"`, false},
 		{"offline", `role="status"`, `aria-live="polite"`, false},
 		{"permission-denied", `role="alert"`, `aria-live="assertive"`, false},
@@ -285,6 +286,6 @@ func TestTimelineUIStateBannersAndContextHeader(t *testing.T) {
 		!strings.Contains(ok.Body.String(), `Tenant : tenant-a`) ||
 		!strings.Contains(ok.Body.String(), `Environnement : prod`) ||
 		!strings.Contains(ok.Body.String(), `role="status" aria-live="polite"`) {
-		t.Fatalf("timeline HTML missing WCAG context header, tenant/env, or live status: %d %s", ok.Code, ok.Body.String())
+		t.Fatalf("timeline HTML missing semantic context header, tenant/env, or live status: %d %s", ok.Code, ok.Body.String())
 	}
 }

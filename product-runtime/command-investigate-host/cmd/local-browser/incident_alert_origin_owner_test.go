@@ -5,16 +5,20 @@ import (
 	"testing"
 )
 
-func TestSyntheticIncidentAlertLinkAndSourceAreSeparatelyAuthorized(t *testing.T) {
-	owner := demoCommandOwner{}
+func TestDurableIncidentAlertLinkAndSourceAreSeparatelyAuthorized(t *testing.T) {
+	ws, _, err := buildSeededLocalWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatalf("buildSeededLocalWorkspace: %v", err)
+	}
+	owner := ws.CommandOwner
 	cases := []struct {
-		name string
-		principal string
-		tenant string
+		name        string
+		principal   string
+		tenant      string
 		environment string
-		incident string
-		alert string
-		want bool
+		incident    string
+		alert       string
+		wantAlert   bool
 	}{
 		{"allowed-analyst", "analyst", demoTenant, demoEnvironment, "incident-a", "alert-a", true},
 		{"incident-only-commander", "commander", demoTenant, demoEnvironment, "incident-a", "alert-a", false},
@@ -31,21 +35,21 @@ func TestSyntheticIncidentAlertLinkAndSourceAreSeparatelyAuthorized(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantLink := tc.principal == "analyst" && tc.tenant == demoTenant &&
-				tc.environment == demoEnvironment && tc.incident == "incident-a"
+			wantLink := (tc.principal == "analyst" || tc.principal == "commander") &&
+				tc.tenant == demoTenant && tc.environment == demoEnvironment && tc.incident == "incident-a"
 			if (len(links) != 0) != wantLink {
-				t.Fatalf("unauthorized relation exposed: %+v", links)
+				t.Fatalf("unexpected incident alert relation result: %+v wantLink=%v", links, wantLink)
 			}
-			// This second check is deliberately independent: even a trusted
-			// link never conveys permission to inspect an Alert.
+			// Independent Alert.read check: commander has Incident.read (so can see link ref)
+			// but lacks PermAlertRead, so ReadAuthorizedIncidentAlert MUST return nil!
 			alert, err := owner.ReadAuthorizedIncidentAlert(context.Background(),
 				tc.principal, tc.tenant, tc.environment, tc.alert)
-			if err != nil || (alert != nil) != (tc.principal == "analyst" &&
-				tc.tenant == demoTenant && tc.environment == demoEnvironment &&
-				tc.alert == "alert-a") {
+			wantRead := tc.principal == "analyst" && tc.tenant == demoTenant &&
+				tc.environment == demoEnvironment && tc.alert == "alert-a"
+			if err != nil || (alert != nil) != wantRead {
 				t.Fatalf("Alert.read relation authority confused: %+v %v", alert, err)
 			}
-			if tc.want && (len(links) != 1 || alert == nil || alert.ID != "alert-a" ||
+			if tc.wantAlert && (len(links) != 1 || alert == nil || alert.ID != "alert-a" ||
 				alert.SourceRef != "synthetic-command-alert-owner" || alert.SourceVersion != "v1" ||
 				alert.ObservedAt == "") {
 				t.Fatalf("incomplete authorized Alert provenance: %+v %+v", links, alert)
@@ -54,10 +58,14 @@ func TestSyntheticIncidentAlertLinkAndSourceAreSeparatelyAuthorized(t *testing.T
 	}
 }
 
-func TestSyntheticIncidentAlertCanceledOwnerCallsDenyWithoutSource(t *testing.T) {
+func TestDurableIncidentAlertCanceledOwnerCallsDenyWithoutSource(t *testing.T) {
+	ws, _, err := buildSeededLocalWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatalf("buildSeededLocalWorkspace: %v", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	owner := demoCommandOwner{}
+	owner := ws.CommandOwner
 	links, err := owner.ReadAuthorizedIncidentAlertReferences(ctx,
 		"analyst", demoTenant, demoEnvironment, "incident-a")
 	if err == nil || len(links) != 0 {

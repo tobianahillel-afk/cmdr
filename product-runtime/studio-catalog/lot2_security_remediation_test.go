@@ -68,7 +68,7 @@ func TestLot2_CTX04_StudioEmptyAuthorizedScopesAndLastRevocationFailClosed(t *te
 
 	// 4. EvaluateStudioReturn MUST scrub when the last tenant or last environment is revoked (never resurrect auth.TenantID!).
 	proj := ProjectStudioContext(ctx, baseAuth, catStore, toolStore, callStore, contextenvelope.Input{
-		SourceProduct: "Studio", DestinationProduct: "Settings",
+		SourceProduct: "Studio", DestinationProduct: "Studio",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "env-prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
