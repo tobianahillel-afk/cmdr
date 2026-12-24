@@ -5,18 +5,18 @@
   "predecessor_work_unit": "E10-INV-101F",
   "runtime_boundary": "case-queue-runtime",
   "runtime_root": "product-runtime/case-queue/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "f308e08a35409bb08cf6871f203b98721d40f3d4",
+  "attested_tree_sha": "e98a759351f192e9e7e6469d2e52f51026a75401",
   "runtime_tree_digest": "sha256:abbe8359cd6702cbe4fa27f75e960f774a609efc94c1deb0acff36c03909311f",
-  "pull_request": 0,
+  "pull_request": 266,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 50906862806,
+    "pull_request_run": 50901739043,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/case-queue test -race -count=1 -cover ./...",
       "go -C product-runtime/case-queue vet ./...",
@@ -35,14 +35,15 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
-      "local:go-test-race-case-queue-runtime-lot5",
-      "branch:fix/post-pr260-lot5-investigate-functional"
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50906862806",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/50901739043"
     ]
   },
   "invariants": [
     "historical E10-INV-101F/HANDOFF.json and prior settled E10-INV-101H-REVERIFY/HANDOFF.json preserved untouched",
-    "in_flight attestation borrows zero prior attested_commit, attested_tree_sha, or CI run IDs",
-    "must be settled with exact post-merge main SHA, tree SHA, and GitHub Actions run IDs before E11-REMED-008A-CERT"
+    "attested_commit f308e08a35409bb08cf6871f203b98721d40f3d4 (PR #266 Lot 5 Investigate) is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha e98a759351f192e9e7e6469d2e52f51026a75401 matches git rev-parse f308e08a35409bb08cf6871f203b98721d40f3d4^{tree}",
+    "runtime_tree_digest sha256:abbe8359cd6702cbe4fa27f75e960f774a609efc94c1deb0acff36c03909311f matches attested_commit for product-runtime/case-queue"
   ],
   "product_spec_mutated": false,
   "next_unlocked": []

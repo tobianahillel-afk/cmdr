@@ -39,8 +39,18 @@
   "allowed_paths": [
     "product-runtime/work-queue/**",
     "product-runtime/command-investigate-host/**",
+    "product-runtime/case-search-workbench/context_and_adapters_test.go",
     "work/lots/E11-REMED-006A-CMD/**",
+    "work/lots/E11-REMED-005A-INV/**",
+    "work/lots/E10-INV-002J-REVERIFY/**",
+    "work/lots/E10-INV-004G-REVERIFY/**",
+    "work/lots/E10-INV-005G-REVERIFY/**",
+    "work/lots/E10-INV-006H-REVERIFY/**",
+    "work/lots/E10-INV-101I-REVERIFY/**",
     "work/graph.json",
+    "work/reconciliation/**",
+    "engineering/implementation/**",
+    "engineering/testing/**",
     "engineering/state/**"
   ],
   "forbidden_paths": [

@@ -16,6 +16,7 @@ import (
 	inspectionhost "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host"
 	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
 	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
+	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
 	savedquery "github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets"
 	workqueue "github.com/tobianahillel-afk/cmdr/product-runtime/work-queue"
 )
@@ -288,7 +289,7 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 	if err != nil {
 		t.Fatalf("new command store: %v", err)
 	}
-	cmdAuth := &workbenchCommandAuthStub{allowedByCaller: map[string]bool{"inv-1": true}}
+	cmdAuth := &workbenchCommandAuthStub{allowedByCaller: map[string]bool{"inv-1": true, "alice": true}}
 	cmdOwner, err := workqueue.NewCanonicalCommandOwner(cmdStore, cmdAuth, workbenchNoCasesStub{})
 	if err != nil {
 		t.Fatalf("new command owner: %v", err)
@@ -297,6 +298,7 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 	if err != nil {
 		t.Fatalf("new incident service: %v", err)
 	}
+	incSvc.WithAuthorizer(cmdOwner)
 	cmdCaller := workqueue.CommandCallerContext{
 		ActorRef: "alice", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
@@ -714,5 +716,182 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 	}
 	if _, err := nilWS.NewInspectionHTTPHandlerWithPivot(sessRes, inspPol, inspPol, inspPol); err == nil {
 		t.Fatal("nil workspace pivot handler must fail closed")
+	}
+	if _, err := nilWS.NewUnifiedInvestigateHTTPHandler(sessRes, inspPol, inspPol, nil, nil); err == nil {
+		t.Fatal("nil workspace unified HTTP handler must fail closed")
+	}
+	if _, err := ws.NewUnifiedInvestigateHTTPHandler(sessRes, nil, inspPol, nil, nil); err == nil {
+		t.Fatal("nil access policy unified HTTP handler must fail closed")
+	}
+	if _, err := ws.NewUnifiedInvestigateHTTPHandler(sessRes, inspPol, nil, nil, nil); err == nil {
+		t.Fatal("nil read policy unified HTTP handler must fail closed")
+	}
+	var nilAuditStore *FileInspectionActionAuditStore
+	if nilAuditStore.List() != nil {
+		t.Fatal("nil audit store List must return nil")
+	}
+	if err := nilAuditStore.RecordInspectionActionAudit(ctx, inspectionhost.InspectionActionAudit{}); err == nil {
+		t.Fatal("nil audit store RecordInspectionActionAudit must fail closed")
+	}
+	if err := ws.InspectionAuditStore.RecordInspectionActionAudit(cctx, inspectionhost.InspectionActionAudit{}); err == nil {
+		t.Fatal("cancelled ctx RecordInspectionActionAudit must fail closed")
+	}
+	var nilCatalog *FileSourceSchemaCatalog
+	if err := nilCatalog.RegisterSource(ctx, SourceSchemaEntry{}); err == nil {
+		t.Fatal("nil catalog RegisterSource must fail closed")
+	}
+	edgeCat, err := NewFileSourceSchemaCatalog(filepath.Join(t.TempDir(), "edge-schema.json"))
+	if err != nil {
+		t.Fatalf("new edge catalog: %v", err)
+	}
+	if err := edgeCat.RegisterSource(cctx, SourceSchemaEntry{TenantRef: "tenant-a", SourceID: "edr", Fields: []SourceFieldSpec{{Name: "host.name", Allowed: true, State: savedquery.FieldAvailable}}, Allowed: true, State: savedquery.SourceAvailable}); err == nil {
+		t.Fatal("cancelled ctx RegisterSource must fail closed")
+	}
+	if err := edgeCat.RegisterSource(ctx, SourceSchemaEntry{TenantRef: "tenant-a", SourceID: "", Fields: []SourceFieldSpec{{Name: "host.name", Allowed: true, State: savedquery.FieldAvailable}}, Allowed: true, State: savedquery.SourceAvailable}); err == nil {
+		t.Fatal("empty sourceID RegisterSource must fail closed")
+	}
+	if err := nilCatalog.RevokeSourceForEnvironment(ctx, "tenant-a", "prod", "edr"); err == nil {
+		t.Fatal("nil catalog RevokeSourceForEnvironment must fail closed")
+	}
+	if err := edgeCat.RevokeSourceForEnvironment(cctx, "tenant-a", "prod", "edr"); err == nil {
+		t.Fatal("cancelled ctx RevokeSourceForEnvironment must fail closed")
+	}
+	if err := edgeCat.RevokeSourceForEnvironment(ctx, "tenant-a", "prod", "unknown-source-xyz"); err == nil {
+		t.Fatal("unknown source RevokeSourceForEnvironment must fail closed")
+	}
+	if _, err := ws.NewUnifiedInvestigateHTTPHandler(sessRes, inspPol, inspPol, nil, nil); err != nil {
+		t.Fatalf("valid NewUnifiedInvestigateHTTPHandler must succeed: %v", err)
+	}
+	// Cover StoreSourceAuthority.ResolveSourceIdentity & AuthorizeSourceRead edge cases.
+	var nilSrcAuth *StoreSourceAuthority
+	if _, err := nilSrcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", cRec.CaseID, "event:edr@ev-p5"); err == nil {
+		t.Fatal("nil StoreSourceAuthority ResolveSourceIdentity must fail closed")
+	}
+	if dec, _ := nilSrcAuth.AuthorizeSourceRead(ctx, timeline.PrincipalIdentity{}, timeline.SourceOwnerIdentity{}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("nil StoreSourceAuthority must deny, got %s", dec)
+	}
+	srcAuth := ws.SourceAuthority
+	if _, err := srcAuth.ResolveSourceIdentity(cctx, "tenant-a", "prod", cRec.CaseID, "event:edr@ev-p5"); err == nil {
+		t.Fatal("cancelled ctx ResolveSourceIdentity must fail closed")
+	}
+	if _, err := srcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", cRec.CaseID, "badref"); err == nil {
+		t.Fatal("malformed ref ResolveSourceIdentity must fail closed")
+	}
+	if _, err := srcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", "missing-case", "event:edr@ev-p5"); err == nil {
+		t.Fatal("missing case ResolveSourceIdentity must fail closed")
+	}
+	if _, err := srcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", cRec.CaseID, "unknown:id-1"); err == nil {
+		t.Fatal("unknown kind ResolveSourceIdentity must fail closed")
+	}
+	if _, err := srcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", cRec.CaseID, "artifact:missing-art"); err == nil {
+		t.Fatal("missing artifact ResolveSourceIdentity must fail closed")
+	}
+	if _, err := srcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", cRec.CaseID, "evidence:missing-ev"); err == nil {
+		t.Fatal("missing evidence ResolveSourceIdentity must fail closed")
+	}
+	if _, err := srcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", cRec.CaseID, "hypothesis:missing-hyp"); err == nil {
+		t.Fatal("missing hypothesis ResolveSourceIdentity must fail closed")
+	}
+	if _, err := srcAuth.ResolveSourceIdentity(ctx, "tenant-a", "prod", cRec.CaseID, "finding:missing-fnd"); err == nil {
+		t.Fatal("missing finding ResolveSourceIdentity must fail closed")
+	}
+	pID := timeline.PrincipalIdentity{
+		ActorRef: "inv-1", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		Permissions: []string{
+			search.PermissionTelemetryRead, casequeue.PermCaseRead,
+			casequeue.PermArtifactRead, casequeue.PermEvidenceRead,
+			casequeue.PermHypothesisRead, casequeue.PermFindingRead,
+		},
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(cctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", Kind: "telemetry-event"}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("cancelled ctx must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-b", Environment: "prod", Kind: "telemetry-event"}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("cross-tenant identity must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", Kind: "unsupported-kind"}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("unsupported kind must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", CaseID: cRec.CaseID, Kind: "telemetry-event", ObjectID: "no-separator"}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("malformed telemetry objectID must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", CaseID: "missing-case", Kind: "telemetry-event", ObjectID: "edr@ev-p5"}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("missing case must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", CaseID: cRec.CaseID, Kind: "telemetry-event", ObjectID: "edr@ev-p5"}, search.PermissionTelemetryRead); dec != "deny" {
+		t.Fatalf("unlinked event must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", CaseID: cRec.CaseID, Kind: "artifact", ObjectID: "missing-art"}, casequeue.PermArtifactRead); dec != "deny" {
+		t.Fatalf("missing artifact must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", CaseID: cRec.CaseID, Kind: "evidence", ObjectID: "missing-ev"}, casequeue.PermEvidenceRead); dec != "deny" {
+		t.Fatalf("missing evidence must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", CaseID: cRec.CaseID, Kind: "hypothesis", ObjectID: "missing-hyp"}, casequeue.PermHypothesisRead); dec != "deny" {
+		t.Fatalf("missing hypothesis must deny, got %s", dec)
+	}
+	if dec, _ := srcAuth.AuthorizeSourceRead(ctx, pID, timeline.SourceOwnerIdentity{Tenant: "tenant-a", Environment: "prod", CaseID: cRec.CaseID, Kind: "finding", ObjectID: "missing-fnd"}, casequeue.PermFindingRead); dec != "deny" {
+		t.Fatalf("missing finding must deny, got %s", dec)
+	}
+	// Cover WorkspaceHandoffVerifier nil/cancelled/missing guard on VerifyHuntPromotion & VerifyEventSearchLink!
+	hv := NewWorkspaceHandoffVerifier(ws)
+	var nilHV *WorkspaceHandoffVerifier
+	if _, err := nilHV.VerifyHuntPromotion(ctx, casequeue.CallerContext{}, &hunt.CasePromotionPackage{}); err == nil {
+		t.Fatal("nil handoff verifier must fail closed")
+	}
+	if _, err := hv.VerifyHuntPromotion(cctx, casequeue.CallerContext{TenantRef: "tenant-a", EnvironmentRef: "prod"}, &hunt.CasePromotionPackage{PromotionID: "missing"}); err == nil {
+		t.Fatal("cancelled ctx VerifyHuntPromotion must fail closed")
+	}
+	if _, err := hv.VerifyHuntPromotion(ctx, casequeue.CallerContext{TenantRef: "tenant-a", EnvironmentRef: "prod"}, &hunt.CasePromotionPackage{PromotionID: "missing"}); err == nil {
+		t.Fatal("missing promotion VerifyHuntPromotion must fail closed")
+	}
+	if _, err := nilHV.VerifyEventSearchLink(ctx, casequeue.CallerContext{}, &search.CaseResultLinkDraft{}); err == nil {
+		t.Fatal("nil handoff verifier VerifyEventSearchLink must fail closed")
+	}
+	if _, err := hv.VerifyEventSearchLink(ctx, casequeue.CallerContext{TenantRef: "tenant-a", EnvironmentRef: "prod", Permissions: []string{search.PermissionSearchJobRead, search.PermissionTelemetryRead}}, &search.CaseResultLinkDraft{DraftID: "missing"}); err == nil {
+		t.Fatal("missing link package VerifyEventSearchLink must fail closed")
+	}
+	if _, err := hv.VerifyEventSearchLink(ctx, casequeue.CallerContext{TenantRef: "tenant-a", EnvironmentRef: "prod"}, &search.CaseResultLinkDraft{DraftID: "missing"}); err == nil {
+		t.Fatal("missing perms VerifyEventSearchLink must fail closed")
+	}
+	// Cover ResolveEvidenceSource nil/cancelled/unsupported branches cleanly.
+	var nilEvRes *WorkspaceEvidenceSourceResolver
+	if got, _ := nilEvRes.ResolveEvidenceSource(ctx, casequeue.CallerContext{}, "case-1", "result", "res-1", "result:res-1"); got.Allowed {
+		t.Fatal("nil evidence source resolver must fail closed")
+	}
+	evRes := NewWorkspaceEvidenceSourceResolver(ws.TelemetryStore, ws.CaseStore, ws.SourceAuthority)
+	if got, _ := evRes.ResolveEvidenceSource(cctx, caseCaller, cRec.CaseID, "result", "res-1", "result:res-1"); got.Allowed {
+		t.Fatal("cancelled ctx ResolveEvidenceSource must fail closed")
+	}
+	if got, _ := evRes.ResolveEvidenceSource(ctx, caseCaller, cRec.CaseID, "unknown-kind", "res-1", "unknown:res-1"); got.Allowed {
+		t.Fatal("unsupported kind ResolveEvidenceSource must fail closed")
+	}
+	if got, _ := evRes.ResolveEvidenceSource(ctx, caseCaller, cRec.CaseID, "result", "missing-res", "result:missing-res"); got.Allowed {
+		t.Fatal("missing external result ResolveEvidenceSource must fail closed")
+	}
+	if got, _ := evRes.ResolveEvidenceSource(ctx, caseCaller, cRec.CaseID, "telemetry-event", "ev-p5", "malformed"); got.Allowed {
+		t.Fatal("malformed telemetry-event ResolveEvidenceSource must fail closed")
+	}
+	nilEvRes.RegisterExternalSource(RegisteredExternalSource{TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: cRec.CaseID, Kind: "result", ID: "res-nil", Available: true})
+	evRes.RegisterExternalSource(RegisteredExternalSource{TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: cRec.CaseID, Kind: "result", ID: "res-ok", Available: true})
+	if got, _ := evRes.ResolveEvidenceSource(ctx, caseCaller, cRec.CaseID, "result", "res-ok", "result:res-ok"); !got.Exists || got.Allowed {
+		t.Fatalf("caller without govern.result.read must deny external result: %+v", got)
+	}
+	resCaller := caseCaller
+	resCaller.Permissions = append(append([]string(nil), caseCaller.Permissions...), workqueue.PermGovernResultRead)
+	if got, _ := evRes.ResolveEvidenceSource(ctx, resCaller, cRec.CaseID, "result", "res-ok", "result:res-ok"); !got.Allowed || !got.Available {
+		t.Fatalf("registered external result must resolve allowed+available: %+v", got)
+	}
+	telCaller := caseCaller
+	telCaller.Permissions = append(append([]string(nil), caseCaller.Permissions...), search.PermissionTelemetryRead)
+	if got, _ := evRes.ResolveEvidenceSource(ctx, telCaller, cRec.CaseID, "telemetry-event", "ev-p5", "event:edr@ev-p5"); got.Allowed {
+		t.Fatal("unlinked telemetry-event must not resolve allowed")
+	}
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "result", "res-ok")
+	if got, _ := evRes.ResolveEvidenceSource(ctx, resCaller, cRec.CaseID, "result", "res-ok", "result:res-ok"); got.Allowed {
+		t.Fatal("revoked external result must deny")
+	}
+	if validSchemaFieldName("") || validSchemaFieldName("bad field!") || !validSchemaFieldName("source.ip_v4") {
+		t.Fatal("validSchemaFieldName check failed")
 	}
 }

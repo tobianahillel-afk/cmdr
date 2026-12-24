@@ -37,17 +37,17 @@ var SystemViews = [...]View{All, Incidents, Tasks, Unassigned, SLARisk, MyWork}
 // Provider owns these attributes. Linked Case, Decision, Run and raw evidence
 // are intentionally absent: relationships never transfer authorization.
 type Item struct {
-	Kind         Kind
-	ID           string
-	Tenant       string
-	Environment  string
-	Owner        string
-	Followers    []string // legacy first-party follower projection; retained for existing hosts
-	Contributors []string // owner-sourced operational contributors (CAP-CMD-103)
-	Watchers     []string // owner-sourced observers; neither field grants read permission
-	Status       string
-	UpdatedAt    string
-	SLAAtRisk    *bool // nil: unavailable from the authoritative policy source
+	Kind            Kind
+	ID              string
+	Tenant          string
+	Environment     string
+	Owner           string
+	Followers       []string // legacy first-party follower projection; retained for existing hosts
+	Contributors    []string // owner-sourced operational contributors (CAP-CMD-103)
+	Watchers        []string // owner-sourced observers; neither field grants read permission
+	Status          string
+	UpdatedAt       string
+	SLAAtRisk       *bool            // nil: unavailable from the authoritative policy source
 	SourceFreshness *SourceFreshness // optional, host-owned metadata; never client scope
 }
 
@@ -81,28 +81,28 @@ type Request struct {
 }
 
 type Row struct {
-	Kind      Kind   `json:"kind"`
-	ID        string `json:"id"`
-	Owner     string `json:"owner,omitempty"`
-	Status    string `json:"status,omitempty"`
-	UpdatedAt string `json:"updated_at"`
+	Kind      Kind                 `json:"kind"`
+	ID        string               `json:"id"`
+	Owner     string               `json:"owner,omitempty"`
+	Status    string               `json:"status,omitempty"`
+	UpdatedAt string               `json:"updated_at"`
 	Freshness *FreshnessProjection `json:"freshness,omitempty"`
 }
 
 type Result struct {
-	View         View     `json:"view"`
-	Tenant       string   `json:"tenant"`
-	Environment  string   `json:"environment"`
-	State        string   `json:"state"`
-	Diagnostics  []string `json:"diagnostics"`
-	Rows         []Row    `json:"rows"`
-	StatusFilter string   `json:"status_filter,omitempty"`
-	OwnerFilter string `json:"owner_filter,omitempty"`
-	GroupBy string `json:"group_by,omitempty"`
-	SortOrder string `json:"sort,omitempty"`
-	NextCursor string `json:"next_cursor,omitempty"`
-	PreviousCursor string `json:"previous_cursor,omitempty"`
-	HasPrevious bool `json:"has_previous,omitempty"`
+	View           View     `json:"view"`
+	Tenant         string   `json:"tenant"`
+	Environment    string   `json:"environment"`
+	State          string   `json:"state"`
+	Diagnostics    []string `json:"diagnostics"`
+	Rows           []Row    `json:"rows"`
+	StatusFilter   string   `json:"status_filter,omitempty"`
+	OwnerFilter    string   `json:"owner_filter,omitempty"`
+	GroupBy        string   `json:"group_by,omitempty"`
+	SortOrder      string   `json:"sort,omitempty"`
+	NextCursor     string   `json:"next_cursor,omitempty"`
+	PreviousCursor string   `json:"previous_cursor,omitempty"`
+	HasPrevious    bool     `json:"has_previous,omitempty"`
 	// Internal HTML-only current-page position. Populated exclusively after
 	// the full owner-authorized cursor hash check, never from raw HTTP input.
 	// It must not extend the public JSON projection contract.
@@ -124,11 +124,11 @@ type Result struct {
 }
 
 var (
-	ErrScope          = errors.New("work queue requires explicit principal, tenant and environment")
-	ErrView           = errors.New("unknown canonical Command system view")
-	ErrIncomplete     = errors.New("untrusted or incomplete work item owner data")
-	ErrOwner          = errors.New("work queue owner authorization unavailable")
-	ErrTooMany        = errors.New("work queue owner snapshot exceeds local bound")
+	ErrScope      = errors.New("work queue requires explicit principal, tenant and environment")
+	ErrView       = errors.New("unknown canonical Command system view")
+	ErrIncomplete = errors.New("untrusted or incomplete work item owner data")
+	ErrOwner      = errors.New("work queue owner authorization unavailable")
+	ErrTooMany    = errors.New("work queue owner snapshot exceeds local bound")
 )
 
 // Project is deliberately bounded and all-or-nothing for owner failures.
@@ -183,7 +183,7 @@ func Project(ctx context.Context, owner Owner, req Request) (Result, error) {
 		return empty, ErrTooMany
 	}
 	type candidate struct {
-		row Row
+		row     Row
 		updated time.Time
 	}
 	var selected []candidate
@@ -247,11 +247,41 @@ func Project(ctx context.Context, owner Owner, req Request) (Result, error) {
 							break
 						}
 					}
-					if accept { break }
+					if accept {
+						break
+					}
 				}
 			}
 		case SLARisk:
-			if item.SLAAtRisk == nil {
+			// CMD-02: Never disclose protected SLA status via filter inclusion to principals
+			// lacking independent SLA read authorization. When owner implements SLAOwner,
+			// authorize and evaluate SLA per principal; unauthorized or unknown SLA degrades
+			// the current cohort uniformly (partialSLA) without leaking at-risk vs healthy.
+			if slaOwner, ok := owner.(SLAOwner); ok {
+				sla, sErr := slaOwner.ReadAuthorizedSLA(ctx, req.Principal, req.Tenant, req.Environment, item.Kind, item.ID)
+				if sErr != nil {
+					return empty, ErrOwner
+				}
+				if sla == nil {
+					if (req.StatusFilter == "" || item.Status == req.StatusFilter) &&
+						(req.OwnerFilter == "" || item.Owner == req.OwnerFilter) {
+						partialSLA = true
+					}
+				} else {
+					validSLA, vErr := validateAuthorizedSLA(sla)
+					if vErr != nil {
+						return empty, ErrIncomplete
+					}
+					if validSLA.State == "unknown" {
+						if (req.StatusFilter == "" || item.Status == req.StatusFilter) &&
+							(req.OwnerFilter == "" || item.Owner == req.OwnerFilter) {
+							partialSLA = true
+						}
+					} else {
+						accept = validSLA.State == "at-risk" || validSLA.State == "breached"
+					}
+				}
+			} else if item.SLAAtRisk == nil {
 				// Missing SLA policy degrades only the CURRENT status-filtered
 				// cohort. A filtered-out item cannot make this view partial.
 				if (req.StatusFilter == "" || item.Status == req.StatusFilter) &&
@@ -267,12 +297,14 @@ func Project(ctx context.Context, owner Owner, req Request) (Result, error) {
 			// An excluded owner cannot degrade the visible freshness or
 			// cause a fatal source-metadata validation error.
 			freshness, err := sourceFreshness(item.SourceFreshness, now)
-			if err != nil { return empty, ErrIncomplete }
+			if err != nil {
+				return empty, ErrIncomplete
+			}
 			if freshness != nil && (freshness.State == "source-unavailable" || freshness.State == "partial") {
 				partialSourceFreshness = true
 			}
 			selected = append(selected, candidate{
-				row: Row{Kind: item.Kind, ID: item.ID, Owner: item.Owner, Status: item.Status, UpdatedAt: item.UpdatedAt, Freshness: freshness},
+				row:     Row{Kind: item.Kind, ID: item.ID, Owner: item.Owner, Status: item.Status, UpdatedAt: item.UpdatedAt, Freshness: freshness},
 				updated: t,
 			})
 		}
@@ -282,11 +314,15 @@ func Project(ctx context.Context, owner Owner, req Request) (Result, error) {
 		// Chronology remains stable within a group, with kind/ID tie-breaks.
 		if req.GroupBy != "" {
 			groupKey := func(row Row) string {
-				if req.GroupBy == "type" { return string(row.Kind) }
+				if req.GroupBy == "type" {
+					return string(row.Kind)
+				}
 				return row.Status
 			}
 			left, right := groupKey(selected[i].row), groupKey(selected[j].row)
-			if left != right { return left < right }
+			if left != right {
+				return left < right
+			}
 		}
 		if !selected[i].updated.Equal(selected[j].updated) {
 			if req.SortOrder == "oldest" {
@@ -311,7 +347,7 @@ func Project(ctx context.Context, owner Owner, req Request) (Result, error) {
 	// Summarize the full freshly authorized, post-view/filter cohort,
 	// not merely the visible 50-row page. The current-page cursor must
 	// still validate before any JSON/HTML result is returned.
-	viewFreshness := ViewFreshness{Total:len(selected)}
+	viewFreshness := ViewFreshness{Total: len(selected)}
 	hasOwnerMetadata := false
 	for _, item := range selected {
 		if item.row.Freshness == nil {
@@ -320,12 +356,18 @@ func Project(ctx context.Context, owner Owner, req Request) (Result, error) {
 		}
 		hasOwnerMetadata = true
 		switch item.row.Freshness.State {
-		case "current": viewFreshness.Current++
-		case "aging": viewFreshness.Aging++
-		case "stale": viewFreshness.Stale++
-		case "partial": viewFreshness.Partial++
-		case "source-unavailable": viewFreshness.Unavailable++
-		default: viewFreshness.Unknown++
+		case "current":
+			viewFreshness.Current++
+		case "aging":
+			viewFreshness.Aging++
+		case "stale":
+			viewFreshness.Stale++
+		case "partial":
+			viewFreshness.Partial++
+		case "source-unavailable":
+			viewFreshness.Unavailable++
+		default:
+			viewFreshness.Unknown++
 		}
 	}
 	if partialSLA {
@@ -337,9 +379,13 @@ func Project(ctx context.Context, owner Owner, req Request) (Result, error) {
 	// A later page must be reconstructed from the newly authorized full
 	// bounded projection. A stale/revoked cursor fails without partial rows.
 	authorized := make([]Row, 0, len(selected))
-	for _, item := range selected { authorized = append(authorized, item.row) }
+	for _, item := range selected {
+		authorized = append(authorized, item.row)
+	}
 	page, next, previousCursor, hasPrevious, currentCursor, err := authorizedQueuePage(req, authorized)
-	if err != nil { return empty, err }
+	if err != nil {
+		return empty, err
+	}
 	result.Rows = page
 	if hasOwnerMetadata {
 		result.ViewFreshness = &viewFreshness

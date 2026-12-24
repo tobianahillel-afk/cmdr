@@ -2590,7 +2590,7 @@
       "id": "E11-REMED-005A-INV",
       "title": "Lot 5 — Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E11-REMED-004A-STUDIO"
       ],
@@ -2602,7 +2602,7 @@
       "id": "E11-REMED-006A-CMD",
       "title": "Lot 6 — Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E11-REMED-005A-INV"
       ],
@@ -2779,7 +2779,7 @@
       "id": "E10-INV-002J-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-002 (event-search-runtime) in Lot 5 (E11-REMED-005A-INV)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-002I-REVERIFY",
         "E11-REMED-004A-STUDIO"
@@ -2790,7 +2790,7 @@
       "id": "E10-INV-004G-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-004 (event-inspection-runtime) in Lot 5 (E11-REMED-005A-INV)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-004F-REVERIFY",
         "E11-REMED-004A-STUDIO"
@@ -2801,7 +2801,7 @@
       "id": "E10-INV-005G-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) in Lot 5 (E11-REMED-005A-INV)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-005F-REVERIFY",
         "E11-REMED-004A-STUDIO"
@@ -2812,7 +2812,7 @@
       "id": "E10-INV-006H-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-006 (saved-query-assets-runtime) in Lot 5 (E11-REMED-005A-INV)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-006G-REVERIFY",
         "E11-REMED-004A-STUDIO"
@@ -2823,7 +2823,7 @@
       "id": "E10-INV-101I-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Lot 5 (E11-REMED-005A-INV)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-101H-REVERIFY",
         "E11-REMED-004A-STUDIO"
