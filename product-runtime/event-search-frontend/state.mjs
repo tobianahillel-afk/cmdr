@@ -341,17 +341,38 @@ function normalizeInstant(label, value) {
   return new Date(milliseconds).toISOString();
 }
 
+const REGISTERED_RETURN_PREFIXES = [
+  "/command/work-queue",
+  "/command/incident-detail",
+  "/case-timeline",
+  "/investigate/",
+  "/studio/",
+  "/settings",
+  "/govern/",
+];
+
+function isRegisteredCMDRReturnPathname(pathname) {
+  if (pathname.includes("..")) {
+    return false;
+  }
+  return REGISTERED_RETURN_PREFIXES.some((prefix) =>
+    prefix.endsWith("/")
+      ? pathname.startsWith(prefix) && pathname.length > prefix.length
+      : pathname === prefix || (prefix === "/settings" && pathname.startsWith("/settings/")),
+  );
+}
+
 function normalizeReturnPath(value) {
   if (value === undefined || value === null || value === "") {
     return undefined;
   }
   const path = requiredText("return path", value);
-  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) {
-    throw invalid("unsafe-return-path", "return path must stay inside the CMDR origin");
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("..")) {
+    throw invalid("unsafe-return-path", "return path must stay inside registered CMDR surface routes");
   }
   const resolved = new URL(path, "https://cmdr.invalid");
-  if (resolved.origin !== "https://cmdr.invalid") {
-    throw invalid("unsafe-return-path", "return path must stay inside the CMDR origin");
+  if (resolved.origin !== "https://cmdr.invalid" || !isRegisteredCMDRReturnPathname(resolved.pathname)) {
+    throw invalid("unsafe-return-path", "return path must match a registered CMDR route contract");
   }
   return `${resolved.pathname}${resolved.search}${resolved.hash}`;
 }

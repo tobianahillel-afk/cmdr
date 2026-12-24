@@ -80,10 +80,11 @@ func TestDeepIncidentReturnIsHTMLOnlyAndRejectsForgedSelection(t *testing.T) {
 		"view=incidents&restore=1",
 		"view=tasks&selected=Incident%3Ainc-100&restore=1",
 		"view=incidents&selected=Task%3Atask-100&restore=1",
-		"view=incidents&selected=Incident%3Ainc-100&restore=1&status=open",
 		"view=incidents&selected=Incident%3Ainc-100&restore=1&cursor=deadbeef",
 		"view=incidents&selected=Incident%3Ainc-100&restore=1&principal=admin",
 		"view=incidents&selected=Incident%3Ainc-100&restore=1&tenant=t2",
+		"view=incidents&selected=Incident%3Ainc-100&restore=1&group=invalid",
+		"view=incidents&selected=Incident%3Ainc-100&restore=1&sort=invalid",
 	} {
 		got := returnHTML(h, query)
 		if got.Code != http.StatusBadRequest || strings.Contains(got.Body.String(), "inc-100") {

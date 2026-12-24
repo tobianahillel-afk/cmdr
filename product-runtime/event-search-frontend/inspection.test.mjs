@@ -640,7 +640,7 @@ function allText(node) {
   return allNodes(node).map(x => x.textContent);
 }
 
-test("renderEventInspection emits WCAG 2.2 AA landmarks, stale enrichment warning, and Esc close", () => {
+test("renderEventInspection emits semantic ARIA landmarks, stale enrichment warning, and Esc close", () => {
   const doc = new FakeDocument();
   const mount = new FakeElement("div");
   const normalized = normalizeInspection(inspection(), {

@@ -2602,7 +2602,7 @@
       "id": "E11-REMED-006A-CMD",
       "title": "Lot 6 — Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E11-REMED-005A-INV"
       ],
@@ -2614,7 +2614,7 @@
       "id": "E11-REMED-007A-CTX",
       "title": "Lot 7 — Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E11-REMED-006A-CMD"
       ],

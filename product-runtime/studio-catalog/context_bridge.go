@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
 )
@@ -535,8 +536,60 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 	}
 }
 
-// ProjectStudioContext validates live caller scope BEFORE projecting cross-product context
-// via contextenvelope.ProjectAuthorized, failing closed on any unauthorized tenant/environment.
+// StudioRouteRegistry binds Studio context transitions explicitly to logical domain surface
+// contracts (SurfaceDomainContract — studio-catalog exposes zero mounted HTTP endpoints, CTX-02 / R-15).
+func StudioRouteRegistry() *contextenvelope.RouteRegistry {
+	reg, err := contextenvelope.NewRouteRegistry(
+		contextenvelope.RouteEntry{Path: "/studio", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioLibraryRead}},
+		contextenvelope.RouteEntry{Path: "/studio/library", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 2, RequiredPermissions: []string{PermStudioLibraryRead}},
+		contextenvelope.RouteEntry{Path: "/studio/tools", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermStudioLibraryRead}},
+		contextenvelope.RouteEntry{Path: "/studio/tool-calls", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		contextenvelope.RouteEntry{Path: "/studio/builder", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioBuilderRead}},
+		contextenvelope.RouteEntry{Path: "/studio/control-room", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioControlRoomRead}},
+	)
+	if err != nil {
+		panic("invalid StudioRouteRegistry: " + err.Error())
+	}
+	return reg
+}
+
+var studioRegistry = StudioRouteRegistry()
+
+// RouteRegistry implements contextenvelope.RouteRegistryProvider (CTX-02 / R-15).
+func (a *StudioReturnRouteAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
+	return studioRegistry
+}
+
+// AuthorizeDestinationContext computes destination authorization, freshness, and environment
+// compatibility strictly server-side from live Studio AuthContext (even when ReturnOrigin == "", CTX-01).
+func (a *StudioReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	if a == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !authorizeStudioCallerScope(a.auth, req.DestinationTenantRef, req.EnvironmentRef) {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	hasStudioRead := a.auth.HasPermission(PermStudioLibraryRead) ||
+		a.auth.HasPermission(PermStudioBuilderRead) ||
+		a.auth.HasPermission(PermStudioControlRoomRead)
+	if !hasStudioRead {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	now := time.Now().UTC()
+	exp := now.Add(15 * time.Minute)
+	envCompat := req.EnvironmentRef == "" || (req.EnvironmentTenantRef == req.DestinationTenantRef && EnvironmentVisibleToCaller(a.auth, req.EnvironmentRef))
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        true,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: req.EnvironmentRef != "",
+		EnvironmentCompatible:          envCompat,
+		IssuedAt:                       &now,
+		ExpiresAt:                      &exp,
+	}, nil
+}
+
+// ProjectStudioContext computes destination authorization, freshness, environment compatibility,
+// and return-route authorization strictly server-side via StudioReturnRouteAuthorizer & StudioRouteRegistry (CTX-01 / CTX-02).
 func ProjectStudioContext(
 	ctx context.Context,
 	auth AuthContext,
@@ -545,10 +598,8 @@ func ProjectStudioContext(
 	calls ToolCallStore,
 	in contextenvelope.Input,
 ) contextenvelope.Result {
-	if !authorizeStudioCallerScope(auth, in.DestinationTenantRef, in.EnvironmentRef) {
-		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
-	}
-	return contextenvelope.ProjectAuthorized(ctx, in, NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls))
+	authz := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls)
+	return contextenvelope.ProjectServerAuthorized(ctx, in, authz, authz, studioRegistry)
 }
 
 // EvaluateStudioReturn re-authorizes a previously projected Studio Context Envelope on return
@@ -614,28 +665,30 @@ func (f *LibraryCatalogFacade) OpenOwningSurfaceWithContext(
 	if envRef == "" {
 		envRef = auth.EnvironmentID
 	}
-	destAuth := contextenvelope.AuthorizationAllow
-	if strings.HasPrefix(link.OwningSurface, "/studio/builder") && !auth.HasPermission(PermStudioBuilderRead) {
-		destAuth = contextenvelope.AuthorizationDeny
+	// CTX-01: Enforce exact destination surface permission server-side BEFORE projecting context!
+	requiredPerm := PermStudioLibraryRead
+	if strings.HasPrefix(link.OwningSurface, "/studio/builder") {
+		requiredPerm = PermStudioBuilderRead
+	} else if strings.HasPrefix(link.OwningSurface, "/studio/control-room") || strings.HasPrefix(link.OwningSurface, "/studio/tool-calls") {
+		requiredPerm = PermStudioControlRoomRead
+	}
+	if !auth.HasPermission(requiredPerm) {
+		return nil, NewPermissionDeniedError(requiredPerm, link.CorrelationID)
 	}
 	proj := ProjectStudioContext(ctx, auth, catalog, tools, calls, contextenvelope.Input{
-		SourceProduct:                  "Studio",
-		DestinationProduct:             "Studio",
-		SourceTenantRef:                auth.TenantID,
-		DestinationTenantRef:           link.TenantID,
-		EnvironmentRef:                 envRef,
-		EnvironmentTenantRef:           link.TenantID,
-		DestinationRequiresEnvironment: envRef != "",
-		EnvironmentCompatible:          true,
-		DestinationAuthorization:       destAuth,
-		ContextFresh:                   true,
-		ReturnOrigin:                   link.ReturnOrigin,
+		SourceProduct:        "Studio",
+		DestinationProduct:   "Studio",
+		SourceTenantRef:      auth.TenantID,
+		DestinationTenantRef: link.TenantID,
+		EnvironmentRef:       envRef,
+		EnvironmentTenantRef: link.TenantID,
+		ReturnOrigin:         link.ReturnOrigin,
 	})
 	if proj.Error != "" {
 		return nil, NewError(ErrorCodeInvalidInput, "context envelope rejected navigation parameters", link.CorrelationID, 400, false)
 	}
 	if !proj.ProtectedRefsVisible {
-		return nil, NewPermissionDeniedError(PermStudioBuilderRead, link.CorrelationID)
+		return nil, NewPermissionDeniedError(requiredPerm, link.CorrelationID)
 	}
 	link.ReturnOrigin = proj.ReturnOrigin
 	return &ContextualOwnerSurfaceNavigationLink{

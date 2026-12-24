@@ -9,13 +9,16 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
 	queue "github.com/tobianahillel-afk/cmdr/product-runtime/work-queue"
 )
 
@@ -121,7 +124,7 @@ func TestLocalBrowserRejectsCommanderCaseAndHostSpoofing(t *testing.T) {
 	defer s.Close()
 	for _, tc := range []struct {
 		path, role, secret string
-		want int
+		want               int
 	}{
 		{"/command/work-queue?selected=Incident:incident-a", "", "", http.StatusUnauthorized},
 		{"/command/work-queue?selected=Incident:incident-a", "analyst", "wrong", http.StatusUnauthorized},
@@ -231,7 +234,6 @@ func TestLocalBrowserCanActuallyStartAndStopOnLoopback(t *testing.T) {
 	}
 }
 
-
 func TestLocalBrowserRefusesShortOrReusedEntropy(t *testing.T) {
 	for _, source := range []string{"", "short", strings.Repeat("x", 63)} {
 		if _, err := demoSecretsFrom(strings.NewReader(source)); err == nil {
@@ -254,7 +256,7 @@ func TestLocalBrowserRefusesShortOrReusedEntropy(t *testing.T) {
 	}
 }
 
-func TestLocalBrowserSyntheticOwnerScopeAndPrincipalFailClosed(t *testing.T) {
+func TestLocalBrowserDurableWorkspaceOwnerScopeAndPrincipalFailClosed(t *testing.T) {
 	ctx := context.Background()
 	s := demoCommandSessions{}
 	if _, err := s.ResolveSession(ctx, nil); err == nil {
@@ -264,44 +266,62 @@ func TestLocalBrowserSyntheticOwnerScopeAndPrincipalFailClosed(t *testing.T) {
 	if err != nil || scope.Principal != "analyst" || scope.Tenant != demoTenant {
 		t.Fatalf("host principal not bound to Command source scope: %+v %v", scope, err)
 	}
-	owner := demoCommandOwner{linked: queue.LinkedCaseOwnerJoin{
-		Links: demoSharedLinks{}, Cases: demoInvestigateCaseOwner{},
-	}}
-	if _, err := owner.List(ctx, "foreign-tenant", demoEnvironment); err == nil {
-		t.Fatal("foreign Command snapshot available")
+	dir := t.TempDir()
+	ws, srcBridge, err := buildSeededLocalWorkspace(dir)
+	if err != nil {
+		t.Fatalf("buildSeededLocalWorkspace: %v", err)
+	}
+	// CMD-12 proof: durable JSON stores are genuinely written to disk (no synthetic in-memory demo owners).
+	for _, fname := range []string{"command.json", "cases.json", "govern_handoffs.json", "timeline.json"} {
+		if info, statErr := os.Stat(filepath.Join(dir, fname)); statErr != nil || info.Size() == 0 {
+			t.Fatalf("CMD-12 durable store %s missing or empty: err=%v", fname, statErr)
+		}
+	}
+	if foreignItems, err := ws.CommandOwner.List(ctx, "foreign-tenant", demoEnvironment); err != nil || len(foreignItems) != 0 {
+		t.Fatalf("foreign Command snapshot leaked items: %+v err=%v", foreignItems, err)
 	}
 	for _, who := range []string{"", "not-analyst"} {
-		granted, err := owner.CanRead(ctx, who, demoTenant, demoEnvironment, queue.Incident, "incident-a")
+		granted, err := ws.CommandOwner.CanRead(ctx, who, demoTenant, demoEnvironment, queue.Incident, "incident-a")
 		if err != nil || granted {
 			t.Fatalf("unknown Command principal authorized: %q", who)
 		}
 	}
-	for _, bad := range []struct{ principal, tenant, environment, incident string }{
-		{"untrusted", demoTenant, demoEnvironment, "incident-a"},
-		{"analyst", "foreign", demoEnvironment, "incident-a"},
-		{"analyst", demoTenant, "prod", "incident-a"},
-		{"analyst", demoTenant, demoEnvironment, "other-incident"},
-	} {
-		_, err := (demoSharedLinks{}).ReadAuthorizedIncidentCaseReferences(ctx,
-			bad.principal, bad.tenant, bad.environment, bad.incident)
-		if err == nil {
-			t.Fatalf("Shared link authority accepted an invalid scope %+v", bad)
-		}
+	// Commander can read Incident ONLY, never Task, Case, Alert, Govern Result, or Timeline source.
+	if ok, err := ws.CommandOwner.CanRead(ctx, "commander", demoTenant, demoEnvironment, queue.Task, "task-a"); err != nil || ok {
+		t.Fatalf("commander unexpectedly granted Task.read: ok=%v err=%v", ok, err)
 	}
-	linked, err := owner.ReadAuthorizedLinkedCases(ctx, "commander", demoTenant,
-		demoEnvironment, "incident-a")
+	if govRes, err := ws.Govern.ReadAuthorizedGovernResult(ctx, "commander", demoTenant, demoEnvironment, "result-a"); err != nil || govRes != nil {
+		t.Fatalf("commander unexpectedly granted Govern Result.read: %+v err=%v", govRes, err)
+	}
+	linked, err := ws.CommandOwner.ReadAuthorizedLinkedCases(ctx, "commander", demoTenant, demoEnvironment, "incident-a")
 	if err != nil || linked == nil || len(linked.Cases) != 0 {
 		t.Fatalf("Commander obtained Investigate Case owner data: %+v, %v", linked, err)
 	}
-	linked, err = owner.ReadAuthorizedLinkedCases(ctx, "analyst", demoTenant,
-		demoEnvironment, "incident-a")
-	if err != nil || linked == nil || len(linked.Cases) != 1 ||
-		linked.Cases[0].CaseID != "case-a" {
+	linked, err = ws.CommandOwner.ReadAuthorizedLinkedCases(ctx, "analyst", demoTenant, demoEnvironment, "incident-a")
+	if err != nil || linked == nil || len(linked.Cases) != 1 || linked.Cases[0].CaseID != "case-a" {
 		t.Fatalf("Case owner didn't independently grant analyst: %+v, %v", linked, err)
 	}
-	if c, err := (demoInvestigateCaseOwner{}).ReadAuthorizedCaseIdentity(ctx,
-		"commander", demoTenant, demoEnvironment, "case-a"); err != nil || c != nil {
-		t.Fatal("Command principal obtained Investigate Case identity")
+	if _, err := srcBridge.ResolveSourceIdentity(ctx, "foreign", demoEnvironment, "case-a", "source-v1"); err == nil {
+		t.Fatal("source bridge accepted foreign tenant")
+	}
+	if _, err := srcBridge.ResolveSourceIdentity(ctx, demoTenant, demoEnvironment, "case-a", "unknown-source"); err == nil {
+		t.Fatal("source bridge accepted unknown source reference")
+	}
+	if _, err := (&localDemoSourceBridge{}).ResolveSourceIdentity(ctx, demoTenant, demoEnvironment, "case-a", "source-v1"); err == nil {
+		t.Fatal("nil case bridge must fail closed")
+	}
+	if dec, _ := srcBridge.AuthorizeSourceRead(ctx, timeline.PrincipalIdentity{
+		ActorRef: "analyst", TenantRef: "other", EnvironmentRef: demoEnvironment,
+	}, timeline.SourceOwnerIdentity{Tenant: demoTenant, Environment: demoEnvironment}, "perm.shared-capabilities.telemetry-event.read"); dec != "deny" {
+		t.Fatalf("cross-tenant source read must deny, got %q", dec)
+	}
+	if _, _, err := buildSeededLocalWorkspace("relative-path-rejected"); err == nil {
+		t.Fatal("relative workspace dir must fail closed")
+	}
+	if s, err := newDemoSecrets(); err == nil {
+		if _, _, err := newLocalDemoHandlerInDir(s, "relative-path-rejected"); err == nil {
+			t.Fatal("newLocalDemoHandlerInDir with relative dir must fail closed")
+		}
 	}
 }
 
@@ -381,7 +401,6 @@ func TestLocalBrowserStartupRejectsBadSecretsListenerAndConsole(t *testing.T) {
 	}
 }
 
-
 func TestLocalBrowserRefusesFailedOperatingSystemEntropyBeforeListening(t *testing.T) {
 	var output bytes.Buffer
 	err := runLocalBrowserFromEntropy(context.Background(), &output,
@@ -396,7 +415,6 @@ func TestLocalBrowserRefusesFailedOperatingSystemEntropyBeforeListening(t *testi
 		t.Fatalf("identical role credentials started local server: %v output=%q", err, output.String())
 	}
 }
-
 
 func TestLocalBrowserCaseTimelineOpensOnlyFreshlyAuthorizedSource(t *testing.T) {
 	secrets, err := newDemoSecrets()

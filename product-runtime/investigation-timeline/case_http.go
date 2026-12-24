@@ -58,7 +58,7 @@ func (h *CaseTimelineHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(query["case_id"]) != 1 || len(query) > 9 {
+	if err != nil || len(query["case_id"]) != 1 || len(query) > 14 {
 		writeCaseTimelineError(w, http.StatusBadRequest)
 		return
 	}
@@ -66,13 +66,19 @@ func (h *CaseTimelineHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	// The JSON API remains strict: only explicit HTML navigation accepts it.
 	htmlRequested := wantsTimelineHTML(r.Header.Get("Accept"))
 	origin, detailReturn := "", false
-	if _, incidentPresent := query["origin_incident"]; incidentPresent || len(query["origin_view"]) != 0 {
+	var returnFilters workQueueReturnFilters
+	if _, incidentPresent := query["origin_incident"]; incidentPresent || len(query["origin_view"]) != 0 || hasWorkQueueReturnFilterKeys(query) {
 		if !htmlRequested {
 			writeCaseTimelineError(w, http.StatusBadRequest)
 			return
 		}
 		var valid bool
 		origin, detailReturn, valid = extractIncidentReturn(query)
+		if !valid {
+			writeCaseTimelineError(w, http.StatusBadRequest)
+			return
+		}
+		returnFilters, valid = extractWorkQueueReturnFilters(query, origin != "")
 		if !valid {
 			writeCaseTimelineError(w, http.StatusBadRequest)
 			return
@@ -139,6 +145,7 @@ func (h *CaseTimelineHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			if detailReturn {
 				query.Set("origin_view", "detail")
 			}
+			returnFilters.applyToQuery(query)
 		}
 		var rendered bytes.Buffer
 		if err := renderTimelineHTMLWithScope(&rendered, query, Scope{Tenant: scope.Tenant, Environment: scope.Environment}, caseID, selection, result,

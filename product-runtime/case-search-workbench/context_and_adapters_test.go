@@ -539,17 +539,32 @@ func TestCommandStoreIncidentReadAdapterAndInvestigateContextEnvelope(t *testing
 		t.Fatalf("cross-env projection must fail closed, got %+v", bypassEnv)
 	}
 
-	// Project Investigate Case -> Command and verify live return re-authorization!
-	envCase := ws.ProjectInvestigateContext(ctx, caller, contextenvelope.Input{
+	// CTX-01: Investigate-only caller lacking Command permissions MUST be denied when targeting DestinationProduct "Command",
+	// even when client supplies forged DestinationAuthorization=AuthorizationAllow!
+	if deniedCmd := ws.ProjectInvestigateContext(ctx, caller, contextenvelope.Input{
 		SourceProduct: "Investigate", DestinationProduct: "Command",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
 		DestinationRequiresEnvironment: true, EnvironmentCompatible: true,
 		DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
 		ReturnOrigin: "/investigate/cases/" + cRec.CaseID,
+	}); deniedCmd.State != contextenvelope.StatePermissionDenied || deniedCmd.ServerAuthorized {
+		t.Fatalf("CTX-01: caller without Command permission must be denied Command destination, got %+v", deniedCmd)
+	}
+
+	// Project Investigate Case -> Command with real Command read permission (server-computed auth ignores forged client flags)!
+	crossProductCaller := caller
+	crossProductCaller.Permissions = append(append([]string(nil), caller.Permissions...), workqueue.PermCommandRead)
+	envCase := ws.ProjectInvestigateContext(ctx, crossProductCaller, contextenvelope.Input{
+		SourceProduct: "Investigate", DestinationProduct: "Command",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		DestinationRequiresEnvironment: false, EnvironmentCompatible: false,
+		DestinationAuthorization: contextenvelope.AuthorizationDeny, ContextFresh: false,
+		ReturnOrigin: "/investigate/cases/" + cRec.CaseID,
 	})
-	if envCase.State != contextenvelope.StateContextValid || envCase.ReturnOrigin != "/investigate/cases/"+cRec.CaseID {
-		t.Fatalf("expected valid case projection, got %+v", envCase)
+	if envCase.State != contextenvelope.StateContextValid || !envCase.ServerAuthorized || envCase.ReturnOrigin != "/investigate/cases/"+cRec.CaseID {
+		t.Fatalf("expected valid server-authorized case projection, got %+v", envCase)
 	}
 	if eval := ws.EvaluateInvestigateReturn(ctx, caller, envCase); !eval.Allowed || eval.Scrubbed || eval.ReturnOrigin != "/investigate/cases/"+cRec.CaseID {
 		t.Fatalf("expected allowed case return, got %+v", eval)

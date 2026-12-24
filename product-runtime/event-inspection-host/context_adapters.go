@@ -1103,33 +1103,147 @@ func (p *IntersectedInspectionAccessPolicy) CanDraftPivot(ctx context.Context, s
 // CAP-SET-004 — Event Inspection Context Envelope Projection & Return Guard
 // -------------------------------------------------------------------------
 
+// MountedRoutes returns the exact HTTP POST routes genuinely mounted by NewUnifiedInvestigateHandler
+// (CTX-02 / R-15) — never claiming unmounted GET or foreign product paths.
+func MountedRoutes() []contextenvelope.RouteEntry {
+	return []contextenvelope.RouteEntry{
+		{Path: route, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
+		{Path: pivotRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead, eventsearch.PermissionSearchExecute}},
+		{Path: searchExecuteRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute}},
+		{Path: searchStatusRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead}},
+		{Path: searchCancelRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute}},
+		{Path: searchRetryRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute}},
+		{Path: searchResultsRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
+		{Path: actionFieldCopyRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionTelemetryRead}},
+		{Path: actionCaseLinkRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
+		{Path: actionArtifactProposalRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionTelemetryRead}},
+		{Path: actionEvidenceCandidateRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionTelemetryRead}},
+	}
+}
+
+// InspectionRouteRegistry binds Event Inspection & Search context-envelope transitions to the
+// exact mounted HTTP routes plus the logical /investigate/event-search and /investigate/jobs
+// domain surface contracts (explicitly labeled SurfaceDomainContract, CTX-02 / R-15).
+func InspectionRouteRegistry() *contextenvelope.RouteRegistry {
+	entries := append(MountedRoutes(),
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/event-search",
+			OwnerModule:         "event-search-frontend",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			RequiredPermissions: []string{eventsearch.PermissionSearchExecute, eventsearch.PermissionSearchJobRead},
+		},
+		contextenvelope.RouteEntry{
+			Path:                "/investigate/jobs",
+			OwnerModule:         "event-search",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead},
+		},
+	)
+	reg, err := contextenvelope.NewRouteRegistry(entries...)
+	if err != nil {
+		panic("invalid InspectionRouteRegistry: " + err.Error())
+	}
+	return reg
+}
+
+var inspectionRegistry = InspectionRouteRegistry()
+
 type pivotReturnAuthorizer struct {
-	session Session
+	session           Session
+	req               Request
+	search            SearchOwner
+	searchPreVerified bool
+}
+
+func (a pivotReturnAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
+	return inspectionRegistry
+}
+
+func (a pivotReturnAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	if ctx == nil || ctx.Err() != nil || nilAuthority(a.search) {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !validInspectionSessionScope(a.session, req.DestinationTenantRef, req.EnvironmentRef) {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if strings.ToLower(strings.TrimSpace(req.DestinationProduct)) != "investigate" {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !a.searchPreVerified {
+		ok, err := a.search.CanInspectSearchResult(ctx, a.session, a.req)
+		if err != nil || !ok {
+			return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+		}
+	}
+	now := time.Now().UTC()
+	exp := now.Add(15 * time.Minute)
+	envCompat := req.EnvironmentRef != "" && req.EnvironmentRef == a.session.Environment && req.EnvironmentTenantRef == req.DestinationTenantRef
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        true,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: true,
+		EnvironmentCompatible:          envCompat,
+		IssuedAt:                       &now,
+		ExpiresAt:                      &exp,
+	}, nil
 }
 
 func (a pivotReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
-	if ctx == nil || ctx.Err() != nil {
+	if ctx == nil || ctx.Err() != nil || nilAuthority(a.search) {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	if req.TenantRef != a.session.Tenant || req.EnvironmentRef != a.session.Environment {
+	if !validInspectionSessionScope(a.session, req.TenantRef, req.EnvironmentRef) {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
 	if req.ProductRoot == "investigate" && req.Collection == "event-search" && len(req.EmbeddedObjectRefs) == 0 {
-		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		if a.searchPreVerified {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		ok, err := a.search.CanInspectSearchResult(ctx, a.session, a.req)
+		if err == nil && ok {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
 	}
 	return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 }
 
-// InspectionReturnRouteAuthorizer implements contextenvelope.ReturnRouteAuthorizer against
-// live CanonicalInspectionAccessPolicy canonical permissions for Event Search & Event Inspection routes.
+// InspectionReturnRouteAuthorizer implements contextenvelope.ReturnRouteAuthorizer,
+// DestinationContextAuthorizer, and RouteRegistryProvider against live CanonicalInspectionAccessPolicy
+// permissions (plus optional SearchJobStore & QueryExecutionStore for Search Job returns, CTX-01..03).
 type InspectionReturnRouteAuthorizer struct {
 	session Session
 	policy  *CanonicalInspectionAccessPolicy
+	jobs    eventsearch.SearchJobStore
+	execs   eventsearch.QueryExecutionStore
+	now     func() time.Time
 }
 
 // NewInspectionReturnRouteAuthorizer constructs a fail-closed ReturnRouteAuthorizer for Inspection transitions.
 func NewInspectionReturnRouteAuthorizer(session Session, policy *CanonicalInspectionAccessPolicy) *InspectionReturnRouteAuthorizer {
-	return &InspectionReturnRouteAuthorizer{session: session, policy: policy}
+	return &InspectionReturnRouteAuthorizer{
+		session: session,
+		policy:  policy,
+		now:     func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// WithStores attaches durable SearchJobStore and QueryExecutionStore so /investigate/jobs/<id>
+// returns re-verify job state, execution binding, TTL expiry, and live source grants (CTX-03).
+func (a *InspectionReturnRouteAuthorizer) WithStores(jobs eventsearch.SearchJobStore, execs eventsearch.QueryExecutionStore) *InspectionReturnRouteAuthorizer {
+	if a != nil {
+		a.jobs = jobs
+		a.execs = execs
+	}
+	return a
+}
+
+// RouteRegistry implements contextenvelope.RouteRegistryProvider (CTX-02 / R-15).
+func (a *InspectionReturnRouteAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
+	return inspectionRegistry
 }
 
 func validInspectionSessionScope(session Session, tenantRef, envRef string) bool {
@@ -1149,7 +1263,44 @@ func validInspectionSessionScope(session Session, tenantRef, envRef string) bool
 	return true
 }
 
-// AuthorizeReturnRoute re-authorizes Investigate Event Search and Event Inspection routes.
+// AuthorizeDestinationContext computes destination authorization, freshness, and environment
+// compatibility strictly server-side from live CanonicalInspectionAccessPolicy (CTX-01).
+func (a *InspectionReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	if a == nil || a.policy == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !validInspectionSessionScope(a.session, req.DestinationTenantRef, req.EnvironmentRef) {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	destProd := strings.ToLower(strings.TrimSpace(req.DestinationProduct))
+	if destProd != "" && destProd != "investigate" {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	a.policy.mu.RLock()
+	hasAny := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchExecute) ||
+		a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchJobRead) ||
+		a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionTelemetryRead)
+	a.policy.mu.RUnlock()
+	if !hasAny {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	now := time.Now().UTC()
+	if a.now != nil {
+		now = a.now().UTC()
+	}
+	exp := now.Add(15 * time.Minute)
+	envCompat := req.EnvironmentRef != "" && req.EnvironmentRef == a.session.Environment && req.EnvironmentTenantRef == req.DestinationTenantRef
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        true,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: true,
+		EnvironmentCompatible:          envCompat,
+		IssuedAt:                       &now,
+		ExpiresAt:                      &exp,
+	}, nil
+}
+
+// AuthorizeReturnRoute re-authorizes Investigate Event Search, Event Inspection, and Search Job routes.
 func (a *InspectionReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
 	if a == nil || a.policy == nil || ctx == nil || ctx.Err() != nil {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
@@ -1158,28 +1309,103 @@ func (a *InspectionReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Conte
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
 	a.policy.mu.RLock()
-	canSearch := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchJobRead) ||
-		a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchExecute)
+	canExec := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchExecute)
+	canJobRead := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionSearchJobRead)
 	canEvent := a.policy.hasPermLocked(a.session.Principal, a.session.Tenant, a.session.Environment, eventsearch.PermissionTelemetryRead)
+	hasAnySource := false
+	for sk, on := range a.policy.sources {
+		if on && sk.principal == a.session.Principal && sk.tenant == a.session.Tenant && sk.env == a.session.Environment {
+			hasAnySource = true
+			break
+		}
+	}
 	a.policy.mu.RUnlock()
+	canSearch := canJobRead || canExec
 
 	switch req.Collection {
-	case "", "event-search":
+	case "event-search":
 		if len(req.EmbeddedObjectRefs) == 0 && canSearch {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 1 {
+			switch req.EmbeddedObjectRefs[0] {
+			case "execute", "cancel", "retry":
+				if canExec && hasAnySource {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "status":
+				if canJobRead && hasAnySource {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			case "results":
+				if canJobRead && canEvent && hasAnySource {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
+			}
 		}
 		if canSearch {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
 		}
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	case "event-inspection":
-		if len(req.EmbeddedObjectRefs) == 0 && canEvent {
+		if len(req.EmbeddedObjectRefs) == 0 && canJobRead && canEvent && hasAnySource {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 		}
 		if canSearch {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
 		}
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	case "jobs":
+		// CTX-03: Returning to a Search Job MUST verify BOTH PermissionSearchJobRead AND PermissionTelemetryRead,
+		// durable Job state, ExecutionStore binding + non-expired TTL, and live source grants for every source!
+		if !canJobRead || !canEvent || !hasAnySource {
+			if canSearch {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+			}
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.jobs == nil || a.execs == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		}
+		job, err := a.jobs.Get(ctx, req.TenantRef, req.EmbeddedObjectRefs[0])
+		if err != nil || job.Provenance.TenantRef != req.TenantRef || job.Provenance.EnvironmentRef != req.EnvironmentRef || len(job.Provenance.Sources) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		}
+		if job.State != eventsearch.JobCompleted && job.State != eventsearch.JobPartial {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		}
+		execRec, eErr := a.execs.GetExecution(ctx, req.TenantRef, job.RunID)
+		now := time.Now().UTC()
+		if a.now != nil {
+			now = a.now().UTC()
+		}
+		if eErr != nil || eventsearch.ValidateExecutionBinding(job, execRec) != nil || execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		}
+		a.policy.mu.RLock()
+		srcAllowed := true
+		for _, src := range job.Provenance.Sources {
+			if !a.policy.sources[policySourceKey{principal: a.session.Principal, tenant: req.TenantRef, env: req.EnvironmentRef, source: src}] {
+				srcAllowed = false
+				break
+			}
+		}
+		if srcAllowed {
+			for _, rr := range job.ResultRefs {
+				if !a.policy.sources[policySourceKey{principal: a.session.Principal, tenant: req.TenantRef, env: req.EnvironmentRef, source: rr.Source}] {
+					srcAllowed = false
+					break
+				}
+			}
+		}
+		a.policy.mu.RUnlock()
+		if !srcAllowed {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 	default:
 		if canSearch {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/event-search"}, nil
@@ -1188,17 +1414,22 @@ func (a *InspectionReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Conte
 	}
 }
 
-// ProjectInspectionContext validates live Session scope BEFORE invoking contextenvelope.ProjectAuthorized.
+// ProjectInspectionContext computes destination authorization, freshness, and environment
+// compatibility strictly server-side via live CanonicalInspectionAccessPolicy & InspectionRouteRegistry (CTX-01 / CTX-02).
 func ProjectInspectionContext(ctx context.Context, session Session, policy *CanonicalInspectionAccessPolicy, in contextenvelope.Input) contextenvelope.Result {
-	if policy == nil || !validInspectionSessionScope(session, in.DestinationTenantRef, in.EnvironmentRef) {
-		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
-	}
-	return contextenvelope.ProjectAuthorized(ctx, in, NewInspectionReturnRouteAuthorizer(session, policy))
+	authz := NewInspectionReturnRouteAuthorizer(session, policy)
+	return contextenvelope.ProjectServerAuthorized(ctx, in, authz, authz, inspectionRegistry)
 }
 
 // EvaluateInspectionReturn re-authorizes a projected Inspection Context Envelope on return
-// strictly using Session.AuthorizedEnvironments without synthesizing missing environment grants.
+// strictly using Session.AuthorizedEnvironments and live session tenant/environment validation (CTX-03).
 func EvaluateInspectionReturn(ctx context.Context, session Session, policy *CanonicalInspectionAccessPolicy, authorizedTenants []string, envelope contextenvelope.Result) contextenvelope.ReturnEvaluation {
+	if policy == nil || !validStrictSessionIdent(session.Principal) || !validStrictSessionIdent(session.Tenant) || !validStrictSessionIdent(session.Environment) {
+		return contextenvelope.ReturnEvaluation{
+			Allowed: false, Scrubbed: true, Reason: "session-scope-invalid",
+			ProtectedRefsVisible: false, TraceMinimalOnly: true,
+		}
+	}
 	scope := contextenvelope.ReturnScope{
 		TenantRef:              session.Tenant,
 		EnvironmentRef:         session.Environment,

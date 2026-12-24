@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "work_unit": "E11-REMED-006A-CMD",
+  "title": "Lot 6 — Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
+  "result": "ACCEPTED",
+  "pull_request": 267,
+  "pr_head_commit": "ada3d55418b45c1db753799953c7b0df3af7be5e",
+  "merged_commit": "7e6cb64061d71dc8e293a6fc4444882d6ea8a2b1",
+  "merged_tree_sha": "f5c0ec4f33f49086652812c8be72e6b82a44db3d",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "0882f3f2-3c5a-491d-b159-ed138eacdbfb",
+    "blocking_findings": 0
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 50954726784,
+      "engineering-kernel-full": 50954726721,
+      "command-investigate-readonly-host": 50954726780,
+      "command-work-queue-runtime": 50954726746,
+      "joint-tree-tests": 50954726713
+    },
+    "post_merge_main_runs": {
+      "command-investigate-readonly-host": 51620714993,
+      "command-work-queue-runtime": 51620715015,
+      "joint-tree-tests": 51620715163,
+      "engineering-kernel_note": "Run 51620715290 failed solely on wall-clock quarterly date-expiry of ENG-DEC-0001 (fresh_until 2026-12-23 vs merge date 2026-12-24); refreshed cleanly in Lot 7 PR #268"
+    },
+    "findings_closed": [
+      "CMD-01",
+      "CMD-02",
+      "CMD-03",
+      "CMD-04",
+      "CMD-05",
+      "CMD-06",
+      "CMD-07",
+      "CMD-08",
+      "CMD-09",
+      "CMD-10"
+    ],
+    "findings_previously_closed": [
+      "CMD-11 (closed in Lot 3 PR #263 / 74d27b15)"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E11-REMED-007A-CTX"
+  ]
+}

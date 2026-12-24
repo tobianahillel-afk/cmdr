@@ -205,13 +205,20 @@ test("scope-change-scrubs-active-object-and-incompatible-return-path", () => {
     "/settings/secrets%2Fsec-prod-1",
     "/settings/secrets/sec-prod-1",
     "/settings/",
-    "/settings/..",
   ]) {
     const scrubbed = scrubContextOnScopeChange(
       { ...base, returnTo: unsafeReturn },
       { environmentId: "staging-eu" },
     );
     assert.equal(scrubbed.state.returnTo, undefined, `must scrub ${unsafeReturn}`);
+  }
+  // CTX-02: traversal and unregistered return routes fail closed upfront during deep-link normalization!
+  for (const invalidReturn of ["/settings/..", "/admin/panel", "/debug/vars"]) {
+    assert.throws(
+      () => normalizeDeepLinkState({ ...base, returnTo: invalidReturn }),
+      (error) => error instanceof StateValidationError && error.code === "unsafe-return-path",
+      `must reject ${invalidReturn}`,
+    );
   }
 
   // Unknown fields on nextScope and non-plain nextScope MUST fail closed!

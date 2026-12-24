@@ -371,6 +371,7 @@ func NewTimelineMutationService(store *FileTimelineEntryStore, policy TimelineCl
 }
 
 type CreateTimelineEntryRequest struct {
+	EntryID            string // optional caller-supplied canonical ID; auto-generated when empty
 	CaseID             string
 	Kind               string // "observed", "inferred", "user-action" ("decision"/"response" blocked locally)
 	SourceTime         string
@@ -422,7 +423,12 @@ func (s *TimelineMutationService) CreateEntry(ctx context.Context, principal Pri
 		return StoredTimelineEntry{}, err
 	}
 	now := s.now()
-	id := newTimelineID("tle")
+	id := strings.TrimSpace(req.EntryID)
+	if id == "" {
+		id = newTimelineID("tle")
+	} else if !tlValidStrictID(id) {
+		return StoredTimelineEntry{}, ErrTimelineInvalidInput
+	}
 	entry := Entry{
 		ID:                 id,
 		Kind:               req.Kind,
@@ -461,6 +467,9 @@ func (s *TimelineMutationService) CreateEntry(ctx context.Context, principal Pri
 		return StoredTimelineEntry{}, err
 	}
 	defer unlock()
+	if _, exists := s.store.entries[k]; exists {
+		return StoredTimelineEntry{}, ErrTimelineConflict
+	}
 	s.store.entries[k] = cloneStoredEntry(rec)
 	if err := s.store.persistLocked(); err != nil {
 		delete(s.store.entries, k)
@@ -470,10 +479,12 @@ func (s *TimelineMutationService) CreateEntry(ctx context.Context, principal Pri
 }
 
 type CorrectTimelineEntryRequest struct {
+	EntryID            string // optional caller-supplied canonical ID; auto-generated when empty
 	PredecessorID      string
 	Kind               string
 	SourceTime         string
 	Timezone           string
+	SourceRef          string // optional replacement source ref (independently re-authorized when non-empty)
 	Provenance         string
 	ClockUncertaintyMS int64
 	Description        string
@@ -499,6 +510,20 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 	if err := s.authorizeLinkedSource(ctx, principal, snap.CaseID, snap.Entry.SourceRef); err != nil {
 		return StoredTimelineEntry{}, err
 	}
+	targetSourceRef := snap.Entry.SourceRef
+	if strings.TrimSpace(req.SourceRef) != "" {
+		if !tlValidStrictID(req.SourceRef) {
+			return StoredTimelineEntry{}, ErrTimelineInvalidInput
+		}
+		if err := s.authorizeLinkedSource(ctx, principal, snap.CaseID, req.SourceRef); err != nil {
+			return StoredTimelineEntry{}, err
+		}
+		targetSourceRef = req.SourceRef
+	}
+	newID := strings.TrimSpace(req.EntryID)
+	if newID != "" && !tlValidStrictID(newID) {
+		return StoredTimelineEntry{}, ErrTimelineInvalidInput
+	}
 	oldKey := timelineStoreKey{principal.TenantRef, req.PredecessorID}
 	unlock, err := s.store.lockAndReload(ctx)
 	if err != nil {
@@ -523,7 +548,13 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 		return StoredTimelineEntry{}, ErrTimelineInvalidInput
 	}
 	now := s.now()
-	newID := newTimelineID("tle")
+	if newID == "" {
+		newID = newTimelineID("tle")
+	}
+	newKey := timelineStoreKey{principal.TenantRef, newID}
+	if _, exists := s.store.entries[newKey]; exists {
+		return StoredTimelineEntry{}, ErrTimelineConflict
+	}
 	newEntry := Entry{
 		ID:                 newID,
 		Kind:               kind,
@@ -531,7 +562,7 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 		SourcePermission:   "allow",
 		Timezone:           req.Timezone,
 		SourceTime:         req.SourceTime,
-		SourceRef:          orig.Entry.SourceRef,
+		SourceRef:          targetSourceRef,
 		Provenance:         strings.TrimSpace(req.Provenance),
 		Version:            orig.Entry.Version + 1,
 		Supersedes:         orig.Entry.ID,
@@ -567,7 +598,6 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 		Action: "timeline-entry.superseded", EntryID: orig.Entry.ID, Rationale: strings.TrimSpace(req.Reason),
 		CorrelationID: principal.CorrelationID,
 	})
-	newKey := timelineStoreKey{principal.TenantRef, newID}
 	s.store.entries[oldKey] = cloneStoredEntry(updatedOld)
 	s.store.entries[newKey] = cloneStoredEntry(newer)
 	if err := s.store.persistLocked(); err != nil {

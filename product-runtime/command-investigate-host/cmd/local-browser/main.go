@@ -1,6 +1,9 @@
-// Command local-browser launches a synthetic, loopback-only demonstration of
-// the existing independently authorized Command -> Investigate HTTP journey.
-// It is NOT a production IAM, storage adapter, Wazuh connector or release.
+// Command local-browser launches a loopback-only demonstration of the
+// independently authorized Command -> Investigate HTTP journey backed by the
+// REAL durable CommandInvestigateWorkspace (FileCommandStore, CanonicalCommandOwner,
+// WorkspaceInvestigateCaseBridge, GovernBoundaryAdapter, FileTimelineEntryStore,
+// and CanonicalTimelineProvider) — zero hardcoded synthetic owners (CMD-12).
+// It is NOT a production IAM, Wazuh connector, or release build.
 package main
 
 import (
@@ -53,7 +56,7 @@ func (s demoSecrets) valid() bool {
 }
 
 // The front-door verifies Basic credentials once for each HTTP request. Both
-// product handlers still consult independent owner-scoped permissions.
+// product handlers still consult independent durable owner-scoped permissions.
 func (s demoSecrets) principal(r *http.Request) string {
 	username, password, ok := r.BasicAuth()
 	if !ok || !s.valid() {
@@ -87,210 +90,201 @@ func (demoCommandSessions) ResolveSession(ctx context.Context, _ *http.Request) 
 	return queue.SessionScope{Principal: principal, Tenant: demoTenant, Environment: demoEnvironment}, nil
 }
 
-type demoCommandOwner struct {
-	linked queue.LinkedCaseOwnerJoin
+// localDemoSourceBridge bridges durable FileTimelineEntryStore source references
+// onto typed object identities while delegating ALL Case and Source authorization
+// to the real workspace WorkspaceCommandAuthorizer and WorkspaceInvestigateCaseBridge.
+type localDemoSourceBridge struct {
+	auth  *host.WorkspaceCommandAuthorizer
+	cases *host.WorkspaceInvestigateCaseBridge
 }
 
-func (demoCommandOwner) List(_ context.Context, tenant, environment string) ([]queue.Item, error) {
-	if tenant != demoTenant || environment != demoEnvironment {
-		return nil, errors.New("scope unavailable")
+func (b *localDemoSourceBridge) ResolveSourceIdentity(ctx context.Context, tenantRef, envRef, caseID, sourceRef string) (timeline.SourceOwnerIdentity, error) {
+	if tenantRef != demoTenant || envRef != demoEnvironment || caseID != "case-a" {
+		return timeline.SourceOwnerIdentity{}, errors.New("unknown source scope")
 	}
-	return []queue.Item{
-		{Kind: queue.Incident, ID: "incident-a", Tenant: demoTenant,
-			Environment: demoEnvironment, Owner: "analyst", Status: "active",
-			UpdatedAt: "2026-10-21T02:00:00Z"},
-		{Kind: queue.Task, ID: "task-a", Tenant: demoTenant,
-			Environment: demoEnvironment, Owner: "analyst", Status: "in-progress",
-			UpdatedAt: "2026-10-21T03:00:00Z"},
-	}, nil
-}
-
-func (demoCommandOwner) CanRead(_ context.Context, principal, tenant, environment string, kind queue.Kind, id string) (bool, error) {
-	if tenant != demoTenant || environment != demoEnvironment {
-		return false, nil
+	if b.cases == nil {
+		return timeline.SourceOwnerIdentity{}, errors.New("case bridge unavailable")
 	}
-	switch kind {
-	case queue.Incident:
-		return (principal == "analyst" || principal == "commander") && id == "incident-a", nil
-	case queue.Task:
-		return principal == "analyst" && id == "task-a", nil
+	objectID := ""
+	switch sourceRef {
+	case "source-v1":
+		objectID = "object-v1"
+	case "source-v2":
+		objectID = "object-v2"
 	default:
-		return false, nil
+		return timeline.SourceOwnerIdentity{}, errors.New("unknown source reference")
+	}
+	return timeline.SourceOwnerIdentity{
+		Reference: sourceRef, Kind: "telemetry-event", ObjectID: objectID,
+		Tenant: tenantRef, Environment: envRef, CaseID: caseID,
+	}, nil
+}
+
+func (b *localDemoSourceBridge) AuthorizeSourceRead(ctx context.Context, principal timeline.PrincipalIdentity, ident timeline.SourceOwnerIdentity, permission string) (string, error) {
+	if ident.Tenant != principal.TenantRef || ident.Environment != principal.EnvironmentRef {
+		return "deny", nil
+	}
+	hasPerm, err := b.auth.HasPermission(ctx, principal.ActorRef, principal.TenantRef, principal.EnvironmentRef, permission)
+	if err != nil || !hasPerm {
+		return "deny", err
+	}
+	return "allow", nil
+}
+
+func analystTimelinePerms() []string {
+	return []string{
+		queue.PermInvestigateCaseRead,
+		"perm.shared-capabilities.timeline-entry.read",
+		"perm.shared-capabilities.telemetry-event.read",
 	}
 }
 
-// The reference grants no Task.read: the Command Task owner independently
-// checks every Task before any status/assignment appears in Incident Detail.
-func (demoCommandOwner) ReadAuthorizedIncidentTaskReferences(ctx context.Context, principal, tenant, environment, incidentID string) ([]queue.IncidentTaskReference, error) {
-	if ctx.Err() != nil {
-		return nil, errors.New("task relationship canceled")
+// buildSeededLocalWorkspace initializes a REAL durable CommandInvestigateWorkspace
+// in workspaceDir with representative synthetic data for local browser exploration (CMD-12).
+func buildSeededLocalWorkspace(workspaceDir string) (*host.CommandInvestigateWorkspace, *localDemoSourceBridge, error) {
+	ws, err := host.NewCommandInvestigateWorkspace(workspaceDir)
+	if err != nil {
+		return nil, nil, err
 	}
-	if (principal != "analyst" && principal != "commander") ||
-		tenant != demoTenant || environment != demoEnvironment || incidentID != "incident-a" {
-		return nil, nil
+	ctx := context.Background()
+	seederPerms := []string{
+		queue.PermCommandRead, queue.PermCommandCoordinate,
+		queue.PermIncidentRead, queue.PermIncidentManage,
+		queue.PermAlertRead, queue.PermAlertManage,
+		queue.PermTaskManage,
+		queue.PermInvestigateCaseRead, queue.PermInvestigateCaseCreate,
+		queue.PermGovernResultRead,
+		"perm.shared-capabilities.timeline-entry.read",
+		"perm.shared-capabilities.telemetry-event.read",
+		timeline.PermTimelineManage,
 	}
-	return []queue.IncidentTaskReference{{
-		IncidentID: incidentID, TaskID: "task-a",
-		Tenant: tenant, Environment: environment,
-	}}, nil
-}
-
-// Demonstration-only Command owner, not browser-provided metadata. A Command
-// Incident reader may lack the narrower canonical overview projection.
-func (demoCommandOwner) ReadAuthorizedIncidentOverview(ctx context.Context, principal, tenant, environment, incidentID string) (*queue.AuthorizedIncidentOverview, error) {
-	if ctx.Err() != nil {
-		return nil, errors.New("source canceled")
+	ws.Auth.Grant("seeder", demoTenant, demoEnvironment, seederPerms...)
+	ws.Auth.GrantOwnerService("seeder", demoTenant, demoEnvironment,
+		queue.OwnerDomainAlertProducer, queue.OwnerDomainFreshnessPublisher)
+	var seedErr error
+	step := func(err error) {
+		if seedErr == nil && err != nil {
+			seedErr = err
+		}
 	}
-	if tenant != demoTenant || environment != demoEnvironment || incidentID != "incident-a" {
-		return nil, nil
+	for _, p := range []string{"seeder", "analyst", "commander"} {
+		step(ws.IdentityDir.RegisterPrincipal(queue.ResolvedCommandPrincipal{
+			PrincipalRef: p, TenantRef: demoTenant, EnvironmentRef: demoEnvironment,
+			Active: true, EligibleForAssignment: true, EligibleForOwnership: true, Availability: "available",
+		}))
 	}
-	if principal != "analyst" {
-		return nil, nil // independently withheld, even for a readable Incident
+	seeder := queue.CommandCallerContext{
+		ActorRef: "seeder", TenantRef: demoTenant, AuthorizedTenants: []string{demoTenant},
+		EnvironmentRef: demoEnvironment, AuthorizedEnvironments: []string{demoEnvironment},
+		Permissions: seederPerms, DeploymentMode: queue.DeploymentInternal, CorrelationID: "corr-local-seed",
 	}
-	return &queue.AuthorizedIncidentOverview{
-		IncidentID: incidentID, Tenant: tenant, Environment: environment,
-		Title: "Suspicious authentication sequence (synthetic)",
-		Priority: "high", Severity: "medium",
-		BusinessImpact: "Identity triage required, business effect unconfirmed",
-		NextAction: "Validate the identity alert against authorized source events (synthetic)",
+	seedTime := time.Now().UTC()
+	freshSeed := &queue.SourceFreshness{
+		Source: "synthetic-command-incident-owner", SourceVersion: "v1",
+		ObservedAt: seedTime.Format(time.RFC3339Nano), Health: "available",
+		PolicyVersion: "v1", AgingAfterSeconds: 300, StaleAfterSeconds: 900,
+	}
+	_, err = ws.IncidentSvc.IngestAlertOrSignal(ctx, seeder, queue.IngestAlertRequest{
+		AlertID: "alert-a", Kind: "alert", DedupKey: "ddk-local-a",
+		Severity: "medium", Confidence: "high", Status: "triaged", Disposition: "linked",
+		SourceRef: "synthetic-command-alert-owner", SourceVersion: "v1", ObservedAt: seedTime,
+	})
+	step(err)
+	_, err = ws.IncidentSvc.CreateOrDeduplicateIncident(ctx, seeder, queue.CreateIncidentRequest{
+		IncidentID: "incident-a", DedupKey: "ddk-local-a",
+		Title:           "Suspicious authentication sequence (synthetic)",
+		Priority:        "high",
+		Urgency:         "high",
+		Impact:          "medium",
+		BusinessImpact:  "Identity triage required, business effect unconfirmed",
+		NextAction:      "Validate the identity alert against authorized source events (synthetic)",
 		NextActionDueAt: "2026-10-21T04:00:00Z",
-		SourceRef: "synthetic-command-incident-owner", SourceVersion: "v1",
-		ObservedAt: "2026-10-21T02:00:00Z",
-	}, nil
-}
-
-// Demonstration-only linked source authority. A readable Incident does NOT
-// imply readable Alert. The relationship and the Alert are independently checked.
-func (demoCommandOwner) ReadAuthorizedIncidentAlertReferences(ctx context.Context, principal, tenant, environment, incidentID string) ([]queue.IncidentAlertReference, error) {
-	if ctx.Err() != nil {
-		return nil, errors.New("alert link source canceled")
+		AlertIDs:        []string{"alert-a"},
+		SourceRef:       "synthetic-command-incident-owner", SourceVersion: "v1",
+		SourceFreshness: freshSeed,
+		Rationale:       "local browser seed",
+	})
+	step(err)
+	tsk, err := ws.TaskSvc.CreateTask(ctx, seeder, queue.CreateTaskRequest{
+		TaskID: "task-a", Title: "Review authentication telemetry (synthetic)",
+		ExpectedResult: "Confirm source authentication sequence",
+		SourceKind:     "incident", SourceID: "incident-a", IncidentID: "incident-a",
+		OwnerRef: "analyst", Priority: "high", SourceFreshness: freshSeed,
+	})
+	step(err)
+	if seedErr == nil {
+		_, err = ws.TaskSvc.TransitionTask(ctx, seeder, "task-a", tsk.Revision, queue.TaskInProgress, "", "local seed in-progress")
+		step(err)
 	}
-	if principal != "analyst" || tenant != demoTenant || environment != demoEnvironment || incidentID != "incident-a" {
-		return nil, nil
+	step(ws.CaseBridge.SeedCase(demoTenant, demoEnvironment, "case-a", "investigating"))
+	if seedErr == nil {
+		_, err = ws.IncidentSvc.OpenOrLinkInvestigateCase(ctx, seeder, "incident-a", "case-a", "", "", "local seed case link")
+		step(err)
 	}
-	return []queue.IncidentAlertReference{{
-		IncidentID: incidentID, AlertID: "alert-a", Tenant: tenant, Environment: environment,
-	}}, nil
-}
-
-// The simulated Alert.read owner is narrower than Incident.read and rechecks
-// caller, tenant and environment on every request.
-func (demoCommandOwner) ReadAuthorizedIncidentAlert(ctx context.Context, principal, tenant, environment, alertID string) (*queue.AuthorizedIncidentAlert, error) {
-	if ctx.Err() != nil {
-		return nil, errors.New("alert source canceled")
-	}
-	if principal != "analyst" || tenant != demoTenant || environment != demoEnvironment || alertID != "alert-a" {
-		return nil, nil
-	}
-	return &queue.AuthorizedIncidentAlert{
-		ID: alertID, Tenant: tenant, Environment: environment,
-		Severity: "medium", Status: "triaged", Disposition: "linked",
-		SourceRef: "synthetic-command-alert-owner", SourceVersion: "v1",
-		ObservedAt: "2026-10-21T02:00:00Z",
-	}, nil
-}
-
-func (o demoCommandOwner) ReadAuthorizedLinkedCases(ctx context.Context, principal, tenant, environment, incidentID string) (*queue.AuthorizedLinkedCases, error) {
-	return o.linked.ReadAuthorizedLinkedCases(ctx, principal, tenant, environment, incidentID)
-}
-
-type demoSharedLinks struct{}
-
-func (demoSharedLinks) ReadAuthorizedIncidentCaseReferences(_ context.Context, principal, tenant, environment, incidentID string) (*queue.AuthorizedIncidentCaseReferences, error) {
-	if tenant != demoTenant || environment != demoEnvironment || incidentID != "incident-a" ||
-		(principal != "analyst" && principal != "commander") {
-		return nil, errors.New("link owner unavailable")
-	}
-	return &queue.AuthorizedIncidentCaseReferences{References: []queue.LinkedCaseReference{{
-		CaseID: "case-a", LinkSource: "synthetic-shared-link", LinkVersion: "v1",
-	}}}, nil
-}
-
-// The Shared synthetic link owner independently authorizes Incident→Result
-// relations; links do not confer Govern Result.read on the destination.
-func (demoSharedLinks) ReadAuthorizedIncidentResultReferences(ctx context.Context, principal, tenant, environment, incidentID string) ([]queue.IncidentResultReference, error) {
-	if ctx.Err() != nil {
-		return nil, errors.New("synthetic relation read canceled")
-	}
-	if principal != "analyst" || tenant != demoTenant || environment != demoEnvironment || incidentID != "incident-a" {
-		return nil, nil
-	}
-	return []queue.IncidentResultReference{{
-		IncidentID: incidentID, ResultID: "result-a",
-		Tenant: tenant, Environment: environment,
-	}}, nil
-}
-
-type demoGovernResultOwner struct{}
-
-// A separate synthetic Govern owner applies Result.read; neither Incident.read
-// nor an authorized Shared relation can release a Result to another principal.
-func (demoGovernResultOwner) ReadAuthorizedGovernResult(ctx context.Context, principal, tenant, environment, resultID string) (*queue.AuthorizedGovernResult, error) {
-	if ctx.Err() != nil {
-		return nil, errors.New("synthetic Govern source canceled")
-	}
-	if principal != "analyst" || tenant != demoTenant || environment != demoEnvironment || resultID != "result-a" {
-		return nil, nil
-	}
-	return &queue.AuthorizedGovernResult{
-		ID: resultID, Tenant: tenant, Environment: environment,
+	ws.Govern.RegisterResult(queue.AuthorizedGovernResult{
+		ID: "result-a", Tenant: demoTenant, Environment: demoEnvironment,
 		RunID: "run-a", Lifecycle: "finalized",
 		Outcome: "verification-failed", Verification: "failed",
-		ResidualRisk: "Identity control status unverified (synthetic)",
-		SourceRef: "synthetic-govern-result-owner",
+		ResidualRisk:  "Identity control status unverified (synthetic)",
+		SourceRef:     "synthetic-govern-result-owner",
 		SourceVersion: "v1", CreatedAt: "2026-10-21T02:10:00Z",
-	}, nil
+	})
+	step(ws.IncidentSvc.LinkGovernResultRef(ctx, seeder, "incident-a", "result-a", "local seed govern link"))
+
+	// Seed real durable FileTimelineEntryStore entries (event-v1 superseded by event-v2)
+	// through TimelineMutationService using the real localDemoSourceBridge!
+	srcBridge := &localDemoSourceBridge{auth: ws.Auth, cases: ws.CaseBridge}
+	tlMutations, err := timeline.NewTimelineMutationService(
+		ws.TimelineStore, localTimelinePolicy{}, ws.CaseBridge, srcBridge,
+	)
+	step(err)
+	seederTL := timeline.PrincipalIdentity{
+		ActorRef: "seeder", TenantRef: demoTenant, AuthorizedTenants: []string{demoTenant},
+		EnvironmentRef: demoEnvironment, AuthorizedEnvironments: []string{demoEnvironment},
+		Permissions: seederPerms, CorrelationID: "corr-local-seed",
+	}
+	if seedErr == nil {
+		_, err = tlMutations.CreateEntry(ctx, seederTL, timeline.CreateTimelineEntryRequest{
+			EntryID: "event-v1", CaseID: "case-a", Kind: "observed",
+			SourceTime: "2026-10-21T02:05:00Z", Timezone: "+00:00",
+			SourceRef: "source-v1", Provenance: "synthetic-telemetry",
+			Rationale: "seed original observed event",
+		})
+		step(err)
+	}
+	if seedErr == nil {
+		_, err = tlMutations.CorrectEntry(ctx, seederTL, timeline.CorrectTimelineEntryRequest{
+			EntryID: "event-v2", PredecessorID: "event-v1", Kind: "observed",
+			SourceTime: "2026-10-21T02:06:00Z", Timezone: "+00:00",
+			SourceRef: "source-v2", Provenance: "synthetic-telemetry",
+			Reason: "seed corrected observed event",
+		})
+		step(err)
+	}
+	if seedErr != nil {
+		return nil, nil, seedErr
+	}
+
+	// Runtime read-only grants:
+	// - analyst: Incident, Task, Alert, Case, Govern Result, and Timeline/Telemetry read.
+	// - commander: Incident read ONLY (independently denied Task, Alert, Case, Govern Result, Timeline).
+	ws.Auth.Grant("analyst", demoTenant, demoEnvironment,
+		queue.PermCommandRead,
+		queue.PermIncidentRead,
+		queue.PermAlertRead,
+		queue.PermInvestigateCaseRead,
+		queue.PermGovernResultRead,
+		"perm.shared-capabilities.timeline-entry.read",
+		"perm.shared-capabilities.telemetry-event.read",
+	)
+	ws.Auth.Grant("commander", demoTenant, demoEnvironment, queue.PermIncidentRead)
+	return ws, srcBridge, nil
 }
 
-type demoInvestigateCaseOwner struct{}
+type localTimelinePolicy struct{}
 
-func (demoInvestigateCaseOwner) ReadAuthorizedCaseIdentity(_ context.Context, principal, tenant, environment, id string) (*queue.AuthorizedCaseIdentity, error) {
-	if principal != "analyst" || tenant != demoTenant || environment != demoEnvironment || id != "case-a" {
-		return nil, nil // denied and absent intentionally indistinguishable
-	}
-	return &queue.AuthorizedCaseIdentity{
-		ID: id, Tenant: tenant, Environment: environment,
-		Status: "investigating", StatusSource: "synthetic-investigate",
-		StatusVersion: "v1", StatusObservedAt: "2026-10-21T02:00:00Z",
-		StatusFreshness: "unknown",
-	}, nil
-}
-
-func syntheticTimeline() timeline.MemoryTimelineData {
-	return timeline.MemoryTimelineData{
-		Principals: []timeline.MemoryTimelinePrincipal{
-			{ID: "analyst", Tenant: demoTenant, Environment: demoEnvironment},
-			{ID: "commander", Tenant: demoTenant, Environment: demoEnvironment},
-		},
-		Cases: []timeline.MemoryTimelineCase{{
-			ID: "case-a", Tenant: demoTenant, Environment: demoEnvironment,
-			Readers: []string{"analyst"}, EntryIDs: []string{"event-v1", "event-v2"},
-		}},
-		Entries: []timeline.MemoryTimelineEntry{
-			{CaseID: "case-a", Readers: []string{"analyst"}, Value: timeline.Entry{
-				ID: "event-v1", Kind: "observed", Tenant: demoTenant,
-				SourceTime: "2026-10-21T02:05:00Z", Timezone: "+00:00",
-				SourceRef: "source-v1", Provenance: "synthetic-telemetry",
-				Version: 1,
-			}},
-			{CaseID: "case-a", Readers: []string{"analyst"}, Value: timeline.Entry{
-				ID: "event-v2", Kind: "observed", Tenant: demoTenant,
-				SourceTime: "2026-10-21T02:06:00Z", Timezone: "+00:00",
-				SourceRef: "source-v2", Provenance: "synthetic-telemetry",
-				Version: 2, Supersedes: "event-v1",
-			}},
-		},
-		Sources: []timeline.MemoryTimelineSource{
-			{Identity: timeline.SourceOwnerIdentity{Reference: "source-v1",
-				ObjectID: "object-v1", Kind: "telemetry-event",
-				Tenant: demoTenant, Environment: demoEnvironment, CaseID: "case-a"},
-				Readers: []string{"analyst"}, Preview: "Synthetic source: original observed event, version 1 (not production evidence)"},
-			{Identity: timeline.SourceOwnerIdentity{Reference: "source-v2",
-				ObjectID: "object-v2", Kind: "telemetry-event",
-				Tenant: demoTenant, Environment: demoEnvironment, CaseID: "case-a"},
-				Readers: []string{"analyst"}, Preview: "Synthetic source: corrected observed event, version 2 (not production evidence)"},
-		},
-	}
+func (localTimelinePolicy) CheckClass2Authority(_ context.Context, _ timeline.TimelineClass2Request) (bool, string, error) {
+	return true, "local-seed-authorized", nil
 }
 
 func isLoopbackHost(value string) bool {
@@ -302,29 +296,58 @@ func isLoopbackHost(value string) bool {
 }
 
 func newLocalDemoHandler(secrets demoSecrets) (http.Handler, error) {
+	dir, err := os.MkdirTemp("", "cmdr-local-browser-*")
+	if err != nil {
+		return nil, err
+	}
+	handler, _, err := newLocalDemoHandlerInDir(secrets, dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	return handler, nil
+}
+
+func newLocalDemoHandlerInDir(secrets demoSecrets, workspaceDir string) (http.Handler, *host.CommandInvestigateWorkspace, error) {
 	if !secrets.valid() {
-		return nil, errors.New("two separate generated demo credentials are required")
+		return nil, nil, errors.New("two separate generated demo credentials are required")
 	}
-	owner := demoCommandOwner{linked: queue.LinkedCaseOwnerJoin{
-		Links: demoSharedLinks{}, Cases: demoInvestigateCaseOwner{},
-	}}
-	command := queue.NewHTTPHandler(demoCommandSessions{}, owner)
-	investigate, err := timeline.NewMemoryCaseTimelineHTTPHandlers(
-		func(r *http.Request) (string, error) {
-			principal := principalFromContext(r.Context())
-			if principal == "" {
-				return "", errors.New("no verified Investigate principal")
-			}
-			return principal, nil
-		}, syntheticTimeline())
+	ws, srcBridge, err := buildSeededLocalWorkspace(workspaceDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	details := queue.NewIncidentDetailHTTPHandlerWithResults(demoCommandSessions{}, owner,
-		demoSharedLinks{}, demoGovernResultOwner{})
-	routes, err := host.NewHandler(command, timeline.WithLocalSourceLinks(investigate.Timeline), details)
+	command := queue.NewHTTPHandler(demoCommandSessions{}, ws.CommandOwner)
+	details := queue.NewIncidentDetailHTTPHandlerWithResults(demoCommandSessions{}, ws.CommandOwner, ws.CommandOwner, ws.Govern)
+	tlAuth := func(r *http.Request) (timeline.PrincipalIdentity, error) {
+		principal := principalFromContext(r.Context())
+		if principal == "" {
+			return timeline.PrincipalIdentity{}, errors.New("no verified Investigate principal")
+		}
+		var perms []string
+		if principal == "analyst" {
+			perms = analystTimelinePerms()
+		}
+		return timeline.PrincipalIdentity{
+			ActorRef: principal, TenantRef: demoTenant, AuthorizedTenants: []string{demoTenant},
+			EnvironmentRef: demoEnvironment, AuthorizedEnvironments: []string{demoEnvironment},
+			Permissions: perms, CorrelationID: "corr-local-browser",
+		}, nil
+	}
+	tlProvider, err := timeline.NewCanonicalTimelineProvider(tlAuth, ws.TimelineStore, ws.CaseBridge, srcBridge)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	tlHandlers, err := timeline.NewCaseInvestigationHTTPHandlers(tlProvider, tlProvider, tlProvider, tlProvider, tlProvider, tlProvider)
+	if err != nil {
+		return nil, nil, err
+	}
+	demoSourcePreview := timeline.NewCanonicalSourcePreviewHTTPHandler(tlProvider, map[string]string{
+		"object-v1": "Synthetic source: original observed event, version 1 (not production evidence)",
+		"object-v2": "Synthetic source: corrected observed event, version 2 (not production evidence)",
+	})
+	routes, err := host.NewHandler(command, timeline.WithLocalSourceLinks(tlHandlers.Timeline), details)
+	if err != nil {
+		return nil, nil, err
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -342,13 +365,13 @@ func newLocalDemoHandler(secrets demoSecrets) (http.Handler, error) {
 		}
 		verified := r.WithContext(context.WithValue(r.Context(), demoPrincipalKey{}, principal))
 		if r.URL.Path == "/demo-source-open" {
-			// Existing memory owner rechecks Case, Entry, typed source and
-			// destination permission; no browser-provided sourceRef is trusted.
-			investigate.OpenSource.ServeHTTP(w, verified)
+			// Explicitly demo-only loopback preview routed through the real
+			// durable CanonicalTimelineProvider (Case, Entry, Source re-authorized).
+			demoSourcePreview.ServeHTTP(w, verified)
 			return
 		}
 		routes.ServeHTTP(w, verified)
-	}), nil
+	}), ws, nil
 }
 
 func runLocalBrowser(ctx context.Context, out io.Writer) error {
@@ -369,7 +392,12 @@ func runLocalBrowserFromEntropy(ctx context.Context, out io.Writer, entropy io.R
 // cannot receive the freshly generated, ephemeral authentication secrets.
 func serveDemo(ctx context.Context, out io.Writer, secrets demoSecrets,
 	listen func(string, string) (net.Listener, error)) error {
-	app, err := newLocalDemoHandler(secrets)
+	dir, err := os.MkdirTemp("", "cmdr-local-browser-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	app, _, err := newLocalDemoHandlerInDir(secrets, dir)
 	if err != nil {
 		return err
 	}

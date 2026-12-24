@@ -336,7 +336,7 @@ test("seventh-mandatory-stale-state-context-bar-and-escape-dismissal-order", () 
   assert.equal(flattenText(deniedMount).includes("event:secret-99"), false);
   assert.equal(findByTag(deniedMount, "a").some((a) => a.attributes.href === "/investigate/cases/secret-case-42"), false);
 
-  // Canonical WCAG Esc dismissal order: modal -> popover -> unpinned inspector -> selection (pinned inspector skipped; null safe).
+  // Scoped keyboard Esc dismissal order: modal -> popover -> unpinned inspector -> selection (pinned inspector skipped; null safe).
   assert.equal(handleWorkspaceEscape(null), null);
   const order = [];
   const focusTarget = new FakeElement("tr");

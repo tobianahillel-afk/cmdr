@@ -224,6 +224,57 @@ func (a *SettingsReturnRouteAuthorizer) hasAnySettingsRead() bool {
 		a.canReadEnvironments() || a.auth.Permissions[PermSettingsHealthRead]
 }
 
+// SettingsRouteRegistry binds Platform Settings context transitions explicitly to logical
+// domain surface contracts (SurfaceDomainContract — platform-settings exposes zero mounted HTTP endpoints, CTX-02 / R-15).
+func SettingsRouteRegistry() *contextenvelope.RouteRegistry {
+	reg, err := contextenvelope.NewRouteRegistry(
+		contextenvelope.RouteEntry{Path: "/settings", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
+		contextenvelope.RouteEntry{Path: "/settings/general", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
+		contextenvelope.RouteEntry{Path: "/settings/context", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
+		contextenvelope.RouteEntry{Path: "/settings/tenants", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
+		contextenvelope.RouteEntry{Path: "/settings/environments", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsEnvironmentRead}},
+		contextenvelope.RouteEntry{Path: "/settings/secrets", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermPlatformSettingsSecretRefRead}},
+		contextenvelope.RouteEntry{Path: "/settings/dependencies", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermPlatformSettingsIntegrationRead}},
+	)
+	if err != nil {
+		panic("invalid SettingsRouteRegistry: " + err.Error())
+	}
+	return reg
+}
+
+var settingsRegistry = SettingsRouteRegistry()
+
+// RouteRegistry implements contextenvelope.RouteRegistryProvider (CTX-02 / R-15).
+func (a *SettingsReturnRouteAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
+	return settingsRegistry
+}
+
+// AuthorizeDestinationContext computes destination authorization, freshness, and environment
+// compatibility strictly server-side from live Settings AuthContext (even when ReturnOrigin == "", CTX-01).
+func (a *SettingsReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Context, req contextenvelope.DestinationContextAuthRequest) (contextenvelope.DestinationContextAuthDecision, error) {
+	if a == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if err := validateCallerScope(a.auth, req.DestinationTenantRef, req.EnvironmentRef); err != nil {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	if !a.hasAnySettingsRead() {
+		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
+	}
+	now := time.Now().UTC()
+	exp := now.Add(15 * time.Minute)
+	envCompat := req.EnvironmentRef == "" || (req.EnvironmentTenantRef == req.DestinationTenantRef &&
+		(a.auth.EnvironmentID == "" || a.auth.EnvironmentID == req.EnvironmentRef))
+	return contextenvelope.DestinationContextAuthDecision{
+		Allowed:                        true,
+		ContextFresh:                   true,
+		DestinationRequiresEnvironment: false,
+		EnvironmentCompatible:          envCompat,
+		IssuedAt:                       &now,
+		ExpiresAt:                      &exp,
+	}, nil
+}
+
 func (a *SettingsReturnRouteAuthorizer) safeSettingsFallback() string {
 	if a.hasAnySettingsRead() {
 		return "/settings"
@@ -280,8 +331,9 @@ func NewContextPreservationService(secrets SecretReferenceStore, deps Dependency
 	}
 }
 
-// ProjectCrossProductContext validates live caller tenant/environment scope BEFORE invoking
-// contextenvelope.ProjectAuthorized, forcing fail-closed denial on any unauthorized destination scope.
+// ProjectCrossProductContext computes destination authorization, freshness, environment compatibility,
+// and return-route authorization strictly server-side via SettingsReturnRouteAuthorizer (or a caller-provided
+// DestinationContextAuthorizer), NEVER trusting declarative client Allow flags (CTX-01 / CTX-02).
 func (s *ContextPreservationService) ProjectCrossProductContext(
 	ctx context.Context,
 	auth AuthContext,
@@ -291,13 +343,26 @@ func (s *ContextPreservationService) ProjectCrossProductContext(
 	if s == nil {
 		return contextenvelope.ProjectAuthorized(ctx, in, nil)
 	}
+	settingsAuthz := NewSettingsReturnRouteAuthorizer(auth, s.secrets, s.deps)
+	var destAuth contextenvelope.DestinationContextAuthorizer = settingsAuthz
+	var reg *contextenvelope.RouteRegistry = settingsRegistry
+	if authorizer == nil {
+		authorizer = settingsAuthz
+	} else {
+		if da, ok := authorizer.(contextenvelope.DestinationContextAuthorizer); ok {
+			destAuth = da
+		}
+		if rp, ok := authorizer.(contextenvelope.RouteRegistryProvider); ok {
+			reg = rp.RouteRegistry()
+		}
+	}
+	var res contextenvelope.Result
 	if err := validateCallerScope(auth, in.DestinationTenantRef, in.EnvironmentRef); err != nil {
 		in.DestinationAuthorization = contextenvelope.AuthorizationDeny
+		res = contextenvelope.ProjectAuthorized(ctx, in, nil)
+	} else {
+		res = contextenvelope.ProjectServerAuthorized(ctx, in, destAuth, authorizer, reg)
 	}
-	if authorizer == nil {
-		authorizer = NewSettingsReturnRouteAuthorizer(auth, s.secrets, s.deps)
-	}
-	res := contextenvelope.ProjectAuthorized(ctx, in, authorizer)
 	scrubbed := in.ReturnOrigin != "" && res.ReturnOrigin != in.ReturnOrigin
 	reason := string(res.Error)
 	if reason == "" {

@@ -228,8 +228,8 @@ func TestCanonicalInspectionAccessPolicyAndContextEnvelope(t *testing.T) {
 		t.Fatalf("L2 #1: cross-tenant inspection projection must fail closed, got %+v", crossProj)
 	}
 
-	// Context Envelope Projection & Return Evaluation!
-	envRes := ProjectInspectionContext(ctx, sess, pol, contextenvelope.Input{
+	// CTX-01: Investigate-only inspection authorizer MUST fail closed when destination is a foreign product (Command).
+	foreignDest := ProjectInspectionContext(ctx, sess, pol, contextenvelope.Input{
 		SourceProduct: "Investigate", DestinationProduct: "Command",
 		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
 		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
@@ -237,8 +237,21 @@ func TestCanonicalInspectionAccessPolicyAndContextEnvelope(t *testing.T) {
 		DestinationAuthorization: contextenvelope.AuthorizationAllow, ContextFresh: true,
 		ReturnOrigin: "/investigate/event-search",
 	})
-	if envRes.State != contextenvelope.StateContextValid || envRes.ReturnOrigin != "/investigate/event-search" {
-		t.Fatalf("expected valid inspection context projection, got %+v", envRes)
+	if foreignDest.State != contextenvelope.StatePermissionDenied || foreignDest.ServerAuthorized {
+		t.Fatalf("CTX-01: foreign destination product must fail closed under Investigate-only authorizer, got %+v", foreignDest)
+	}
+
+	// Context Envelope Projection & Return Evaluation (server-computed destination auth, ignoring forged client flags)!
+	envRes := ProjectInspectionContext(ctx, sess, pol, contextenvelope.Input{
+		SourceProduct: "Command", DestinationProduct: "Investigate",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		DestinationRequiresEnvironment: false, EnvironmentCompatible: false,
+		DestinationAuthorization: contextenvelope.AuthorizationDeny, ContextFresh: false,
+		ReturnOrigin: "/investigate/event-search",
+	})
+	if envRes.State != contextenvelope.StateContextValid || !envRes.ServerAuthorized || envRes.ReturnOrigin != "/investigate/event-search" {
+		t.Fatalf("expected valid server-authorized inspection context projection, got %+v", envRes)
 	}
 	evalOK := EvaluateInspectionReturn(ctx, sess, pol, []string{"tenant-a"}, envRes)
 	if !evalOK.Allowed || evalOK.Scrubbed || evalOK.ReturnOrigin != "/investigate/event-search" {
@@ -251,8 +264,13 @@ func TestCanonicalInspectionAccessPolicyAndContextEnvelope(t *testing.T) {
 	}
 
 	authz := NewInspectionReturnRouteAuthorizer(sess, pol)
+	// CTX-03: With zero authorized sources after RevokeSource above, event-inspection MUST deny fail-closed!
+	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "event-inspection"}); d.Allowed {
+		t.Fatalf("event-inspection without any authorized source must fail closed, got %+v", d)
+	}
+	pol.AllowSource("inv-1", "tenant-a", "prod", "edr")
 	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "event-inspection"}); !d.Allowed {
-		t.Fatalf("event-inspection collection must allow, got %+v", d)
+		t.Fatalf("event-inspection collection with live source grant must allow, got %+v", d)
 	}
 	if d, _ := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate", Collection: "event-search", EmbeddedObjectRefs: []string{"ev-1"}}); d.Allowed || d.SafeFallbackRoute != "/investigate/event-search" {
 		t.Fatalf("object ref on event-search must scrub to /investigate/event-search, got %+v", d)

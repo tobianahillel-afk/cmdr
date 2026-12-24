@@ -25,7 +25,21 @@ type SessionResolver interface {
 	ResolveSession(ctx context.Context, request *http.Request) (SessionScope, error)
 }
 
-// NewHTTPHandler is a single read-only Command-owned route for six system
+// restoreViewCompatible reports whether restore=1 focus selection of kind
+// ("Incident" or "Task") is compatible with the requested canonical SystemView.
+// Cross-type views (e.g. view=tasks with Incident or view=incidents with Task)
+// always fail closed with 400 before session or owner access.
+func restoreViewCompatible(selectionType string, view View) bool {
+	switch selectionType {
+	case string(Incident):
+		return view == All || view == Incidents || view == Unassigned || view == SLARisk || view == MyWork
+	case string(Task):
+		return view == All || view == Tasks || view == Unassigned || view == SLARisk || view == MyWork
+	default:
+		return false
+	}
+}
+
 // Work Queue views. There are deliberately no view-specific routes, no saved
 // view persistence and no client-selected authorization scope.
 func NewHTTPHandler(sessions SessionResolver, owner Owner) http.Handler {
@@ -137,15 +151,16 @@ func NewHTTPHandler(sessions SessionResolver, owner Owner) http.Handler {
 			}
 		}
 		// A read-only return or linked Task navigation may locate an object
-		// on its CURRENTLY authorized Work Queue page. The hint is not an ACL.
-		// Strictly opt-in HTML; JSON and ordinary selection remain page-bound.
+		// on its CURRENTLY authorized Work Queue page, preserving strictly
+		// validated presentation filters (view, status, owner, group, sort).
+		// The hint is never an ACL. Strictly opt-in HTML; JSON, explicit
+		// cursors, cross-type views, and scope/unknown params fail closed (400).
 		focusSelection := ""
 		if values["restore"] != nil {
 			selectionType, _, hasType := strings.Cut(selection, ":")
 			if values["restore"][0] != "1" || !hasType ||
-				!((selectionType == string(Incident) && view == Incidents) ||
-					(selectionType == string(Task) && view == Tasks)) ||
-				pageCursor != "" || len(values) != 3 ||
+				!restoreViewCompatible(selectionType, view) ||
+				pageCursor != "" ||
 				!strings.Contains(r.Header.Get("Accept"), "text/html") {
 				http.Error(w, "invalid incident return context", http.StatusBadRequest)
 				return

@@ -93,21 +93,26 @@ func TestLocalBrowserIncidentDetailUsesFreshCommandAndIndependentCaseOwners(t *t
 	if casePage.StatusCode != http.StatusOK || !strings.Contains(demoBody(t, casePage), "event-v1") {
 		t.Fatal("Incident Detail link lost the independent Case owner")
 	}
+	// Commander holds ONLY PermIncidentRead on the real durable CanonicalCommandOwner:
+	// it can read the Incident header, while Alert-derived Severity, linked Alerts,
+	// linked Tasks, linked Cases, Govern Results, and Timeline remain strictly denied!
 	commandOnly := demoRequest(t, client, s.URL,
 		"/command/incident-detail?incident=incident-a",
 		"commander", secrets.commander, "text/html")
 	body := demoBody(t, commandOnly)
 	if commandOnly.StatusCode != http.StatusOK || strings.Contains(body, "case_id=case-a") ||
 		strings.Contains(body, "event-v1") || strings.Contains(body, "source-v1") ||
-		strings.Contains(body, "Suspicious authentication sequence") ||
-		strings.Contains(body, "Validate the identity alert") ||
+		strings.Contains(body, "Sévérité : medium") ||
 		strings.Contains(body, "task-a") || strings.Contains(body, "Tasks Command liées — lecture réautorisée (aucune modification)\n<ul>") ||
 		strings.Contains(body, "alert-a") || strings.Contains(body, "synthetic-command-alert-owner") ||
 		strings.Contains(body, "result-a") || strings.Contains(body, "synthetic-govern-result-owner") ||
-		!strings.Contains(body, "Informations métier indisponibles") {
-		t.Fatalf("Command-only reader was promoted to Case permission: %d %s", commandOnly.StatusCode, body)
+		!strings.Contains(body, "Sévérité : inconnue") {
+		t.Fatalf("Command-only reader was promoted to Alert/Task/Case/Govern permission: %d %s", commandOnly.StatusCode, body)
 	}
-	for _, tc := range []struct{ path, role, secret string; want int }{
+	for _, tc := range []struct {
+		path, role, secret string
+		want               int
+	}{
 		{"/command/incident-detail?incident=incident-a", "", "", http.StatusUnauthorized},
 		{"/command/incident-detail?incident=incident-a", "analyst", "bad-password", http.StatusUnauthorized},
 		{"/command/incident-detail?incident=unknown", "analyst", secrets.analyst, http.StatusNotFound},
