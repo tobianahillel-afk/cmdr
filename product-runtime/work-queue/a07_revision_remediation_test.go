@@ -274,6 +274,10 @@ func TestA07_MandatoryOptimisticRevisionControlAndConcurrentConflictRejection(t 
 		func() error { _, e := slaSvc.PauseSLA(ctx, alice, Incident, "inc-a07", incRaceRev2, "UTC", "race-pause"); return e },
 		func() error { _, e := prioSvc.RecordDivergenceExplanation(ctx, alice, "inc-a07", incRaceRev2, []string{"priority", "severity"}, "race-div"); return e },
 	)
+	// Deterministically resume inc-a07 if PauseSLA won the 50/50 race above so later breach tests are 100% deterministic.
+	if _, rErr := slaSvc.ResumeSLA(ctx, alice, Incident, "inc-a07", liveTargetRev(store, alice, Incident, "inc-a07"), "resume after race if paused"); rErr != nil && !errors.Is(rErr, ErrCommandConflict) && !errors.Is(rErr, ErrCommandInvariant) {
+		t.Fatalf("ResumeSLA post-race unexpected error: %v", rErr)
+	}
 
 	tskRaceRev := liveTargetRev(store, alice, Task, "tsk-a07-1")
 	runRacePair("TaskAddDependency-concurrent",
