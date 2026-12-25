@@ -57,8 +57,8 @@
     {
       "boundary_id": "case-queue-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.13432144511349,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -73,16 +73,16 @@
     {
       "boundary_id": "command-work-queue-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.22397094430993,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "command-investigate-host-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 91.73399627097577,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -113,8 +113,8 @@
     {
       "boundary_id": "case-search-workbench-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.13539651837525,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     }
