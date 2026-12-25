@@ -5962,8 +5962,8 @@
   },
   {
     "pr_number": 268,
-    "title": "fix(integration): remediate CTX-01..03, CMD-12, INV-S12, R-14..15, ENG-DEC-0001 renewal & §72/§73 inventory (Lot 7)",
-    "head_branch": "fix/post-pr260-lot7-context-integration-ux",
+    "title": "fix(context-ux): Lot 7 (E11-REMED-007A-CTX) — CTX-01..03, CMD-12, INV-S12, R-14..15, §72/§73 & ENG-DEC-0001",
+    "head_branch": "fix/post-pr260-lot7-context-frontend",
     "base_branch": "main",
     "status": "MERGED",
     "disposition": "INCORPORATED",
