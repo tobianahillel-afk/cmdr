@@ -22,7 +22,7 @@
 |---:|---|---:|---|---|
 | 1 | Canonical Product Spec Catalog | **498** | `cmdr-product-spec` (`82e630fc`) | 498 capabilities, 122 requirements, 17 open decisions, 56 active screens |
 | 2 | Engaged Capabilities Started | **35 / 498** | **7.03%** of catalog | Excludes `CAP-INV-112` & `CAP-INV-114` (2 bounded preps); **461** `NOT_STARTED` |
-| 3 | Capabilities with First-Party Implementation | **35 / 498** | **7.03%** of catalog | 14 stdlib-only runtime modules under `product-runtime/` (global coverage **90.91%**) |
+| 3 | Capabilities with First-Party Implementation | **35 / 498** | **7.03%** of catalog | 14 stdlib-only runtime modules under `product-runtime/` (global coverage **90.92%**) |
 | 4 | Capabilities Product-Wired & HTTP/UI Verified | **6 / 35** | **17.14%** of engaged | `CAP-SET-004`, `CAP-INV-002`, `CAP-INV-004`, `CAP-INV-110`, `CAP-CMD-101`, `CAP-CMD-106` (read detail); remaining **29 / 35** are `INTEGRATION_TESTED` domain/service modules |
 | 5 | Capabilities Verified in Bounded Scope | **6 `VERIFIED_BOUNDED`** + **22 `VERIFIED_DOMAIN_BOUNDED`** | **28 / 35** (plus **7 `PARTIAL_BOUNDED`**) | 6 have 0 first-party gaps (only `EXTERNAL_BLOCKED`); 22 have complete domain logic + unmounted HTTP/HTML UI (`PARTIAL`); 7 have explicit first-party domain sub-behavior gaps |
 | 6 | Capabilities Fully Verified Unbounded | **0 / 498** | **0.00%** | Every engaged CAP has >= 1 `EXTERNAL_BLOCKED` dependency (`OPEN-007/008/013/014/015`, `REQ-PROD-006`, external Govern/IAM/KMS/SIEM/Export/Reporting) |
