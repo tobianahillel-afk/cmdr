@@ -28,7 +28,7 @@
     "E12-PROD-005A-CERT"
   ],
   "allowed_paths": [
-    "product-runtime/**",
+    "product-runtime/platform-settings/**",
     "tools/cmdr-dev/**",
     "engineering/**",
     "work/**"

@@ -52,10 +52,10 @@
     "E11-REMED-008A-CERT"
   ],
   "allowed_paths": [
-    "product-runtime/**",
-    "tools/cmdr-dev/**",
     "engineering/**",
-    "work/**"
+    "work/**",
+    "tools/cmdr-dev/**",
+    "tests/**"
   ],
   "forbidden_paths": [
     "cmdr-product-spec/**"
