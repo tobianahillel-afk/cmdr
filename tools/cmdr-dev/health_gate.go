@@ -611,7 +611,7 @@ func evaluateTraceabilityDimension(root string, state CurrentState, graph WorkGr
 		return res
 	}
 
-	certMatrix, err := runCertificationMatrixAudit(root)
+	certMatrix, err := runCertificationMatrixAuditForTraceability(root)
 	if err != nil {
 		res.Errors = append(res.Errors, fmt.Sprintf("certification matrix audit failed: %v", err))
 		return res

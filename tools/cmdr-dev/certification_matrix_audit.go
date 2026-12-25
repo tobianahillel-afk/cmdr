@@ -220,7 +220,32 @@ func containsForbiddenMatrixText(lowerText string) (string, bool) {
 	return "", false
 }
 
+type certificationMatrixAuditOptions struct {
+	checkLedger           bool
+	checkSecurityEvidence bool
+	checkWorkGraph        bool
+}
+
 func runCertificationMatrixAudit(root string) (CertificationMatrixAuditSummary, error) {
+	return runCertificationMatrixAuditWithOptions(root, certificationMatrixAuditOptions{
+		checkLedger:           true,
+		checkSecurityEvidence: true,
+		checkWorkGraph:        true,
+	})
+}
+
+// runCertificationMatrixAuditForTraceability runs the certification matrix audit inside
+// MAINLINE_HEALTH_GATE's traceability dimension without reading security-dimension-owned
+// runtime-security-evidence.json, preserving orthogonal single-dimension fault isolation.
+func runCertificationMatrixAuditForTraceability(root string) (CertificationMatrixAuditSummary, error) {
+	return runCertificationMatrixAuditWithOptions(root, certificationMatrixAuditOptions{
+		checkLedger:           true,
+		checkSecurityEvidence: false,
+		checkWorkGraph:        true,
+	})
+}
+
+func runCertificationMatrixAuditWithOptions(root string, opts certificationMatrixAuditOptions) (CertificationMatrixAuditSummary, error) {
 	summary := CertificationMatrixAuditSummary{
 		DatasetPath:  certificationObligationsJSONPath,
 		MarkdownPath: certificationMatrixMarkdownPath,
@@ -640,24 +665,28 @@ func runCertificationMatrixAudit(root string) (CertificationMatrixAuditSummary, 
 		return summary, fmt.Errorf("product_progress capabilities_fully_verified_unbounded=%d != expected %d", pp.CapabilitiesFullyVerifiedUnbounded, fullyVerifiedUnboundedCaps)
 	}
 
-	var ledger ImplementationLedger
-	if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(implementationLedgerPath)), &ledger); err != nil {
-		return summary, fmt.Errorf("load implementation ledger for product_progress cross-check: %w", err)
-	}
-	ledgerCapSet := make(map[string]bool, len(ledger.Entries))
-	for _, entry := range ledger.Entries {
-		ledgerCapSet[entry.Capability] = true
-	}
-	if len(ledgeredDashboardCaps) != len(ledgerCapSet) {
-		return summary, fmt.Errorf("capability_dashboard ledgered count (%d) != ledger.json entries (%d)", len(ledgeredDashboardCaps), len(ledgerCapSet))
-	}
-	for capID := range ledgerCapSet {
-		if !ledgeredDashboardCaps[capID] {
-			return summary, fmt.Errorf("ledgered capability %s is not marked ledgered=true in capability_dashboard", capID)
+	if opts.checkLedger {
+		var ledger ImplementationLedger
+		if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(implementationLedgerPath)), &ledger); err != nil {
+			return summary, fmt.Errorf("load implementation ledger for product_progress cross-check: %w", err)
 		}
-	}
-	if pp.CapabilitiesFormallyLedgered != len(ledgerCapSet) {
-		return summary, fmt.Errorf("product_progress capabilities_formally_ledgered=%d != ledger.json %d", pp.CapabilitiesFormallyLedgered, len(ledgerCapSet))
+		ledgerCapSet := make(map[string]bool, len(ledger.Entries))
+		for _, entry := range ledger.Entries {
+			ledgerCapSet[entry.Capability] = true
+		}
+		if len(ledgeredDashboardCaps) != len(ledgerCapSet) {
+			return summary, fmt.Errorf("capability_dashboard ledgered count (%d) != ledger.json entries (%d)", len(ledgeredDashboardCaps), len(ledgerCapSet))
+		}
+		for capID := range ledgerCapSet {
+			if !ledgeredDashboardCaps[capID] {
+				return summary, fmt.Errorf("ledgered capability %s is not marked ledgered=true in capability_dashboard", capID)
+			}
+		}
+		if pp.CapabilitiesFormallyLedgered != len(ledgerCapSet) {
+			return summary, fmt.Errorf("product_progress capabilities_formally_ledgered=%d != ledger.json %d", pp.CapabilitiesFormallyLedgered, len(ledgerCapSet))
+		}
+	} else if pp.CapabilitiesFormallyLedgered != len(ledgeredDashboardCaps) {
+		return summary, fmt.Errorf("product_progress capabilities_formally_ledgered=%d != dashboard ledgered count %d", pp.CapabilitiesFormallyLedgered, len(ledgeredDashboardCaps))
 	}
 	if pp.CapabilitiesLedgeredInFlight < 0 || pp.CapabilitiesLedgeredSettled < 0 ||
 		pp.CapabilitiesLedgeredSettled+pp.CapabilitiesLedgeredInFlight != pp.CapabilitiesFormallyLedgered {
@@ -667,29 +696,38 @@ func runCertificationMatrixAudit(root string) (CertificationMatrixAuditSummary, 
 		return summary, fmt.Errorf("product_progress ledgered_percent_of_catalog=%.2f mismatches %d/%d", pp.LedgeredPercentOfCatalog, pp.CapabilitiesFormallyLedgered, pp.CanonicalCatalogCapabilities)
 	}
 
-	var secEvidence RuntimeSecurityEvidence
-	if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), &secEvidence); err != nil {
-		return summary, fmt.Errorf("load runtime security evidence for product_progress cross-check: %w", err)
+	if pp.GlobalRuntimeCoveragePercent <= 0 || pp.GlobalRuntimeCoveragePercent >= 100.0 {
+		return summary, fmt.Errorf("product_progress global_runtime_coverage_percent=%.2f out of valid bounded range (0, 100)", pp.GlobalRuntimeCoveragePercent)
 	}
-	if secEvidence.GlobalCoveragePercent == nil || !almostEqualTwoDecimals(pp.GlobalRuntimeCoveragePercent, *secEvidence.GlobalCoveragePercent) {
-		return summary, fmt.Errorf("product_progress global_runtime_coverage_percent=%.2f mismatches runtime-security-evidence.json", pp.GlobalRuntimeCoveragePercent)
-	}
-
-	var graph WorkGraph
-	if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(graphPath)), &graph); err != nil {
-		return summary, fmt.Errorf("load work graph for product_progress cross-check: %w", err)
-	}
-	acceptedGraphNodes := 0
-	for _, node := range graph.Nodes {
-		if node.Status == "ACCEPTED" {
-			acceptedGraphNodes++
+	if opts.checkSecurityEvidence {
+		var secEvidence RuntimeSecurityEvidence
+		if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(runtimeSecurityEvidencePath)), &secEvidence); err != nil {
+			return summary, fmt.Errorf("load runtime security evidence for product_progress cross-check: %w", err)
+		}
+		if secEvidence.GlobalCoveragePercent == nil || !almostEqualTwoDecimals(pp.GlobalRuntimeCoveragePercent, *secEvidence.GlobalCoveragePercent) {
+			return summary, fmt.Errorf("product_progress global_runtime_coverage_percent=%.2f mismatches runtime-security-evidence.json", pp.GlobalRuntimeCoveragePercent)
 		}
 	}
-	if pp.WorkGraphTotalUnits != len(graph.Nodes) {
-		return summary, fmt.Errorf("product_progress work_graph_total_units=%d != work/graph.json %d", pp.WorkGraphTotalUnits, len(graph.Nodes))
-	}
-	if pp.WorkGraphAcceptedUnits != acceptedGraphNodes {
-		return summary, fmt.Errorf("product_progress work_graph_accepted_units=%d != work/graph.json %d", pp.WorkGraphAcceptedUnits, acceptedGraphNodes)
+
+	if opts.checkWorkGraph {
+		var graph WorkGraph
+		if err := decodeStrict(root, filepath.Join(root, filepath.FromSlash(graphPath)), &graph); err != nil {
+			return summary, fmt.Errorf("load work graph for product_progress cross-check: %w", err)
+		}
+		acceptedGraphNodes := 0
+		for _, node := range graph.Nodes {
+			if node.Status == "ACCEPTED" {
+				acceptedGraphNodes++
+			}
+		}
+		if pp.WorkGraphTotalUnits != len(graph.Nodes) {
+			return summary, fmt.Errorf("product_progress work_graph_total_units=%d != work/graph.json %d", pp.WorkGraphTotalUnits, len(graph.Nodes))
+		}
+		if pp.WorkGraphAcceptedUnits != acceptedGraphNodes {
+			return summary, fmt.Errorf("product_progress work_graph_accepted_units=%d != work/graph.json %d", pp.WorkGraphAcceptedUnits, acceptedGraphNodes)
+		}
+	} else if pp.WorkGraphTotalUnits <= 0 || pp.WorkGraphAcceptedUnits < 0 || pp.WorkGraphAcceptedUnits > pp.WorkGraphTotalUnits {
+		return summary, fmt.Errorf("product_progress work_graph counts invalid (%d/%d)", pp.WorkGraphAcceptedUnits, pp.WorkGraphTotalUnits)
 	}
 
 	// Verify FUNCTIONAL-CERTIFICATION-MATRIX.md matches JSON row-for-row and contains zero forbidden overclaims

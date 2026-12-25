@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,13 +37,12 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 	repoRoot := certMatrixRepoRoot(t)
 	tmp := t.TempDir()
 
-	// Copy dataset, markdown, and cross-checked governance artifacts
+	// Copy only certification matrix dataset & markdown (do NOT couple unit tests to live
+	// mutable ledger.json / runtime-security-evidence.json / work/graph.json, which E2E
+	// single-dimension fault tests mutate independently while expecting code unit tests to stay PASS).
 	for _, rel := range []string{
 		certificationObligationsJSONPath,
 		certificationMatrixMarkdownPath,
-		implementationLedgerPath,
-		runtimeSecurityEvidencePath,
-		graphPath,
 	} {
 		copyFileForMatrixTest(t,
 			filepath.Join(repoRoot, filepath.FromSlash(rel)),
@@ -50,7 +50,6 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		)
 	}
 
-	// Materialize minimal canonical spec files referenced by the dataset
 	raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(certificationObligationsJSONPath)))
 	if err != nil {
 		t.Fatalf("read dataset: %v", err)
@@ -59,6 +58,73 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("unmarshal dataset: %v", err)
 	}
+
+	writeJSON := func(rel string, v any) {
+		dst := filepath.Join(tmp, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", dst, err)
+		}
+		b, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal %s: %v", rel, err)
+		}
+		if err := os.WriteFile(dst, append(b, '\n'), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Synthesize isolated fixture ledger.json matching the dataset's ledgered capabilities
+	var ledgerEntries []ImplementationLedgerEntry
+	for _, row := range doc.CapabilityDashboard {
+		if row.Ledgered {
+			ledgerEntries = append(ledgerEntries, ImplementationLedgerEntry{
+				Capability:      row.Capability,
+				WorkUnit:        "U-" + row.Capability,
+				ManifestPath:    "work/lots/U-" + row.Capability + "/manifest.json",
+				HandoffPath:     "work/lots/U-" + row.Capability + "/HANDOFF.json",
+				RuntimeBoundary: "fixture-boundary",
+				RuntimeRoot:     "product-runtime/fixture/**",
+			})
+		}
+	}
+	writeJSON(implementationLedgerPath, ImplementationLedger{
+		SchemaVersion:       1,
+		LedgerKind:          "verified-runtime-implementation-evidence",
+		ProductSpecBaseline: doc.ProductSpecBaseline,
+		Entries:             ledgerEntries,
+	})
+
+	// Synthesize isolated fixture runtime-security-evidence.json matching dataset coverage
+	cov := doc.ProductProgress.GlobalRuntimeCoveragePercent
+	writeJSON(runtimeSecurityEvidencePath, RuntimeSecurityEvidence{
+		SchemaVersion:         1,
+		Status:                "measured",
+		Reason:                "isolated fixture evidence",
+		SourceCommit:          doc.ReconciledMainCommit,
+		GlobalCoveragePercent: &cov,
+	})
+
+	// Synthesize isolated fixture work/graph.json matching dataset total/accepted unit counts
+	nodes := make([]WorkNode, 0, doc.ProductProgress.WorkGraphTotalUnits)
+	for i := 0; i < doc.ProductProgress.WorkGraphTotalUnits; i++ {
+		status := "IN_PROGRESS"
+		if i < doc.ProductProgress.WorkGraphAcceptedUnits {
+			status = "ACCEPTED"
+		}
+		nodes = append(nodes, WorkNode{
+			ID:     fmt.Sprintf("NODE-%03d", i+1),
+			Title:  "Fixture Node",
+			Type:   "task",
+			Status: status,
+		})
+	}
+	writeJSON(graphPath, WorkGraph{
+		SchemaVersion: 1,
+		GraphKind:     "engineering-work-graph",
+		Nodes:         nodes,
+	})
+
+	// Materialize minimal canonical spec files referenced by the dataset
 	seen := map[string]bool{}
 	for _, r := range append(append([]CertificationObligationRow{}, doc.EngagedObligations...), doc.BoundedPreparations...) {
 		if seen[r.SpecPath] {
@@ -81,25 +147,39 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 }
 
 func TestCertificationMatrixAudit_LiveRepositoryPasses(t *testing.T) {
-	root := certMatrixRepoRoot(t)
-	summary, err := runCertificationMatrixAudit(root)
+	// Verify full cross-file audit against the self-contained fixture (keeps code unit tests
+	// decoupled from live ledger.json / runtime-security-evidence.json during E2E fault injection),
+	// AND verify live dataset + Markdown + canonical spec paths directly on disk.
+	tmp := stageCertificationMatrixFixture(t)
+	summary, err := runCertificationMatrixAudit(tmp)
 	if err != nil {
-		t.Fatalf("expected live certification matrix audit to pass, got: %v", err)
+		t.Fatalf("expected staged full certification matrix audit to pass, got: %v", err)
 	}
 	if summary.Status != "PASS" {
 		t.Fatalf("expected status PASS, got %s", summary.Status)
 	}
-	if summary.EngagedCapabilities != 35 {
-		t.Fatalf("expected 35 engaged capabilities, got %d", summary.EngagedCapabilities)
-	}
-	if summary.EngagedObligations != 324 {
-		t.Fatalf("expected 324 engaged obligations, got %d", summary.EngagedObligations)
+	if summary.EngagedCapabilities != 35 || summary.EngagedObligations != 324 {
+		t.Fatalf("expected 35 CAPs / 324 obligations, got %d / %d", summary.EngagedCapabilities, summary.EngagedObligations)
 	}
 	if summary.BoundedPrepCapabilities != 2 || summary.BoundedPrepObligations != 17 {
 		t.Fatalf("expected 2 bounded preps / 17 obligations, got %d / %d", summary.BoundedPrepCapabilities, summary.BoundedPrepObligations)
 	}
 	if summary.VerifiedSpecPaths < 37 {
 		t.Fatalf("expected at least 37 verified canonical spec files, got %d", summary.VerifiedSpecPaths)
+	}
+
+	// Verify live repository dataset, Markdown parity, and canonical spec paths exist on disk
+	root := certMatrixRepoRoot(t)
+	liveSummary, err := runCertificationMatrixAuditWithOptions(root, certificationMatrixAuditOptions{
+		checkLedger:           false,
+		checkSecurityEvidence: false,
+		checkWorkGraph:        false,
+	})
+	if err != nil {
+		t.Fatalf("expected live repository certification matrix + canonical spec audit to pass, got: %v", err)
+	}
+	if liveSummary.Status != "PASS" || liveSummary.VerifiedSpecPaths < 37 {
+		t.Fatalf("unexpected live summary: %+v", liveSummary)
 	}
 }
 
@@ -337,6 +417,21 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		})
 		if _, err := runCertificationMatrixAudit(tmp3); err == nil || !strings.Contains(err.Error(), "total engaged summary row") {
 			t.Fatalf("expected tampered Markdown total row rejection, got: %v", err)
+		}
+	})
+
+	t.Run("traceability_mode_isolates_security_dimension_while_full_cli_fails_closed", func(t *testing.T) {
+		tmp := stageCertificationMatrixFixture(t)
+		evPath := filepath.Join(tmp, filepath.FromSlash(runtimeSecurityEvidencePath))
+		if err := os.WriteFile(evPath, []byte("{corrupt json\n"), 0o600); err != nil {
+			t.Fatalf("corrupt security evidence: %v", err)
+		}
+		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "runtime security evidence") {
+			t.Fatalf("expected full CLI audit to fail closed on corrupt runtime-security-evidence.json, got: %v", err)
+		}
+		traceSummary, err := runCertificationMatrixAuditForTraceability(tmp)
+		if err != nil || traceSummary.Status != "PASS" {
+			t.Fatalf("expected traceability-scoped audit to remain isolated from security-owned evidence, got summary=%+v err=%v", traceSummary, err)
 		}
 	})
 }
