@@ -611,11 +611,18 @@ func evaluateTraceabilityDimension(root string, state CurrentState, graph WorkGr
 		return res
 	}
 
+	certMatrix, err := runCertificationMatrixAuditForTraceability(root)
+	if err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("certification matrix audit failed: %v", err))
+		return res
+	}
+
 	res.Passed = true
 	res.Status = "PASS"
 	res.Details = append(res.Details,
 		fmt.Sprintf("implementation ledger %d entries verified against spec baseline %s", ledger.Entries, ledger.ProductSpecBaseline),
 		fmt.Sprintf("decision registry %d decisions reconciled with work graph", dec.Decisions),
+		fmt.Sprintf("atomic certification matrix verified (%d engaged CAPs / %d obligations, strict=%.2f%%, %d separate bounded preps)", certMatrix.EngagedCapabilities, certMatrix.EngagedObligations, certMatrix.StrictCompletenessPercent, certMatrix.BoundedPrepCapabilities),
 	)
 	return res
 }

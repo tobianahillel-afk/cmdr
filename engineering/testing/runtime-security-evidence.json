@@ -2,7 +2,7 @@
   "schema_version": 1,
   "status": "measured",
   "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
-  "source_commit": "7e6cb64061d71dc8e293a6fc4444882d6ea8a2b1",
+  "source_commit": "7996f9db9399b5fc57dfa3a66d157a48345c5c64",
   "watched_tree_digest": "sha256:886f0dbfc2133cac902fe5936d1d1035784727f9925f311b74b11a6152f9b46d",
   "global_coverage_percent": 90.85784745464153,
   "scopes": [

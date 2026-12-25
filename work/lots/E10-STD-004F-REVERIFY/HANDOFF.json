@@ -5,18 +5,18 @@
   "predecessor_work_unit": "E10-STD-004A-INPUT",
   "runtime_boundary": "studio-catalog-runtime",
   "runtime_root": "product-runtime/studio-catalog/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "7996f9db9399b5fc57dfa3a66d157a48345c5c64",
+  "attested_tree_sha": "8e25f52474f6db3f3f1b213757c6c52c50e46842",
   "runtime_tree_digest": "sha256:847b08d90dd6457933db212d99791d9b26eabde8ce4b5318eb039383a6302728",
-  "pull_request": 0,
+  "pull_request": 268,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 51681999329,
+    "pull_request_run": 51677048980,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/studio-catalog test -race -count=1 -cover ./...",
       "go -C product-runtime/studio-catalog vet ./...",
@@ -33,14 +33,16 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
-      "local:go-test-race-studio-catalog-runtime-lot7",
-      "branch:fix/post-pr260-lot7-context-frontend"
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/51681999329",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/51677048980",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/51681999316"
     ]
   },
   "invariants": [
     "historical E10-STD-004A-INPUT/HANDOFF.json and prior settled E10-STD-004E-REVERIFY/HANDOFF.json preserved untouched",
-    "in_flight attestation borrows zero prior attested_commit, attested_tree_sha, or CI run IDs",
-    "must be settled with exact post-merge main SHA, tree SHA, and GitHub Actions run IDs in E11-REMED-008A-CERT"
+    "attested_commit 7996f9db9399b5fc57dfa3a66d157a48345c5c64 (PR #268 squash-merged without --admin) is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha 8e25f52474f6db3f3f1b213757c6c52c50e46842 matches git rev-parse 7996f9db9399b5fc57dfa3a66d157a48345c5c64^{tree}",
+    "runtime_tree_digest sha256:847b08d90dd6457933db212d99791d9b26eabde8ce4b5318eb039383a6302728 matches attested_commit for product-runtime/studio-catalog"
   ],
   "product_spec_mutated": false,
   "next_unlocked": []
