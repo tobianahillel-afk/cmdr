@@ -237,7 +237,7 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 
 	t.Run("rejects_unrounded_float_tolerance_p3_1", func(t *testing.T) {
 		tmp := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.EngagedSummary.StrictCompletenessPercent = 70.9949
+			doc.EngagedSummary.StrictCompletenessPercent += 0.0049
 		})
 		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "strict_completeness_percent") {
 			t.Fatalf("expected strict 2-decimal precision rejection, got: %v", err)
@@ -368,7 +368,7 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		}
 
 		tmp2 := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.ProductProgress.WorkGraphAcceptedUnits = 245
+			doc.ProductProgress.WorkGraphAcceptedUnits += 1
 		})
 		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "work_graph_accepted_units") {
 			t.Fatalf("expected work_graph_accepted_units rejection, got: %v", err)
@@ -394,26 +394,64 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 	})
 
 	t.Run("rejects_tampered_markdown_obligation_status_and_dashboard_row_p1_2", func(t *testing.T) {
-		// Mutating OBL-INV-104-06 status ABSENT -> COMPLETE in Markdown must fail closed!
+		// Read current staged dataset so tamper assertions adapt cleanly as capabilities progress while remaining strict.
+		baseTmp := stageCertificationMatrixFixture(t)
+		rawJSON, err := os.ReadFile(filepath.Join(baseTmp, filepath.FromSlash(certificationObligationsJSONPath)))
+		if err != nil {
+			t.Fatalf("read staged dataset: %v", err)
+		}
+		var doc CertificationObligationsDataset
+		if err := json.Unmarshal(rawJSON, &doc); err != nil {
+			t.Fatalf("unmarshal staged dataset: %v", err)
+		}
+
+		// Mutating OBL-INV-104-06 status in Markdown must fail closed!
+		var obl10406 CertificationObligationRow
+		for _, ob := range doc.EngagedObligations {
+			if ob.ID == "OBL-INV-104-06" {
+				obl10406 = ob
+				break
+			}
+		}
+		flippedStatus := "COMPLETE"
+		if obl10406.Status == "COMPLETE" {
+			flippedStatus = "PARTIAL"
+		}
+		oldOblPrefix := fmt.Sprintf("| `%s` | `%s` | `%s` | %s | `%s` |", obl10406.ID, obl10406.Cap, obl10406.SpecRef, obl10406.Summary, obl10406.Status)
+		newOblPrefix := fmt.Sprintf("| `%s` | `%s` | `%s` | %s | `%s` |", obl10406.ID, obl10406.Cap, obl10406.SpecRef, obl10406.Summary, flippedStatus)
 		tmp := mutateMD(t, func(s string) string {
-			return strings.Replace(s, "| `OBL-INV-104-06` | `CAP-INV-104` | `cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/entity-and-relationship-management.md#§10,§12,§16,§25` | Versioned Case-scoped Entity annotations & Entity Pivot Query draft generation (IDs/aliases/time range to Event Search) | `ABSENT` |",
-				"| `OBL-INV-104-06` | `CAP-INV-104` | `cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/entity-and-relationship-management.md#§10,§12,§16,§25` | Versioned Case-scoped Entity annotations & Entity Pivot Query draft generation (IDs/aliases/time range to Event Search) | `COMPLETE` |", 1)
+			return strings.Replace(s, oldOblPrefix, newOblPrefix, 1)
 		})
 		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "atomic obligation row") {
 			t.Fatalf("expected tampered Markdown obligation status rejection, got: %v", err)
 		}
 
-		// Mutating CAP-INV-104 verdict PARTIAL_BOUNDED -> VERIFIED_BOUNDED in Markdown dashboard must fail closed!
+		// Mutating CAP-INV-104 verdict in Markdown dashboard must fail closed!
+		var cap104 CertificationCapabilityRow
+		for _, row := range doc.CapabilityDashboard {
+			if row.Capability == "CAP-INV-104" {
+				cap104 = row
+				break
+			}
+		}
+		flippedVerdict := "VERIFIED_BOUNDED"
+		if cap104.Verdict == "VERIFIED_BOUNDED" {
+			flippedVerdict = "PARTIAL_BOUNDED"
+		}
+		oldDashFrag := fmt.Sprintf("| `%s` | %s |", cap104.Verdict, cap104.NextAction)
+		newDashFrag := fmt.Sprintf("| `%s` | %s |", flippedVerdict, cap104.NextAction)
 		tmp2 := mutateMD(t, func(s string) string {
-			return strings.Replace(s, "| `OBL-INV-104-06`, `OBL-INV-104-07` | `PARTIAL_BOUNDED` |", "| `OBL-INV-104-06`, `OBL-INV-104-07` | `VERIFIED_BOUNDED` |", 1)
+			return strings.Replace(s, oldDashFrag, newDashFrag, 1)
 		})
 		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "capability dashboard row") {
 			t.Fatalf("expected tampered Markdown capability dashboard rejection, got: %v", err)
 		}
 
 		// Mutating actionable column of TOTAL ENGAGED row in Markdown must fail closed!
+		es := doc.EngagedSummary
+		oldTotal := fmt.Sprintf("**%d/%d (%.2f%%)**", es.Complete, es.ActionableObligations, es.ActionableCompletenessPercent)
 		tmp3 := mutateMD(t, func(s string) string {
-			return strings.Replace(s, "**230/262 (87.79%)**", "**262/262 (99.99%)**", 1)
+			return strings.Replace(s, oldTotal, "**999/999 (99.99%)**", 1)
 		})
 		if _, err := runCertificationMatrixAudit(tmp3); err == nil || !strings.Contains(err.Error(), "total engaged summary row") {
 			t.Fatalf("expected tampered Markdown total row rejection, got: %v", err)

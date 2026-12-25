@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for E12-PROD-001A-SEC watched tree anchored to main baseline 22f273e36876ec8f1cea400ac6f03d865b80586d",
-  "source_commit": "22f273e36876ec8f1cea400ac6f03d865b80586d",
-  "watched_tree_digest": "sha256:5e09fa382b89805effb5f3b3540939da8246d47ab6b9242865f9fd7d86415469",
-  "global_coverage_percent": 90.91611809295831,
+  "reason": "Measured runtime security evidence for Increment 2 (E12-PROD-002A-DOMAIN) candidate tree anchored to main 0a08d1626e12b38e513bb6e9eb0011a45ce352e0",
+  "source_commit": "0a08d1626e12b38e513bb6e9eb0011a45ce352e0",
+  "watched_tree_digest": "sha256:1fc46ed6801c6d4759f29fb51196c1da35e282cea8f950d3880ba5697394a5a1",
+  "global_coverage_percent": 90.94159713945173,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
@@ -57,8 +57,8 @@
     {
       "boundary_id": "case-queue-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 90.13432144511349,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -73,16 +73,16 @@
     {
       "boundary_id": "command-work-queue-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 90.22397094430993,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "command-investigate-host-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 91.73399627097577,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -113,8 +113,8 @@
     {
       "boundary_id": "case-search-workbench-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": false,
-      "changed_security_critical_coverage_percent": null,
+      "changed_security_critical": true,
+      "changed_security_critical_coverage_percent": 90.13539651837525,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     }

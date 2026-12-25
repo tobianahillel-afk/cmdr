@@ -500,6 +500,7 @@ type CommandIncidentRecord struct {
 	LinkedCaseIDs     []string               `json:"linked_case_ids,omitempty"`
 	LinkedTaskIDs     []string               `json:"linked_task_ids,omitempty"`
 	LinkedResultIDs   []string               `json:"linked_result_ids,omitempty"`
+	Labels            []string               `json:"labels,omitempty"`
 	SourceRef         string                 `json:"source_ref"`
 	SourceVersion     string                 `json:"source_version"`
 	CloseReason       string                 `json:"close_reason,omitempty"`
@@ -540,6 +541,7 @@ type CommandTaskRecord struct {
 	SourceFreshness   *SourceFreshness     `json:"source_freshness,omitempty"`
 	StalenessAcks     []StalenessAck       `json:"staleness_acks,omitempty"`
 	State             TaskState            `json:"state"`
+	Labels            []string             `json:"labels,omitempty"`
 	DependsOnTaskIDs  []string             `json:"depends_on_task_ids,omitempty"`
 	BlockerReason     string               `json:"blocker_reason,omitempty"`
 	Outcome           string               `json:"outcome,omitempty"`
@@ -996,6 +998,9 @@ func validateCommandSnapshotGraph(snap commandStoreSnapshot) (validatedCommandSn
 				return out, fmt.Errorf("%w: incident staleness ack invariant violation", ErrCommandStoreInvalid)
 			}
 		}
+		if err := validateCommandLabels(inc.Labels); err != nil {
+			return out, fmt.Errorf("%w: incident %s %v", ErrCommandStoreInvalid, inc.IncidentID, err)
+		}
 		if _, dup := incidents[k]; dup {
 			return out, fmt.Errorf("%w: duplicate incident record", ErrCommandStoreInvalid)
 		}
@@ -1070,6 +1075,9 @@ func validateCommandSnapshotGraph(snap commandStoreSnapshot) (validatedCommandSn
 			if ack.MarkedCurrent {
 				return out, fmt.Errorf("%w: task staleness ack invariant violation", ErrCommandStoreInvalid)
 			}
+		}
+		if err := validateCommandLabels(tsk.Labels); err != nil {
+			return out, fmt.Errorf("%w: task %s %v", ErrCommandStoreInvalid, tsk.TaskID, err)
 		}
 		if _, dup := tasks[k]; dup {
 			return out, fmt.Errorf("%w: duplicate task record", ErrCommandStoreInvalid)
@@ -1224,7 +1232,9 @@ func validateCommandSnapshotGraph(snap commandStoreSnapshot) (validatedCommandSn
 	for _, bp := range snap.BulkPreviews {
 		k := cmdScopedKey{bp.TenantRef, bp.EnvironmentRef, bp.PreviewID}
 		if !cmdValidStrictID(bp.TenantRef) || !cmdValidStrictID(bp.EnvironmentRef) || !cmdValidStrictID(bp.PreviewID) ||
-			!cmdValidStrictID(bp.ActorRef) || !bp.Action.IsValid() {
+			!cmdValidStrictID(bp.ActorRef) || !bp.Action.IsValid() ||
+			(bp.Action == BulkTransitionState && !isAllowedBulkLimitedState(bp.Value)) ||
+			((bp.Action == BulkAddLabel || bp.Action == BulkRemoveLabel) && !cmdValidBulkLabel(bp.Value)) {
 			return out, fmt.Errorf("%w: invalid bulk preview record", ErrCommandStoreInvalid)
 		}
 		if _, dup := bulkPreviews[k]; dup {
@@ -1234,8 +1244,12 @@ func validateCommandSnapshotGraph(snap commandStoreSnapshot) (validatedCommandSn
 	}
 	for _, bj := range snap.BulkJobs {
 		k := cmdScopedKey{bj.TenantRef, bj.EnvironmentRef, bj.JobID}
+		bjAct := BulkActionType(bj.Action)
 		if !cmdValidStrictID(bj.TenantRef) || !cmdValidStrictID(bj.EnvironmentRef) || !cmdValidStrictID(bj.JobID) ||
-			!cmdValidStrictID(bj.PreviewID) || !cmdValidStrictID(bj.ActorRef) || !isValidCanonicalBulkJobState(bj.State) {
+			!cmdValidStrictID(bj.PreviewID) || !cmdValidStrictID(bj.ActorRef) || !isValidCanonicalBulkJobState(bj.State) ||
+			!bjAct.IsValid() ||
+			(bjAct == BulkTransitionState && !isAllowedBulkLimitedState(bj.Value)) ||
+			((bjAct == BulkAddLabel || bjAct == BulkRemoveLabel) && !cmdValidBulkLabel(bj.Value)) {
 			return out, fmt.Errorf("%w: invalid bulk job record", ErrCommandStoreInvalid)
 		}
 		for _, r := range bj.Results {
@@ -1755,6 +1769,75 @@ func (s *FileCommandStore) GetSLAPolicy(tenantRef, envRef, policyID, version str
 	return cloneSLAPolicyRecord(pol), true
 }
 
+func (s *FileCommandStore) ListEscalations(tenantRef, envRef string) []EscalationRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]EscalationRecord, 0)
+	for _, e := range s.escalations {
+		if e.TenantRef == tenantRef && e.EnvironmentRef == envRef {
+			out = append(out, cloneEscalationRecord(e))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].EscalationID < out[j].EscalationID })
+	return out
+}
+
+func (s *FileCommandStore) ListBulkJobs(tenantRef, envRef string) []BulkJobRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]BulkJobRecord, 0)
+	for _, b := range s.bulkJobs {
+		if b.TenantRef == tenantRef && b.EnvironmentRef == envRef {
+			out = append(out, cloneBulkJobRecord(b))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].JobID < out[j].JobID })
+	return out
+}
+
+func (s *FileCommandStore) ListSavedViews(tenantRef, envRef string) []CommandSavedViewRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]CommandSavedViewRecord, 0)
+	for _, sv := range s.savedViews {
+		if sv.TenantRef == tenantRef && sv.EnvironmentRef == envRef {
+			out = append(out, cloneCommandSavedView(sv))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ViewID < out[j].ViewID })
+	return out
+}
+
+func (s *FileCommandStore) ListSLAPolicies(tenantRef, envRef string) []SLAPolicyRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]SLAPolicyRecord, 0)
+	for _, pol := range s.slaPolicies {
+		if pol.TenantRef == tenantRef && pol.EnvironmentRef == envRef {
+			out = append(out, cloneSLAPolicyRecord(pol))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].PolicyID != out[j].PolicyID {
+			return out[i].PolicyID < out[j].PolicyID
+		}
+		return out[i].Version < out[j].Version
+	})
+	return out
+}
+
 func cloneDimension(d *Dimension) *Dimension {
 	if d == nil {
 		return nil
@@ -1835,6 +1918,7 @@ func cloneIncidentRecord(c CommandIncidentRecord) CommandIncidentRecord {
 	cp.LinkedCaseIDs = append([]string(nil), c.LinkedCaseIDs...)
 	cp.LinkedTaskIDs = append([]string(nil), c.LinkedTaskIDs...)
 	cp.LinkedResultIDs = append([]string(nil), c.LinkedResultIDs...)
+	cp.Labels = append([]string(nil), c.Labels...)
 	cp.AuditTrail = append([]CommandAuditEntry(nil), c.AuditTrail...)
 	if c.ResolvedAt != nil {
 		t := *c.ResolvedAt
@@ -1857,6 +1941,7 @@ func cloneTaskRecord(t CommandTaskRecord) CommandTaskRecord {
 	cp.SLAPauses = cloneSLAPauses(t.SLAPauses)
 	cp.SourceFreshness = cloneSourceFreshness(t.SourceFreshness)
 	cp.StalenessAcks = append([]StalenessAck(nil), t.StalenessAcks...)
+	cp.Labels = append([]string(nil), t.Labels...)
 	cp.DependsOnTaskIDs = append([]string(nil), t.DependsOnTaskIDs...)
 	cp.AuditTrail = append([]CommandAuditEntry(nil), t.AuditTrail...)
 	if t.ClosedAt != nil {

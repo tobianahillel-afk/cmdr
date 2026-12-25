@@ -43,6 +43,9 @@ const (
 	PermFindingAuthor           = "perm.investigate.finding.author"
 	PermFindingApprove          = "perm.investigate.finding.approve"
 	PermFindingManage           = "perm.investigate.finding.manage"
+	PermSearchExecute           = "perm.investigate.search.execute"
+	PermTimelineEntryRead       = "perm.shared-capabilities.timeline-entry.read"
+	PermSharedReportExport      = "perm.shared.report.export"
 	PermSavedViewRead           = "perm.shared-capabilities.saved-view.read"
 	PermSavedViewManage         = "perm.shared-capabilities.saved-view.manage"
 	PermIncidentRead            = "perm.command.incident.read"
@@ -529,19 +532,31 @@ type HypothesisRecord struct {
 }
 
 type EntityRefRecord struct {
-	EntityID       string       `json:"entity_id"`
-	CaseID         string       `json:"case_id"`
-	TenantRef      string       `json:"tenant_ref"`
-	EnvironmentRef string       `json:"environment_ref"`
-	EntityType     string       `json:"entity_type"`
-	Value          string       `json:"value"`
-	State          EntityState  `json:"state"`
-	ConflictNote   string       `json:"conflict_note,omitempty"`
-	MergedIntoID   string       `json:"merged_into_id,omitempty"`
-	Revision       uint64       `json:"revision"`
-	CreatedAt      time.Time    `json:"created_at"`
-	UpdatedAt      time.Time    `json:"updated_at"`
-	AuditTrail     []AuditEntry `json:"audit_trail,omitempty"`
+	EntityID       string             `json:"entity_id"`
+	CaseID         string             `json:"case_id"`
+	TenantRef      string             `json:"tenant_ref"`
+	EnvironmentRef string             `json:"environment_ref"`
+	EntityType     string             `json:"entity_type"`
+	Value          string             `json:"value"`
+	State          EntityState        `json:"state"`
+	ConflictNote   string             `json:"conflict_note,omitempty"`
+	MergedIntoID   string             `json:"merged_into_id,omitempty"`
+	Aliases        []string           `json:"aliases,omitempty"`
+	Annotations    []EntityAnnotation `json:"annotations,omitempty"`
+	Revision       uint64             `json:"revision"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
+	AuditTrail     []AuditEntry       `json:"audit_trail,omitempty"`
+}
+
+type EntityAnnotation struct {
+	AnnotationID  string    `json:"annotation_id"`
+	Version       int       `json:"version"`
+	Body          string    `json:"body"`
+	Aliases       []string  `json:"aliases,omitempty"`
+	AuthorRef     string    `json:"author_ref"`
+	CreatedAt     time.Time `json:"created_at"`
+	CorrelationID string    `json:"correlation_id,omitempty"`
 }
 
 type ObjectLinkRecord struct {
@@ -626,9 +641,22 @@ type EvidenceContest struct {
 	Reason      string    `json:"reason"`
 	ContestedAt time.Time `json:"contested_at"`
 	Resolved    bool      `json:"resolved,omitempty"`
+	Disposition string    `json:"disposition,omitempty"`
 	ResolvedBy  string    `json:"resolved_by,omitempty"`
 	Resolution  string    `json:"resolution,omitempty"`
 	ResolvedAt  time.Time `json:"resolved_at,omitempty"`
+}
+
+type CustodyEvent struct {
+	EventID         string    `json:"event_id"`
+	Timestamp       time.Time `json:"timestamp"`
+	ActorRef        string    `json:"actor_ref"`
+	Action          string    `json:"action"`
+	SourceKind      string    `json:"source_kind,omitempty"`
+	SourceID        string    `json:"source_id,omitempty"`
+	ContentDigest   string    `json:"content_digest,omitempty"`
+	PriorEvidenceID string    `json:"prior_evidence_id,omitempty"`
+	Rationale       string    `json:"rationale,omitempty"`
 }
 
 type FindingNotification struct {
@@ -651,6 +679,9 @@ type EvidenceRecord struct {
 	Origin             string                  `json:"origin"`
 	AcquisitionMethod  string                  `json:"acquisition_method"`
 	QualificationNote  string                  `json:"qualification_note"`
+	ContentDigest      string                  `json:"content_digest,omitempty"`
+	Transformations    []string                `json:"transformations,omitempty"`
+	CustodyChain       []CustodyEvent          `json:"custody_chain,omitempty"`
 	State              EvidenceState           `json:"state"`
 	QualificationState QualificationState      `json:"qualification_state"`
 	Assessments        []EvidenceQualification `json:"assessments,omitempty"`
@@ -682,6 +713,9 @@ type FindingRecord struct {
 	ReviewMethod          string       `json:"review_method,omitempty"`
 	ReviewRationale       string       `json:"review_rationale,omitempty"`
 	DisputeReason         string       `json:"dispute_reason,omitempty"`
+	WithdrawReason        string       `json:"withdraw_reason,omitempty"`
+	WithdrawnBy           string       `json:"withdrawn_by,omitempty"`
+	WithdrawnAt           *time.Time   `json:"withdrawn_at,omitempty"`
 	AIProposed            bool         `json:"ai_proposed,omitempty"`
 	AgentRef              string       `json:"agent_ref,omitempty"`
 	AgentVersion          string       `json:"agent_version,omitempty"`
@@ -928,6 +962,27 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 		if _, dup := loadedEnts[k]; dup {
 			return fmt.Errorf("%w: duplicate entity record", ErrStoreInvalid)
 		}
+		if len(e.Aliases) > 32 {
+			return fmt.Errorf("%w: entity %s exceeds max aliases", ErrStoreInvalid, e.EntityID)
+		}
+		seenAliases := make(map[string]bool, len(e.Aliases))
+		for _, alias := range e.Aliases {
+			if !validFreeText(alias, 128) || strings.ContainsAny(alias, "*%?\r\n\t") || !hasSubstantiveEntityIdentifier(alias) || seenAliases[alias] {
+				return fmt.Errorf("%w: entity %s contains invalid or duplicate alias", ErrStoreInvalid, e.EntityID)
+			}
+			seenAliases[alias] = true
+		}
+		for idx, ann := range e.Annotations {
+			if !validStrictID(ann.AnnotationID) || ann.Version != idx+1 || !validFreeText(ann.Body, 2000) ||
+				!validStrictID(ann.AuthorRef) || ann.CreatedAt.IsZero() {
+				return fmt.Errorf("%w: entity %s contains invalid annotation", ErrStoreInvalid, e.EntityID)
+			}
+			for _, alias := range ann.Aliases {
+				if !validFreeText(alias, 128) || strings.ContainsAny(alias, "*%?\r\n\t") || !hasSubstantiveEntityIdentifier(alias) {
+					return fmt.Errorf("%w: entity %s annotation contains invalid alias", ErrStoreInvalid, e.EntityID)
+				}
+			}
+		}
 		loadedEnts[k] = cloneEntityRecord(e)
 	}
 	for _, l := range snap.ObjectLinks {
@@ -1012,6 +1067,39 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 		}
 		if _, dup := loadedEvs[k]; dup {
 			return fmt.Errorf("%w: duplicate evidence record", ErrStoreInvalid)
+		}
+		if !validOptionalText(ev.ContentDigest, 200) {
+			return fmt.Errorf("%w: evidence %s has invalid content_digest", ErrStoreInvalid, ev.EvidenceID)
+		}
+		for _, tr := range ev.Transformations {
+			if !validFreeText(tr, 256) {
+				return fmt.Errorf("%w: evidence %s has invalid transformation", ErrStoreInvalid, ev.EvidenceID)
+			}
+		}
+		for _, ce := range ev.CustodyChain {
+			if !validStrictID(ce.EventID) || ce.Timestamp.IsZero() || !validStrictID(ce.ActorRef) ||
+				!validStrictID(ce.Action) || !validOptionalText(ce.ContentDigest, 200) || !validOptionalText(ce.Rationale, 1024) {
+				return fmt.Errorf("%w: evidence %s has invalid custody_chain entry", ErrStoreInvalid, ev.EvidenceID)
+			}
+		}
+		hasOpenContest := false
+		for _, cnt := range ev.Contests {
+			if cnt.Resolved {
+				if !validStrictID(cnt.ResolvedBy) || cnt.ResolvedBy == cnt.ContestedBy ||
+					!validFreeText(cnt.Resolution, 500) || cnt.ResolvedAt.IsZero() ||
+					!ContestDisposition(cnt.Disposition).IsValid() ||
+					(cnt.Disposition == string(ContestDismissed) && cnt.ResolvedBy == ev.AuthorRef) {
+					return fmt.Errorf("%w: evidence %s resolved contest violates integrity/SoD", ErrStoreInvalid, ev.EvidenceID)
+				}
+			} else {
+				hasOpenContest = true
+				if cnt.ResolvedBy != "" || cnt.Disposition != "" || cnt.Resolution != "" || !cnt.ResolvedAt.IsZero() {
+					return fmt.Errorf("%w: evidence %s unresolved contest contains resolution metadata", ErrStoreInvalid, ev.EvidenceID)
+				}
+			}
+		}
+		if hasOpenContest && (ev.State == EvidenceQualified || ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
+			return fmt.Errorf("%w: evidence %s cannot be qualified while unresolved contests exist", ErrStoreInvalid, ev.EvidenceID)
 		}
 		loadedEvs[k] = cloneEvidenceRecord(ev)
 	}
@@ -1144,6 +1232,13 @@ func (s *InvestigateCaseStore) reloadLocked() error {
 			}
 			if !f.NeedsReReview && qualifiedSupport == 0 {
 				return fmt.Errorf("%w: confirmed finding %s lacks qualified supporting evidence", ErrStoreInvalid, f.FindingID)
+			}
+		}
+		if f.State == FindingWithdrawn || f.WithdrawnBy != "" || f.WithdrawReason != "" || f.WithdrawnAt != nil {
+			if f.State != FindingWithdrawn || !validStrictID(f.WithdrawnBy) || !validFreeText(f.WithdrawReason, 500) ||
+				f.WithdrawnAt == nil || f.WithdrawnAt.IsZero() || (f.AIProposed && f.WithdrawnBy == f.AgentRef) ||
+				(f.ReviewerRef != "" && f.WithdrawnBy == f.AuthorRef) {
+				return fmt.Errorf("%w: finding %s has inconsistent withdrawal metadata", ErrStoreInvalid, f.FindingID)
 			}
 		}
 		if _, dup := loadedFinds[k]; dup {
@@ -1440,6 +1535,115 @@ func (s *InvestigateCaseStore) GetFinding(tenantRef, findingID string) (FindingR
 	return cloneFindingRecord(f), true
 }
 
+func (s *InvestigateCaseStore) GetEntity(tenantRef, entityID string) (EntityRefRecord, bool) {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return EntityRefRecord{}, false
+	}
+	defer unlock()
+	e, ok := s.entities[scopedKey{tenantRef, entityID}]
+	if !ok {
+		return EntityRefRecord{}, false
+	}
+	return cloneEntityRecord(e), true
+}
+
+func (s *InvestigateCaseStore) ListHypothesesForCase(tenantRef, caseID string) []HypothesisRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]HypothesisRecord, 0)
+	for _, h := range s.hypotheses {
+		if h.TenantRef == tenantRef && h.CaseID == caseID {
+			out = append(out, cloneHypothesisRecord(h))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].HypothesisID < out[j].HypothesisID })
+	return out
+}
+
+func (s *InvestigateCaseStore) ListEntitiesForCase(tenantRef, caseID string) []EntityRefRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]EntityRefRecord, 0)
+	for _, e := range s.entities {
+		if e.TenantRef == tenantRef && e.CaseID == caseID {
+			out = append(out, cloneEntityRecord(e))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].EntityID < out[j].EntityID })
+	return out
+}
+
+func (s *InvestigateCaseStore) ListObjectLinksForCase(tenantRef, caseID string) []ObjectLinkRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]ObjectLinkRecord, 0)
+	for _, l := range s.objectLinks {
+		if l.TenantRef == tenantRef && l.CaseID == caseID {
+			out = append(out, l)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LinkID < out[j].LinkID })
+	return out
+}
+
+func (s *InvestigateCaseStore) ListArtifactsForCase(tenantRef, caseID string) []ArtifactRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]ArtifactRecord, 0)
+	for _, a := range s.artifacts {
+		if a.TenantRef == tenantRef && a.CaseID == caseID {
+			out = append(out, cloneArtifactRecord(a))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ArtifactID < out[j].ArtifactID })
+	return out
+}
+
+func (s *InvestigateCaseStore) ListEvidenceForCase(tenantRef, caseID string) []EvidenceRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]EvidenceRecord, 0)
+	for _, ev := range s.evidence {
+		if ev.TenantRef == tenantRef && ev.CaseID == caseID {
+			out = append(out, cloneEvidenceRecord(ev))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].EvidenceID < out[j].EvidenceID })
+	return out
+}
+
+func (s *InvestigateCaseStore) ListSavedViews(tenantRef, envRef string) []SavedViewRecord {
+	unlock, err := s.lockAndReload(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unlock()
+	out := make([]SavedViewRecord, 0)
+	for _, v := range s.savedViews {
+		if v.TenantRef == tenantRef && (envRef == "" || v.EnvironmentRef == envRef) {
+			out = append(out, cloneSavedViewRecord(v))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ViewID < out[j].ViewID })
+	return out
+}
+
 func (s *InvestigateCaseStore) requireOpenCaseLocked(tenantRef, envRef, caseID string) (CaseRecord, error) {
 	c, ok := s.cases[scopedKey{tenantRef, caseID}]
 	if !ok || c.EnvironmentRef != envRef {
@@ -1501,6 +1705,14 @@ func cloneHypothesisRecord(h HypothesisRecord) HypothesisRecord {
 
 func cloneEntityRecord(e EntityRefRecord) EntityRefRecord {
 	cp := e
+	cp.Aliases = append([]string(nil), e.Aliases...)
+	if len(e.Annotations) > 0 {
+		cp.Annotations = make([]EntityAnnotation, len(e.Annotations))
+		for i, ann := range e.Annotations {
+			ann.Aliases = append([]string(nil), ann.Aliases...)
+			cp.Annotations[i] = ann
+		}
+	}
 	cp.AuditTrail = append([]AuditEntry(nil), e.AuditTrail...)
 	return cp
 }
@@ -1519,6 +1731,8 @@ func cloneArtifactRecord(a ArtifactRecord) ArtifactRecord {
 
 func cloneEvidenceRecord(e EvidenceRecord) EvidenceRecord {
 	cp := e
+	cp.Transformations = append([]string(nil), e.Transformations...)
+	cp.CustodyChain = append([]CustodyEvent(nil), e.CustodyChain...)
 	cp.Assessments = append([]EvidenceQualification(nil), e.Assessments...)
 	cp.Contests = append([]EvidenceContest(nil), e.Contests...)
 	cp.AuditTrail = append([]AuditEntry(nil), e.AuditTrail...)
@@ -1531,6 +1745,10 @@ func cloneFindingRecord(f FindingRecord) FindingRecord {
 	cp.ContradictingIDs = append([]string(nil), f.ContradictingIDs...)
 	cp.HypothesisIDs = append([]string(nil), f.HypothesisIDs...)
 	cp.AuditTrail = append([]AuditEntry(nil), f.AuditTrail...)
+	if f.WithdrawnAt != nil {
+		t := *f.WithdrawnAt
+		cp.WithdrawnAt = &t
+	}
 	return cp
 }
 

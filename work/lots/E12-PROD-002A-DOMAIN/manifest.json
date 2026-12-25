@@ -39,6 +39,7 @@
     "product-runtime/investigation-timeline/**",
     "product-runtime/work-queue/**",
     "product-runtime/command-investigate-host/**",
+    "tools/cmdr-dev/**",
     "engineering/**",
     "work/**"
   ],

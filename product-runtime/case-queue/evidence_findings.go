@@ -451,6 +451,8 @@ type CreateEvidenceRequest struct {
 	Origin            string
 	AcquisitionMethod string
 	QualificationNote string
+	ContentDigest     string
+	Transformations   []string
 }
 
 func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerContext, req CreateEvidenceRequest) (EvidenceRecord, error) {
@@ -460,7 +462,12 @@ func (s *EvidenceService) CreateEvidence(ctx context.Context, caller CallerConte
 func (s *EvidenceService) createEvidenceWithHandoff(ctx context.Context, caller CallerContext, req CreateEvidenceRequest, hk consumedHandoffKey, digest string) (EvidenceRecord, error) {
 	if !validStrictID(req.CaseID) || !validStrictID(req.SourceID) ||
 		!validFreeText(req.Origin, 500) || !validFreeText(req.AcquisitionMethod, 500) ||
-		!validFreeText(req.QualificationNote, 1000) || !validEvidenceSourceKind(req.SourceKind) {
+		!validFreeText(req.QualificationNote, 1000) || !validEvidenceSourceKind(req.SourceKind) ||
+		!validOptionalText(req.ContentDigest, 200) {
+		return EvidenceRecord{}, ErrInvalidInput
+	}
+	cleanTransforms, tErr := sanitizeTransformations(req.Transformations)
+	if tErr != nil {
 		return EvidenceRecord{}, ErrInvalidInput
 	}
 	if req.SourceKind == "artifact" && !hasPermission(caller.Permissions, PermArtifactRead) {
@@ -498,6 +505,7 @@ func (s *EvidenceService) createEvidenceWithHandoff(ctx context.Context, caller 
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return EvidenceRecord{}, err
 	}
+	contentDigest := strings.TrimSpace(req.ContentDigest)
 	if req.SourceKind == "artifact" {
 		art, ok := s.store.artifacts[scopedKey{caller.TenantRef, req.SourceID}]
 		if !ok || art.EnvironmentRef != caller.EnvironmentRef || art.CaseID != req.CaseID {
@@ -507,17 +515,32 @@ func (s *EvidenceService) createEvidenceWithHandoff(ctx context.Context, caller 
 			art.State == ArtifactMetadataPending || art.State == ArtifactRetired || art.State == ArtifactUnavailable || art.State == ArtifactSuperseded {
 			return EvidenceRecord{}, ErrForbiddenInvariant
 		}
+		if contentDigest == "" {
+			contentDigest = art.DigestRef
+		}
 	}
 	rec := EvidenceRecord{
-		EvidenceID:         id,
-		CaseID:             req.CaseID,
-		TenantRef:          caller.TenantRef,
-		EnvironmentRef:     caller.EnvironmentRef,
-		SourceKind:         req.SourceKind,
-		SourceID:           req.SourceID,
-		Origin:             strings.TrimSpace(req.Origin),
-		AcquisitionMethod:  strings.TrimSpace(req.AcquisitionMethod),
-		QualificationNote:  strings.TrimSpace(req.QualificationNote),
+		EvidenceID:        id,
+		CaseID:            req.CaseID,
+		TenantRef:         caller.TenantRef,
+		EnvironmentRef:    caller.EnvironmentRef,
+		SourceKind:        req.SourceKind,
+		SourceID:          req.SourceID,
+		Origin:            strings.TrimSpace(req.Origin),
+		AcquisitionMethod: strings.TrimSpace(req.AcquisitionMethod),
+		QualificationNote: strings.TrimSpace(req.QualificationNote),
+		ContentDigest:     contentDigest,
+		Transformations:   cleanTransforms,
+		CustodyChain: []CustodyEvent{{
+			EventID:       newOpaqueID("cst"),
+			Timestamp:     now,
+			ActorRef:      caller.ActorRef,
+			Action:        "created",
+			SourceKind:    req.SourceKind,
+			SourceID:      req.SourceID,
+			ContentDigest: contentDigest,
+			Rationale:     strings.TrimSpace(req.QualificationNote),
+		}},
 		State:              EvidenceDraft,
 		QualificationState: QualUnreviewed,
 		Version:            1,
@@ -669,6 +692,11 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	if orig.State == EvidenceWithdrawn || orig.State == EvidenceSuperseded || orig.State == EvidenceUnavailable {
 		return QualifyEvidenceResult{}, ErrForbiddenInvariant
 	}
+	for _, c := range orig.Contests {
+		if !c.Resolved {
+			return QualifyEvidenceResult{}, fmt.Errorf("%w: open evidence contest %s must be resolved via ResolveContest before re-qualification", ErrForbiddenInvariant, c.ContestID)
+		}
+	}
 	if qualifyingTarget && orig.SourceKind == "artifact" {
 		art, ok := s.store.artifacts[scopedKey{caller.TenantRef, orig.SourceID}]
 		if !ok || art.EnvironmentRef != caller.EnvironmentRef || art.CaseID != orig.CaseID ||
@@ -717,6 +745,11 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	}
 	updated.Revision++
 	updated.UpdatedAt = now
+	updated.CustodyChain = append(updated.CustodyChain, CustodyEvent{
+		EventID: newOpaqueID("cst"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "qualified", SourceKind: updated.SourceKind, SourceID: updated.SourceID,
+		ContentDigest: updated.ContentDigest, Rationale: string(req.TargetQualification),
+	})
 	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
 		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
 		Action: "evidence.qualify:" + string(req.TargetQualification), Capability: "CAP-INV-108",
@@ -779,6 +812,11 @@ func (s *EvidenceService) ContestEvidence(ctx context.Context, caller CallerCont
 	})
 	updated.Revision++
 	updated.UpdatedAt = now
+	updated.CustodyChain = append(updated.CustodyChain, CustodyEvent{
+		EventID: newOpaqueID("cst"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "contested", SourceKind: updated.SourceKind, SourceID: updated.SourceID,
+		ContentDigest: updated.ContentDigest, Rationale: strings.TrimSpace(reason),
+	})
 	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
 		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
 		Action: "evidence.contest", Capability: "CAP-INV-108", TargetKind: "evidence", TargetID: evidenceID,
@@ -828,6 +866,11 @@ func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerCon
 	updated.WithdrawReason = strings.TrimSpace(reason)
 	updated.Revision++
 	updated.UpdatedAt = now
+	updated.CustodyChain = append(updated.CustodyChain, CustodyEvent{
+		EventID: newOpaqueID("cst"), Timestamp: now, ActorRef: caller.ActorRef,
+		Action: "withdrawn", SourceKind: updated.SourceKind, SourceID: updated.SourceID,
+		ContentDigest: updated.ContentDigest, Rationale: strings.TrimSpace(reason),
+	})
 	updated.AuditTrail = append(updated.AuditTrail, AuditEntry{
 		AuditID: newOpaqueID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
 		Action: "evidence.withdraw", Capability: "CAP-INV-107", TargetKind: "evidence", TargetID: evidenceID,
@@ -1280,7 +1323,7 @@ func (s *FindingService) SupersedeFinding(ctx context.Context, caller CallerCont
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return FindingRecord{}, err
 	}
-	if orig.State == FindingSuperseded || orig.SupersededByID != "" {
+	if orig.State == FindingSuperseded || orig.SupersededByID != "" || orig.State == FindingWithdrawn {
 		return FindingRecord{}, ErrConflict
 	}
 	if err := s.validateFindingReferencesLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID, dedupSupport, nil, nil); err != nil {
