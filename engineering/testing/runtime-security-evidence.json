@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
-  "source_commit": "7996f9db9399b5fc57dfa3a66d157a48345c5c64",
-  "watched_tree_digest": "sha256:886f0dbfc2133cac902fe5936d1d1035784727f9925f311b74b11a6152f9b46d",
-  "global_coverage_percent": 90.85784745464153,
+  "reason": "Measured runtime security evidence for E12-PROD-001A-SEC watched tree anchored to main baseline 22f273e36876ec8f1cea400ac6f03d865b80586d",
+  "source_commit": "22f273e36876ec8f1cea400ac6f03d865b80586d",
+  "watched_tree_digest": "sha256:5f087bce67b77b149e300dae1ac1ecd63c32c821995209f1b1fe01cd4b3b7913",
+  "global_coverage_percent": 90.91362457610214,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

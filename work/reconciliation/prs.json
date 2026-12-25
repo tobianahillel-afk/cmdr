@@ -6052,5 +6052,34 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Closes CTX-01..03, CMD-12, INV-S12 (frontend/UI), R-14, and R-15 (Lot 7 of E11-REMED-000): mandatory fail-closed server-side DestinationContextAuthorizer & RouteRegistry across all 4 hosts, mounted-http vs domain-surface-contract separation (removing unmounted ghost routes), live TelemetryRead & source-revocation checks on cross-product return, Command Work Queue multi-page filtered focus restoration without GET mutations, wired Event Inspection actions & honest scoped keyboard/ARIA UX without blanket WCAG 2.2 AA overclaims, §72/§73 INTERFACE-INTEGRATION-INVENTORY.md, ENG-DEC-0001 quarterly freshness renewal, and Lot 6 settlement."
+  },
+  {
+    "pr_number": 269,
+    "title": "cert(remediation): Lot 8 (E11-REMED-008A-CERT) — atomic functional recertification, ledger settlement & certification-matrix-audit gate",
+    "head_branch": "cert/post-pr260-lot8-atomic-recertification",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Post-PR-#260 Remediation Lot 8 (E11-REMED-008A-CERT): publishes deterministic 324-engaged + 17-prep atomic certification matrix and blocking cmdr-dev certification-matrix-audit gate wired into mainline-health-gate, settles all 4 Lot 7 SchemaVersion 2 runtime-tree reverifications (9/9 ledgered capabilities settled, 0 in_flight), reconciles PR #268 (7996f9db), and closes campaign E11-REMED-000; L2_APPROVE (a933525c) + Final main L2 FINAL_CERTIFICATION_APPROVED (09899275, 0 P0/P1/P2; P3 ERR-01 Lot 3 run IDs fixed in A09), PR #269 3/3 PASS (kernel 51696334814, full-kernel 51696334875, joint-tree 51696334631), post-merge main 5/5 PASS (kernel 51701569041, full-kernel 51701569138, security-deep 51701605151 [25/25], performance-deep 51701608347 [20/20], joint-tree 51701569092), squash-merged without --admin at 22f273e36876ec8f1cea400ac6f03d865b80586d.",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/POST-PR260-REMEDIATION-REGISTER.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/state/current.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "tools/cmdr-dev/certification_matrix_audit.go",
+      "tools/cmdr-dev/certification_matrix_audit_test.go",
+      "tools/cmdr-dev/health_gate.go",
+      "tools/cmdr-dev/main.go",
+      "work/graph.json",
+      "work/lots/E10-STD-003F-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-004F-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-005F-REVERIFY/HANDOFF.json",
+      "work/lots/E11-REMED-007A-CTX/HANDOFF.json",
+      "work/lots/E9-PILOT-001C-REVERIFY/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Closes E11-REMED-000 Lot 8 (ENG-02, ENG-06, R-14): deterministic 35-CAP/324-obligation atomic functional certification matrix with blocking certification-matrix-audit gate in mainline-health-gate, 9/9 settled implementation ledger (0 in_flight), PR #268 reconciliation, and 5/5 post-merge canonical workflows green at 22f273e3."
   }
 ]

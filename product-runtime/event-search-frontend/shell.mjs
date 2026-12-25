@@ -1,4 +1,4 @@
-import { isRegisteredCMDRReturnPathname, normalizeDeepLinkState } from "./state.mjs";
+import { isMountedCMDRHTTPRoute, isRegisteredCMDRReturnPathname, normalizeDeepLinkState } from "./state.mjs";
 
 const SHELL_STATES = new Set([
   "loading",
@@ -128,8 +128,27 @@ export function renderEventSearchShell(document, mount, model, handlers = {}) {
   header.append(element(document, "h1", {}, "Event Search"));
   root.append(header);
 
+  const isMountedRoute = (path) => {
+    const pathname = new URL(path, SAFE_PATH_ORIGIN).pathname;
+    if (handlers.mountedRoutes instanceof Set) {
+      return handlers.mountedRoutes.has(pathname);
+    }
+    return isMountedCMDRHTTPRoute(pathname);
+  };
+
   const nav = element(document, "nav", { "aria-label": "Investigate navigation" });
-  nav.append(element(document, "a", { href: "/investigate/event-search" }, "Event Search"));
+  if (isMountedRoute("/investigate/event-search")) {
+    nav.append(element(document, "a", {
+      href: "/investigate/event-search",
+      "aria-current": "page",
+      "data-surface-kind": "mounted-http",
+    }, "Event Search"));
+  } else {
+    nav.append(element(document, "span", {
+      "aria-current": "page",
+      "data-surface-kind": "domain-surface-contract",
+    }, "Event Search"));
+  }
   root.append(nav);
 
   const context = element(document, "section", {
@@ -183,7 +202,17 @@ export function renderEventSearchShell(document, mount, model, handlers = {}) {
   main.append(form);
 
   if (model.deepLink.returnTo !== undefined && model.ui.kind !== "permission-denied") {
-    main.append(element(document, "a", { href: model.deepLink.returnTo }, "Return to previous context"));
+    if (isMountedRoute(model.deepLink.returnTo)) {
+      main.append(element(document, "a", {
+        href: model.deepLink.returnTo,
+        "data-surface-kind": "mounted-http",
+      }, "Return to previous context"));
+    } else {
+      main.append(element(document, "span", {
+        "data-surface-kind": "domain-surface-contract",
+        "data-return-contract": model.deepLink.returnTo,
+      }, "Previous context route contract (not mounted)"));
+    }
   }
 
   const status = renderStatus(document, model.ui, handlers);

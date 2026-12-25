@@ -341,6 +341,22 @@ function normalizeInstant(label, value) {
   return new Date(milliseconds).toISOString();
 }
 
+// Exact mounted GET/HTML HTTP routes currently served by first-party Go hosts (A06):
+// Domain-surface-contract routes remain valid in returnTo contracts, but MUST NOT
+// be rendered as broken clickable <a> links until actually mounted on a Go HTTP host.
+const MOUNTED_HTTP_RETURN_ROUTES = new Set([
+  "/command/work-queue",
+  "/command/incident-detail",
+  "/case-timeline",
+]);
+
+export function isMountedCMDRHTTPRoute(pathname) {
+  if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.includes("..")) {
+    return false;
+  }
+  return MOUNTED_HTTP_RETURN_ROUTES.has(pathname);
+}
+
 // Exact canonical CMDR route registry alignment (CTX-02 / R-15):
 // distinguishes registered mounted HTTP routes & domain surface contracts from ghost/unregistered routes.
 const REGISTERED_EXACT_RETURN_ROUTES = new Set([

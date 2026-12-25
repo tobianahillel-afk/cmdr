@@ -215,28 +215,27 @@ func projectReturnOnly(ctx context.Context, in Input, authorizer ReturnRouteAuth
 	if res.Error != "" || !res.ProtectedRefsVisible || res.ReturnOrigin == "" {
 		return res
 	}
+	if reg == nil {
+		res.ReturnOrigin = ""
+		res.ReturnSurfaceKind = ""
+		return res
+	}
 	acceptFallback := func(route string) (string, RouteSurfaceKind) {
 		if !isSafeCollectionReturnRoute(route) {
 			return "", ""
 		}
-		if reg != nil {
-			entry, suffix, ok := reg.Lookup(route)
-			if !ok || len(suffix) != 0 {
-				return "", ""
-			}
-			return route, entry.SurfaceKind
+		entry, suffix, ok := reg.Lookup(route)
+		if !ok || len(suffix) != 0 {
+			return "", ""
 		}
-		return route, ""
+		return route, entry.SurfaceKind
 	}
-	var surfaceKind RouteSurfaceKind
-	if reg != nil {
-		entry, _, registered := reg.Lookup(res.ReturnOrigin)
-		if !registered {
-			res.ReturnOrigin = ""
-			return res
-		}
-		surfaceKind = entry.SurfaceKind
+	entry, _, registered := reg.Lookup(res.ReturnOrigin)
+	if !registered {
+		res.ReturnOrigin = ""
+		return res
 	}
+	surfaceKind := entry.SurfaceKind
 	root, collection, refs, ok := ExtractReturnRouteRefs(res.ReturnOrigin)
 	if !ok {
 		res.ReturnOrigin = ""
@@ -275,6 +274,7 @@ func EvaluateReturn(ctx context.Context, envelope Result, current ReturnScope, a
 }
 
 // EvaluateReturnAt executes EvaluateReturn deterministically at a caller-supplied clock instant.
+// A06: RouteRegistry is MANDATORY (fail-closed with "route-registry-required" when nil).
 func EvaluateReturnAt(ctx context.Context, now time.Time, envelope Result, current ReturnScope, authorizer ReturnRouteAuthorizer) ReturnEvaluation {
 	var reg *RouteRegistry
 	if rp, ok := authorizer.(RouteRegistryProvider); ok && !isNilInterface(rp) {
@@ -283,10 +283,8 @@ func EvaluateReturnAt(ctx context.Context, now time.Time, envelope Result, curre
 	scrub := func(reason, fallback string) ReturnEvaluation {
 		safe := ""
 		var safeKind RouteSurfaceKind
-		if isSafeCollectionReturnRoute(fallback) {
-			if reg == nil {
-				safe = fallback
-			} else if entry, suffix, ok := reg.Lookup(fallback); ok && len(suffix) == 0 {
+		if reg != nil && isSafeCollectionReturnRoute(fallback) {
+			if entry, suffix, ok := reg.Lookup(fallback); ok && len(suffix) == 0 {
 				safe = fallback
 				safeKind = entry.SurfaceKind
 			}
@@ -304,6 +302,9 @@ func EvaluateReturnAt(ctx context.Context, now time.Time, envelope Result, curre
 
 	if ctx == nil || ctx.Err() != nil || isNilInterface(authorizer) {
 		return scrub("return-authorizer-required", "")
+	}
+	if reg == nil {
+		return scrub("route-registry-required", "")
 	}
 	if envelope.Error != "" || !envelope.ProtectedRefsVisible ||
 		(envelope.State != StateContextValid && envelope.State != StateContextIncompatible) ||
@@ -335,14 +336,11 @@ func EvaluateReturnAt(ctx context.Context, now time.Time, envelope Result, curre
 		}
 	}
 
-	var surfaceKind RouteSurfaceKind
-	if reg != nil {
-		entry, _, registered := reg.Lookup(envelope.ReturnOrigin)
-		if !registered {
-			return scrub("route-unregistered", "")
-		}
-		surfaceKind = entry.SurfaceKind
+	entry, _, registered := reg.Lookup(envelope.ReturnOrigin)
+	if !registered {
+		return scrub("route-unregistered", "")
 	}
+	surfaceKind := entry.SurfaceKind
 
 	root, collection, refs, ok := ExtractReturnRouteRefs(envelope.ReturnOrigin)
 	if !ok {

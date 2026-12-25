@@ -229,7 +229,9 @@ func buildSeededLocalWorkspace(workspaceDir string) (*host.CommandInvestigateWor
 		SourceRef:     "synthetic-govern-result-owner",
 		SourceVersion: "v1", CreatedAt: "2026-10-21T02:10:00Z",
 	})
-	step(ws.IncidentSvc.LinkGovernResultRef(ctx, seeder, "incident-a", "result-a", "local seed govern link"))
+	if incCur, ok := ws.CommandStore.GetIncident(demoTenant, demoEnvironment, "incident-a"); ok {
+		step(ws.IncidentSvc.LinkGovernResultRef(ctx, seeder, "incident-a", incCur.Revision, "result-a", "local seed govern link"))
+	}
 
 	// Seed real durable FileTimelineEntryStore entries (event-v1 superseded by event-v2)
 	// through TimelineMutationService using the real localDemoSourceBridge!

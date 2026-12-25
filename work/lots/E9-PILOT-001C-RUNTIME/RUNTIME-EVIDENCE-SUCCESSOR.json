@@ -2,7 +2,7 @@
   "schema_version": 2,
   "evidence_kind": "runtime-tree-reverification",
   "predecessor_work_unit": "E9-PILOT-001C-RUNTIME",
-  "successor_work_unit": "E9-PILOT-001C-REVERIFY",
-  "manifest_path": "work/lots/E9-PILOT-001C-REVERIFY/manifest.json",
-  "handoff_path": "work/lots/E9-PILOT-001C-REVERIFY/HANDOFF.json"
+  "successor_work_unit": "E9-PILOT-001D-REVERIFY",
+  "manifest_path": "work/lots/E9-PILOT-001D-REVERIFY/manifest.json",
+  "handoff_path": "work/lots/E9-PILOT-001D-REVERIFY/HANDOFF.json"
 }

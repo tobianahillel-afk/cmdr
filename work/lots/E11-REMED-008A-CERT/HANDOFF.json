@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "work_unit": "E11-REMED-008A-CERT",
+  "title": "Lot 8 — Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
+  "result": "ACCEPTED",
+  "pull_request": 269,
+  "pr_head_commit": "276926243ef4365ff8b7805e59d295c41f710996",
+  "merged_commit": "22f273e36876ec8f1cea400ac6f03d865b80586d",
+  "merged_tree_sha": "cb5685212f43d63e9a9eb1ea109cfef4e0b59dfd",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "a933525c-c982-4f67-990b-6aa7f05a1a10",
+    "final_main_auditor_session": "09899275-d6af-4999-887f-de24bbff16ec",
+    "final_main_verdict": "FINAL_CERTIFICATION_APPROVED",
+    "blocking_findings": 0,
+    "non_blocking_notes": "ERR-01 (4 mistyped Lot 3 CI run IDs in POST-PR260-REMEDIATION-REGISTER.md) remediated in E12-PROD-001A-SEC (A09)"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 51696334814,
+      "engineering-kernel-full": 51696334875,
+      "joint-tree-tests": 51696334631
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 51701569041,
+      "engineering-kernel-full": 51701569138,
+      "security-deep": 51701605151,
+      "performance-deep": 51701608347,
+      "joint-tree-tests": 51701569092
+    },
+    "findings_closed": [
+      "ENG-02",
+      "ENG-06",
+      "R-14"
+    ],
+    "additional_closures": [
+      "35 engaged CAPs / 324 atomic obligations + 2 separate bounded preps / 17 obligations published and enforced by certification-matrix-audit and mainline-health-gate",
+      "9/9 ledgered capabilities settled (0 in_flight) under implementation-ledger-audit --require-settled",
+      "Lot 7 (E11-REMED-007A-CTX / PR #268) settled and reconciled"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E12-PROD-000"
+  ]
+}

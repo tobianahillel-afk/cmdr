@@ -36,7 +36,7 @@ function inspection(overrides = {}) {
   return {
     kind: "inspection", tenantRef: "tenant-a", environmentRef: "prod",
     eventRef: "event-1", correlationId: "corr-1", state: "partial",
-    source: { sourceRef: "shared-source-1", dataSourceRef: "settings-source-1" },
+    source: { sourceRef: "edr", dataSourceRef: "settings-source-1" },
     parser: { parserRef: "parser-1", version: "v2", status: "degraded" },
     sourceFields: { "source.ip": "192.0.2.10" },
     normalizedFields: { "network.client.ip": "192.0.2.10" },
@@ -209,7 +209,7 @@ test("raw denial strips raw-derived content, rejects forged raw and keeps render
   const controller = await initializedSearch();
   const request = {
     tenantRef: "tenant-a", environmentRef: "prod", eventRef: "event-1",
-    correlationId: "corr-1",
+    correlationId: "corr-1", sourceHint: "edr",
   };
   assert.throws(() => normalizeInspection(inspection({
     raw: { access: "denied", text: "sensitive" },
@@ -402,7 +402,7 @@ test("explicit Inspector-to-Search handoff reauthorizes the unexecuted pivot and
           correlationId: request.correlationId, jobId: request.jobId,
           runId: request.runId, timeRange: { start: request.timeStart, end: request.timeEnd },
           field: request.field, value: request.value, fieldOrigin: "source",
-          sourceRef: "shared-source-1", dataSourceRef: "settings-source-1",
+          sourceRef: "edr", dataSourceRef: "settings-source-1",
           returnContext: { origin: "event-search", tenantRef: request.tenantRef,
             environmentRef: request.environmentRef, eventRef: request.eventRef,
             correlationId: request.correlationId },
@@ -445,7 +445,7 @@ test("explicit Inspector-to-Search handoff reauthorizes the unexecuted pivot and
   assert.equal(reinspected.kind, "inspected");
   assert.equal(reinspected.inspection.eventRef, "event-1");
   assert.equal(reinspected.pivotDraft, undefined, "old draft is not a grant for this inspection");
-  assert.equal(inspectionCalls, 2, "return MUST reauthorize against the Telemetry owner");
+  assert.equal(inspectionCalls, 4, "open, both pivot successes (A02), and return MUST reauthorize against the Telemetry owner");
   const restoredSearch = journey.back();
   assert.equal(restoredSearch.kind, "search");
   assert.equal(restoredSearch.resultWindow, originalWindow);
@@ -470,7 +470,7 @@ test("pivot handoff denied by the owner on reauthorization must not enter Event 
           jobId: request.jobId, runId: request.runId,
           timeRange: { start: request.timeStart, end: request.timeEnd },
           field: request.field, value: request.value, fieldOrigin: "source",
-          sourceRef: "shared-source-1", dataSourceRef: "settings-source-1",
+          sourceRef: "edr", dataSourceRef: "settings-source-1",
           returnContext: { origin: "event-search", tenantRef: request.tenantRef,
             environmentRef: request.environmentRef, eventRef: request.eventRef,
             correlationId: request.correlationId },
@@ -492,12 +492,16 @@ test("pivot handoff denied by the owner on reauthorization must not enter Event 
 test("ambiguous host denial cannot republish cached Search results after owner revocation", async () => {
   const controller = await initializedSearch();
   let inspected = 0;
+  let openedOnce = false;
+  let returnRequested = false;
   const journey = createEventInspectionJourney({
     searchController: controller,
     transport: {
       async inspect() {
         inspected++;
-        return inspected === 1 ? inspection() : { kind: "permission-denied" };
+        if (returnRequested) return { kind: "permission-denied" };
+        openedOnce = true;
+        return inspection();
       },
       async draftPivot(request) {
         return {
@@ -507,7 +511,7 @@ test("ambiguous host denial cannot republish cached Search results after owner r
           jobId: request.jobId, runId: request.runId,
           timeRange: { start: request.timeStart, end: request.timeEnd },
           field: request.field, value: request.value, fieldOrigin: "source",
-          sourceRef: "shared-source-1", dataSourceRef: "settings-source-1",
+          sourceRef: "edr", dataSourceRef: "settings-source-1",
           returnContext: { origin: "event-search", tenantRef: request.tenantRef,
             environmentRef: request.environmentRef, eventRef: request.eventRef,
             correlationId: request.correlationId },
@@ -519,6 +523,8 @@ test("ambiguous host denial cannot republish cached Search results after owner r
   await journey.open(context, "event-1");
   await journey.draftPivot("source.ip", "192.0.2.10");
   assert.equal((await journey.continuePivotInSearch()).kind, "search");
+  assert.equal(openedOnce, true);
+  returnRequested = true;
   const initialWindow = controller.getView().resultWindow;
   const denied = await journey.returnToInspectedEvent();
   assert.equal(denied.kind, "search", "caller query/scope may survive a generic 404");
@@ -534,7 +540,7 @@ test("ambiguous host denial cannot republish cached Search results after owner r
   renderEventInspection(new FakeDocument(), mount, denied);
   assert.ok(allText(mount).some(x => x.includes("Search results hidden pending fresh authorization")));
   assert.equal(allText(mount).join(" ").includes("safe rendered"), false);
-  assert.equal(inspected, 2);
+  assert.equal(inspected, 4);
   // A later Search revocation must clear this view even after the Event denial
   // removed the pivot draft and the Inspector's openedFrom reference.
   await controller.execute(context, { correlationId: "corr-2", queryVersion: "query-1" });
@@ -546,14 +552,13 @@ test("ambiguous host denial cannot republish cached Search results after owner r
 
 test("Search revocation during rejected Inspector return must not restore stale Search results", async () => {
   const controller = await initializedSearch();
-  let call = 0;
+  let returnPhase = false;
   let resolveReturn;
   const journey = createEventInspectionJourney({
     searchController: controller,
     transport: {
       async inspect() {
-        call++;
-        if (call === 1) return inspection();
+        if (!returnPhase) return inspection();
         return new Promise(resolve => { resolveReturn = resolve; });
       },
       async draftPivot(request) {
@@ -564,7 +569,7 @@ test("Search revocation during rejected Inspector return must not restore stale 
           jobId: request.jobId, runId: request.runId,
           timeRange: { start: request.timeStart, end: request.timeEnd },
           field: request.field, value: request.value, fieldOrigin: "source",
-          sourceRef: "shared-source-1", dataSourceRef: "settings-source-1",
+          sourceRef: "edr", dataSourceRef: "settings-source-1",
           returnContext: { origin: "event-search", tenantRef: request.tenantRef,
             environmentRef: request.environmentRef, eventRef: request.eventRef,
             correlationId: request.correlationId },
@@ -575,6 +580,7 @@ test("Search revocation during rejected Inspector return must not restore stale 
   await journey.open(context, "event-1");
   await journey.draftPivot("source.ip", "192.0.2.10");
   await journey.continuePivotInSearch();
+  returnPhase = true;
   const pendingReturn = journey.returnToInspectedEvent();
   assert.equal(typeof resolveReturn, "function");
   await controller.execute(context, { correlationId: "corr-2", queryVersion: "query-1" });
@@ -600,7 +606,7 @@ test("revocation after entering Search with a draft removes the draft before nex
           jobId: request.jobId, runId: request.runId,
           timeRange: { start: request.timeStart, end: request.timeEnd },
           field: request.field, value: request.value, fieldOrigin: "source",
-          sourceRef: "shared-source-1", dataSourceRef: "settings-source-1",
+          sourceRef: "edr", dataSourceRef: "settings-source-1",
           returnContext: { origin: "event-search", tenantRef: request.tenantRef,
             environmentRef: request.environmentRef, eventRef: request.eventRef,
             correlationId: request.correlationId },
@@ -644,7 +650,7 @@ test("renderEventInspection emits semantic ARIA landmarks, stale enrichment warn
   const doc = new FakeDocument();
   const mount = new FakeElement("div");
   const normalized = normalizeInspection(inspection(), {
-    tenantRef: "tenant-a", environmentRef: "prod", eventRef: "event-1", correlationId: "corr-1",
+    tenantRef: "tenant-a", environmentRef: "prod", eventRef: "event-1", correlationId: "corr-1", sourceHint: "edr",
   });
   let closed = 0;
   renderEventInspection(doc, mount, { kind: "inspected", inspection: normalized }, {

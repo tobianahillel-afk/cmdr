@@ -1,0 +1,97 @@
+{
+  "schema_version": 2,
+  "id": "E12-PROD-006A-CAP",
+  "title": "Increment 6 \u2014 Implement Next Highest-Leverage Unblocked Net-New Product Capability",
+  "type": "task",
+  "parent": "E12-PROD-000",
+  "goal": "Select and deliver the highest-leverage unblocked internal CMDR product capability per multi-dimensional-v1 and INTERNAL_DEPENDENCY_PENDING inventory, complete with durable service, mounted HTTP/HTML surface, real consumer wiring, tests, ledger registration, and certification update.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-SET-012"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-006",
+      "REQ-PROD-008",
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E12-PROD-005A-CERT"
+  ],
+  "allowed_paths": [
+    "product-runtime/**",
+    "tools/cmdr-dev/**",
+    "engineering/**",
+    "work/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Canonical Product Spec",
+    "Atomic Functional Certification Matrix"
+  ],
+  "outputs": [
+    "Verified code, regression tests, and evidence for E12-PROD-006A-CAP"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "No --admin merge bypass"
+  ],
+  "security_properties": [
+    "Fail-closed enforcement with positive and adversarial negative tests"
+  ],
+  "acceptance_tests": [
+    "Full Go -race and Node test suites pass without cache",
+    "engineering-kernel and engineering-kernel-full pass on PR and post-merge main"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "governed by registered performance targets",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "controlled within lot scope",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert lot PR commit cleanly",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "Upstream dependencies satisfied: E12-PROD-005A-CERT"
+  ],
+  "definition_of_done": [
+    "All deliverables for E12-PROD-006A-CAP verified, L2-reviewed, and merged on main without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

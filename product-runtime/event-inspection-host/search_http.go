@@ -124,6 +124,7 @@ type searchJobIDHTTPRequest struct {
 	TenantRef      string `json:"tenantRef"`
 	EnvironmentRef string `json:"environmentRef"`
 	JobID          string `json:"jobId"`
+	RunID          string `json:"runId,omitempty"`
 	Rationale      string `json:"rationale,omitempty"`
 	Async          bool   `json:"async,omitempty"`
 }
@@ -132,6 +133,7 @@ type searchResultsHTTPRequest struct {
 	TenantRef             string `json:"tenantRef"`
 	EnvironmentRef        string `json:"environmentRef"`
 	JobID                 string `json:"jobId"`
+	RunID                 string `json:"runId,omitempty"`
 	RawAccessAllowed      bool   `json:"rawAccessAllowed,omitempty"`
 	RenderedAccessAllowed bool   `json:"renderedAccessAllowed,omitempty"`
 	Offset                int    `json:"offset,omitempty"`
@@ -367,7 +369,7 @@ func (h *searchHandler) serveStatus(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, st)
 		return
 	}
-	if !validRef(q.JobID) {
+	if !validRef(q.JobID) || (q.RunID != "" && !validRef(q.RunID)) {
 		unavailable(w, http.StatusBadRequest)
 		return
 	}
@@ -378,7 +380,7 @@ func (h *searchHandler) serveStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	audit := eventsearch.AuditContext{ActorRef: session.Principal, Rationale: "http-search-status"}
 	job, err := h.cfg.Coordinator.Get(ctx, session.Tenant, q.JobID, audit)
-	if err != nil || job.Provenance.EnvironmentRef != session.Environment {
+	if err != nil || job.Provenance.EnvironmentRef != session.Environment || (q.RunID != "" && job.RunID != q.RunID) {
 		unavailable(w, http.StatusNotFound)
 		return
 	}
@@ -391,7 +393,7 @@ func (h *searchHandler) serveCancel(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, st)
 		return
 	}
-	if !validRef(q.JobID) {
+	if !validRef(q.JobID) || (q.RunID != "" && !validRef(q.RunID)) {
 		unavailable(w, http.StatusBadRequest)
 		return
 	}
@@ -406,7 +408,7 @@ func (h *searchHandler) serveCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	audit := eventsearch.AuditContext{ActorRef: session.Principal, Rationale: rationale}
 	job, err := h.cfg.Coordinator.Get(ctx, session.Tenant, q.JobID, audit)
-	if err != nil || job.Provenance.EnvironmentRef != session.Environment {
+	if err != nil || job.Provenance.EnvironmentRef != session.Environment || (q.RunID != "" && job.RunID != q.RunID) {
 		unavailable(w, http.StatusNotFound)
 		return
 	}
@@ -424,7 +426,7 @@ func (h *searchHandler) serveRetry(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, st)
 		return
 	}
-	if !validRef(q.JobID) {
+	if !validRef(q.JobID) || (q.RunID != "" && !validRef(q.RunID)) {
 		unavailable(w, http.StatusBadRequest)
 		return
 	}
@@ -439,7 +441,7 @@ func (h *searchHandler) serveRetry(w http.ResponseWriter, r *http.Request) {
 	}
 	audit := eventsearch.AuditContext{ActorRef: session.Principal, Rationale: rationale}
 	job, err := h.cfg.Coordinator.Get(ctx, session.Tenant, q.JobID, audit)
-	if err != nil || job.Provenance.EnvironmentRef != session.Environment {
+	if err != nil || job.Provenance.EnvironmentRef != session.Environment || (q.RunID != "" && job.RunID != q.RunID) {
 		unavailable(w, http.StatusNotFound)
 		return
 	}
@@ -468,7 +470,7 @@ func (h *searchHandler) serveResults(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, st)
 		return
 	}
-	if !validRef(q.JobID) {
+	if !validRef(q.JobID) || (q.RunID != "" && !validRef(q.RunID)) {
 		unavailable(w, http.StatusBadRequest)
 		return
 	}
@@ -476,6 +478,13 @@ func (h *searchHandler) serveResults(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		unavailable(w, http.StatusNotFound)
 		return
+	}
+	if q.RunID != "" {
+		job, jErr := h.cfg.JobStore.Get(ctx, session.Tenant, q.JobID)
+		if jErr != nil || job.Provenance.EnvironmentRef != session.Environment || job.RunID != q.RunID {
+			unavailable(w, http.StatusNotFound)
+			return
+		}
 	}
 	now := h.cfg.Now().UTC()
 	page, err := eventsearch.QueryAuthorizedResults(ctx, h.cfg.JobStore, h.cfg.ExecStore, h.cfg.Events, now, eventsearch.ResultQueryRequest{
@@ -497,6 +506,10 @@ func (h *searchHandler) serveResults(w http.ResponseWriter, r *http.Request) {
 			unavailable(w, mapSearchErrorStatus(err))
 			return
 		}
+	}
+	if q.RunID != "" && page.RunID != q.RunID {
+		unavailable(w, http.StatusNotFound)
+		return
 	}
 	resp := toBrowserSearchResults(page)
 	if errors.Is(err, eventsearch.ErrResultsExpired) {

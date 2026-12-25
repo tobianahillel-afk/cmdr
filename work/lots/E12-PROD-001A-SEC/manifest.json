@@ -1,0 +1,122 @@
+{
+  "schema_version": 2,
+  "id": "E12-PROD-001A-SEC",
+  "title": "Increment 1 — Audit Remediation A01-A04, A06, A07, A09 (Revocation Scrubbing, Provenance, Mandatory RouteRegistry, Optimistic Revision, Reconciliation)",
+  "type": "task",
+  "parent": "E12-PROD-000",
+  "goal": "Remediate audit findings A01 (Search result scrub on revocation), A02 (Inspection live re-auth on action/pivot success), A03 (Search job/run identity verification), A04 (Composite source verification across Go/JS), A06 (Mandatory RouteRegistry in EvaluateReturnAt and unmounted domain-contract link honesty in shell.mjs), A07 (Universal mandatory expectedRev across Command mutations), and A09 (ERR-01 Lot 3 CI run IDs and PR #269 / E11-REMED-008A-CERT settlement).",
+  "product_refs": {
+    "capabilities": [
+      "CAP-INV-002",
+      "CAP-INV-004",
+      "CAP-SET-004",
+      "CAP-CMD-104",
+      "CAP-CMD-105",
+      "CAP-CMD-106",
+      "CAP-CMD-107",
+      "CAP-CMD-110"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-008",
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E11-REMED-008A-CERT"
+  ],
+  "allowed_paths": [
+    "product-runtime/event-search-frontend/**",
+    "product-runtime/event-inspection-host/**",
+    "product-runtime/context-envelope/**",
+    "product-runtime/work-queue/**",
+    "product-runtime/command-investigate-host/**",
+    "tools/cmdr-dev/security_tests.go",
+    "tools/cmdr-dev/security_tests_test.go",
+    "engineering/implementation/**",
+    "engineering/state/**",
+    "engineering/testing/**",
+    "work/lots/E9-PILOT-001C-RUNTIME/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E9-PILOT-001D-REVERIFY/**",
+    "work/lots/E11-REMED-008A-CERT/**",
+    "work/lots/E12-PROD-000/**",
+    "work/lots/E12-PROD-001A-SEC/**",
+    "work/lots/E12-PROD-002A-DOMAIN/**",
+    "work/lots/E12-PROD-003A-HTTPINV/**",
+    "work/lots/E12-PROD-004A-HTTPSTD/**",
+    "work/lots/E12-PROD-005A-CERT/**",
+    "work/lots/E12-PROD-006A-CAP/**",
+    "work/reconciliation/**",
+    "work/graph.json"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Audit findings A01, A02, A03, A04, A06, A07, A09 on main 22f273e3",
+    "Canonical Product Spec"
+  ],
+  "outputs": [
+    "Verified fixes and adversarial reproduction/regression suites for A01-A04, A06, A07, A09"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "No --admin merge bypass; immutable historical HANDOFF.json preserved"
+  ],
+  "security_properties": [
+    "Fail-closed Search/Inspection revocation scrubbing, strict job/run/source binding, mandatory RouteRegistry, and zero unversioned Command mutations"
+  ],
+  "acceptance_tests": [
+    "Pre-fix reproduction tests fail before fix and pass after fix",
+    "Full Go -race and Node suites pass without cache; mainline-health-gate returns MAIN_HEALTHY"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "governed by registered performance targets",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "in-place API hardening with updated callers",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert PR commit cleanly",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E11-REMED-008A-CERT merged on main (22f273e3)"
+  ],
+  "definition_of_done": [
+    "A01-A04, A06, A07, A09 fixed, tested, L2-reviewed, and merged on main without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

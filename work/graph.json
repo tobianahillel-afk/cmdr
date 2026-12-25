@@ -2537,7 +2537,7 @@
     },
     {
       "id": "E11-REMED-001A-ENG",
-      "title": "Lot 1 — Engineering Proof Integrity (ENG-01..08)",
+      "title": "Lot 1 \u2014 Engineering Proof Integrity (ENG-01..08)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2552,7 +2552,7 @@
     },
     {
       "id": "E11-REMED-002A-SEC",
-      "title": "Lot 2 — Transversal Security, Governance and Permission Catalog (SET-01, SET-04..07, NEW-01..02, CTX-04..05)",
+      "title": "Lot 2 \u2014 Transversal Security, Governance and Permission Catalog (SET-01, SET-04..07, NEW-01..02, CTX-04..05)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2564,7 +2564,7 @@
     },
     {
       "id": "E11-REMED-003A-PERSIST",
-      "title": "Lot 3 — Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
+      "title": "Lot 3 \u2014 Transversal Persistence, Multi-Instance Concurrency and Durable Handoffs",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2576,7 +2576,7 @@
     },
     {
       "id": "E11-REMED-004A-STUDIO",
-      "title": "Lot 4 — Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
+      "title": "Lot 4 \u2014 Studio and Platform Settings Domain Remediation (STD-01, STD-04..09, R-03..04, R-13)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2588,7 +2588,7 @@
     },
     {
       "id": "E11-REMED-005A-INV",
-      "title": "Lot 5 — Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
+      "title": "Lot 5 \u2014 Investigate Search, Inspection, Hunt, Cases, Evidence, Findings and Timeline Remediation (INV-S01..S12, INV-C01..C10)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2600,7 +2600,7 @@
     },
     {
       "id": "E11-REMED-006A-CMD",
-      "title": "Lot 6 — Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
+      "title": "Lot 6 \u2014 Command Work Queue, Mutations, Bulk, Freshness, SLA and Escalation Remediation (CMD-01..11)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2612,7 +2612,7 @@
     },
     {
       "id": "E11-REMED-007A-CTX",
-      "title": "Lot 7 — Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
+      "title": "Lot 7 \u2014 Effective Product Integration, Context Envelope and Frontend/UX Honesty (CTX-01..03, CMD-12, INV-S12, R-14..15)",
       "type": "task",
       "status": "ACCEPTED",
       "depends_on": [
@@ -2624,13 +2624,15 @@
     },
     {
       "id": "E11-REMED-008A-CERT",
-      "title": "Lot 8 — Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
+      "title": "Lot 8 \u2014 Atomic Functional Recertification, 4/4 CI Workflows and Final Closing Report",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E11-REMED-007A-CTX"
       ],
-      "unlocks": []
+      "unlocks": [
+        "E12-PROD-000"
+      ]
     },
     {
       "id": "E10-STD-003C-REVERIFY",
@@ -2839,7 +2841,9 @@
         "E9-PILOT-001C-PERF",
         "E11-REMED-006A-CMD"
       ],
-      "unlocks": []
+      "unlocks": [
+        "E9-PILOT-001D-REVERIFY"
+      ]
     },
     {
       "id": "E10-STD-003F-REVERIFY",
@@ -2871,6 +2875,99 @@
       "depends_on": [
         "E10-STD-005E-REVERIFY",
         "E11-REMED-006A-CMD"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E12-PROD-000",
+      "title": "Targeted Post-PR-#269 Audit Remediation, First-Party Domain Completion, Mounted HTTP Surfaces and Net-New Product Capability Delivery",
+      "type": "epic",
+      "status": "DECOMPOSED",
+      "depends_on": [
+        "E11-REMED-008A-CERT"
+      ],
+      "unlocks": [
+        "E12-PROD-001A-SEC"
+      ]
+    },
+    {
+      "id": "E12-PROD-001A-SEC",
+      "title": "Increment 1 \u2014 Audit Remediation A01-A04, A06, A07, A09 (Revocation Scrubbing, Provenance, Mandatory RouteRegistry, Optimistic Revision, Reconciliation)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E11-REMED-008A-CERT"
+      ],
+      "unlocks": [
+        "E12-PROD-002A-DOMAIN"
+      ]
+    },
+    {
+      "id": "E9-PILOT-001D-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-SET-004 (pilot-context-envelope-runtime) in Increment 1 (E12-PROD-001A-SEC / A06)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E9-PILOT-001C-REVERIFY",
+        "E11-REMED-008A-CERT"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E12-PROD-002A-DOMAIN",
+      "title": "Increment 2 \u2014 Complete 7 First-Party Domain Gaps (CAP-INV-103/104/105/107/108/109, CAP-CMD-108)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E12-PROD-001A-SEC"
+      ],
+      "unlocks": [
+        "E12-PROD-003A-HTTPINV"
+      ]
+    },
+    {
+      "id": "E12-PROD-003A-HTTPINV",
+      "title": "Increment 3 \u2014 Mount Real First-Party HTTP/HTML Surfaces for Investigate and Command Mutations",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E12-PROD-002A-DOMAIN"
+      ],
+      "unlocks": [
+        "E12-PROD-004A-HTTPSTD"
+      ]
+    },
+    {
+      "id": "E12-PROD-004A-HTTPSTD",
+      "title": "Increment 4 \u2014 Mount Real First-Party HTTP/HTML Surfaces for Studio and Platform Settings",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E12-PROD-003A-HTTPINV"
+      ],
+      "unlocks": [
+        "E12-PROD-005A-CERT"
+      ]
+    },
+    {
+      "id": "E12-PROD-005A-CERT",
+      "title": "Increment 5 \u2014 Upgrade Certification Verifier (A05), 4-Category Blocker Taxonomy (A08), CAP-STD-015 Ledger Onboarding & Recalculation",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E12-PROD-004A-HTTPSTD"
+      ],
+      "unlocks": [
+        "E12-PROD-006A-CAP"
+      ]
+    },
+    {
+      "id": "E12-PROD-006A-CAP",
+      "title": "Increment 6 \u2014 Implement Next Highest-Leverage Unblocked Net-New Product Capability",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E12-PROD-005A-CERT"
       ],
       "unlocks": []
     }

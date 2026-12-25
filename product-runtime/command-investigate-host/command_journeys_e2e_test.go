@@ -190,7 +190,8 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 	}); err != nil {
 		t.Fatalf("RegisterPolicy: %v", err)
 	}
-	if err := ws.SLASvc.AttachPolicy(ctx, alice, queue.Incident, "inc-j1", "sla-p0", "attach p0"); err != nil {
+	incCur1, _ := ws.CommandStore.GetIncident("tenant-a", "prod", "inc-j1")
+	if err := ws.SLASvc.AttachPolicy(ctx, alice, queue.Incident, "inc-j1", incCur1.Revision, "sla-p0", "attach p0"); err != nil {
 		t.Fatalf("AttachPolicy: %v", err)
 	}
 	// Task Coordination (CAP-CMD-107) linked to Incident.
@@ -208,7 +209,8 @@ func TestCertifiedCommandJourneys1And2EndToEndWithAdversarialGuards(t *testing.T
 		ResidualRisk: "low", SourceRef: "govern-core", SourceVersion: "v1",
 		CreatedAt: now.Format(time.RFC3339Nano),
 	})
-	if err := ws.IncidentSvc.LinkGovernResultRef(ctx, alice, "inc-j1", "gov-res-1", "attach govern result"); err != nil {
+	incCur2, _ := ws.CommandStore.GetIncident("tenant-a", "prod", "inc-j1")
+	if err := ws.IncidentSvc.LinkGovernResultRef(ctx, alice, "inc-j1", incCur2.Revision, "gov-res-1", "attach govern result"); err != nil {
 		t.Fatalf("LinkGovernResultRef: %v", err)
 	}
 	// Escalation -> Investigate Case Handoff + Action Request -> Govern Boundary (CAP-CMD-110)!

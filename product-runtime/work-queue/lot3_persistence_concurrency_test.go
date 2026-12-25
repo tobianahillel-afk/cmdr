@@ -89,7 +89,7 @@ func TestLot3CommandStoreMultiInstanceConcurrencyAndCAS(t *testing.T) {
 
 	// Competing CAS TransitionIncident across two instances on the same incident at revision 2: exactly 1 succeeds, 1 gets ErrCommandConflict.
 	target := listA[0]
-	if err := incSvcA.UpdateSourceFreshness(ctx, alice, Incident, target.IncidentID, *freshOwnerSource(time.Now().UTC(), "siem"), "seed fresh for CAS"); err != nil {
+	if err := incSvcA.UpdateSourceFreshness(ctx, alice, Incident, target.IncidentID, liveTargetRev(incSvcA.store, alice, Incident, target.IncidentID), *freshOwnerSource(time.Now().UTC(), "siem"), "seed fresh for CAS"); err != nil {
 		t.Fatalf("UpdateSourceFreshness: %v", err)
 	}
 	target, _ = storeA.GetIncident("tenant-a", "prod", target.IncidentID)
@@ -831,7 +831,7 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	if _, err := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-l", Title: "L", ExpectedResult: "E", SourceKind: "standalone"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("CreateTask lock timeout: %v", err)
 	}
-	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-l", "tsk-d", "r"); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-l", liveTargetRev(tskSvc.store, alice, Task, "tsk-l"), "tsk-d", "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("AddDependency lock timeout: %v", err)
 	}
 	if _, err := tskSvc.TransitionTask(ctx, alice, "tsk-l", 1, TaskReopened, "", "r"); !errors.Is(err, ErrCommandLockTimeout) {
@@ -843,19 +843,19 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	if _, err := queueSvc.SaveView(ctx, alice, SaveCommandViewRequest{ViewID: "sv-l", Name: "V", BaseView: All, Version: "v1"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("SaveView lock timeout: %v", err)
 	}
-	if _, err := queueSvc.RevokeView(ctx, alice, "sv-l", "r"); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := queueSvc.RevokeView(ctx, alice, "sv-l", liveSavedViewRev(queueSvc.store, alice, "sv-l"), "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("RevokeView lock timeout: %v", err)
 	}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "inc-l", "r", false); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "inc-l", liveTargetRev(queueSvc.store, alice, Incident, "inc-l"), "r", false); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("AcknowledgeStaleness lock timeout: %v", err)
 	}
-	if err := assignSvc.mutateTargetWithOptions(ctx, alice, Incident, "inc-l", 1, true, false, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, ErrCommandLockTimeout) {
+	if err := assignSvc.mutateTargetWithOptions(ctx, alice, Incident, "inc-l", 1, false, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("mutateTargetWithOptions lock timeout: %v", err)
 	}
 	// Lot 3 P2-1 regression: mutateTargetWithOptions MUST honor caller ctx cancellation during file-lock contention!
 	canceledMutCtx, cancelMut := context.WithCancel(ctx)
 	cancelMut()
-	if err := assignSvc.mutateTargetWithOptions(canceledMutCtx, alice, Incident, "inc-l", 1, true, false, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, context.Canceled) {
+	if err := assignSvc.mutateTargetWithOptions(canceledMutCtx, alice, Incident, "inc-l", 1, false, "a", "CAP-CMD-103", "r", func(*CommandIncidentRecord, time.Time) error { return nil }, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("P2-1: expected context.Canceled in mutateTargetWithOptions, got %v", err)
 	}
 	if _, err := ownSvc.RegisterCanonicalOwnership(ctx, alice, RegisterCanonicalOwnershipRequest{Kind: Incident, ObjectID: "inc-l", ProductOwner: "alice", RegisterSource: "cmdb", RegisterVersion: "v1", IdentityStatus: "resolved"}); !errors.Is(err, ErrCommandLockTimeout) {
@@ -864,16 +864,16 @@ func TestLot3CommandStoreStaleLockRecoveryAndTimeout(t *testing.T) {
 	if _, err := slaSvc.RegisterPolicy(ctx, alice, SLAPolicyRecord{PolicyID: "pol-l", Version: "v1", PolicySource: "s", CalendarSource: "c", Timezone: "UTC", TargetSeconds: 60}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("RegisterPolicy lock timeout: %v", err)
 	}
-	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-l", "bob", "r"); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-l", liveTargetRev(slaSvc.store, alice, Incident, "inc-l"), "bob", "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("CreateBreachFollowUp lock timeout: %v", err)
 	}
 	if _, err := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-l", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "r"}); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("CreateEscalation lock timeout: %v", err)
 	}
-	if _, err := escSvc.AcceptEscalation(ctx, alice, "esc-l", true, "r"); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := escSvc.AcceptEscalation(ctx, alice, "esc-l", liveEscRev(escSvc.store, alice, "esc-l"), true, "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("AcceptEscalation lock timeout: %v", err)
 	}
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, alice, "esc-l", EscalationDeclined, "r"); !errors.Is(err, ErrCommandLockTimeout) {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, alice, "esc-l", liveEscRev(escSvc.store, alice, "esc-l"), EscalationDeclined, "r"); !errors.Is(err, ErrCommandLockTimeout) {
 		t.Fatalf("DeclineOrReturnEscalation lock timeout: %v", err)
 	}
 

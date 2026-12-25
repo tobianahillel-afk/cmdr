@@ -5,7 +5,7 @@
   "certification_lot": "E11-REMED-008A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "7996f9db9399b5fc57dfa3a66d157a48345c5c64",
+  "reconciled_main_commit": "22f273e36876ec8f1cea400ac6f03d865b80586d",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_external_blocked_in_denominator": true,
@@ -27,12 +27,12 @@
     "capabilities_partial_bounded": 7,
     "capabilities_fully_verified_unbounded": 0,
     "capabilities_formally_ledgered": 9,
-    "capabilities_ledgered_settled": 9,
-    "capabilities_ledgered_in_flight": 0,
+    "capabilities_ledgered_settled": 8,
+    "capabilities_ledgered_in_flight": 1,
     "ledgered_percent_of_catalog": 1.81,
-    "global_runtime_coverage_percent": 90.86,
-    "work_graph_total_units": 245,
-    "work_graph_accepted_units": 236
+    "global_runtime_coverage_percent": 90.91,
+    "work_graph_total_units": 253,
+    "work_graph_accepted_units": 237
   },
   "engaged_summary": {
     "capabilities": 35,

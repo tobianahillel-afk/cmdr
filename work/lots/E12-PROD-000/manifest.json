@@ -1,0 +1,120 @@
+{
+  "schema_version": 2,
+  "id": "E12-PROD-000",
+  "title": "Targeted Post-PR-#269 Audit Remediation, First-Party Domain Completion, Mounted HTTP Surfaces and Net-New Product Capability Delivery",
+  "type": "epic",
+  "parent": "",
+  "goal": "Remediate independent post-PR-#269 audit findings A01-A09, complete all 7 first-party domain gaps (CAP-INV-103/104/105/107/108/109 and CAP-CMD-108), mount real server-authorized first-party HTTP/HTML surfaces across Investigate, Command, Studio, and Platform Settings, upgrade certification verification (A05/A08) and CAP-STD-015 formal ledger registration, and deliver the next highest-leverage net-new product capability.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-SET-004",
+      "CAP-SET-009",
+      "CAP-STD-001",
+      "CAP-STD-003",
+      "CAP-STD-004",
+      "CAP-STD-005",
+      "CAP-STD-015",
+      "CAP-INV-002",
+      "CAP-INV-004",
+      "CAP-INV-103",
+      "CAP-INV-104",
+      "CAP-INV-105",
+      "CAP-INV-107",
+      "CAP-INV-108",
+      "CAP-INV-109",
+      "CAP-CMD-101",
+      "CAP-CMD-105",
+      "CAP-CMD-108"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-006",
+      "REQ-PROD-008",
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [
+      "OPEN-007",
+      "OPEN-008",
+      "OPEN-013",
+      "OPEN-014",
+      "OPEN-015",
+      "OPEN-019"
+    ],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E11-REMED-008A-CERT"
+  ],
+  "allowed_paths": [
+    "product-runtime/**",
+    "tools/cmdr-dev/**",
+    "engineering/**",
+    "work/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Post-PR-#269 independent audit findings A01-A09",
+    "Canonical read-only Product Spec (82e630fc)",
+    "Atomic Functional Certification Matrix and Interface Integration Inventory"
+  ],
+  "outputs": [
+    "6 sequential verified PR lots (E12-PROD-001A-SEC through E12-PROD-006A-CAP)"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "No --admin merge bypass; every lot passes CI and independent read-only L2 review"
+  ],
+  "security_properties": [
+    "Fail-closed revocation scrubbing, composite source/job/run provenance, mandatory RouteRegistry, and universal Command optimistic concurrency"
+  ],
+  "acceptance_tests": [
+    "All 6 child lots pass CI, L2 review, and post-merge mainline verification"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "umbrella campaign epic decomposed into bounded task lots",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "umbrella epic metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert individual lot PRs cleanly without mutating historical handoffs",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY"
+  ],
+  "definition_of_ready": [
+    "E11-REMED-008A-CERT merged and verified on main (22f273e3)"
+  ],
+  "definition_of_done": [
+    "E12-PROD-001A-SEC through E12-PROD-006A-CAP merged and verified on main"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 6,
+    "estimated_net_loc": 200,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}
