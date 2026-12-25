@@ -1975,12 +1975,109 @@ func (s *TaskService) InvalidateRelation(ctx context.Context, caller CommandCall
 type BulkActionType string
 
 const (
-	BulkAssign         BulkActionType = "assign"
-	BulkUpdatePriority BulkActionType = "update-priority"
+	BulkAssign          BulkActionType = "assign"
+	BulkUpdatePriority  BulkActionType = "update-priority"
+	BulkAddLabel        BulkActionType = "add-label"
+	BulkRemoveLabel     BulkActionType = "remove-label"
+	BulkTransitionState BulkActionType = "transition-state"
+
+	maxCommandLabelsPerItem = 32
 )
 
 func (a BulkActionType) IsValid() bool {
-	return a == BulkAssign || a == BulkUpdatePriority
+	return a == BulkAssign || a == BulkUpdatePriority || a == BulkAddLabel || a == BulkRemoveLabel || a == BulkTransitionState
+}
+
+func cmdValidBulkLabel(v string) bool {
+	return cmdValidBoundedID(v, 64)
+}
+
+func validateCommandLabels(labels []string) error {
+	if len(labels) > maxCommandLabelsPerItem {
+		return fmt.Errorf("exceeds max labels (%d)", maxCommandLabelsPerItem)
+	}
+	seen := make(map[string]bool, len(labels))
+	for _, l := range labels {
+		if !cmdValidBulkLabel(l) || seen[l] {
+			return fmt.Errorf("invalid or duplicate label %q", l)
+		}
+		seen[l] = true
+	}
+	return nil
+}
+
+// isForbiddenGovernBulkState catches Govern/Response boundary states that MUST NEVER be crossed via bulk coordination.
+func isForbiddenGovernBulkState(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case string(IncidentPendingDecision), "contained", "eradicated", "recovered", "decision-approved", "response-executed":
+		return true
+	default:
+		return false
+	}
+}
+
+// isAllowedBulkLimitedState defines the strict CAP-CMD-108 allowlist of reversible limited coordination states.
+// Terminal/closure states (closed, resolved, done, cancelled, reopened) and Govern boundary states are NEVER allowed.
+func isAllowedBulkLimitedState(v string) bool {
+	switch v {
+	case string(IncidentTriaged), string(IncidentInProgress), string(IncidentBlocked),
+		string(IncidentPendingExternal), string(IncidentMonitoring), string(TaskVerification):
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedBulkStateForKind(kind Kind, v string) bool {
+	if kind == Incident {
+		switch IncidentState(v) {
+		case IncidentTriaged, IncidentInProgress, IncidentBlocked, IncidentPendingExternal, IncidentMonitoring:
+			return true
+		default:
+			return false
+		}
+	}
+	if kind == Task {
+		switch TaskState(v) {
+		case TaskInProgress, TaskBlocked, TaskPendingExternal, TaskVerification:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func applyBulkLabelMutation(existing []string, action BulkActionType, label string) ([]string, string) {
+	has := false
+	for _, l := range existing {
+		if l == label {
+			has = true
+			break
+		}
+	}
+	if action == BulkAddLabel {
+		if has {
+			return nil, "label-already-present"
+		}
+		if len(existing) >= maxCommandLabelsPerItem {
+			return nil, "label-limit-exceeded"
+		}
+		next := append(append([]string(nil), existing...), label)
+		sort.Strings(next)
+		return next, ""
+	}
+	if !has {
+		return nil, "label-not-present"
+	}
+	next := make([]string, 0, len(existing)-1)
+	for _, l := range existing {
+		if l != label {
+			next = append(next, l)
+		}
+	}
+	sort.Strings(next)
+	return next, ""
 }
 
 type BulkTarget struct {
@@ -2069,7 +2166,7 @@ func (s *BulkService) canMutateLive(ctx context.Context, caller CommandCallerCon
 	if !s.hasLivePerm(ctx, caller, PermCommandCoordinate) {
 		return false
 	}
-	if action == BulkAssign {
+	if action == BulkAssign || action == BulkAddLabel || action == BulkRemoveLabel || action == BulkTransitionState {
 		perm := PermIncidentManage
 		if kind == Task {
 			perm = PermTaskManage
@@ -2099,12 +2196,32 @@ func (s *BulkService) previewBulkActionInternal(ctx context.Context, caller Comm
 	if caller.MSSPAggregatedView {
 		return BulkPreview{}, ErrCommandMSSPReadOnly
 	}
-	valOK := cmdValidStrictID(value)
-	if action == BulkUpdatePriority {
-		valOK = cmdValidBoundedID(value, 64)
-	}
-	if !action.IsValid() || !valOK || len(targets) == 0 || len(targets) > 100 {
+	if !action.IsValid() || len(targets) == 0 || len(targets) > 100 {
 		return BulkPreview{}, ErrCommandInvalidInput
+	}
+	switch action {
+	case BulkAssign:
+		if !cmdValidStrictID(value) {
+			return BulkPreview{}, ErrCommandInvalidInput
+		}
+	case BulkUpdatePriority:
+		if !cmdValidBoundedID(value, 64) {
+			return BulkPreview{}, ErrCommandInvalidInput
+		}
+	case BulkAddLabel, BulkRemoveLabel:
+		if !cmdValidBulkLabel(value) {
+			return BulkPreview{}, ErrCommandInvalidInput
+		}
+	case BulkTransitionState:
+		if !cmdValidStrictID(value) {
+			return BulkPreview{}, ErrCommandInvalidInput
+		}
+		if isForbiddenGovernBulkState(value) {
+			return BulkPreview{}, fmt.Errorf("%w: bulk transition to %q crosses Govern/Response boundary", ErrCommandGovernBoundary, value)
+		}
+		if !isAllowedBulkLimitedState(value) {
+			return BulkPreview{}, fmt.Errorf("%w: bulk state transition to %q is forbidden (only reversible non-terminal limited states allowed)", ErrCommandInvariant, value)
+		}
 	}
 	if !s.hasLivePerm(ctx, caller, PermCommandCoordinate) {
 		return BulkPreview{}, ErrCommandUnauthorized
@@ -2154,25 +2271,49 @@ func (s *BulkService) previewBulkActionInternal(ctx context.Context, caller Comm
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "unauthorized-mutation"})
 				continue
 			}
-			if inc.State == IncidentClosed {
+			if inc.State == IncidentClosed || (action == BulkTransitionState && inc.State == IncidentResolved) {
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "terminal-state"})
+				continue
+			}
+			if action == BulkTransitionState && inc.State == IncidentPendingDecision {
+				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "govern-boundary-state"})
 				continue
 			}
 			if _, fErr := checkFreshnessForMutation(inc.SourceFreshness, now); fErr != nil {
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "stale-source"})
 				continue
 			}
-			before, field := inc.OwnerRef, "owner"
-			if action == BulkUpdatePriority {
-				field = "priority"
+			var field, before, after string
+			switch action {
+			case BulkAssign:
+				field, before, after = "owner", inc.OwnerRef, value
+			case BulkUpdatePriority:
+				field, after = "priority", value
 				if inc.Factors.Priority != nil {
 					before = inc.Factors.Priority.Value
-				} else {
-					before = ""
 				}
+			case BulkAddLabel, BulkRemoveLabel:
+				nextLabels, exReason := applyBulkLabelMutation(inc.Labels, action, value)
+				if exReason != "" {
+					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: exReason})
+					continue
+				}
+				field = "labels"
+				before = strings.Join(inc.Labels, ",")
+				after = strings.Join(nextLabels, ",")
+			case BulkTransitionState:
+				if !isAllowedBulkStateForKind(Incident, value) {
+					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "incompatible-target-state"})
+					continue
+				}
+				if string(inc.State) == value {
+					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "state-already-target"})
+					continue
+				}
+				field, before, after = "state", string(inc.State), value
 			}
 			prev.Included = append(prev.Included, BulkPreviewDiff{
-				Kind: t.Kind, ID: t.ID, ExpectedRevision: inc.Revision, Field: field, BeforeValue: before, AfterValue: value,
+				Kind: t.Kind, ID: t.ID, ExpectedRevision: inc.Revision, Field: field, BeforeValue: before, AfterValue: after,
 			})
 		} else {
 			tsk, ok := s.store.GetTask(caller.TenantRef, caller.EnvironmentRef, t.ID)
@@ -2188,16 +2329,42 @@ func (s *BulkService) previewBulkActionInternal(ctx context.Context, caller Comm
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "terminal-state"})
 				continue
 			}
+			if action == BulkTransitionState && tsk.State == TaskPendingDecision {
+				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "govern-boundary-state"})
+				continue
+			}
 			if _, fErr := checkFreshnessForMutation(tsk.SourceFreshness, now); fErr != nil {
 				prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "stale-source"})
 				continue
 			}
-			before, field := tsk.OwnerRef, "owner"
-			if action == BulkUpdatePriority {
-				field, before = "priority", tsk.Priority
+			var field, before, after string
+			switch action {
+			case BulkAssign:
+				field, before, after = "owner", tsk.OwnerRef, value
+			case BulkUpdatePriority:
+				field, before, after = "priority", tsk.Priority, value
+			case BulkAddLabel, BulkRemoveLabel:
+				nextLabels, exReason := applyBulkLabelMutation(tsk.Labels, action, value)
+				if exReason != "" {
+					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: exReason})
+					continue
+				}
+				field = "labels"
+				before = strings.Join(tsk.Labels, ",")
+				after = strings.Join(nextLabels, ",")
+			case BulkTransitionState:
+				if !isAllowedBulkStateForKind(Task, value) {
+					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "incompatible-target-state"})
+					continue
+				}
+				if string(tsk.State) == value {
+					prev.Excluded = append(prev.Excluded, BulkPreviewExclusion{Kind: t.Kind, ID: t.ID, Reason: "state-already-target"})
+					continue
+				}
+				field, before, after = "state", string(tsk.State), value
 			}
 			prev.Included = append(prev.Included, BulkPreviewDiff{
-				Kind: t.Kind, ID: t.ID, ExpectedRevision: tsk.Revision, Field: field, BeforeValue: before, AfterValue: value,
+				Kind: t.Kind, ID: t.ID, ExpectedRevision: tsk.Revision, Field: field, BeforeValue: before, AfterValue: after,
 			})
 		}
 	}
@@ -2373,18 +2540,37 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 		if !s.canReadLive(ctx, caller, item.Kind, item.ID) || !s.canMutateLive(ctx, caller, prev.Action, item.Kind) {
 			preErrReason = "live-acl-revoked"
 		} else {
-			// Enforce per-item Class-2 policy + live mutation permission matching Assign / UpdateCommandFactors!
+			// Enforce per-item Class-2 policy + live mutation permission matching Assign / UpdateCommandFactors / CAP-CMD-108!
 			var reqPerm, capID, actName string
-			if prev.Action == BulkAssign {
+			switch prev.Action {
+			case BulkAssign:
 				reqPerm, capID, actName = PermIncidentManage, "CAP-CMD-102", "assignment.assign"
 				if item.Kind == Task {
 					reqPerm = PermTaskManage
 				}
-			} else {
+			case BulkUpdatePriority:
 				reqPerm, capID, actName = PermCommandCoordinate, "CAP-CMD-104", "factors.update-command"
+			case BulkAddLabel, BulkRemoveLabel:
+				reqPerm, capID, actName = PermIncidentManage, "CAP-CMD-108", "bulk."+string(prev.Action)
+				if item.Kind == Task {
+					reqPerm = PermTaskManage
+				}
+			case BulkTransitionState:
+				if isForbiddenGovernBulkState(prev.Value) {
+					preErrReason = ErrCommandGovernBoundary.Error()
+				} else if !isAllowedBulkStateForKind(item.Kind, prev.Value) {
+					preErrReason = ErrCommandInvariant.Error()
+				} else {
+					reqPerm, capID, actName = PermIncidentManage, "CAP-CMD-108", "bulk.transition-state:"+prev.Value
+					if item.Kind == Task {
+						reqPerm = PermTaskManage
+					}
+				}
 			}
-			if aErr := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, reqPerm, item.Kind, item.ID, capID, actName); aErr != nil {
-				preErrReason = aErr.Error()
+			if preErrReason == "" {
+				if aErr := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, reqPerm, item.Kind, item.ID, capID, actName); aErr != nil {
+					preErrReason = aErr.Error()
+				}
 			}
 		}
 		// Resolve target principal outside lock for BulkAssign (team membership checked with effective team inside lock).
@@ -2417,14 +2603,17 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandNotFound.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
 			} else if _, fErr := checkFreshnessForMutation(origInc.SourceFreshness, itemNow); fErr != nil {
 				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
-			} else if origInc.State == IncidentClosed {
+			} else if origInc.State == IncidentClosed || (prev.Action == BulkTransitionState && origInc.State == IncidentResolved) {
 				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandInvariant.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if prev.Action == BulkTransitionState && origInc.State == IncidentPendingDecision {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandGovernBoundary.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
 			} else if origInc.Revision != item.ExpectedRevision {
 				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandConflict.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
 			} else {
 				var mutErr error
 				updInc := cloneIncidentRecord(origInc)
-				if prev.Action == BulkAssign {
+				switch prev.Action {
+				case BulkAssign:
 					if origInc.TeamRef != "" {
 						mutErr = resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, prev.Value, origInc.TeamRef, false)
 					}
@@ -2447,7 +2636,7 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 							Rationale: trimRat, CorrelationID: caller.CorrelationID,
 						})
 					}
-				} else {
+				case BulkUpdatePriority:
 					updInc.Factors.Priority = &Dimension{Value: prev.Value, Source: "command:" + caller.ActorRef, ObservedAt: itemNow.UTC().Format(time.RFC3339Nano)}
 					updInc.Revision++
 					updInc.UpdatedAt = itemNow
@@ -2456,6 +2645,36 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 						Action: "factors.update-command", Capability: "CAP-CMD-104", TargetKind: "incident", TargetID: item.ID,
 						Rationale: trimRat, CorrelationID: caller.CorrelationID,
 					})
+				case BulkAddLabel, BulkRemoveLabel:
+					nextLabels, exReason := applyBulkLabelMutation(origInc.Labels, prev.Action, prev.Value)
+					if exReason != "" {
+						mutErr = fmt.Errorf("%w: %s", ErrCommandConflict, exReason)
+					} else {
+						updInc.Labels = nextLabels
+						updInc.Revision++
+						updInc.UpdatedAt = itemNow
+						updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
+							AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+							Action: "bulk." + string(prev.Action) + ":" + prev.Value, Capability: "CAP-CMD-108", TargetKind: "incident", TargetID: item.ID,
+							Rationale: trimRat, CorrelationID: caller.CorrelationID,
+						})
+					}
+				case BulkTransitionState:
+					if !isAllowedBulkStateForKind(Incident, prev.Value) {
+						mutErr = ErrCommandInvariant
+					} else if string(origInc.State) == prev.Value {
+						mutErr = fmt.Errorf("%w: state-already-target", ErrCommandConflict)
+					} else {
+						updInc.PriorState = origInc.State
+						updInc.State = IncidentState(prev.Value)
+						updInc.Revision++
+						updInc.UpdatedAt = itemNow
+						updInc.AuditTrail = append(updInc.AuditTrail, CommandAuditEntry{
+							AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+							Action: "bulk.transition-state:" + prev.Value, Capability: "CAP-CMD-108", TargetKind: "incident", TargetID: item.ID,
+							Rationale: trimRat, CorrelationID: caller.CorrelationID,
+						})
+					}
 				}
 				if mutErr != nil {
 					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: mutErr.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
@@ -2474,12 +2693,15 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: "stale-source", BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
 			} else if origTsk.State.IsTerminal() {
 				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandInvariant.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
+			} else if prev.Action == BulkTransitionState && origTsk.State == TaskPendingDecision {
+				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandGovernBoundary.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
 			} else if origTsk.Revision != item.ExpectedRevision {
 				itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: ErrCommandConflict.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
 			} else {
 				var mutErr error
 				updTsk := cloneTaskRecord(origTsk)
-				if prev.Action == BulkAssign {
+				switch prev.Action {
+				case BulkAssign:
 					if origTsk.TeamRef != "" {
 						mutErr = resolveCommandIdentity(ctx, s.idRes, caller.TenantRef, caller.EnvironmentRef, prev.Value, origTsk.TeamRef, false)
 					}
@@ -2501,7 +2723,7 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 							Rationale: trimRat, CorrelationID: caller.CorrelationID,
 						})
 					}
-				} else {
+				case BulkUpdatePriority:
 					updTsk.Priority = prev.Value
 					updTsk.Factors.Priority = &Dimension{Value: prev.Value, Source: "command:" + caller.ActorRef, ObservedAt: itemNow.UTC().Format(time.RFC3339Nano)}
 					updTsk.Revision++
@@ -2511,6 +2733,40 @@ func (s *BulkService) ExecuteBulkAction(ctx context.Context, caller CommandCalle
 						Action: "factors.update-command", Capability: "CAP-CMD-104", TargetKind: "task", TargetID: item.ID,
 						Rationale: trimRat, CorrelationID: caller.CorrelationID,
 					})
+				case BulkAddLabel, BulkRemoveLabel:
+					nextLabels, exReason := applyBulkLabelMutation(origTsk.Labels, prev.Action, prev.Value)
+					if exReason != "" {
+						mutErr = fmt.Errorf("%w: %s", ErrCommandConflict, exReason)
+					} else {
+						updTsk.Labels = nextLabels
+						updTsk.Revision++
+						updTsk.UpdatedAt = itemNow
+						updTsk.AuditTrail = append(updTsk.AuditTrail, CommandAuditEntry{
+							AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+							Action: "bulk." + string(prev.Action) + ":" + prev.Value, Capability: "CAP-CMD-108", TargetKind: "task", TargetID: item.ID,
+							Rationale: trimRat, CorrelationID: caller.CorrelationID,
+						})
+					}
+				case BulkTransitionState:
+					if !isAllowedBulkStateForKind(Task, prev.Value) {
+						mutErr = ErrCommandInvariant
+					} else if string(origTsk.State) == prev.Value {
+						mutErr = fmt.Errorf("%w: state-already-target", ErrCommandConflict)
+					} else {
+						updTsk.State = TaskState(prev.Value)
+						if updTsk.State == TaskBlocked {
+							updTsk.BlockerReason = trimRat
+						} else {
+							updTsk.BlockerReason = ""
+						}
+						updTsk.Revision++
+						updTsk.UpdatedAt = itemNow
+						updTsk.AuditTrail = append(updTsk.AuditTrail, CommandAuditEntry{
+							AuditID: newCommandID("aud"), Timestamp: itemNow, ActorRef: caller.ActorRef,
+							Action: "bulk.transition-state:" + prev.Value, Capability: "CAP-CMD-108", TargetKind: "task", TargetID: item.ID,
+							Rationale: trimRat, CorrelationID: caller.CorrelationID,
+						})
+					}
 				}
 				if mutErr != nil {
 					itemRes = BulkItemResult{Kind: item.Kind, ID: item.ID, Status: "failed", Reason: mutErr.Error(), BeforeRev: item.ExpectedRevision, ProcessedAt: &itemNow}
@@ -2656,7 +2912,7 @@ func (s *BulkService) PreviewRetryFailedItems(ctx context.Context, caller Comman
 	if caller.MSSPAggregatedView {
 		return BulkPreview{}, ErrCommandMSSPReadOnly
 	}
-	if !cmdValidStrictID(priorJobID) {
+	if !cmdValidStrictID(priorJobID) || !action.IsValid() {
 		return BulkPreview{}, ErrCommandInvalidInput
 	}
 	if !s.hasLivePerm(ctx, caller, PermCommandCoordinate) {

@@ -5,17 +5,17 @@
   "predecessor_work_unit": "E9-PILOT-001C-RUNTIME",
   "runtime_boundary": "pilot-context-envelope-runtime",
   "runtime_root": "product-runtime/context-envelope/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "VERIFIED",
+  "attestation_state": "settled",
+  "attested_commit": "0a08d1626e12b38e513bb6e9eb0011a45ce352e0",
+  "attested_tree_sha": "50932664c5cd35b8b6892435b727216b33d0e385",
   "runtime_tree_digest": "sha256:eb78b0cde9013fd2a7368aad9baa902b02f2d328f69db5e6951f9a647098a525",
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 51810573610,
+    "pull_request_run": 51787929407,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/context-envelope test -race -count=1 -cover ./...",
       "go -C product-runtime/context-envelope vet ./...",
@@ -32,13 +32,18 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
-      "engineering/testing/runtime-security-evidence.json"
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/51810573610",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/51787929407",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/51810573723"
     ]
   },
   "invariants": [
     "historical E9-PILOT-001C-RUNTIME/HANDOFF.json, E9-PILOT-001C-PERF/HANDOFF.json, and E9-PILOT-001C-REVERIFY/HANDOFF.json preserved untouched",
-    "in-flight reverification for E12-PROD-001A-SEC (A06 mandatory non-nil RouteRegistry in EvaluateReturnAt); does not borrow prior attested_commit or CI run IDs; settled post-merge in Increment 2"
+    "attested_commit 0a08d1626e12b38e513bb6e9eb0011a45ce352e0 (PR #270 squash-merged without --admin) is a descendant of predecessor head and ancestor of HEAD",
+    "attested_tree_sha 50932664c5cd35b8b6892435b727216b33d0e385 matches git rev-parse 0a08d1626e12b38e513bb6e9eb0011a45ce352e0^{tree}",
+    "runtime_tree_digest sha256:eb78b0cde9013fd2a7368aad9baa902b02f2d328f69db5e6951f9a647098a525 matches attested_commit for product-runtime/context-envelope"
   ],
   "product_spec_mutated": false,
-  "next_unlocked": []
+  "next_unlocked": [],
+  "pull_request": 270
 }

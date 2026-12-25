@@ -1,0 +1,58 @@
+{
+  "schema_version": 2,
+  "work_unit": "E12-PROD-001A-SEC",
+  "title": "Increment 1 — Targeted Audit Remediation (A01-A04, A06, A07, A09)",
+  "result": "ACCEPTED",
+  "pull_request": 270,
+  "pr_head_commit": "1aec0b6915f4d1847a23eb9720ec0c38dae31372",
+  "merged_commit": "0a08d1626e12b38e513bb6e9eb0011a45ce352e0",
+  "merged_tree_sha": "50932664c5cd35b8b6892435b727216b33d0e385",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "17e4ff1b-5870-465f-b9a1-ad7cc2521edb",
+    "blocking_findings": 0,
+    "rounds_completed": 2,
+    "non_blocking_notes": "3 non-blocking P3 observations carried; zero P0/P1/P2 on exact HEAD SHA 1aec0b69"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 51787929425,
+      "engineering-kernel-full": 51787929407,
+      "joint-tree-tests": 51787929458,
+      "same-origin-read": 51787929398,
+      "timeline-runtime": 51787929387,
+      "browser-to-host": 51787929417,
+      "work-queue-runtime": 51787929418,
+      "inspection-host": 51787929499
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 51810573723,
+      "engineering-kernel-full": 51810573610,
+      "joint-tree-tests": 51810573678,
+      "same-origin-read": 51810573655,
+      "timeline-runtime": 51810573596,
+      "browser-to-host": 51810573694,
+      "work-queue-runtime": 51810573656,
+      "inspection-host": 51810573729
+    },
+    "findings_closed": [
+      "A01",
+      "A02",
+      "A03",
+      "A04",
+      "A06",
+      "A07",
+      "A09"
+    ],
+    "additional_closures": [
+      "Pre-fix reproduction verified failing before fix on A01-A04, A06, A07 and passing after fix (113/113 frontend tests + Go -race suites)",
+      "E11-REMED-008A-CERT/HANDOFF.json settled and PR #269 reconciled with ERR-01 Lot 3 CI run IDs fixed",
+      "E9-PILOT-001D-REVERIFY settled against post-merge main SHA 0a08d1626e12b38e513bb6e9eb0011a45ce352e0"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E12-PROD-002A-DOMAIN"
+  ]
+}
