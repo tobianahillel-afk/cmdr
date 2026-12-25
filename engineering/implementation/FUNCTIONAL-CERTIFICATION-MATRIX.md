@@ -9,7 +9,7 @@
 - **Campaign:** `E11-REMED-000` (Certification Lot `E11-REMED-008A-CERT`)
 - **Canonical Product Spec Baseline:** `82e630fce3a7f6236e03709116eca6dd0a1acd40` (`cmdr-product-spec/**`, 0-byte diff invariant)
 - **Audited Reference Baseline:** `e359af88c269b289f36e5c6bfc1591c337aac79c` (PR #260)
-- **Reconciled Runtime `main` Commit:** `7996f9db9399b5fc57dfa3a66d157a48345c5c64` (PR #268, 8/8 post-merge workflows PASS)
+- **Reconciled Runtime `main` Commit:** `22f273e36876ec8f1cea400ac6f03d865b80586d` (PR #269, 5/5 post-merge workflows PASS)
 - **Remediation Register:** [POST-PR260-REMEDIATION-REGISTER.md](POST-PR260-REMEDIATION-REGISTER.md)
 - **Integration & UX Inventory:** [INTERFACE-INTEGRATION-INVENTORY.md](INTERFACE-INTEGRATION-INVENTORY.md)
 - **Overall Matrix Verdict:** `CERTIFIED_BOUNDED_HONEST_RECERTIFICATION`
@@ -22,11 +22,11 @@
 |---:|---|---:|---|---|
 | 1 | Canonical Product Spec Catalog | **498** | `cmdr-product-spec` (`82e630fc`) | 498 capabilities, 122 requirements, 17 open decisions, 56 active screens |
 | 2 | Engaged Capabilities Started | **35 / 498** | **7.03%** of catalog | Excludes `CAP-INV-112` & `CAP-INV-114` (2 bounded preps); **461** `NOT_STARTED` |
-| 3 | Capabilities with First-Party Implementation | **35 / 498** | **7.03%** of catalog | 14 stdlib-only runtime modules under `product-runtime/` (global coverage **90.86%**) |
+| 3 | Capabilities with First-Party Implementation | **35 / 498** | **7.03%** of catalog | 14 stdlib-only runtime modules under `product-runtime/` (global coverage **90.92%**) |
 | 4 | Capabilities Product-Wired & HTTP/UI Verified | **6 / 35** | **17.14%** of engaged | `CAP-SET-004`, `CAP-INV-002`, `CAP-INV-004`, `CAP-INV-110`, `CAP-CMD-101`, `CAP-CMD-106` (read detail); remaining **29 / 35** are `INTEGRATION_TESTED` domain/service modules |
 | 5 | Capabilities Verified in Bounded Scope | **6 `VERIFIED_BOUNDED`** + **22 `VERIFIED_DOMAIN_BOUNDED`** | **28 / 35** (plus **7 `PARTIAL_BOUNDED`**) | 6 have 0 first-party gaps (only `EXTERNAL_BLOCKED`); 22 have complete domain logic + unmounted HTTP/HTML UI (`PARTIAL`); 7 have explicit first-party domain sub-behavior gaps |
 | 6 | Capabilities Fully Verified Unbounded | **0 / 498** | **0.00%** | Every engaged CAP has >= 1 `EXTERNAL_BLOCKED` dependency (`OPEN-007/008/013/014/015`, `REQ-PROD-006`, external Govern/IAM/KMS/SIEM/Export/Reporting) |
-| 7 | Capabilities Formally Registered in Ledger | **9 / 498** | **1.81%** of catalog | **9/9 settled**, **0 in-flight** (`cmdr-dev implementation-ledger-audit --require-settled` PASS); distinct from work-graph acceptance (236/245 units) |
+| 7 | Capabilities Formally Registered in Ledger | **9 / 498** | **1.81%** of catalog | **8/9 settled**, **1 in-flight** (`E9-PILOT-001D-REVERIFY` for `CAP-SET-004` A06); distinct from work-graph acceptance (237/253 units) |
 
 ---
 

@@ -585,9 +585,10 @@ func (s *IncidentService) TransitionIncident(ctx context.Context, caller Command
 }
 
 // UpdateSourceFreshness publishes authoritative CAP-CMD-109 freshness metadata on an Incident or Task.
-// Strictly restricted to authenticated freshness-owner services (CMD-01, CMD-06).
-func (s *IncidentService) UpdateSourceFreshness(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, fresh SourceFreshness, rationale string) error {
-	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidFreeText(rationale, 500) {
+// Strictly restricted to authenticated freshness-owner services (CMD-01, CMD-06) with mandatory
+// optimistic revision control expectedRev > 0 via mutateTargetWithOptions (A07 P2-4).
+func (s *IncidentService) UpdateSourceFreshness(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, fresh SourceFreshness, rationale string) error {
+	if (kind != Incident && kind != Task) || expectedRev == 0 || !cmdValidStrictID(targetID) || !cmdValidFreeText(rationale, 500) {
 		return ErrCommandInvalidInput
 	}
 	now := s.now()
@@ -602,7 +603,7 @@ func (s *IncidentService) UpdateSourceFreshness(ctx context.Context, caller Comm
 	}
 	fresh.PublishedBy = caller.ActorRef
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	return asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, 0, false, false, "freshness.update", "CAP-CMD-109", rationale,
+	return asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, false, "freshness.update", "CAP-CMD-109", rationale,
 		func(inc *CommandIncidentRecord, _ time.Time) error {
 			inc.SourceFreshness = cloneSourceFreshness(&fresh)
 			return nil
@@ -844,9 +845,10 @@ func (s *IncidentService) OpenOrLinkInvestigateCase(ctx context.Context, caller 
 }
 
 // LinkGovernResultRef attaches a verified read-only Govern Result reference to an Incident
-// after resolving existence, live PermGovernResultRead, tenant/env, and SourceVersion (CMD-10).
-func (s *IncidentService) LinkGovernResultRef(ctx context.Context, caller CommandCallerContext, incidentID, resultID, rationale string) error {
-	if !cmdValidStrictID(incidentID) || !cmdValidStrictID(resultID) || !cmdValidFreeText(rationale, 500) {
+// after resolving existence, live PermGovernResultRead, tenant/env, SourceVersion, and mandatory
+// optimistic revision expectedRev > 0 (CMD-10 / A07).
+func (s *IncidentService) LinkGovernResultRef(ctx context.Context, caller CommandCallerContext, incidentID string, expectedRev uint64, resultID, rationale string) error {
+	if !cmdValidStrictID(incidentID) || expectedRev == 0 || !cmdValidStrictID(resultID) || !cmdValidFreeText(rationale, 500) {
 		return ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermIncidentManage, Incident, incidentID, "CAP-CMD-106", "incident.link-govern-result"); err != nil {
@@ -867,7 +869,7 @@ func (s *IncidentService) LinkGovernResultRef(ctx context.Context, caller Comman
 		return ErrCommandNotFound
 	}
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	return asgn.mutateTargetWithOptions(ctx, caller, Incident, incidentID, 0, false, true, "incident.link-govern-result", "CAP-CMD-106", rationale,
+	return asgn.mutateTargetWithOptions(ctx, caller, Incident, incidentID, expectedRev, true, "incident.link-govern-result", "CAP-CMD-106", rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if !cmdHasScope(inc.LinkedResultIDs, resultID) {
 				inc.LinkedResultIDs = append(inc.LinkedResultIDs, resultID)
@@ -1602,9 +1604,9 @@ func (s *TaskService) CreateTask(ctx context.Context, caller CommandCallerContex
 }
 
 // AddDependency adds a directed Task dependency while strictly forbidding cycles,
-// cancelled upstream dependencies, and unauthorized targets, persisting a coherent backlink (CMD-10).
-func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerContext, taskID, dependsOnTaskID, rationale string) (CommandTaskRecord, error) {
-	if !cmdValidStrictID(taskID) || !cmdValidStrictID(dependsOnTaskID) || taskID == dependsOnTaskID || !cmdValidFreeText(rationale, 500) {
+// cancelled upstream dependencies, unauthorized targets, and stale revisions (CMD-10 / A07).
+func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerContext, taskID string, expectedRev uint64, dependsOnTaskID, rationale string) (CommandTaskRecord, error) {
+	if !cmdValidStrictID(taskID) || expectedRev == 0 || !cmdValidStrictID(dependsOnTaskID) || taskID == dependsOnTaskID || !cmdValidFreeText(rationale, 500) {
 		return CommandTaskRecord{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermTaskManage, Task, taskID, "CAP-CMD-107", "task.add-dependency"); err != nil {
@@ -1628,6 +1630,10 @@ func (s *TaskService) AddDependency(ctx context.Context, caller CommandCallerCon
 	if orig.State.IsTerminal() {
 		unlock()
 		return CommandTaskRecord{}, ErrCommandInvariant
+	}
+	if orig.Revision != expectedRev {
+		unlock()
+		return CommandTaskRecord{}, ErrCommandConflict
 	}
 	if _, fErr := checkFreshnessForMutation(orig.SourceFreshness, now); fErr != nil {
 		unlock()
@@ -1747,7 +1753,7 @@ func (s *TaskService) TransitionTask(ctx context.Context, caller CommandCallerCo
 	}
 	var updated CommandTaskRecord
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	if err := asgn.mutateTargetWithOptions(ctx, caller, Task, taskID, expectedRev, true, true, "task.transition:"+string(target), "CAP-CMD-107", rationale, nil,
+	if err := asgn.mutateTargetWithOptions(ctx, caller, Task, taskID, expectedRev, true, "task.transition:"+string(target), "CAP-CMD-107", rationale, nil,
 		func(tsk *CommandTaskRecord, now time.Time) error {
 			tsk.State = target
 			if target == TaskBlocked {
@@ -3213,10 +3219,11 @@ func (s *EscalationService) SendEscalation(ctx context.Context, caller CommandCa
 }
 
 // AcceptEscalation marks the escalation accepted (verifying LIVE target ACL & recipient authority FIRST,
-// open/fresh target, active eligibility with team-membership check, and unexpired deadline) and optionally
-// transfers operational ownership ONLY on explicit acceptance (CAP-CMD-110, CMD-07, CMD-09, P1-3, P1-6).
-func (s *EscalationService) AcceptEscalation(ctx context.Context, caller CommandCallerContext, escID string, takeOwnership bool, note string) (EscalationRecord, error) {
-	if !cmdValidStrictID(escID) || !cmdValidFreeText(note, 500) {
+// mandatory expectedRev > 0 optimistic revision, open/fresh target, active eligibility with team-membership
+// check, and unexpired deadline) and optionally transfers operational ownership ONLY on explicit acceptance
+// (CAP-CMD-110, CMD-07, CMD-09, P1-3, P1-6, A07).
+func (s *EscalationService) AcceptEscalation(ctx context.Context, caller CommandCallerContext, escID string, expectedRev uint64, takeOwnership bool, note string) (EscalationRecord, error) {
+	if !cmdValidStrictID(escID) || expectedRev == 0 || !cmdValidFreeText(note, 500) {
 		return EscalationRecord{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermCommandCoordinate, "", escID, "CAP-CMD-110", "escalation.accept"); err != nil {
@@ -3233,14 +3240,14 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	if !ok {
 		return EscalationRecord{}, ErrCommandNotFound
 	}
-	// P1-3: Enforce LIVE target-object ACL & recipient authority BEFORE state/deadline checks!
+	// P1-3: Enforce LIVE target-object ACL & recipient authority BEFORE state/revision/deadline checks!
 	if canObj, cErr := canReadTargetLive(ctx, s.auth, caller, orig.TargetKind, orig.TargetID); cErr != nil || !canObj {
 		return EscalationRecord{}, ErrCommandNotFound
 	}
 	if caller.ActorRef != orig.TargetRecipientRef {
 		return EscalationRecord{}, ErrCommandUnauthorized
 	}
-	if orig.State != EscalationSent {
+	if orig.Revision != expectedRev || orig.State != EscalationSent {
 		return EscalationRecord{}, ErrCommandConflict
 	}
 	if !orig.DeadlineAt.IsZero() && !now.Before(orig.DeadlineAt) {
@@ -3358,10 +3365,11 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	return cloneEscalationRecord(upd), nil
 }
 
-// DeclineOrReturnEscalation enforces canonical transition authorities, strict deadline checks
-// (including blocking premature EscalationExpired!), and honest notification delivery (CMD-09).
-func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, caller CommandCallerContext, escID string, targetState EscalationState, note string) (EscalationRecord, error) {
-	if !cmdValidStrictID(escID) || !cmdValidFreeText(note, 500) ||
+// DeclineOrReturnEscalation enforces canonical transition authorities, mandatory optimistic revision
+// expectedRev > 0, strict deadline checks (including blocking premature EscalationExpired!), and honest
+// notification delivery (CMD-09 / A07).
+func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, caller CommandCallerContext, escID string, expectedRev uint64, targetState EscalationState, note string) (EscalationRecord, error) {
+	if !cmdValidStrictID(escID) || expectedRev == 0 || !cmdValidFreeText(note, 500) ||
 		(targetState != EscalationDeclined && targetState != EscalationReturnedForInfo &&
 			targetState != EscalationCancelled && targetState != EscalationExpired) {
 		return EscalationRecord{}, ErrCommandInvalidInput
@@ -3389,14 +3397,14 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 	if orig.TargetKind == Task {
 		mgrPerm = PermTaskManage
 	}
-	// P1-3: Verify caller role authority BEFORE checking state/deadline!
+	// P1-3: Verify caller role authority BEFORE checking revision/state/deadline!
 	switch targetState {
 	case EscalationDeclined:
 		if caller.ActorRef != orig.TargetRecipientRef {
 			unlock()
 			return EscalationRecord{}, ErrCommandUnauthorized
 		}
-		if orig.State != EscalationSent {
+		if orig.Revision != expectedRev || orig.State != EscalationSent {
 			unlock()
 			return EscalationRecord{}, ErrCommandConflict
 		}
@@ -3409,7 +3417,7 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 			unlock()
 			return EscalationRecord{}, ErrCommandUnauthorized
 		}
-		if orig.State != EscalationSent && orig.State != EscalationAccepted {
+		if orig.Revision != expectedRev || (orig.State != EscalationSent && orig.State != EscalationAccepted) {
 			unlock()
 			return EscalationRecord{}, ErrCommandConflict
 		}
@@ -3422,7 +3430,7 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 			unlock()
 			return EscalationRecord{}, ErrCommandUnauthorized
 		}
-		if orig.State != EscalationDrafted && orig.State != EscalationSent && orig.State != EscalationReturnedForInfo {
+		if orig.Revision != expectedRev || (orig.State != EscalationDrafted && orig.State != EscalationSent && orig.State != EscalationReturnedForInfo) {
 			unlock()
 			return EscalationRecord{}, ErrCommandConflict
 		}
@@ -3434,7 +3442,7 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 				return EscalationRecord{}, ErrCommandUnauthorized
 			}
 		}
-		if orig.State != EscalationSent {
+		if orig.Revision != expectedRev || orig.State != EscalationSent {
 			unlock()
 			return EscalationRecord{}, ErrCommandConflict
 		}

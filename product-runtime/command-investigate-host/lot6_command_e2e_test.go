@@ -364,7 +364,8 @@ func TestLot6_Section77_FullCommandE2EAndAdversarialMatrix(t *testing.T) {
 		Lifecycle: "completed", Outcome: "isolated", Verification: "verified", ResidualRisk: "low",
 		SourceRef: "govern", SourceVersion: "v1", CreatedAt: now.Format(time.RFC3339Nano),
 	})
-	if err := ws.IncidentSvc.LinkGovernResultRef(ctx, alice, "inc-e2e-1", "gov-res-e2e", "link result"); err != nil {
+	incCurE2E, _ := ws.CommandStore.GetIncident("tenant-a", "prod", "inc-e2e-1")
+	if err := ws.IncidentSvc.LinkGovernResultRef(ctx, alice, "inc-e2e-1", incCurE2E.Revision, "gov-res-e2e", "link result"); err != nil {
 		t.Fatalf("LinkGovernResultRef: %v", err)
 	}
 
@@ -1019,7 +1020,7 @@ func TestLot6_Section77_RealPostHandoffFailureAndInterruptedBulkRecovery(t *test
 			createdCaseID = res.CaseID
 			createdOutboxCaseID = res.OutboxID
 			// Concurrent mutation drifts escInv.Revision AFTER real durable Case was written to disk, BEFORE Phase-3 runs!
-			_, _ = ws.EscalationSvc.AcceptEscalation(ctx, bob, escInv.EscalationID, false, "concurrent accept drift")
+			_, _ = ws.EscalationSvc.AcceptEscalation(ctx, bob, escInv.EscalationID, escInv.Revision, false, "concurrent accept drift")
 		},
 	}
 	escGov, err := ws.EscalationSvc.CreateEscalation(ctx, alice, queue.CreateEscalationRequest{
@@ -1037,7 +1038,7 @@ func TestLot6_Section77_RealPostHandoffFailureAndInterruptedBulkRecovery(t *test
 		onDisposed: func(rec queue.GovernActionRequestReceipt) {
 			createdARID = rec.ActionRequestID
 			createdOutboxGovID = rec.OutboxID
-			_, _ = ws.EscalationSvc.AcceptEscalation(ctx, bob, escGov.EscalationID, false, "concurrent accept govern drift")
+			_, _ = ws.EscalationSvc.AcceptEscalation(ctx, bob, escGov.EscalationID, escGov.Revision, false, "concurrent accept govern drift")
 		},
 	}
 	driftEscSvc, err := queue.NewEscalationService(ws.CommandStore, ws.Policy, caseDrifter, govDrifter)

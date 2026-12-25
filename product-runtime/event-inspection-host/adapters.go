@@ -232,7 +232,7 @@ func (o *TelemetryStoreOwner) ReadAuthorizedInspectionEvent(ctx context.Context,
 	if err != nil {
 		return AuthorizedEvent{}, nil
 	}
-	if rec.TenantRef != session.Tenant || rec.EnvironmentRef != session.Environment || rec.EventRef != query.EventRef {
+	if rec.TenantRef != session.Tenant || rec.EnvironmentRef != session.Environment || rec.EventRef != query.EventRef || rec.Source != query.SourceHint {
 		return AuthorizedEvent{}, nil
 	}
 

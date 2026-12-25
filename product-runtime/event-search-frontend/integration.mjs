@@ -40,8 +40,11 @@ export function normalizeTransportOutcome(input, request, options = {}) {
   if (!isPlainObject(options)) {
     throw invalid("invalid-options", "transport normalization options must be a plain object");
   }
-  rejectUnknown(options, new Set(["retryOfRunId"]));
+  rejectUnknown(options, new Set(["retryOfRunId", "retryOfJobId", "expectedJobId", "expectedRunId"]));
   const retryOfRunId = optionalOpaqueRef("retry parent run id", options.retryOfRunId);
+  const retryOfJobId = optionalOpaqueRef("retry parent job id", options.retryOfJobId);
+  const expectedJobId = optionalOpaqueRef("expected job id", options.expectedJobId);
+  const expectedRunId = optionalOpaqueRef("expected run id", options.expectedRunId);
 
   if (!isPlainObject(input)) {
     throw invalid("invalid-transport-outcome", "transport outcome must be a plain object");
@@ -172,6 +175,15 @@ export function normalizeTransportOutcome(input, request, options = {}) {
   }
   assertJobScopeMatchesRequest(job, request);
   assertJobDataSourcesAreRequested(job, request.sources);
+  if (expectedJobId !== undefined && job.jobId !== expectedJobId) {
+    throw invalid("job-id-mismatch", "server Search Job id does not match expected job");
+  }
+  if (expectedRunId !== undefined && job.runId !== expectedRunId) {
+    throw invalid("run-id-mismatch", "server Search Run id does not match expected run");
+  }
+  if (retryOfJobId !== undefined && job.jobId === retryOfJobId) {
+    throw invalid("retry-job-reuse", "retry must create a new job id");
+  }
   if (retryOfRunId === undefined) {
     if (job.parentRunId !== undefined) {
       throw invalid("unexpected-parent-run", "initial execution must not claim a parent run");
@@ -307,32 +319,85 @@ export function createEventSearchController(options) {
     return currentView;
   }
 
+  function clearProtectedState(clearRequest = false) {
+    activeJob = undefined;
+    lastJob = undefined;
+    resultWindow = undefined;
+    windowOwnerJob = undefined;
+    if (clearRequest) {
+      lastRequest = undefined;
+    }
+  }
+
+  function handleTransportFailure(error, request, preservedWindow, preservedJob, errorMessage, errorCode) {
+    const cls = classifyTransportFailure(error);
+    if (cls.kind === "permission-denied") {
+      clearProtectedState(true);
+      const denied = normalizeShellState({
+        kind: "permission-denied",
+        capability: "perm.investigate.search.execute",
+        reasonCode: cls.reasonCode,
+      });
+      publish(denied, undefined, undefined);
+      return freezeDeep({ kind: "permission-denied", code: "revoked" });
+    }
+    if (cls.kind === "expired") {
+      clearProtectedState(false);
+      const expiredState = normalizeShellState({
+        kind: "expired",
+        message: "Search results expired. Re-run the search to obtain fresh authorized results.",
+        correlationId: request.correlationId,
+        retryable: true,
+      });
+      publish(expiredState, undefined, undefined);
+      return freezeDeep({ kind: "error", code: "expired" });
+    }
+    const canRetain = cls.kind === "technical-authorized" &&
+      preservedWindow !== undefined &&
+      preservedJob !== undefined &&
+      windowMatchesJob(preservedWindow, windowOwnerJob, preservedJob);
+    if (!canRetain) {
+      clearProtectedState(false);
+    }
+    const safe = normalizeShellState({
+      kind: "error",
+      message: errorMessage,
+      correlationId: request.correlationId,
+      retryable: true,
+    });
+    publish(safe, canRetain ? preservedWindow : undefined, canRetain ? preservedJob : undefined);
+    return freezeDeep({ kind: "error", code: errorCode });
+  }
+
   async function execute(deepLinkInput, executionInput) {
     const request = createExecutionRequest(deepLinkInput, executionInput, expectedContext);
     const sameIntent = sameExecutionIntent(lastRequest, request);
     if (!sameIntent) {
-      activeJob = undefined;
-      lastJob = undefined;
-      resultWindow = undefined;
-      windowOwnerJob = undefined;
-      lastRequest = undefined;
+      clearProtectedState(true);
     }
     const preserve = sameIntent ? resultWindow : undefined;
-    return runOperation("execute", request, preserve, undefined);
+    return runOperation("execute", request, preserve, {});
   }
 
   async function retry() {
     if (lastJob === undefined || lastRequest === undefined || !lastJob.terminal) {
       throw invalid("retry-unavailable", "retry requires a terminal Search Job");
     }
-    return runOperation("retry", lastRequest, resultWindow, lastJob.job.runId);
+    return runOperation("retry", lastRequest, resultWindow, {
+      retryOfRunId: lastJob.job.runId,
+      retryOfJobId: lastJob.job.jobId,
+    });
   }
 
   async function pollStatus() {
     if (typeof transport.status !== "function" || activeJob === undefined || lastRequest === undefined) {
       throw invalid("status-unavailable", "status polling requires an active Search Job and status transport");
     }
-    return runOperation("status", lastRequest, undefined, activeJob.parentRunId);
+    return runOperation("status", lastRequest, undefined, {
+      retryOfRunId: activeJob.parentRunId,
+      expectedJobId: activeJob.jobId,
+      expectedRunId: activeJob.runId,
+    });
   }
 
   async function fetchResults(queryOptions = {}) {
@@ -345,30 +410,40 @@ export function createEventSearchController(options) {
     const token = ++generation;
     const controller = new AbortController();
     activeAbort = controller;
+    const req = lastRequest;
+    const expectedJob = lastJob.job;
+    const safeOpts = isPlainObject(queryOptions) ? {
+      ...(queryOptions.offset !== undefined ? { offset: queryOptions.offset } : {}),
+      ...(queryOptions.limit !== undefined ? { limit: queryOptions.limit } : {}),
+      ...(queryOptions.aggregateByField !== undefined ? { aggregateByField: queryOptions.aggregateByField } : {}),
+      ...(queryOptions.rawAccessAllowed !== undefined ? { rawAccessAllowed: queryOptions.rawAccessAllowed } : {}),
+      ...(queryOptions.renderedAccessAllowed !== undefined ? { renderedAccessAllowed: queryOptions.renderedAccessAllowed } : {}),
+    } : {};
     try {
       const raw = await transport.results(
         freezeDeep({
-          tenantRef: lastRequest.tenantRef,
-          environmentRef: lastRequest.environmentRef,
-          jobId: lastJob.job.jobId,
-          runId: lastJob.job.runId,
-          ...queryOptions,
+          ...safeOpts,
+          tenantRef: req.tenantRef,
+          environmentRef: req.environmentRef,
+          jobId: expectedJob.jobId,
+          runId: expectedJob.runId,
         }),
         { signal: controller.signal },
       );
       if (token !== generation || controller.signal.aborted) {
         return freezeDeep({ kind: "superseded" });
       }
-      const outcome = normalizeTransportOutcome(raw, lastRequest, { retryOfRunId: lastJob.job.parentRunId });
+      const outcome = normalizeTransportOutcome(raw, req, {
+        retryOfRunId: expectedJob.parentRunId,
+        expectedJobId: expectedJob.jobId,
+        expectedRunId: expectedJob.runId,
+      });
       if (outcome.kind === "permission-denied") {
-        activeJob = undefined;
-        lastJob = undefined;
-        resultWindow = undefined;
-        windowOwnerJob = undefined;
+        clearProtectedState(true);
         publish(outcome.shellState, undefined, undefined);
         return outcome;
       }
-      if (outcome.kind !== "job" || outcome.job.jobId !== lastJob.job.jobId || outcome.job.runId !== lastJob.job.runId) {
+      if (outcome.kind !== "job") {
         throw invalid("results-job-mismatch", "fetched results do not belong to the active Search Job");
       }
       lastJob = outcome;
@@ -385,16 +460,14 @@ export function createEventSearchController(options) {
       if (token !== generation || controller.signal.aborted || isAbortError(error)) {
         return freezeDeep({ kind: "cancelled" });
       }
-      resultWindow = undefined;
-      windowOwnerJob = undefined;
-      const safe = normalizeShellState({
-        kind: "error",
-        message: "Search results unavailable. Re-run search when authorized.",
-        correlationId: lastRequest.correlationId,
-        retryable: true,
-      });
-      publish(safe, undefined, lastJob?.job);
-      return freezeDeep({ kind: "error", code: "results-rejected" });
+      return handleTransportFailure(
+        error,
+        req,
+        undefined,
+        undefined,
+        "Search results unavailable. Re-run search when authorized.",
+        "results-rejected",
+      );
     } finally {
       if (token === generation) {
         activeAbort = undefined;
@@ -402,7 +475,7 @@ export function createEventSearchController(options) {
     }
   }
 
-  async function runOperation(mode, request, preservedWindow, retryOfRunId) {
+  async function runOperation(mode, request, preservedWindow, normOptions = {}) {
     if (activeAbort !== undefined) {
       activeAbort.abort();
     }
@@ -419,6 +492,8 @@ export function createEventSearchController(options) {
       } else if (mode === "retry") {
         raw = await transport.retry(
           freezeDeep({
+            tenantRef: request.tenantRef,
+            environmentRef: request.environmentRef,
             jobId: lastJob.job.jobId,
             runId: lastJob.job.runId,
             correlationId: lastJob.job.correlationId,
@@ -441,13 +516,9 @@ export function createEventSearchController(options) {
       if (token !== generation || controller.signal.aborted) {
         return freezeDeep({ kind: "superseded" });
       }
-      const outcome = normalizeTransportOutcome(raw, request, { retryOfRunId });
+      const outcome = normalizeTransportOutcome(raw, request, normOptions);
       if (outcome.kind === "permission-denied") {
-        activeJob = undefined;
-        lastJob = undefined;
-        lastRequest = request;
-        resultWindow = undefined;
-        windowOwnerJob = undefined;
+        clearProtectedState(true);
         publish(outcome.shellState, undefined, undefined);
         return outcome;
       }
@@ -456,9 +527,6 @@ export function createEventSearchController(options) {
         return outcome;
       }
 
-      if (mode === "retry" && retryOfRunId !== undefined && outcome.job.jobId === lastJob.job.jobId) {
-        throw invalid("retry-job-reuse", "retry must create a new job id");
-      }
       lastRequest = request;
       if (outcome.terminal) {
         activeJob = undefined;
@@ -478,8 +546,15 @@ export function createEventSearchController(options) {
         return outcome;
       }
       if (outcome.job.state === "queued" || outcome.job.state === "running") {
-        // INV-S09: Never pair an old ResultWindow with a new queued/running Job ID!
+        // INV-S09 / A01 P2-2: Never pair an old ResultWindow with a new queued/running Job ID,
+        // and scrub stale closure state (resultWindow/windowOwnerJob/lastJob) so subsequent
+        // execute/fetchResults/retry cannot resurrect prior job rows!
         const nextWin = windowMatchesJob(preservedWindow, windowOwnerJob, outcome.job) ? preservedWindow : undefined;
+        if (nextWin === undefined) {
+          resultWindow = undefined;
+          windowOwnerJob = undefined;
+          lastJob = undefined;
+        }
         publish(normalizeShellState({ kind: "loading" }), nextWin, outcome.job);
         return outcome;
       }
@@ -497,14 +572,14 @@ export function createEventSearchController(options) {
       if (token !== generation || controller.signal.aborted || isAbortError(error)) {
         return freezeDeep({ kind: "cancelled" });
       }
-      const safe = normalizeShellState({
-        kind: "error",
-        message: "Search failed. Retry when the service is available.",
-        correlationId: request.correlationId,
-        retryable: true,
-      });
-      publish(safe, preservedWindow, preservedJob);
-      return freezeDeep({ kind: "error", code: "transport-or-response-rejected" });
+      return handleTransportFailure(
+        error,
+        request,
+        preservedWindow,
+        preservedJob,
+        "Search failed. Retry when the service is available.",
+        "transport-or-response-rejected",
+      );
     } finally {
       if (token === generation) {
         activeAbort = undefined;
@@ -546,42 +621,57 @@ export function createEventSearchController(options) {
       if (token !== generation || controller.signal.aborted) {
         return freezeDeep({ kind: "superseded" });
       }
-      const outcome = normalizeTransportOutcome(raw, req, { retryOfRunId: target.parentRunId });
+      const outcome = normalizeTransportOutcome(raw, req, {
+        retryOfRunId: target.parentRunId,
+        expectedJobId: target.jobId,
+        expectedRunId: target.runId,
+      });
       if (outcome.kind === "permission-denied") {
-        activeJob = undefined;
-        lastJob = undefined;
-        resultWindow = undefined;
-        windowOwnerJob = undefined;
+        clearProtectedState(true);
         publish(outcome.shellState, undefined, undefined);
         return outcome;
       }
-      if (outcome.kind === "job") {
-        if (outcome.terminal) {
-          activeJob = undefined;
-          lastJob = outcome;
-        }
-        if (outcome.projections.length > 0 && !outcome.job.expired) {
-          resultWindow = createResultWindow(outcome.projections, { size: windowSize });
-          windowOwnerJob = outcome.job;
-        } else {
-          resultWindow = undefined;
-          windowOwnerJob = undefined;
-        }
-        publish(outcome.shellState, resultWindow, outcome.job);
+      if (outcome.kind === "offline") {
+        clearProtectedState(false);
+        publish(outcome.shellState, undefined, undefined);
+        return outcome;
       }
+      if (outcome.kind !== "job") {
+        clearProtectedState(false);
+        const safe = normalizeShellState({
+          kind: "error",
+          message: "Search cancellation returned an unexpected outcome.",
+          correlationId: req.correlationId,
+          retryable: true,
+        });
+        publish(safe, undefined, undefined);
+        return freezeDeep({ kind: "error", code: "cancel-rejected" });
+      }
+      if (outcome.terminal) {
+        activeJob = undefined;
+        lastJob = outcome;
+      }
+      if (outcome.projections.length > 0 && !outcome.job.expired) {
+        resultWindow = createResultWindow(outcome.projections, { size: windowSize });
+        windowOwnerJob = outcome.job;
+      } else {
+        resultWindow = undefined;
+        windowOwnerJob = undefined;
+      }
+      publish(outcome.shellState, resultWindow, outcome.job);
       return outcome;
     } catch (error) {
       if (token !== generation || controller.signal.aborted || isAbortError(error)) {
         return freezeDeep({ kind: "cancelled" });
       }
-      const safe = normalizeShellState({
-        kind: "error",
-        message: "Search cancellation was refused or failed on the server.",
-        correlationId: req.correlationId,
-        retryable: true,
-      });
-      publish(safe, undefined, target);
-      return freezeDeep({ kind: "error", code: "cancel-rejected" });
+      return handleTransportFailure(
+        error,
+        req,
+        undefined,
+        undefined,
+        "Search cancellation was refused or failed on the server.",
+        "cancel-rejected",
+      );
     } finally {
       if (token === generation) {
         activeAbort = undefined;
@@ -900,7 +990,37 @@ function isPlainObject(value) {
 }
 
 function isAbortError(error) {
-  return error instanceof Error && error.name === "AbortError";
+  return (error instanceof Error && error.name === "AbortError") || error?.code === "aborted";
+}
+
+const AUTH_REVOCATION_CODES = new Set([
+  "revoked",
+  "permission-denied",
+  "unauthorized",
+  "forbidden",
+]);
+
+function classifyTransportFailure(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  const status = typeof error?.status === "number" ? error.status : 0;
+  if (AUTH_REVOCATION_CODES.has(code) || status === 401 || status === 403) {
+    return {
+      kind: "permission-denied",
+      reasonCode: status === 401 ? "UNAUTHENTICATED" : "PERMISSION_DENIED",
+    };
+  }
+  if (code === "expired" || status === 410) {
+    return { kind: "expired" };
+  }
+  if (
+    !(error instanceof IntegrationValidationError) &&
+    code === "transport" &&
+    (status === 0 || (status >= 500 && status < 600)) &&
+    error?.authorizationVerified === true
+  ) {
+    return { kind: "technical-authorized" };
+  }
+  return { kind: "error-fail-closed" };
 }
 
 function freezeDeep(value) {

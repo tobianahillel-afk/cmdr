@@ -705,8 +705,8 @@ func (s *CommandQueueService) SaveView(ctx context.Context, caller CommandCaller
 	return cloneCommandSavedView(rec), nil
 }
 
-func (s *CommandQueueService) RevokeView(ctx context.Context, caller CommandCallerContext, viewID, rationale string) (CommandSavedViewRecord, error) {
-	if !cmdValidStrictID(viewID) || !cmdValidFreeText(rationale, 500) {
+func (s *CommandQueueService) RevokeView(ctx context.Context, caller CommandCallerContext, viewID string, expectedRev uint64, rationale string) (CommandSavedViewRecord, error) {
+	if !cmdValidStrictID(viewID) || expectedRev == 0 || !cmdValidFreeText(rationale, 500) {
 		return CommandSavedViewRecord{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermSharedSavedViewManage, "", viewID, "CAP-CMD-101", "command-saved-view.revoke"); err != nil {
@@ -722,7 +722,7 @@ func (s *CommandQueueService) RevokeView(ctx context.Context, caller CommandCall
 	if !ok || orig.OwnerRef != caller.ActorRef {
 		return CommandSavedViewRecord{}, ErrCommandNotFound
 	}
-	if orig.Revoked {
+	if orig.Revoked || orig.Revision != expectedRev {
 		return CommandSavedViewRecord{}, ErrCommandConflict
 	}
 	now := s.now()
@@ -1018,11 +1018,12 @@ type AcknowledgeStalenessResult struct {
 	FreshnessRemains      string       `json:"freshness_remains"`
 }
 
-// AcknowledgeStaleness records an explicit CAP-CMD-109 staleness acknowledgement and dispatches
-// a durable refresh intent via SourceRefreshPort WITHOUT EVER marking stale/unavailable data
-// as "current" or fabricating RefreshRequested=true without owner transmission proof (CMD-06).
-func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller CommandCallerContext, kind Kind, id, rationale string, createValidationTask bool) (AcknowledgeStalenessResult, error) {
-	if (kind != Incident && kind != Task) || !cmdValidStrictID(id) || !cmdValidFreeText(rationale, 500) {
+// AcknowledgeStaleness records an explicit CAP-CMD-109 staleness acknowledgement with mandatory
+// optimistic revision expectedRev > 0 (A07 P2-5) and dispatches a durable refresh intent via
+// SourceRefreshPort WITHOUT EVER marking stale/unavailable data as "current" or fabricating
+// RefreshRequested=true without owner transmission proof (CMD-06).
+func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller CommandCallerContext, kind Kind, id string, expectedRev uint64, rationale string, createValidationTask bool) (AcknowledgeStalenessResult, error) {
+	if (kind != Incident && kind != Task) || expectedRev == 0 || !cmdValidStrictID(id) || !cmdValidFreeText(rationale, 500) {
 		return AcknowledgeStalenessResult{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermCommandCoordinate, kind, id, "CAP-CMD-109", "freshness.acknowledge-staleness"); err != nil {
@@ -1054,6 +1055,10 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 			unlock()
 			return AcknowledgeStalenessResult{}, ErrCommandInvariant
 		}
+		if inc.Revision != expectedRev {
+			unlock()
+			return AcknowledgeStalenessResult{}, ErrCommandConflict
+		}
 		origInc = inc
 		sf = inc.SourceFreshness
 	} else {
@@ -1065,6 +1070,10 @@ func (s *CommandQueueService) AcknowledgeStaleness(ctx context.Context, caller C
 		if tsk.State.IsTerminal() {
 			unlock()
 			return AcknowledgeStalenessResult{}, ErrCommandInvariant
+		}
+		if tsk.Revision != expectedRev {
+			unlock()
+			return AcknowledgeStalenessResult{}, ErrCommandConflict
 		}
 		origTsk = tsk
 		sf = tsk.SourceFreshness
@@ -1354,7 +1363,7 @@ func (s *AssignmentService) ProposeAssignment(ctx context.Context, caller Comman
 		Effective:     false,
 		Status:        "pending",
 	}
-	err := s.mutateTargetWithOptions(ctx, caller, req.Kind, req.TargetID, req.ExpectedRevision, true, true, "assignment.propose", "CAP-CMD-102", req.Rationale,
+	err := s.mutateTargetWithOptions(ctx, caller, req.Kind, req.TargetID, req.ExpectedRevision, true, "assignment.propose", "CAP-CMD-102", req.Rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			exp := now.Add(24 * time.Hour)
 			if req.ExpiresAt != nil {
@@ -1426,7 +1435,7 @@ func (s *AssignmentService) Assign(ctx context.Context, caller CommandCallerCont
 		return 0, err
 	}
 	var newRev uint64
-	err := s.mutateTargetWithOptions(ctx, caller, req.Kind, req.TargetID, req.ExpectedRevision, true, true, "assignment.assign", "CAP-CMD-102", req.Rationale,
+	err := s.mutateTargetWithOptions(ctx, caller, req.Kind, req.TargetID, req.ExpectedRevision, true, "assignment.assign", "CAP-CMD-102", req.Rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if req.ProposalID != "" {
 				if err := validatePendingProposalMatch(inc.Proposals, req.ProposalID, req.NewOwner, req.NewTeam, inc.Revision, string(inc.State), now); err != nil {
@@ -1509,7 +1518,7 @@ func (s *AssignmentService) AcceptAssignment(ctx context.Context, caller Command
 		return 0, err
 	}
 	var newRev uint64
-	err := s.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, true, "assignment.accept", "CAP-CMD-102", rationale,
+	err := s.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, "assignment.accept", "CAP-CMD-102", rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			team := inc.TeamRef
 			if proposalID != "" {
@@ -1586,7 +1595,7 @@ func (s *AssignmentService) DeclineAssignmentProposal(ctx context.Context, calle
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermCommandCoordinate, kind, targetID, "CAP-CMD-102", "assignment.decline"); err != nil {
 		return err
 	}
-	return s.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, true, "assignment.decline", "CAP-CMD-102", rationale,
+	return s.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, "assignment.decline", "CAP-CMD-102", rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if _, err := findValidPendingProposalFor(inc.Proposals, proposalID, caller.ActorRef, inc.Revision, string(inc.State), now); err != nil {
 				return err
@@ -1618,7 +1627,7 @@ func (s *AssignmentService) ReleaseAssignment(ctx context.Context, caller Comman
 		return 0, err
 	}
 	var newRev uint64
-	err := s.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, true, "assignment.release", "CAP-CMD-102", rationale,
+	err := s.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, "assignment.release", "CAP-CMD-102", rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if inc.OwnerRef == "" {
 				return ErrCommandConflict
@@ -1741,15 +1750,17 @@ func markProposalStatus(props []AssignmentProposal, proposalID, status string) {
 	}
 }
 
+// mutateTargetWithOptions unconditionally enforces mandatory optimistic revision control
+// (expectedRev > 0 && orig.Revision == expectedRev) across all Command mutations (A07).
 func (s *AssignmentService) mutateTargetWithOptions(
 	ctx context.Context,
 	caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64,
-	requireExpectedRev bool, requireFresh bool,
+	requireFresh bool,
 	action, capID, rationale string,
 	onIncident func(*CommandIncidentRecord, time.Time) error,
 	onTask func(*CommandTaskRecord, time.Time) error,
 ) error {
-	if requireExpectedRev && expectedRev == 0 {
+	if expectedRev == 0 {
 		return ErrCommandInvalidInput
 	}
 	k := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, targetID}
@@ -1767,7 +1778,7 @@ func (s *AssignmentService) mutateTargetWithOptions(
 		if orig.State == IncidentClosed {
 			return fmt.Errorf("%w: closed Incident cannot be mutated without reopening", ErrCommandInvariant)
 		}
-		if expectedRev != 0 && orig.Revision != expectedRev {
+		if orig.Revision != expectedRev {
 			return ErrCommandConflict
 		}
 		if requireFresh {
@@ -1803,7 +1814,7 @@ func (s *AssignmentService) mutateTargetWithOptions(
 	if orig.State.IsTerminal() {
 		return fmt.Errorf("%w: terminal Task cannot be mutated without reopening", ErrCommandInvariant)
 	}
-	if expectedRev != 0 && orig.Revision != expectedRev {
+	if orig.Revision != expectedRev {
 		return ErrCommandConflict
 	}
 	if requireFresh {
@@ -1975,7 +1986,7 @@ func (s *OwnershipService) UpdateOperationalOwnership(ctx context.Context, calle
 	}
 	asgn := &AssignmentService{store: s.store, auth: s.auth, idRes: s.idRes, policy: s.policy, now: s.now}
 	var newRev uint64
-	err := asgn.mutateTargetWithOptions(ctx, caller, req.Kind, req.ObjectID, req.ExpectedRevision, true, true, "ownership.update-operational", "CAP-CMD-103", req.Rationale,
+	err := asgn.mutateTargetWithOptions(ctx, caller, req.Kind, req.ObjectID, req.ExpectedRevision, true, "ownership.update-operational", "CAP-CMD-103", req.Rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			changed := inc.OwnerRef != req.OperationalOwner || inc.TeamRef != req.TeamRef
 			inc.OwnerRef = req.OperationalOwner
@@ -2105,7 +2116,7 @@ func (s *PriorityService) UpdateCommandFactorsWithRevision(ctx context.Context, 
 		}
 		rawUpdated = cloneAuthorizedFactors(*f)
 	}
-	err := asgn.mutateTargetWithOptions(ctx, caller, req.Kind, req.ObjectID, req.ExpectedRevision, true, true, "factors.update-command", "CAP-CMD-104", req.Rationale,
+	err := asgn.mutateTargetWithOptions(ctx, caller, req.Kind, req.ObjectID, req.ExpectedRevision, true, "factors.update-command", "CAP-CMD-104", req.Rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			apply(&inc.Factors, now)
 			alertIDs = append([]string(nil), inc.AlertIDs...)
@@ -2139,8 +2150,8 @@ func (s *PriorityService) UpdateCommandFactorsWithRevision(ctx context.Context, 
 	return masked, newRev, nil
 }
 
-func (s *PriorityService) RecordDivergenceExplanation(ctx context.Context, caller CommandCallerContext, incidentID string, dims []string, explanation string) (FactorDivergenceNote, error) {
-	if !cmdValidStrictID(incidentID) || len(dims) < 2 || !cmdValidFreeText(explanation, 1000) {
+func (s *PriorityService) RecordDivergenceExplanation(ctx context.Context, caller CommandCallerContext, incidentID string, expectedRev uint64, dims []string, explanation string) (FactorDivergenceNote, error) {
+	if !cmdValidStrictID(incidentID) || expectedRev == 0 || len(dims) < 2 || !cmdValidFreeText(explanation, 1000) {
 		return FactorDivergenceNote{}, ErrCommandInvalidInput
 	}
 	for _, d := range dims {
@@ -2158,7 +2169,7 @@ func (s *PriorityService) RecordDivergenceExplanation(ctx context.Context, calle
 		Explanation: strings.TrimSpace(explanation), AuthorRef: caller.ActorRef,
 	}
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	err := asgn.mutateTargetWithOptions(ctx, caller, Incident, incidentID, 0, false, true, "factors.explain-divergence", "CAP-CMD-104", explanation,
+	err := asgn.mutateTargetWithOptions(ctx, caller, Incident, incidentID, expectedRev, true, "factors.explain-divergence", "CAP-CMD-104", explanation,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			note.RecordedAt = now
 			inc.DivergenceNotes = append(inc.DivergenceNotes, note)
@@ -2167,12 +2178,12 @@ func (s *PriorityService) RecordDivergenceExplanation(ctx context.Context, calle
 	return note, err
 }
 
-func (s *PriorityService) SubmitFactorSuggestion(ctx context.Context, caller CommandCallerContext, incidentID, dimension, value, rationale string, aiProposed bool) (FactorSuggestion, error) {
+func (s *PriorityService) SubmitFactorSuggestion(ctx context.Context, caller CommandCallerContext, incidentID string, expectedRev uint64, dimension, value, rationale string, aiProposed bool) (FactorSuggestion, error) {
 	maxVal := 96
 	if dimension == "priority" {
 		maxVal = 64
 	}
-	if !cmdValidStrictID(incidentID) || (dimension != "priority" && dimension != "urgency" && dimension != "impact") ||
+	if !cmdValidStrictID(incidentID) || expectedRev == 0 || (dimension != "priority" && dimension != "urgency" && dimension != "impact") ||
 		!cmdValidBoundedID(value, maxVal) || !cmdValidFreeText(rationale, 500) {
 		return FactorSuggestion{}, ErrCommandInvalidInput
 	}
@@ -2185,7 +2196,7 @@ func (s *PriorityService) SubmitFactorSuggestion(ctx context.Context, caller Com
 		AutoApplied: false,
 	}
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	err := asgn.mutateTargetWithOptions(ctx, caller, Incident, incidentID, 0, false, true, "factors.suggest", "CAP-CMD-104", rationale,
+	err := asgn.mutateTargetWithOptions(ctx, caller, Incident, incidentID, expectedRev, true, "factors.suggest", "CAP-CMD-104", rationale,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			sug.CreatedAt = now
 			inc.FactorSuggestions = append(inc.FactorSuggestions, sug)
@@ -2195,10 +2206,11 @@ func (s *PriorityService) SubmitFactorSuggestion(ctx context.Context, caller Com
 }
 
 // ContestSourceFactor routes a severity/confidence contest back to the authoritative source owner
-// via durable outbox + SourceContestPort without locally mutating the source value or leaking
-// protected source factors (CMD-02, CMD-04, CMD-06).
-func (s *PriorityService) ContestSourceFactor(ctx context.Context, caller CommandCallerContext, incidentID, dimension, targetSource, rationale string) (SourceFactorContest, error) {
-	if !cmdValidStrictID(incidentID) || (dimension != "severity" && dimension != "confidence") ||
+// via durable outbox + SourceContestPort with mandatory optimistic revision expectedRev > 0
+// (checked both before and after live source-read verification) without locally mutating the
+// source value or leaking protected source factors (CMD-02, CMD-04, CMD-06, A07 P2-5).
+func (s *PriorityService) ContestSourceFactor(ctx context.Context, caller CommandCallerContext, incidentID string, expectedRev uint64, dimension, targetSource, rationale string) (SourceFactorContest, error) {
+	if !cmdValidStrictID(incidentID) || expectedRev == 0 || (dimension != "severity" && dimension != "confidence") ||
 		!cmdValidStrictID(targetSource) || !cmdValidFreeText(rationale, 500) {
 		return SourceFactorContest{}, ErrCommandInvalidInput
 	}
@@ -2218,6 +2230,10 @@ func (s *PriorityService) ContestSourceFactor(ctx context.Context, caller Comman
 	if orig.State == IncidentClosed {
 		unlock()
 		return SourceFactorContest{}, ErrCommandInvariant
+	}
+	if orig.Revision != expectedRev {
+		unlock()
+		return SourceFactorContest{}, ErrCommandConflict
 	}
 	alertIDs := append([]string(nil), orig.AlertIDs...)
 	unlock()
@@ -2241,6 +2257,10 @@ func (s *PriorityService) ContestSourceFactor(ctx context.Context, caller Comman
 	if orig.State == IncidentClosed {
 		unlock()
 		return SourceFactorContest{}, ErrCommandInvariant
+	}
+	if orig.Revision != expectedRev {
+		unlock()
+		return SourceFactorContest{}, ErrCommandConflict
 	}
 	var dim *Dimension
 	if dimension == "severity" {
@@ -2547,29 +2567,32 @@ func (s *SLAService) RegisterPolicy(ctx context.Context, caller CommandCallerCon
 	return cloneSLAPolicyRecord(pol), nil
 }
 
-// AttachPolicy pins an SLA policy to an Incident or Task (requiring unambiguous single version;
-// use AttachPolicyVersion when multiple immutable versions exist for policyID).
-func (s *SLAService) AttachPolicy(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, policyID, rationale string) error {
-	return s.attachPolicyInternal(ctx, caller, kind, targetID, 0, false, policyID, "", rationale)
+// AttachPolicy pins an SLA policy to an Incident or Task with mandatory optimistic revision control (A07).
+// Requires an unambiguous single version; use AttachPolicyVersion when multiple immutable versions exist.
+func (s *SLAService) AttachPolicy(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, policyID, rationale string) error {
+	if expectedRev == 0 {
+		return ErrCommandInvalidInput
+	}
+	return s.attachPolicyInternal(ctx, caller, kind, targetID, expectedRev, policyID, "", rationale)
 }
 
-// AttachPolicyVersion pins an exact immutable (policyID, policyVersion) with mandatory optimistic revision (CMD-08).
+// AttachPolicyVersion pins an exact immutable (policyID, policyVersion) with mandatory optimistic revision (CMD-08 / A07).
 func (s *SLAService) AttachPolicyVersion(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, policyID, policyVersion, rationale string) error {
 	if expectedRev == 0 || !cmdValidBoundedID(policyVersion, 96) {
 		return ErrCommandInvalidInput
 	}
-	return s.attachPolicyInternal(ctx, caller, kind, targetID, expectedRev, true, policyID, policyVersion, rationale)
+	return s.attachPolicyInternal(ctx, caller, kind, targetID, expectedRev, policyID, policyVersion, rationale)
 }
 
-func (s *SLAService) attachPolicyInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, requireRev bool, policyID, policyVersion, rationale string) error {
-	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidStrictID(policyID) || !cmdValidFreeText(rationale, 500) {
+func (s *SLAService) attachPolicyInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, policyID, policyVersion, rationale string) error {
+	if (kind != Incident && kind != Task) || expectedRev == 0 || !cmdValidStrictID(targetID) || !cmdValidStrictID(policyID) || !cmdValidFreeText(rationale, 500) {
 		return ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermCommandCoordinate, kind, targetID, "CAP-CMD-105", "sla.attach-policy"); err != nil {
 		return err
 	}
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	return asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, requireRev, true, "sla.attach-policy", "CAP-CMD-105", rationale,
+	return asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, "sla.attach-policy", "CAP-CMD-105", rationale,
 		func(inc *CommandIncidentRecord, _ time.Time) error {
 			pol, ok := findPolicyForItem(s.store, caller.TenantRef, caller.EnvironmentRef, policyID, policyVersion)
 			if !ok {
@@ -2621,9 +2644,10 @@ type SLABreachFollowUpResult struct {
 // CreateBreachFollowUp atomically creates a follow-up Task (with complete canonical factors, DueAt,
 // SLA version provenance, OwnershipHistory, and coherent backlink relations) and a hierarchical
 // Escalation (with explicit DeadlineAt and honest notification delivery) when an Incident or Task's
-// live SLA evaluates to "at-risk" or "breached" (CAP-CMD-105, CMD-08, CMD-09, CMD-10).
-func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, recipientRef, rationale string) (SLABreachFollowUpResult, error) {
-	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidStrictID(recipientRef) || !cmdValidFreeText(rationale, 500) {
+// live SLA evaluates to "at-risk" or "breached", enforcing mandatory expectedRev > 0 to prevent
+// concurrent duplicate follow-up creation (CAP-CMD-105, CMD-08, CMD-09, CMD-10, A07 P2-5).
+func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, recipientRef, rationale string) (SLABreachFollowUpResult, error) {
+	if (kind != Incident && kind != Task) || expectedRev == 0 || !cmdValidStrictID(targetID) || !cmdValidStrictID(recipientRef) || !cmdValidFreeText(rationale, 500) {
 		return SLABreachFollowUpResult{}, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermCommandCoordinate, kind, targetID, "CAP-CMD-105", "sla.create-breach-followup"); err != nil {
@@ -2650,6 +2674,7 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 	var pauses []SLAPauseInterval
 	var mode DeploymentMode
 	var origInc *CommandIncidentRecord
+	var origTsk *CommandTaskRecord
 	var parentImpact *Dimension
 	var targetSF *SourceFreshness
 	if kind == Incident {
@@ -2661,6 +2686,10 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 		if inc.State == IncidentClosed || inc.State == IncidentResolved {
 			unlock()
 			return SLABreachFollowUpResult{}, ErrCommandInvariant
+		}
+		if inc.Revision != expectedRev {
+			unlock()
+			return SLABreachFollowUpResult{}, ErrCommandConflict
 		}
 		policyID, policyVersion, preservedOwner, createdAt, closedAt, pauses, mode = inc.SLAPolicyID, inc.SLAPolicyVersion, inc.OwnerRef, inc.CreatedAt, incidentSLAClosureTime(inc), inc.SLAPauses, inc.DeploymentMode
 		parentImpact = cloneDimension(inc.Factors.Impact)
@@ -2677,9 +2706,15 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 			unlock()
 			return SLABreachFollowUpResult{}, ErrCommandInvariant
 		}
+		if tsk.Revision != expectedRev {
+			unlock()
+			return SLABreachFollowUpResult{}, ErrCommandConflict
+		}
 		policyID, policyVersion, preservedOwner, createdAt, closedAt, pauses, mode = tsk.SLAPolicyID, tsk.SLAPolicyVersion, tsk.OwnerRef, tsk.CreatedAt, taskSLAClosureTime(tsk), tsk.SLAPauses, tsk.DeploymentMode
 		parentImpact = cloneDimension(tsk.Factors.Impact)
 		targetSF = cloneSourceFreshness(tsk.SourceFreshness)
+		cp := cloneTaskRecord(tsk)
+		origTsk = &cp
 	}
 	if _, fErr := checkFreshnessForMutation(targetSF, now); fErr != nil {
 		unlock()
@@ -2780,6 +2815,16 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 		incRelKey := cmdScopedKey{caller.TenantRef, caller.EnvironmentRef, incRel.RelationID}
 		s.store.relations[incRelKey] = incRel
 		addedRelKeys = append(addedRelKeys, incRelKey)
+	} else if origTsk != nil {
+		updTsk := cloneTaskRecord(*origTsk)
+		updTsk.Revision++
+		updTsk.UpdatedAt = now
+		updTsk.AuditTrail = append(updTsk.AuditTrail, CommandAuditEntry{
+			AuditID: newCommandID("aud"), Timestamp: now, ActorRef: caller.ActorRef,
+			Action: "sla.link-breach-followup-task", Capability: "CAP-CMD-105", TargetKind: "task", TargetID: targetID,
+			Rationale: strings.TrimSpace(rationale), CorrelationID: caller.CorrelationID,
+		})
+		s.store.tasks[tk] = updTsk
 	}
 	notifInitStatus := "blocked-no-canonical-owner"
 	obInitState := "blocked-no-canonical-owner"
@@ -2842,6 +2887,9 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 		if origInc != nil {
 			s.store.incidents[tk] = *origInc
 		}
+		if origTsk != nil {
+			s.store.tasks[tk] = *origTsk
+		}
 		unlock()
 		return SLABreachFollowUpResult{}, err
 	}
@@ -2862,20 +2910,21 @@ func (s *SLAService) CreateBreachFollowUp(ctx context.Context, caller CommandCal
 	return SLABreachFollowUpResult{SLAState: eval.State, Task: maskedTask, Escalation: cloneEscalationRecord(escRec)}, nil
 }
 
-func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, timezone, reason string) (*AuthorizedSLA, error) {
-	return s.pauseSLAInternal(ctx, caller, kind, targetID, 0, false, timezone, reason)
-}
-
-// PauseSLAWithRevision enforces optimistic concurrency via ExpectedRevision > 0 (CMD-07 / CMD-08 / P2-2).
-func (s *SLAService) PauseSLAWithRevision(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, timezone, reason string) (*AuthorizedSLA, error) {
+// PauseSLA pauses an active SLA with mandatory optimistic concurrency control (expectedRev > 0, A07).
+func (s *SLAService) PauseSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, timezone, reason string) (*AuthorizedSLA, error) {
 	if expectedRev == 0 {
 		return nil, ErrCommandInvalidInput
 	}
-	return s.pauseSLAInternal(ctx, caller, kind, targetID, expectedRev, true, timezone, reason)
+	return s.pauseSLAInternal(ctx, caller, kind, targetID, expectedRev, timezone, reason)
 }
 
-func (s *SLAService) pauseSLAInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, requireRev bool, timezone, reason string) (*AuthorizedSLA, error) {
-	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
+// PauseSLAWithRevision enforces optimistic concurrency via ExpectedRevision > 0 (CMD-07 / CMD-08 / A07).
+func (s *SLAService) PauseSLAWithRevision(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, timezone, reason string) (*AuthorizedSLA, error) {
+	return s.PauseSLA(ctx, caller, kind, targetID, expectedRev, timezone, reason)
+}
+
+func (s *SLAService) pauseSLAInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, timezone, reason string) (*AuthorizedSLA, error) {
+	if (kind != Incident && kind != Task) || expectedRev == 0 || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
 		return nil, ErrCommandInvalidInput
 	}
 	if _, tzErr := time.LoadLocation(timezone); timezone == "" || tzErr != nil {
@@ -2891,7 +2940,7 @@ func (s *SLAService) pauseSLAInternal(ctx context.Context, caller CommandCallerC
 	}
 	var evaluated *AuthorizedSLA
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, requireRev, true, "sla.pause", "CAP-CMD-105", reason,
+	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, "sla.pause", "CAP-CMD-105", reason,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if inc.State == IncidentClosed || inc.State == IncidentResolved {
 				return fmt.Errorf("%w: cannot pause SLA on resolved or closed incident", ErrCommandInvariant)
@@ -2952,20 +3001,21 @@ func (s *SLAService) pauseSLAInternal(ctx context.Context, caller CommandCallerC
 	return evaluated, err
 }
 
-func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID, reason string) (*AuthorizedSLA, error) {
-	return s.resumeSLAInternal(ctx, caller, kind, targetID, 0, false, reason)
-}
-
-// ResumeSLAWithRevision enforces optimistic concurrency via ExpectedRevision > 0 (CMD-07 / CMD-08 / P2-2).
-func (s *SLAService) ResumeSLAWithRevision(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, reason string) (*AuthorizedSLA, error) {
+// ResumeSLA resumes a paused SLA with mandatory optimistic concurrency control (expectedRev > 0, A07).
+func (s *SLAService) ResumeSLA(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, reason string) (*AuthorizedSLA, error) {
 	if expectedRev == 0 {
 		return nil, ErrCommandInvalidInput
 	}
-	return s.resumeSLAInternal(ctx, caller, kind, targetID, expectedRev, true, reason)
+	return s.resumeSLAInternal(ctx, caller, kind, targetID, expectedRev, reason)
 }
 
-func (s *SLAService) resumeSLAInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, requireRev bool, reason string) (*AuthorizedSLA, error) {
-	if (kind != Incident && kind != Task) || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
+// ResumeSLAWithRevision enforces optimistic concurrency via ExpectedRevision > 0 (CMD-07 / CMD-08 / A07).
+func (s *SLAService) ResumeSLAWithRevision(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, reason string) (*AuthorizedSLA, error) {
+	return s.ResumeSLA(ctx, caller, kind, targetID, expectedRev, reason)
+}
+
+func (s *SLAService) resumeSLAInternal(ctx context.Context, caller CommandCallerContext, kind Kind, targetID string, expectedRev uint64, reason string) (*AuthorizedSLA, error) {
+	if (kind != Incident && kind != Task) || expectedRev == 0 || !cmdValidStrictID(targetID) || !cmdValidFreeText(reason, 256) {
 		return nil, ErrCommandInvalidInput
 	}
 	if err := authorizeCommandMutationLive(ctx, s.auth, s.policy, caller, PermCommandCoordinate, kind, targetID, "CAP-CMD-105", "sla.resume"); err != nil {
@@ -2978,7 +3028,7 @@ func (s *SLAService) resumeSLAInternal(ctx context.Context, caller CommandCaller
 	}
 	var evaluated *AuthorizedSLA
 	asgn := &AssignmentService{store: s.store, auth: s.auth, policy: s.policy, now: s.now}
-	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, requireRev, true, "sla.resume", "CAP-CMD-105", reason,
+	err := asgn.mutateTargetWithOptions(ctx, caller, kind, targetID, expectedRev, true, "sla.resume", "CAP-CMD-105", reason,
 		func(inc *CommandIncidentRecord, now time.Time) error {
 			if inc.State == IncidentClosed || inc.State == IncidentResolved {
 				return fmt.Errorf("%w: cannot resume SLA on resolved or closed incident", ErrCommandInvariant)

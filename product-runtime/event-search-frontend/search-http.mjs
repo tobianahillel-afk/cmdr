@@ -120,10 +120,23 @@ function sanitizeSummaryFields(rawFields) {
   return out;
 }
 
-function mapJobAndResultsToOutcome(jobData, resultsData, request) {
+function mapJobAndResultsToOutcome(jobData, resultsData) {
+  if (!jobData || typeof jobData !== "object") {
+    throw new SearchHTTPTransportError("response-mismatch", 502);
+  }
+  if (resultsData !== null && resultsData !== undefined) {
+    if (resultsData.jobId !== jobData.jobId || resultsData.runId !== jobData.runId) {
+      throw new SearchHTTPTransportError("response-mismatch", 502);
+    }
+  }
   const expired = jobData.expired === true || jobData.functionalState === "expired" ||
     resultsData?.expired === true || resultsData?.functionalState === "expired";
   const rows = expired ? [] : (resultsData?.rows ?? []);
+  for (const row of rows) {
+    if (row.tenantRef !== jobData.tenantRef || row.environmentRef !== jobData.environmentRef) {
+      throw new SearchHTTPTransportError("response-mismatch", 502);
+    }
+  }
   const projections = rows.map((row) => ({
     ref: row.eventRef,
     source: row.source,
@@ -184,13 +197,13 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
     ...(expired ? { expired: true } : {}),
     ...(incomplete ? { incomplete: true, missingResultCount, readFailures } : {}),
     ...(resultsData ? { totalMatches, offset, limit, hasMore } : {}),
-    tenantRef: jobData.tenantRef ?? request.tenantRef,
-    environmentRef: jobData.environmentRef ?? request.environmentRef,
-    timeStart: jobData.timeStart ?? request.timeStart,
-    timeEnd: jobData.timeEnd ?? request.timeEnd,
-    sources: jobData.sources ?? [...request.sources],
-    correlationId: jobData.correlationId ?? request.correlationId,
-    queryVersion: jobData.queryVersion ?? request.queryVersion,
+    tenantRef: jobData.tenantRef,
+    environmentRef: jobData.environmentRef,
+    timeStart: jobData.timeStart,
+    timeEnd: jobData.timeEnd,
+    sources: Array.isArray(jobData.sources) ? [...jobData.sources] : jobData.sources,
+    correlationId: jobData.correlationId,
+    queryVersion: jobData.queryVersion,
     ...(jobData.parentRunId ? { parentRunId: jobData.parentRunId } : {}),
     resultRefs,
     failedSources,
@@ -199,7 +212,7 @@ function mapJobAndResultsToOutcome(jobData, resultsData, request) {
   if (!expired && (state === "partial" || incomplete || (state === "completed" && hasStale))) {
     out.freshness = freshness.length > 0
       ? freshness
-      : (out.sources.map((s) => ({ source: s, status: "unknown-freshness" })));
+      : (Array.isArray(out.sources) ? out.sources.map((s) => ({ source: s, status: "unknown-freshness" })) : []);
     out.consequence = (state === "partial" || incomplete)
       ? (hasMore
         ? `Showing ${rows.length} of ${totalMatches} matched results; additional server pages remain unhydrated.`
@@ -228,14 +241,39 @@ export function createSearchHTTPTransport({
   if (typeof fetchImpl !== "function") throw new TypeError("fetch unavailable");
   const safePageSize = Number.isInteger(pageSize) && pageSize >= 1 && pageSize <= 500 ? pageSize : 100;
   const safeMaxPages = Number.isInteger(maxHydratedPages) && maxHydratedPages >= 1 && maxHydratedPages <= 50 ? maxHydratedPages : 20;
-  const jobMetaById = new Map();
+  // A01 P2-1: Store ONLY minimal non-sensitive (tenantRef, environmentRef) fallback scope
+  // (NEVER resultRefs, projections, or queries), and purge fail-closed on auth/404/410/5xx/mismatch.
+  const jobScopeById = new Map();
 
-  async function hydrateResults(jobData, request, signal) {
+  function handleTransportErr(err, jobId) {
+    if (err?.code === "revoked" || err?.status === 401 || err?.status === 403 || jobId === undefined) {
+      jobScopeById.clear();
+    } else {
+      jobScopeById.delete(jobId);
+    }
+    throw err;
+  }
+
+  async function postChecked(route, body, signal, allowStatuses = [200], jobId = undefined) {
+    try {
+      return await postBoundedJSON(fetchImpl, route, body, signal, allowStatuses);
+    } catch (err) {
+      handleTransportErr(err, jobId);
+    }
+  }
+
+  async function hydrateResults(jobData, signal) {
     if (jobData.state !== "completed" && jobData.state !== "partial") {
-      return mapJobAndResultsToOutcome(jobData, null, request);
+      return mapJobAndResultsToOutcome(jobData, null);
     }
     if (jobData.expired || jobData.functionalState === "expired") {
-      return mapJobAndResultsToOutcome(jobData, { expired: true, functionalState: "expired" }, request);
+      jobScopeById.delete(jobData.jobId);
+      return mapJobAndResultsToOutcome(jobData, {
+        jobId: jobData.jobId,
+        runId: jobData.runId,
+        expired: true,
+        functionalState: "expired",
+      });
     }
     // Codex P2: Hydrate all server pages up to safeMaxPages and preserve exact pagination metadata
     // (totalMatches, offset, limit, hasMore) so multi-page searches never silently truncate at page 1.
@@ -246,25 +284,41 @@ export function createSearchHTTPTransport({
     const seenFailureKeys = new Set();
     let offset = 0;
     for (let pageIndex = 0; pageIndex < safeMaxPages; pageIndex += 1) {
-      const res = await postBoundedJSON(
-        fetchImpl,
+      const res = await postChecked(
         SEARCH_RESULTS_ROUTE,
         {
           tenantRef: jobData.tenantRef,
           environmentRef: jobData.environmentRef,
           jobId: jobData.jobId,
+          ...(jobData.runId ? { runId: jobData.runId } : {}),
           offset,
           limit: safePageSize,
         },
         signal,
         [200, 206, 410],
+        jobData.jobId,
       );
       const pageData = res.data;
+      if (pageData?.jobId !== jobData.jobId || pageData?.runId !== jobData.runId) {
+        jobScopeById.delete(jobData.jobId);
+        throw new SearchHTTPTransportError("response-mismatch", 502);
+      }
       if (pageData?.expired === true || pageData?.functionalState === "expired" || res.status === 410) {
-        return mapJobAndResultsToOutcome(jobData, pageData ?? { expired: true, functionalState: "expired" }, request);
+        jobScopeById.delete(jobData.jobId);
+        return mapJobAndResultsToOutcome(jobData, {
+          ...pageData,
+          jobId: jobData.jobId,
+          runId: jobData.runId,
+          expired: true,
+          functionalState: "expired",
+        });
       }
       const pageRows = Array.isArray(pageData?.rows) ? pageData.rows : [];
       for (const row of pageRows) {
+        if (row.tenantRef !== jobData.tenantRef || row.environmentRef !== jobData.environmentRef) {
+          jobScopeById.delete(jobData.jobId);
+          throw new SearchHTTPTransportError("response-mismatch", 502);
+        }
         const key = `${row.source}\u0000${row.eventRef}`;
         if (!seenRowKeys.has(key)) {
           seenRowKeys.add(key);
@@ -306,13 +360,12 @@ export function createSearchHTTPTransport({
     }
     const finalTotal = typeof merged?.totalMatches === "number" ? merged.totalMatches : allRows.length;
     merged.hasMore = allRows.length < finalTotal;
-    return mapJobAndResultsToOutcome(jobData, merged, request);
+    return mapJobAndResultsToOutcome(jobData, merged);
   }
 
   return Object.freeze({
     async execute(request, { signal } = {}) {
-      const { data: jobData } = await postBoundedJSON(
-        fetchImpl,
+      const { data: jobData } = await postChecked(
         SEARCH_EXECUTE_ROUTE,
         {
           tenantRef: request.tenantRef,
@@ -327,80 +380,112 @@ export function createSearchHTTPTransport({
         },
         signal,
       );
-      jobMetaById.set(jobData.jobId, { jobData, request });
-      return hydrateResults(jobData, request, signal);
+      if (
+        jobData?.tenantRef !== request.tenantRef ||
+        jobData?.environmentRef !== request.environmentRef ||
+        typeof jobData?.jobId !== "string" || jobData.jobId === "" ||
+        typeof jobData?.runId !== "string" || jobData.runId === ""
+      ) {
+        jobScopeById.clear();
+        throw new SearchHTTPTransportError("response-mismatch", 502);
+      }
+      jobScopeById.set(jobData.jobId, { tenantRef: jobData.tenantRef, environmentRef: jobData.environmentRef });
+      return hydrateResults(jobData, signal);
     },
     async status(params, { signal } = {}) {
-      const { data: jobData } = await postBoundedJSON(
-        fetchImpl,
+      const { data: jobData } = await postChecked(
         SEARCH_STATUS_ROUTE,
         {
           tenantRef: params.tenantRef,
           environmentRef: params.environmentRef,
           jobId: params.jobId,
+          ...(params.runId ? { runId: params.runId } : {}),
         },
         signal,
+        [200],
+        params.jobId,
       );
-      const cached = jobMetaById.get(params.jobId);
-      const req = cached?.request ?? params;
-      jobMetaById.set(jobData.jobId, { jobData, request: req });
-      return hydrateResults(jobData, req, signal);
+      if (jobData?.jobId !== params.jobId || (params.runId && jobData?.runId !== params.runId) ||
+          jobData?.tenantRef !== params.tenantRef || jobData?.environmentRef !== params.environmentRef) {
+        jobScopeById.delete(params.jobId);
+        throw new SearchHTTPTransportError("response-mismatch", 502);
+      }
+      jobScopeById.set(jobData.jobId, { tenantRef: jobData.tenantRef, environmentRef: jobData.environmentRef });
+      return hydrateResults(jobData, signal);
     },
     async cancel(params, { signal } = {}) {
-      const { data: jobData } = await postBoundedJSON(
-        fetchImpl,
+      const { data: jobData } = await postChecked(
         SEARCH_CANCEL_ROUTE,
         {
           tenantRef: params.tenantRef,
           environmentRef: params.environmentRef,
           jobId: params.jobId,
+          ...(params.runId ? { runId: params.runId } : {}),
         },
         signal,
+        [200],
+        params.jobId,
       );
-      const cached = jobMetaById.get(params.jobId);
-      const req = cached?.request ?? params;
-      jobMetaById.set(jobData.jobId, { jobData, request: req });
-      return mapJobAndResultsToOutcome(jobData, null, req);
+      if (jobData?.jobId !== params.jobId || (params.runId && jobData?.runId !== params.runId) ||
+          jobData?.tenantRef !== params.tenantRef || jobData?.environmentRef !== params.environmentRef) {
+        jobScopeById.delete(params.jobId);
+        throw new SearchHTTPTransportError("response-mismatch", 502);
+      }
+      jobScopeById.delete(params.jobId);
+      return mapJobAndResultsToOutcome(jobData, null);
     },
     async retry(params, { signal } = {}) {
-      const cached = jobMetaById.get(params.jobId);
-      const tenantRef = params.tenantRef ?? cached?.jobData?.tenantRef;
-      const environmentRef = params.environmentRef ?? cached?.jobData?.environmentRef;
-      const { data: jobData } = await postBoundedJSON(
-        fetchImpl,
+      const cached = jobScopeById.get(params.jobId);
+      const tenantRef = params.tenantRef ?? cached?.tenantRef;
+      const environmentRef = params.environmentRef ?? cached?.environmentRef;
+      const { data: jobData } = await postChecked(
         SEARCH_RETRY_ROUTE,
         {
           tenantRef,
           environmentRef,
           jobId: params.jobId,
+          ...(params.runId ? { runId: params.runId } : {}),
           async: asyncExecute,
         },
         signal,
+        [200],
+        params.jobId,
       );
-      const req = cached?.request ?? params;
-      jobMetaById.set(jobData.jobId, { jobData, request: req });
-      return hydrateResults(jobData, req, signal);
+      if (jobData?.jobId === params.jobId || (params.runId && (jobData?.runId === params.runId || jobData?.parentRunId !== params.runId)) ||
+          jobData?.tenantRef !== tenantRef || jobData?.environmentRef !== environmentRef ||
+          typeof jobData?.jobId !== "string" || jobData.jobId === "" ||
+          typeof jobData?.runId !== "string" || jobData.runId === "") {
+        jobScopeById.delete(params.jobId);
+        throw new SearchHTTPTransportError("response-mismatch", 502);
+      }
+      jobScopeById.set(jobData.jobId, { tenantRef: jobData.tenantRef, environmentRef: jobData.environmentRef });
+      return hydrateResults(jobData, signal);
     },
     async results(params, { signal } = {}) {
-      const cached = jobMetaById.get(params.jobId);
-      const req = cached?.request ?? params;
-      const { data: jobData } = await postBoundedJSON(
-        fetchImpl,
+      const { data: jobData } = await postChecked(
         SEARCH_STATUS_ROUTE,
         {
           tenantRef: params.tenantRef,
           environmentRef: params.environmentRef,
           jobId: params.jobId,
+          ...(params.runId ? { runId: params.runId } : {}),
         },
         signal,
+        [200],
+        params.jobId,
       );
-      const res = await postBoundedJSON(
-        fetchImpl,
+      if (jobData?.jobId !== params.jobId || (params.runId && jobData?.runId !== params.runId) ||
+          jobData?.tenantRef !== params.tenantRef || jobData?.environmentRef !== params.environmentRef) {
+        jobScopeById.delete(params.jobId);
+        throw new SearchHTTPTransportError("response-mismatch", 502);
+      }
+      const res = await postChecked(
         SEARCH_RESULTS_ROUTE,
         {
           tenantRef: params.tenantRef,
           environmentRef: params.environmentRef,
           jobId: params.jobId,
+          ...(params.runId ? { runId: params.runId } : {}),
           ...(params.offset !== undefined ? { offset: params.offset } : {}),
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
           ...(params.aggregateByField !== undefined ? { aggregateByField: params.aggregateByField } : {}),
@@ -409,8 +494,24 @@ export function createSearchHTTPTransport({
         },
         signal,
         [200, 206, 410],
+        params.jobId,
       );
-      return mapJobAndResultsToOutcome(jobData, res.data, req);
+      const pageData = res.data;
+      if (pageData?.jobId !== jobData.jobId || pageData?.runId !== jobData.runId) {
+        jobScopeById.delete(params.jobId);
+        throw new SearchHTTPTransportError("response-mismatch", 502);
+      }
+      if (res.status === 410 || pageData?.expired === true || pageData?.functionalState === "expired") {
+        jobScopeById.delete(params.jobId);
+        return mapJobAndResultsToOutcome(jobData, {
+          ...pageData,
+          jobId: jobData.jobId,
+          runId: jobData.runId,
+          expired: true,
+          functionalState: "expired",
+        });
+      }
+      return mapJobAndResultsToOutcome(jobData, pageData);
     },
   });
 }

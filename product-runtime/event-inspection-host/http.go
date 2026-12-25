@@ -218,7 +218,7 @@ func (h *handler) authorizedInspection(r *http.Request, query Request) (context.
 	owned, err := h.events.ReadAuthorizedInspectionEvent(ctx, session, query)
 	if err != nil || !owned.Allowed || ctx.Err() != nil || r.Context().Err() != nil ||
 		owned.Event.Ref != query.EventRef || owned.Event.TenantRef != session.Tenant ||
-		owned.Event.EnvironmentRef != session.Environment {
+		owned.Event.EnvironmentRef != session.Environment || owned.Event.Source.SourceRef != query.SourceHint {
 		return nil, inspection.Result{}, AuthorizedEvent{}, Session{}, nil, false
 	}
 	result := inspection.ProjectStrict(inspection.Input{

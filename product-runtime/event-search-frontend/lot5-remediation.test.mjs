@@ -203,7 +203,7 @@ test("INV-S08 & INV-S09: partial zero-result, expired state, unknown-freshness, 
     sourceFields: {}, normalizedFields: {}, missingFields: [], enrichments: [],
     raw: { access: "allowed", text: "", masked: true },
     rendered: { access: "allowed", text: "", masked: true },
-  }, { tenantRef: "tenant-a", environmentRef: "prod", eventRef: "ev-1", correlationId: "corr-1" });
+  }, { tenantRef: "tenant-a", environmentRef: "prod", eventRef: "ev-1", correlationId: "corr-1", sourceHint: "edr" });
   assert.equal(maskedInsp.raw.masked, true);
   assert.equal(maskedInsp.raw.text, "");
   assert.equal(maskedInsp.occurredAt, "2026-12-21T11:45:00Z");

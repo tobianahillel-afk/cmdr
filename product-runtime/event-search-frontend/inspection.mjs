@@ -66,6 +66,7 @@ export function normalizeInspection(input, request) {
   if (input.freshnessStatus !== undefined && !text(input.freshnessStatus, 64)) fail("invalid-freshness-status");
   if (!record(input.source) || !ref(input.source.sourceRef) ||
       !text(input.source.dataSourceRef ?? "", 256) || !record(input.parser)) fail("invalid-provenance");
+  if (!ref(request?.sourceHint) || input.source.sourceRef !== request.sourceHint) fail("inspection-source-mismatch");
   for (const key of ["parserRef", "version", "status"]) {
     if (!text(input.parser[key] ?? "", 256)) fail("invalid-parser");
   }
@@ -188,7 +189,7 @@ export function normalizePivotDraft(input, request, inspected) {
   });
 }
 
-// Normalize CAP-INV-004 Class-0 field-copy server response (INV-S12).
+// Normalize CAP-INV-004 Class-0 field-copy server response (INV-S12 / A02 P1-1).
 export function normalizeFieldCopy(input, request, inspected) {
   if (!record(input) || input.kind !== "field-copy" ||
       input.eventMutated !== false || input.auditRequired !== true ||
@@ -199,6 +200,9 @@ export function normalizeFieldCopy(input, request, inspected) {
   }
   for (const key of ["tenantRef", "environmentRef", "eventRef", "correlationId"]) {
     if (input[key] !== request[key]) fail("action-scope-mismatch");
+  }
+  if (!pivotOrigins(inspected, input.field, input.value).includes(input.fieldOrigin)) {
+    fail("invalid-field-copy");
   }
   return immutable({
     kind: "field-copy",
@@ -309,6 +313,16 @@ function visibleFieldExists(inspected, field) {
     Object.hasOwn(inspected.normalizedFields, field) ||
     Object.hasOwn(inspected.rawDerivedSensitive, field) ||
     inspected.enrichments.some((e) => Object.hasOwn(e.values, field));
+}
+
+// A02 P1-1: Verify exact (field, value, fieldOrigin) membership against freshInspection so
+// a revoked raw-derived-sensitive or masked value can NEVER be republished when the same key
+// name still exists in sourceFields/normalizedFields/enrichments.
+function fieldCopyMatchesInspection(inspected, fc) {
+  if (!record(fc) || !FIELD.test(fc.field ?? "") || !text(fc.value) || !text(fc.fieldOrigin, 256)) {
+    return false;
+  }
+  return pivotOrigins(inspected, fc.field, fc.value).includes(fc.fieldOrigin);
 }
 
 export function createEventInspectionJourney({ searchController, transport, actionsTransport, onView = () => {} }) {
@@ -449,8 +463,20 @@ export function createEventInspectionJourney({ searchController, transport, acti
         openedFrom = undefined;
         return publish({ kind: "unavailable" });
       }
-      const draft = normalizePivotDraft(response, request, prior.inspection);
-      return publish({ kind: "inspected", inspection: prior.inspection, pivotDraft: draft });
+      // A02: Re-authorize the full inspection projection BEFORE publishing pivot success so
+      // revoked raw/sensitive fields are never republished from stale browser memory!
+      const reauth = await transport.inspect(origin.request, { signal: control.signal });
+      if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+      if (!validSearch(origin.start) || (record(reauth) && reauth.kind === "permission-denied")) {
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
+      const freshInspection = normalizeInspection(reauth, origin.request);
+      if (pivotOrigins(freshInspection, field, value).length !== 1) {
+        return publish({ kind: "inspected", inspection: freshInspection, pivotStatus: "unavailable" });
+      }
+      const draft = normalizePivotDraft(response, request, freshInspection);
+      return publish({ kind: "inspected", inspection: freshInspection, pivotDraft: draft });
     } catch (error) {
       if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
       if (!validSearch(origin.start)) {
@@ -604,13 +630,45 @@ export function createEventInspectionJourney({ searchController, transport, acti
         openedFrom = undefined;
         return publish({ kind: "unavailable" });
       }
-      const normalized = normalizeFn(response, request, prior.inspection);
-      return publish({
-        ...prior,
+      // A02: Always re-authorize the full inspection projection via transport.inspect on action
+      // success so downgraded raw/sensitive permissions take effect immediately and stale cached
+      // projections or previously copied revoked fields are never republished!
+      const reauth = await transport.inspect(origin.request, { signal: control.signal });
+      if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
+      if (!validSearch(origin.start) || (record(reauth) && reauth.kind === "permission-denied")) {
+        openedFrom = undefined;
+        return publish({ kind: "unavailable" });
+      }
+      const freshInspection = normalizeInspection(reauth, origin.request);
+      if (actionName === "field-copy" && !fieldCopyMatchesInspection(freshInspection, response)) {
+        return publish({
+          kind: "inspected",
+          inspection: freshInspection,
+          actionStatus: "unavailable",
+          actionError: actionName,
+        });
+      }
+      const normalized = normalizeFn(response, request, freshInspection);
+      const nextView = {
+        kind: "inspected",
+        inspection: freshInspection,
         actionStatus: "ready",
         actionError: undefined,
-        [stateKey]: normalized,
-      });
+      };
+      if (prior.lastFieldCopy && fieldCopyMatchesInspection(freshInspection, prior.lastFieldCopy)) {
+        nextView.lastFieldCopy = prior.lastFieldCopy;
+      }
+      if (prior.pivotDraft) {
+        const pOrigins = pivotOrigins(freshInspection, prior.pivotDraft.field, prior.pivotDraft.value);
+        if (pOrigins.length === 1 && pOrigins[0] === prior.pivotDraft.fieldOrigin) {
+          nextView.pivotDraft = prior.pivotDraft;
+        }
+      }
+      if (prior.caseLinkDraft) nextView.caseLinkDraft = prior.caseLinkDraft;
+      if (prior.artifactProposalDraft) nextView.artifactProposalDraft = prior.artifactProposalDraft;
+      if (prior.evidenceCandidateDraft) nextView.evidenceCandidateDraft = prior.evidenceCandidateDraft;
+      nextView[stateKey] = normalized;
+      return publish(nextView);
     } catch (error) {
       if (generation !== sequence || control.signal.aborted) return { kind: "superseded" };
       if (!validSearch(origin.start)) {

@@ -1,0 +1,111 @@
+{
+  "schema_version": 2,
+  "id": "E9-PILOT-001D-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-SET-004 (pilot-context-envelope-runtime) in Increment 1 (E12-PROD-001A-SEC / A06)",
+  "type": "task",
+  "parent": "E9-PILOT-001C",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/context-envelope modifications in E12-PROD-001A-SEC (A06 mandatory non-nil RouteRegistry in EvaluateReturnAt) without mutating historical E9-PILOT-001C-RUNTIME/HANDOFF.json or E9-PILOT-001C-REVERIFY/HANDOFF.json; settle post-merge in E12-PROD-002A-DOMAIN.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-SET-004"
+    ],
+    "requirements": [
+      "REQ-PROD-008",
+      "REQ-SEC-001",
+      "REQ-UX-006",
+      "REQ-UX-007",
+      "REQ-UX-009"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.platform-settings.environment.read",
+      "perm.platform-settings.tenant.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/environment.md",
+      "cmdr-product-spec/05-domain-model/objects/tenant.md"
+    ]
+  },
+  "depends_on": [
+    "E9-PILOT-001C-REVERIFY",
+    "E11-REMED-008A-CERT"
+  ],
+  "allowed_paths": [
+    "product-runtime/context-envelope/**",
+    "work/lots/E9-PILOT-001D-REVERIFY/**",
+    "work/lots/E9-PILOT-001C-RUNTIME/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E9-PILOT-001C-RUNTIME/HANDOFF.json",
+    "work/lots/E9-PILOT-001C-PERF/HANDOFF.json",
+    "work/lots/E9-PILOT-001C-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E9-PILOT-001C-RUNTIME/HANDOFF.json and E9-PILOT-001C-REVERIFY/HANDOFF.json",
+    "Increment 1 (E12-PROD-001A-SEC / A06) mandatory RouteRegistry enforcement in product-runtime/context-envelope"
+  ],
+  "outputs": [
+    "work/lots/E9-PILOT-001D-REVERIFY/HANDOFF.json (in_flight during E12-PROD-001A-SEC PR, settled post-merge)",
+    "work/lots/E9-PILOT-001C-RUNTIME/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E9-PILOT-001C-RUNTIME/HANDOFF.json and E9-PILOT-001C-REVERIFY/HANDOFF.json remain untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit passes in-flight and --require-settled passes after post-merge settlement",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoffs",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E9-PILOT-001C-REVERIFY and E11-REMED-008A-CERT are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E9-PILOT-001D-REVERIFY/HANDOFF.json matches exact Increment 1 product-runtime/context-envelope runtime_tree_digest and is settled post-merge"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

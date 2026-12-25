@@ -501,7 +501,7 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 	if err != nil || hc2.CreatedNew || hc2.CaseID != "case-existing-2" {
 		t.Fatalf("OpenOrLinkInvestigateCase 2: %+v err=%v", hc2, err)
 	}
-	if err := incSvc.LinkGovernResultRef(ctx, alice, "inc-1", "res-gov-1", "attach govern outcome"); err != nil {
+	if err := incSvc.LinkGovernResultRef(ctx, alice, "inc-1", liveTargetRev(incSvc.store, alice, Incident, "inc-1"), "res-gov-1", "attach govern outcome"); err != nil {
 		t.Fatalf("LinkGovernResultRef: %v", err)
 	}
 	// 11 §14 transitions: new -> triaged -> closed -> reject active -> reopened -> in-progress.
@@ -592,13 +592,13 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 	if err != nil || fUpd.Priority.Value != "p0" || fUpd.Severity.Value != "high" {
 		t.Fatalf("UpdateCommandFactors: %+v err=%v", fUpd, err)
 	}
-	if _, err := prioSvc.RecordDivergenceExplanation(ctx, alice, "inc-1", []string{"priority", "severity"}, "Business impact makes priority P0 despite high severity"); err != nil {
+	if _, err := prioSvc.RecordDivergenceExplanation(ctx, alice, "inc-1", liveTargetRev(prioSvc.store, alice, Incident, "inc-1"), []string{"priority", "severity"}, "Business impact makes priority P0 despite high severity"); err != nil {
 		t.Fatalf("RecordDivergenceExplanation: %v", err)
 	}
-	if sug, err := prioSvc.SubmitFactorSuggestion(ctx, alice, "inc-1", "urgency", "medium", "AI suggests downgrade", true); err != nil || sug.AutoApplied {
+	if sug, err := prioSvc.SubmitFactorSuggestion(ctx, alice, "inc-1", liveTargetRev(prioSvc.store, alice, Incident, "inc-1"), "urgency", "medium", "AI suggests downgrade", true); err != nil || sug.AutoApplied {
 		t.Fatalf("SubmitFactorSuggestion: %+v err=%v", sug, err)
 	}
-	if cont, err := prioSvc.ContestSourceFactor(ctx, alice, "inc-1", "severity", "edr-sensor", "signature noisy"); err != nil || cont.SourceMutated {
+	if cont, err := prioSvc.ContestSourceFactor(ctx, alice, "inc-1", liveTargetRev(prioSvc.store, alice, Incident, "inc-1"), "severity", "edr-sensor", "signature noisy"); err != nil || cont.SourceMutated {
 		t.Fatalf("ContestSourceFactor: %+v err=%v", cont, err)
 	}
 	if nav, err := prioSvc.PreparePriorityManagementNavigation(alice, "inc-1"); err != nil || !nav.ReauthRequired {
@@ -618,14 +618,14 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RegisterPolicy: %v", err)
 	}
-	if err := slaSvc.AttachPolicy(ctx, alice, Incident, "inc-1", "sla-internal-p0", "apply p0 sla"); err != nil {
+	if err := slaSvc.AttachPolicy(ctx, alice, Incident, "inc-1", liveTargetRev(slaSvc.store, alice, Incident, "inc-1"), "sla-internal-p0", "apply p0 sla"); err != nil {
 		t.Fatalf("AttachPolicy: %v", err)
 	}
-	pausedSLA, err := slaSvc.PauseSLA(ctx, alice, Incident, "inc-1", "UTC", "awaiting customer window")
+	pausedSLA, err := slaSvc.PauseSLA(ctx, alice, Incident, "inc-1", liveTargetRev(slaSvc.store, alice, Incident, "inc-1"), "UTC", "awaiting customer window")
 	if err != nil || pausedSLA.State != "paused" || pausedSLA.PauseReason != "awaiting customer window" {
 		t.Fatalf("PauseSLA: %+v err=%v", pausedSLA, err)
 	}
-	resumedSLA, err := slaSvc.ResumeSLA(ctx, alice, Incident, "inc-1", "customer replied")
+	resumedSLA, err := slaSvc.ResumeSLA(ctx, alice, Incident, "inc-1", liveTargetRev(slaSvc.store, alice, Incident, "inc-1"), "customer replied")
 	if err != nil || resumedSLA.State == "paused" {
 		t.Fatalf("ResumeSLA: %+v err=%v", resumedSLA, err)
 	}
@@ -646,12 +646,12 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 	if err != nil || !t2.ImprovementAction {
 		t.Fatalf("CreateTask 2: %v", err)
 	}
-	t2, err = tskSvc.AddDependency(ctx, alice, "tsk-2", "tsk-1", "wait for ram capture")
+	t2, err = tskSvc.AddDependency(ctx, alice, "tsk-2", liveTargetRev(tskSvc.store, alice, Task, "tsk-2"), "tsk-1", "wait for ram capture")
 	if err != nil || len(t2.DependsOnTaskIDs) != 1 {
 		t.Fatalf("AddDependency: %v", err)
 	}
 	// Cyclic dependency tsk-1 -> tsk-2 MUST fail!
-	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-1", "tsk-2", "cycle"); !errors.Is(err, ErrCommandConflict) {
+	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-1", liveTargetRev(tskSvc.store, alice, Task, "tsk-1"), "tsk-2", "cycle"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("expected cyclic dependency rejected, got %v", err)
 	}
 	// Completing tsk-2 while dependency tsk-1 is open MUST fail!
@@ -702,7 +702,7 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 		Source: "edr-sensor", SourceVersion: "v1", ObservedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano), Health: "available",
 		PolicyVersion: "v1", AgingAfterSeconds: 300, StaleAfterSeconds: 900,
 	}
-	if err := incSvc.UpdateSourceFreshness(ctx, alice, Incident, "inc-1", staleFresh, "sensor lag"); err != nil {
+	if err := incSvc.UpdateSourceFreshness(ctx, alice, Incident, "inc-1", liveTargetRev(incSvc.store, alice, Incident, "inc-1"), staleFresh, "sensor lag"); err != nil {
 		t.Fatalf("UpdateSourceFreshness stale: %v", err)
 	}
 	if _, err := queueSvc.RequireFreshForMutation("tenant-a", "prod", Incident, "inc-1"); !errors.Is(err, ErrCommandStaleMutation) {
@@ -711,12 +711,12 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 	if _, err := incSvc.SubmitActionRequest(ctx, alice, "inc-1", "isolate-host", "ws-01", "stale action"); !errors.Is(err, ErrCommandStaleMutation) {
 		t.Fatalf("expected stale SubmitActionRequest blocked, got %v", err)
 	}
-	ackRes, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "inc-1", "verified lag with ops", true)
+	ackRes, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "inc-1", liveTargetRev(queueSvc.store, alice, Incident, "inc-1"), "verified lag with ops", true)
 	if err != nil || ackRes.Ack.MarkedCurrent || ackRes.FreshnessRemains != "stale" || ackRes.ValidationTaskID == "" {
 		t.Fatalf("AcknowledgeStaleness: %+v err=%v", ackRes, err)
 	}
 	// Restore current freshness -> SubmitActionRequest succeeds with zero local decision/execution!
-	_ = incSvc.UpdateSourceFreshness(ctx, alice, Incident, "inc-1", *freshCurrent, "sensor recovered")
+	_ = incSvc.UpdateSourceFreshness(ctx, alice, Incident, "inc-1", liveTargetRev(incSvc.store, alice, Incident, "inc-1"), *freshCurrent, "sensor recovered")
 	actRec, err := incSvc.SubmitActionRequest(ctx, alice, "inc-1", "isolate-host", "ws-01", "contain active beacon")
 	if err != nil || actRec.DecisionCreated || actRec.ExecutionTriggered {
 		t.Fatalf("SubmitActionRequest: %+v err=%v", actRec, err)
@@ -770,7 +770,7 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 	if incCheck.OwnerRef != "alice" {
 		t.Fatalf("CAP-CMD-110 violated: escalation changed owner before acceptance!")
 	}
-	escHier, err = escSvc.AcceptEscalation(ctx, bob, escHier.EscalationID, true, "taking over incident")
+	escHier, err = escSvc.AcceptEscalation(ctx, bob, escHier.EscalationID, liveEscRev(escSvc.store, bob, escHier.EscalationID), true, "taking over incident")
 	if err != nil || escHier.State != EscalationAccepted {
 		t.Fatalf("AcceptEscalation: %v", err)
 	}
@@ -778,13 +778,13 @@ func TestCommandCapabilitiesFullLifecycleAndPersistence(t *testing.T) {
 	if incCheck.OwnerRef != "bob" {
 		t.Fatalf("expected owner bob after AcceptEscalation(takeOwnership=true), got %q", incCheck.OwnerRef)
 	}
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bob, escHier.EscalationID, EscalationReturnedForInfo, "returning after review"); err != nil {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bob, escHier.EscalationID, liveEscRev(escSvc.store, bob, escHier.EscalationID), EscalationReturnedForInfo, "returning after review"); err != nil {
 		t.Fatalf("ReturnEscalation: %v", err)
 	}
 	escDecl, _ := escSvc.CreateEscalation(ctx, bob, CreateEscalationRequest{
 		TargetKind: Incident, TargetID: "inc-1", Type: EscalationTechnical, TargetRecipientRef: "alice", DeadlineAt: now.Add(time.Hour), Rationale: "tech consult",
 	})
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, alice, escDecl.EscalationID, EscalationDeclined, "wrong squad"); err != nil {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, alice, escDecl.EscalationID, liveEscRev(escSvc.store, alice, escDecl.EscalationID), EscalationDeclined, "wrong squad"); err != nil {
 		t.Fatalf("DeclineEscalation: %v", err)
 	}
 	escInv, _ := escSvc.CreateEscalation(ctx, bob, CreateEscalationRequest{
@@ -896,7 +896,7 @@ func TestCommandAdversarialGuardsMSSPPolicyRevocationAndCorruptSnapshots(t *test
 		PolicyID: "sla-1", Version: "v1", PolicySource: "cat", CalendarSource: "24x7", Timezone: "UTC",
 		DeploymentMode: DeploymentInternal, TargetSeconds: 3600, AtRiskThresholdSeconds: 300, ApproachingSeconds: 900, Applicable: true,
 	})
-	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-sec", "sla-1", "attach")
+	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-sec", liveTargetRev(slaSvc.store, alice, Incident, "inc-sec"), "sla-1", "attach")
 	fLim, err := owner.ReadAuthorizedFactors(ctx, "limited", "tenant-a", "prod", Incident, "inc-sec")
 	if err != nil || fLim.Severity != nil || fLim.SLARisk != nil {
 		t.Fatalf("limited caller must not read Severity or SLARisk without independent perms: %+v err=%v", fLim, err)
@@ -921,7 +921,7 @@ func TestCommandAdversarialGuardsMSSPPolicyRevocationAndCorruptSnapshots(t *test
 		t.Fatalf("raw secret must be rejected, got %v", err)
 	}
 	sv, _ := queueSvc.SaveView(ctx, alice, SaveCommandViewRequest{ViewID: "sv-rev", Name: "V", BaseView: All, Version: "v1"})
-	_, _ = queueSvc.RevokeView(ctx, alice, sv.ViewID, "retire")
+	_, _ = queueSvc.RevokeView(ctx, alice, sv.ViewID, liveSavedViewRev(queueSvc.store, alice, sv.ViewID), "retire")
 	if _, err := queueSvc.SaveView(ctx, alice, SaveCommandViewRequest{ViewID: sv.ViewID, Name: "V2", BaseView: All, Version: "v2"}); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("revoked saved view resurrection must fail, got %v", err)
 	}
@@ -1103,7 +1103,7 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 		IncidentID: "inc-b", Title: "Tenant B Incident", SourceRef: "cmd", SourceVersion: "v1", SourceFreshness: freshNow,
 	})
 	_, _ = incSvc.OpenOrLinkInvestigateCase(ctx, alice, "inc-a", "case-1", "", "", "link case-1")
-	_ = incSvc.LinkGovernResultRef(ctx, alice, "inc-a", "res-1", "link res-1")
+	_ = incSvc.LinkGovernResultRef(ctx, alice, "inc-a", liveTargetRev(incSvc.store, alice, Incident, "inc-a"), "res-1", "link res-1")
 
 	tskA, _ := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{
 		TaskID: "tsk-a", Title: "Task Alpha", ExpectedResult: "Verify patch",
@@ -1221,30 +1221,30 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 		PolicyID: "sla-task", Version: "v1", PolicySource: "cat", CalendarSource: "24x7", Timezone: "UTC",
 		DeploymentMode: DeploymentInternal, TargetSeconds: 3600, AtRiskThresholdSeconds: 600, ApproachingSeconds: 1800, PauseAllowed: true, Applicable: true,
 	})
-	if err := slaSvc.AttachPolicy(ctx, alice, Incident, "inc-a", "sla-mssp", "wrong mode"); !errors.Is(err, ErrCommandInvariant) {
+	if err := slaSvc.AttachPolicy(ctx, alice, Incident, "inc-a", liveTargetRev(slaSvc.store, alice, Incident, "inc-a"), "sla-mssp", "wrong mode"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("MSSP policy on Internal Incident must fail, got %v", err)
 	}
-	if err := slaSvc.AttachPolicy(ctx, alice, Task, "tsk-a", "sla-mssp", "wrong mode"); !errors.Is(err, ErrCommandInvariant) {
+	if err := slaSvc.AttachPolicy(ctx, alice, Task, "tsk-a", liveTargetRev(slaSvc.store, alice, Task, "tsk-a"), "sla-mssp", "wrong mode"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("MSSP policy on Internal Task must fail, got %v", err)
 	}
-	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-a", "sla-na", "na policy")
+	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-a", liveTargetRev(slaSvc.store, alice, Incident, "inc-a"), "sla-na", "na policy")
 	if na, _ := owner.ReadAuthorizedSLA(ctx, "alice", "tenant-a", "prod", Incident, "inc-a"); na == nil || na.State != "not-applicable" {
 		t.Fatalf("expected not-applicable SLA, got %+v", na)
 	}
-	if _, err := slaSvc.PauseSLA(ctx, alice, Incident, "inc-a", "UTC", "pause disallowed"); !errors.Is(err, ErrCommandInvariant) {
+	if _, err := slaSvc.PauseSLA(ctx, alice, Incident, "inc-a", liveTargetRev(slaSvc.store, alice, Incident, "inc-a"), "UTC", "pause disallowed"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("pause disallowed policy must fail, got %v", err)
 	}
-	_ = slaSvc.AttachPolicy(ctx, alice, Task, "tsk-a", "sla-task", "attach task sla")
-	if _, err := slaSvc.PauseSLA(ctx, alice, Task, "tsk-a", "UTC", "wait vendor"); err != nil {
+	_ = slaSvc.AttachPolicy(ctx, alice, Task, "tsk-a", liveTargetRev(slaSvc.store, alice, Task, "tsk-a"), "sla-task", "attach task sla")
+	if _, err := slaSvc.PauseSLA(ctx, alice, Task, "tsk-a", liveTargetRev(slaSvc.store, alice, Task, "tsk-a"), "UTC", "wait vendor"); err != nil {
 		t.Fatalf("PauseSLA Task: %v", err)
 	}
-	if _, err := slaSvc.PauseSLA(ctx, alice, Task, "tsk-a", "UTC", "double pause"); !errors.Is(err, ErrCommandConflict) {
+	if _, err := slaSvc.PauseSLA(ctx, alice, Task, "tsk-a", liveTargetRev(slaSvc.store, alice, Task, "tsk-a"), "UTC", "double pause"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("double PauseSLA Task must fail, got %v", err)
 	}
-	if _, err := slaSvc.ResumeSLA(ctx, alice, Task, "tsk-a", "resumed"); err != nil {
+	if _, err := slaSvc.ResumeSLA(ctx, alice, Task, "tsk-a", liveTargetRev(slaSvc.store, alice, Task, "tsk-a"), "resumed"); err != nil {
 		t.Fatalf("ResumeSLA Task: %v", err)
 	}
-	if _, err := slaSvc.ResumeSLA(ctx, alice, Task, "tsk-a", "double resume"); !errors.Is(err, ErrCommandConflict) {
+	if _, err := slaSvc.ResumeSLA(ctx, alice, Task, "tsk-a", liveTargetRev(slaSvc.store, alice, Task, "tsk-a"), "double resume"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("double ResumeSLA Task must fail, got %v", err)
 	}
 	// Deterministic SLA approaching, at-risk, breached coverage via evaluateSLADeterministic!
@@ -1264,11 +1264,11 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 	}
 
 	// Task StalenessAck + Escalation on Task + Incident duplicate transition!
-	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", SourceFreshness{
+	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", liveTargetRev(incSvc.store, alice, Task, "tsk-a"), SourceFreshness{
 		Source: "cmd", SourceVersion: "v1", ObservedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano), Health: "available",
 		PolicyVersion: "v1", AgingAfterSeconds: 60, StaleAfterSeconds: 120,
 	}, "stale task")
-	if ackT, err := queueSvc.AcknowledgeStaleness(ctx, alice, Task, "tsk-a", "ack task stale", false); err != nil || ackT.FreshnessRemains != "stale" {
+	if ackT, err := queueSvc.AcknowledgeStaleness(ctx, alice, Task, "tsk-a", liveTargetRev(queueSvc.store, alice, Task, "tsk-a"), "ack task stale", false); err != nil || ackT.FreshnessRemains != "stale" {
 		t.Fatalf("AcknowledgeStaleness Task: %+v err=%v", ackT, err)
 	}
 	// CMD-06: Stale task blocks CreateEscalation fail-closed until source freshness is refreshed!
@@ -1277,21 +1277,21 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 	}); !errors.Is(err, ErrCommandStaleMutation) {
 		t.Fatalf("CMD-06 stale Task must block CreateEscalation, got %v", err)
 	}
-	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", *freshOwnerSource(now, "cmd"), "fresh for esc")
+	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", liveTargetRev(incSvc.store, alice, Task, "tsk-a"), *freshOwnerSource(now, "cmd"), "fresh for esc")
 	escTask, err := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{
 		TargetKind: Task, TargetID: "tsk-a", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "need help",
 	})
 	if err != nil {
 		t.Fatalf("CreateEscalation Task: %v", err)
 	}
-	if _, err := escSvc.AcceptEscalation(ctx, alice, escTask.EscalationID, true, "wrong recipient"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := escSvc.AcceptEscalation(ctx, alice, escTask.EscalationID, liveEscRev(escSvc.store, alice, escTask.EscalationID), true, "wrong recipient"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("wrong recipient AcceptEscalation must fail, got %v", err)
 	}
-	if _, err := escSvc.AcceptEscalation(ctx, bob, escTask.EscalationID, true, "taking task"); err != nil {
+	if _, err := escSvc.AcceptEscalation(ctx, bob, escTask.EscalationID, liveEscRev(escSvc.store, bob, escTask.EscalationID), true, "taking task"); err != nil {
 		t.Fatalf("AcceptEscalation Task: %v", err)
 	}
 	// Re-mark tsk-a stale so BulkAssign preview below verifies stale-source exclusion!
-	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", SourceFreshness{
+	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", liveTargetRev(incSvc.store, alice, Task, "tsk-a"), SourceFreshness{
 		Source: "cmd", SourceVersion: "v1", ObservedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano), Health: "available",
 		PolicyVersion: "v1", AgingAfterSeconds: 60, StaleAfterSeconds: 120,
 	}, "stale task for bulk check")
@@ -1315,7 +1315,7 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 	if err != nil || len(bpStale.Included) != 0 || len(bpStale.Excluded) != 3 || bpStale.Excluded[0].Reason != "stale-source" {
 		t.Fatalf("PreviewBulkAction on stale task must exclude stale-source: %+v err=%v", bpStale, err)
 	}
-	if err := incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", SourceFreshness{
+	if err := incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-a", liveTargetRev(incSvc.store, alice, Task, "tsk-a"), SourceFreshness{
 		Source: "cmd", SourceVersion: "v1", ObservedAt: now.Format(time.RFC3339Nano), Health: "available",
 		PolicyVersion: "v1", AgingAfterSeconds: 600, StaleAfterSeconds: 1800,
 	}, "refresh task freshness before bulk assign"); err != nil {
@@ -1362,11 +1362,11 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 	if _, err := queueSvc.QueryWorkQueue(ctx, alice, QueryWorkQueueRequest{SelectedToken: "Incident:missing"}); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatalf("missing selected token must fail, got %v", err)
 	}
-	if _, err := queueSvc.RevokeView(ctx, bob, "sv-a", "hijack"); !errors.Is(err, ErrCommandNotFound) {
+	if _, err := queueSvc.RevokeView(ctx, bob, "sv-a", liveSavedViewRev(queueSvc.store, bob, "sv-a"), "hijack"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatalf("non-owner RevokeView must deny uniformly with ErrCommandNotFound, got %v", err)
 	}
-	_, _ = queueSvc.RevokeView(ctx, alice, "sv-a", "done")
-	if _, err := queueSvc.RevokeView(ctx, alice, "sv-a", "twice"); !errors.Is(err, ErrCommandConflict) {
+	_, _ = queueSvc.RevokeView(ctx, alice, "sv-a", liveSavedViewRev(queueSvc.store, alice, "sv-a"), "done")
+	if _, err := queueSvc.RevokeView(ctx, alice, "sv-a", liveSavedViewRev(queueSvc.store, alice, "sv-a"), "twice"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("double RevokeView must fail, got %v", err)
 	}
 
@@ -1380,7 +1380,7 @@ func TestCommandOwnerPortsTaskPathsAndExhaustiveNegatives(t *testing.T) {
 	if _, err := tskSvc.CloseTask(ctx, alice, CloseTaskRequest{TaskID: "tsk-a", ExpectedRevision: tskACanc.Revision, TerminalState: TaskCancelled, Outcome: "x", CloseReason: "y"}); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("double CloseTask must fail, got %v", err)
 	}
-	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-a", "tsk-a", "self"); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-a", liveTargetRev(tskSvc.store, alice, Task, "tsk-a"), "tsk-a", "self"); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatalf("self dependency must fail, got %v", err)
 	}
 	if _, err := asgnSvc.Assign(ctx, alice, AssignRequest{Kind: Task, TargetID: "tsk-a", ExpectedRevision: tskACanc.Revision, NewOwner: "bob", Rationale: "closed task"}); !errors.Is(err, ErrCommandInvariant) {
@@ -1465,7 +1465,7 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	tskRB, _ := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-rb", Title: "RB Task", ExpectedResult: "Result", SourceKind: "incident", SourceID: "inc-rb", IncidentID: "inc-rb", OwnerRef: "alice", SourceFreshness: freshRB})
 	tskDep, _ := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-dep", Title: "Dep Task", ExpectedResult: "Dep", SourceKind: "standalone", SourceFreshness: freshRB})
 	_, _ = slaSvc.RegisterPolicy(ctx, alice, SLAPolicyRecord{PolicyID: "pol-rb", Version: "v1", PolicySource: "cat", CalendarSource: "24x7", Timezone: "UTC", DeploymentMode: DeploymentInternal, TargetSeconds: 3600, AtRiskThresholdSeconds: 600, ApproachingSeconds: 1800, PauseAllowed: true, Applicable: true})
-	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-rb", "pol-rb", "attach")
+	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-rb", liveTargetRev(slaSvc.store, alice, Incident, "inc-rb"), "pol-rb", "attach")
 	svRB, _ := queueSvc.SaveView(ctx, alice, SaveCommandViewRequest{ViewID: "sv-rb", Name: "RB View", BaseView: All, Version: "v1"})
 	escRB, _ := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-rb", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "esc"})
 	escInvRB, _ := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-rb", Type: EscalationInvestigate, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "inv"})
@@ -1506,10 +1506,10 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{IncidentID: "inc-rb", ExpectedRevision: curIncRB.Revision, TargetState: IncidentClosed, DuplicateOfID: "missing", Rationale: "r"}); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing dup target")
 	}
-	if err := incSvc.UpdateSourceFreshness(ctx, alice, Kind("Bad"), "inc-rb", SourceFreshness{}, ""); !errors.Is(err, ErrCommandInvalidInput) {
+	if err := incSvc.UpdateSourceFreshness(ctx, alice, Kind("Bad"), "inc-rb", liveTargetRev(incSvc.store, alice, Kind("Bad"), "inc-rb"), SourceFreshness{}, ""); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid UpdateSourceFreshness")
 	}
-	if err := incSvc.UpdateSourceFreshness(ctx, noPerm, Incident, "inc-rb", *freshRB, "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if err := incSvc.UpdateSourceFreshness(ctx, noPerm, Incident, "inc-rb", liveTargetRev(incSvc.store, noPerm, Incident, "inc-rb"), *freshRB, "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth UpdateSourceFreshness")
 	}
 	if _, err := incSvc.OpenOrLinkInvestigateCase(ctx, alice, "", "", "", "", ""); !errors.Is(err, ErrCommandInvalidInput) {
@@ -1529,10 +1529,10 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := nilCaseInc.SubmitActionRequest(ctx, alice, "inc-rb", "iso", "ws", "r"); !errors.Is(err, ErrCommandExternalUnavailable) {
 		t.Fatalf("nil governPort must fail ErrCommandExternalUnavailable, got %v", err)
 	}
-	if err := incSvc.LinkGovernResultRef(ctx, alice, "", "", ""); !errors.Is(err, ErrCommandInvalidInput) {
+	if err := incSvc.LinkGovernResultRef(ctx, alice, "", liveTargetRev(incSvc.store, alice, Incident, ""), "", ""); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid LinkGovernResultRef")
 	}
-	if err := incSvc.LinkGovernResultRef(ctx, noPerm, "inc-rb", "res-1", "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if err := incSvc.LinkGovernResultRef(ctx, noPerm, "inc-rb", liveTargetRev(incSvc.store, noPerm, Incident, "inc-rb"), "res-1", "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth LinkGovernResultRef")
 	}
 	if _, err := incSvc.SubmitActionRequest(ctx, alice, "", "", "", ""); !errors.Is(err, ErrCommandInvalidInput) {
@@ -1555,13 +1555,13 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{Title: "T", ExpectedResult: "E", SourceKind: "incident", SourceID: "missing", IncidentID: "missing"}); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing incident CreateTask")
 	}
-	if _, err := tskSvc.AddDependency(ctx, noPerm, "tsk-rb", "tsk-dep", "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := tskSvc.AddDependency(ctx, noPerm, "tsk-rb", liveTargetRev(tskSvc.store, noPerm, Task, "tsk-rb"), "tsk-dep", "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth AddDependency")
 	}
-	if _, err := tskSvc.AddDependency(ctx, alice, "missing", "tsk-dep", "r"); !errors.Is(err, ErrCommandNotFound) {
+	if _, err := tskSvc.AddDependency(ctx, alice, "missing", liveTargetRev(tskSvc.store, alice, Task, "missing"), "tsk-dep", "r"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing AddDependency")
 	}
-	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-rb", "missing", "r"); !errors.Is(err, ErrCommandNotFound) {
+	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-rb", liveTargetRev(tskSvc.store, alice, Task, "tsk-rb"), "missing", "r"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing dep target AddDependency")
 	}
 	if _, err := tskSvc.TransitionTask(ctx, alice, "", 0, TaskBlocked, "", ""); !errors.Is(err, ErrCommandInvalidInput) {
@@ -1587,10 +1587,10 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := queueSvc.SaveView(ctx, alice, SaveCommandViewRequest{Name: "BadCol", BaseView: All, Version: "v1", Columns: []CommandSavedViewColumn{{Name: "c", AccessDecision: "deny"}}}); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("deny col SaveView")
 	}
-	if _, err := queueSvc.RevokeView(ctx, alice, "", ""); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := queueSvc.RevokeView(ctx, alice, "", liveSavedViewRev(queueSvc.store, alice, ""), ""); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid RevokeView")
 	}
-	if _, err := queueSvc.RevokeView(ctx, alice, "missing", "r"); !errors.Is(err, ErrCommandNotFound) {
+	if _, err := queueSvc.RevokeView(ctx, alice, "missing", liveSavedViewRev(queueSvc.store, alice, "missing"), "r"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing RevokeView")
 	}
 	if _, err := queueSvc.QueryWorkQueue(ctx, noPerm, QueryWorkQueueRequest{}); !errors.Is(err, ErrCommandUnauthorized) {
@@ -1605,13 +1605,13 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := queueSvc.EvaluateItemFreshness("tenant-a", "prod", Incident, "missing"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing EvaluateItemFreshness")
 	}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Kind("Bad"), "", "", false); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Kind("Bad"), "", liveTargetRev(queueSvc.store, alice, Kind("Bad"), ""), "", false); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid AcknowledgeStaleness")
 	}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, noPerm, Incident, "inc-rb", "r", false); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, noPerm, Incident, "inc-rb", liveTargetRev(queueSvc.store, noPerm, Incident, "inc-rb"), "r", false); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth AcknowledgeStaleness")
 	}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "missing", "r", false); !errors.Is(err, ErrCommandNotFound) {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "missing", liveTargetRev(queueSvc.store, alice, Incident, "missing"), "r", false); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing AcknowledgeStaleness")
 	}
 	if _, err := asgnSvc.Assign(ctx, alice, AssignRequest{}); !errors.Is(err, ErrCommandInvalidInput) {
@@ -1653,22 +1653,22 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := ownSvc.UpdateOperationalOwnership(ctx, noPerm, UpdateOperationalOwnershipRequest{Kind: Incident, ObjectID: "inc-rb", ExpectedRevision: 1, Provenance: "p", Rationale: "r"}); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth UpdateOperationalOwnership")
 	}
-	if _, err := prioSvc.RecordDivergenceExplanation(ctx, alice, "inc-rb", []string{"bad"}, "e"); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := prioSvc.RecordDivergenceExplanation(ctx, alice, "inc-rb", liveTargetRev(prioSvc.store, alice, Incident, "inc-rb"), []string{"bad"}, "e"); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid RecordDivergenceExplanation")
 	}
-	if _, err := prioSvc.RecordDivergenceExplanation(ctx, noPerm, "inc-rb", []string{"priority", "severity"}, "e"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := prioSvc.RecordDivergenceExplanation(ctx, noPerm, "inc-rb", liveTargetRev(prioSvc.store, noPerm, Incident, "inc-rb"), []string{"priority", "severity"}, "e"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth RecordDivergenceExplanation")
 	}
-	if _, err := prioSvc.SubmitFactorSuggestion(ctx, alice, "inc-rb", "severity", "high", "r", false); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := prioSvc.SubmitFactorSuggestion(ctx, alice, "inc-rb", liveTargetRev(prioSvc.store, alice, Incident, "inc-rb"), "severity", "high", "r", false); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid SubmitFactorSuggestion")
 	}
-	if _, err := prioSvc.SubmitFactorSuggestion(ctx, noPerm, "inc-rb", "priority", "p1", "r", false); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := prioSvc.SubmitFactorSuggestion(ctx, noPerm, "inc-rb", liveTargetRev(prioSvc.store, noPerm, Incident, "inc-rb"), "priority", "p1", "r", false); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth SubmitFactorSuggestion")
 	}
-	if _, err := prioSvc.ContestSourceFactor(ctx, alice, "inc-rb", "priority", "s", "r"); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := prioSvc.ContestSourceFactor(ctx, alice, "inc-rb", liveTargetRev(prioSvc.store, alice, Incident, "inc-rb"), "priority", "s", "r"); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid ContestSourceFactor")
 	}
-	if _, err := prioSvc.ContestSourceFactor(ctx, noPerm, "inc-rb", "severity", "s", "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := prioSvc.ContestSourceFactor(ctx, noPerm, "inc-rb", liveTargetRev(prioSvc.store, noPerm, Incident, "inc-rb"), "severity", "s", "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth ContestSourceFactor")
 	}
 	if _, err := prioSvc.PreparePriorityManagementNavigation(noPerm, "inc-rb"); !errors.Is(err, ErrCommandUnauthorized) {
@@ -1683,19 +1683,19 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := slaSvc.RegisterPolicy(ctx, noPerm, SLAPolicyRecord{PolicyID: "p", Version: "v1", PolicySource: "s", CalendarSource: "c", Timezone: "UTC", TargetSeconds: 10}); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth RegisterPolicy")
 	}
-	if err := slaSvc.AttachPolicy(ctx, alice, Incident, "inc-rb", "missing", "r"); !errors.Is(err, ErrCommandNotFound) {
+	if err := slaSvc.AttachPolicy(ctx, alice, Incident, "inc-rb", liveTargetRev(slaSvc.store, alice, Incident, "inc-rb"), "missing", "r"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing policy AttachPolicy")
 	}
-	if _, err := slaSvc.PauseSLA(ctx, alice, Incident, "inc-rb", "Bad/TZ", "r"); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := slaSvc.PauseSLA(ctx, alice, Incident, "inc-rb", liveTargetRev(slaSvc.store, alice, Incident, "inc-rb"), "Bad/TZ", "r"); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid tz PauseSLA")
 	}
-	if _, err := slaSvc.PauseSLA(ctx, noPerm, Incident, "inc-rb", "UTC", "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := slaSvc.PauseSLA(ctx, noPerm, Incident, "inc-rb", liveTargetRev(slaSvc.store, noPerm, Incident, "inc-rb"), "UTC", "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth PauseSLA")
 	}
-	if _, err := slaSvc.ResumeSLA(ctx, alice, Incident, "", ""); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := slaSvc.ResumeSLA(ctx, alice, Incident, "", liveTargetRev(slaSvc.store, alice, Incident, ""), ""); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid ResumeSLA")
 	}
-	if _, err := slaSvc.ResumeSLA(ctx, noPerm, Incident, "inc-rb", "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := slaSvc.ResumeSLA(ctx, noPerm, Incident, "inc-rb", liveTargetRev(slaSvc.store, noPerm, Incident, "inc-rb"), "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth ResumeSLA")
 	}
 	if _, err := bulkSvc.PreviewBulkAction(ctx, alice, BulkActionType("bad"), "x", nil); !errors.Is(err, ErrCommandInvalidInput) {
@@ -1719,22 +1719,22 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "missing", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "r"}); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing CreateEscalation")
 	}
-	if _, err := escSvc.AcceptEscalation(ctx, alice, "", false, ""); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := escSvc.AcceptEscalation(ctx, alice, "", liveEscRev(escSvc.store, alice, ""), false, ""); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid AcceptEscalation")
 	}
-	if _, err := escSvc.AcceptEscalation(ctx, noPerm, escRB.EscalationID, false, "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := escSvc.AcceptEscalation(ctx, noPerm, escRB.EscalationID, liveEscRev(escSvc.store, noPerm, escRB.EscalationID), false, "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth AcceptEscalation")
 	}
-	if _, err := escSvc.AcceptEscalation(ctx, bob, "missing", false, "r"); !errors.Is(err, ErrCommandNotFound) {
+	if _, err := escSvc.AcceptEscalation(ctx, bob, "missing", liveEscRev(escSvc.store, bob, "missing"), false, "r"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing AcceptEscalation")
 	}
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, alice, "", EscalationSent, ""); !errors.Is(err, ErrCommandInvalidInput) {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, alice, "", liveEscRev(escSvc.store, alice, ""), EscalationSent, ""); !errors.Is(err, ErrCommandInvalidInput) {
 		t.Fatal("invalid DeclineOrReturnEscalation")
 	}
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, noPerm, escRB.EscalationID, EscalationDeclined, "r"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, noPerm, escRB.EscalationID, liveEscRev(escSvc.store, noPerm, escRB.EscalationID), EscalationDeclined, "r"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatal("unauth DeclineOrReturnEscalation")
 	}
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bob, "missing", EscalationDeclined, "r"); !errors.Is(err, ErrCommandNotFound) {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bob, "missing", liveEscRev(escSvc.store, bob, "missing"), EscalationDeclined, "r"); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatal("missing DeclineOrReturnEscalation")
 	}
 	if _, _, err := escSvc.HandoffToInvestigate(ctx, alice, "", "", "", "", ""); !errors.Is(err, ErrCommandInvalidInput) {
@@ -1778,7 +1778,7 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := tskSvc.CreateTask(ctx, alice, CreateTaskRequest{TaskID: "tsk-fail", Title: "F", ExpectedResult: "E", SourceKind: "incident", SourceID: "inc-rb", IncidentID: "inc-rb"}); err == nil {
 		t.Fatal("expected persist failure on CreateTask")
 	}
-	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-rb", "tsk-dep", "fail"); err == nil {
+	if _, err := tskSvc.AddDependency(ctx, alice, "tsk-rb", liveTargetRev(tskSvc.store, alice, Task, "tsk-rb"), "tsk-dep", "fail"); err == nil {
 		t.Fatal("expected persist failure on AddDependency")
 	}
 	if _, err := tskSvc.CloseTask(ctx, alice, CloseTaskRequest{TaskID: "tsk-rb", ExpectedRevision: tskRB.Revision, TerminalState: TaskDone, Outcome: "o", CloseReason: "r"}); err == nil {
@@ -1790,13 +1790,13 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := queueSvc.SaveView(ctx, alice, SaveCommandViewRequest{ViewID: svRB.ViewID, Name: "Upd Fail", BaseView: All, Version: "v2"}); err == nil {
 		t.Fatal("expected persist failure on SaveView update")
 	}
-	if _, err := queueSvc.RevokeView(ctx, alice, svRB.ViewID, "fail"); err == nil {
+	if _, err := queueSvc.RevokeView(ctx, alice, svRB.ViewID, liveSavedViewRev(queueSvc.store, alice, svRB.ViewID), "fail"); err == nil {
 		t.Fatal("expected persist failure on RevokeView")
 	}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "inc-rb", "fail", true); err == nil {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Incident, "inc-rb", liveTargetRev(queueSvc.store, alice, Incident, "inc-rb"), "fail", true); err == nil {
 		t.Fatal("expected persist failure on AcknowledgeStaleness Incident")
 	}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Task, "tsk-rb", "fail", true); err == nil {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, alice, Task, "tsk-rb", liveTargetRev(queueSvc.store, alice, Task, "tsk-rb"), "fail", true); err == nil {
 		t.Fatal("expected persist failure on AcknowledgeStaleness Task")
 	}
 	if _, err := asgnSvc.Assign(ctx, alice, AssignRequest{Kind: Incident, TargetID: "inc-rb", ExpectedRevision: curIncRB.Revision, NewOwner: "bob", Rationale: "fail"}); err == nil {
@@ -1814,10 +1814,10 @@ func TestCommandNegativeMatrixAndPersistenceRollback(t *testing.T) {
 	if _, err := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-rb", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "fail"}); err == nil {
 		t.Fatal("expected persist failure on CreateEscalation")
 	}
-	if _, err := escSvc.AcceptEscalation(ctx, bob, escRB.EscalationID, true, "fail"); err == nil {
+	if _, err := escSvc.AcceptEscalation(ctx, bob, escRB.EscalationID, liveEscRev(escSvc.store, bob, escRB.EscalationID), true, "fail"); err == nil {
 		t.Fatal("expected persist failure on AcceptEscalation")
 	}
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bob, escRB.EscalationID, EscalationDeclined, "fail"); err == nil {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bob, escRB.EscalationID, liveEscRev(escSvc.store, bob, escRB.EscalationID), EscalationDeclined, "fail"); err == nil {
 		t.Fatal("expected persist failure on DeclineOrReturnEscalation")
 	}
 	if _, _, err := escSvc.HandoffToInvestigate(ctx, bob, escInvRB.EscalationID, "case-rb", "", "", "fail"); err == nil {
@@ -1907,19 +1907,19 @@ func TestCommandSelfAuditHardeningSLABreachFollowUpAndStaleTaskGuards(t *testing
 		PolicyID: "pol-short", Version: "v1", PolicySource: "cat", CalendarSource: "24x7", Timezone: "UTC",
 		DeploymentMode: DeploymentInternal, TargetSeconds: 60, AtRiskThresholdSeconds: 20, ApproachingSeconds: 40, PauseAllowed: true, Applicable: true,
 	})
-	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-sla", "pol-short", "attach")
-	_ = slaSvc.AttachPolicy(ctx, alice, Task, "tsk-sla", "pol-short", "attach")
+	_ = slaSvc.AttachPolicy(ctx, alice, Incident, "inc-sla", liveTargetRev(slaSvc.store, alice, Incident, "inc-sla"), "pol-short", "attach")
+	_ = slaSvc.AttachPolicy(ctx, alice, Task, "tsk-sla", liveTargetRev(slaSvc.store, alice, Task, "tsk-sla"), "pol-short", "attach")
 	// Healthy SLA must reject CreateBreachFollowUp!
-	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", "bob", "too early"); !errors.Is(err, ErrCommandInvariant) {
+	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", liveTargetRev(slaSvc.store, alice, Incident, "inc-sla"), "bob", "too early"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("healthy SLA must reject CreateBreachFollowUp, got %v", err)
 	}
 	// Advance SLA clock past target -> breached -> CreateBreachFollowUp creates Task + Escalation!
 	slaSvc.now = func() time.Time { return now.Add(2 * time.Minute) }
-	fuInc, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", "bob", "sla breached")
+	fuInc, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", liveTargetRev(slaSvc.store, alice, Incident, "inc-sla"), "bob", "sla breached")
 	if err != nil || fuInc.SLAState != "breached" || fuInc.Task.SourceKind != "sla" || fuInc.Escalation.Type != EscalationHierarchical {
 		t.Fatalf("CreateBreachFollowUp Incident: %+v err=%v", fuInc, err)
 	}
-	fuTsk, err := slaSvc.CreateBreachFollowUp(ctx, alice, Task, "tsk-sla", "bob", "task sla breached")
+	fuTsk, err := slaSvc.CreateBreachFollowUp(ctx, alice, Task, "tsk-sla", liveTargetRev(slaSvc.store, alice, Task, "tsk-sla"), "bob", "task sla breached")
 	if err != nil || fuTsk.SLAState != "breached" {
 		t.Fatalf("CreateBreachFollowUp Task: %+v err=%v", fuTsk, err)
 	}
@@ -1938,7 +1938,7 @@ func TestCommandSelfAuditHardeningSLABreachFollowUpAndStaleTaskGuards(t *testing
 		t.Fatalf("Preview fresh task: %+v err=%v", prevFresh, err)
 	}
 	// Task becomes stale between Preview and Execute -> Execute fails closed on stale-source!
-	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-sla", staleFresh, "stale")
+	_ = incSvc.UpdateSourceFreshness(ctx, alice, Task, "tsk-sla", liveTargetRev(incSvc.store, alice, Task, "tsk-sla"), staleFresh, "stale")
 	bjStale, err := bulkSvc.ExecuteBulkAction(ctx, alice, prevFresh.PreviewID, "stale task exec", "")
 	if err != nil || bjStale.State != "conflicted" || bjStale.Results[0].Reason != "stale-source" {
 		t.Fatalf("stale Task must fail ExecuteBulkAction as conflicted, got %+v err=%v", bjStale, err)
@@ -1960,13 +1960,13 @@ func TestCommandSelfAuditHardeningSLABreachFollowUpAndStaleTaskGuards(t *testing
 	escOpen, _ := escSvc.CreateEscalation(ctx, alice, CreateEscalationRequest{TargetKind: Incident, TargetID: "inc-sla", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "esc"})
 	curIncSLA, _ := store.GetIncident("tenant-a", "prod", "inc-sla")
 	closedSLA, _ := incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{IncidentID: "inc-sla", ExpectedRevision: curIncSLA.Revision, TargetState: IncidentClosed, Rationale: "closed"})
-	if _, err := escSvc.AcceptEscalation(ctx, bob, escOpen.EscalationID, true, "closed incident"); !errors.Is(err, ErrCommandInvariant) {
+	if _, err := escSvc.AcceptEscalation(ctx, bob, escOpen.EscalationID, liveEscRev(escSvc.store, bob, escOpen.EscalationID), true, "closed incident"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("AcceptEscalation(takeOwnership) on closed Incident must fail, got %v", err)
 	}
 	// Rollback check on CreateBreachFollowUp.
 	_, _ = incSvc.TransitionIncident(ctx, alice, TransitionIncidentRequest{IncidentID: "inc-sla", ExpectedRevision: closedSLA.Revision, TargetState: IncidentReopened, Rationale: "reopen"})
 	store.path = t.TempDir()
-	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", "bob", "persist fail"); err == nil {
+	if _, err := slaSvc.CreateBreachFollowUp(ctx, alice, Incident, "inc-sla", liveTargetRev(slaSvc.store, alice, Incident, "inc-sla"), "bob", "persist fail"); err == nil {
 		t.Fatal("expected persist failure on CreateBreachFollowUp")
 	}
 }
@@ -2058,7 +2058,7 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("P1-1 staging incident same ID must succeed independently: %v", err)
 	}
-	if err := slaSvc.AttachPolicy(ctx, aliceProd, Incident, "same-inc", "sla-shared-id", "attach prod"); err != nil {
+	if err := slaSvc.AttachPolicy(ctx, aliceProd, Incident, "same-inc", liveTargetRev(slaSvc.store, aliceProd, Incident, "same-inc"), "sla-shared-id", "attach prod"); err != nil {
 		t.Fatalf("P1-1 attach prod SLA: %v", err)
 	}
 	prodSLA, err := owner.ReadAuthorizedSLA(ctx, "alice", "tenant-a", "prod", Incident, "same-inc")
@@ -2145,31 +2145,31 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	// AcknowledgeStaleness(createValidationTask=true) requires PermTaskManage!
 	coordOnly := makeCmdCaller("coord-only", "tenant-a", "prod", DeploymentInternal)
 	coordOnly.Permissions = []string{PermCommandCoordinate, PermIncidentRead, PermCommandRead}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, coordOnly, Incident, "same-inc", "no task perm", true); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, coordOnly, Incident, "same-inc", liveTargetRev(queueSvc.store, coordOnly, Incident, "same-inc"), "no task perm", true); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("P1-3 AcknowledgeStaleness(createValidationTask=true) without PermTaskManage must fail, got %v", err)
 	}
 	// P1-2 (NEW-02): Bare PermCommandCoordinate principal (coordOnly) MUST be denied PauseSLA and ResumeSLA
 	// and MUST receive nil *AuthorizedSLA (no protected SLA projection disclosure).
-	if paused, err := slaSvc.PauseSLA(ctx, coordOnly, Incident, "same-inc", "UTC", "coord-only try"); !errors.Is(err, ErrCommandUnauthorized) || paused != nil {
+	if paused, err := slaSvc.PauseSLA(ctx, coordOnly, Incident, "same-inc", liveTargetRev(slaSvc.store, coordOnly, Incident, "same-inc"), "UTC", "coord-only try"); !errors.Is(err, ErrCommandUnauthorized) || paused != nil {
 		t.Fatalf("P1-2 PauseSLA without PermSettingsTenantRead/Manage must fail with nil SLA, got %#v err=%v", paused, err)
 	}
-	if resumed, err := slaSvc.ResumeSLA(ctx, coordOnly, Incident, "same-inc", "coord-only try"); !errors.Is(err, ErrCommandUnauthorized) || resumed != nil {
+	if resumed, err := slaSvc.ResumeSLA(ctx, coordOnly, Incident, "same-inc", liveTargetRev(slaSvc.store, coordOnly, Incident, "same-inc"), "coord-only try"); !errors.Is(err, ErrCommandUnauthorized) || resumed != nil {
 		t.Fatalf("P1-2 ResumeSLA without PermSettingsTenantRead/Manage must fail with nil SLA, got %#v err=%v", resumed, err)
 	}
 	// Dual-namespace canonical alias perm.settings.tenant.{read,manage} works alongside PermCommandCoordinate.
 	aliasCaller := makeCmdCaller("alias-user", "tenant-a", "prod", DeploymentInternal)
 	aliasCaller.Permissions = []string{PermCommandCoordinate, PermIncidentRead, "perm.settings.tenant.read", "perm.settings.tenant.manage"}
-	if paused, err := slaSvc.PauseSLA(ctx, aliasCaller, Incident, "same-inc", "UTC", "alias pause"); err != nil || paused == nil || paused.State != "paused" {
+	if paused, err := slaSvc.PauseSLA(ctx, aliasCaller, Incident, "same-inc", liveTargetRev(slaSvc.store, aliasCaller, Incident, "same-inc"), "UTC", "alias pause"); err != nil || paused == nil || paused.State != "paused" {
 		t.Fatalf("P1-2 dual-namespace alias PauseSLA failed: %#v err=%v", paused, err)
 	}
-	if resumed, err := slaSvc.ResumeSLA(ctx, aliasCaller, Incident, "same-inc", "alias resume"); err != nil || resumed == nil {
+	if resumed, err := slaSvc.ResumeSLA(ctx, aliasCaller, Incident, "same-inc", liveTargetRev(slaSvc.store, aliasCaller, Incident, "same-inc"), "alias resume"); err != nil || resumed == nil {
 		t.Fatalf("P1-2 dual-namespace alias ResumeSLA failed: %#v err=%v", resumed, err)
 	}
 	// CreateBreachFollowUp requires PermSettingsTenantRead & PermTaskManage and never leaks SLA details in error!
-	if _, err := slaSvc.CreateBreachFollowUp(ctx, coordOnly, Incident, "same-inc", "bob", "missing sla/task perms"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := slaSvc.CreateBreachFollowUp(ctx, coordOnly, Incident, "same-inc", liveTargetRev(slaSvc.store, coordOnly, Incident, "same-inc"), "bob", "missing sla/task perms"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("P1-3 CreateBreachFollowUp without PermSettingsTenantRead/PermTaskManage must fail, got %v", err)
 	}
-	if _, err := slaSvc.CreateBreachFollowUp(ctx, aliceProd, Incident, "same-inc", "bob", "still healthy"); err == nil || !errors.Is(err, ErrCommandInvariant) ||
+	if _, err := slaSvc.CreateBreachFollowUp(ctx, aliceProd, Incident, "same-inc", liveTargetRev(slaSvc.store, aliceProd, Incident, "same-inc"), "bob", "still healthy"); err == nil || !errors.Is(err, ErrCommandInvariant) ||
 		strings.Contains(err.Error(), "cat-prod") || strings.Contains(err.Error(), "v-prod") {
 		t.Fatalf("P1-3 CreateBreachFollowUp error must not leak SLA metadata, got %v", err)
 	}
@@ -2244,18 +2244,18 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	if err != nil || escDraft.State != EscalationDrafted || len(escDraft.Notifications) != 0 {
 		t.Fatalf("P1-7 EscalationDrafted: %+v err=%v", escDraft, err)
 	}
-	if canc, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escDraft.EscalationID, EscalationCancelled, "withdrawn"); err != nil || canc.State != EscalationCancelled {
+	if canc, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escDraft.EscalationID, liveEscRev(escSvc.store, aliceProd, escDraft.EscalationID), EscalationCancelled, "withdrawn"); err != nil || canc.State != EscalationCancelled {
 		t.Fatalf("P1-7 EscalationCancelled: %+v err=%v", canc, err)
 	}
 	escExp, _ := escSvc.CreateEscalation(ctx, aliceProd, CreateEscalationRequest{
 		TargetKind: Incident, TargetID: "same-inc", Type: EscalationTechnical, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Minute), Rationale: "sla window",
 	})
 	// CMD-09: Premature expiration before DeadlineAt MUST be rejected!
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escExp.EscalationID, EscalationExpired, "too early"); !errors.Is(err, ErrCommandConflict) {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escExp.EscalationID, liveEscRev(escSvc.store, aliceProd, escExp.EscalationID), EscalationExpired, "too early"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("CMD-09 premature EscalationExpired must fail ErrCommandConflict, got %v", err)
 	}
 	escSvc.now = func() time.Time { return now.Add(2 * time.Minute) }
-	if expRec, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escExp.EscalationID, EscalationExpired, "timed out"); err != nil || expRec.State != EscalationExpired {
+	if expRec, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escExp.EscalationID, liveEscRev(escSvc.store, aliceProd, escExp.EscalationID), EscalationExpired, "timed out"); err != nil || expRec.State != EscalationExpired {
 		t.Fatalf("P1-7 EscalationExpired after deadline: %+v err=%v", expRec, err)
 	}
 	escSvc.now = func() time.Time { return time.Now().UTC() }
@@ -2325,7 +2325,7 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	}); !errors.Is(err, ErrCommandNotFound) {
 		t.Fatalf("P2-4 bogus ProposalID on Assign must fail ErrCommandNotFound, got %v", err)
 	}
-	if _, err := queueSvc.AcknowledgeStaleness(ctx, aliceProd, Incident, "inc-d1", "closed inc", false); !errors.Is(err, ErrCommandInvariant) {
+	if _, err := queueSvc.AcknowledgeStaleness(ctx, aliceProd, Incident, "inc-d1", liveTargetRev(queueSvc.store, aliceProd, Incident, "inc-d1"), "closed inc", false); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("P2-4 AcknowledgeStaleness on closed Incident must fail, got %v", err)
 	}
 	trTsk, err := tskSvc.TransitionTask(ctx, aliceProd, "same-tsk", reTsk.Revision, TaskInProgress, "", "resume work")
@@ -2369,8 +2369,8 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 		PolicyID: "sla-na-pause", Version: "v1", PolicySource: "cat", CalendarSource: "24x7", Timezone: "UTC",
 		DeploymentMode: DeploymentInternal, TargetSeconds: 3600, AtRiskThresholdSeconds: 600, ApproachingSeconds: 1800, PauseAllowed: true, Applicable: false,
 	})
-	_ = slaSvc.AttachPolicy(ctx, aliceProd, Incident, "inc-d2", "sla-na-pause", "attach na")
-	if _, err := slaSvc.PauseSLA(ctx, aliceProd, Incident, "inc-d2", "UTC", "pause na"); !errors.Is(err, ErrCommandInvariant) {
+	_ = slaSvc.AttachPolicy(ctx, aliceProd, Incident, "inc-d2", liveTargetRev(slaSvc.store, aliceProd, Incident, "inc-d2"), "sla-na-pause", "attach na")
+	if _, err := slaSvc.PauseSLA(ctx, aliceProd, Incident, "inc-d2", liveTargetRev(slaSvc.store, aliceProd, Incident, "inc-d2"), "UTC", "pause na"); !errors.Is(err, ErrCommandInvariant) {
 		t.Fatalf("Note 3 PauseSLA on !Applicable policy must fail, got %v", err)
 	}
 	items, _ := owner.List(ctx, "tenant-a", "prod")
@@ -2412,7 +2412,7 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	if _, err := tskSvc.TransitionTask(ctx, aliceProd, "tsk-term", 99, TaskReopened, "", "cas"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("reopen CAS mismatch must fail, got %v", err)
 	}
-	_ = incSvc.UpdateSourceFreshness(ctx, aliceProd, Incident, "inc-d2", SourceFreshness{
+	_ = incSvc.UpdateSourceFreshness(ctx, aliceProd, Incident, "inc-d2", liveTargetRev(incSvc.store, aliceProd, Incident, "inc-d2"), SourceFreshness{
 		Source: "cmd", SourceVersion: "v1", ObservedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano), Health: "available",
 		PolicyVersion: "v1", AgingAfterSeconds: 60, StaleAfterSeconds: 120,
 	}, "mark stale")
@@ -2437,14 +2437,14 @@ func TestCommandL2Round1All12FindingsRegressions(t *testing.T) {
 	}
 	// Escalation cancel & return negative actor/state checks.
 	escC, _ := escSvc.CreateEscalation(ctx, aliceProd, CreateEscalationRequest{TargetKind: Incident, TargetID: "same-inc", Type: EscalationFunctional, TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "c"})
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bobProd, escC.EscalationID, EscalationCancelled, "non-initiator"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, bobProd, escC.EscalationID, liveEscRev(escSvc.store, bobProd, escC.EscalationID), EscalationCancelled, "non-initiator"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("non-initiator cancel must fail, got %v", err)
 	}
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escC.EscalationID, EscalationReturnedForInfo, "non-recipient"); !errors.Is(err, ErrCommandUnauthorized) {
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escC.EscalationID, liveEscRev(escSvc.store, aliceProd, escC.EscalationID), EscalationReturnedForInfo, "non-recipient"); !errors.Is(err, ErrCommandUnauthorized) {
 		t.Fatalf("non-recipient return must fail, got %v", err)
 	}
-	_, _ = escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escC.EscalationID, EscalationCancelled, "cancelled")
-	if _, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escC.EscalationID, EscalationExpired, "already cancelled"); !errors.Is(err, ErrCommandConflict) {
+	_, _ = escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escC.EscalationID, liveEscRev(escSvc.store, aliceProd, escC.EscalationID), EscalationCancelled, "cancelled")
+	if _, err := escSvc.DeclineOrReturnEscalation(ctx, aliceProd, escC.EscalationID, liveEscRev(escSvc.store, aliceProd, escC.EscalationID), EscalationExpired, "already cancelled"); !errors.Is(err, ErrCommandConflict) {
 		t.Fatalf("expire cancelled escalation must conflict, got %v", err)
 	}
 
@@ -2681,7 +2681,7 @@ func TestCommandConcurrentRaceHardening(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		if _, err := tskSvc.AddDependency(ctx, alice, "tsk-race-a", "tsk-race-b", "a->b"); err == nil {
+		if _, err := tskSvc.AddDependency(ctx, alice, "tsk-race-a", liveTargetRev(tskSvc.store, alice, Task, "tsk-race-a"), "tsk-race-b", "a->b"); err == nil {
 			mu.Lock()
 			depOK++
 			mu.Unlock()
@@ -2689,7 +2689,7 @@ func TestCommandConcurrentRaceHardening(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		if _, err := tskSvc.AddDependency(ctx, alice, "tsk-race-b", "tsk-race-a", "b->a"); err == nil {
+		if _, err := tskSvc.AddDependency(ctx, alice, "tsk-race-b", liveTargetRev(tskSvc.store, alice, Task, "tsk-race-b"), "tsk-race-a", "b->a"); err == nil {
 			mu.Lock()
 			depOK++
 			mu.Unlock()
