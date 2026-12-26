@@ -511,6 +511,18 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 	if recNilURL.Code != http.StatusBadRequest {
 		t.Fatalf("nil URL expected 400, got %d", recNilURL.Code)
 	}
+	// R2-P2-2: Policy.SetRedactedFields suppresses RenderedSummary even when sepReadPol allows rendered access!
+	sepReadPol.GrantScope("alice", "tenant-a", "prod", true, true, true, true, true)
+	pol.SetRedactedFields("alice", "tenant-a", "prod", "edr", "host")
+	reqPolRedact := httptest.NewRequest(http.MethodGet, "/investigate/event-search?job_id=job-page-1", nil)
+	reqPolRedact.Header.Set("Authorization", "Bearer tok-alice-1234")
+	reqPolRedact.Header.Set("Accept", "application/json")
+	recPolRedact := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recPolRedact, reqPolRedact)
+	if recPolRedact.Code != http.StatusOK || strings.Contains(recPolRedact.Body.String(), `"rendered"`) {
+		t.Fatalf("R2-P2-2: Policy.SetRedactedFields must suppress RenderedSummary, got %d %s", recPolRedact.Code, recPolRedact.Body.String())
+	}
+	pol.SetRedactedFields("alice", "tenant-a", "prod", "edr")
 	reqBadQuery := httptest.NewRequest(http.MethodGet, "/investigate/event-search?q=%zz", nil)
 	recBadQuery := httptest.NewRecorder()
 	sepPageH.ServeHTTP(recBadQuery, reqBadQuery)

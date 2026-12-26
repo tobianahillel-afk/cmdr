@@ -148,6 +148,12 @@ func setTimelineSecurityHeaders(w http.ResponseWriter, contentType string) {
 	w.Header().Set("Content-Type", contentType)
 }
 
+func writeTimelineHTML(w http.ResponseWriter, status int, body string) {
+	setTimelineSecurityHeaders(w, "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body)) // #nosec G705 -- every dynamic interpolation is escaped with html.EscapeString under CSP default-src 'none'
+}
+
 func writeTimelineJSON(w http.ResponseWriter, status int, v any) {
 	setTimelineSecurityHeaders(w, "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -299,9 +305,7 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 				writeTimelineJSON(w, http.StatusForbidden, map[string]string{"error": "permission-denied"})
 				return
 			}
-			setTimelineSecurityHeaders(w, "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Timeline — Permission Denied</title></head><body><header role="region" aria-label="Context bar"><span data-context="product">Investigate</span> <span data-context="tenant">` + html.EscapeString(principal.TenantRef) + `</span> <span data-context="environment">` + html.EscapeString(principal.EnvironmentRef) + `</span></header><main><section data-ui-state="permission-denied" role="alert">Permission denied for Investigation Timeline.</section></main></body></html>`))
+			writeTimelineHTML(w, http.StatusForbidden, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Timeline — Permission Denied</title></head><body><header role="region" aria-label="Context bar"><span data-context="product">Investigate</span> <span data-context="tenant">`+html.EscapeString(principal.TenantRef)+`</span> <span data-context="environment">`+html.EscapeString(principal.EnvironmentRef)+`</span></header><main><section data-ui-state="permission-denied" role="alert">Permission denied for Investigation Timeline.</section></main></body></html>`)
 			return
 		}
 	} else {
@@ -352,9 +356,7 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		writeTimelineJSON(w, http.StatusOK, out)
 		return
 	}
-	setTimelineSecurityHeaders(w, "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(renderInteractiveTimelineHTML(principal, caseID, result, revByID, effState, canManage, csrfTok, retPath)))
+	writeTimelineHTML(w, http.StatusOK, renderInteractiveTimelineHTML(principal, caseID, result, revByID, effState, canManage, csrfTok, retPath))
 }
 
 func (h *timelineMutationsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request) (context.Context, PrincipalIdentity, string, bool) {
@@ -512,7 +514,11 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
 		return
 	}
-	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline.create", payload.CaseID); err != nil {
+	if !tlValidStrictID(payload.CaseID) {
+		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-input"})
+		return
+	}
+	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.create", payload.CaseID); err != nil {
 		writeTimelineServiceError(w, err)
 		return
 	}
@@ -587,12 +593,12 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
 		return
 	}
-	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline.correct", payload.PredecessorID); err != nil {
-		writeTimelineServiceError(w, err)
-		return
-	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.PredecessorID) {
 		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "expected-rev-required"})
+		return
+	}
+	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.correct", payload.PredecessorID); err != nil {
+		writeTimelineServiceError(w, err)
 		return
 	}
 	rec, err := h.cfg.Mutations.CorrectEntry(ctx, principal, CorrectTimelineEntryRequest{
@@ -645,12 +651,12 @@ func (h *timelineMutationsHTTPHandler) handleDisputeEntry(w http.ResponseWriter,
 	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
 		return
 	}
-	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline.dispute", payload.EntryID); err != nil {
-		writeTimelineServiceError(w, err)
-		return
-	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.EntryID) {
 		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "expected-rev-required"})
+		return
+	}
+	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.dispute", payload.EntryID); err != nil {
+		writeTimelineServiceError(w, err)
 		return
 	}
 	rec, err := h.cfg.Mutations.DisputeEntryWithRevision(ctx, principal, payload.EntryID, payload.ExpectedRevision, payload.Reason)

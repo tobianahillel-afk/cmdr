@@ -27,10 +27,13 @@ func (s *stubTimelinePrincipalResolver) Authenticate(r *http.Request) (Principal
 	return p, nil
 }
 
-type stubTimelineHTTPPolicy struct{ deny bool }
+type stubTimelineHTTPPolicy struct {
+	deny        bool
+	blockedActs map[string]bool
+}
 
-func (p *stubTimelineHTTPPolicy) CheckClass2Authority(ctx context.Context, _ TimelineClass2Request) (bool, string, error) {
-	if p.deny {
+func (p *stubTimelineHTTPPolicy) CheckClass2Authority(ctx context.Context, req TimelineClass2Request) (bool, string, error) {
+	if p.deny || (p.blockedActs != nil && p.blockedActs[req.Action]) {
 		return false, "denied", nil
 	}
 	return true, "allowed", nil
@@ -511,5 +514,20 @@ func TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity(t *test
 	h.ServeHTTP(recDupOrig, reqDupOrig)
 	if recDupOrig.Code != http.StatusForbidden {
 		t.Fatalf("P3-2: duplicate Origin expected 403, got %d", recDupOrig.Code)
+	}
+
+	// R2-P2-1: Action-specific Class-2 policy block on canonical "timeline-entry.dispute" returns 403 (NOT 404),
+	// and empty case_id on POST /entries returns 400 (validated before Class-2 policy)!
+	pol.blockedActs = map[string]bool{"timeline-entry.dispute": true}
+	if r := postJSON("/investigate/timeline/entries/dispute", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"entry_id": entryID, "expected_rev": 1, "reason": "blocked action",
+	}); r.Code != http.StatusForbidden {
+		t.Fatalf("R2-P2-1: canonical action block timeline-entry.dispute expected 403, got %d", r.Code)
+	}
+	pol.blockedActs = nil
+	if r := postJSON("/investigate/timeline/entries", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"case_id": "", "kind": "observed", "source_ref": "ev-1", "source_time": "2026-12-25T19:00:00Z", "timezone": "UTC", "provenance": "p", "rationale": "r",
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("R2-P2-1: empty case_id expected 400 before Class-2 check, got %d", r.Code)
 	}
 }

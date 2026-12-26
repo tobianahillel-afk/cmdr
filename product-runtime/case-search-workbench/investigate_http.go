@@ -295,6 +295,12 @@ func setInvSecurityHeaders(w http.ResponseWriter, contentType string) {
 	w.Header().Set("Content-Type", contentType)
 }
 
+func writeInvHTML(w http.ResponseWriter, status int, body string) {
+	setInvSecurityHeaders(w, "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body)) // #nosec G705 -- every dynamic interpolation is escaped with html.EscapeString under CSP default-src 'none'
+}
+
 func writeInvJSON(w http.ResponseWriter, status int, v any) {
 	setInvSecurityHeaders(w, "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -517,7 +523,7 @@ func (h *fullInvestigateWorkbenchHandler) recordProposalMeta(caller InvestigateC
 	h.proposalMu.Unlock()
 }
 
-func (h *fullInvestigateWorkbenchHandler) ensureMergeProposalNotRevoked(caller InvestigateCallerScope, proposalID string) (int, string) {
+func (h *fullInvestigateWorkbenchHandler) ensureMergeProposalNotRevoked(ctx context.Context, caller InvestigateCallerScope, proposalID string) (int, string) {
 	if proposalID == "" {
 		return 0, ""
 	}
@@ -526,17 +532,50 @@ func (h *fullInvestigateWorkbenchHandler) ensureMergeProposalNotRevoked(caller I
 	meta, ok := h.proposalMeta[key]
 	h.proposalMu.RUnlock()
 	if !ok && h.ws.Dir != "" {
-		if raw, err := os.ReadFile(filepath.Join(h.ws.Dir, "cases.json")); err == nil && len(raw) <= 8<<20 {
+		cleanPath := filepath.Clean(filepath.Join(h.ws.Dir, "cases.json"))
+		if !filepath.IsAbs(cleanPath) {
+			return http.StatusServiceUnavailable, "unavailable"
+		}
+		unlock, lErr := acquireWorkbenchFileLock(ctx, cleanPath)
+		if lErr != nil {
+			return http.StatusServiceUnavailable, "unavailable"
+		}
+		defer unlock()
+		info, sErr := os.Lstat(cleanPath)
+		if sErr != nil {
+			if !errors.Is(sErr, os.ErrNotExist) {
+				return http.StatusServiceUnavailable, "unavailable"
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return http.StatusServiceUnavailable, "unavailable"
+			}
+			f, oErr := os.Open(cleanPath) // #nosec G304 -- validated absolute workspace cases.json path checked via Lstat + SameFile
+			if oErr != nil {
+				return http.StatusServiceUnavailable, "unavailable"
+			}
+			fInfo, stErr := f.Stat()
+			if stErr != nil || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+				_ = f.Close()
+				return http.StatusServiceUnavailable, "unavailable"
+			}
+			const maxCasesSnapshotBytes = 8 << 20
+			raw, rErr := io.ReadAll(io.LimitReader(f, maxCasesSnapshotBytes+1))
+			_ = f.Close()
+			if rErr != nil || len(raw) > maxCasesSnapshotBytes {
+				return http.StatusServiceUnavailable, "unavailable"
+			}
 			var snap struct {
 				MergeProposals []casequeue.EntityMergeProposal `json:"merge_proposals"`
 			}
-			if json.Unmarshal(raw, &snap) == nil {
-				for _, p := range snap.MergeProposals {
-					if p.TenantRef == caller.TenantRef && p.EnvironmentRef == caller.EnvironmentRef && p.ProposalID == proposalID {
-						meta = mergeProposalMeta{caseID: p.CaseID, sourceEntityID: p.SourceEntityID, targetEntityID: p.TargetEntityID}
-						ok = true
-						break
-					}
+			if uErr := json.Unmarshal(raw, &snap); uErr != nil {
+				return http.StatusServiceUnavailable, "unavailable"
+			}
+			for _, p := range snap.MergeProposals {
+				if p.TenantRef == caller.TenantRef && p.EnvironmentRef == caller.EnvironmentRef && p.ProposalID == proposalID {
+					meta = mergeProposalMeta{caseID: p.CaseID, sourceEntityID: p.SourceEntityID, targetEntityID: p.TargetEntityID}
+					ok = true
+					break
 				}
 			}
 		}
@@ -1076,9 +1115,7 @@ func (h *fullInvestigateWorkbenchHandler) writeDenied(w http.ResponseWriter, wan
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
-	setInvSecurityHeaders(w, "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusForbidden)
-	_, _ = w.Write([]byte(renderInvestigatePermissionDeniedHTML(caller, surface)))
+	writeInvHTML(w, http.StatusForbidden, renderInvestigatePermissionDeniedHTML(caller, surface))
 }
 
 func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWriter, r *http.Request, routeKind, objectID string) {
@@ -1182,9 +1219,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusOK, map[string]any{"hunts": visible, "ui_state": eff, "csrf_token": csrfTok})
 			return
 		}
-		setInvSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderHuntsListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage), csrfTok, retPath)))
+		writeInvHTML(w, http.StatusOK, renderHuntsListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage), csrfTok, retPath))
 
 	case "/investigate/hunts/{id}":
 		hc := toHuntCaller(ctx, caller)
@@ -1198,15 +1233,13 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusOK, map[string]any{"hunt": rec, "projection": proj, "ui_state": uiState, "csrf_token": csrfTok})
 			return
 		}
-		setInvSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderHuntDetailHTML(
+		writeInvHTML(w, http.StatusOK, renderHuntDetailHTML(
 			caller, rec, uiState,
 			invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage),
 			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
 			invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate),
 			csrfTok, retPath,
-		)))
+		))
 
 	case "/investigate/saved-queries":
 		if !invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryRead) {
@@ -1232,9 +1265,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusOK, map[string]any{"assets": visible, "ui_state": eff, "csrf_token": csrfTok})
 			return
 		}
-		setInvSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderSavedQueriesListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage), csrfTok, retPath)))
+		writeInvHTML(w, http.StatusOK, renderSavedQueriesListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage), csrfTok, retPath))
 
 	case "/investigate/saved-queries/{id}":
 		qc := toSavedQueryCaller(ctx, caller)
@@ -1251,14 +1282,12 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusOK, map[string]any{"asset": rec, "versions": vers, "executions": runs, "ui_state": uiState, "csrf_token": csrfTok})
 			return
 		}
-		setInvSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderSavedQueryDetailHTML(
+		writeInvHTML(w, http.StatusOK, renderSavedQueryDetailHTML(
 			caller, rec, vers, runs, uiState,
 			invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage),
 			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
 			csrfTok, retPath,
-		)))
+		))
 
 	case "/investigate/cases":
 		if !invCallerHasLivePerm(ctx, caller, casequeue.PermCaseRead) {
@@ -1314,12 +1343,10 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			})
 			return
 		}
-		setInvSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCasesQueueHTML(
+		writeInvHTML(w, http.StatusOK, renderCasesQueueHTML(
 			caller, visible, views, selectedID, q.Get("scroll"), q.Get("return_token"),
 			eff, invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate), csrfTok, retPath,
-		)))
+		))
 
 	case "/investigate/cases/{id}":
 		if !invCallerHasLivePerm(ctx, caller, casequeue.PermCaseRead) {
@@ -1451,9 +1478,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			})
 			return
 		}
-		setInvSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCaseWorkspaceHTML(caller, caseWorkspaceRenderData{
+		writeInvHTML(w, http.StatusOK, renderCaseWorkspaceHTML(caller, caseWorkspaceRenderData{
 			Case: cRec, Tab: tab, Hypotheses: hyps, Comparison: comp,
 			Entities: entities, ObjectLinks: links, Artifacts: arts, Evidence: evs, Findings: fnds,
 			UIState: uiState,
@@ -1463,7 +1488,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			CanEv:     invCallerHasLivePerm(ctx, caller, casequeue.PermEvidenceManage),
 			CanFind:   invCallerHasLivePerm(ctx, caller, casequeue.PermFindingManage),
 			CSRFTok:   csrfTok, RetPath: retPath,
-		})))
+		}))
 	}
 }
 
@@ -2195,7 +2220,7 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityApproveMerge(w http.Respons
 		Rationale  string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
-		if st, msg := h.ensureMergeProposalNotRevoked(caller, in.ProposalID); st != 0 {
+		if st, msg := h.ensureMergeProposalNotRevoked(ctx, caller, in.ProposalID); st != 0 {
 			return nil, st, msg
 		}
 		prop, err := h.ws.ObjectLinks.ApproveMergeBySharedOwner(ctx, toCaseCaller(ctx, caller), in.ProposalID, in.Rationale)

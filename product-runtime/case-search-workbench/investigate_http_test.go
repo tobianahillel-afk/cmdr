@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -908,7 +909,7 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 				t.Fatalf("P1-4: approve-merge on revoked Case (disk fallback) expected 404, got %d %s", recMP.Code, recMP.Body.String())
 			}
 		}
-		// Direct helper check for isEventLinkAllowed & invRequestCredentialDigest cookie path
+		// Direct helper check for isEventLinkAllowed, invRequestCredentialDigest cookie path, & R2-P0-1 fail-closed corrupt cases.json!
 		directWB := &fullInvestigateWorkbenchHandler{ws: ws, auth: invSessions, csrfSecret: csrfSecret, proposalMeta: make(map[string]mergeProposalMeta)}
 		if !directWB.isEventLinkAllowed(ctx, aliceScope, casequeue.CaseEventLink{SourceRef: "edr", EventRef: "ev-http-1"}) {
 			t.Fatal("expected authorized event link allowed")
@@ -924,6 +925,18 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 		cookieReq.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-cookie-1"})
 		if invRequestCredentialDigest(cookieReq) == "" {
 			t.Fatal("cookie credential digest expected non-empty")
+		}
+		corruptDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(corruptDir, "cases.json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatalf("write corrupt cases.json: %v", err)
+		}
+		corruptWB := &fullInvestigateWorkbenchHandler{ws: &InvestigateWorkspace{Dir: corruptDir}, proposalMeta: make(map[string]mergeProposalMeta)}
+		if st, _ := corruptWB.ensureMergeProposalNotRevoked(ctx, aliceScope, "mp-any"); st != http.StatusServiceUnavailable {
+			t.Fatalf("R2-P0-1: corrupt cases.json must fail closed with 503, got %d", st)
+		}
+		relWB := &fullInvestigateWorkbenchHandler{ws: &InvestigateWorkspace{Dir: "relative-dir"}, proposalMeta: make(map[string]mergeProposalMeta)}
+		if st, _ := relWB.ensureMergeProposalNotRevoked(ctx, aliceScope, "mp-any"); st != http.StatusServiceUnavailable {
+			t.Fatalf("R2-P0-1: non-absolute dir must fail closed with 503, got %d", st)
 		}
 	}
 

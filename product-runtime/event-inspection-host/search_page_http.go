@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
 	eventsearch "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
 )
 
@@ -163,6 +162,11 @@ func setStrictHTMLHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 }
 
+func writeSearchHTML(w http.ResponseWriter, status int, body string) {
+	setStrictHTMLHeaders(w)
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body)) // #nosec G705 -- every dynamic interpolation is escaped with html.EscapeString under CSP default-src 'none'
+}
 func validSearchPageUIState(v string) bool {
 	switch v {
 	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
@@ -311,9 +315,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			unavailable(w, http.StatusForbidden)
 			return
 		}
-		setStrictHTMLHeaders(w)
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(renderSearchPermissionDeniedHTML(session)))
+		writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
 		return
 	}
 	if (isJobsList || isJobDetail) && !canJobRead {
@@ -322,9 +324,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			unavailable(w, http.StatusForbidden)
 			return
 		}
-		setStrictHTMLHeaders(w)
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(renderSearchPermissionDeniedHTML(session)))
+		writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
 		return
 	}
 
@@ -365,9 +365,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		setStrictHTMLHeaders(w)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderJobsListHTML(session, visible, effState, retPath)))
+		writeSearchHTML(w, http.StatusOK, renderJobsListHTML(session, visible, effState, retPath))
 		return
 	}
 
@@ -405,9 +403,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					})
 					return
 				}
-				setStrictHTMLHeaders(w)
-				w.WriteHeader(http.StatusGone)
-				_, _ = w.Write([]byte(renderJobExpiredHTML(session, job.ID, retPath)))
+				writeSearchHTML(w, http.StatusGone, renderJobExpiredHTML(session, job.ID, retPath))
 				return
 			}
 		} else {
@@ -486,9 +482,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setStrictHTMLHeaders(w)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(renderEventSearchPageHTML(session, query, canExec, activeJob, resultPage, effState, jobExpired, csrfTok, retPath)))
+	writeSearchHTML(w, http.StatusOK, renderEventSearchPageHTML(session, query, canExec, activeJob, resultPage, effState, jobExpired, csrfTok, retPath))
 }
 
 func uniqueJobSources(job eventsearch.SearchJob) []string {
@@ -548,18 +542,19 @@ func (h *searchPageHandler) allJobRenderedAllowed(ctx context.Context, session S
 		return false
 	}
 	for _, src := range sources {
-		polDec, pErr := h.cfg.Policy.EvaluateTelemetryAccess(ctx, session, src, "job-rendered-check")
-		if pErr != nil || !polDec.Allowed || polDec.RenderDecision != inspection.AccessAllow {
-			return false
-		}
-		readDec, rErr := h.cfg.ReadPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+		req := eventsearch.TelemetryReadRequest{
 			ActorRef:       session.Principal,
 			TenantRef:      session.Tenant,
 			EnvironmentRef: session.Environment,
 			JobID:          job.ID,
 			RunID:          job.RunID,
 			Source:         src,
-		})
+		}
+		polDec, pErr := h.cfg.Policy.EvaluateTelemetryRead(ctx, req)
+		if pErr != nil || !polDec.Allowed || !polDec.RenderedAllowed {
+			return false
+		}
+		readDec, rErr := h.cfg.ReadPolicy.EvaluateTelemetryRead(ctx, req)
 		if rErr != nil || !readDec.Allowed || !readDec.RenderedAllowed {
 			return false
 		}

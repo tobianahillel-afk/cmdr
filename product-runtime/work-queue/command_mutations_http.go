@@ -154,6 +154,12 @@ func setCmdSecurityHeaders(w http.ResponseWriter, contentType string) {
 	w.Header().Set("Content-Type", contentType)
 }
 
+func writeCmdHTML(w http.ResponseWriter, status int, body string) {
+	setCmdSecurityHeaders(w, "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body)) // #nosec G705 -- every dynamic interpolation is escaped with html.EscapeString under CSP default-src 'none'
+}
+
 func writeCmdJSON(w http.ResponseWriter, status int, v any) {
 	setCmdSecurityHeaders(w, "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -633,9 +639,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incidents": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		setCmdSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCommandIncidentsListHTML(caller, visible, effState, hasPerm(PermIncidentManage), csrfTok, retPath)))
+		writeCmdHTML(w, http.StatusOK, renderCommandIncidentsListHTML(caller, visible, effState, hasPerm(PermIncidentManage), csrfTok, retPath))
 
 	case "/command/incidents/{id}":
 		if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Incident, objectID); err != nil || !ok {
@@ -658,9 +662,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incident": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		setCmdSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCommandIncidentDetailInteractiveHTML(caller, masked, effState, hasPerm(PermIncidentManage), hasPerm(PermCommandCoordinate), csrfTok, retPath)))
+		writeCmdHTML(w, http.StatusOK, renderCommandIncidentDetailInteractiveHTML(caller, masked, effState, hasPerm(PermIncidentManage), hasPerm(PermCommandCoordinate), csrfTok, retPath))
 
 	case "/command/tasks":
 		if !hasPerm(PermCommandRead) {
@@ -692,9 +694,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"tasks": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		setCmdSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCommandTasksListHTML(caller, visible, effState, hasPerm(PermTaskManage), csrfTok, retPath)))
+		writeCmdHTML(w, http.StatusOK, renderCommandTasksListHTML(caller, visible, effState, hasPerm(PermTaskManage), csrfTok, retPath))
 
 	case "/command/tasks/{id}":
 		if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Task, objectID); err != nil || !ok {
@@ -717,9 +717,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"task": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		setCmdSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCommandTaskDetailInteractiveHTML(caller, masked, effState, hasPerm(PermTaskManage), hasPerm(PermCommandCoordinate), csrfTok, retPath)))
+		writeCmdHTML(w, http.StatusOK, renderCommandTaskDetailInteractiveHTML(caller, masked, effState, hasPerm(PermTaskManage), hasPerm(PermCommandCoordinate), csrfTok, retPath))
 
 	case "/command/bulk":
 		if !hasPerm(PermCommandRead) {
@@ -754,9 +752,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"bulk_jobs": jobs, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		setCmdSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCommandBulkHTML(caller, jobs, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath)))
+		writeCmdHTML(w, http.StatusOK, renderCommandBulkHTML(caller, jobs, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath))
 
 	case "/command/escalations":
 		if !hasPerm(PermCommandRead) {
@@ -788,9 +784,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"escalations": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		setCmdSecurityHeaders(w, "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(renderCommandEscalationsHTML(caller, visible, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath)))
+		writeCmdHTML(w, http.StatusOK, renderCommandEscalationsHTML(caller, visible, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath))
 	}
 }
 
@@ -818,9 +812,7 @@ func (h *commandMutationsHTTPHandler) writePermissionDenied(w http.ResponseWrite
 		writeCmdJSON(w, http.StatusForbidden, map[string]string{"error": "permission-denied"})
 		return
 	}
-	setCmdSecurityHeaders(w, "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusForbidden)
-	_, _ = w.Write([]byte(renderCommandPermissionDeniedHTML(caller, surface)))
+	writeCmdHTML(w, http.StatusForbidden, renderCommandPermissionDeniedHTML(caller, surface))
 }
 
 // -------------------------------------------------------------------------
