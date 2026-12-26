@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for Increment 3 (E12-PROD-003A-HTTPINV) candidate tree anchored to main 0363c42265d5fa56b3fe76717cde7ed9d3bdfa42",
+  "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
   "source_commit": "0363c42265d5fa56b3fe76717cde7ed9d3bdfa42",
-  "watched_tree_digest": "sha256:1fc46ed6801c6d4759f29fb51196c1da35e282cea8f950d3880ba5697394a5a1",
-  "global_coverage_percent": 91.07293591586247,
+  "watched_tree_digest": "sha256:3888a5a65918081ae1d43ea70994313ee8a97e833e93bc16538aed4003aef820",
+  "global_coverage_percent": 91.03953147877013,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
