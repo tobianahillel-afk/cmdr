@@ -59,7 +59,7 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 		JobID: "job-page-1", RunID: "run-page-1", TenantRef: "tenant-a", EnvironmentRef: "prod",
 		QueryRef: "q-1", ActorRef: "alice", QueryText: `host = "srv-1"`,
 		RequestedSources: []string{"edr"}, CompletedSources: []string{"edr"},
-		ResultRefs: []eventsearch.ResultReference{{Source: "edr", Ref: "ev-page-1"}},
+		ResultRefs:   []eventsearch.ResultReference{{Source: "edr", Ref: "ev-page-1"}},
 		QueryVersion: "v1", CorrelationID: "corr-page-1",
 		TimeStart: now.Add(-time.Hour), TimeEnd: now, ExecutedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	})

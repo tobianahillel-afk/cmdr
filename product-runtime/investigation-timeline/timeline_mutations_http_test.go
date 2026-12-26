@@ -348,7 +348,9 @@ func TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity(t *test
 	if recC2.Code != http.StatusCreated {
 		t.Fatalf("form create #2 expected 201, got %d %s", recC2.Code, recC2.Body.String())
 	}
-	var c2Out struct{ Entry StoredTimelineEntry `json:"entry"` }
+	var c2Out struct {
+		Entry StoredTimelineEntry `json:"entry"`
+	}
 	_ = json.Unmarshal(recC2.Body.Bytes(), &c2Out)
 	fD2 := url.Values{"_csrf": {aliceCSRF}, "entry_id": {c2Out.Entry.Entry.ID}, "expected_rev": {"1"}, "reason": {"form dispute"}}
 	reqD2 := httptest.NewRequest(http.MethodPost, "/investigate/timeline/entries/dispute", strings.NewReader(fD2.Encode()))

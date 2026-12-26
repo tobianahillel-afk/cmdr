@@ -306,7 +306,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rHS.Code != http.StatusCreated {
 		t.Fatalf("hunt launch-search expected 201, got %d %s", rHS.Code, rHS.Body.String())
 	}
-	var hsOut struct{ Job search.SearchJob `json:"job"` }
+	var hsOut struct {
+		Job search.SearchJob `json:"job"`
+	}
 	_ = json.Unmarshal(rHS.Body.Bytes(), &hsOut)
 	rProm := postJSON("/investigate/hunts/promote-case", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"hunt_id": "hnt-h1", "selected_ref_ids": []string{hsOut.Job.ID}, "summary": "Promote to case",
@@ -314,7 +316,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rProm.Code != http.StatusCreated {
 		t.Fatalf("hunt promote-case expected 201, got %d %s", rProm.Code, rProm.Body.String())
 	}
-	var promOut struct{ Promotion *hunt.CasePromotionPackage `json:"promotion"` }
+	var promOut struct {
+		Promotion *hunt.CasePromotionPackage `json:"promotion"`
+	}
 	_ = json.Unmarshal(rProm.Body.Bytes(), &promOut)
 	// Accept hunt promotion BEFORE concluding/archiving the hunt!
 	rCaseProm := postJSON("/investigate/cases/accept-hunt", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
@@ -361,7 +365,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if recFC.Code != http.StatusCreated {
 		t.Fatalf("form case create expected 201, got %d %s", recFC.Code, recFC.Body.String())
 	}
-	var cOut struct{ Case casequeue.CaseRecord `json:"case"` }
+	var cOut struct {
+		Case casequeue.CaseRecord `json:"case"`
+	}
 	_ = json.Unmarshal(recFC.Body.Bytes(), &cOut)
 	caseID := cOut.Case.CaseID
 
@@ -415,7 +421,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rArt.Code != http.StatusCreated {
 		t.Fatalf("artifact register expected 201, got %d %s", rArt.Code, rArt.Body.String())
 	}
-	var artOut struct{ Artifact casequeue.ArtifactRecord `json:"artifact"` }
+	var artOut struct {
+		Artifact casequeue.ArtifactRecord `json:"artifact"`
+	}
 	_ = json.Unmarshal(rArt.Body.Bytes(), &artOut)
 	if r := postJSON("/investigate/cases/artifacts/accept-proposal", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"draft": nil, "artifact_type": "log", "acquisition_method": "pull",
@@ -433,7 +441,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rDer.Code != http.StatusCreated {
 		t.Fatalf("artifact derivative expected 201, got %d %s", rDer.Code, rDer.Body.String())
 	}
-	var derOut struct{ Artifact casequeue.ArtifactRecord `json:"artifact"` }
+	var derOut struct {
+		Artifact casequeue.ArtifactRecord `json:"artifact"`
+	}
 	_ = json.Unmarshal(rDer.Body.Bytes(), &derOut)
 	if r := postJSON("/investigate/cases/artifacts/mark-candidate", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"artifact_id": artOut.Artifact.ArtifactID, "rationale": "candidate",
@@ -459,7 +469,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rEv.Code != http.StatusCreated {
 		t.Fatalf("evidence create expected 201, got %d %s", rEv.Code, rEv.Body.String())
 	}
-	var evOut struct{ Evidence casequeue.EvidenceRecord `json:"evidence"` }
+	var evOut struct {
+		Evidence casequeue.EvidenceRecord `json:"evidence"`
+	}
 	_ = json.Unmarshal(rEv.Body.Bytes(), &evOut)
 	evID := evOut.Evidence.EvidenceID
 	if r := postJSON("/investigate/cases/evidence/accept-candidate", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
@@ -469,10 +481,10 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	}
 	if r := postJSON("/investigate/cases/evidence/qualify", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"evidence_id": evID, "target_qualification": "qualified",
-		"integrity": map[string]string{"rating": "intact", "rationale": "hash matched"},
-		"relevance": map[string]string{"rating": "high", "rationale": "direct match"},
+		"integrity":   map[string]string{"rating": "intact", "rationale": "hash matched"},
+		"relevance":   map[string]string{"rating": "high", "rationale": "direct match"},
 		"reliability": map[string]string{"rating": "high", "rationale": "sensor verified"},
-		"confidence": map[string]string{"rating": "high", "rationale": "corroborated"},
+		"confidence":  map[string]string{"rating": "high", "rationale": "corroborated"},
 	}); r.Code != http.StatusOK {
 		t.Fatalf("evidence qualify expected 200, got %d %s", r.Code, r.Body.String())
 	}
@@ -503,22 +515,26 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rSupEv.Code != http.StatusCreated {
 		t.Fatalf("evidence supersede expected 201, got %d %s", rSupEv.Code, rSupEv.Body.String())
 	}
-	var supEvOut struct{ Supersession casequeue.SupersedeEvidenceResult `json:"supersession"` }
+	var supEvOut struct {
+		Supersession casequeue.SupersedeEvidenceResult `json:"supersession"`
+	}
 	_ = json.Unmarshal(rSupEv.Body.Bytes(), &supEvOut)
 	ev2ID := supEvOut.Supersession.Successor.EvidenceID
 	// Qualify ev2ID for Findings, and also create a 3rd evidence to withdraw!
 	_ = postJSON("/investigate/cases/evidence/qualify", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"evidence_id": ev2ID, "target_qualification": "qualified",
-		"integrity": map[string]string{"rating": "intact", "rationale": "ok"},
-		"relevance": map[string]string{"rating": "high", "rationale": "ok"},
+		"integrity":   map[string]string{"rating": "intact", "rationale": "ok"},
+		"relevance":   map[string]string{"rating": "high", "rationale": "ok"},
 		"reliability": map[string]string{"rating": "high", "rationale": "ok"},
-		"confidence": map[string]string{"rating": "high", "rationale": "ok"},
+		"confidence":  map[string]string{"rating": "high", "rationale": "ok"},
 	})
 	rEv3 := postJSON("/investigate/cases/evidence/create", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"case_id": caseID, "source_kind": "artifact", "source_id": artOut.Artifact.ArtifactID,
 		"origin": "temp", "acquisition_method": "capture", "qualification_note": "temp note", "content_digest": "sha256:tmp",
 	})
-	var ev3Out struct{ Evidence casequeue.EvidenceRecord `json:"evidence"` }
+	var ev3Out struct {
+		Evidence casequeue.EvidenceRecord `json:"evidence"`
+	}
 	_ = json.Unmarshal(rEv3.Body.Bytes(), &ev3Out)
 	if r := postJSON("/investigate/cases/evidence/withdraw", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"evidence_id": ev3Out.Evidence.EvidenceID, "reason": "duplicate",
@@ -533,7 +549,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	rH2 := postJSON("/investigate/cases/hypotheses/propose", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"case_id": caseID, "statement": "Scheduled admin job", "confirmation_criteria": "cron log", "refutation_criteria": "unscheduled",
 	})
-	var h1Out, h2Out struct{ Hypothesis casequeue.HypothesisRecord `json:"hypothesis"` }
+	var h1Out, h2Out struct {
+		Hypothesis casequeue.HypothesisRecord `json:"hypothesis"`
+	}
 	_ = json.Unmarshal(rH1.Body.Bytes(), &h1Out)
 	_ = json.Unmarshal(rH2.Body.Bytes(), &h2Out)
 	if r := postJSON("/investigate/cases/hypotheses/link-evidence", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
@@ -560,7 +578,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	rE2 := postJSON("/investigate/cases/entities/register", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"case_id": caseID, "entity_type": "ip", "value": "198.51.100.7", "state": "candidate",
 	})
-	var e1Out, e2Out struct{ Entity casequeue.EntityRefRecord `json:"entity"` }
+	var e1Out, e2Out struct {
+		Entity casequeue.EntityRefRecord `json:"entity"`
+	}
 	_ = json.Unmarshal(rE1.Body.Bytes(), &e1Out)
 	_ = json.Unmarshal(rE2.Body.Bytes(), &e2Out)
 	if r := postJSON("/investigate/cases/entities/annotate", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
@@ -593,7 +613,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rMrg.Code != http.StatusCreated {
 		t.Fatalf("entity propose-merge expected 201, got %d %s", rMrg.Code, rMrg.Body.String())
 	}
-	var mrgOut struct{ Proposal casequeue.EntityMergeProposal `json:"proposal"` }
+	var mrgOut struct {
+		Proposal casequeue.EntityMergeProposal `json:"proposal"`
+	}
 	_ = json.Unmarshal(rMrg.Body.Bytes(), &mrgOut)
 	if r := postJSON("/investigate/cases/entities/approve-merge", "tok-bob", bobCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"proposal_id": mrgOut.Proposal.ProposalID, "rationale": "shared owner approved",
@@ -609,7 +631,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rFnd.Code != http.StatusCreated {
 		t.Fatalf("finding author expected 201, got %d %s", rFnd.Code, rFnd.Body.String())
 	}
-	var fndOut struct{ Finding casequeue.FindingRecord `json:"finding"` }
+	var fndOut struct {
+		Finding casequeue.FindingRecord `json:"finding"`
+	}
 	_ = json.Unmarshal(rFnd.Body.Bytes(), &fndOut)
 	fndID := fndOut.Finding.FindingID
 	if r := postJSON("/investigate/cases/findings/submit-review", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
@@ -639,7 +663,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rFnd2.Code != http.StatusCreated {
 		t.Fatalf("finding supersede expected 201, got %d %s", rFnd2.Code, rFnd2.Body.String())
 	}
-	var fnd2Out struct{ Finding casequeue.FindingRecord `json:"finding"` }
+	var fnd2Out struct {
+		Finding casequeue.FindingRecord `json:"finding"`
+	}
 	_ = json.Unmarshal(rFnd2.Body.Bytes(), &fnd2Out)
 	if r := postJSON("/investigate/cases/findings/withdraw", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"finding_id": fnd2Out.Finding.FindingID, "expected_rev": fnd2Out.Finding.Revision, "rationale": "withdrawn",
@@ -865,7 +891,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 		cLinkCase := postJSON("/investigate/cases/create", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 			"title": "Link Masking Case", "objective": "o", "scope": "s", "rationale": "r",
 		})
-		var clOut struct{ Case casequeue.CaseRecord `json:"case"` }
+		var clOut struct {
+			Case casequeue.CaseRecord `json:"case"`
+		}
 		_ = json.Unmarshal(cLinkCase.Body.Bytes(), &clOut)
 		// Link an event via inspection draft
 		inspDraft := ws.InspectionHandoffStore
@@ -886,13 +914,17 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 			rM2 := postJSON("/investigate/cases/entities/register", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 				"case_id": clOut.Case.CaseID, "entity_type": "host", "value": "srv-m2", "state": "resolved",
 			})
-			var m1, m2 struct{ Entity casequeue.EntityRefRecord `json:"entity"` }
+			var m1, m2 struct {
+				Entity casequeue.EntityRefRecord `json:"entity"`
+			}
 			_ = json.Unmarshal(rM1.Body.Bytes(), &m1)
 			_ = json.Unmarshal(rM2.Body.Bytes(), &m2)
 			rMP := postJSON("/investigate/cases/entities/propose-merge", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 				"source_id": m1.Entity.EntityID, "target_id": m2.Entity.EntityID, "rationale": "dup host",
 			})
-			var mpOut struct{ Proposal casequeue.EntityMergeProposal `json:"proposal"` }
+			var mpOut struct {
+				Proposal casequeue.EntityMergeProposal `json:"proposal"`
+			}
 			_ = json.Unmarshal(rMP.Body.Bytes(), &mpOut)
 			ws.CaseAuthority.RevokeCaseForScope("tenant-a", "prod", clOut.Case.CaseID)
 			rawMP, _ := json.Marshal(map[string]any{"proposal_id": mpOut.Proposal.ProposalID, "rationale": "approve on revoked"})
@@ -947,7 +979,9 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if rEntReg.Code != http.StatusCreated || strings.Contains(rEntReg.Body.String(), "victim.secret@corp.example") {
 		t.Fatalf("P1-5: POST /entities/register must mask sensitive email, got %d %s", rEntReg.Code, rEntReg.Body.String())
 	}
-	var entRegOut struct{ Entity casequeue.EntityRefRecord `json:"entity"` }
+	var entRegOut struct {
+		Entity casequeue.EntityRefRecord `json:"entity"`
+	}
 	_ = json.Unmarshal(rEntReg.Body.Bytes(), &entRegOut)
 	rEntAnn := postJSON("/investigate/cases/entities/annotate", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"entity_id": entRegOut.Entity.EntityID, "expected_rev": entRegOut.Entity.Revision,
@@ -976,7 +1010,11 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 				"_csrf="+url.QueryEscape(aliceCSRF)+"&hunt_id=hnt-h2&expected_rev="+strconv.FormatUint(h2Act.Revision, 10)+"&query_ref=q-form-1&query_version=v1&query_text=source.ip%3D%22198.51.100.7%22&sources=edr&rationale=form+search", ""); rF.Code != http.StatusCreated {
 				t.Fatalf("P2-2: rendered hunt-search form submission expected 201, got %d %s", rF.Code, rF.Body.String())
 			}
-			var srOut struct{ Job struct{ ID string `json:"id"` } `json:"job"` }
+			var srOut struct {
+				Job struct {
+					ID string `json:"id"`
+				} `json:"job"`
+			}
 			_ = json.Unmarshal([]byte(`{}`), &srOut)
 		}
 	}

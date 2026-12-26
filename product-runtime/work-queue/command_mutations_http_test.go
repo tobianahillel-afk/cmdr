@@ -247,7 +247,9 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	if rProp.Code != http.StatusCreated {
 		t.Fatalf("assignment propose expected 201, got %d %s", rProp.Code, rProp.Body.String())
 	}
-	var propOut struct{ Proposal AssignmentProposal `json:"proposal"` }
+	var propOut struct {
+		Proposal AssignmentProposal `json:"proposal"`
+	}
 	_ = json.Unmarshal(rProp.Body.Bytes(), &propOut)
 	if r := postJSON("/command/assignment/decline", "tok-bob", bobCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"kind": "Incident", "target_id": "inc-h1", "expected_rev": incRev(), "proposal_id": propOut.Proposal.ProposalID, "rationale": "busy",
@@ -257,7 +259,9 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	rProp2 := postJSON("/command/assignment/propose", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"kind": "Incident", "target_id": "inc-h1", "expected_rev": incRev(), "proposed_owner": "alice", "rationale": "propose alice",
 	})
-	var prop2Out struct{ Proposal AssignmentProposal `json:"proposal"` }
+	var prop2Out struct {
+		Proposal AssignmentProposal `json:"proposal"`
+	}
 	_ = json.Unmarshal(rProp2.Body.Bytes(), &prop2Out)
 	if r := postJSON("/command/assignment/accept", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"kind": "Incident", "target_id": "inc-h1", "expected_rev": incRev(), "proposal_id": prop2Out.Proposal.ProposalID, "rationale": "accept",
@@ -407,7 +411,9 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	if rPrev.Code != http.StatusOK {
 		t.Fatalf("bulk preview expected 200, got %d %s", rPrev.Code, rPrev.Body.String())
 	}
-	var prevOut struct{ Preview BulkPreview `json:"preview"` }
+	var prevOut struct {
+		Preview BulkPreview `json:"preview"`
+	}
 	_ = json.Unmarshal(rPrev.Body.Bytes(), &prevOut)
 	if r := postJSON("/command/bulk/execute", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"preview_id": prevOut.Preview.PreviewID, "rationale": "tag via http",
@@ -451,7 +457,9 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	if rEsc.Code != http.StatusCreated {
 		t.Fatalf("escalation create expected 201, got %d %s", rEsc.Code, rEsc.Body.String())
 	}
-	var escOut struct{ Escalation EscalationRecord `json:"escalation"` }
+	var escOut struct {
+		Escalation EscalationRecord `json:"escalation"`
+	}
 	_ = json.Unmarshal(rEsc.Body.Bytes(), &escOut)
 	if r := postJSON("/command/escalations/send", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"escalation_id": escOut.Escalation.EscalationID, "expected_rev": 1, "note": "send now",

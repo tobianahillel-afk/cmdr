@@ -1481,7 +1481,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		writeInvHTML(w, http.StatusOK, renderCaseWorkspaceHTML(caller, caseWorkspaceRenderData{
 			Case: cRec, Tab: tab, Hypotheses: hyps, Comparison: comp,
 			Entities: entities, ObjectLinks: links, Artifacts: arts, Evidence: evs, Findings: fnds,
-			UIState: uiState,
+			UIState:   uiState,
 			CanManage: invCallerHasLivePerm(ctx, caller, casequeue.PermCaseManage),
 			CanHyp:    invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisManage),
 			CanArt:    invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactManage),
@@ -2071,11 +2071,11 @@ func (h *fullInvestigateWorkbenchHandler) routeHypTransition(w http.ResponseWrit
 
 func (h *fullInvestigateWorkbenchHandler) routeHypSupersede(w http.ResponseWriter, r *http.Request) {
 	type reqT struct {
-		OlderID    string `json:"older_id"`
-		Statement  string `json:"statement"`
-		Confirm    string `json:"confirmation_criteria"`
-		Refute     string `json:"refutation_criteria"`
-		Rationale  string `json:"rationale"`
+		OlderID   string `json:"older_id"`
+		Statement string `json:"statement"`
+		Confirm   string `json:"confirmation_criteria"`
+		Refute    string `json:"refutation_criteria"`
+		Rationale string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
 		if st, msg := h.ensureHypothesisNotRevoked(caller, in.OlderID); st != 0 {
@@ -2417,13 +2417,13 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceAcceptCandidate(w http.Re
 
 func (h *fullInvestigateWorkbenchHandler) routeEvidenceQualify(w http.ResponseWriter, r *http.Request) {
 	type reqT struct {
-		EvidenceID          string                       `json:"evidence_id"`
-		TargetQualification casequeue.QualificationState `json:"target_qualification"`
+		EvidenceID          string                        `json:"evidence_id"`
+		TargetQualification casequeue.QualificationState  `json:"target_qualification"`
 		Integrity           casequeue.DimensionAssessment `json:"integrity"`
 		Relevance           casequeue.DimensionAssessment `json:"relevance"`
 		Reliability         casequeue.DimensionAssessment `json:"reliability"`
 		Confidence          casequeue.DimensionAssessment `json:"confidence"`
-		CollectionRationale string                       `json:"collection_rationale,omitempty"`
+		CollectionRationale string                        `json:"collection_rationale,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
 		if st, msg := h.ensureEvidenceNotRevoked(caller, in.EvidenceID); st != 0 {

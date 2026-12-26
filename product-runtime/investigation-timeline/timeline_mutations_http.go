@@ -20,11 +20,11 @@ import (
 )
 
 const (
-	timelineInteractiveRoute   = "/investigate/timeline"
-	timelineCreateEntryRoute   = "/investigate/timeline/entries"
-	timelineCorrectEntryRoute  = "/investigate/timeline/entries/correct"
-	timelineDisputeEntryRoute  = "/investigate/timeline/entries/dispute"
-	maxTimelineMutationBytes   = 64 << 10
+	timelineInteractiveRoute  = "/investigate/timeline"
+	timelineCreateEntryRoute  = "/investigate/timeline/entries"
+	timelineCorrectEntryRoute = "/investigate/timeline/entries/correct"
+	timelineDisputeEntryRoute = "/investigate/timeline/entries/dispute"
+	maxTimelineMutationBytes  = 64 << 10
 )
 
 // TimelinePrincipalSessionResolver authenticates a request strictly server-side and returns
