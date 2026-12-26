@@ -596,9 +596,10 @@ func (a *CommandInvestigateReturnAuthorizer) safeCommandFallback(ctx context.Con
 }
 
 // CommandInvestigateMountedRoutes returns the exact HTTP routes genuinely mounted by
-// command-investigate-host/host.go (NewHandler) — never claiming unmounted paths (CMD-12 / CTX-02 / R-15).
+// command-investigate-host (legacy read-only NewSameOriginHTTPHandler + interactive
+// NewSameOriginInteractiveHTTPHandler) — never claiming unmounted paths (CMD-12 / CTX-02 / R-15).
 func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
-	return []contextenvelope.RouteEntry{
+	mounted := []contextenvelope.RouteEntry{
 		{
 			Path:                "/command/work-queue",
 			OwnerModule:         "command-investigate-host",
@@ -626,7 +627,129 @@ func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
 			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "origin_incident", "origin_view", "return_view", "return_status", "return_owner", "return_group", "return_sort"},
 			RequiredPermissions: []string{queue.PermInvestigateCaseRead},
 		},
+		{
+			Path:                "/command/incidents",
+			OwnerModule:         "command-investigate-host",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"ui_state", "return"},
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{queue.PermIncidentRead},
+		},
+		{
+			Path:                "/command/tasks",
+			OwnerModule:         "command-investigate-host",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"ui_state", "return"},
+			AllowObjectSuffix:   true,
+			MaxObjectSegments:   1,
+			RequiredPermissions: []string{queue.PermCommandRead},
+		},
+		{
+			Path:                "/command/bulk",
+			OwnerModule:         "command-investigate-host",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"ui_state", "return"},
+			RequiredPermissions: []string{queue.PermCommandRead, queue.PermIncidentRead},
+		},
+		{
+			Path:                "/command/escalations",
+			OwnerModule:         "command-investigate-host",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"ui_state", "return"},
+			RequiredPermissions: []string{queue.PermCommandRead, queue.PermIncidentRead},
+		},
+		{
+			Path:                "/investigate/timeline",
+			OwnerModule:         "command-investigate-host",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "return", "ui_state"},
+			RequiredPermissions: []string{queue.PermInvestigateCaseRead},
+		},
 	}
+	cmdPosts := []struct {
+		path  string
+		perms []string
+	}{
+		{"/command/assignment/propose", []string{queue.PermCommandCoordinate}},
+		{"/command/assignment/assign", []string{queue.PermCommandCoordinate}},
+		{"/command/assignment/accept", []string{queue.PermCommandCoordinate}},
+		{"/command/assignment/decline", []string{queue.PermCommandCoordinate}},
+		{"/command/assignment/release", []string{queue.PermCommandCoordinate}},
+		{"/command/ownership/operational", []string{queue.PermCommandCoordinate}},
+		{"/command/ownership/canonical", []string{queue.PermSettingsTenantManage}},
+		{"/command/priority/update", []string{queue.PermCommandCoordinate}},
+		{"/command/priority/divergence", []string{queue.PermCommandCoordinate}},
+		{"/command/priority/suggest", []string{queue.PermCommandCoordinate}},
+		{"/command/priority/contest", []string{queue.PermCommandCoordinate}},
+		{"/command/sla/register-policy", []string{queue.PermSettingsTenantManage}},
+		{"/command/sla/attach", []string{queue.PermCommandCoordinate}},
+		{"/command/sla/pause", []string{queue.PermCommandCoordinate}},
+		{"/command/sla/resume", []string{queue.PermCommandCoordinate}},
+		{"/command/sla/breach-followup", []string{queue.PermCommandCoordinate}},
+		{"/command/incidents/ingest-alert", []string{queue.PermAlertManage}},
+		{"/command/incidents/create", []string{queue.PermIncidentManage}},
+		{"/command/incidents/transition", []string{queue.PermIncidentManage}},
+		{"/command/incidents/link-case", []string{queue.PermIncidentManage}},
+		{"/command/incidents/link-govern-result", []string{queue.PermIncidentManage, queue.PermGovernResultRead}},
+		{"/command/incidents/action-request", []string{queue.PermGovernActionRequestCreate}},
+		{"/command/incidents/reconcile-outbox", []string{queue.PermCommandCoordinate}},
+		{"/command/tasks/create", []string{queue.PermTaskManage}},
+		{"/command/tasks/dependency", []string{queue.PermTaskManage}},
+		{"/command/tasks/transition", []string{queue.PermTaskManage}},
+		{"/command/tasks/close", []string{queue.PermTaskManage}},
+		{"/command/tasks/invalidate-relation", []string{queue.PermTaskManage}},
+		{"/command/bulk/preview", []string{queue.PermCommandCoordinate}},
+		{"/command/bulk/execute", []string{queue.PermCommandCoordinate}},
+		{"/command/bulk/retry-preview", []string{queue.PermCommandCoordinate}},
+		{"/command/bulk/recover", []string{queue.PermCommandCoordinate}},
+		{"/command/bulk/export-prep", []string{queue.PermSharedReportExport}},
+		{"/command/freshness/acknowledge", []string{queue.PermCommandCoordinate}},
+		{"/command/freshness/update", []string{queue.PermCommandCoordinate}},
+		{"/command/escalations/create", []string{queue.PermCommandCoordinate}},
+		{"/command/escalations/send", []string{queue.PermCommandCoordinate}},
+		{"/command/escalations/accept", []string{queue.PermCommandCoordinate}},
+		{"/command/escalations/decline-return", []string{queue.PermCommandCoordinate}},
+		{"/command/escalations/handoff-investigate", []string{queue.PermCommandCoordinate}},
+		{"/command/escalations/action-request", []string{queue.PermGovernActionRequestCreate}},
+		{"/command/views/save", []string{queue.PermSharedSavedViewManage}},
+		{"/command/views/revoke", []string{queue.PermSharedSavedViewManage}},
+	}
+	for _, cp := range cmdPosts {
+		mounted = append(mounted, contextenvelope.RouteEntry{
+			Path:                cp.path,
+			OwnerModule:         "command-investigate-host",
+			Product:             "command",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"POST"},
+			RequiredPermissions: cp.perms,
+		})
+	}
+	for _, tp := range []string{
+		"/investigate/timeline/entries",
+		"/investigate/timeline/entries/correct",
+		"/investigate/timeline/entries/dispute",
+	} {
+		mounted = append(mounted, contextenvelope.RouteEntry{
+			Path:                tp,
+			OwnerModule:         "command-investigate-host",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"POST"},
+			RequiredPermissions: []string{timeline.PermTimelineManage},
+		})
+	}
+	return mounted
 }
 
 // CommandInvestigateRouteRegistry returns the canonical RouteRegistry for Command & Investigate
@@ -634,28 +757,12 @@ func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
 func CommandInvestigateRouteRegistry() *contextenvelope.RouteRegistry {
 	entries := append(CommandInvestigateMountedRoutes(),
 		contextenvelope.RouteEntry{
-			Path:                "/command/incidents",
-			OwnerModule:         "work-queue",
-			Product:             "command",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
-			AllowObjectSuffix:   true,
-			MaxObjectSegments:   1,
-			RequiredPermissions: []string{queue.PermIncidentRead},
-		},
-		contextenvelope.RouteEntry{
-			Path:                "/command/tasks",
-			OwnerModule:         "work-queue",
-			Product:             "command",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
-			AllowObjectSuffix:   true,
-			MaxObjectSegments:   1,
-			RequiredPermissions: []string{queue.PermCommandRead},
-		},
-		contextenvelope.RouteEntry{
 			Path:                "/investigate/cases",
-			OwnerModule:         "case-queue",
+			OwnerModule:         "case-search-workbench",
 			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"tab", "view", "status", "selected", "scroll", "return", "return_token", "ui_state"},
 			AllowObjectSuffix:   true,
 			MaxObjectSegments:   1,
 			RequiredPermissions: []string{queue.PermInvestigateCaseRead},
@@ -798,6 +905,11 @@ func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Co
 				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeCommandFallback(ctx, req.TenantRef, req.EnvironmentRef)}, nil
 			}
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		case "bulk", "escalations":
+			if len(req.EmbeddedObjectRefs) == 0 && a.canReadWorkQueue(ctx, req.TenantRef, req.EnvironmentRef) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+			}
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeCommandFallback(ctx, req.TenantRef, req.EnvironmentRef)}, nil
 		default:
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeCommandFallback(ctx, req.TenantRef, req.EnvironmentRef)}, nil
 		}
@@ -808,6 +920,11 @@ func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Co
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 		}
 		switch req.Collection {
+		case "timeline":
+			if len(req.EmbeddedObjectRefs) == 0 {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+			}
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/timeline"}, nil
 		case "cases":
 			if len(req.EmbeddedObjectRefs) == 0 {
 				return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil

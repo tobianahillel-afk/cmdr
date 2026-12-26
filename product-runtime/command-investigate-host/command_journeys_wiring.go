@@ -260,6 +260,29 @@ func (a *WorkspaceCommandAuthorizer) HasPermission(ctx context.Context, principa
 	return a.perms[k][perm], nil
 }
 
+// GrantedPermissions returns a sorted snapshot of live permissions explicitly granted to
+// (principal, tenant, env), or nil if the scope is revoked or ungranted. Never synthesizes
+// cross-product permissions.
+func (a *WorkspaceCommandAuthorizer) GrantedPermissions(principal, tenant, env string) []string {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	k := wsPrincipalScopeKey{principal: principal, tenant: tenant, env: env}
+	if a.revokedScopes[k] || len(a.perms[k]) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a.perms[k]))
+	for p, ok := range a.perms[k] {
+		if ok {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (a *WorkspaceCommandAuthorizer) CanReadObject(ctx context.Context, principal, tenant, env string, kind queue.Kind, id string) (bool, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return false, errors.New("context cancelled")

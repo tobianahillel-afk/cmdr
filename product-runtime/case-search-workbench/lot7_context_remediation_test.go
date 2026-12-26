@@ -74,13 +74,16 @@ func TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJob
 		t.Fatalf("Execute job: rec=%+v err=%v", jobRec, err)
 	}
 
-	// CTX-02: Route registry distinguishes real mounted HTTP routes vs domain surface contracts!
+	// CTX-02: Route registry declares genuinely mounted Investigate HTTP routes!
 	reg := InvestigateRouteRegistry()
-	if !reg.IsMountedHTTP("/investigate/event-search/execute") || !reg.IsMountedHTTP("/case-timeline") {
-		t.Fatal("CTX-02: expected mounted HTTP routes in InvestigateRouteRegistry")
-	}
-	if entry, _, ok := reg.Lookup("/investigate/cases"); !ok || entry.SurfaceKind != contextenvelope.SurfaceDomainContract {
-		t.Fatalf("CTX-02: /investigate/cases must be declared SurfaceDomainContract, got %+v ok=%v", entry, ok)
+	for _, mountedPath := range []string{
+		"/investigate/event-search", "/investigate/event-search/execute", "/investigate/jobs",
+		"/investigate/hunts", "/investigate/saved-queries", "/investigate/cases",
+		"/investigate/timeline", "/case-timeline", "/investigate/cases/create",
+	} {
+		if !reg.IsMountedHTTP(mountedPath) {
+			t.Fatalf("CTX-02: expected %s to be SurfaceMountedHTTP in InvestigateRouteRegistry", mountedPath)
+		}
 	}
 	if _, _, ok := reg.Lookup("/investigate/nonexistent"); ok {
 		t.Fatal("CTX-02: unknown route must not be registered")

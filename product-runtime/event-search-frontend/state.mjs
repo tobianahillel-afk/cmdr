@@ -347,14 +347,49 @@ function normalizeInstant(label, value) {
 const MOUNTED_HTTP_RETURN_ROUTES = new Set([
   "/command/work-queue",
   "/command/incident-detail",
+  "/command/incidents",
+  "/command/tasks",
+  "/command/bulk",
+  "/command/escalations",
   "/case-timeline",
+  "/investigate/timeline",
+  "/investigate/event-search",
+  "/investigate/jobs",
+  "/investigate/hunts",
+  "/investigate/saved-queries",
+  "/investigate/cases",
+]);
+
+const MOUNTED_HTTP_OBJECT_ROUTE_PREFIXES = new Map([
+  ["/command/incidents/", 1],
+  ["/command/tasks/", 1],
+  ["/investigate/cases/", 1],
+  ["/investigate/hunts/", 1],
+  ["/investigate/saved-queries/", 1],
+  ["/investigate/jobs/", 1],
 ]);
 
 export function isMountedCMDRHTTPRoute(pathname) {
   if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.includes("..")) {
     return false;
   }
-  return MOUNTED_HTTP_RETURN_ROUTES.has(pathname);
+  if (MOUNTED_HTTP_RETURN_ROUTES.has(pathname)) {
+    return true;
+  }
+  for (const [prefix, maxSegments] of MOUNTED_HTTP_OBJECT_ROUTE_PREFIXES.entries()) {
+    if (pathname.startsWith(prefix)) {
+      const rest = pathname.slice(prefix.length);
+      if (rest.length === 0 || rest.endsWith("/")) {
+        return false;
+      }
+      const segments = rest.split("/");
+      if (segments.length <= maxSegments && segments.every((s) => s.length > 0 && !s.includes("%"))) {
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
 }
 
 // Exact canonical CMDR route registry alignment (CTX-02 / R-15):
@@ -364,7 +399,10 @@ const REGISTERED_EXACT_RETURN_ROUTES = new Set([
   "/command/incident-detail",
   "/command/incidents",
   "/command/tasks",
+  "/command/bulk",
+  "/command/escalations",
   "/case-timeline",
+  "/investigate/timeline",
   "/investigate/event-search",
   "/investigate/event-search/execute",
   "/investigate/event-search/status",

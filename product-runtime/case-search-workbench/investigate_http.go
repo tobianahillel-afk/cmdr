@@ -1,0 +1,2105 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	casequeue "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
+	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
+	inspectionhost "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host"
+	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
+	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
+	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
+	savedquery "github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets"
+)
+
+const maxInvestigateBodyBytes = 64 << 10
+
+// InvestigateHTTPSessionResolver authenticates an HTTP request strictly server-side and returns
+// the verified InvestigateCallerScope (never trusting client headers, query params, or JSON).
+type InvestigateHTTPSessionResolver interface {
+	ResolveInvestigateCaller(r *http.Request) (context.Context, InvestigateCallerScope, error)
+}
+
+// FullInvestigateHTTPConfig configures the unified Investigate HTTP/HTML host composing:
+//   - GET /investigate/event-search, GET /investigate/jobs[/{job_id}], plus all 11 Search/Inspection/Pivot/Actions POST routes
+//   - GET /investigate/timeline + POST /investigate/timeline/entries{,/correct,/dispute}
+//   - GET /investigate/hunts[/{id}] + 7 Hunt POST routes
+//   - GET /investigate/saved-queries[/{id}] + 9 Saved Query POST routes
+//   - GET /investigate/cases[/{id}] (all workspace tabs) + 43 Case/Hypothesis/Entity/Artifact/Evidence/Finding POST routes
+type FullInvestigateHTTPConfig struct {
+	Sessions        inspectionhost.SessionResolver
+	InvestigateAuth InvestigateHTTPSessionResolver
+	AccessPolicy    *inspectionhost.CanonicalInspectionAccessPolicy
+	ReadPolicy      search.TelemetryReadPolicy
+	CaseVerifier    inspectionhost.CaseTargetVerifier
+	AuditRecorder   inspectionhost.ActionAuditRecorder
+	CSRFSecret      []byte
+	Now             func() time.Time
+}
+
+// ComputeInvestigateCSRFToken derives a caller- and scope-bound HMAC-SHA256 CSRF token.
+func ComputeInvestigateCSRFToken(secret []byte, caller InvestigateCallerScope) string {
+	mac := hmac.New(sha256.New, secret)
+	for _, part := range []string{"cmdr-investigate-csrf-v1", caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef} {
+		_, _ = mac.Write([]byte(fmt.Sprintf("%d:%s|", len(part), part)))
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyInvestigateCSRFToken verifies a submitted CSRF token in constant time.
+func VerifyInvestigateCSRFToken(secret []byte, caller InvestigateCallerScope, candidate string) bool {
+	if len(secret) < 32 || len(candidate) != 64 {
+		return false
+	}
+	expected := ComputeInvestigateCSRFToken(secret, caller)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
+}
+
+type fullInvestigateWorkbenchHandler struct {
+	ws         *InvestigateWorkspace
+	auth       InvestigateHTTPSessionResolver
+	csrfSecret []byte
+	now        func() time.Time
+}
+
+// NewFullInvestigateHTTPHandler builds the fail-closed full Investigate HTTP/HTML workbench.
+func (w *InvestigateWorkspace) NewFullInvestigateHTTPHandler(cfg FullInvestigateHTTPConfig) (http.Handler, error) {
+	if w == nil || cfg.Sessions == nil || cfg.InvestigateAuth == nil || cfg.AccessPolicy == nil || cfg.ReadPolicy == nil {
+		return nil, errors.New("full investigate HTTP handler requires workspace, sessions, investigate auth, access policy, and read policy")
+	}
+	if len(cfg.CSRFSecret) < 32 {
+		return nil, errors.New("full investigate HTTP handler requires CSRF secret >= 32 bytes")
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	if w.Backend != nil {
+		w.Backend.WithReadPolicy(cfg.ReadPolicy)
+	}
+	caseVerifier := cfg.CaseVerifier
+	if caseVerifier == nil {
+		caseVerifier = w.NewCaseTargetVerifier()
+	}
+	auditRecorder := cfg.AuditRecorder
+	if auditRecorder == nil {
+		auditRecorder = w.InspectionAuditStore
+	}
+	intersectedPol, err := inspectionhost.NewIntersectedInspectionAccessPolicy(cfg.AccessPolicy, cfg.ReadPolicy)
+	if err != nil {
+		return nil, err
+	}
+	searchOwner, err := inspectionhost.NewSearchJobStoreOwner(w.JobStore, intersectedPol)
+	if err != nil {
+		return nil, err
+	}
+	searchOwner.WithExecutionStore(w.ExecutionStore)
+	telOwner, err := inspectionhost.NewTelemetryStoreOwner(w.TelemetryStore, intersectedPol)
+	if err != nil {
+		return nil, err
+	}
+	inspHandler, err := inspectionhost.NewHandlerWithPivotAuthorizer(cfg.Sessions, searchOwner, telOwner, intersectedPol)
+	if err != nil {
+		return nil, err
+	}
+	searchHandler, err := inspectionhost.NewSearchHandler(inspectionhost.SearchHTTPConfig{
+		Sessions:    cfg.Sessions,
+		Coordinator: w.SearchCoordinator,
+		JobStore:    w.JobStore,
+		ExecStore:   w.ExecutionStore,
+		Events:      w.TelemetryStore,
+		ReadPolicy:  cfg.ReadPolicy,
+		Policy:      cfg.AccessPolicy,
+	})
+	if err != nil {
+		return nil, err
+	}
+	actionsHandler, err := inspectionhost.NewActionsHandler(inspectionhost.InspectionActionsConfig{
+		Sessions:      cfg.Sessions,
+		Search:        searchOwner,
+		Events:        telOwner,
+		Policy:        cfg.AccessPolicy,
+		Class2Policy:  inspectionPolicyAdapter{base: w.Policy},
+		CaseVerifier:  caseVerifier,
+		HandoffStore:  w.InspectionHandoffStore,
+		AuditRecorder: auditRecorder,
+	})
+	if err != nil {
+		return nil, err
+	}
+	pageHandler, err := inspectionhost.NewSearchPageHandler(inspectionhost.SearchPageConfig{
+		Sessions:   cfg.Sessions,
+		JobStore:   w.JobStore,
+		ExecStore:  w.ExecutionStore,
+		Events:     w.TelemetryStore,
+		ReadPolicy: cfg.ReadPolicy,
+		Policy:     cfg.AccessPolicy,
+		CSRFSecret: cfg.CSRFSecret,
+		Now:        nowFn,
+	})
+	if err != nil {
+		return nil, err
+	}
+	searchAndInsp := inspectionhost.NewUnifiedInvestigateHandlerWithPages(inspHandler, searchHandler, actionsHandler, pageHandler)
+
+	tlAuthFn := func(r *http.Request) (timeline.PrincipalIdentity, error) {
+		ctx, caller, err := cfg.InvestigateAuth.ResolveInvestigateCaller(r)
+		if err != nil {
+			return timeline.PrincipalIdentity{}, err
+		}
+		livePerms := liveIntersectInvestigatePerms(ctx, caller)
+		return timeline.PrincipalIdentity{
+			ActorRef:               caller.PrincipalID,
+			TenantRef:              caller.TenantRef,
+			AuthorizedTenants:      append([]string(nil), caller.AuthorizedTenants...),
+			EnvironmentRef:         caller.EnvironmentRef,
+			AuthorizedEnvironments: append([]string(nil), caller.AuthorizedEnvironments...),
+			Permissions:            livePerms,
+			CorrelationID:          "inv-tl-" + caller.PrincipalID,
+		}, nil
+	}
+	tlProv, err := timeline.NewCanonicalTimelineProvider(tlAuthFn, w.TimelineStore, w.CaseAuthority, w.SourceAuthority)
+	if err != nil {
+		return nil, err
+	}
+	tlMut, err := timeline.NewTimelineMutationsHTTPHandler(timeline.TimelineMutationsHTTPConfig{
+		Sessions:   tlProv,
+		Checker:    tlProv,
+		Catalog:    tlProv,
+		Entries:    tlProv,
+		Sources:    tlProv,
+		Mutations:  w.TimelineMutations,
+		CSRFSecret: cfg.CSRFSecret,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	wb := &fullInvestigateWorkbenchHandler{
+		ws:         w,
+		auth:       cfg.InvestigateAuth,
+		csrfSecret: append([]byte(nil), cfg.CSRFSecret...),
+		now:        nowFn,
+	}
+
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r == nil || r.URL == nil {
+			writeInvJSON(rw, http.StatusBadRequest, map[string]string{"error": "invalid-request"})
+			return
+		}
+		p := r.URL.Path
+		switch {
+		case p == "/investigate/event-search" || strings.HasPrefix(p, "/investigate/event-search/") ||
+			p == "/investigate/event-inspection" || strings.HasPrefix(p, "/investigate/event-inspection/") ||
+			p == "/investigate/jobs" || strings.HasPrefix(p, "/investigate/jobs/"):
+			searchAndInsp.ServeHTTP(rw, r)
+		case p == "/investigate/timeline" || strings.HasPrefix(p, "/investigate/timeline/"):
+			tlMut.ServeHTTP(rw, r)
+		case p == "/investigate/hunts" || strings.HasPrefix(p, "/investigate/hunts/") ||
+			p == "/investigate/saved-queries" || strings.HasPrefix(p, "/investigate/saved-queries/") ||
+			p == "/investigate/cases" || strings.HasPrefix(p, "/investigate/cases/"):
+			wb.ServeHTTP(rw, r)
+		default:
+			writeInvJSON(rw, http.StatusNotFound, map[string]string{"error": "not-found"})
+		}
+	}), nil
+}
+
+func setInvSecurityHeaders(w http.ResponseWriter, contentType string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Type", contentType)
+}
+
+func writeInvJSON(w http.ResponseWriter, status int, v any) {
+	setInvSecurityHeaders(w, "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func checkInvSameOrigin(r *http.Request) bool {
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+func validInvUIState(v string) bool {
+	switch v {
+	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
+		return true
+	default:
+		return false
+	}
+}
+
+func safeInvReturnPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
+		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+		return ""
+	}
+	for _, allowed := range []string{
+		"/investigate/event-search", "/investigate/hunts", "/investigate/saved-queries",
+		"/investigate/cases", "/investigate/timeline", "/investigate/jobs",
+		"/command/work-queue", "/command/incidents", "/command/tasks", "/case-timeline",
+	} {
+		if raw == allowed {
+			return raw
+		}
+	}
+	return ""
+}
+
+func liveIntersectInvestigatePerms(ctx context.Context, caller InvestigateCallerScope) []string {
+	if caller.LiveAuthorizer == nil || ctx == nil || ctx.Err() != nil {
+		return nil
+	}
+	if ok, err := caller.LiveAuthorizer.AuthorizeScope(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef); err != nil || !ok {
+		return nil
+	}
+	out := make([]string, 0, len(caller.Permissions))
+	for _, p := range caller.Permissions {
+		if ok, err := caller.LiveAuthorizer.HasPermission(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, p); err == nil && ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func invCallerHasLivePerm(ctx context.Context, caller InvestigateCallerScope, perm string) bool {
+	if caller.LiveAuthorizer == nil || !principalHasPerm(caller.Permissions, perm) {
+		return false
+	}
+	ok, err := caller.LiveAuthorizer.HasPermission(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, perm)
+	return err == nil && ok
+}
+
+func toHuntCaller(ctx context.Context, caller InvestigateCallerScope) hunt.CallerContext {
+	return hunt.CallerContext{
+		PrincipalID:            caller.PrincipalID,
+		ActiveTenantRef:        caller.TenantRef,
+		AuthorizedTenants:      append([]string(nil), caller.AuthorizedTenants...),
+		ActiveEnvironmentRef:   caller.EnvironmentRef,
+		AuthorizedEnvironments: append([]string(nil), caller.AuthorizedEnvironments...),
+		Teams:                  append([]string(nil), caller.Teams...),
+		Permissions:            liveIntersectInvestigatePerms(ctx, caller),
+	}
+}
+
+func toSavedQueryCaller(ctx context.Context, caller InvestigateCallerScope) savedquery.CallerContext {
+	return savedquery.CallerContext{
+		PrincipalID:            caller.PrincipalID,
+		ActiveTenantRef:        caller.TenantRef,
+		AuthorizedTenants:      append([]string(nil), caller.AuthorizedTenants...),
+		ActiveEnvironmentRef:   caller.EnvironmentRef,
+		AuthorizedEnvironments: append([]string(nil), caller.AuthorizedEnvironments...),
+		Teams:                  append([]string(nil), caller.Teams...),
+		Permissions:            liveIntersectInvestigatePerms(ctx, caller),
+	}
+}
+
+func toCaseCaller(ctx context.Context, caller InvestigateCallerScope) casequeue.CallerContext {
+	return casequeue.CallerContext{
+		ActorRef:               caller.PrincipalID,
+		TenantRef:              caller.TenantRef,
+		EnvironmentRef:         caller.EnvironmentRef,
+		AuthorizedTenants:      append([]string(nil), caller.AuthorizedTenants...),
+		AuthorizedEnvironments: append([]string(nil), caller.AuthorizedEnvironments...),
+		Permissions:            liveIntersectInvestigatePerms(ctx, caller),
+		CorrelationID:          "inv-http-" + caller.PrincipalID,
+	}
+}
+
+func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst any) (string, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxInvestigateBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-body"})
+		return "", false
+	}
+	var csrfFromBody string
+	var jsonBytes []byte
+	if ct == "application/json" {
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &probe); err != nil || probe == nil {
+			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-json"})
+			return "", false
+		}
+		if rawCSRF, has := probe["_csrf"]; has {
+			if err := json.Unmarshal(rawCSRF, &csrfFromBody); err != nil {
+				writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-csrf-field"})
+				return "", false
+			}
+			delete(probe, "_csrf")
+		}
+		decProbe := json.NewDecoder(bytes.NewReader(raw))
+		var first any
+		if err := decProbe.Decode(&first); err != nil {
+			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-json"})
+			return "", false
+		}
+		var trailing any
+		if err := decProbe.Decode(&trailing); err != io.EOF {
+			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "trailing-json"})
+			return "", false
+		}
+		jsonBytes, _ = json.Marshal(probe)
+	} else {
+		vals, pErr := url.ParseQuery(string(raw))
+		if pErr != nil {
+			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-form"})
+			return "", false
+		}
+		m := make(map[string]any, len(vals))
+		for k, entries := range vals {
+			if len(entries) != 1 {
+				writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "duplicate-form-field"})
+				return "", false
+			}
+			if k == "_csrf" {
+				csrfFromBody = entries[0]
+				continue
+			}
+			v := entries[0]
+			switch k {
+			case "expected_rev":
+				u, uErr := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+				if uErr != nil {
+					writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-expected-rev"})
+					return "", false
+				}
+				m[k] = u
+			case "restricted", "ai_proposed", "from_case_queue", "include_aliases", "include_derivatives", "allow_restricted", "acknowledged_contradictions":
+				b, bErr := strconv.ParseBool(strings.TrimSpace(v))
+				if bErr != nil {
+					writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-bool"})
+					return "", false
+				}
+				m[k] = b
+			case "objectives", "contributor_refs", "limitations", "add", "remove", "sources", "required_source_ids", "allowed_teams", "allowed_principals", "shared_with", "aliases", "transformations", "evidence_ids", "supporting_evidence_ids", "contradicting_ids", "hypothesis_ids", "tool_call_refs", "new_support_ids":
+				if strings.TrimSpace(v) == "" {
+					m[k] = []string{}
+				} else {
+					parts := strings.Split(v, ",")
+					for i := range parts {
+						parts[i] = strings.TrimSpace(parts[i])
+					}
+					m[k] = parts
+				}
+			default:
+				m[k] = v
+			}
+		}
+		jsonBytes, _ = json.Marshal(m)
+	}
+	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-payload"})
+		return "", false
+	}
+	return csrfFromBody, true
+}
+
+func handleInvPost[T any](
+	h *fullInvestigateWorkbenchHandler,
+	w http.ResponseWriter,
+	r *http.Request,
+	successStatus int,
+	exec func(ctx context.Context, caller InvestigateCallerScope, in T) (any, int, string),
+) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeInvJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method-not-allowed"})
+		return
+	}
+	if !checkInvSameOrigin(r) {
+		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "origin-rejected"})
+		return
+	}
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || (mt != "application/json" && mt != "application/x-www-form-urlencoded") {
+		writeInvJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "unsupported-media-type"})
+		return
+	}
+	ctx, caller, sErr := h.auth.ResolveInvestigateCaller(r)
+	if sErr != nil || ctx == nil || ctx.Err() != nil || !validWorkbenchRef(caller.PrincipalID) || !validWorkbenchRef(caller.TenantRef) || !validWorkbenchRef(caller.EnvironmentRef) {
+		writeInvJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if caller.LiveAuthorizer == nil {
+		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	if scopeOK, err := caller.LiveAuthorizer.AuthorizeScope(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef); err != nil || !scopeOK {
+		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	var payload T
+	csrfBody, ok := decodeInvRequestBody(w, r, mt, &payload)
+	if !ok {
+		return
+	}
+	csrfTok := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+	if csrfTok == "" {
+		csrfTok = strings.TrimSpace(csrfBody)
+	}
+	if !VerifyInvestigateCSRFToken(h.csrfSecret, caller, csrfTok) {
+		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
+		return
+	}
+	res, errStatus, errMsg := exec(ctx, caller, payload)
+	if errStatus != 0 {
+		writeInvJSON(w, errStatus, map[string]string{"error": errMsg})
+		return
+	}
+	writeInvJSON(w, successStatus, res)
+}
+
+func mapCaseErr(err error) (int, string) {
+	if err == nil {
+		return 0, ""
+	}
+	switch {
+	case errors.Is(err, casequeue.ErrInvalidInput):
+		return http.StatusBadRequest, "invalid-input"
+	case errors.Is(err, casequeue.ErrUnauthorized), errors.Is(err, casequeue.ErrPolicyRequired):
+		return http.StatusForbidden, "forbidden"
+	case errors.Is(err, casequeue.ErrNotFound):
+		return http.StatusNotFound, "not-found"
+	case errors.Is(err, casequeue.ErrConflict):
+		return http.StatusConflict, "conflict"
+	case errors.Is(err, casequeue.ErrForbiddenInvariant):
+		return http.StatusUnprocessableEntity, "invariant-violation"
+	default:
+		return http.StatusServiceUnavailable, "unavailable"
+	}
+}
+
+func mapHuntErr(code hunt.ErrorCode) (int, string) {
+	if code == hunt.ErrorNone {
+		return 0, ""
+	}
+	switch code {
+	case hunt.ErrorHuntPermissionDenied, hunt.ErrorCrossTenant, hunt.ErrorUnauthorizedEnvironment, hunt.ErrorMutationOpenDecision, hunt.ErrorReferenceAccessDenied:
+		return http.StatusForbidden, string(code)
+	case hunt.ErrorHuntNotFound, hunt.ErrorPromotionNotFound:
+		return http.StatusNotFound, string(code)
+	case hunt.ErrorHuntConcurrencyConflict, hunt.ErrorHuntAlreadyExists:
+		return http.StatusConflict, string(code)
+	case hunt.ErrorIllegalHuntTransition, hunt.ErrorHuntArchivedReadOnly, hunt.ErrorInvalidReferenceState, hunt.ErrorPromotionExpired:
+		return http.StatusUnprocessableEntity, string(code)
+	default:
+		return http.StatusBadRequest, string(code)
+	}
+}
+
+func mapQueryErr(code savedquery.ErrorCode) (int, string) {
+	if code == savedquery.ErrorNone {
+		return 0, ""
+	}
+	switch code {
+	case savedquery.ErrorAssetAccessDenied, savedquery.ErrorCrossTenant, savedquery.ErrorUnauthorizedEnvironment, savedquery.ErrorMutationOpenDecision, savedquery.ErrorSearchJobExecutionForbidden:
+		return http.StatusForbidden, string(code)
+	case savedquery.ErrorAssetNotFound:
+		return http.StatusNotFound, string(code)
+	case savedquery.ErrorConcurrencyConflict, savedquery.ErrorAssetAlreadyExists, savedquery.ErrorImmutableVersion:
+		return http.StatusConflict, string(code)
+	case savedquery.ErrorArchivedAssetReadOnly, savedquery.ErrorDetectionRuleConversionForbidden, savedquery.ErrorSavedViewConflationForbidden, savedquery.ErrorSupersessionCycle:
+		return http.StatusUnprocessableEntity, string(code)
+	default:
+		return http.StatusBadRequest, string(code)
+	}
+}
+
+func (h *fullInvestigateWorkbenchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+
+	// Interactive GET pages
+	if p == "/investigate/hunts" || p == "/investigate/saved-queries" || p == "/investigate/cases" {
+		h.handleInteractiveGet(w, r, p, "")
+		return
+	}
+
+	// Hunts POST & detail GET
+	if strings.HasPrefix(p, "/investigate/hunts/") {
+		rest := strings.TrimPrefix(p, "/investigate/hunts/")
+		switch rest {
+		case "create":
+			h.routeHuntCreate(w, r)
+			return
+		case "transition":
+			h.routeHuntTransition(w, r)
+			return
+		case "contributors":
+			h.routeHuntContributors(w, r)
+			return
+		case "link-reference":
+			h.routeHuntLinkReference(w, r)
+			return
+		case "launch-search":
+			h.routeHuntLaunchSearch(w, r)
+			return
+		case "promote-case":
+			h.routeHuntPromoteCase(w, r)
+			return
+		case "reuse":
+			h.routeHuntReuse(w, r)
+			return
+		default:
+			if !strings.Contains(rest, "/") {
+				h.handleInteractiveGet(w, r, "/investigate/hunts/{id}", rest)
+				return
+			}
+		}
+	}
+
+	// Saved Queries POST & detail GET
+	if strings.HasPrefix(p, "/investigate/saved-queries/") {
+		rest := strings.TrimPrefix(p, "/investigate/saved-queries/")
+		switch rest {
+		case "create":
+			h.routeQueryCreate(w, r)
+			return
+		case "version":
+			h.routeQueryVersion(w, r)
+			return
+		case "validate":
+			h.routeQueryValidate(w, r)
+			return
+		case "share":
+			h.routeQueryShare(w, r)
+			return
+		case "duplicate":
+			h.routeQueryDuplicate(w, r)
+			return
+		case "deprecate":
+			h.routeQueryDeprecate(w, r)
+			return
+		case "supersede":
+			h.routeQuerySupersede(w, r)
+			return
+		case "archive":
+			h.routeQueryArchive(w, r)
+			return
+		case "execute":
+			h.routeQueryExecute(w, r)
+			return
+		default:
+			if !strings.Contains(rest, "/") {
+				h.handleInteractiveGet(w, r, "/investigate/saved-queries/{id}", rest)
+				return
+			}
+		}
+	}
+
+	// Cases & Sub-capability POST & detail GET
+	if strings.HasPrefix(p, "/investigate/cases/") {
+		rest := strings.TrimPrefix(p, "/investigate/cases/")
+		switch rest {
+		// Case Lifecycle & Saved Views
+		case "create":
+			h.routeCaseCreate(w, r)
+			return
+		case "update":
+			h.routeCaseUpdate(w, r)
+			return
+		case "assign":
+			h.routeCaseAssign(w, r)
+			return
+		case "transition":
+			h.routeCaseTransition(w, r)
+			return
+		case "link-incident":
+			h.routeCaseLinkIncident(w, r)
+			return
+		case "accept-hunt":
+			h.routeCaseAcceptHunt(w, r)
+			return
+		case "accept-search-link":
+			h.routeCaseAcceptSearchLink(w, r)
+			return
+		case "accept-inspection-link":
+			h.routeCaseAcceptInspectionLink(w, r)
+			return
+		case "views/save":
+			h.routeCaseViewSave(w, r)
+			return
+		case "views/revoke":
+			h.routeCaseViewRevoke(w, r)
+			return
+		// Hypotheses (CAP-INV-103)
+		case "hypotheses/propose":
+			h.routeHypPropose(w, r)
+			return
+		case "hypotheses/link-evidence":
+			h.routeHypLinkEvidence(w, r)
+			return
+		case "hypotheses/transition":
+			h.routeHypTransition(w, r)
+			return
+		case "hypotheses/supersede":
+			h.routeHypSupersede(w, r)
+			return
+		// Entities & Relationships (CAP-INV-104)
+		case "entities/register":
+			h.routeEntityRegister(w, r)
+			return
+		case "entities/annotate":
+			h.routeEntityAnnotate(w, r)
+			return
+		case "entities/pivot":
+			h.routeEntityPivot(w, r)
+			return
+		case "entities/link":
+			h.routeEntityLink(w, r)
+			return
+		case "entities/flag-conflict":
+			h.routeEntityFlagConflict(w, r)
+			return
+		case "entities/propose-merge":
+			h.routeEntityProposeMerge(w, r)
+			return
+		case "entities/approve-merge":
+			h.routeEntityApproveMerge(w, r)
+			return
+		// Artifacts (CAP-INV-105)
+		case "artifacts/register":
+			h.routeArtifactRegister(w, r)
+			return
+		case "artifacts/accept-proposal":
+			h.routeArtifactAcceptProposal(w, r)
+			return
+		case "artifacts/promote-attachment":
+			h.routeArtifactPromoteAttachment(w, r)
+			return
+		case "artifacts/derivative":
+			h.routeArtifactDerivative(w, r)
+			return
+		case "artifacts/mark-candidate":
+			h.routeArtifactMarkCandidate(w, r)
+			return
+		case "artifacts/retire":
+			h.routeArtifactRetire(w, r)
+			return
+		case "artifacts/export-prep":
+			h.routeArtifactExportPrep(w, r)
+			return
+		// Evidence Creation & Qualification (CAP-INV-107, CAP-INV-108)
+		case "evidence/create":
+			h.routeEvidenceCreate(w, r)
+			return
+		case "evidence/accept-candidate":
+			h.routeEvidenceAcceptCandidate(w, r)
+			return
+		case "evidence/qualify":
+			h.routeEvidenceQualify(w, r)
+			return
+		case "evidence/contest":
+			h.routeEvidenceContest(w, r)
+			return
+		case "evidence/resolve-contest":
+			h.routeEvidenceResolveContest(w, r)
+			return
+		case "evidence/supersede":
+			h.routeEvidenceSupersede(w, r)
+			return
+		case "evidence/withdraw":
+			h.routeEvidenceWithdraw(w, r)
+			return
+		case "evidence/export-prep":
+			h.routeEvidenceExportPrep(w, r)
+			return
+		// Findings (CAP-INV-109)
+		case "findings/author":
+			h.routeFindingAuthor(w, r)
+			return
+		case "findings/submit-review":
+			h.routeFindingSubmitReview(w, r)
+			return
+		case "findings/confirm":
+			h.routeFindingConfirm(w, r)
+			return
+		case "findings/dispute":
+			h.routeFindingDispute(w, r)
+			return
+		case "findings/supersede":
+			h.routeFindingSupersede(w, r)
+			return
+		case "findings/withdraw":
+			h.routeFindingWithdraw(w, r)
+			return
+		case "findings/action-request-prep":
+			h.routeFindingActionRequestPrep(w, r)
+			return
+		default:
+			if !strings.Contains(rest, "/") {
+				h.handleInteractiveGet(w, r, "/investigate/cases/{id}", rest)
+				return
+			}
+		}
+	}
+
+	writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+}
+
+func (h *fullInvestigateWorkbenchHandler) writeDenied(w http.ResponseWriter, wantsJSON bool, caller InvestigateCallerScope, surface string) {
+	if wantsJSON {
+		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	setInvSecurityHeaders(w, "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(renderInvestigatePermissionDeniedHTML(caller, surface)))
+}
+
+func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWriter, r *http.Request, routeKind, objectID string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeInvJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method-not-allowed"})
+		return
+	}
+	if r.Body != nil && r.Body != http.NoBody || len(r.TransferEncoding) != 0 || len(r.URL.RawQuery) > 2048 {
+		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-request"})
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-query"})
+		return
+	}
+	allowedParams := map[string]bool{
+		"ui_state": true, "return": true, "tab": true, "view": true, "status": true,
+		"selected": true, "scroll": true, "return_token": true,
+	}
+	for k, vals := range q {
+		if !allowedParams[k] || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
+			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-query-param"})
+			return
+		}
+	}
+	uiState := q.Get("ui_state")
+	if !validInvUIState(uiState) {
+		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-ui-state"})
+		return
+	}
+	if objectID != "" && !validWorkbenchRef(objectID) {
+		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-object-id"})
+		return
+	}
+	ctx, caller, sErr := h.auth.ResolveInvestigateCaller(r)
+	if sErr != nil || ctx == nil || ctx.Err() != nil || !validWorkbenchRef(caller.PrincipalID) || !validWorkbenchRef(caller.TenantRef) || !validWorkbenchRef(caller.EnvironmentRef) {
+		writeInvJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	wantsJSON := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
+		!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+	if caller.LiveAuthorizer == nil {
+		if objectID != "" {
+			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+			return
+		}
+		h.writeDenied(w, wantsJSON, caller, "Investigate Workspace")
+		return
+	}
+	if scopeOK, err := caller.LiveAuthorizer.AuthorizeScope(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef); err != nil || !scopeOK {
+		if objectID != "" {
+			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+			return
+		}
+		h.writeDenied(w, wantsJSON, caller, "Investigate Workspace")
+		return
+	}
+
+	csrfTok := ComputeInvestigateCSRFToken(h.csrfSecret, caller)
+	retPath := safeInvReturnPath(q.Get("return"))
+
+	switch routeKind {
+	case "/investigate/hunts":
+		canRead := invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisRead) ||
+			invCallerHasLivePerm(ctx, caller, hunt.PermissionQueryRead) ||
+			invCallerHasLivePerm(ctx, caller, hunt.PermissionCaseRead)
+		if !canRead {
+			h.writeDenied(w, wantsJSON, caller, "Hunt Management")
+			return
+		}
+		hc := toHuntCaller(ctx, caller)
+		allHunts, _ := h.ws.HuntStore.List(ctx, caller.TenantRef)
+		visible := make([]*hunt.HuntRecord, 0, len(allHunts))
+		for _, rec := range allHunts {
+			if rec.EnvironmentRef != caller.EnvironmentRef {
+				continue
+			}
+			if got, code := h.ws.Hunts.Get(ctx, hc, caller.TenantRef, caller.EnvironmentRef, rec.HuntID); code == hunt.ErrorNone && got != nil {
+				visible = append(visible, got)
+			}
+		}
+		eff := uiState
+		if eff == "" && len(visible) == 0 {
+			eff = "empty"
+		}
+		if wantsJSON {
+			writeInvJSON(w, http.StatusOK, map[string]any{"hunts": visible, "ui_state": eff, "csrf_token": csrfTok})
+			return
+		}
+		setInvSecurityHeaders(w, "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(renderHuntsListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage), csrfTok, retPath)))
+
+	case "/investigate/hunts/{id}":
+		hc := toHuntCaller(ctx, caller)
+		rec, code := h.ws.Hunts.Get(ctx, hc, caller.TenantRef, caller.EnvironmentRef, objectID)
+		if code != hunt.ErrorNone || rec == nil {
+			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+			return
+		}
+		proj := h.ws.Hunts.ProjectAuthoritative(ctx, hc, caller.TenantRef, caller.EnvironmentRef, objectID, "inv-http-"+caller.PrincipalID)
+		if wantsJSON {
+			writeInvJSON(w, http.StatusOK, map[string]any{"hunt": rec, "projection": proj, "ui_state": uiState, "csrf_token": csrfTok})
+			return
+		}
+		setInvSecurityHeaders(w, "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(renderHuntDetailHTML(
+			caller, rec, uiState,
+			invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage),
+			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
+			invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate),
+			csrfTok, retPath,
+		)))
+
+	case "/investigate/saved-queries":
+		if !invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryRead) {
+			h.writeDenied(w, wantsJSON, caller, "Saved Queries")
+			return
+		}
+		qc := toSavedQueryCaller(ctx, caller)
+		allAssets, _ := h.ws.AssetStore.List(ctx, caller.TenantRef)
+		visible := make([]*savedquery.SavedQueryAssetRecord, 0, len(allAssets))
+		for _, a := range allAssets {
+			if a.EnvironmentRef != "" && a.EnvironmentRef != caller.EnvironmentRef {
+				continue
+			}
+			if got, code := h.ws.QueryAssets.Get(ctx, qc, caller.TenantRef, a.AssetID); code == savedquery.ErrorNone && got != nil {
+				visible = append(visible, got)
+			}
+		}
+		eff := uiState
+		if eff == "" && len(visible) == 0 {
+			eff = "empty"
+		}
+		if wantsJSON {
+			writeInvJSON(w, http.StatusOK, map[string]any{"assets": visible, "ui_state": eff, "csrf_token": csrfTok})
+			return
+		}
+		setInvSecurityHeaders(w, "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(renderSavedQueriesListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage), csrfTok, retPath)))
+
+	case "/investigate/saved-queries/{id}":
+		qc := toSavedQueryCaller(ctx, caller)
+		rec, code := h.ws.QueryAssets.Get(ctx, qc, caller.TenantRef, objectID)
+		if code != savedquery.ErrorNone || rec == nil || (rec.EnvironmentRef != "" && rec.EnvironmentRef != caller.EnvironmentRef) {
+			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+			return
+		}
+		vers, _ := h.ws.QueryAssets.ListVersions(ctx, qc, caller.TenantRef, objectID)
+		runs, _ := h.ws.QueryAssets.ListExecutionHistoryFiltered(ctx, qc, caller.TenantRef, objectID, savedquery.ExecutionHistoryFilter{
+			EnvironmentRef: caller.EnvironmentRef,
+		})
+		if wantsJSON {
+			writeInvJSON(w, http.StatusOK, map[string]any{"asset": rec, "versions": vers, "executions": runs, "ui_state": uiState, "csrf_token": csrfTok})
+			return
+		}
+		setInvSecurityHeaders(w, "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(renderSavedQueryDetailHTML(
+			caller, rec, vers, runs, uiState,
+			invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage),
+			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
+			csrfTok, retPath,
+		)))
+
+	case "/investigate/cases":
+		if !invCallerHasLivePerm(ctx, caller, casequeue.PermCaseRead) {
+			h.writeDenied(w, wantsJSON, caller, "Case Queue")
+			return
+		}
+		rawCases := h.ws.CaseStore.ListCases(caller.TenantRef, caller.EnvironmentRef)
+		visible := make([]casequeue.CaseRecord, 0, len(rawCases))
+		for _, c := range rawCases {
+			if h.ws.CaseAuthority != nil && h.ws.CaseAuthority.IsRevoked(caller.TenantRef, caller.EnvironmentRef, c.CaseID) {
+				continue
+			}
+			visible = append(visible, c)
+		}
+		views := h.ws.CaseStore.ListSavedViews(caller.TenantRef, caller.EnvironmentRef)
+		eff := uiState
+		if eff == "" {
+			if len(visible) == 0 {
+				eff = "empty"
+			} else if len(visible) < len(rawCases) {
+				eff = "partial"
+			}
+		}
+		selectedID := q.Get("selected")
+		if selectedID != "" {
+			foundSel := false
+			for _, c := range visible {
+				if c.CaseID == selectedID {
+					foundSel = true
+					break
+				}
+			}
+			if !foundSel {
+				selectedID = ""
+			}
+		}
+		if wantsJSON {
+			writeInvJSON(w, http.StatusOK, map[string]any{
+				"cases": visible, "saved_views": views, "selected": selectedID,
+				"ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		setInvSecurityHeaders(w, "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(renderCasesQueueHTML(
+			caller, visible, views, selectedID, q.Get("scroll"), q.Get("return_token"),
+			eff, invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate), csrfTok, retPath,
+		)))
+
+	case "/investigate/cases/{id}":
+		if !invCallerHasLivePerm(ctx, caller, casequeue.PermCaseRead) {
+			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+			return
+		}
+		if h.ws.CaseAuthority != nil && h.ws.CaseAuthority.IsRevoked(caller.TenantRef, caller.EnvironmentRef, objectID) {
+			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+			return
+		}
+		cRec, ok := h.ws.CaseStore.GetCase(caller.TenantRef, objectID)
+		if !ok || cRec.EnvironmentRef != caller.EnvironmentRef {
+			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+			return
+		}
+		tab := q.Get("tab")
+		if tab == "" {
+			tab = "overview"
+		}
+		switch tab {
+		case "overview", "hypotheses", "entities", "artifacts", "evidence", "review", "findings", "timeline":
+		default:
+			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-tab"})
+			return
+		}
+		cc := toCaseCaller(ctx, caller)
+		var hyps []casequeue.HypothesisRecord
+		var comp *casequeue.HypothesisComparison
+		if invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisRead) {
+			hyps = h.ws.CaseStore.ListHypothesesForCase(caller.TenantRef, objectID)
+			if tab == "hypotheses" && len(hyps) >= 2 {
+				ids := make([]string, 0, len(hyps))
+				for _, hyp := range hyps {
+					ids = append(ids, hyp.HypothesisID)
+				}
+				if cRes, cErr := h.ws.Hypotheses.CompareHypotheses(ctx, cc, objectID, ids); cErr == nil {
+					comp = &cRes
+				}
+			}
+		}
+		var entities []casequeue.EntityRefRecord
+		var links []casequeue.ObjectLinkRecord
+		if invCallerHasLivePerm(ctx, caller, casequeue.PermCaseRead) {
+			rawEnts := h.ws.CaseStore.ListEntitiesForCase(caller.TenantRef, objectID)
+			entities = make([]casequeue.EntityRefRecord, 0, len(rawEnts))
+			for _, e := range rawEnts {
+				e.Value = maskSensitiveEntityValue(e.EntityType, e.Value)
+				entities = append(entities, e)
+			}
+			links = h.ws.CaseStore.ListObjectLinksForCase(caller.TenantRef, objectID)
+		}
+		var arts []casequeue.ArtifactRecord
+		if invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactRead) {
+			arts = h.ws.CaseStore.ListArtifactsForCase(caller.TenantRef, objectID)
+		}
+		var evs []casequeue.EvidenceRecord
+		if invCallerHasLivePerm(ctx, caller, casequeue.PermEvidenceRead) {
+			evs = h.ws.CaseStore.ListEvidenceForCase(caller.TenantRef, objectID)
+		}
+		var fnds []casequeue.FindingRecord
+		if invCallerHasLivePerm(ctx, caller, casequeue.PermFindingRead) {
+			fnds = h.ws.CaseStore.ListFindingsForCase(caller.TenantRef, objectID)
+		}
+		if wantsJSON {
+			writeInvJSON(w, http.StatusOK, map[string]any{
+				"case": cRec, "tab": tab, "hypotheses": hyps, "hypothesis_comparison": comp,
+				"entities": entities, "object_links": links, "artifacts": arts,
+				"evidence": evs, "findings": fnds, "ui_state": uiState, "csrf_token": csrfTok,
+			})
+			return
+		}
+		setInvSecurityHeaders(w, "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(renderCaseWorkspaceHTML(caller, caseWorkspaceRenderData{
+			Case: cRec, Tab: tab, Hypotheses: hyps, Comparison: comp,
+			Entities: entities, ObjectLinks: links, Artifacts: arts, Evidence: evs, Findings: fnds,
+			UIState: uiState,
+			CanManage: invCallerHasLivePerm(ctx, caller, casequeue.PermCaseManage),
+			CanHyp:    invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisManage),
+			CanArt:    invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactManage),
+			CanEv:     invCallerHasLivePerm(ctx, caller, casequeue.PermEvidenceManage),
+			CanFind:   invCallerHasLivePerm(ctx, caller, casequeue.PermFindingManage),
+			CSRFTok:   csrfTok, RetPath: retPath,
+		})))
+	}
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-005 Hunt Management POST Routes (7)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeHuntCreate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HuntID          string   `json:"hunt_id,omitempty"`
+		Question        string   `json:"question"`
+		Scope           string   `json:"scope"`
+		Objectives      []string `json:"objectives,omitempty"`
+		TimeStart       string   `json:"time_start"`
+		TimeEnd         string   `json:"time_end"`
+		OwnerRef        string   `json:"owner_ref,omitempty"`
+		ContributorRefs []string `json:"contributor_refs,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		owner := in.OwnerRef
+		if owner == "" {
+			owner = caller.PrincipalID
+		}
+		rec, code := h.ws.Hunts.CreateDraft(ctx, toHuntCaller(ctx, caller), hunt.CreateHuntRequest{
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			HuntID: in.HuntID, Question: in.Question, Scope: in.Scope, Objectives: in.Objectives,
+			TimeStart: in.TimeStart, TimeEnd: in.TimeEnd, OwnerRef: owner, ContributorRefs: in.ContributorRefs,
+			CorrelationID: "inv-hunt-" + caller.PrincipalID,
+		})
+		st, msg := mapHuntErr(code)
+		return map[string]any{"hunt": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHuntTransition(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HuntID           string         `json:"hunt_id"`
+		ExpectedRevision uint64         `json:"expected_rev"`
+		TargetState      hunt.HuntState `json:"target_state"`
+		Conclusion       string         `json:"conclusion,omitempty"`
+		Limitations      []string       `json:"limitations,omitempty"`
+		Reason           string         `json:"reason,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.Hunts.TransitionState(ctx, toHuntCaller(ctx, caller), hunt.TransitionHuntRequest{
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			HuntID: in.HuntID, ExpectedRevision: in.ExpectedRevision, TargetState: in.TargetState,
+			Conclusion: in.Conclusion, Limitations: in.Limitations, Reason: in.Reason,
+			CorrelationID: "inv-hunt-" + caller.PrincipalID,
+		})
+		st, msg := mapHuntErr(code)
+		return map[string]any{"hunt": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHuntContributors(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HuntID           string   `json:"hunt_id"`
+		ExpectedRevision uint64   `json:"expected_rev"`
+		Add              []string `json:"add,omitempty"`
+		Remove           []string `json:"remove,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.Hunts.ManageContributors(ctx, toHuntCaller(ctx, caller), caller.TenantRef, caller.EnvironmentRef, in.HuntID, in.ExpectedRevision, in.Add, in.Remove, "inv-hunt-"+caller.PrincipalID)
+		st, msg := mapHuntErr(code)
+		return map[string]any{"hunt": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHuntLinkReference(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HuntID           string         `json:"hunt_id"`
+		ExpectedRevision uint64         `json:"expected_rev"`
+		Reference        hunt.Reference `json:"reference"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.Hunts.LinkReference(ctx, toHuntCaller(ctx, caller), caller.TenantRef, caller.EnvironmentRef, in.HuntID, in.ExpectedRevision, in.Reference, "inv-hunt-"+caller.PrincipalID)
+		st, msg := mapHuntErr(code)
+		return map[string]any{"hunt": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHuntLaunchSearch(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HuntID           string                      `json:"hunt_id"`
+		ExpectedRevision uint64                      `json:"expected_rev"`
+		SavedAssetID     string                      `json:"saved_asset_id,omitempty"`
+		QueryRef         string                      `json:"query_ref,omitempty"`
+		QueryVersion     string                      `json:"query_version,omitempty"`
+		QueryText        string                      `json:"query_text,omitempty"`
+		Sources          []string                    `json:"sources,omitempty"`
+		ParameterValues  []savedquery.ParameterValue `json:"parameter_values,omitempty"`
+		Rationale        string                      `json:"rationale,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, job, code := h.ws.Hunts.LaunchSearch(ctx, toHuntCaller(ctx, caller), hunt.LaunchHuntSearchRequest{
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			HuntID: in.HuntID, ExpectedRevision: in.ExpectedRevision, SavedAssetID: in.SavedAssetID,
+			QueryRef: in.QueryRef, QueryVersion: in.QueryVersion, QueryText: in.QueryText,
+			Sources: in.Sources, AuthorizedSources: append([]string(nil), caller.AuthorizedSources...),
+			ParameterValues: in.ParameterValues, Rationale: in.Rationale,
+			CorrelationID: "inv-hunt-" + caller.PrincipalID,
+		})
+		st, msg := mapHuntErr(code)
+		return map[string]any{"hunt": rec, "job": job}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHuntPromoteCase(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HuntID            string                       `json:"hunt_id"`
+		SelectedRefIDs    []string                     `json:"selected_ref_ids,omitempty"`
+		SelectedRefs      []hunt.ReferenceSelector     `json:"selected_refs,omitempty"`
+		SelectedEventRefs []string                     `json:"selected_event_refs,omitempty"`
+		SelectedEvents    []hunt.PromotedEventSelector `json:"selected_events,omitempty"`
+		Summary           string                       `json:"summary"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		pkg, code := h.ws.Hunts.PrepareCasePromotion(ctx, toHuntCaller(ctx, caller), hunt.PrepareCasePromotionRequest{
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			HuntID: in.HuntID, SelectedRefIDs: in.SelectedRefIDs, SelectedRefs: in.SelectedRefs,
+			SelectedEventRefs: in.SelectedEventRefs, SelectedEvents: in.SelectedEvents,
+			AuthorizedSources: append([]string(nil), caller.AuthorizedSources...), Summary: in.Summary,
+			CorrelationID: "inv-hunt-" + caller.PrincipalID,
+		})
+		st, msg := mapHuntErr(code)
+		return map[string]any{"promotion": pkg}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHuntReuse(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ArchivedHuntID string `json:"archived_hunt_id"`
+		NewHuntID      string `json:"new_hunt_id,omitempty"`
+		NewTimeStart   string `json:"new_time_start"`
+		NewTimeEnd     string `json:"new_time_end"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.Hunts.ReuseFromArchive(ctx, toHuntCaller(ctx, caller), caller.TenantRef, caller.EnvironmentRef, in.ArchivedHuntID, in.NewHuntID, in.NewTimeStart, in.NewTimeEnd, "inv-hunt-"+caller.PrincipalID)
+		st, msg := mapHuntErr(code)
+		return map[string]any{"hunt": rec}, st, msg
+	})
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-006 Saved Query Asset POST Routes (9)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryCreate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		AssetID                string                     `json:"asset_id,omitempty"`
+		AssetKind              savedquery.AssetKind       `json:"asset_kind,omitempty"`
+		Name                   string                     `json:"name"`
+		Description            string                     `json:"description,omitempty"`
+		QueryRef               string                     `json:"query_ref,omitempty"`
+		QueryVersion           string                     `json:"query_version,omitempty"`
+		QueryText              string                     `json:"query_text"`
+		Parameters             []savedquery.ParameterSpec `json:"parameters,omitempty"`
+		RequiredSourceIDs      []string                   `json:"required_source_ids,omitempty"`
+		RequiredFieldsBySource map[string][]string        `json:"required_fields_by_source,omitempty"`
+		SharingScope           savedquery.SharingScope    `json:"sharing_scope,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		kind := in.AssetKind
+		if kind == "" {
+			kind = savedquery.AssetSavedSearch
+		}
+		scope := in.SharingScope
+		if scope == "" {
+			scope = savedquery.SharePersonal
+		}
+		rec, code := h.ws.QueryAssets.CreateDraft(ctx, toSavedQueryCaller(ctx, caller), savedquery.CreateAssetRequest{
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			AssetID: in.AssetID, AssetKind: kind, Name: in.Name, Description: in.Description,
+			QueryRef: in.QueryRef, QueryVersion: in.QueryVersion, QueryText: in.QueryText,
+			Parameters: in.Parameters, RequiredSourceIDs: in.RequiredSourceIDs,
+			RequiredFieldsBySource: in.RequiredFieldsBySource, SharingScope: scope,
+			CorrelationID: "inv-sqa-" + caller.PrincipalID,
+		})
+		st, msg := mapQueryErr(code)
+		return map[string]any{"asset": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryVersion(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		AssetID                string                     `json:"asset_id"`
+		ExpectedRevision       uint64                     `json:"expected_rev"`
+		NewQueryVersion        string                     `json:"new_query_version"`
+		QueryText              string                     `json:"query_text"`
+		Parameters             []savedquery.ParameterSpec `json:"parameters,omitempty"`
+		RequiredSourceIDs      []string                   `json:"required_source_ids,omitempty"`
+		RequiredFieldsBySource map[string][]string        `json:"required_fields_by_source,omitempty"`
+		Reason                 string                     `json:"reason,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.QueryAssets.SaveNewVersion(ctx, toSavedQueryCaller(ctx, caller), savedquery.SaveNewVersionRequest{
+			TenantRef: caller.TenantRef, AssetID: in.AssetID, ExpectedRevision: in.ExpectedRevision,
+			NewQueryVersion: in.NewQueryVersion, QueryText: in.QueryText, Parameters: in.Parameters,
+			RequiredSourceIDs: in.RequiredSourceIDs, RequiredFieldsBySource: in.RequiredFieldsBySource,
+			Reason: in.Reason, CorrelationID: "inv-sqa-" + caller.PrincipalID,
+		})
+		st, msg := mapQueryErr(code)
+		return map[string]any{"asset": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryValidate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		AssetID string `json:"asset_id"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.QueryAssets.ValidateCompatibility(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.AssetID, "inv-sqa-"+caller.PrincipalID)
+		st, msg := mapQueryErr(code)
+		return map[string]any{"asset": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryShare(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		AssetID           string                  `json:"asset_id"`
+		ExpectedRevision  uint64                  `json:"expected_rev"`
+		SharingScope      savedquery.SharingScope `json:"sharing_scope"`
+		AllowedTeams      []string                `json:"allowed_teams,omitempty"`
+		AllowedPrincipals []string                `json:"allowed_principals,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.QueryAssets.Share(ctx, toSavedQueryCaller(ctx, caller), savedquery.ShareAssetRequest{
+			TenantRef: caller.TenantRef, AssetID: in.AssetID, ExpectedRevision: in.ExpectedRevision,
+			SharingScope: in.SharingScope, AllowedTeams: in.AllowedTeams, AllowedPrincipals: in.AllowedPrincipals,
+			CorrelationID: "inv-sqa-" + caller.PrincipalID,
+		})
+		st, msg := mapQueryErr(code)
+		return map[string]any{"asset": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryDuplicate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		SourceAssetID string `json:"source_asset_id"`
+		NewAssetID    string `json:"new_asset_id,omitempty"`
+		NewName       string `json:"new_name"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.QueryAssets.Duplicate(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.SourceAssetID, in.NewAssetID, in.NewName, "inv-sqa-"+caller.PrincipalID)
+		st, msg := mapQueryErr(code)
+		return map[string]any{"asset": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryDeprecate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		AssetID             string `json:"asset_id"`
+		ExpectedRevision    uint64 `json:"expected_rev"`
+		Reason              string `json:"reason"`
+		ReplacementAssetRef string `json:"replacement_asset_ref,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.QueryAssets.Deprecate(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.AssetID, in.ExpectedRevision, in.Reason, in.ReplacementAssetRef, "inv-sqa-"+caller.PrincipalID)
+		st, msg := mapQueryErr(code)
+		return map[string]any{"asset": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQuerySupersede(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		OlderID string `json:"older_id"`
+		NewerID string `json:"newer_id"`
+		Reason  string `json:"reason"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		oldRec, newRec, code := h.ws.QueryAssets.Supersede(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.OlderID, in.NewerID, in.Reason, "inv-sqa-"+caller.PrincipalID)
+		st, msg := mapQueryErr(code)
+		return map[string]any{"older": oldRec, "newer": newRec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryArchive(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		AssetID          string `json:"asset_id"`
+		ExpectedRevision uint64 `json:"expected_rev"`
+		Reason           string `json:"reason"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, code := h.ws.QueryAssets.Archive(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.AssetID, in.ExpectedRevision, in.Reason, "inv-sqa-"+caller.PrincipalID)
+		st, msg := mapQueryErr(code)
+		return map[string]any{"asset": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeQueryExecute(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		AssetID         string                      `json:"asset_id"`
+		QueryVersion    string                      `json:"query_version,omitempty"`
+		TimeStart       string                      `json:"time_start"`
+		TimeEnd         string                      `json:"time_end"`
+		ParameterValues []savedquery.ParameterValue `json:"parameter_values,omitempty"`
+		Rationale       string                      `json:"rationale,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		resp, code := h.ws.QueryAssets.ExecuteViaEventSearch(ctx, toSavedQueryCaller(ctx, caller), savedquery.ExecuteAssetRequest{
+			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
+			AssetID: in.AssetID, QueryVersion: in.QueryVersion, TimeStart: in.TimeStart, TimeEnd: in.TimeEnd,
+			AuthorizedSources: append([]string(nil), caller.AuthorizedSources...), ParameterValues: in.ParameterValues,
+			Rationale: in.Rationale, CorrelationID: "inv-sqa-" + caller.PrincipalID,
+		})
+		st, msg := mapQueryErr(code)
+		return map[string]any{"execution": resp}, st, msg
+	})
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-101/102 Case Lifecycle & Saved Views POST Routes (10)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseCreate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HumanID         string              `json:"human_id,omitempty"`
+		Title           string              `json:"title"`
+		Objective       string              `json:"objective"`
+		Scope           string              `json:"scope"`
+		NextAction      string              `json:"next_action,omitempty"`
+		OwnerRef        string              `json:"owner_ref,omitempty"`
+		ContributorRefs []string            `json:"contributor_refs,omitempty"`
+		InitialState    casequeue.CaseState `json:"initial_state,omitempty"`
+		Rationale       string              `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Cases.CreateCase(ctx, toCaseCaller(ctx, caller), casequeue.CreateCaseRequest{
+			HumanID: in.HumanID, Title: in.Title, Objective: in.Objective, Scope: in.Scope,
+			NextAction: in.NextAction, OwnerRef: in.OwnerRef, ContributorRefs: in.ContributorRefs,
+			InitialState: in.InitialState, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"case": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseUpdate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID           string `json:"case_id"`
+		ExpectedRevision uint64 `json:"expected_rev"`
+		Objective        string `json:"objective"`
+		Scope            string `json:"scope"`
+		NextAction       string `json:"next_action,omitempty"`
+		Rationale        string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Cases.UpdateMetadata(ctx, toCaseCaller(ctx, caller), casequeue.UpdateCaseMetadataRequest{
+			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, Objective: in.Objective,
+			Scope: in.Scope, NextAction: in.NextAction, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"case": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseAssign(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID           string   `json:"case_id"`
+		ExpectedRevision uint64   `json:"expected_rev"`
+		OwnerRef         string   `json:"owner_ref"`
+		ContributorRefs  []string `json:"contributor_refs,omitempty"`
+		Rationale        string   `json:"rationale"`
+		FromCaseQueue    bool     `json:"from_case_queue,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Cases.AssignCase(ctx, toCaseCaller(ctx, caller), casequeue.AssignCaseRequest{
+			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, OwnerRef: in.OwnerRef,
+			ContributorRefs: in.ContributorRefs, Rationale: in.Rationale, FromCaseQueue: in.FromCaseQueue,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"case": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseTransition(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID           string              `json:"case_id"`
+		ExpectedRevision uint64              `json:"expected_rev"`
+		TargetState      casequeue.CaseState `json:"target_state"`
+		Rationale        string              `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Cases.TransitionState(ctx, toCaseCaller(ctx, caller), casequeue.TransitionCaseRequest{
+			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, TargetState: in.TargetState, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"case": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseLinkIncident(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID           string `json:"case_id"`
+		ExpectedRevision uint64 `json:"expected_rev"`
+		IncidentID       string `json:"incident_id"`
+		Rationale        string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		ctxWithPrincipal := WithCommandIncidentPrincipal(ctx, caller.PrincipalID)
+		res, err := h.ws.Cases.LinkIncident(ctxWithPrincipal, toCaseCaller(ctx, caller), in.CaseID, in.ExpectedRevision, in.IncidentID, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"link": res}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptHunt(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		Promotion *hunt.CasePromotionPackage `json:"promotion"`
+		Title     string                     `json:"title"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Cases.AcceptHuntPromotion(ctx, toCaseCaller(ctx, caller), in.Promotion, in.Title)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"case": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptSearchLink(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ExpectedRevision uint64                      `json:"expected_rev"`
+		Draft            *search.CaseResultLinkDraft `json:"draft"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Cases.AcceptEventSearchLink(ctx, toCaseCaller(ctx, caller), in.ExpectedRevision, in.Draft)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"case": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptInspectionLink(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ExpectedRevision uint64                         `json:"expected_rev"`
+		Draft            *inspection.CaseEventLinkDraft `json:"draft"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Cases.AcceptEventInspectionLink(ctx, toCaseCaller(ctx, caller), in.ExpectedRevision, in.Draft)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"case": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseViewSave(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ViewID           string   `json:"view_id,omitempty"`
+		ExpectedRevision uint64   `json:"expected_rev,omitempty"`
+		Name             string   `json:"name"`
+		Version          string   `json:"version"`
+		SharedWith       []string `json:"shared_with,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.SavedViews.SaveView(ctx, toCaseCaller(ctx, caller), casequeue.SaveViewRequest{
+			ViewID: in.ViewID, ExpectedRevision: in.ExpectedRevision, Name: in.Name, Version: in.Version, SharedWith: in.SharedWith,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"view": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeCaseViewRevoke(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ViewID    string `json:"view_id"`
+		Rationale string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.SavedViews.RevokeView(ctx, toCaseCaller(ctx, caller), in.ViewID, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"view": rec}, st, msg
+	})
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-103 Hypothesis POST Routes (4)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeHypPropose(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID               string   `json:"case_id"`
+		Statement            string   `json:"statement"`
+		ConfirmationCriteria string   `json:"confirmation_criteria"`
+		RefutationCriteria   string   `json:"refutation_criteria"`
+		AIProposed           bool     `json:"ai_proposed,omitempty"`
+		AgentRef             string   `json:"agent_ref,omitempty"`
+		AgentVersion         string   `json:"agent_version,omitempty"`
+		ToolCallRefs         []string `json:"tool_call_refs,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Hypotheses.ProposeHypothesis(ctx, toCaseCaller(ctx, caller), casequeue.ProposeHypothesisRequest{
+			CaseID: in.CaseID, Statement: in.Statement, ConfirmationCriteria: in.ConfirmationCriteria,
+			RefutationCriteria: in.RefutationCriteria, AIProposed: in.AIProposed, AgentRef: in.AgentRef,
+			AgentVersion: in.AgentVersion, ToolCallRefs: in.ToolCallRefs,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"hypothesis": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHypLinkEvidence(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HypothesisID string `json:"hypothesis_id"`
+		EvidenceID   string `json:"evidence_id"`
+		Relation     string `json:"relation"`
+		Rationale    string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Hypotheses.LinkEvidence(ctx, toCaseCaller(ctx, caller), in.HypothesisID, in.EvidenceID, in.Relation, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"hypothesis": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHypTransition(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		HypothesisID string                    `json:"hypothesis_id"`
+		TargetState  casequeue.HypothesisState `json:"target_state"`
+		Rationale    string                    `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Hypotheses.TransitionState(ctx, toCaseCaller(ctx, caller), in.HypothesisID, in.TargetState, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"hypothesis": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeHypSupersede(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		OlderID    string `json:"older_id"`
+		Statement  string `json:"statement"`
+		Confirm    string `json:"confirmation_criteria"`
+		Refute     string `json:"refutation_criteria"`
+		Rationale  string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Hypotheses.SupersedeHypothesis(ctx, toCaseCaller(ctx, caller), in.OlderID, in.Statement, in.Confirm, in.Refute, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"hypothesis": rec}, st, msg
+	})
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-104 Entities & Relationships POST Routes (7)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeEntityRegister(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID     string                `json:"case_id"`
+		EntityType string                `json:"entity_type"`
+		Value      string                `json:"value"`
+		State      casequeue.EntityState `json:"state"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.ObjectLinks.RegisterEntity(ctx, toCaseCaller(ctx, caller), in.CaseID, in.EntityType, in.Value, in.State)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"entity": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEntityAnnotate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		EntityID         string   `json:"entity_id"`
+		ExpectedRevision uint64   `json:"expected_rev"`
+		Body             string   `json:"body"`
+		Aliases          []string `json:"aliases,omitempty"`
+		Rationale        string   `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.ObjectLinks.AnnotateEntity(ctx, toCaseCaller(ctx, caller), casequeue.AnnotateEntityRequest{
+			EntityID: in.EntityID, ExpectedRevision: in.ExpectedRevision, Body: in.Body, Aliases: in.Aliases, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"entity": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEntityPivot(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		EntityID       string                      `json:"entity_id"`
+		Target         casequeue.EntityPivotTarget `json:"target"`
+		TimeStart      time.Time                   `json:"time_start"`
+		TimeEnd        time.Time                   `json:"time_end"`
+		IncludeAliases bool                        `json:"include_aliases,omitempty"`
+		ReturnOrigin   string                      `json:"return_origin,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		draft, err := h.ws.ObjectLinks.PrepareEntityPivot(ctx, toCaseCaller(ctx, caller), casequeue.PrepareEntityPivotRequest{
+			EntityID: in.EntityID, Target: in.Target, TimeStart: in.TimeStart, TimeEnd: in.TimeEnd,
+			IncludeAliases: in.IncludeAliases, ReturnOrigin: in.ReturnOrigin,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"pivot": draft}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEntityLink(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID       string    `json:"case_id"`
+		FromKind     string    `json:"from_kind"`
+		FromID       string    `json:"from_id"`
+		ToKind       string    `json:"to_kind"`
+		ToID         string    `json:"to_id"`
+		RelationType string    `json:"relation_type"`
+		SourceRef    string    `json:"source_ref"`
+		ObservedAt   time.Time `json:"observed_at"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.ObjectLinks.LinkObjects(ctx, toCaseCaller(ctx, caller), casequeue.LinkObjectsRequest{
+			CaseID: in.CaseID, FromKind: in.FromKind, FromID: in.FromID, ToKind: in.ToKind, ToID: in.ToID,
+			RelationType: in.RelationType, SourceRef: in.SourceRef, ObservedAt: in.ObservedAt,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"link": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEntityFlagConflict(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		EntityID string `json:"entity_id"`
+		Note     string `json:"note"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.ObjectLinks.FlagConflict(ctx, toCaseCaller(ctx, caller), in.EntityID, in.Note)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"entity": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEntityProposeMerge(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		SourceID  string `json:"source_id"`
+		TargetID  string `json:"target_id"`
+		Rationale string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		prop, err := h.ws.ObjectLinks.ProposeMerge(ctx, toCaseCaller(ctx, caller), in.SourceID, in.TargetID, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"proposal": prop}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEntityApproveMerge(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ProposalID string `json:"proposal_id"`
+		Rationale  string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		prop, err := h.ws.ObjectLinks.ApproveMergeBySharedOwner(ctx, toCaseCaller(ctx, caller), in.ProposalID, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"proposal": prop}, st, msg
+	})
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-105 Artifact POST Routes (7)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeArtifactRegister(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID            string `json:"case_id"`
+		ArtifactType      string `json:"artifact_type"`
+		Origin            string `json:"origin,omitempty"`
+		AcquisitionMethod string `json:"acquisition_method,omitempty"`
+		SourceRef         string `json:"source_ref,omitempty"`
+		DigestRef         string `json:"digest_ref,omitempty"`
+		Restricted        bool   `json:"restricted,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Artifacts.RegisterArtifact(ctx, toCaseCaller(ctx, caller), casequeue.RegisterArtifactRequest{
+			CaseID: in.CaseID, ArtifactType: in.ArtifactType, Origin: in.Origin,
+			AcquisitionMethod: in.AcquisitionMethod, SourceRef: in.SourceRef,
+			DigestRef: in.DigestRef, Restricted: in.Restricted,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"artifact": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeArtifactAcceptProposal(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		Draft             *inspection.ArtifactProposalDraft `json:"draft"`
+		ArtifactType      string                            `json:"artifact_type"`
+		AcquisitionMethod string                            `json:"acquisition_method"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Artifacts.AcceptArtifactProposal(ctx, toCaseCaller(ctx, caller), in.Draft, in.ArtifactType, in.AcquisitionMethod)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"artifact": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeArtifactPromoteAttachment(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID            string `json:"case_id"`
+		AttachmentID      string `json:"attachment_id"`
+		OriginNoteRef     string `json:"origin_note_ref"`
+		ArtifactType      string `json:"artifact_type"`
+		AcquisitionMethod string `json:"acquisition_method"`
+		Rationale         string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Artifacts.PromoteAttachmentToArtifact(ctx, toCaseCaller(ctx, caller), in.CaseID, in.AttachmentID, in.OriginNoteRef, in.ArtifactType, in.AcquisitionMethod, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"artifact": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeArtifactDerivative(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ParentID       string `json:"parent_id"`
+		ArtifactType   string `json:"artifact_type"`
+		Transformation string `json:"transformation"`
+		Producer       string `json:"producer"`
+		Rationale      string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Artifacts.CreateDerivative(ctx, toCaseCaller(ctx, caller), in.ParentID, in.ArtifactType, in.Transformation, in.Producer, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"artifact": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeArtifactMarkCandidate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ArtifactID string `json:"artifact_id"`
+		Rationale  string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Artifacts.MarkCandidateEvidence(ctx, toCaseCaller(ctx, caller), in.ArtifactID, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"artifact": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeArtifactRetire(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ArtifactID string `json:"artifact_id"`
+		Rationale  string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Artifacts.RetireArtifact(ctx, toCaseCaller(ctx, caller), in.ArtifactID, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"artifact": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeArtifactExportPrep(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		ArtifactID         string `json:"artifact_id"`
+		Format             string `json:"format"`
+		Classification     string `json:"classification"`
+		RecipientRef       string `json:"recipient_ref"`
+		IncludeDerivatives bool   `json:"include_derivatives,omitempty"`
+		AllowRestricted    bool   `json:"allow_restricted,omitempty"`
+		Rationale          string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		pkg, err := h.ws.Artifacts.PrepareArtifactExport(ctx, toCaseCaller(ctx, caller), casequeue.PrepareArtifactExportRequest{
+			ArtifactID: in.ArtifactID, Format: in.Format, Classification: in.Classification,
+			RecipientRef: in.RecipientRef, IncludeDerivatives: in.IncludeDerivatives,
+			AllowRestricted: in.AllowRestricted, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"export_package": pkg}, st, msg
+	})
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-107/108 Evidence Creation & Qualification POST Routes (8)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceCreate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID            string   `json:"case_id"`
+		SourceKind        string   `json:"source_kind"`
+		SourceID          string   `json:"source_id"`
+		Origin            string   `json:"origin"`
+		AcquisitionMethod string   `json:"acquisition_method"`
+		QualificationNote string   `json:"qualification_note,omitempty"`
+		ContentDigest     string   `json:"content_digest,omitempty"`
+		Transformations   []string `json:"transformations,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Evidence.CreateEvidence(ctx, toCaseCaller(ctx, caller), casequeue.CreateEvidenceRequest{
+			CaseID: in.CaseID, SourceKind: in.SourceKind, SourceID: in.SourceID, Origin: in.Origin,
+			AcquisitionMethod: in.AcquisitionMethod, QualificationNote: in.QualificationNote,
+			ContentDigest: in.ContentDigest, Transformations: in.Transformations,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"evidence": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceAcceptCandidate(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		Draft             *inspection.EvidenceCandidateDraft `json:"draft"`
+		AcquisitionMethod string                             `json:"acquisition_method"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Evidence.AcceptEvidenceCandidate(ctx, toCaseCaller(ctx, caller), in.Draft, in.AcquisitionMethod)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"evidence": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceQualify(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		EvidenceID          string                       `json:"evidence_id"`
+		TargetQualification casequeue.QualificationState `json:"target_qualification"`
+		Integrity           casequeue.DimensionAssessment `json:"integrity"`
+		Relevance           casequeue.DimensionAssessment `json:"relevance"`
+		Reliability         casequeue.DimensionAssessment `json:"reliability"`
+		Confidence          casequeue.DimensionAssessment `json:"confidence"`
+		CollectionRationale string                       `json:"collection_rationale,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		res, err := h.ws.Evidence.ReviewAndQualify(ctx, toCaseCaller(ctx, caller), casequeue.QualifyEvidenceRequest{
+			EvidenceID: in.EvidenceID, TargetQualification: in.TargetQualification,
+			Integrity: in.Integrity, Relevance: in.Relevance, Reliability: in.Reliability,
+			Confidence: in.Confidence, CollectionRationale: in.CollectionRationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"qualification": res}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceContest(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		EvidenceID string `json:"evidence_id"`
+		Reason     string `json:"reason"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, notified, err := h.ws.Evidence.ContestEvidence(ctx, toCaseCaller(ctx, caller), in.EvidenceID, in.Reason)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"evidence": rec, "notified_findings": notified}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceResolveContest(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		EvidenceID          string                       `json:"evidence_id"`
+		ContestID           string                       `json:"contest_id"`
+		ExpectedRevision    uint64                       `json:"expected_rev"`
+		Disposition         casequeue.ContestDisposition `json:"disposition"`
+		ResolutionRationale string                       `json:"resolution_rationale"`
+		CollectionRationale string                       `json:"collection_rationale,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		res, err := h.ws.Evidence.ResolveContest(ctx, toCaseCaller(ctx, caller), casequeue.ResolveContestRequest{
+			EvidenceID: in.EvidenceID, ContestID: in.ContestID, ExpectedRevision: in.ExpectedRevision,
+			Disposition: in.Disposition, ResolutionRationale: in.ResolutionRationale, CollectionRationale: in.CollectionRationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"resolution": res}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceSupersede(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		OlderEvidenceID   string   `json:"older_evidence_id"`
+		ExpectedRevision  uint64   `json:"expected_rev"`
+		SourceKind        string   `json:"source_kind"`
+		SourceID          string   `json:"source_id"`
+		Origin            string   `json:"origin"`
+		AcquisitionMethod string   `json:"acquisition_method"`
+		QualificationNote string   `json:"qualification_note,omitempty"`
+		ContentDigest     string   `json:"content_digest,omitempty"`
+		Transformations   []string `json:"transformations,omitempty"`
+		Rationale         string   `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		res, err := h.ws.Evidence.SupersedeEvidence(ctx, toCaseCaller(ctx, caller), casequeue.SupersedeEvidenceRequest{
+			OlderEvidenceID: in.OlderEvidenceID, ExpectedRevision: in.ExpectedRevision,
+			SourceKind: in.SourceKind, SourceID: in.SourceID, Origin: in.Origin,
+			AcquisitionMethod: in.AcquisitionMethod, QualificationNote: in.QualificationNote,
+			ContentDigest: in.ContentDigest, Transformations: in.Transformations, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"supersession": res}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceWithdraw(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		EvidenceID string `json:"evidence_id"`
+		Reason     string `json:"reason"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, notified, err := h.ws.Evidence.WithdrawEvidence(ctx, toCaseCaller(ctx, caller), in.EvidenceID, in.Reason)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"evidence": rec, "notified_findings": notified}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeEvidenceExportPrep(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID          string   `json:"case_id"`
+		EvidenceIDs     []string `json:"evidence_ids"`
+		Format          string   `json:"format"`
+		Classification  string   `json:"classification"`
+		RecipientRef    string   `json:"recipient_ref"`
+		AllowRestricted bool     `json:"allow_restricted,omitempty"`
+		Rationale       string   `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		pkg, err := h.ws.Evidence.PrepareEvidenceExportPackage(ctx, toCaseCaller(ctx, caller), casequeue.PrepareEvidenceExportRequest{
+			CaseID: in.CaseID, EvidenceIDs: in.EvidenceIDs, Format: in.Format,
+			Classification: in.Classification, RecipientRef: in.RecipientRef,
+			AllowRestricted: in.AllowRestricted, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"export_package": pkg}, st, msg
+	})
+}
+
+// -------------------------------------------------------------------------
+// CAP-INV-109 Finding POST Routes (7)
+// -------------------------------------------------------------------------
+
+func (h *fullInvestigateWorkbenchHandler) routeFindingAuthor(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		CaseID                string   `json:"case_id"`
+		Title                 string   `json:"title"`
+		Summary               string   `json:"summary"`
+		SupportingEvidenceIDs []string `json:"supporting_evidence_ids"`
+		ContradictingIDs      []string `json:"contradicting_ids,omitempty"`
+		HypothesisIDs         []string `json:"hypothesis_ids,omitempty"`
+		AIProposed            bool     `json:"ai_proposed,omitempty"`
+		AgentRef              string   `json:"agent_ref,omitempty"`
+		AgentVersion          string   `json:"agent_version,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Findings.AuthorFinding(ctx, toCaseCaller(ctx, caller), casequeue.AuthorFindingRequest{
+			CaseID: in.CaseID, Title: in.Title, Summary: in.Summary,
+			SupportingEvidenceIDs: in.SupportingEvidenceIDs, ContradictingIDs: in.ContradictingIDs,
+			HypothesisIDs: in.HypothesisIDs, AIProposed: in.AIProposed, AgentRef: in.AgentRef, AgentVersion: in.AgentVersion,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"finding": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeFindingSubmitReview(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		FindingID string `json:"finding_id"`
+		Rationale string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Findings.SubmitForReview(ctx, toCaseCaller(ctx, caller), in.FindingID, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"finding": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeFindingConfirm(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		FindingID                  string `json:"finding_id"`
+		ReviewMethod               string `json:"review_method"`
+		Rationale                  string `json:"rationale"`
+		AcknowledgedContradictions bool   `json:"acknowledged_contradictions,omitempty"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Findings.ConfirmFinding(ctx, toCaseCaller(ctx, caller), casequeue.ConfirmFindingRequest{
+			FindingID: in.FindingID, ReviewMethod: in.ReviewMethod, Rationale: in.Rationale,
+			AcknowledgedContradictions: in.AcknowledgedContradictions,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"finding": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeFindingDispute(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		FindingID string `json:"finding_id"`
+		Reason    string `json:"reason"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Findings.DisputeFinding(ctx, toCaseCaller(ctx, caller), in.FindingID, in.Reason)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"finding": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeFindingSupersede(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		OlderID       string   `json:"older_id"`
+		NewTitle      string   `json:"new_title"`
+		NewSummary    string   `json:"new_summary"`
+		Rationale     string   `json:"rationale"`
+		NewSupportIDs []string `json:"new_support_ids"`
+	}
+	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Findings.SupersedeFinding(ctx, toCaseCaller(ctx, caller), in.OlderID, in.NewTitle, in.NewSummary, in.Rationale, in.NewSupportIDs)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"finding": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeFindingWithdraw(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		FindingID        string `json:"finding_id"`
+		ExpectedRevision uint64 `json:"expected_rev"`
+		Rationale        string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		rec, err := h.ws.Findings.WithdrawFinding(ctx, toCaseCaller(ctx, caller), casequeue.WithdrawFindingRequest{
+			FindingID: in.FindingID, ExpectedRevision: in.ExpectedRevision, Rationale: in.Rationale,
+		})
+		st, msg := mapCaseErr(err)
+		return map[string]any{"finding": rec}, st, msg
+	})
+}
+
+func (h *fullInvestigateWorkbenchHandler) routeFindingActionRequestPrep(w http.ResponseWriter, r *http.Request) {
+	type reqT struct {
+		FindingID      string `json:"finding_id"`
+		ProposedAction string `json:"proposed_action"`
+		Rationale      string `json:"rationale"`
+	}
+	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		draft, err := h.ws.Findings.PrepareActionRequestInput(ctx, toCaseCaller(ctx, caller), in.FindingID, in.ProposedAction, in.Rationale)
+		st, msg := mapCaseErr(err)
+		return map[string]any{"action_request_input": draft}, st, msg
+	})
+}

@@ -5,7 +5,7 @@
   "certification_lot": "E11-REMED-008A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "0a08d1626e12b38e513bb6e9eb0011a45ce352e0",
+  "reconciled_main_commit": "0363c42265d5fa56b3fe76717cde7ed9d3bdfa42",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_external_blocked_in_denominator": true,
@@ -20,34 +20,34 @@
     "separate_bounded_preparation_capabilities": 2,
     "not_started_capabilities": 461,
     "capabilities_with_implementation": 35,
-    "capabilities_integrated_product_verified": 6,
-    "capabilities_integration_tested_domain": 29,
-    "capabilities_verified_bounded": 6,
-    "capabilities_verified_domain_bounded": 29,
+    "capabilities_integrated_product_verified": 24,
+    "capabilities_integration_tested_domain": 11,
+    "capabilities_verified_bounded": 26,
+    "capabilities_verified_domain_bounded": 9,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
     "capabilities_formally_ledgered": 9,
-    "capabilities_ledgered_settled": 8,
-    "capabilities_ledgered_in_flight": 1,
+    "capabilities_ledgered_settled": 9,
+    "capabilities_ledgered_in_flight": 0,
     "ledgered_percent_of_catalog": 1.81,
-    "global_runtime_coverage_percent": 90.94,
+    "global_runtime_coverage_percent": 91.07,
     "work_graph_total_units": 254,
-    "work_graph_accepted_units": 239
+    "work_graph_accepted_units": 241
   },
   "engaged_summary": {
     "capabilities": 35,
     "total_obligations": 324,
-    "complete": 233,
-    "partial": 29,
+    "complete": 253,
+    "partial": 9,
     "absent": 0,
     "external_blocked": 62,
     "unverified": 0,
-    "strict_completeness_percent": 71.91,
+    "strict_completeness_percent": 78.09,
     "actionable_obligations": 262,
-    "actionable_completeness_percent": 88.93,
+    "actionable_completeness_percent": 96.56,
     "verdicts": {
-      "VERIFIED_BOUNDED": 6,
-      "VERIFIED_DOMAIN_BOUNDED": 29
+      "VERIFIED_BOUNDED": 26,
+      "VERIFIED_DOMAIN_BOUNDED": 9
     }
   },
   "bounded_preparations_summary": {
@@ -95,40 +95,40 @@
       "domain": "Investigate — Signals & Hunt",
       "capabilities": 4,
       "total_obligations": 41,
-      "complete": 31,
-      "partial": 2,
+      "complete": 33,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 8,
       "unverified": 0,
-      "strict_completeness_percent": 75.61,
+      "strict_completeness_percent": 80.49,
       "actionable_obligations": 33,
-      "actionable_completeness_percent": 93.94
+      "actionable_completeness_percent": 100.0
     },
     {
       "domain": "Investigate — Cases & Evidence",
       "capabilities": 9,
       "total_obligations": 81,
-      "complete": 56,
-      "partial": 9,
+      "complete": 65,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 16,
       "unverified": 0,
-      "strict_completeness_percent": 69.14,
+      "strict_completeness_percent": 80.25,
       "actionable_obligations": 65,
-      "actionable_completeness_percent": 86.15
+      "actionable_completeness_percent": 100.0
     },
     {
       "domain": "Command — Incidents & Work Queue",
       "capabilities": 10,
       "total_obligations": 90,
-      "complete": 61,
-      "partial": 9,
+      "complete": 70,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 20,
       "unverified": 0,
-      "strict_completeness_percent": 67.78,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 70,
-      "actionable_completeness_percent": 87.14
+      "actionable_completeness_percent": 100.0
     }
   ],
   "capability_dashboard": [
@@ -451,21 +451,19 @@
       "module": "product-runtime/hunt-management + case-search-workbench",
       "ledgered": true,
       "total_obligations": 10,
-      "complete": 7,
-      "partial": 1,
+      "complete": 8,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 70.0,
+      "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
-      "actionable_completeness_percent": 87.5,
-      "measured_module_coverage_percent": 90.6,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-005-08"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount /investigate/hunts HTML/HTTP UI; resolve OPEN-013 & Detection/Govern handoffs"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013/014 external governance; ready for production deployment"
     },
     {
       "capability": "CAP-INV-006",
@@ -474,21 +472,19 @@
       "module": "product-runtime/saved-query-assets + case-search-workbench",
       "ledgered": true,
       "total_obligations": 10,
-      "complete": 7,
-      "partial": 1,
+      "complete": 8,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 70.0,
+      "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
-      "actionable_completeness_percent": 87.5,
-      "measured_module_coverage_percent": 91.8,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-006-08"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount /investigate/saved-queries HTML/HTTP UI; connect Shared Query engine & CAP-SET-012"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013; external Detect rule conversion remains separate capability"
     },
     {
       "capability": "CAP-INV-101",
@@ -497,21 +493,19 @@
       "module": "product-runtime/case-queue + case-search-workbench",
       "ledgered": true,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-101-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount /investigate/cases HTML/HTTP UI; resolve OPEN-013 & Shared Export engine"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013; integrate external Shared Export backend"
     },
     {
       "capability": "CAP-INV-102",
@@ -520,21 +514,19 @@
       "module": "product-runtime/case-queue + case-search-workbench",
       "ledgered": false,
       "total_obligations": 10,
-      "complete": 7,
-      "partial": 1,
+      "complete": 8,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 70.0,
+      "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
-      "actionable_completeness_percent": 87.5,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-102-08"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Case Workspace CRUD HTML/HTTP UI; connect Govern Action Request engine"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013; integrate external IAM/Govern handoffs"
     },
     {
       "capability": "CAP-INV-103",
@@ -543,21 +535,19 @@
       "module": "product-runtime/case-queue",
       "ledgered": false,
       "total_obligations": 8,
-      "complete": 5,
-      "partial": 1,
+      "complete": 6,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 62.5,
+      "strict_completeness_percent": 75.0,
       "actionable_obligations": 6,
-      "actionable_completeness_percent": 83.33,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-103-06"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Hypothesis comparison & lifecycle HTML UI (E12-PROD-003A-HTTPINV); resolve OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 external governance"
     },
     {
       "capability": "CAP-INV-104",
@@ -566,21 +556,19 @@
       "module": "product-runtime/case-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-104-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Entity Graph & pivot HTML UI (E12-PROD-003A-HTTPINV); resolve OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013; integrate external Shared Entity resolution service"
     },
     {
       "capability": "CAP-INV-105",
@@ -589,21 +577,19 @@
       "module": "product-runtime/case-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-105-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Artifact inspector & export-prep HTML UI (E12-PROD-003A-HTTPINV); integrate external blob storage & OPEN-014"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Integrate external immutable blob/WORM storage and resolve OPEN-014"
     },
     {
       "capability": "CAP-INV-107",
@@ -612,21 +598,19 @@
       "module": "product-runtime/case-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-107-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Evidence supersession & custody export HTML UI (E12-PROD-003A-HTTPINV); resolve OPEN-013/014"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013/014 and integrate external custody/export backend"
     },
     {
       "capability": "CAP-INV-108",
@@ -635,21 +619,19 @@
       "module": "product-runtime/case-queue",
       "ledgered": false,
       "total_obligations": 8,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 75.0,
+      "strict_completeness_percent": 87.5,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-108-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Evidence Review & contest resolution HTML UI (E12-PROD-003A-HTTPINV); resolve OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 external governance"
     },
     {
       "capability": "CAP-INV-109",
@@ -658,21 +640,19 @@
       "module": "product-runtime/case-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 91.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-INV-109-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Findings lifecycle & withdrawal HTML UI (E12-PROD-003A-HTTPINV); resolve OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 92.1,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and integrate external Govern Action Request backend"
     },
     {
       "capability": "CAP-INV-110",
@@ -681,21 +661,19 @@
       "module": "product-runtime/investigation-timeline + command-investigate-host",
       "ledgered": false,
       "total_obligations": 10,
-      "complete": 8,
-      "partial": 1,
+      "complete": 9,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 80.0,
+      "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
-      "actionable_completeness_percent": 88.89,
-      "measured_module_coverage_percent": 92.3,
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.5,
       "integration_level": "PRODUCT_VERIFIED",
-      "residual_non_external_gaps": [
-        "OBL-INV-110-09"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Connect external Reporting/Govern consumers & resolve OPEN-013"
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect external production source previewers"
     },
     {
       "capability": "CAP-CMD-101",
@@ -712,7 +690,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.9,
+      "measured_module_coverage_percent": 91.2,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -725,21 +703,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-102-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST assignment HTTP/UI routes; integrate enterprise HR/IAM directory & OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect external IAM/HR directory"
     },
     {
       "capability": "CAP-CMD-103",
@@ -748,21 +724,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 8,
-      "complete": 5,
-      "partial": 1,
+      "complete": 6,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 62.5,
+      "strict_completeness_percent": 75.0,
       "actionable_obligations": 6,
-      "actionable_completeness_percent": 83.33,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-103-06"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST ownership HTTP/UI routes; connect Govern approver engine & OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect external CMDB/canonical ownership register"
     },
     {
       "capability": "CAP-CMD-104",
@@ -771,21 +745,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-104-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST priority/severity HTTP/UI routes; resolve OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect upstream source factor feeds"
     },
     {
       "capability": "CAP-CMD-105",
@@ -794,21 +766,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-105-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST SLA pause/resume HTTP/UI routes; connect external SLA Calendar/Policy owner"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect authoritative SLA policy/calendar owner"
     },
     {
       "capability": "CAP-CMD-106",
@@ -817,21 +787,19 @@
       "module": "product-runtime/work-queue + command-investigate-host",
       "ledgered": false,
       "total_obligations": 10,
-      "complete": 7,
-      "partial": 1,
+      "complete": 8,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 70.0,
+      "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
-      "actionable_completeness_percent": 87.5,
-      "measured_module_coverage_percent": 90.9,
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
       "integration_level": "PRODUCT_VERIFIED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-106-08"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST Incident mutation HTTP/UI routes (read detail mounted); connect Alert/Govern owners"
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect live Govern Decision/Result runtime"
     },
     {
       "capability": "CAP-CMD-107",
@@ -840,21 +808,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-107-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST Task CRUD/dependency HTTP/UI routes; resolve OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect live Govern/Investigate external bridges"
     },
     {
       "capability": "CAP-CMD-108",
@@ -863,21 +829,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-108-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST bulk preview/execute/retry HTML UI (E12-PROD-003A-HTTPINV); connect Shared Export"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect external Shared Export backend"
     },
     {
       "capability": "CAP-CMD-109",
@@ -886,21 +850,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 8,
-      "complete": 5,
-      "partial": 1,
+      "complete": 6,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 62.5,
+      "strict_completeness_percent": 75.0,
       "actionable_obligations": 6,
-      "actionable_completeness_percent": 83.33,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-109-06"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST acknowledge/refresh HTTP/UI routes; connect external live source heartbeat owner"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Connect upstream telemetry/source freshness publishers"
     },
     {
       "capability": "CAP-CMD-110",
@@ -909,21 +871,19 @@
       "module": "product-runtime/work-queue",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.9,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-CMD-110-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount POST escalation HTTP/UI routes; connect external Notification & Govern Decision/Run engines"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 91.2,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013 and connect live Govern Action Request & notification channels"
     }
   ],
   "bounded_preparations_dashboard": [
@@ -2668,11 +2628,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/hunt-management.md#§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/hunt-management.md",
       "summary": "Mounted Hunt workspace HTTP/UI surface rendering 7 UI states on /investigate/hunts",
-      "status": "PARTIAL",
-      "code": "product-runtime/hunt-management/projection.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/case-search-workbench/lot7_context_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Hunt HTML/HTTP UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-005-09",
@@ -2788,11 +2748,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/saved-searches-and-query-assets.md#§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/saved-searches-and-query-assets.md",
       "summary": "Mounted Saved Searches HTTP/UI surface rendering 7 UI states on /investigate/saved-queries",
-      "status": "PARTIAL",
-      "code": "product-runtime/saved-query-assets/projection.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/case-search-workbench/lot7_context_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Saved Queries HTML/HTTP UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-006-09",
@@ -2896,11 +2856,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-queue.md#§15,§17",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-queue.md",
       "summary": "Mounted Case Queue HTTP/UI surface rendering 7 UI states, Inspector focus & scroll restore on /investigate/cases",
-      "status": "PARTIAL",
-      "code": "product-runtime/case-queue/projection.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/case-search-workbench/lot7_context_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Case Queue HTML/HTTP UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-101-08",
@@ -3016,11 +2976,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-lifecycle-and-coordination.md#§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-lifecycle-and-coordination.md",
       "summary": "Mounted Case Workspace HTTP/UI surface rendering 7 UI states & stale-mutation guard",
-      "status": "PARTIAL",
-      "code": "product-runtime/investigation-timeline/case_html.go,product-runtime/case-queue/case_lifecycle.go",
-      "tests": "product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Timeline HTML mounted; Case Workspace CRUD HTML/HTTP UI not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-102-09",
@@ -3112,11 +3072,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/hypothesis-management.md#§11,§12,§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/hypothesis-management.md",
       "summary": "Side-by-side multi-Hypothesis comparison projection & mounted Hypothesis UI rendering 7 states",
-      "status": "PARTIAL",
-      "code": "product-runtime/case-queue/{case_lifecycle,domain_extensions}.go",
-      "tests": "product-runtime/case-queue/{services,increment2_domain}_test.go; product-runtime/case-search-workbench/increment2_wiring_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "CompareHypotheses domain helper complete (E12-PROD-002A-DOMAIN); mounted Hypothesis HTML UI pending E12-PROD-003A-HTTPINV"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-103-07",
@@ -3220,11 +3180,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/entity-and-relationship-management.md#§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/entity-and-relationship-management.md",
       "summary": "Mounted Entity Graph / Inspection UI rendering 7 states with sensitive-identifier masking",
-      "status": "PARTIAL",
-      "code": "product-runtime/case-queue/case_lifecycle.go",
-      "tests": "product-runtime/case-queue/services_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Entity Graph HTML/HTTP UI"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-104-08",
@@ -3328,11 +3288,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/artifact-management.md#§12,§15,§16",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/artifact-management.md",
       "summary": "Artifact export request prep & mounted Artifact inspector UI rendering 7 states",
-      "status": "PARTIAL",
-      "code": "product-runtime/case-queue/{evidence_findings,domain_extensions}.go",
-      "tests": "product-runtime/case-queue/{services,increment2_domain}_test.go; product-runtime/case-search-workbench/increment2_wiring_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "PrepareArtifactExport OPEN-014 domain helper complete (E12-PROD-002A-DOMAIN); mounted Artifact HTML UI pending E12-PROD-003A-HTTPINV"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-105-08",
@@ -3436,11 +3396,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/evidence-creation-and-management.md#§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/evidence-creation-and-management.md",
       "summary": "Mounted Evidence Creation/Board UI rendering 7 states",
-      "status": "PARTIAL",
-      "code": "product-runtime/case-queue/evidence_findings.go",
-      "tests": "product-runtime/case-queue/services_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Evidence Board HTML/HTTP UI"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-107-08",
@@ -3544,11 +3504,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/evidence-review-and-qualification.md#§10,§12,§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/evidence-review-and-qualification.md",
       "summary": "Dedicated Contest resolution workflow (ResolveContest record/disposition) & mounted Evidence Review UI rendering 7 states",
-      "status": "PARTIAL",
-      "code": "product-runtime/case-queue/{store,evidence_findings,domain_extensions}.go",
-      "tests": "product-runtime/case-queue/{services,increment2_domain}_test.go; product-runtime/case-search-workbench/increment2_wiring_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "ResolveContest SoD domain workflow complete (E12-PROD-002A-DOMAIN); mounted Evidence Review HTML UI pending E12-PROD-003A-HTTPINV"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-108-08",
@@ -3640,11 +3600,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/finding-management.md#§10,§12,§14,§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/finding-management.md",
       "summary": "Dedicated Finding withdrawal transition (WithdrawFinding -> withdrawn w/ rationale) & mounted Finding UI rendering 7 states",
-      "status": "PARTIAL",
-      "code": "product-runtime/case-queue/{store,evidence_findings,domain_extensions}.go",
-      "tests": "product-runtime/case-queue/{services,increment2_domain}_test.go; product-runtime/case-search-workbench/increment2_wiring_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "WithdrawFinding non-destructive domain workflow complete (E12-PROD-002A-DOMAIN); mounted Findings HTML UI pending E12-PROD-003A-HTTPINV"
+      "status": "COMPLETE",
+      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-109-08",
@@ -3772,11 +3732,11 @@
       "spec_ref": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/investigation-timeline.md#§12,§15",
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/investigation-timeline.md",
       "summary": "Mounted HTTP POST mutation routes & interactive HTML forms for creating/correcting Timeline entries",
-      "status": "PARTIAL",
-      "code": "product-runtime/investigation-timeline/{durable_service,case_http}.go",
-      "tests": "product-runtime/investigation-timeline/durable_service_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "GET /case-timeline mounted; POST create/correct HTTP routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/investigation-timeline/{durable_service,timeline_mutations_http}.go; product-runtime/command-investigate-host/interactive_http.go; product-runtime/case-search-workbench/investigate_http.go",
+      "tests": "product-runtime/investigation-timeline/timeline_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go; product-runtime/case-search-workbench/investigate_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-INV-110-10",
@@ -3988,11 +3948,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/work-assignment.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/work-assignment.md",
       "summary": "Mounted HTTP POST assignment endpoints & interactive assignment UI controls",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_services,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Read-only GET Work Queue/Detail mounted; POST assignment HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-102-08",
@@ -4084,11 +4044,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/operational-ownership.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/operational-ownership.md",
       "summary": "Mounted HTTP POST ownership mutation endpoints & interactive UI controls",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_services,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Read projection mounted; POST ownership HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-103-07",
@@ -4192,11 +4152,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/priority-and-severity-coordination.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/priority-and-severity-coordination.md",
       "summary": "Mounted HTTP POST priority/impact update & contest endpoints + interactive UI controls",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_services,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Read projection mounted; POST mutation/contest HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-104-08",
@@ -4300,11 +4260,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/sla-tracking.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/sla-tracking.md",
       "summary": "Mounted HTTP POST SLA pause/resume/follow-up routes & interactive UI controls",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_services,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Read projection mounted; POST SLA mutation HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-105-08",
@@ -4420,11 +4380,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/incident-coordination.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/incident-coordination.md",
       "summary": "Mounted HTTP POST Incident creation/transition/handoff routes & interactive Incident Detail write UI",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_coordination,incident_detail}.go",
-      "tests": "product-runtime/command-investigate-host/lot6_command_e2e_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "GET /command/incident-detail mounted; POST mutation HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-106-09",
@@ -4528,11 +4488,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/task-coordination.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/task-coordination.md",
       "summary": "Mounted HTTP POST Task CRUD/dependency/closure routes & interactive Task UI",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_coordination,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Read projection mounted; POST Task HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-107-08",
@@ -4636,11 +4596,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/bulk-coordination.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/bulk-coordination.md",
       "summary": "Mounted HTTP POST bulk preview/execute/retry routes & interactive bulk progress/partial-result UI",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_coordination,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Bulk service durable/tested in Go; POST bulk HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-108-08",
@@ -4732,11 +4692,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/work-freshness-and-staleness.md#§15,§17",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/work-freshness-and-staleness.md",
       "summary": "Mounted HTTP POST endpoints & UI controls for stale acknowledgement & source refresh triggers",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_services,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Stale/partial display mounted; POST acknowledge/refresh HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-109-07",
@@ -4840,11 +4800,11 @@
       "spec_ref": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/escalation.md#§15",
       "spec_path": "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/escalation.md",
       "summary": "Mounted HTTP POST escalation workflow endpoints & interactive Escalation UI",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/{command_coordination,http}.go",
-      "tests": "product-runtime/work-queue/lot6_command_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Escalation service durable/tested in Go; POST escalation HTTP/UI routes not mounted yet"
+      "status": "COMPLETE",
+      "code": "product-runtime/work-queue/{command_mutations_http,command_mutations_html}.go; product-runtime/command-investigate-host/{interactive_http,context_preservation}.go",
+      "tests": "product-runtime/work-queue/command_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-CMD-110-08",

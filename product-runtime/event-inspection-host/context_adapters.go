@@ -1103,10 +1103,12 @@ func (p *IntersectedInspectionAccessPolicy) CanDraftPivot(ctx context.Context, s
 // CAP-SET-004 — Event Inspection Context Envelope Projection & Return Guard
 // -------------------------------------------------------------------------
 
-// MountedRoutes returns the exact HTTP POST routes genuinely mounted by NewUnifiedInvestigateHandler
-// (CTX-02 / R-15) — never claiming unmounted GET or foreign product paths.
+// MountedRoutes returns the exact HTTP routes genuinely mounted by NewUnifiedInvestigateHandlerWithPages
+// (CTX-02 / R-15) — never claiming unmounted or foreign product paths.
 func MountedRoutes() []contextenvelope.RouteEntry {
 	return []contextenvelope.RouteEntry{
+		{Path: searchPageRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"q", "from", "to", "source", "job_id", "return", "ui_state"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute, eventsearch.PermissionSearchJobRead}},
+		{Path: jobsPageRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowObjectSuffix: true, MaxObjectSegments: 1, AllowedQueryParams: []string{"return", "ui_state"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
 		{Path: route, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead}},
 		{Path: pivotRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead, eventsearch.PermissionSearchExecute}},
 		{Path: searchExecuteRoute, OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{eventsearch.PermissionSearchExecute}},
@@ -1122,28 +1124,9 @@ func MountedRoutes() []contextenvelope.RouteEntry {
 }
 
 // InspectionRouteRegistry binds Event Inspection & Search context-envelope transitions to the
-// exact mounted HTTP routes plus the logical /investigate/event-search and /investigate/jobs
-// domain surface contracts (explicitly labeled SurfaceDomainContract, CTX-02 / R-15).
+// exact mounted HTTP routes served by NewUnifiedInvestigateHandlerWithPages (CTX-02 / R-15).
 func InspectionRouteRegistry() *contextenvelope.RouteRegistry {
-	entries := append(MountedRoutes(),
-		contextenvelope.RouteEntry{
-			Path:                "/investigate/event-search",
-			OwnerModule:         "event-search-frontend",
-			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
-			RequiredPermissions: []string{eventsearch.PermissionSearchExecute, eventsearch.PermissionSearchJobRead},
-		},
-		contextenvelope.RouteEntry{
-			Path:                "/investigate/jobs",
-			OwnerModule:         "event-search",
-			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
-			AllowObjectSuffix:   true,
-			MaxObjectSegments:   1,
-			RequiredPermissions: []string{eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead},
-		},
-	)
-	reg, err := contextenvelope.NewRouteRegistry(entries...)
+	reg, err := contextenvelope.NewRouteRegistry(MountedRoutes()...)
 	if err != nil {
 		panic("invalid InspectionRouteRegistry: " + err.Error())
 	}

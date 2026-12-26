@@ -15,19 +15,22 @@ func TestLot7CTX01Through03InspectionRouteRegistryDestinationAuthAndSearchJobRet
 	dir := t.TempDir()
 	now := time.Now().UTC()
 
-	// CTX-02: Verify InspectionRouteRegistry exposes ALL 11 mounted HTTP routes from NewUnifiedInvestigateHandler!
+	// CTX-02: Verify InspectionRouteRegistry exposes ALL 13 mounted HTTP routes from NewUnifiedInvestigateHandlerWithPages!
 	reg := InspectionRouteRegistry()
 	mounted := MountedRoutes()
-	if len(mounted) != 11 {
-		t.Fatalf("expected 11 mounted HTTP routes, got %d", len(mounted))
+	if len(mounted) != 13 {
+		t.Fatalf("expected 13 mounted HTTP routes, got %d", len(mounted))
 	}
 	for _, entry := range mounted {
 		if !reg.IsMountedHTTP(entry.Path) {
 			t.Fatalf("CTX-02: mounted route %q not recognized as mounted-http", entry.Path)
 		}
 	}
-	if entry, _, ok := reg.Lookup("/investigate/event-search"); !ok || entry.SurfaceKind != contextenvelope.SurfaceDomainContract {
-		t.Fatalf("CTX-02: /investigate/event-search must be SurfaceDomainContract, got %+v ok=%v", entry, ok)
+	if entry, _, ok := reg.Lookup("/investigate/event-search"); !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP {
+		t.Fatalf("CTX-02: /investigate/event-search must be SurfaceMountedHTTP, got %+v ok=%v", entry, ok)
+	}
+	if entry, _, ok := reg.Lookup("/investigate/jobs"); !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP {
+		t.Fatalf("CTX-02: /investigate/jobs must be SurfaceMountedHTTP, got %+v ok=%v", entry, ok)
 	}
 	if _, _, ok := reg.Lookup("/investigate/nonexistent"); ok {
 		t.Fatal("CTX-02: unregistered route must not exist in InspectionRouteRegistry")

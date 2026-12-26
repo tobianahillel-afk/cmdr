@@ -158,13 +158,12 @@ test("§73: Event Search shell renders all 7 canonical states plus coexisting pa
     const region = walk(mount, (n) => n.attributes?.["data-ui-state"] === ui.kind);
     assert.equal(region.length, 1, `missing data-ui-state=${ui.kind}`);
   }
-  // A06: Unmounted domain-surface-contract /investigate/event-search is rendered as a non-link span (not a broken <a>)!
+  // A06: Mounted /investigate/event-search renders as clickable <a>, while unmounted /investigate never does!
   const navMount = new FakeElement("div");
   renderEventSearchShell(doc, navMount, createShellModel(baseLink, { kind: "empty" }));
   const navLinks = walk(navMount, (n) => n.tagName === "a");
-  assert.ok(!navLinks.some((a) => a.attributes.href === "/investigate/event-search"));
+  assert.ok(navLinks.some((a) => a.attributes.href === "/investigate/event-search" && a.attributes["data-surface-kind"] === "mounted-http"));
   assert.ok(!navLinks.some((a) => a.attributes.href === "/investigate"));
-  assert.ok(walk(navMount, (n) => n.tagName === "span" && n.attributes["data-surface-kind"] === "domain-surface-contract").length >= 1);
 
   // Coexisting partial+stale MUST render data-ui-state="partial-stale", staleSince <time>, AND clickable Refresh search!
   let refreshed = 0;

@@ -747,20 +747,27 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		mdLines[strings.TrimRight(rawLine, "\r")] = true
 	}
 
+	formatActionableCell := func(complete, actionable int, pct float64) string {
+		if actionable > 0 && complete == actionable {
+			return fmt.Sprintf("%d/%d (all actionable)", complete, actionable)
+		}
+		return fmt.Sprintf("%d/%d (%.2f%%)", complete, actionable, pct)
+	}
+
 	// 1. Domain rollup rows
 	for _, d := range doc.Domains {
-		expectedDomainLine := fmt.Sprintf("| %s | %d | %d | %d | %d | %d | %d | %d | **%.2f%%** | %d/%d (%.2f%%) |",
+		expectedDomainLine := fmt.Sprintf("| %s | %d | %d | %d | %d | %d | %d | %d | **%.2f%%** | %s |",
 			d.Domain, d.Capabilities, d.TotalObligations, d.Complete, d.Partial, d.Absent, d.ExternalBlocked, d.Unverified,
-			d.StrictCompletenessPercent, d.Complete, d.ActionableObligations, d.ActionableCompletenessPercent)
+			d.StrictCompletenessPercent, formatActionableCell(d.Complete, d.ActionableObligations, d.ActionableCompletenessPercent))
 		if !mdLines[expectedDomainLine] {
 			return summary, fmt.Errorf("%s domain rollup row for %q does not match dataset JSON", certificationMatrixMarkdownPath, d.Domain)
 		}
 	}
 
 	// 2. Full TOTAL ENGAGED row (including actionable column)
-	expectedTotalLine := fmt.Sprintf("| **TOTAL ENGAGED (%d CAPs)** | **%d** | **%d** | **%d** | **%d** | **%d** | **%d** | **%d** | **%.2f%%** | **%d/%d (%.2f%%)** |",
+	expectedTotalLine := fmt.Sprintf("| **TOTAL ENGAGED (%d CAPs)** | **%d** | **%d** | **%d** | **%d** | **%d** | **%d** | **%d** | **%.2f%%** | **%s** |",
 		es.Capabilities, es.Capabilities, es.TotalObligations, es.Complete, es.Partial, es.Absent, es.ExternalBlocked, es.Unverified,
-		es.StrictCompletenessPercent, es.Complete, es.ActionableObligations, es.ActionableCompletenessPercent)
+		es.StrictCompletenessPercent, formatActionableCell(es.Complete, es.ActionableObligations, es.ActionableCompletenessPercent))
 	if !mdLines[expectedTotalLine] {
 		return summary, fmt.Errorf("%s total engaged summary row does not match dataset JSON", certificationMatrixMarkdownPath)
 	}
@@ -771,9 +778,9 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	if prepActTotal > 0 {
 		prepActPct = roundTwoDecimals((float64(ps.Complete) / float64(prepActTotal)) * 100.0)
 	}
-	expectedPrepSummaryLine := fmt.Sprintf("| *Separate Bounded Preps (%s — excluded above)* | *%d* | *%d* | *%d* | *%d* | *%d* | *%d* | *%d* | *%.2f%%* | *%d/%d (%.2f%%)* |",
+	expectedPrepSummaryLine := fmt.Sprintf("| *Separate Bounded Preps (%s — excluded above)* | *%d* | *%d* | *%d* | *%d* | *%d* | *%d* | *%d* | *%.2f%%* | *%s* |",
 		strings.Join(ps.CapabilityIDs, ", "), ps.Capabilities, ps.TotalObligations, ps.Complete, ps.Partial, ps.Absent, ps.ExternalBlocked, ps.Unverified,
-		ps.StrictCompletenessPercent, ps.Complete, prepActTotal, prepActPct)
+		ps.StrictCompletenessPercent, formatActionableCell(ps.Complete, prepActTotal, prepActPct))
 	if !mdLines[expectedPrepSummaryLine] {
 		return summary, fmt.Errorf("%s separate bounded preps summary row does not match dataset JSON", certificationMatrixMarkdownPath)
 	}
