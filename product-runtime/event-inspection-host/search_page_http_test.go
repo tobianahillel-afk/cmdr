@@ -463,4 +463,58 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 	if recCookieOK.Code != http.StatusOK || postCalled != 1 {
 		t.Fatalf("P2-2: valid cookie POST with CSRF expected 200, got %d calls=%d", recCookieOK.Code, postCalled)
 	}
+	// Invalid cookie POST -> 401; cross-site / duplicate Sec-Fetch-Site -> 403; nil helpers fail closed; ReadPolicy rendered-false scrubs summary!
+	reqBadCookie := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqBadCookie.Host = "cmdr.local"
+	reqBadCookie.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-nonexistent"})
+	recBadCookie := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recBadCookie, reqBadCookie)
+	if recBadCookie.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid cookie POST expected 401, got %d", recBadCookie.Code)
+	}
+	reqCrossSFS := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqCrossSFS.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCrossSFS := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recCrossSFS, reqCrossSFS)
+	if recCrossSFS.Code != http.StatusForbidden {
+		t.Fatalf("cross-site Sec-Fetch-Site expected 403, got %d", recCrossSFS.Code)
+	}
+	reqDupSFS := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqDupSFS.Header.Add("Sec-Fetch-Site", "same-origin")
+	reqDupSFS.Header.Add("Sec-Fetch-Site", "cross-site")
+	if checkInspectionSameOrigin(reqDupSFS) || checkInspectionSameOrigin(nil) || hasSessionCookie(nil) || requestCredentialDigest(nil) != "" {
+		t.Fatal("nil/duplicate same-origin/cookie helpers must fail closed")
+	}
+	sepReadPol.GrantScope("alice", "tenant-a", "prod", true, true, false, false, false)
+	reqReadNoRender := httptest.NewRequest(http.MethodGet, "/investigate/event-search?job_id=job-page-1", nil)
+	reqReadNoRender.Header.Set("Authorization", "Bearer tok-alice-1234")
+	reqReadNoRender.Header.Set("Accept", "application/json")
+	recReadNoRender := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recReadNoRender, reqReadNoRender)
+	if recReadNoRender.Code != http.StatusOK || strings.Contains(recReadNoRender.Body.String(), `"rendered"`) {
+		t.Fatalf("ReadPolicy rendered=false must scrub rendered summary, got %d %s", recReadNoRender.Code, recReadNoRender.Body.String())
+	}
+	if ph, ok := sepPageH.(*searchPageHandler); ok {
+		if ph.allJobSourcesAllowed(ctx, sessAlice, eventsearch.SearchJob{}, true) || ph.allJobRenderedAllowed(ctx, sessAlice, eventsearch.SearchJob{}) {
+			t.Fatal("empty job sources must fail closed")
+		}
+		if len(uniqueJobSources(eventsearch.SearchJob{
+			Provenance: eventsearch.JobProvenance{Sources: []string{"edr"}},
+			ResultRefs: []eventsearch.ResultReference{{Source: "edr"}, {Source: "siem"}},
+		})) != 2 {
+			t.Fatal("uniqueJobSources expected 2 distinct sources")
+		}
+	}
+	reqNilURL := &http.Request{Method: http.MethodGet}
+	recNilURL := httptest.NewRecorder()
+	sepPageH.ServeHTTP(recNilURL, reqNilURL)
+	if recNilURL.Code != http.StatusBadRequest {
+		t.Fatalf("nil URL expected 400, got %d", recNilURL.Code)
+	}
+	reqBadQuery := httptest.NewRequest(http.MethodGet, "/investigate/event-search?q=%zz", nil)
+	recBadQuery := httptest.NewRecorder()
+	sepPageH.ServeHTTP(recBadQuery, reqBadQuery)
+	if recBadQuery.Code != http.StatusBadRequest {
+		t.Fatalf("malformed query expected 400, got %d", recBadQuery.Code)
+	}
 }
