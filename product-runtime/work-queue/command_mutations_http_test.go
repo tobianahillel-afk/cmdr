@@ -139,9 +139,17 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	if err != nil {
 		t.Fatalf("NewCommandMutationsHTTPHandler: %v", err)
 	}
-	aliceCSRF := ComputeCommandCSRFToken(csrfSecret, alice)
-	bobCSRF := ComputeCommandCSRFToken(csrfSecret, bob)
-	if !VerifyCommandCSRFToken(csrfSecret, alice, aliceCSRF) || VerifyCommandCSRFToken(csrfSecret, alice, "bad") {
+	bearerReq := func(tok string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/command/incidents/create", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		return r
+	}
+	aliceCSRF := ComputeCommandCSRFTokenForRequest(csrfSecret, alice, bearerReq("tok-alice"))
+	bobCSRF := ComputeCommandCSRFTokenForRequest(csrfSecret, bob, bearerReq("tok-bob"))
+	if !VerifyCommandCSRFTokenForRequest(csrfSecret, alice, bearerReq("tok-alice"), aliceCSRF) ||
+		VerifyCommandCSRFTokenForRequest(csrfSecret, alice, bearerReq("tok-alice-rotated"), aliceCSRF) ||
+		!VerifyCommandCSRFToken(csrfSecret, alice, ComputeCommandCSRFToken(csrfSecret, alice)) ||
+		VerifyCommandCSRFToken(csrfSecret, alice, "bad") {
 		t.Fatal("CSRF helper verification failed")
 	}
 
@@ -306,7 +314,7 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	// SLA register + attach + pause + resume + breach-followup (not breached -> 422 invariant, proving real service wiring!)
 	if r := postJSON("/command/sla/register-policy", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"policy_id": "pol-h1", "version": "v1", "policy_source": "sla-owner", "calendar_source": "24x7",
-		"timezone": "UTC", "deployment_mode": "internal", "target_seconds": 3600,
+		"timezone": "UTC", "target_seconds": 3600,
 		"at_risk_threshold_seconds": 600, "approaching_seconds": 1800, "pause_allowed": true, "applicable": true,
 	}); r.Code != http.StatusCreated {
 		t.Fatalf("sla register expected 201, got %d %s", r.Code, r.Body.String())
@@ -607,7 +615,7 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 		t.Fatalf("invalid int expected 400, got %d", r.Code)
 	}
 	if r := postRaw("/command/sla/register-policy", "application/x-www-form-urlencoded",
-		"_csrf="+url.QueryEscape(aliceCSRF)+"&policy_id=pol-h2&version=v1&policy_source=sla-owner&calendar_source=24x7&timezone=UTC&deployment_mode=internal&target_seconds=3600&at_risk_threshold_seconds=600&approaching_seconds=1800&pause_allowed=true&applicable=true", ""); r.Code != http.StatusCreated {
+		"_csrf="+url.QueryEscape(aliceCSRF)+"&policy_id=pol-h2&version=v1&policy_source=sla-owner&calendar_source=24x7&timezone=UTC&target_seconds=3600&at_risk_threshold_seconds=600&approaching_seconds=1800&pause_allowed=true&applicable=true", ""); r.Code != http.StatusCreated {
 		t.Fatalf("form SLA register expected 201, got %d %s", r.Code, r.Body.String())
 	}
 	if r := postRaw("/command/ownership/operational", "application/x-www-form-urlencoded",
@@ -645,5 +653,90 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 		CSRFSecret: csrfSecret,
 	}); err != nil {
 		t.Fatalf("default clock constructor failed: %v", err)
+	}
+
+	// L2 Round 1 Regression Tests (P1-1 Bulk ACL, P1-2 Escalation cross-product masking, P1-7 empty vs partial anti-oracle, P2-1 SLA DTO spoofing, P3-1/P3-2):
+	// P2-1: Client-supplied deployment_mode or tenant_ref on /command/sla/register-policy MUST fail closed with 400!
+	for _, spoof := range []map[string]any{
+		{"policy_id": "pol-bad1", "version": "v1", "policy_source": "s", "calendar_source": "c", "timezone": "UTC", "deployment_mode": "mssp", "target_seconds": 3600},
+		{"policy_id": "pol-bad2", "version": "v1", "policy_source": "s", "calendar_source": "c", "timezone": "UTC", "tenant_ref": "tenant-b", "target_seconds": 3600},
+	} {
+		if r := postJSON("/command/sla/register-policy", "tok-alice", aliceCSRF, "https://cmdr.local", "same-origin", spoof); r.Code != http.StatusBadRequest {
+			t.Fatalf("P2-1: spoofed SLA policy field expected 400, got %d %s", r.Code, r.Body.String())
+		}
+	}
+
+	// P1-1: PermCommandRead-only caller (without PermIncidentRead) MUST see ZERO traces of Incident targets on GET /command/bulk!
+	auth.Grant("cmdreader", "tenant-a", "prod", PermCommandRead)
+	sessions.byToken["tok-cmdreader"] = CommandCallerContext{
+		ActorRef: "cmdreader", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		AuthorizedTenants: []string{"tenant-a"}, AuthorizedEnvironments: []string{"prod"},
+		Permissions: []string{PermCommandRead},
+	}
+	rBulkCmdOnly := getReq("/command/bulk", "tok-cmdreader", "application/json")
+	if rBulkCmdOnly.Code != http.StatusOK || strings.Contains(rBulkCmdOnly.Body.String(), "inc-h1") {
+		t.Fatalf("P1-1: PermCommandRead-only caller must not see Incident targets in GET /command/bulk, got %d %s", rBulkCmdOnly.Code, rBulkCmdOnly.Body.String())
+	}
+
+	// P1-2: Escalations MUST mask LinkedCaseID & GovernActionReqID when caller lacks Case/Govern permissions!
+	escMaskRec, escErr := escSvc.CreateEscalation(context.Background(), alice, CreateEscalationRequest{
+		TargetKind: Task, TargetID: "tsk-h1", Type: EscalationHierarchical,
+		TargetRecipientRef: "bob", DeadlineAt: now.Add(time.Hour), Rationale: "need govern",
+	})
+	if escErr != nil {
+		t.Fatalf("create escalation for P1-2 test: %v", escErr)
+	}
+	unlockEsc, lErr := store.lockAndReload(context.Background())
+	if lErr != nil {
+		t.Fatalf("lockAndReload: %v", lErr)
+	}
+	escStored := store.escalations[cmdScopedKey{"tenant-a", "prod", escMaskRec.EscalationID}]
+	escStored.LinkedCaseID = "case-secret-99"
+	escStored.GovernActionReqID = "gov-secret-99"
+	store.escalations[cmdScopedKey{"tenant-a", "prod", escMaskRec.EscalationID}] = escStored
+	if pErr := store.persistLocked(); pErr != nil {
+		unlockEsc()
+		t.Fatalf("persistLocked escalation: %v", pErr)
+	}
+	unlockEsc()
+	rEscMask := getReq("/command/escalations", "tok-cmdreader", "application/json")
+	if rEscMask.Code != http.StatusOK || strings.Contains(rEscMask.Body.String(), "case-secret-99") || strings.Contains(rEscMask.Body.String(), "gov-secret-99") {
+		t.Fatalf("P1-2: GET /command/escalations leaked LinkedCaseID/GovernActionReqID without permissions: %d %s", rEscMask.Code, rEscMask.Body.String())
+	}
+	// Authorized alice DOES see them!
+	rEscAlice := getReq("/command/escalations", "tok-alice", "application/json")
+	if rEscAlice.Code != http.StatusOK || !strings.Contains(rEscAlice.Body.String(), "case-secret-99") || !strings.Contains(rEscAlice.Body.String(), "gov-secret-99") {
+		t.Fatalf("P1-2: authorized alice expected LinkedCaseID/GovernActionReqID, got %d %s", rEscAlice.Code, rEscAlice.Body.String())
+	}
+
+	// P1-7: Revoking all Incidents for a user must yield ui_state="empty" (NOT "partial" existence oracle)!
+	auth.Grant("incviewer", "tenant-a", "prod", PermCommandRead, PermIncidentRead)
+	owner.RevokeObject("tenant-a", "prod", string(Incident), "inc-h1")
+	sessions.byToken["tok-incviewer"] = CommandCallerContext{
+		ActorRef: "incviewer", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		AuthorizedTenants: []string{"tenant-a"}, AuthorizedEnvironments: []string{"prod"},
+		Permissions: []string{PermCommandRead, PermIncidentRead},
+	}
+	rOracle := getReq("/command/incidents", "tok-incviewer", "application/json")
+	if rOracle.Code != http.StatusOK || !strings.Contains(rOracle.Body.String(), `"ui_state":"empty"`) {
+		t.Fatalf("P1-7: revoked incidents must yield ui_state=empty (not partial oracle), got %d %s", rOracle.Code, rOracle.Body.String())
+	}
+
+	// P3-1 & P3-2: Rotated session invalidates prior CSRF, and duplicate Origin rejected 403!
+	sessions.byToken["tok-alice-rot"] = alice
+	if r := postJSON("/command/incidents/create", "tok-alice-rot", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{"title": "rot"}); r.Code != http.StatusForbidden {
+		t.Fatalf("P3-1: rotated session must reject old CSRF token, got %d", r.Code)
+	}
+	reqDup := httptest.NewRequest(http.MethodPost, "/command/incidents/create", strings.NewReader(`{}`))
+	reqDup.Host = "cmdr.local"
+	reqDup.Header.Set("Authorization", "Bearer tok-alice")
+	reqDup.Header.Set("Content-Type", "application/json")
+	reqDup.Header.Add("Origin", "https://cmdr.local")
+	reqDup.Header.Add("Origin", "https://evil.example")
+	reqDup.Header.Set("X-CSRF-Token", aliceCSRF)
+	recDup := httptest.NewRecorder()
+	h.ServeHTTP(recDup, reqDup)
+	if recDup.Code != http.StatusForbidden {
+		t.Fatalf("P3-2: duplicate Origin must return 403, got %d", recDup.Code)
 	}
 }

@@ -53,13 +53,58 @@ type commandMutationsHTTPHandler struct {
 	csrfSecret []byte
 }
 
-// ComputeCommandCSRFToken derives a caller- and scope-bound HMAC-SHA256 CSRF token.
-func ComputeCommandCSRFToken(secret []byte, caller CommandCallerContext) string {
+func cmdRequestCredentialDigest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	authVals := r.Header.Values("Authorization")
+	var sessionCookie string
+	cookieCount := 0
+	for _, c := range r.Cookies() {
+		if c != nil && c.Name == "cmdr_session" {
+			cookieCount++
+			sessionCookie = strings.TrimSpace(c.Value)
+		}
+	}
+	if len(authVals) > 1 || cookieCount > 1 || (len(authVals) == 1 && cookieCount == 1) {
+		return ""
+	}
+	var tok string
+	if len(authVals) == 1 {
+		parts := strings.SplitN(strings.TrimSpace(authVals[0]), " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			tok = strings.TrimSpace(parts[1])
+		}
+	} else if cookieCount == 1 {
+		tok = sessionCookie
+	}
+	if tok == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
+func computeCommandCSRFTokenWithDigest(secret []byte, caller CommandCallerContext, credDigest string) string {
 	mac := hmac.New(sha256.New, secret)
-	for _, part := range []string{"cmdr-command-csrf-v1", caller.ActorRef, caller.TenantRef, caller.EnvironmentRef} {
+	parts := []string{"cmdr-command-csrf-v1", caller.ActorRef, caller.TenantRef, caller.EnvironmentRef}
+	if credDigest != "" {
+		parts = []string{"cmdr-command-csrf-v2", caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, credDigest}
+	}
+	for _, part := range parts {
 		_, _ = mac.Write([]byte(fmt.Sprintf("%d:%s|", len(part), part)))
 	}
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ComputeCommandCSRFToken derives a caller- and scope-bound HMAC-SHA256 CSRF token.
+func ComputeCommandCSRFToken(secret []byte, caller CommandCallerContext) string {
+	return computeCommandCSRFTokenWithDigest(secret, caller, "")
+}
+
+// ComputeCommandCSRFTokenForRequest derives a session-credential-bound HMAC-SHA256 CSRF token.
+func ComputeCommandCSRFTokenForRequest(secret []byte, caller CommandCallerContext, r *http.Request) string {
+	return computeCommandCSRFTokenWithDigest(secret, caller, cmdRequestCredentialDigest(r))
 }
 
 // VerifyCommandCSRFToken verifies a submitted CSRF token in constant time.
@@ -68,6 +113,15 @@ func VerifyCommandCSRFToken(secret []byte, caller CommandCallerContext, candidat
 		return false
 	}
 	expected := ComputeCommandCSRFToken(secret, caller)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
+}
+
+// VerifyCommandCSRFTokenForRequest verifies a request-bound CSRF token in constant time.
+func VerifyCommandCSRFTokenForRequest(secret []byte, caller CommandCallerContext, r *http.Request, candidate string) bool {
+	if len(secret) < 32 || len(candidate) != 64 {
+		return false
+	}
+	expected := ComputeCommandCSRFTokenForRequest(secret, caller, r)
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
 }
 
@@ -126,18 +180,39 @@ func writeCmdError(w http.ResponseWriter, err error) {
 }
 
 func checkCmdSameOrigin(r *http.Request) bool {
-	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+	if r == nil {
 		return false
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+	sfsVals := r.Header.Values("Sec-Fetch-Site")
+	if len(sfsVals) > 1 {
+		return false
+	}
+	if len(sfsVals) == 1 {
+		sfs := strings.ToLower(strings.TrimSpace(sfsVals[0]))
+		if sfs != "" && sfs != "same-origin" && sfs != "none" {
 			return false
 		}
 	}
+	origVals := r.Header.Values("Origin")
+	if len(origVals) > 1 {
+		return false
+	}
+	if len(origVals) == 1 {
+		origin := strings.TrimSpace(origVals[0])
+		if origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+				u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+				!strings.EqualFold(u.Host, r.Host) {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+func hasDegradedCmdFreshness(f *SourceFreshness) bool {
+	return f != nil && (f.Health == "partial" || f.Health == "unavailable")
 }
 
 func validCmdUIState(v string) bool {
@@ -304,7 +379,7 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 	if csrfTok == "" {
 		csrfTok = strings.TrimSpace(bodyCSRF)
 	}
-	if !VerifyCommandCSRFToken(h.csrfSecret, caller, csrfTok) {
+	if !VerifyCommandCSRFTokenForRequest(h.csrfSecret, caller, r, csrfTok) {
 		writeCmdJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
 		return
 	}
@@ -518,7 +593,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			return
 		}
 	}
-	csrfTok := ComputeCommandCSRFToken(h.csrfSecret, caller)
+	csrfTok := ComputeCommandCSRFTokenForRequest(h.csrfSecret, caller, r)
 	retPath := safeCmdReturnPath(q.Get("return"))
 	now := h.cfg.Now().UTC()
 
@@ -535,6 +610,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 		}
 		rawIncs := h.cfg.Store.ListIncidents(caller.TenantRef, caller.EnvironmentRef)
 		visible := make([]CommandIncidentRecord, 0, len(rawIncs))
+		hasPartial := false
 		hasStale := false
 		for _, inc := range rawIncs {
 			if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Incident, inc.IncidentID); err != nil || !ok {
@@ -544,12 +620,15 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			if mErr != nil {
 				continue
 			}
+			if hasDegradedCmdFreshness(masked.SourceFreshness) {
+				hasPartial = true
+			}
 			if _, fErr := checkFreshnessForMutation(masked.SourceFreshness, now); fErr != nil {
 				hasStale = true
 			}
 			visible = append(visible, masked)
 		}
-		effState := resolveCmdPageUIState(uiState, len(visible), len(visible) < len(rawIncs), hasStale)
+		effState := resolveCmdPageUIState(uiState, len(visible), hasPartial, hasStale)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incidents": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -574,7 +653,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			return
 		}
 		_, fErr := checkFreshnessForMutation(masked.SourceFreshness, now)
-		effState := resolveCmdPageUIState(uiState, 1, false, fErr != nil)
+		effState := resolveCmdPageUIState(uiState, 1, hasDegradedCmdFreshness(masked.SourceFreshness), fErr != nil)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incident": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -590,6 +669,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 		}
 		rawTasks := h.cfg.Store.ListTasks(caller.TenantRef, caller.EnvironmentRef)
 		visible := make([]CommandTaskRecord, 0, len(rawTasks))
+		hasPartial := false
 		hasStale := false
 		for _, tsk := range rawTasks {
 			if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Task, tsk.TaskID); err != nil || !ok {
@@ -599,12 +679,15 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			if mErr != nil {
 				continue
 			}
+			if hasDegradedCmdFreshness(masked.SourceFreshness) {
+				hasPartial = true
+			}
 			if _, fErr := checkFreshnessForMutation(masked.SourceFreshness, now); fErr != nil {
 				hasStale = true
 			}
 			visible = append(visible, masked)
 		}
-		effState := resolveCmdPageUIState(uiState, len(visible), len(visible) < len(rawTasks), hasStale)
+		effState := resolveCmdPageUIState(uiState, len(visible), hasPartial, hasStale)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"tasks": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -629,7 +712,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			return
 		}
 		_, fErr := checkFreshnessForMutation(masked.SourceFreshness, now)
-		effState := resolveCmdPageUIState(uiState, 1, false, fErr != nil)
+		effState := resolveCmdPageUIState(uiState, 1, hasDegradedCmdFreshness(masked.SourceFreshness), fErr != nil)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"task": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -643,7 +726,29 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			h.writePermissionDenied(w, wantsJSON, caller, "Command Bulk Operations")
 			return
 		}
-		jobs := h.cfg.Store.ListBulkJobs(caller.TenantRef, caller.EnvironmentRef)
+		rawJobs := h.cfg.Store.ListBulkJobs(caller.TenantRef, caller.EnvironmentRef)
+		jobs := make([]BulkJobRecord, 0, len(rawJobs))
+		for _, job := range rawJobs {
+			visResults := make([]BulkItemResult, 0, len(job.Results))
+			for _, item := range job.Results {
+				if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, item.Kind, item.ID); err == nil && ok {
+					visResults = append(visResults, item)
+				}
+			}
+			if len(job.Results) > 0 && len(visResults) == 0 {
+				continue
+			}
+			if len(job.Results) == 0 && job.ActorRef != caller.ActorRef {
+				continue
+			}
+			cp := job
+			cp.Results = visResults
+			cp.AuditTrail = nil
+			if len(visResults) < len(job.Results) {
+				cp.Rationale = ""
+			}
+			jobs = append(jobs, cp)
+		}
 		effState := resolveCmdPageUIState(uiState, len(jobs), false, false)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"bulk_jobs": jobs, "ui_state": effState, "csrf_token": csrfTok})
@@ -658,15 +763,27 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			h.writePermissionDenied(w, wantsJSON, caller, "Command Escalations")
 			return
 		}
+		canReadCase := hasPerm(PermInvestigateCaseRead)
+		canReadGovern := hasPerm(PermGovernResultRead) || hasPerm(PermGovernActionRequestCreate)
 		rawEscs := h.cfg.Store.ListEscalations(caller.TenantRef, caller.EnvironmentRef)
 		visible := make([]EscalationRecord, 0, len(rawEscs))
 		for _, esc := range rawEscs {
 			if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, esc.TargetKind, esc.TargetID); err != nil || !ok {
 				continue
 			}
-			visible = append(visible, esc)
+			cp := esc
+			if !canReadCase {
+				cp.LinkedCaseID = ""
+			}
+			if !canReadGovern {
+				cp.GovernActionReqID = ""
+			}
+			if !canReadCase || !canReadGovern {
+				cp.AuditTrail = nil
+			}
+			visible = append(visible, cp)
 		}
-		effState := resolveCmdPageUIState(uiState, len(visible), len(visible) < len(rawEscs), false)
+		effState := resolveCmdPageUIState(uiState, len(visible), false, false)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"escalations": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -914,8 +1031,36 @@ func (h *commandMutationsHTTPHandler) routePriorityContest(w http.ResponseWriter
 // -------------------------------------------------------------------------
 
 func (h *commandMutationsHTTPHandler) routeSLARegisterPolicy(w http.ResponseWriter, r *http.Request) {
-	handleCmdPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller CommandCallerContext, in SLAPolicyRecord) (any, error) {
-		pol, err := h.cfg.SLASvc.RegisterPolicy(ctx, caller, in)
+	type reqT struct {
+		PolicyID               string      `json:"policy_id"`
+		Version                string      `json:"version"`
+		PolicySource           string      `json:"policy_source"`
+		CalendarSource         string      `json:"calendar_source"`
+		Timezone               string      `json:"timezone"`
+		Calendar               SLACalendar `json:"calendar,omitempty"`
+		TargetSeconds          int64       `json:"target_seconds"`
+		AtRiskThresholdSeconds int64       `json:"at_risk_threshold_seconds"`
+		ApproachingSeconds     int64       `json:"approaching_seconds"`
+		PauseAllowed           bool        `json:"pause_allowed"`
+		Applicable             bool        `json:"applicable"`
+	}
+	handleCmdPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller CommandCallerContext, in reqT) (any, error) {
+		pol, err := h.cfg.SLASvc.RegisterPolicy(ctx, caller, SLAPolicyRecord{
+			PolicyID:               in.PolicyID,
+			TenantRef:              caller.TenantRef,
+			EnvironmentRef:         caller.EnvironmentRef,
+			DeploymentMode:         caller.DeploymentMode,
+			Version:                in.Version,
+			PolicySource:           in.PolicySource,
+			CalendarSource:         in.CalendarSource,
+			Timezone:               in.Timezone,
+			Calendar:               in.Calendar,
+			TargetSeconds:          in.TargetSeconds,
+			AtRiskThresholdSeconds: in.AtRiskThresholdSeconds,
+			ApproachingSeconds:     in.ApproachingSeconds,
+			PauseAllowed:           in.PauseAllowed,
+			Applicable:             in.Applicable,
+		})
 		return map[string]any{"policy": pol}, err
 	})
 }

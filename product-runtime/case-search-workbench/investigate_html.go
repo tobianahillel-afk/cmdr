@@ -150,12 +150,18 @@ func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, u
 		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
 		sb.WriteString(`<input type="hidden" name="hunt_id" value="` + html.EscapeString(rec.HuntID) + `">`)
 		sb.WriteString(`<input type="hidden" name="expected_rev" value="` + revStr + `">`)
-		sb.WriteString(`<input name="query_text" placeholder="Query"` + dis + `><button type="submit"` + dis + `>Launch Search</button></form>`)
+		sb.WriteString(`<input name="query_ref" placeholder="Query ref"` + dis + `>`)
+		sb.WriteString(`<input name="query_version" value="v1"` + dis + `>`)
+		sb.WriteString(`<input name="query_text" placeholder="Query"` + dis + `>`)
+		sb.WriteString(`<input name="sources" placeholder="Sources (comma-separated)"` + dis + `>`)
+		sb.WriteString(`<input name="rationale" placeholder="Rationale"` + dis + `>`)
+		sb.WriteString(`<button type="submit"` + dis + `>Launch Search</button></form>`)
 	}
 	if canCreateCase {
 		sb.WriteString(`<form method="POST" action="/investigate/hunts/promote-case" data-form="hunt-promote">`)
 		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
 		sb.WriteString(`<input type="hidden" name="hunt_id" value="` + html.EscapeString(rec.HuntID) + `">`)
+		sb.WriteString(`<input name="selected_ref_ids" placeholder="Selected reference IDs"` + dis + `>`)
 		sb.WriteString(`<input name="summary" placeholder="Promotion summary"` + dis + `><button type="submit"` + dis + `>Promote to Case</button></form>`)
 	}
 	sb.WriteString(`</main></body></html>`)
@@ -324,7 +330,10 @@ func renderCaseWorkspaceHTML(caller InvestigateCallerScope, d caseWorkspaceRende
 		if d.CanHyp {
 			sb.WriteString(`<form method="POST" action="/investigate/cases/hypotheses/propose" data-form="hypothesis-propose">`)
 			sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(d.CSRFTok) + `"><input type="hidden" name="case_id" value="` + html.EscapeString(d.Case.CaseID) + `">`)
-			sb.WriteString(`<input name="statement" placeholder="Hypothesis statement"` + dis + `><button type="submit"` + dis + `>Propose Hypothesis</button></form>`)
+			sb.WriteString(`<input name="statement" placeholder="Hypothesis statement"` + dis + `>`)
+			sb.WriteString(`<input name="confirmation_criteria" placeholder="Confirmation criteria"` + dis + `>`)
+			sb.WriteString(`<input name="refutation_criteria" placeholder="Refutation criteria"` + dis + `>`)
+			sb.WriteString(`<button type="submit"` + dis + `>Propose Hypothesis</button></form>`)
 		}
 		sb.WriteString(`</section>`)
 	case "entities":

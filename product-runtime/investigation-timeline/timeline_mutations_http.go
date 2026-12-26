@@ -52,13 +52,58 @@ type timelineMutationsHTTPHandler struct {
 	csrfSecret []byte
 }
 
-// ComputeTimelineCSRFToken derives a principal- and scope-bound HMAC-SHA256 CSRF token.
-func ComputeTimelineCSRFToken(secret []byte, p PrincipalIdentity) string {
+func timelineRequestCredentialDigest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	authVals := r.Header.Values("Authorization")
+	var sessionCookie string
+	cookieCount := 0
+	for _, c := range r.Cookies() {
+		if c != nil && c.Name == "cmdr_session" {
+			cookieCount++
+			sessionCookie = strings.TrimSpace(c.Value)
+		}
+	}
+	if len(authVals) > 1 || cookieCount > 1 || (len(authVals) == 1 && cookieCount == 1) {
+		return ""
+	}
+	var tok string
+	if len(authVals) == 1 {
+		parts := strings.SplitN(strings.TrimSpace(authVals[0]), " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			tok = strings.TrimSpace(parts[1])
+		}
+	} else if cookieCount == 1 {
+		tok = sessionCookie
+	}
+	if tok == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
+func computeTimelineCSRFTokenWithDigest(secret []byte, p PrincipalIdentity, credDigest string) string {
 	mac := hmac.New(sha256.New, secret)
-	for _, part := range []string{"cmdr-timeline-csrf-v1", p.ActorRef, p.TenantRef, p.EnvironmentRef} {
+	parts := []string{"cmdr-timeline-csrf-v1", p.ActorRef, p.TenantRef, p.EnvironmentRef}
+	if credDigest != "" {
+		parts = []string{"cmdr-timeline-csrf-v2", p.ActorRef, p.TenantRef, p.EnvironmentRef, credDigest}
+	}
+	for _, part := range parts {
 		_, _ = mac.Write([]byte(fmt.Sprintf("%d:%s|", len(part), part)))
 	}
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ComputeTimelineCSRFToken derives a principal- and scope-bound HMAC-SHA256 CSRF token.
+func ComputeTimelineCSRFToken(secret []byte, p PrincipalIdentity) string {
+	return computeTimelineCSRFTokenWithDigest(secret, p, "")
+}
+
+// ComputeTimelineCSRFTokenForRequest derives a session-credential-bound HMAC-SHA256 CSRF token.
+func ComputeTimelineCSRFTokenForRequest(secret []byte, p PrincipalIdentity, r *http.Request) string {
+	return computeTimelineCSRFTokenWithDigest(secret, p, timelineRequestCredentialDigest(r))
 }
 
 // VerifyTimelineCSRFToken checks a submitted CSRF token in constant time.
@@ -67,6 +112,15 @@ func VerifyTimelineCSRFToken(secret []byte, p PrincipalIdentity, candidate strin
 		return false
 	}
 	expected := ComputeTimelineCSRFToken(secret, p)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
+}
+
+// VerifyTimelineCSRFTokenForRequest checks a request-bound CSRF token in constant time.
+func VerifyTimelineCSRFTokenForRequest(secret []byte, p PrincipalIdentity, r *http.Request, candidate string) bool {
+	if len(secret) < 32 || len(candidate) != 64 {
+		return false
+	}
+	expected := ComputeTimelineCSRFTokenForRequest(secret, p, r)
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
 }
 
@@ -101,15 +155,32 @@ func writeTimelineJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func checkTimelineSameOrigin(r *http.Request) bool {
-	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+	if r == nil {
 		return false
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+	sfsVals := r.Header.Values("Sec-Fetch-Site")
+	if len(sfsVals) > 1 {
+		return false
+	}
+	if len(sfsVals) == 1 {
+		sfs := strings.ToLower(strings.TrimSpace(sfsVals[0]))
+		if sfs != "" && sfs != "same-origin" && sfs != "none" {
 			return false
+		}
+	}
+	origVals := r.Header.Values("Origin")
+	if len(origVals) > 1 {
+		return false
+	}
+	if len(origVals) == 1 {
+		origin := strings.TrimSpace(origVals[0])
+		if origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+				u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+				!strings.EqualFold(u.Host, r.Host) {
+				return false
+			}
 		}
 	}
 	return true
@@ -177,7 +248,7 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		return
 	}
 	for k, vals := range query {
-		if (k != "case_id" && k != "kind" && k != "q" && k != "from" && k != "to" && k != "return" && k != "ui_state") ||
+		if (k != "case_id" && k != "kind" && k != "q" && k != "from" && k != "to" && k != "limit" && k != "offset" && k != "return" && k != "ui_state") ||
 			len(vals) != 1 || len(vals[0]) > 1024 || strings.ContainsAny(vals[0], "\x00\r\n") {
 			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-query-param"})
 			return
@@ -193,20 +264,35 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-case-id"})
 		return
 	}
+	wantsJSON := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
+		!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+	selQuery := url.Values{}
+	for _, k := range []string{"case_id", "kind", "q", "from", "to", "limit", "offset"} {
+		if vals, present := query[k]; present {
+			if !wantsJSON && (k == "kind" || k == "q" || k == "from" || k == "to") && vals[0] == "" {
+				continue
+			}
+			selQuery[k] = append([]string(nil), vals...)
+		}
+	}
+	selection, validSel := parseTimelineReadSelection(selQuery)
+	if !validSel {
+		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-selection-query"})
+		return
+	}
 	ctx, principal, sErr := h.cfg.Sessions.ResolveTimelinePrincipal(r)
 	if sErr != nil || ctx == nil || ctx.Err() != nil || !tlValidStrictID(principal.ActorRef) ||
 		!tlValidStrictID(principal.TenantRef) || !tlValidStrictID(principal.EnvironmentRef) {
 		writeTimelineJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
-	wantsJSON := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
-		!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
-	csrfTok := ComputeTimelineCSRFToken(h.csrfSecret, principal)
+	csrfTok := ComputeTimelineCSRFTokenForRequest(h.csrfSecret, principal, r)
 	retPath := safeTimelineReturnPath(query.Get("return"))
 	canRead := tlHasPerm(principal.Permissions, caseReadPermission) && tlHasPerm(principal.Permissions, timelineReadPermission)
 	canManage := tlHasPerm(principal.Permissions, PermTimelineManage)
 
 	var result Result
+	var pageMeta *timelineHTTPPage
 	if caseID == "" {
 		if !canRead {
 			if wantsJSON {
@@ -225,6 +311,13 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 			writeTimelineJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
 		}
+		result = selectAuthorizedTimeline(result, selection)
+		if selection.paged {
+			paged := paginateAuthorizedTimeline(result, selection)
+			result = paged.Result
+			pm := paged.Page
+			pageMeta = &pm
+		}
 	}
 	effState := uiState
 	if effState == "" {
@@ -242,7 +335,7 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		}
 	}
 	if wantsJSON {
-		writeTimelineJSON(w, http.StatusOK, map[string]any{
+		out := map[string]any{
 			"case_id":         caseID,
 			"tenant_ref":      principal.TenantRef,
 			"environment_ref": principal.EnvironmentRef,
@@ -252,7 +345,11 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 			"entries":         result.Entries,
 			"revisions":       revByID,
 			"csrf_token":      csrfTok,
-		})
+		}
+		if pageMeta != nil {
+			out["page"] = pageMeta
+		}
+		writeTimelineJSON(w, http.StatusOK, out)
 		return
 	}
 	setTimelineSecurityHeaders(w, "text/html; charset=utf-8")
@@ -326,11 +423,24 @@ func (h *timelineMutationsHTTPHandler) verifyPostCSRF(w http.ResponseWriter, r *
 	if tok == "" {
 		tok = strings.TrimSpace(bodyCSRF)
 	}
-	if !VerifyTimelineCSRFToken(h.csrfSecret, p, tok) {
+	if !VerifyTimelineCSRFTokenForRequest(h.csrfSecret, p, r, tok) {
 		writeTimelineJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
 		return false
 	}
 	return true
+}
+
+func writeTimelineMutationError(w http.ResponseWriter, err error, callerHasManagePerm bool) {
+	// Anti-oracle (P1-7): Once the caller is verified to hold PermTimelineManage, any
+	// ErrTimelineUnauthorized comes from per-object Case or Source authorization denial
+	// AFTER object lookup — collapse it to uniform 404 matching ErrTimelineNotFound so
+	// callers cannot probe unauthorized Entry/Case IDs. Class-2 policy denial runs before
+	// lookup and stays 403.
+	if callerHasManagePerm && errors.Is(err, ErrTimelineUnauthorized) {
+		writeTimelineJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+		return
+	}
+	writeTimelineServiceError(w, err)
 }
 
 func writeTimelineServiceError(w http.ResponseWriter, err error) {
@@ -402,6 +512,10 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
 		return
 	}
+	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline.create", payload.CaseID); err != nil {
+		writeTimelineServiceError(w, err)
+		return
+	}
 	rec, err := h.cfg.Mutations.CreateEntry(ctx, principal, CreateTimelineEntryRequest{
 		EntryID: payload.EntryID, CaseID: payload.CaseID, Kind: payload.Kind,
 		SourceTime: payload.SourceTime, Timezone: payload.Timezone, SourceRef: payload.SourceRef,
@@ -409,7 +523,7 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 		Description: payload.Description, Rationale: payload.Rationale,
 	})
 	if err != nil {
-		writeTimelineServiceError(w, err)
+		writeTimelineMutationError(w, err, true)
 		return
 	}
 	writeTimelineJSON(w, http.StatusCreated, map[string]any{"entry": rec})
@@ -473,6 +587,10 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
 		return
 	}
+	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline.correct", payload.PredecessorID); err != nil {
+		writeTimelineServiceError(w, err)
+		return
+	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.PredecessorID) {
 		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "expected-rev-required"})
 		return
@@ -484,7 +602,7 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 		Description: payload.Description, Reason: payload.Reason,
 	})
 	if err != nil {
-		writeTimelineServiceError(w, err)
+		writeTimelineMutationError(w, err, true)
 		return
 	}
 	writeTimelineJSON(w, http.StatusOK, map[string]any{"entry": rec})
@@ -527,13 +645,17 @@ func (h *timelineMutationsHTTPHandler) handleDisputeEntry(w http.ResponseWriter,
 	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
 		return
 	}
+	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline.dispute", payload.EntryID); err != nil {
+		writeTimelineServiceError(w, err)
+		return
+	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.EntryID) {
 		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "expected-rev-required"})
 		return
 	}
 	rec, err := h.cfg.Mutations.DisputeEntryWithRevision(ctx, principal, payload.EntryID, payload.ExpectedRevision, payload.Reason)
 	if err != nil {
-		writeTimelineServiceError(w, err)
+		writeTimelineMutationError(w, err, true)
 		return
 	}
 	writeTimelineJSON(w, http.StatusOK, map[string]any{"entry": rec})

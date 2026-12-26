@@ -14,8 +14,11 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	casequeue "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
@@ -52,13 +55,58 @@ type FullInvestigateHTTPConfig struct {
 	Now             func() time.Time
 }
 
-// ComputeInvestigateCSRFToken derives a caller- and scope-bound HMAC-SHA256 CSRF token.
-func ComputeInvestigateCSRFToken(secret []byte, caller InvestigateCallerScope) string {
+func invRequestCredentialDigest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	authVals := r.Header.Values("Authorization")
+	var sessionCookie string
+	cookieCount := 0
+	for _, c := range r.Cookies() {
+		if c != nil && c.Name == "cmdr_session" {
+			cookieCount++
+			sessionCookie = strings.TrimSpace(c.Value)
+		}
+	}
+	if len(authVals) > 1 || cookieCount > 1 || (len(authVals) == 1 && cookieCount == 1) {
+		return ""
+	}
+	var tok string
+	if len(authVals) == 1 {
+		parts := strings.SplitN(strings.TrimSpace(authVals[0]), " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			tok = strings.TrimSpace(parts[1])
+		}
+	} else if cookieCount == 1 {
+		tok = sessionCookie
+	}
+	if tok == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
+func computeInvestigateCSRFTokenWithDigest(secret []byte, caller InvestigateCallerScope, credDigest string) string {
 	mac := hmac.New(sha256.New, secret)
-	for _, part := range []string{"cmdr-investigate-csrf-v1", caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef} {
+	parts := []string{"cmdr-investigate-csrf-v1", caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef}
+	if credDigest != "" {
+		parts = []string{"cmdr-investigate-csrf-v2", caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, credDigest}
+	}
+	for _, part := range parts {
 		_, _ = mac.Write([]byte(fmt.Sprintf("%d:%s|", len(part), part)))
 	}
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ComputeInvestigateCSRFToken derives a caller- and scope-bound HMAC-SHA256 CSRF token.
+func ComputeInvestigateCSRFToken(secret []byte, caller InvestigateCallerScope) string {
+	return computeInvestigateCSRFTokenWithDigest(secret, caller, "")
+}
+
+// ComputeInvestigateCSRFTokenForRequest derives a session-credential-bound HMAC-SHA256 CSRF token.
+func ComputeInvestigateCSRFTokenForRequest(secret []byte, caller InvestigateCallerScope, r *http.Request) string {
+	return computeInvestigateCSRFTokenWithDigest(secret, caller, invRequestCredentialDigest(r))
 }
 
 // VerifyInvestigateCSRFToken verifies a submitted CSRF token in constant time.
@@ -70,11 +118,28 @@ func VerifyInvestigateCSRFToken(secret []byte, caller InvestigateCallerScope, ca
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
 }
 
+// VerifyInvestigateCSRFTokenForRequest verifies a request-bound CSRF token in constant time.
+func VerifyInvestigateCSRFTokenForRequest(secret []byte, caller InvestigateCallerScope, r *http.Request, candidate string) bool {
+	if len(secret) < 32 || len(candidate) != 64 {
+		return false
+	}
+	expected := ComputeInvestigateCSRFTokenForRequest(secret, caller, r)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
+}
+
+type mergeProposalMeta struct {
+	caseID         string
+	sourceEntityID string
+	targetEntityID string
+}
+
 type fullInvestigateWorkbenchHandler struct {
-	ws         *InvestigateWorkspace
-	auth       InvestigateHTTPSessionResolver
-	csrfSecret []byte
-	now        func() time.Time
+	ws           *InvestigateWorkspace
+	auth         InvestigateHTTPSessionResolver
+	csrfSecret   []byte
+	now          func() time.Time
+	proposalMu   sync.RWMutex
+	proposalMeta map[string]mergeProposalMeta
 }
 
 // NewFullInvestigateHTTPHandler builds the fail-closed full Investigate HTTP/HTML workbench.
@@ -191,10 +256,11 @@ func (w *InvestigateWorkspace) NewFullInvestigateHTTPHandler(cfg FullInvestigate
 	}
 
 	wb := &fullInvestigateWorkbenchHandler{
-		ws:         w,
-		auth:       cfg.InvestigateAuth,
-		csrfSecret: append([]byte(nil), cfg.CSRFSecret...),
-		now:        nowFn,
+		ws:           w,
+		auth:         cfg.InvestigateAuth,
+		csrfSecret:   append([]byte(nil), cfg.CSRFSecret...),
+		now:          nowFn,
+		proposalMeta: make(map[string]mergeProposalMeta),
 	}
 
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -236,18 +302,253 @@ func writeInvJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func checkInvSameOrigin(r *http.Request) bool {
-	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+	if r == nil {
 		return false
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+	sfsVals := r.Header.Values("Sec-Fetch-Site")
+	if len(sfsVals) > 1 {
+		return false
+	}
+	if len(sfsVals) == 1 {
+		sfs := strings.ToLower(strings.TrimSpace(sfsVals[0]))
+		if sfs != "" && sfs != "same-origin" && sfs != "none" {
 			return false
 		}
 	}
+	origVals := r.Header.Values("Origin")
+	if len(origVals) > 1 {
+		return false
+	}
+	if len(origVals) == 1 {
+		origin := strings.TrimSpace(origVals[0])
+		if origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+				u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+				!strings.EqualFold(u.Host, r.Host) {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+func invStringInSlice(items []string, target string) bool {
+	for _, it := range items {
+		if it == target {
+			return true
+		}
+	}
+	return false
+}
+
+func invAnyStringMatch(a, b []string) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// maskEntityRecord masks sensitive entity values, top-level aliases, and annotation aliases
+// consistently across both GET /investigate/cases/{id} and POST /investigate/cases/entities/*.
+func maskEntityRecord(rec casequeue.EntityRefRecord) casequeue.EntityRefRecord {
+	cp := rec
+	cp.Value = maskSensitiveEntityValue(rec.EntityType, rec.Value)
+	if len(rec.Aliases) > 0 {
+		cp.Aliases = make([]string, len(rec.Aliases))
+		for i, a := range rec.Aliases {
+			cp.Aliases[i] = maskSensitiveEntityValue(rec.EntityType, a)
+		}
+	}
+	if len(rec.Annotations) > 0 {
+		cp.Annotations = make([]casequeue.EntityAnnotation, len(rec.Annotations))
+		for i, ann := range rec.Annotations {
+			annCp := ann
+			if len(ann.Aliases) > 0 {
+				annCp.Aliases = make([]string, len(ann.Aliases))
+				for j, a := range ann.Aliases {
+					annCp.Aliases[j] = maskSensitiveEntityValue(rec.EntityType, a)
+				}
+			}
+			cp.Annotations[i] = annCp
+		}
+	}
+	return cp
+}
+
+func (h *fullInvestigateWorkbenchHandler) liveAuthorizedSources(ctx context.Context, caller InvestigateCallerScope) []string {
+	out := make([]string, 0, len(caller.AuthorizedSources))
+	for _, src := range caller.AuthorizedSources {
+		if !validWorkbenchRef(src) {
+			continue
+		}
+		if caller.SourceAuthorizer != nil && !caller.SourceAuthorizer.AuthorizeSource(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, src) {
+			continue
+		}
+		if h.ws.SourceAuth != nil && !h.ws.SourceAuth.AuthorizeSource(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, src) {
+			continue
+		}
+		if h.ws.SourceAuthority != nil && h.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", src) {
+			continue
+		}
+		out = append(out, src)
+	}
+	return out
+}
+
+func (h *fullInvestigateWorkbenchHandler) isEventLinkAllowed(ctx context.Context, caller InvestigateCallerScope, lnk casequeue.CaseEventLink) bool {
+	src := lnk.SourceRef
+	if src == "" {
+		src = lnk.DataSourceRef
+	}
+	if src == "" || !validWorkbenchRef(src) {
+		return false
+	}
+	if caller.SourceAuthorizer != nil && !caller.SourceAuthorizer.AuthorizeSource(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, src) {
+		return false
+	}
+	if h.ws.SourceAuth != nil && !h.ws.SourceAuth.AuthorizeSource(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, src) {
+		return false
+	}
+	if h.ws.SourceAuthority != nil {
+		if h.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", src) {
+			return false
+		}
+		if lnk.EventRef != "" {
+			if h.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", lnk.EventRef) ||
+				h.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", src+"@"+lnk.EventRef) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (h *fullInvestigateWorkbenchHandler) isCaseRevoked(caller InvestigateCallerScope, caseID string) bool {
+	return h.ws.CaseAuthority != nil && caseID != "" && h.ws.CaseAuthority.IsRevoked(caller.TenantRef, caller.EnvironmentRef, caseID)
+}
+
+func (h *fullInvestigateWorkbenchHandler) isSubObjectRevoked(caller InvestigateCallerScope, kind, id string) bool {
+	return h.ws.SourceAuthority != nil && kind != "" && id != "" && h.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, kind, id)
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureCaseNotRevoked(caller InvestigateCallerScope, caseID string) (int, string) {
+	if h.isCaseRevoked(caller, caseID) {
+		return http.StatusNotFound, "not-found"
+	}
+	return 0, ""
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureHypothesisNotRevoked(caller InvestigateCallerScope, hypID string) (int, string) {
+	if h.isSubObjectRevoked(caller, "hypothesis", hypID) {
+		return http.StatusNotFound, "not-found"
+	}
+	if rec, ok := h.ws.CaseStore.GetHypothesis(caller.TenantRef, hypID); ok {
+		if rec.EnvironmentRef == caller.EnvironmentRef && h.isCaseRevoked(caller, rec.CaseID) {
+			return http.StatusNotFound, "not-found"
+		}
+	}
+	return 0, ""
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureEntityNotRevoked(caller InvestigateCallerScope, entityID string) (int, string) {
+	if h.isSubObjectRevoked(caller, "entity", entityID) {
+		return http.StatusNotFound, "not-found"
+	}
+	if rec, ok := h.ws.CaseStore.GetEntity(caller.TenantRef, entityID); ok {
+		if rec.EnvironmentRef == caller.EnvironmentRef && h.isCaseRevoked(caller, rec.CaseID) {
+			return http.StatusNotFound, "not-found"
+		}
+	}
+	return 0, ""
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureArtifactNotRevoked(caller InvestigateCallerScope, artifactID string) (int, string) {
+	if h.isSubObjectRevoked(caller, "artifact", artifactID) {
+		return http.StatusNotFound, "not-found"
+	}
+	if rec, ok := h.ws.CaseStore.GetArtifact(caller.TenantRef, artifactID); ok {
+		if rec.EnvironmentRef == caller.EnvironmentRef && h.isCaseRevoked(caller, rec.CaseID) {
+			return http.StatusNotFound, "not-found"
+		}
+	}
+	return 0, ""
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureEvidenceNotRevoked(caller InvestigateCallerScope, evidenceID string) (int, string) {
+	if h.isSubObjectRevoked(caller, "evidence", evidenceID) {
+		return http.StatusNotFound, "not-found"
+	}
+	if rec, ok := h.ws.CaseStore.GetEvidence(caller.TenantRef, evidenceID); ok {
+		if rec.EnvironmentRef == caller.EnvironmentRef && h.isCaseRevoked(caller, rec.CaseID) {
+			return http.StatusNotFound, "not-found"
+		}
+	}
+	return 0, ""
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureFindingNotRevoked(caller InvestigateCallerScope, findingID string) (int, string) {
+	if h.isSubObjectRevoked(caller, "finding", findingID) {
+		return http.StatusNotFound, "not-found"
+	}
+	if rec, ok := h.ws.CaseStore.GetFinding(caller.TenantRef, findingID); ok {
+		if rec.EnvironmentRef == caller.EnvironmentRef && h.isCaseRevoked(caller, rec.CaseID) {
+			return http.StatusNotFound, "not-found"
+		}
+	}
+	return 0, ""
+}
+
+func (h *fullInvestigateWorkbenchHandler) recordProposalMeta(caller InvestigateCallerScope, prop casequeue.EntityMergeProposal) {
+	if prop.ProposalID == "" {
+		return
+	}
+	key := caller.TenantRef + "|" + caller.EnvironmentRef + "|" + prop.ProposalID
+	h.proposalMu.Lock()
+	h.proposalMeta[key] = mergeProposalMeta{
+		caseID:         prop.CaseID,
+		sourceEntityID: prop.SourceEntityID,
+		targetEntityID: prop.TargetEntityID,
+	}
+	h.proposalMu.Unlock()
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureMergeProposalNotRevoked(caller InvestigateCallerScope, proposalID string) (int, string) {
+	if proposalID == "" {
+		return 0, ""
+	}
+	key := caller.TenantRef + "|" + caller.EnvironmentRef + "|" + proposalID
+	h.proposalMu.RLock()
+	meta, ok := h.proposalMeta[key]
+	h.proposalMu.RUnlock()
+	if !ok && h.ws.Dir != "" {
+		if raw, err := os.ReadFile(filepath.Join(h.ws.Dir, "cases.json")); err == nil && len(raw) <= 8<<20 {
+			var snap struct {
+				MergeProposals []casequeue.EntityMergeProposal `json:"merge_proposals"`
+			}
+			if json.Unmarshal(raw, &snap) == nil {
+				for _, p := range snap.MergeProposals {
+					if p.TenantRef == caller.TenantRef && p.EnvironmentRef == caller.EnvironmentRef && p.ProposalID == proposalID {
+						meta = mergeProposalMeta{caseID: p.CaseID, sourceEntityID: p.SourceEntityID, targetEntityID: p.TargetEntityID}
+						ok = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if ok {
+		if h.isCaseRevoked(caller, meta.caseID) ||
+			h.isSubObjectRevoked(caller, "entity", meta.sourceEntityID) ||
+			h.isSubObjectRevoked(caller, "entity", meta.targetEntityID) {
+			return http.StatusNotFound, "not-found"
+		}
+	}
+	return 0, ""
 }
 
 func validInvUIState(v string) bool {
@@ -403,7 +704,7 @@ func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst
 					return "", false
 				}
 				m[k] = b
-			case "objectives", "contributor_refs", "limitations", "add", "remove", "sources", "required_source_ids", "allowed_teams", "allowed_principals", "shared_with", "aliases", "transformations", "evidence_ids", "supporting_evidence_ids", "contradicting_ids", "hypothesis_ids", "tool_call_refs", "new_support_ids":
+			case "objectives", "contributor_refs", "limitations", "add", "remove", "sources", "required_source_ids", "allowed_teams", "allowed_principals", "shared_with", "aliases", "transformations", "evidence_ids", "supporting_evidence_ids", "contradicting_ids", "hypothesis_ids", "tool_call_refs", "new_support_ids", "selected_ref_ids", "selected_event_refs":
 				if strings.TrimSpace(v) == "" {
 					m[k] = []string{}
 				} else {
@@ -471,7 +772,7 @@ func handleInvPost[T any](
 	if csrfTok == "" {
 		csrfTok = strings.TrimSpace(csrfBody)
 	}
-	if !VerifyInvestigateCSRFToken(h.csrfSecret, caller, csrfTok) {
+	if !VerifyInvestigateCSRFTokenForRequest(h.csrfSecret, caller, r, csrfTok) {
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
 		return
 	}
@@ -795,9 +1096,21 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-query"})
 		return
 	}
-	allowedParams := map[string]bool{
-		"ui_state": true, "return": true, "tab": true, "view": true, "status": true,
-		"selected": true, "scroll": true, "return_token": true,
+	var allowedParams map[string]bool
+	switch routeKind {
+	case "/investigate/cases":
+		allowedParams = map[string]bool{
+			"ui_state": true, "return": true, "view": true, "status": true,
+			"selected": true, "scroll": true, "return_token": true,
+		}
+	case "/investigate/cases/{id}":
+		allowedParams = map[string]bool{
+			"ui_state": true, "return": true, "tab": true,
+		}
+	default:
+		allowedParams = map[string]bool{
+			"ui_state": true, "return": true,
+		}
 	}
 	for k, vals := range q {
 		if !allowedParams[k] || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
@@ -838,7 +1151,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		return
 	}
 
-	csrfTok := ComputeInvestigateCSRFToken(h.csrfSecret, caller)
+	csrfTok := ComputeInvestigateCSRFTokenForRequest(h.csrfSecret, caller, r)
 	retPath := safeInvReturnPath(q.Get("return"))
 
 	switch routeKind {
@@ -952,22 +1265,34 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			h.writeDenied(w, wantsJSON, caller, "Case Queue")
 			return
 		}
+		statusFilter := strings.TrimSpace(q.Get("status"))
 		rawCases := h.ws.CaseStore.ListCases(caller.TenantRef, caller.EnvironmentRef)
 		visible := make([]casequeue.CaseRecord, 0, len(rawCases))
 		for _, c := range rawCases {
-			if h.ws.CaseAuthority != nil && h.ws.CaseAuthority.IsRevoked(caller.TenantRef, caller.EnvironmentRef, c.CaseID) {
+			if h.isCaseRevoked(caller, c.CaseID) {
+				continue
+			}
+			if statusFilter != "" && !strings.EqualFold(string(c.State), statusFilter) {
 				continue
 			}
 			visible = append(visible, c)
 		}
-		views := h.ws.CaseStore.ListSavedViews(caller.TenantRef, caller.EnvironmentRef)
-		eff := uiState
-		if eff == "" {
-			if len(visible) == 0 {
-				eff = "empty"
-			} else if len(visible) < len(rawCases) {
-				eff = "partial"
+		var views []casequeue.SavedViewRecord
+		if invCallerHasLivePerm(ctx, caller, casequeue.PermSavedViewRead) {
+			rawViews := h.ws.CaseStore.ListSavedViews(caller.TenantRef, caller.EnvironmentRef)
+			views = make([]casequeue.SavedViewRecord, 0, len(rawViews))
+			for _, v := range rawViews {
+				if v.Revoked {
+					continue
+				}
+				if v.OwnerRef == caller.PrincipalID || invStringInSlice(v.SharedWith, caller.PrincipalID) || invAnyStringMatch(v.SharedWith, caller.Teams) {
+					views = append(views, v)
+				}
 			}
+		}
+		eff := uiState
+		if eff == "" && len(visible) == 0 {
+			eff = "empty"
 		}
 		selectedID := q.Get("selected")
 		if selectedID != "" {
@@ -1001,7 +1326,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
 		}
-		if h.ws.CaseAuthority != nil && h.ws.CaseAuthority.IsRevoked(caller.TenantRef, caller.EnvironmentRef, objectID) {
+		if h.isCaseRevoked(caller, objectID) {
 			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
 		}
@@ -1009,6 +1334,33 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		if !ok || cRec.EnvironmentRef != caller.EnvironmentRef {
 			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
+		}
+		maskedCase := false
+		if !invCallerHasLivePerm(ctx, caller, casequeue.PermIncidentRead) {
+			if len(cRec.LinkedIncidentIDs) > 0 {
+				maskedCase = true
+			}
+			cRec.LinkedIncidentIDs = nil
+		}
+		if !invCallerHasLivePerm(ctx, caller, search.PermissionTelemetryRead) {
+			if len(cRec.EventLinks) > 0 {
+				maskedCase = true
+			}
+			cRec.EventLinks = nil
+		} else if len(cRec.EventLinks) > 0 {
+			visLinks := make([]casequeue.CaseEventLink, 0, len(cRec.EventLinks))
+			for _, lnk := range cRec.EventLinks {
+				if h.isEventLinkAllowed(ctx, caller, lnk) {
+					visLinks = append(visLinks, lnk)
+				}
+			}
+			if len(visLinks) < len(cRec.EventLinks) {
+				maskedCase = true
+			}
+			cRec.EventLinks = visLinks
+		}
+		if maskedCase {
+			cRec.AuditTrail = nil
 		}
 		tab := q.Get("tab")
 		if tab == "" {
@@ -1024,7 +1376,13 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		var hyps []casequeue.HypothesisRecord
 		var comp *casequeue.HypothesisComparison
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisRead) {
-			hyps = h.ws.CaseStore.ListHypothesesForCase(caller.TenantRef, objectID)
+			rawHyps := h.ws.CaseStore.ListHypothesesForCase(caller.TenantRef, objectID)
+			hyps = make([]casequeue.HypothesisRecord, 0, len(rawHyps))
+			for _, hyp := range rawHyps {
+				if !h.isSubObjectRevoked(caller, "hypothesis", hyp.HypothesisID) {
+					hyps = append(hyps, hyp)
+				}
+			}
 			if tab == "hypotheses" && len(hyps) >= 2 {
 				ids := make([]string, 0, len(hyps))
 				for _, hyp := range hyps {
@@ -1041,22 +1399,49 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			rawEnts := h.ws.CaseStore.ListEntitiesForCase(caller.TenantRef, objectID)
 			entities = make([]casequeue.EntityRefRecord, 0, len(rawEnts))
 			for _, e := range rawEnts {
-				e.Value = maskSensitiveEntityValue(e.EntityType, e.Value)
-				entities = append(entities, e)
+				if h.isSubObjectRevoked(caller, "entity", e.EntityID) {
+					continue
+				}
+				entities = append(entities, maskEntityRecord(e))
 			}
-			links = h.ws.CaseStore.ListObjectLinksForCase(caller.TenantRef, objectID)
+			rawLinks := h.ws.CaseStore.ListObjectLinksForCase(caller.TenantRef, objectID)
+			links = make([]casequeue.ObjectLinkRecord, 0, len(rawLinks))
+			for _, lnk := range rawLinks {
+				if h.isSubObjectRevoked(caller, lnk.FromKind, lnk.FromID) || h.isSubObjectRevoked(caller, lnk.ToKind, lnk.ToID) {
+					continue
+				}
+				links = append(links, lnk)
+			}
 		}
 		var arts []casequeue.ArtifactRecord
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactRead) {
-			arts = h.ws.CaseStore.ListArtifactsForCase(caller.TenantRef, objectID)
+			rawArts := h.ws.CaseStore.ListArtifactsForCase(caller.TenantRef, objectID)
+			arts = make([]casequeue.ArtifactRecord, 0, len(rawArts))
+			for _, a := range rawArts {
+				if !h.isSubObjectRevoked(caller, "artifact", a.ArtifactID) {
+					arts = append(arts, a)
+				}
+			}
 		}
 		var evs []casequeue.EvidenceRecord
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermEvidenceRead) {
-			evs = h.ws.CaseStore.ListEvidenceForCase(caller.TenantRef, objectID)
+			rawEvs := h.ws.CaseStore.ListEvidenceForCase(caller.TenantRef, objectID)
+			evs = make([]casequeue.EvidenceRecord, 0, len(rawEvs))
+			for _, ev := range rawEvs {
+				if !h.isSubObjectRevoked(caller, "evidence", ev.EvidenceID) {
+					evs = append(evs, ev)
+				}
+			}
 		}
 		var fnds []casequeue.FindingRecord
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermFindingRead) {
-			fnds = h.ws.CaseStore.ListFindingsForCase(caller.TenantRef, objectID)
+			rawFnds := h.ws.CaseStore.ListFindingsForCase(caller.TenantRef, objectID)
+			fnds = make([]casequeue.FindingRecord, 0, len(rawFnds))
+			for _, f := range rawFnds {
+				if !h.isSubObjectRevoked(caller, "finding", f.FindingID) {
+					fnds = append(fnds, f)
+				}
+			}
 		}
 		if wantsJSON {
 			writeInvJSON(w, http.StatusOK, map[string]any{
@@ -1149,13 +1534,31 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntContributors(w http.ResponseW
 }
 
 func (h *fullInvestigateWorkbenchHandler) routeHuntLinkReference(w http.ResponseWriter, r *http.Request) {
+	type linkRefDTO struct {
+		Kind          hunt.ReferenceKind `json:"kind"`
+		ID            string             `json:"id"`
+		Version       string             `json:"version,omitempty"`
+		QueryRef      string             `json:"query_ref,omitempty"`
+		ProvenanceRef string             `json:"provenance_ref,omitempty"`
+	}
 	type reqT struct {
-		HuntID           string         `json:"hunt_id"`
-		ExpectedRevision uint64         `json:"expected_rev"`
-		Reference        hunt.Reference `json:"reference"`
+		HuntID           string     `json:"hunt_id"`
+		ExpectedRevision uint64     `json:"expected_rev"`
+		Reference        linkRefDTO `json:"reference"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
-		rec, code := h.ws.Hunts.LinkReference(ctx, toHuntCaller(ctx, caller), caller.TenantRef, caller.EnvironmentRef, in.HuntID, in.ExpectedRevision, in.Reference, "inv-hunt-"+caller.PrincipalID)
+		ref := hunt.Reference{
+			Kind:           in.Reference.Kind,
+			ID:             in.Reference.ID,
+			TenantRef:      caller.TenantRef,
+			EnvironmentRef: caller.EnvironmentRef,
+			AccessDecision: hunt.AccessAllow,
+			QueryRef:       in.Reference.QueryRef,
+			State:          hunt.ReferenceAvailable,
+			Version:        in.Reference.Version,
+			ProvenanceRef:  in.Reference.ProvenanceRef,
+		}
+		rec, code := h.ws.Hunts.LinkReference(ctx, toHuntCaller(ctx, caller), caller.TenantRef, caller.EnvironmentRef, in.HuntID, in.ExpectedRevision, ref, "inv-hunt-"+caller.PrincipalID)
 		st, msg := mapHuntErr(code)
 		return map[string]any{"hunt": rec}, st, msg
 	})
@@ -1178,7 +1581,7 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntLaunchSearch(w http.ResponseW
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 			HuntID: in.HuntID, ExpectedRevision: in.ExpectedRevision, SavedAssetID: in.SavedAssetID,
 			QueryRef: in.QueryRef, QueryVersion: in.QueryVersion, QueryText: in.QueryText,
-			Sources: in.Sources, AuthorizedSources: append([]string(nil), caller.AuthorizedSources...),
+			Sources: in.Sources, AuthorizedSources: h.liveAuthorizedSources(ctx, caller),
 			ParameterValues: in.ParameterValues, Rationale: in.Rationale,
 			CorrelationID: "inv-hunt-" + caller.PrincipalID,
 		})
@@ -1201,7 +1604,7 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntPromoteCase(w http.ResponseWr
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 			HuntID: in.HuntID, SelectedRefIDs: in.SelectedRefIDs, SelectedRefs: in.SelectedRefs,
 			SelectedEventRefs: in.SelectedEventRefs, SelectedEvents: in.SelectedEvents,
-			AuthorizedSources: append([]string(nil), caller.AuthorizedSources...), Summary: in.Summary,
+			AuthorizedSources: h.liveAuthorizedSources(ctx, caller), Summary: in.Summary,
 			CorrelationID: "inv-hunt-" + caller.PrincipalID,
 		})
 		st, msg := mapHuntErr(code)
@@ -1382,7 +1785,7 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryExecute(w http.ResponseWrite
 		resp, code := h.ws.QueryAssets.ExecuteViaEventSearch(ctx, toSavedQueryCaller(ctx, caller), savedquery.ExecuteAssetRequest{
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 			AssetID: in.AssetID, QueryVersion: in.QueryVersion, TimeStart: in.TimeStart, TimeEnd: in.TimeEnd,
-			AuthorizedSources: append([]string(nil), caller.AuthorizedSources...), ParameterValues: in.ParameterValues,
+			AuthorizedSources: h.liveAuthorizedSources(ctx, caller), ParameterValues: in.ParameterValues,
 			Rationale: in.Rationale, CorrelationID: "inv-sqa-" + caller.PrincipalID,
 		})
 		st, msg := mapQueryErr(code)
@@ -1427,6 +1830,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseUpdate(w http.ResponseWriter,
 		Rationale        string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Cases.UpdateMetadata(ctx, toCaseCaller(ctx, caller), casequeue.UpdateCaseMetadataRequest{
 			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, Objective: in.Objective,
 			Scope: in.Scope, NextAction: in.NextAction, Rationale: in.Rationale,
@@ -1446,6 +1852,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAssign(w http.ResponseWriter,
 		FromCaseQueue    bool     `json:"from_case_queue,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Cases.AssignCase(ctx, toCaseCaller(ctx, caller), casequeue.AssignCaseRequest{
 			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, OwnerRef: in.OwnerRef,
 			ContributorRefs: in.ContributorRefs, Rationale: in.Rationale, FromCaseQueue: in.FromCaseQueue,
@@ -1463,6 +1872,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseTransition(w http.ResponseWri
 		Rationale        string              `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Cases.TransitionState(ctx, toCaseCaller(ctx, caller), casequeue.TransitionCaseRequest{
 			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, TargetState: in.TargetState, Rationale: in.Rationale,
 		})
@@ -1479,6 +1891,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseLinkIncident(w http.ResponseW
 		Rationale        string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		ctxWithPrincipal := WithCommandIncidentPrincipal(ctx, caller.PrincipalID)
 		res, err := h.ws.Cases.LinkIncident(ctxWithPrincipal, toCaseCaller(ctx, caller), in.CaseID, in.ExpectedRevision, in.IncidentID, in.Rationale)
 		st, msg := mapCaseErr(err)
@@ -1492,6 +1907,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptHunt(w http.ResponseWri
 		Title     string                     `json:"title"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if in.Promotion != nil && h.isSubObjectRevoked(caller, "hunt", in.Promotion.SourceHuntID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		rec, err := h.ws.Cases.AcceptHuntPromotion(ctx, toCaseCaller(ctx, caller), in.Promotion, in.Title)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
@@ -1504,6 +1922,11 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptSearchLink(w http.Respo
 		Draft            *search.CaseResultLinkDraft `json:"draft"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if in.Draft != nil {
+			if st, msg := h.ensureCaseNotRevoked(caller, in.Draft.CaseRef); st != 0 {
+				return nil, st, msg
+			}
+		}
 		rec, err := h.ws.Cases.AcceptEventSearchLink(ctx, toCaseCaller(ctx, caller), in.ExpectedRevision, in.Draft)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
@@ -1516,6 +1939,11 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptInspectionLink(w http.R
 		Draft            *inspection.CaseEventLinkDraft `json:"draft"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if in.Draft != nil {
+			if st, msg := h.ensureCaseNotRevoked(caller, in.Draft.CaseRef); st != 0 {
+				return nil, st, msg
+			}
+		}
 		rec, err := h.ws.Cases.AcceptEventInspectionLink(ctx, toCaseCaller(ctx, caller), in.ExpectedRevision, in.Draft)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
@@ -1567,6 +1995,9 @@ func (h *fullInvestigateWorkbenchHandler) routeHypPropose(w http.ResponseWriter,
 		ToolCallRefs         []string `json:"tool_call_refs,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Hypotheses.ProposeHypothesis(ctx, toCaseCaller(ctx, caller), casequeue.ProposeHypothesisRequest{
 			CaseID: in.CaseID, Statement: in.Statement, ConfirmationCriteria: in.ConfirmationCriteria,
 			RefutationCriteria: in.RefutationCriteria, AIProposed: in.AIProposed, AgentRef: in.AgentRef,
@@ -1585,6 +2016,12 @@ func (h *fullInvestigateWorkbenchHandler) routeHypLinkEvidence(w http.ResponseWr
 		Rationale    string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureHypothesisNotRevoked(caller, in.HypothesisID); st != 0 {
+			return nil, st, msg
+		}
+		if st, msg := h.ensureEvidenceNotRevoked(caller, in.EvidenceID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Hypotheses.LinkEvidence(ctx, toCaseCaller(ctx, caller), in.HypothesisID, in.EvidenceID, in.Relation, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"hypothesis": rec}, st, msg
@@ -1598,6 +2035,9 @@ func (h *fullInvestigateWorkbenchHandler) routeHypTransition(w http.ResponseWrit
 		Rationale    string                    `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureHypothesisNotRevoked(caller, in.HypothesisID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Hypotheses.TransitionState(ctx, toCaseCaller(ctx, caller), in.HypothesisID, in.TargetState, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"hypothesis": rec}, st, msg
@@ -1613,6 +2053,9 @@ func (h *fullInvestigateWorkbenchHandler) routeHypSupersede(w http.ResponseWrite
 		Rationale  string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureHypothesisNotRevoked(caller, in.OlderID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Hypotheses.SupersedeHypothesis(ctx, toCaseCaller(ctx, caller), in.OlderID, in.Statement, in.Confirm, in.Refute, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"hypothesis": rec}, st, msg
@@ -1631,9 +2074,12 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityRegister(w http.ResponseWri
 		State      casequeue.EntityState `json:"state"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.ObjectLinks.RegisterEntity(ctx, toCaseCaller(ctx, caller), in.CaseID, in.EntityType, in.Value, in.State)
 		st, msg := mapCaseErr(err)
-		return map[string]any{"entity": rec}, st, msg
+		return map[string]any{"entity": maskEntityRecord(rec)}, st, msg
 	})
 }
 
@@ -1646,11 +2092,14 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityAnnotate(w http.ResponseWri
 		Rationale        string   `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEntityNotRevoked(caller, in.EntityID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.ObjectLinks.AnnotateEntity(ctx, toCaseCaller(ctx, caller), casequeue.AnnotateEntityRequest{
 			EntityID: in.EntityID, ExpectedRevision: in.ExpectedRevision, Body: in.Body, Aliases: in.Aliases, Rationale: in.Rationale,
 		})
 		st, msg := mapCaseErr(err)
-		return map[string]any{"entity": rec}, st, msg
+		return map[string]any{"entity": maskEntityRecord(rec)}, st, msg
 	})
 }
 
@@ -1664,6 +2113,9 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityPivot(w http.ResponseWriter
 		ReturnOrigin   string                      `json:"return_origin,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEntityNotRevoked(caller, in.EntityID); st != 0 {
+			return nil, st, msg
+		}
 		draft, err := h.ws.ObjectLinks.PrepareEntityPivot(ctx, toCaseCaller(ctx, caller), casequeue.PrepareEntityPivotRequest{
 			EntityID: in.EntityID, Target: in.Target, TimeStart: in.TimeStart, TimeEnd: in.TimeEnd,
 			IncludeAliases: in.IncludeAliases, ReturnOrigin: in.ReturnOrigin,
@@ -1685,6 +2137,12 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityLink(w http.ResponseWriter,
 		ObservedAt   time.Time `json:"observed_at"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
+		if h.isSubObjectRevoked(caller, in.FromKind, in.FromID) || h.isSubObjectRevoked(caller, in.ToKind, in.ToID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		rec, err := h.ws.ObjectLinks.LinkObjects(ctx, toCaseCaller(ctx, caller), casequeue.LinkObjectsRequest{
 			CaseID: in.CaseID, FromKind: in.FromKind, FromID: in.FromID, ToKind: in.ToKind, ToID: in.ToID,
 			RelationType: in.RelationType, SourceRef: in.SourceRef, ObservedAt: in.ObservedAt,
@@ -1700,9 +2158,12 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityFlagConflict(w http.Respons
 		Note     string `json:"note"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEntityNotRevoked(caller, in.EntityID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.ObjectLinks.FlagConflict(ctx, toCaseCaller(ctx, caller), in.EntityID, in.Note)
 		st, msg := mapCaseErr(err)
-		return map[string]any{"entity": rec}, st, msg
+		return map[string]any{"entity": maskEntityRecord(rec)}, st, msg
 	})
 }
 
@@ -1713,7 +2174,16 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityProposeMerge(w http.Respons
 		Rationale string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEntityNotRevoked(caller, in.SourceID); st != 0 {
+			return nil, st, msg
+		}
+		if st, msg := h.ensureEntityNotRevoked(caller, in.TargetID); st != 0 {
+			return nil, st, msg
+		}
 		prop, err := h.ws.ObjectLinks.ProposeMerge(ctx, toCaseCaller(ctx, caller), in.SourceID, in.TargetID, in.Rationale)
+		if err == nil {
+			h.recordProposalMeta(caller, prop)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"proposal": prop}, st, msg
 	})
@@ -1725,6 +2195,9 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityApproveMerge(w http.Respons
 		Rationale  string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureMergeProposalNotRevoked(caller, in.ProposalID); st != 0 {
+			return nil, st, msg
+		}
 		prop, err := h.ws.ObjectLinks.ApproveMergeBySharedOwner(ctx, toCaseCaller(ctx, caller), in.ProposalID, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"proposal": prop}, st, msg
@@ -1746,6 +2219,9 @@ func (h *fullInvestigateWorkbenchHandler) routeArtifactRegister(w http.ResponseW
 		Restricted        bool   `json:"restricted,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Artifacts.RegisterArtifact(ctx, toCaseCaller(ctx, caller), casequeue.RegisterArtifactRequest{
 			CaseID: in.CaseID, ArtifactType: in.ArtifactType, Origin: in.Origin,
 			AcquisitionMethod: in.AcquisitionMethod, SourceRef: in.SourceRef,
@@ -1763,6 +2239,11 @@ func (h *fullInvestigateWorkbenchHandler) routeArtifactAcceptProposal(w http.Res
 		AcquisitionMethod string                            `json:"acquisition_method"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if in.Draft != nil {
+			if st, msg := h.ensureCaseNotRevoked(caller, in.Draft.CaseRef); st != 0 {
+				return nil, st, msg
+			}
+		}
 		rec, err := h.ws.Artifacts.AcceptArtifactProposal(ctx, toCaseCaller(ctx, caller), in.Draft, in.ArtifactType, in.AcquisitionMethod)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"artifact": rec}, st, msg
@@ -1779,6 +2260,9 @@ func (h *fullInvestigateWorkbenchHandler) routeArtifactPromoteAttachment(w http.
 		Rationale         string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Artifacts.PromoteAttachmentToArtifact(ctx, toCaseCaller(ctx, caller), in.CaseID, in.AttachmentID, in.OriginNoteRef, in.ArtifactType, in.AcquisitionMethod, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"artifact": rec}, st, msg
@@ -1794,6 +2278,9 @@ func (h *fullInvestigateWorkbenchHandler) routeArtifactDerivative(w http.Respons
 		Rationale      string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureArtifactNotRevoked(caller, in.ParentID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Artifacts.CreateDerivative(ctx, toCaseCaller(ctx, caller), in.ParentID, in.ArtifactType, in.Transformation, in.Producer, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"artifact": rec}, st, msg
@@ -1806,6 +2293,9 @@ func (h *fullInvestigateWorkbenchHandler) routeArtifactMarkCandidate(w http.Resp
 		Rationale  string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureArtifactNotRevoked(caller, in.ArtifactID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Artifacts.MarkCandidateEvidence(ctx, toCaseCaller(ctx, caller), in.ArtifactID, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"artifact": rec}, st, msg
@@ -1818,6 +2308,9 @@ func (h *fullInvestigateWorkbenchHandler) routeArtifactRetire(w http.ResponseWri
 		Rationale  string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureArtifactNotRevoked(caller, in.ArtifactID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Artifacts.RetireArtifact(ctx, toCaseCaller(ctx, caller), in.ArtifactID, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"artifact": rec}, st, msg
@@ -1835,6 +2328,9 @@ func (h *fullInvestigateWorkbenchHandler) routeArtifactExportPrep(w http.Respons
 		Rationale          string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureArtifactNotRevoked(caller, in.ArtifactID); st != 0 {
+			return nil, st, msg
+		}
 		pkg, err := h.ws.Artifacts.PrepareArtifactExport(ctx, toCaseCaller(ctx, caller), casequeue.PrepareArtifactExportRequest{
 			ArtifactID: in.ArtifactID, Format: in.Format, Classification: in.Classification,
 			RecipientRef: in.RecipientRef, IncludeDerivatives: in.IncludeDerivatives,
@@ -1861,6 +2357,12 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceCreate(w http.ResponseWri
 		Transformations   []string `json:"transformations,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
+		if h.isSubObjectRevoked(caller, in.SourceKind, in.SourceID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		rec, err := h.ws.Evidence.CreateEvidence(ctx, toCaseCaller(ctx, caller), casequeue.CreateEvidenceRequest{
 			CaseID: in.CaseID, SourceKind: in.SourceKind, SourceID: in.SourceID, Origin: in.Origin,
 			AcquisitionMethod: in.AcquisitionMethod, QualificationNote: in.QualificationNote,
@@ -1877,6 +2379,11 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceAcceptCandidate(w http.Re
 		AcquisitionMethod string                             `json:"acquisition_method"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if in.Draft != nil {
+			if st, msg := h.ensureCaseNotRevoked(caller, in.Draft.CaseRef); st != 0 {
+				return nil, st, msg
+			}
+		}
 		rec, err := h.ws.Evidence.AcceptEvidenceCandidate(ctx, toCaseCaller(ctx, caller), in.Draft, in.AcquisitionMethod)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"evidence": rec}, st, msg
@@ -1894,6 +2401,9 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceQualify(w http.ResponseWr
 		CollectionRationale string                       `json:"collection_rationale,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEvidenceNotRevoked(caller, in.EvidenceID); st != 0 {
+			return nil, st, msg
+		}
 		res, err := h.ws.Evidence.ReviewAndQualify(ctx, toCaseCaller(ctx, caller), casequeue.QualifyEvidenceRequest{
 			EvidenceID: in.EvidenceID, TargetQualification: in.TargetQualification,
 			Integrity: in.Integrity, Relevance: in.Relevance, Reliability: in.Reliability,
@@ -1910,6 +2420,9 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceContest(w http.ResponseWr
 		Reason     string `json:"reason"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEvidenceNotRevoked(caller, in.EvidenceID); st != 0 {
+			return nil, st, msg
+		}
 		rec, notified, err := h.ws.Evidence.ContestEvidence(ctx, toCaseCaller(ctx, caller), in.EvidenceID, in.Reason)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"evidence": rec, "notified_findings": notified}, st, msg
@@ -1926,6 +2439,9 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceResolveContest(w http.Res
 		CollectionRationale string                       `json:"collection_rationale,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEvidenceNotRevoked(caller, in.EvidenceID); st != 0 {
+			return nil, st, msg
+		}
 		res, err := h.ws.Evidence.ResolveContest(ctx, toCaseCaller(ctx, caller), casequeue.ResolveContestRequest{
 			EvidenceID: in.EvidenceID, ContestID: in.ContestID, ExpectedRevision: in.ExpectedRevision,
 			Disposition: in.Disposition, ResolutionRationale: in.ResolutionRationale, CollectionRationale: in.CollectionRationale,
@@ -1949,6 +2465,12 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceSupersede(w http.Response
 		Rationale         string   `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEvidenceNotRevoked(caller, in.OlderEvidenceID); st != 0 {
+			return nil, st, msg
+		}
+		if h.isSubObjectRevoked(caller, in.SourceKind, in.SourceID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		res, err := h.ws.Evidence.SupersedeEvidence(ctx, toCaseCaller(ctx, caller), casequeue.SupersedeEvidenceRequest{
 			OlderEvidenceID: in.OlderEvidenceID, ExpectedRevision: in.ExpectedRevision,
 			SourceKind: in.SourceKind, SourceID: in.SourceID, Origin: in.Origin,
@@ -1966,6 +2488,9 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceWithdraw(w http.ResponseW
 		Reason     string `json:"reason"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureEvidenceNotRevoked(caller, in.EvidenceID); st != 0 {
+			return nil, st, msg
+		}
 		rec, notified, err := h.ws.Evidence.WithdrawEvidence(ctx, toCaseCaller(ctx, caller), in.EvidenceID, in.Reason)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"evidence": rec, "notified_findings": notified}, st, msg
@@ -1983,6 +2508,14 @@ func (h *fullInvestigateWorkbenchHandler) routeEvidenceExportPrep(w http.Respons
 		Rationale       string   `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
+		for _, evID := range in.EvidenceIDs {
+			if st, msg := h.ensureEvidenceNotRevoked(caller, evID); st != 0 {
+				return nil, st, msg
+			}
+		}
 		pkg, err := h.ws.Evidence.PrepareEvidenceExportPackage(ctx, toCaseCaller(ctx, caller), casequeue.PrepareEvidenceExportRequest{
 			CaseID: in.CaseID, EvidenceIDs: in.EvidenceIDs, Format: in.Format,
 			Classification: in.Classification, RecipientRef: in.RecipientRef,
@@ -2010,6 +2543,24 @@ func (h *fullInvestigateWorkbenchHandler) routeFindingAuthor(w http.ResponseWrit
 		AgentVersion          string   `json:"agent_version,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureCaseNotRevoked(caller, in.CaseID); st != 0 {
+			return nil, st, msg
+		}
+		for _, evID := range in.SupportingEvidenceIDs {
+			if st, msg := h.ensureEvidenceNotRevoked(caller, evID); st != 0 {
+				return nil, st, msg
+			}
+		}
+		for _, evID := range in.ContradictingIDs {
+			if st, msg := h.ensureEvidenceNotRevoked(caller, evID); st != 0 {
+				return nil, st, msg
+			}
+		}
+		for _, hypID := range in.HypothesisIDs {
+			if st, msg := h.ensureHypothesisNotRevoked(caller, hypID); st != 0 {
+				return nil, st, msg
+			}
+		}
 		rec, err := h.ws.Findings.AuthorFinding(ctx, toCaseCaller(ctx, caller), casequeue.AuthorFindingRequest{
 			CaseID: in.CaseID, Title: in.Title, Summary: in.Summary,
 			SupportingEvidenceIDs: in.SupportingEvidenceIDs, ContradictingIDs: in.ContradictingIDs,
@@ -2026,6 +2577,9 @@ func (h *fullInvestigateWorkbenchHandler) routeFindingSubmitReview(w http.Respon
 		Rationale string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureFindingNotRevoked(caller, in.FindingID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Findings.SubmitForReview(ctx, toCaseCaller(ctx, caller), in.FindingID, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"finding": rec}, st, msg
@@ -2040,6 +2594,9 @@ func (h *fullInvestigateWorkbenchHandler) routeFindingConfirm(w http.ResponseWri
 		AcknowledgedContradictions bool   `json:"acknowledged_contradictions,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureFindingNotRevoked(caller, in.FindingID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Findings.ConfirmFinding(ctx, toCaseCaller(ctx, caller), casequeue.ConfirmFindingRequest{
 			FindingID: in.FindingID, ReviewMethod: in.ReviewMethod, Rationale: in.Rationale,
 			AcknowledgedContradictions: in.AcknowledgedContradictions,
@@ -2055,6 +2612,9 @@ func (h *fullInvestigateWorkbenchHandler) routeFindingDispute(w http.ResponseWri
 		Reason    string `json:"reason"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureFindingNotRevoked(caller, in.FindingID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Findings.DisputeFinding(ctx, toCaseCaller(ctx, caller), in.FindingID, in.Reason)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"finding": rec}, st, msg
@@ -2070,6 +2630,14 @@ func (h *fullInvestigateWorkbenchHandler) routeFindingSupersede(w http.ResponseW
 		NewSupportIDs []string `json:"new_support_ids"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureFindingNotRevoked(caller, in.OlderID); st != 0 {
+			return nil, st, msg
+		}
+		for _, evID := range in.NewSupportIDs {
+			if st, msg := h.ensureEvidenceNotRevoked(caller, evID); st != 0 {
+				return nil, st, msg
+			}
+		}
 		rec, err := h.ws.Findings.SupersedeFinding(ctx, toCaseCaller(ctx, caller), in.OlderID, in.NewTitle, in.NewSummary, in.Rationale, in.NewSupportIDs)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"finding": rec}, st, msg
@@ -2083,6 +2651,9 @@ func (h *fullInvestigateWorkbenchHandler) routeFindingWithdraw(w http.ResponseWr
 		Rationale        string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureFindingNotRevoked(caller, in.FindingID); st != 0 {
+			return nil, st, msg
+		}
 		rec, err := h.ws.Findings.WithdrawFinding(ctx, toCaseCaller(ctx, caller), casequeue.WithdrawFindingRequest{
 			FindingID: in.FindingID, ExpectedRevision: in.ExpectedRevision, Rationale: in.Rationale,
 		})
@@ -2098,6 +2669,9 @@ func (h *fullInvestigateWorkbenchHandler) routeFindingActionRequestPrep(w http.R
 		Rationale      string `json:"rationale"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureFindingNotRevoked(caller, in.FindingID); st != 0 {
+			return nil, st, msg
+		}
 		draft, err := h.ws.Findings.PrepareActionRequestInput(ctx, toCaseCaller(ctx, caller), in.FindingID, in.ProposedAction, in.Rationale)
 		st, msg := mapCaseErr(err)
 		return map[string]any{"action_request_input": draft}, st, msg

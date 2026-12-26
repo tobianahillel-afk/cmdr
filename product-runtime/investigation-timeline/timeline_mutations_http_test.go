@@ -123,7 +123,12 @@ func TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity(t *test
 	if err != nil {
 		t.Fatalf("NewTimelineMutationsHTTPHandler: %v", err)
 	}
-	aliceCSRF := ComputeTimelineCSRFToken(csrfSecret, alice)
+	bearerReq := func(tok string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/investigate/timeline/entries", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		return r
+	}
+	aliceCSRF := ComputeTimelineCSRFTokenForRequest(csrfSecret, alice, bearerReq("tok-alice"))
 
 	// 1. POST /investigate/timeline/entries via form-urlencoded (CreateEntry) + CSRF + Origin checks!
 	form := url.Values{
@@ -265,7 +270,7 @@ func TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity(t *test
 		t.Fatalf("valid correct expected 200, got %d body=%s", r.Code, r.Body.String())
 	}
 	// Read-only bob attempting dispute -> 403!
-	bobCSRF := ComputeTimelineCSRFToken(csrfSecret, reader)
+	bobCSRF := ComputeTimelineCSRFTokenForRequest(csrfSecret, reader, bearerReq("tok-bob"))
 	if r := postJSON("/investigate/timeline/entries/dispute", "tok-bob", bobCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"entry_id": entryID, "expected_rev": 3, "reason": "unauth",
 	}); r.Code != http.StatusForbidden {
@@ -439,5 +444,72 @@ func TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity(t *test
 	}
 	if safeTimelineReturnPath("/unlisted/path") != "" {
 		t.Fatal("unlisted return path must return empty string")
+	}
+
+	// 6. L2 Round 1 Regression Tests (P1-7 anti-oracle 404, P2-3 query filtering & limit/offset, P3-1 rotated session CSRF, P3-2 duplicate Origin):
+	// P1-7: Caller holding PermTimelineManage but lacking source read permission probing existing entry returns uniform 404 (not 403)!
+	manageNoSrc := PrincipalIdentity{
+		ActorRef: "mgr-nosrc", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		Permissions: []string{caseReadPermission, timelineReadPermission, PermTimelineManage},
+	}
+	sessions.byToken["tok-mgr-nosrc"] = manageNoSrc
+	mgrNoSrcCSRF := ComputeTimelineCSRFTokenForRequest(csrfSecret, manageNoSrc, bearerReq("tok-mgr-nosrc"))
+	if r := postJSON("/investigate/timeline/entries/dispute", "tok-mgr-nosrc", mgrNoSrcCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"entry_id": entryID, "expected_rev": 1, "reason": "probe existing",
+	}); r.Code != http.StatusNotFound {
+		t.Fatalf("P1-7: unauthorized source dispute with PermTimelineManage must return uniform 404 (not 403), got %d", r.Code)
+	}
+	if r := postJSON("/investigate/timeline/entries/correct", "tok-mgr-nosrc", mgrNoSrcCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"predecessor_id": entryID, "expected_rev": 1, "source_time": "2026-12-25T19:01:00Z", "timezone": "UTC", "provenance": "p", "reason": "probe existing",
+	}); r.Code != http.StatusNotFound {
+		t.Fatalf("P1-7: unauthorized source correct with PermTimelineManage must return uniform 404 (not 403), got %d", r.Code)
+	}
+
+	// P2-3: GET /investigate/timeline applies kind, q, from, to, limit, offset filtering & pagination!
+	reqFilt := httptest.NewRequest(http.MethodGet, "/investigate/timeline?case_id=case-1&kind=inferred&limit=1&offset=0", nil)
+	reqFilt.Header.Set("Authorization", "Bearer tok-alice")
+	reqFilt.Header.Set("Accept", "application/json")
+	recFilt := httptest.NewRecorder()
+	h.ServeHTTP(recFilt, reqFilt)
+	if recFilt.Code != http.StatusOK {
+		t.Fatalf("P2-3: filtered & paginated GET /investigate/timeline expected 200, got %d %s", recFilt.Code, recFilt.Body.String())
+	}
+	var filtOut struct {
+		Entries []ProjectedEntry  `json:"entries"`
+		Page    *timelineHTTPPage `json:"page"`
+	}
+	if err := json.Unmarshal(recFilt.Body.Bytes(), &filtOut); err != nil || len(filtOut.Entries) != 1 || filtOut.Entries[0].Kind != "inferred" || filtOut.Page == nil || filtOut.Page.Limit != 1 {
+		t.Fatalf("P2-3: unexpected filtered/paginated timeline response: %s", recFilt.Body.String())
+	}
+	// Invalid offset without limit -> 400
+	reqBadOff := httptest.NewRequest(http.MethodGet, "/investigate/timeline?case_id=case-1&offset=1", nil)
+	reqBadOff.Header.Set("Authorization", "Bearer tok-alice")
+	recBadOff := httptest.NewRecorder()
+	h.ServeHTTP(recBadOff, reqBadOff)
+	if recBadOff.Code != http.StatusBadRequest {
+		t.Fatalf("P2-3: offset without limit expected 400, got %d", recBadOff.Code)
+	}
+
+	// P3-1: Rotated session token invalidates prior CSRF token!
+	sessions.byToken["tok-alice-rotated"] = alice
+	if r := postJSON("/investigate/timeline/entries", "tok-alice-rotated", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"case_id": "case-1", "kind": "observed", "source_ref": "ev-1", "source_time": "2026-12-25T19:00:00Z", "timezone": "UTC", "provenance": "p", "rationale": "r",
+	}); r.Code != http.StatusForbidden {
+		t.Fatalf("P3-1: old CSRF token must fail 403 after session rotation, got %d", r.Code)
+	}
+
+	// P3-2: Duplicate Origin header & Origin with path rejected 403!
+	reqDupOrig := httptest.NewRequest(http.MethodPost, "/investigate/timeline/entries", strings.NewReader(`{}`))
+	reqDupOrig.Host = "cmdr.local"
+	reqDupOrig.Header.Set("Authorization", "Bearer tok-alice")
+	reqDupOrig.Header.Set("Content-Type", "application/json")
+	reqDupOrig.Header.Add("Origin", "https://cmdr.local")
+	reqDupOrig.Header.Add("Origin", "https://evil.example")
+	reqDupOrig.Header.Set("X-CSRF-Token", aliceCSRF)
+	recDupOrig := httptest.NewRecorder()
+	h.ServeHTTP(recDupOrig, reqDupOrig)
+	if recDupOrig.Code != http.StatusForbidden {
+		t.Fatalf("P3-2: duplicate Origin expected 403, got %d", recDupOrig.Code)
 	}
 }

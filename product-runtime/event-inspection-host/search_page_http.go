@@ -1,6 +1,7 @@
 package inspectionhost
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
 	eventsearch "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
 )
 
@@ -41,13 +43,79 @@ type searchPageHandler struct {
 	csrfSecret []byte
 }
 
-// ComputeInspectionCSRFToken derives a session-bound HMAC-SHA256 CSRF token for same-origin forms.
-func ComputeInspectionCSRFToken(secret []byte, session Session) string {
+func requestCredentialDigest(r *http.Request) string {
+	tok := extractToken(r)
+	if tok == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
+func hasSessionCookie(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	for _, c := range r.Cookies() {
+		if c != nil && c.Name == "cmdr_session" {
+			return true
+		}
+	}
+	return false
+}
+
+func checkInspectionSameOrigin(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	sfsVals := r.Header.Values("Sec-Fetch-Site")
+	if len(sfsVals) > 1 {
+		return false
+	}
+	if len(sfsVals) == 1 {
+		sfs := strings.ToLower(strings.TrimSpace(sfsVals[0]))
+		if sfs != "" && sfs != "same-origin" && sfs != "none" {
+			return false
+		}
+	}
+	origVals := r.Header.Values("Origin")
+	if len(origVals) > 1 {
+		return false
+	}
+	if len(origVals) == 1 {
+		origin := strings.TrimSpace(origVals[0])
+		if origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+				u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+				!strings.EqualFold(u.Host, r.Host) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func computeInspectionCSRFTokenWithDigest(secret []byte, session Session, credDigest string) string {
 	mac := hmac.New(sha256.New, secret)
-	for _, part := range []string{"cmdr-inspect-csrf-v1", session.Principal, session.Tenant, session.Environment} {
+	parts := []string{"cmdr-inspect-csrf-v1", session.Principal, session.Tenant, session.Environment}
+	if credDigest != "" {
+		parts = []string{"cmdr-inspect-csrf-v2", session.Principal, session.Tenant, session.Environment, credDigest}
+	}
+	for _, part := range parts {
 		_, _ = mac.Write([]byte(fmt.Sprintf("%d:%s|", len(part), part)))
 	}
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ComputeInspectionCSRFToken derives a session-bound HMAC-SHA256 CSRF token for same-origin forms.
+func ComputeInspectionCSRFToken(secret []byte, session Session) string {
+	return computeInspectionCSRFTokenWithDigest(secret, session, "")
+}
+
+// ComputeInspectionCSRFTokenForRequest derives a session- and credential-digest-bound HMAC-SHA256 CSRF token.
+func ComputeInspectionCSRFTokenForRequest(secret []byte, session Session, r *http.Request) string {
+	return computeInspectionCSRFTokenWithDigest(secret, session, requestCredentialDigest(r))
 }
 
 // VerifyInspectionCSRFToken validates a client-supplied CSRF token in constant time.
@@ -56,6 +124,16 @@ func VerifyInspectionCSRFToken(secret []byte, session Session, candidate string)
 		return false
 	}
 	expected := ComputeInspectionCSRFToken(secret, session)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
+}
+
+// VerifyInspectionCSRFTokenForRequest validates a request-bound CSRF token in constant time,
+// invalidating tokens automatically whenever the underlying session credential rotates or changes.
+func VerifyInspectionCSRFTokenForRequest(secret []byte, session Session, r *http.Request, candidate string) bool {
+	if len(secret) < 32 || len(candidate) != 64 {
+		return false
+	}
+	expected := ComputeInspectionCSRFTokenForRequest(secret, session, r)
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
 }
 
@@ -251,7 +329,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.cfg.Now().UTC()
-	csrfTok := ComputeInspectionCSRFToken(h.csrfSecret, session)
+	csrfTok := ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r)
 	retPath := safeInvestigateReturnPath(query.Get("return"))
 
 	// Handle GET /investigate/jobs (authorized tenant/environment job list).
@@ -267,7 +345,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if j.Provenance.TenantRef != session.Tenant || j.Provenance.EnvironmentRef != session.Environment {
 				continue
 			}
-			if !h.allJobSourcesAllowed(session, j) {
+			if !h.allJobSourcesAllowed(ctx, session, j, false) {
 				continue
 			}
 			visible = append(visible, j)
@@ -305,7 +383,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		job, jErr := h.cfg.JobStore.Get(ctx, session.Tenant, jobID)
 		if jErr != nil || job.Provenance.TenantRef != session.Tenant || job.Provenance.EnvironmentRef != session.Environment ||
-			!h.allJobSourcesAllowed(session, job) {
+			!h.allJobSourcesAllowed(ctx, session, job, true) {
 			setStrictJSONHeaders(w)
 			unavailable(w, http.StatusNotFound)
 			return
@@ -334,6 +412,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			activeJob = &job
+			renderedAllowed := h.allJobRenderedAllowed(ctx, session, job)
 			page, pErr := eventsearch.QueryAuthorizedResults(ctx, h.cfg.JobStore, h.cfg.ExecStore, h.cfg.Events, now, eventsearch.ResultQueryRequest{
 				ActorRef:               session.Principal,
 				Policy:                 h.cfg.ReadPolicy,
@@ -342,7 +421,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				EnvironmentRef:         session.Environment,
 				AuthorizedEnvironments: append([]string(nil), session.AuthorizedEnvironments...),
 				JobID:                  job.ID,
-				RenderedAccessAllowed:  true,
+				RenderedAccessAllowed:  renderedAllowed,
 				Limit:                  50,
 			})
 			if pErr != nil {
@@ -412,19 +491,76 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(renderEventSearchPageHTML(session, query, canExec, activeJob, resultPage, effState, jobExpired, csrfTok, retPath)))
 }
 
-func (h *searchPageHandler) allJobSourcesAllowed(session Session, job eventsearch.SearchJob) bool {
-	if len(job.Provenance.Sources) == 0 {
-		return false
-	}
-	h.cfg.Policy.mu.RLock()
-	defer h.cfg.Policy.mu.RUnlock()
+func uniqueJobSources(job eventsearch.SearchJob) []string {
+	seen := make(map[string]struct{}, len(job.Provenance.Sources)+len(job.ResultRefs))
+	out := make([]string, 0, len(job.Provenance.Sources)+len(job.ResultRefs))
 	for _, src := range job.Provenance.Sources {
-		if !h.cfg.Policy.sources[policySourceKey{principal: session.Principal, tenant: session.Tenant, env: session.Environment, source: src}] {
-			return false
+		if _, ok := seen[src]; !ok {
+			seen[src] = struct{}{}
+			out = append(out, src)
 		}
 	}
 	for _, rr := range job.ResultRefs {
-		if !h.cfg.Policy.sources[policySourceKey{principal: session.Principal, tenant: session.Tenant, env: session.Environment, source: rr.Source}] {
+		if _, ok := seen[rr.Source]; !ok {
+			seen[rr.Source] = struct{}{}
+			out = append(out, rr.Source)
+		}
+	}
+	return out
+}
+
+func (h *searchPageHandler) allJobSourcesAllowed(ctx context.Context, session Session, job eventsearch.SearchJob, requireTelemetry bool) bool {
+	if len(job.Provenance.Sources) == 0 {
+		return false
+	}
+	sources := uniqueJobSources(job)
+	h.cfg.Policy.mu.RLock()
+	for _, src := range sources {
+		if !h.cfg.Policy.sources[policySourceKey{principal: session.Principal, tenant: session.Tenant, env: session.Environment, source: src}] {
+			h.cfg.Policy.mu.RUnlock()
+			return false
+		}
+	}
+	h.cfg.Policy.mu.RUnlock()
+
+	for _, src := range sources {
+		dec, err := h.cfg.ReadPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+			ActorRef:       session.Principal,
+			TenantRef:      session.Tenant,
+			EnvironmentRef: session.Environment,
+			JobID:          job.ID,
+			RunID:          job.RunID,
+			Source:         src,
+		})
+		if err != nil || !dec.Allowed || !dec.SearchJobReadAllowed {
+			return false
+		}
+		if requireTelemetry && !dec.TelemetryReadAllowed {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *searchPageHandler) allJobRenderedAllowed(ctx context.Context, session Session, job eventsearch.SearchJob) bool {
+	sources := uniqueJobSources(job)
+	if len(sources) == 0 {
+		return false
+	}
+	for _, src := range sources {
+		polDec, pErr := h.cfg.Policy.EvaluateTelemetryAccess(ctx, session, src, "job-rendered-check")
+		if pErr != nil || !polDec.Allowed || polDec.RenderDecision != inspection.AccessAllow {
+			return false
+		}
+		readDec, rErr := h.cfg.ReadPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+			ActorRef:       session.Principal,
+			TenantRef:      session.Tenant,
+			EnvironmentRef: session.Environment,
+			JobID:          job.ID,
+			RunID:          job.RunID,
+			Source:         src,
+		})
+		if rErr != nil || !readDec.Allowed || !readDec.RenderedAllowed {
 			return false
 		}
 	}
@@ -533,16 +669,15 @@ func renderEventSearchPageHTML(
 		disabledAttr = " disabled"
 	}
 	var sb strings.Builder
-	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Event Search</title></head><body>`)
+	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="` + html.EscapeString(csrfTok) + `"><title>CMDR Investigate — Event Search</title></head><body>`)
 	sb.WriteString(renderSearchContextBar(session, activeLabel, retPath))
 	sb.WriteString(`<main><h1>Event Search</h1>`)
 	sb.WriteString(renderSearchStateBanner(uiState, corrID))
-	sb.WriteString(`<form method="POST" action="/investigate/event-search/execute" data-surface="event-search-form">`)
-	sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+	sb.WriteString(`<form method="GET" action="/investigate/event-search" data-surface="event-search-form">`)
 	sb.WriteString(`<label>Query <input name="q" value="` + html.EscapeString(query.Get("q")) + `"` + disabledAttr + `></label>`)
 	sb.WriteString(`<label>From <input name="from" value="` + html.EscapeString(query.Get("from")) + `"` + disabledAttr + `></label>`)
 	sb.WriteString(`<label>To <input name="to" value="` + html.EscapeString(query.Get("to")) + `"` + disabledAttr + `></label>`)
-	sb.WriteString(`<button type="submit"` + disabledAttr + `>Execute Search</button></form>`)
+	sb.WriteString(`<button type="submit"` + disabledAttr + `>Search</button></form>`)
 	if activeJob != nil && !jobExpired && page != nil && len(page.Rows) > 0 {
 		sb.WriteString(`<section data-section="search-results" data-job-id="` + html.EscapeString(activeJob.ID) + `" data-run-id="` + html.EscapeString(activeJob.RunID) + `">`)
 		sb.WriteString(`<table><thead><tr><th>Event Ref</th><th>Source</th><th>Occurred At</th><th>Summary</th></tr></thead><tbody>`)
@@ -564,11 +699,34 @@ func renderEventSearchPageHTML(
 // Existing NewUnifiedInvestigateHandler remains 100% backward-compatible.
 func NewUnifiedInvestigateHandlerWithPages(inspectionHandler, searchHandler, actionsHandler, pageHandler http.Handler) http.Handler {
 	base := NewUnifiedInvestigateHandler(inspectionHandler, searchHandler, actionsHandler)
+	ph, _ := pageHandler.(*searchPageHandler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL != nil && (r.URL.Path == searchPageRoute || r.URL.Path == jobsPageRoute || strings.HasPrefix(r.URL.Path, jobsPageRoute+"/")) {
 			if pageHandler != nil {
 				pageHandler.ServeHTTP(w, r)
 				return
+			}
+		}
+		if r.Method == http.MethodPost {
+			if !checkInspectionSameOrigin(r) {
+				setStrictJSONHeaders(w)
+				unavailable(w, http.StatusForbidden)
+				return
+			}
+			if ph != nil && hasSessionCookie(r) {
+				ctx, session, sErr := ph.cfg.Sessions.ResolveInspectionSession(r)
+				if sErr != nil || ctx == nil || ctx.Err() != nil || !validStrictSessionIdent(session.Principal) ||
+					!validStrictSessionIdent(session.Tenant) || !validStrictSessionIdent(session.Environment) {
+					setStrictJSONHeaders(w)
+					unavailable(w, http.StatusUnauthorized)
+					return
+				}
+				csrfCand := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+				if !VerifyInspectionCSRFTokenForRequest(ph.csrfSecret, session, r, csrfCand) {
+					setStrictJSONHeaders(w)
+					unavailable(w, http.StatusForbidden)
+					return
+				}
 			}
 		}
 		base.ServeHTTP(w, r)

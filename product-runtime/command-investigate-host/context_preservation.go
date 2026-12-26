@@ -656,7 +656,7 @@ func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
 			AllowedQueryParams:  []string{"ui_state", "return"},
-			RequiredPermissions: []string{queue.PermCommandRead, queue.PermIncidentRead},
+			RequiredPermissions: []string{queue.PermCommandRead},
 		},
 		{
 			Path:                "/command/escalations",
@@ -665,7 +665,7 @@ func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
 			AllowedQueryParams:  []string{"ui_state", "return"},
-			RequiredPermissions: []string{queue.PermCommandRead, queue.PermIncidentRead},
+			RequiredPermissions: []string{queue.PermCommandRead},
 		},
 		{
 			Path:                "/investigate/timeline",
@@ -906,8 +906,11 @@ func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Co
 			}
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 		case "bulk", "escalations":
-			if len(req.EmbeddedObjectRefs) == 0 && a.canReadWorkQueue(ctx, req.TenantRef, req.EnvironmentRef) {
-				return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+			if len(req.EmbeddedObjectRefs) == 0 {
+				ok, err := a.auth.HasPermission(ctx, a.principal, req.TenantRef, req.EnvironmentRef, queue.PermCommandRead)
+				if err == nil && ok {
+					return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+				}
 			}
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeCommandFallback(ctx, req.TenantRef, req.EnvironmentRef)}, nil
 		default:

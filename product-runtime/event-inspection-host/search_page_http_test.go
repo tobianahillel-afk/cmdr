@@ -84,8 +84,10 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 	pol := NewCanonicalInspectionAccessPolicy()
 	pol.Grant("alice", "tenant-a", "prod", eventsearch.PermissionSearchExecute, eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead)
 	pol.AllowSource("alice", "tenant-a", "prod", "edr")
+	pol.AllowRenderedAccess("alice", "tenant-a", "prod")
 	pol.Grant("eve", "tenant-b", "prod", eventsearch.PermissionSearchExecute, eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead)
 	pol.AllowSource("eve", "tenant-b", "prod", "edr")
+	pol.AllowRenderedAccess("eve", "tenant-b", "prod")
 
 	csrfSecret := []byte("0123456789abcdef0123456789abcdef")
 	// Fail-closed constructor guards.
@@ -121,22 +123,31 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 		return rec
 	}
 
-	// 1. Authorized HTML render of /investigate/event-search with active job_id, Context Bar, CSRF token, and results!
+	// 1. Authorized HTML render of /investigate/event-search with active job_id, Context Bar, CSRF meta, GET form, and results!
 	rOK := doReq(http.MethodGet, "/investigate/event-search?q=host%3D%22srv-1%22&job_id=job-page-1&return=%2Finvestigate%2Fcases", "tok-alice-1234", "text/html")
 	if rOK.Code != http.StatusOK ||
 		!strings.Contains(rOK.Body.String(), `aria-label="Context bar"`) ||
 		!strings.Contains(rOK.Body.String(), "ev-page-1") ||
-		!strings.Contains(rOK.Body.String(), `name="_csrf"`) ||
+		!strings.Contains(rOK.Body.String(), `name="csrf-token"`) ||
+		!strings.Contains(rOK.Body.String(), `<form method="GET" action="/investigate/event-search"`) ||
 		!strings.Contains(rOK.Body.String(), `href="/investigate/cases"`) ||
 		!strings.Contains(rOK.Header().Get("Content-Security-Policy"), "form-action 'self'") {
 		t.Fatalf("unexpected authorized HTML response: code=%d csp=%q body=%s", rOK.Code, rOK.Header().Get("Content-Security-Policy"), rOK.Body.String())
 	}
 
-	// Verify CSRF token helper round-trip & negative rejection.
+	// Verify CSRF token helper round-trip & negative rejection (both legacy & request-bound).
 	sessAlice := Session{Principal: "alice", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}
 	tok := ComputeInspectionCSRFToken(csrfSecret, sessAlice)
 	if !VerifyInspectionCSRFToken(csrfSecret, sessAlice, tok) || VerifyInspectionCSRFToken(csrfSecret, sessAlice, "bad") {
 		t.Fatal("CSRF verify check failed")
+	}
+	reqTok1 := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqTok1.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-alice-1234"})
+	reqTok2 := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqTok2.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-alice-rotated"})
+	reqCSRF := ComputeInspectionCSRFTokenForRequest(csrfSecret, sessAlice, reqTok1)
+	if !VerifyInspectionCSRFTokenForRequest(csrfSecret, sessAlice, reqTok1, reqCSRF) || VerifyInspectionCSRFTokenForRequest(csrfSecret, sessAlice, reqTok2, reqCSRF) {
+		t.Fatal("P3-1: rotated session cookie must invalidate prior CSRF token")
 	}
 
 	// 2. All 7 canonical UI states + partial-stale render cleanly!
@@ -341,5 +352,115 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 	}
 	if safeInvestigateReturnPath("/unknown/route") != "" {
 		t.Fatal("unknown return path must return empty string")
+	}
+
+	// 7. L2 Round 1 Regression Tests (P1-6 ReadPolicy + RenderedAccess intersection, P2-2 GET form + live cookie CSRF, P3-1/P3-2):
+	sepReadPol := eventsearch.NewCanonicalTelemetryReadPolicy()
+	sepReadPol.GrantScope("alice", "tenant-a", "prod", true, true, true, true, true)
+	sepReadPol.GrantSource("alice", "tenant-a", "prod", "edr")
+	curNow = now
+	sepPageH, err := NewSearchPageHandler(SearchPageConfig{
+		Sessions: sessions, JobStore: jobStore, ExecStore: execStore, Events: evStore,
+		ReadPolicy: sepReadPol, Policy: pol, CSRFSecret: csrfSecret, Now: func() time.Time { return curNow },
+	})
+	if err != nil {
+		t.Fatalf("sep NewSearchPageHandler: %v", err)
+	}
+	postCalled := 0
+	stubSearchPost := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		postCalled++
+		w.WriteHeader(http.StatusOK)
+	})
+	sepUnified := NewUnifiedInvestigateHandlerWithPages(nil, stubSearchPost, nil, sepPageH)
+
+	// P1-6a: RevokeRenderedAccess on Policy scrubs RenderedSummary even when sepReadPol allows rendered!
+	pol.RevokeRenderedAccess("alice", "tenant-a", "prod")
+	reqNoRender := httptest.NewRequest(http.MethodGet, "/investigate/event-search?job_id=job-page-1", nil)
+	reqNoRender.Header.Set("Authorization", "Bearer tok-alice-1234")
+	reqNoRender.Header.Set("Accept", "application/json")
+	recNoRender := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recNoRender, reqNoRender)
+	if recNoRender.Code != http.StatusOK || strings.Contains(recNoRender.Body.String(), `"rendered"`) {
+		t.Fatalf("P1-6: Policy.RevokeRenderedAccess must scrub RenderedSummary, got %d %s", recNoRender.Code, recNoRender.Body.String())
+	}
+	pol.AllowRenderedAccess("alice", "tenant-a", "prod")
+
+	// P1-6b: Revoke source on sepReadPol (while Policy still allows) -> hidden from /investigate/jobs & uniform 404 (NEVER 410!) even when expired!
+	sepReadPol.RevokeSource("alice", "tenant-a", "prod", "edr")
+	reqJobsRev := httptest.NewRequest(http.MethodGet, "/investigate/jobs", nil)
+	reqJobsRev.Header.Set("Authorization", "Bearer tok-alice-1234")
+	reqJobsRev.Header.Set("Accept", "application/json")
+	recJobsRev := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recJobsRev, reqJobsRev)
+	if recJobsRev.Code != http.StatusOK || strings.Contains(recJobsRev.Body.String(), "job-page-1") {
+		t.Fatalf("P1-6: ReadPolicy revoked source must exclude job from /investigate/jobs, got %d %s", recJobsRev.Code, recJobsRev.Body.String())
+	}
+	curNow = now.Add(20 * time.Minute) // Expired! Must STILL be 404, NOT 410!
+	reqExpRev := httptest.NewRequest(http.MethodGet, "/investigate/jobs/job-page-1", nil)
+	reqExpRev.Header.Set("Authorization", "Bearer tok-alice-1234")
+	recExpRev := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recExpRev, reqExpRev)
+	if recExpRev.Code != http.StatusNotFound {
+		t.Fatalf("P1-6: expired job with ReadPolicy-revoked source must return uniform 404 (not 410), got %d", recExpRev.Code)
+	}
+	curNow = now
+	sepReadPol.GrantSource("alice", "tenant-a", "prod", "edr")
+
+	// P2-2 + P3-1 + P3-2: Cookie-authenticated POST enforces live CSRF + Same-Origin + duplicate Origin rejection!
+	reqCookieGet := httptest.NewRequest(http.MethodGet, "/investigate/event-search?q=host%3D%22srv-1%22&from=2026-12-25T18:00:00Z&to=2026-12-25T19:00:00Z", nil)
+	reqCookieGet.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-alice-1234"})
+	reqCookieGet.Header.Set("Accept", "application/json")
+	recCookieGet := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recCookieGet, reqCookieGet)
+	if recCookieGet.Code != http.StatusOK {
+		t.Fatalf("P2-2: GET form filter submission expected 200, got %d", recCookieGet.Code)
+	}
+	var getOut map[string]any
+	_ = json.Unmarshal(recCookieGet.Body.Bytes(), &getOut)
+	cookieCSRF, _ := getOut["csrf_token"].(string)
+
+	// Cookie POST without CSRF -> 403
+	reqCookieNoCSRF := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqCookieNoCSRF.Host = "cmdr.local"
+	reqCookieNoCSRF.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-alice-1234"})
+	reqCookieNoCSRF.Header.Set("Origin", "https://cmdr.local")
+	reqCookieNoCSRF.Header.Set("Sec-Fetch-Site", "same-origin")
+	recNoCSRF := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recNoCSRF, reqCookieNoCSRF)
+	if recNoCSRF.Code != http.StatusForbidden || postCalled != 0 {
+		t.Fatalf("P2-2: cookie POST without CSRF must return 403, got %d calls=%d", recNoCSRF.Code, postCalled)
+	}
+	// Duplicate Origin header -> 403 (P3-2)
+	reqDupOrig := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqDupOrig.Host = "cmdr.local"
+	reqDupOrig.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-alice-1234"})
+	reqDupOrig.Header.Add("Origin", "https://cmdr.local")
+	reqDupOrig.Header.Add("Origin", "https://evil.example")
+	reqDupOrig.Header.Set("X-CSRF-Token", cookieCSRF)
+	recDupOrig := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recDupOrig, reqDupOrig)
+	if recDupOrig.Code != http.StatusForbidden {
+		t.Fatalf("P3-2: duplicate Origin header must return 403, got %d", recDupOrig.Code)
+	}
+	// Origin with path/query -> 403 (P3-2)
+	reqPathOrig := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqPathOrig.Host = "cmdr.local"
+	reqPathOrig.Header.Set("Origin", "https://cmdr.local/extra")
+	recPathOrig := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recPathOrig, reqPathOrig)
+	if recPathOrig.Code != http.StatusForbidden {
+		t.Fatalf("P3-2: Origin with path must return 403, got %d", recPathOrig.Code)
+	}
+	// Valid cookie POST with valid CSRF + single same-origin passes through!
+	reqCookieOK := httptest.NewRequest(http.MethodPost, "/investigate/event-search/execute", nil)
+	reqCookieOK.Host = "cmdr.local"
+	reqCookieOK.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-alice-1234"})
+	reqCookieOK.Header.Set("Origin", "https://cmdr.local")
+	reqCookieOK.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqCookieOK.Header.Set("X-CSRF-Token", cookieCSRF)
+	recCookieOK := httptest.NewRecorder()
+	sepUnified.ServeHTTP(recCookieOK, reqCookieOK)
+	if recCookieOK.Code != http.StatusOK || postCalled != 1 {
+		t.Fatalf("P2-2: valid cookie POST with CSRF expected 200, got %d calls=%d", recCookieOK.Code, postCalled)
 	}
 }

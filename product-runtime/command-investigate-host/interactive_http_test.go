@@ -67,10 +67,12 @@ func TestSameOriginInteractiveHTTPHandler_CommandAndTimelineE2EAndLegacyPreserve
 	}
 
 	aliceCmdCaller := queue.CommandCallerContext{ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod"}
-	aliceCmdCSRF := queue.ComputeCommandCSRFToken(csrfSecret, aliceCmdCaller)
-	aliceTLCSRF := timeline.ComputeTimelineCSRFToken(csrfSecret, timeline.PrincipalIdentity{
+	aliceReq := httptest.NewRequest(http.MethodPost, "/command/incidents/create", nil)
+	aliceReq.Header.Set("Authorization", "Bearer tok-alice-int")
+	aliceCmdCSRF := queue.ComputeCommandCSRFTokenForRequest(csrfSecret, aliceCmdCaller, aliceReq)
+	aliceTLCSRF := timeline.ComputeTimelineCSRFTokenForRequest(csrfSecret, timeline.PrincipalIdentity{
 		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
-	})
+	}, aliceReq)
 
 	postJSON := func(path, tok, csrf string, body any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
@@ -152,7 +154,8 @@ func TestSameOriginInteractiveHTTPHandler_CommandAndTimelineE2EAndLegacyPreserve
 	if recCmdOnlyTL.Code != http.StatusNotFound && recCmdOnlyTL.Code != http.StatusForbidden {
 		t.Fatalf("cmdonly GET /investigate/timeline must fail closed, got %d", recCmdOnlyTL.Code)
 	}
-	// Context return routes for /command/bulk, /command/escalations, /investigate/timeline authorize cleanly!
+	// Context return routes for /command/bulk, /command/escalations, /investigate/timeline authorize cleanly,
+	// AND P2-3: PermIncidentRead-only user MUST NOT be authorized for /command/bulk or /command/escalations (aligned with handler)!
 	ctx := context.Background()
 	for _, ret := range []string{"/command/bulk", "/command/escalations", "/investigate/timeline"} {
 		authz := NewCommandInvestigateReturnAuthorizer("alice", "tenant-a", "prod", ws.Auth, ws.CommandStore, ws.CommandOwner, ws.CaseBridge)
@@ -162,6 +165,16 @@ func TestSameOriginInteractiveHTTPHandler_CommandAndTimelineE2EAndLegacyPreserve
 		})
 		if !dec.Allowed {
 			t.Fatalf("expected authorized return route %s", ret)
+		}
+	}
+	ws.Auth.Grant("inconly", "tenant-a", "prod", queue.PermIncidentRead)
+	incOnlyAuthz := NewCommandInvestigateReturnAuthorizer("inconly", "tenant-a", "prod", ws.Auth, ws.CommandStore, ws.CommandOwner, ws.CaseBridge)
+	for _, col := range []string{"bulk", "escalations"} {
+		dec, _ := incOnlyAuthz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+			TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "command", Collection: col,
+		})
+		if dec.Allowed {
+			t.Fatalf("P2-3: PermIncidentRead-only user must not be authorized for /command/%s return route", col)
 		}
 	}
 	// Unknown route -> 404

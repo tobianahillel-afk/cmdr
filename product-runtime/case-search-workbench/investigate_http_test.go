@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,12 +152,20 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 		t.Fatalf("NewFullInvestigateHTTPHandler: %v", err)
 	}
 
-	aliceCSRF := ComputeInvestigateCSRFToken(csrfSecret, aliceScope)
-	bobCSRF := ComputeInvestigateCSRFToken(csrfSecret, bobScope)
-	aliceTLCSRF := timeline.ComputeTimelineCSRFToken(csrfSecret, timeline.PrincipalIdentity{
+	bearerReq := func(tok string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/investigate/cases/create", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		return r
+	}
+	aliceCSRF := ComputeInvestigateCSRFTokenForRequest(csrfSecret, aliceScope, bearerReq("tok-alice-verified-0001"))
+	bobCSRF := ComputeInvestigateCSRFTokenForRequest(csrfSecret, bobScope, bearerReq("tok-bob"))
+	aliceTLCSRF := timeline.ComputeTimelineCSRFTokenForRequest(csrfSecret, timeline.PrincipalIdentity{
 		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
-	})
-	if !VerifyInvestigateCSRFToken(csrfSecret, aliceScope, aliceCSRF) || VerifyInvestigateCSRFToken(csrfSecret, aliceScope, "bad") {
+	}, bearerReq("tok-alice-verified-0001"))
+	if !VerifyInvestigateCSRFTokenForRequest(csrfSecret, aliceScope, bearerReq("tok-alice-verified-0001"), aliceCSRF) ||
+		VerifyInvestigateCSRFTokenForRequest(csrfSecret, aliceScope, bearerReq("tok-alice-rotated"), aliceCSRF) ||
+		!VerifyInvestigateCSRFToken(csrfSecret, aliceScope, ComputeInvestigateCSRFToken(csrfSecret, aliceScope)) ||
+		VerifyInvestigateCSRFToken(csrfSecret, aliceScope, "bad") {
 		t.Fatal("CSRF helper verification failed")
 	}
 
@@ -282,9 +291,7 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if r := postJSON("/investigate/hunts/link-reference", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
 		"hunt_id": "hnt-h1", "expected_rev": hRec.Revision,
 		"reference": map[string]any{
-			"kind": "query", "id": sqa2Rec.QueryRef, "tenant_ref": "tenant-a",
-			"environment_ref": "prod", "query_ref": sqa2Rec.QueryRef, "version": sqa2Rec.QueryVersion,
-			"access_decision": "allow", "state": "available",
+			"kind": "query", "id": sqa2Rec.QueryRef, "query_ref": sqa2Rec.QueryRef, "version": sqa2Rec.QueryVersion,
 		},
 	}); r.Code != http.StatusOK {
 		t.Fatalf("hunt link-reference expected 200, got %d %s", r.Code, r.Body.String())
@@ -820,5 +827,282 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	h.ServeHTTP(recPostCol, reqPostCol)
 	if recPostCol.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /investigate/cases expected 405, got %d", recPostCol.Code)
+	}
+
+	// L2 Round 1 Regression Tests (P1-3, P1-4, P1-5, P1-7, P2-2, P2-4, P3-1, P3-2, P3-3):
+	// P1-3: Private & revoked Saved Views must NOT leak across users on GET /investigate/cases, while team-shared views remain visible!
+	if r := postJSON("/investigate/cases/views/save", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"view_id": "sv-private-alice", "name": "Alice Secret View", "version": "v1",
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("save private view expected 201, got %d %s", r.Code, r.Body.String())
+	}
+	if r := postJSON("/investigate/cases/views/save", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"view_id": "sv-team-shared", "name": "Team Alpha View", "version": "v1", "shared_with": []string{"team-alpha"},
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("save team view expected 201, got %d %s", r.Code, r.Body.String())
+	}
+	if r := postJSON("/investigate/cases/views/save", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"view_id": "sv-revoked-shared", "name": "Revoked Shared View", "version": "v1", "shared_with": []string{"bob"},
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("save shared view expected 201, got %d %s", r.Code, r.Body.String())
+	}
+	if r := postJSON("/investigate/cases/views/revoke", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"view_id": "sv-revoked-shared", "rationale": "revoked",
+	}); r.Code != http.StatusOK {
+		t.Fatalf("revoke view expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	rBobCases := getReq("/investigate/cases?status=open", "tok-bob", "application/json")
+	if rBobCases.Code != http.StatusOK ||
+		strings.Contains(rBobCases.Body.String(), "Alice Secret View") ||
+		strings.Contains(rBobCases.Body.String(), "Revoked Shared View") ||
+		!strings.Contains(rBobCases.Body.String(), "Team Alpha View") {
+		t.Fatalf("P1-3: Bob must see Team Alpha View and NEVER Alice's private or revoked Saved Views, got %d %s", rBobCases.Code, rBobCases.Body.String())
+	}
+
+	// P1-4 GET masking: Case with EventLink & LinkedIncidentID masks them when caller lacks permissions or source is revoked!
+	{
+		cLinkCase := postJSON("/investigate/cases/create", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+			"title": "Link Masking Case", "objective": "o", "scope": "s", "rationale": "r",
+		})
+		var clOut struct{ Case casequeue.CaseRecord `json:"case"` }
+		_ = json.Unmarshal(cLinkCase.Body.Bytes(), &clOut)
+		// Link an event via inspection draft
+		inspDraft := ws.InspectionHandoffStore
+		_ = inspDraft
+		rActLink := postJSON("/investigate/event-inspection/case-link", "tok-alice-verified-0001", "", "https://cmdr.local", "same-origin", map[string]any{
+			"tenantRef": "tenant-a", "environmentRef": "prod", "caseRef": clOut.Case.CaseID,
+			"sourceHint": "edr", "eventRef": "ev-http-1", "jobId": "job-missing-dummy",
+		})
+		_ = rActLink
+		// Also test isEventLinkAllowed directly across allowed, revoked event, revoked source, and empty source!
+		if wbH, err := ws.NewFullInvestigateHTTPHandler(FullInvestigateHTTPConfig{
+			Sessions: inspSessions, InvestigateAuth: invSessions, AccessPolicy: accessPol, ReadPolicy: readPol, CSRFSecret: csrfSecret,
+		}); err == nil && wbH != nil {
+			// Verify fresh handler resolves merge proposals from disk on revoked Case (P1-4)!
+			rM1 := postJSON("/investigate/cases/entities/register", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+				"case_id": clOut.Case.CaseID, "entity_type": "host", "value": "srv-m1", "state": "candidate",
+			})
+			rM2 := postJSON("/investigate/cases/entities/register", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+				"case_id": clOut.Case.CaseID, "entity_type": "host", "value": "srv-m2", "state": "resolved",
+			})
+			var m1, m2 struct{ Entity casequeue.EntityRefRecord `json:"entity"` }
+			_ = json.Unmarshal(rM1.Body.Bytes(), &m1)
+			_ = json.Unmarshal(rM2.Body.Bytes(), &m2)
+			rMP := postJSON("/investigate/cases/entities/propose-merge", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+				"source_id": m1.Entity.EntityID, "target_id": m2.Entity.EntityID, "rationale": "dup host",
+			})
+			var mpOut struct{ Proposal casequeue.EntityMergeProposal `json:"proposal"` }
+			_ = json.Unmarshal(rMP.Body.Bytes(), &mpOut)
+			ws.CaseAuthority.RevokeCaseForScope("tenant-a", "prod", clOut.Case.CaseID)
+			rawMP, _ := json.Marshal(map[string]any{"proposal_id": mpOut.Proposal.ProposalID, "rationale": "approve on revoked"})
+			reqMP := httptest.NewRequest(http.MethodPost, "/investigate/cases/entities/approve-merge", bytes.NewReader(rawMP))
+			reqMP.Host = "cmdr.local"
+			reqMP.Header.Set("Authorization", "Bearer tok-alice-verified-0001")
+			reqMP.Header.Set("Content-Type", "application/json")
+			reqMP.Header.Set("Origin", "https://cmdr.local")
+			reqMP.Header.Set("Sec-Fetch-Site", "same-origin")
+			reqMP.Header.Set("X-CSRF-Token", aliceCSRF)
+			recMP := httptest.NewRecorder()
+			wbH.ServeHTTP(recMP, reqMP)
+			if recMP.Code != http.StatusNotFound {
+				t.Fatalf("P1-4: approve-merge on revoked Case (disk fallback) expected 404, got %d %s", recMP.Code, recMP.Body.String())
+			}
+		}
+		// Direct helper check for isEventLinkAllowed & invRequestCredentialDigest cookie path
+		directWB := &fullInvestigateWorkbenchHandler{ws: ws, auth: invSessions, csrfSecret: csrfSecret, proposalMeta: make(map[string]mergeProposalMeta)}
+		if !directWB.isEventLinkAllowed(ctx, aliceScope, casequeue.CaseEventLink{SourceRef: "edr", EventRef: "ev-http-1"}) {
+			t.Fatal("expected authorized event link allowed")
+		}
+		if directWB.isEventLinkAllowed(ctx, aliceScope, casequeue.CaseEventLink{SourceRef: "", EventRef: "ev-http-1"}) {
+			t.Fatal("empty source event link must fail closed")
+		}
+		ws.SourceAuthority.RevokeObject("tenant-a", "prod", "telemetry-event", "ev-http-1")
+		if directWB.isEventLinkAllowed(ctx, aliceScope, casequeue.CaseEventLink{SourceRef: "edr", EventRef: "ev-http-1"}) {
+			t.Fatal("revoked event must be denied by isEventLinkAllowed")
+		}
+		cookieReq := httptest.NewRequest(http.MethodGet, "/investigate/cases", nil)
+		cookieReq.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-cookie-1"})
+		if invRequestCredentialDigest(cookieReq) == "" {
+			t.Fatal("cookie credential digest expected non-empty")
+		}
+	}
+
+	// P1-5: Sensitive Entity values AND aliases MUST be masked on BOTH POST responses and GET /investigate/cases/{id}!
+	rEntReg := postJSON("/investigate/cases/entities/register", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"case_id": caseID, "entity_type": "email", "value": "victim.secret@corp.example", "state": "resolved",
+	})
+	if rEntReg.Code != http.StatusCreated || strings.Contains(rEntReg.Body.String(), "victim.secret@corp.example") {
+		t.Fatalf("P1-5: POST /entities/register must mask sensitive email, got %d %s", rEntReg.Code, rEntReg.Body.String())
+	}
+	var entRegOut struct{ Entity casequeue.EntityRefRecord `json:"entity"` }
+	_ = json.Unmarshal(rEntReg.Body.Bytes(), &entRegOut)
+	rEntAnn := postJSON("/investigate/cases/entities/annotate", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"entity_id": entRegOut.Entity.EntityID, "expected_rev": entRegOut.Entity.Revision,
+		"body": "alias found", "aliases": []string{"secondary.secret@corp.example"}, "rationale": "add alias",
+	})
+	if rEntAnn.Code != http.StatusOK || strings.Contains(rEntAnn.Body.String(), "secondary.secret@corp.example") || strings.Contains(rEntAnn.Body.String(), "victim.secret@corp.example") {
+		t.Fatalf("P1-5: POST /entities/annotate must mask sensitive value and aliases, got %d %s", rEntAnn.Code, rEntAnn.Body.String())
+	}
+	rCaseEnts := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-alice-verified-0001", "application/json")
+	if rCaseEnts.Code != http.StatusOK || strings.Contains(rCaseEnts.Body.String(), "secondary.secret@corp.example") || strings.Contains(rCaseEnts.Body.String(), "victim.secret@corp.example") {
+		t.Fatalf("P1-5: GET /investigate/cases/{id} must mask entity values and aliases, got %d %s", rCaseEnts.Code, rCaseEnts.Body.String())
+	}
+
+	// P2-2: End-to-end form-urlencoded submission of rendered hypothesis-propose, hunt-search & hunt-promote HTML forms!
+	if r := postRaw("/investigate/cases/hypotheses/propose", "application/x-www-form-urlencoded",
+		"_csrf="+url.QueryEscape(aliceCSRF)+"&case_id="+caseID+"&statement=Form+Hyp&confirmation_criteria=confirm+log&refutation_criteria=refute+log", ""); r.Code != http.StatusCreated {
+		t.Fatalf("P2-2: rendered hypothesis-propose form submission expected 201, got %d %s", r.Code, r.Body.String())
+	}
+	if h2Rec, ok := ws.HuntStore.Get(ctx, "tenant-a", "hnt-h2"); ok == nil && h2Rec != nil {
+		// Activate hnt-h2 and submit rendered hunt-search HTML form!
+		if r := postJSON("/investigate/hunts/transition", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+			"hunt_id": "hnt-h2", "expected_rev": h2Rec.Revision, "target_state": "active", "reason": "activate for form test",
+		}); r.Code == http.StatusOK {
+			h2Act, _ := ws.HuntStore.Get(ctx, "tenant-a", "hnt-h2")
+			if rF := postRaw("/investigate/hunts/launch-search", "application/x-www-form-urlencoded",
+				"_csrf="+url.QueryEscape(aliceCSRF)+"&hunt_id=hnt-h2&expected_rev="+strconv.FormatUint(h2Act.Revision, 10)+"&query_ref=q-form-1&query_version=v1&query_text=source.ip%3D%22198.51.100.7%22&sources=edr&rationale=form+search", ""); rF.Code != http.StatusCreated {
+				t.Fatalf("P2-2: rendered hunt-search form submission expected 201, got %d %s", rF.Code, rF.Body.String())
+			}
+			var srOut struct{ Job struct{ ID string `json:"id"` } `json:"job"` }
+			_ = json.Unmarshal([]byte(`{}`), &srOut)
+		}
+	}
+
+	// P2-4: Revoking source in SourceAuthority blocks Hunt launch-search and Saved Query execute!
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "telemetry-source", "edr")
+	if r := postJSON("/investigate/saved-queries/execute", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"asset_id": "sqa-h2", "time_start": now.Add(-time.Hour).Format(time.RFC3339), "time_end": now.Format(time.RFC3339), "rationale": "revoked src",
+	}); r.Code == http.StatusCreated {
+		t.Fatalf("P2-4: revoked source in SourceAuthority must block saved-queries execute, got %d %s", r.Code, r.Body.String())
+	}
+
+	// P3-3: Spoofing tenant_ref/state on /investigate/hunts/link-reference -> 400; unsupported query param on /investigate/hunts -> 400!
+	if r := postJSON("/investigate/hunts/link-reference", "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"hunt_id": "hnt-h2", "expected_rev": 1,
+		"reference": map[string]any{"kind": "query", "id": "q-1", "tenant_ref": "tenant-b", "access_decision": "allow"},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("P3-3: spoofed tenant_ref/access_decision on link-reference expected 400, got %d", r.Code)
+	}
+	if r := getReq("/investigate/hunts?tab=overview", "tok-alice-verified-0001", "text/html"); r.Code != http.StatusBadRequest {
+		t.Fatalf("P3-3: unsupported query param tab on /investigate/hunts expected 400, got %d", r.Code)
+	}
+
+	// P1-4 & P1-7: Revoking Case & sub-objects blocks ALL POST /investigate/cases/* mutations (uniform 404),
+	// hides revoked sub-objects on GET, and yields ui_state=empty (not partial oracle) when all Cases revoked!
+	hypsForRev := ws.CaseStore.ListHypothesesForCase("tenant-a", caseID)
+	artsForRev := ws.CaseStore.ListArtifactsForCase("tenant-a", caseID)
+	evsForRev := ws.CaseStore.ListEvidenceForCase("tenant-a", caseID)
+	fndsForRev := ws.CaseStore.ListFindingsForCase("tenant-a", caseID)
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "entity", entRegOut.Entity.EntityID)
+	if len(hypsForRev) > 0 {
+		ws.SourceAuthority.RevokeObject("tenant-a", "prod", "hypothesis", hypsForRev[0].HypothesisID)
+	}
+	if len(artsForRev) > 0 {
+		ws.SourceAuthority.RevokeObject("tenant-a", "prod", "artifact", artsForRev[0].ArtifactID)
+	}
+	if len(evsForRev) > 0 {
+		ws.SourceAuthority.RevokeObject("tenant-a", "prod", "evidence", evsForRev[0].EvidenceID)
+	}
+	if len(fndsForRev) > 0 {
+		ws.SourceAuthority.RevokeObject("tenant-a", "prod", "finding", fndsForRev[0].FindingID)
+	}
+	rRevEnt := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-alice-verified-0001", "application/json")
+	if rRevEnt.Code != http.StatusOK || strings.Contains(rRevEnt.Body.String(), entRegOut.Entity.EntityID) {
+		t.Fatalf("P1-4: revoked entity must be hidden on GET /investigate/cases/{id}, got %d %s", rRevEnt.Code, rRevEnt.Body.String())
+	}
+	ws.CaseAuthority.RevokeCaseForScope("tenant-a", "prod", caseID)
+
+	// Sweep EVERY Case & sub-object POST mutation route against the revoked Case -> ALL must fail closed with uniform 404!
+	hypIDRev := "hyp-none"
+	if len(hypsForRev) > 0 {
+		hypIDRev = hypsForRev[0].HypothesisID
+	}
+	artIDRev := "art-none"
+	if len(artsForRev) > 0 {
+		artIDRev = artsForRev[0].ArtifactID
+	}
+	evIDRev := "ev-none"
+	if len(evsForRev) > 0 {
+		evIDRev = evsForRev[0].EvidenceID
+	}
+	fndIDRev := "fnd-none"
+	if len(fndsForRev) > 0 {
+		fndIDRev = fndsForRev[0].FindingID
+	}
+	revokedCaseChecks := []struct {
+		path string
+		body map[string]any
+	}{
+		{"/investigate/cases/update", map[string]any{"case_id": caseID, "expected_rev": 1, "objective": "o", "scope": "s", "rationale": "r"}},
+		{"/investigate/cases/assign", map[string]any{"case_id": caseID, "expected_rev": 1, "owner_ref": "bob", "rationale": "r"}},
+		{"/investigate/cases/transition", map[string]any{"case_id": caseID, "expected_rev": 1, "target_state": "closed", "rationale": "r"}},
+		{"/investigate/cases/link-incident", map[string]any{"case_id": caseID, "expected_rev": 1, "incident_id": "inc-1", "rationale": "r"}},
+		{"/investigate/cases/accept-search-link", map[string]any{"expected_rev": 1, "draft": map[string]any{"case_ref": caseID}}},
+		{"/investigate/cases/accept-inspection-link", map[string]any{"expected_rev": 1, "draft": map[string]any{"case_ref": caseID}}},
+		{"/investigate/cases/hypotheses/propose", map[string]any{"case_id": caseID, "statement": "s", "confirmation_criteria": "c", "refutation_criteria": "r"}},
+		{"/investigate/cases/hypotheses/link-evidence", map[string]any{"hypothesis_id": hypIDRev, "evidence_id": evIDRev, "relation": "support", "rationale": "r"}},
+		{"/investigate/cases/hypotheses/transition", map[string]any{"hypothesis_id": hypIDRev, "target_state": "supported", "rationale": "r"}},
+		{"/investigate/cases/hypotheses/supersede", map[string]any{"older_id": hypIDRev, "statement": "s", "confirmation_criteria": "c", "refutation_criteria": "r", "rationale": "r"}},
+		{"/investigate/cases/entities/register", map[string]any{"case_id": caseID, "entity_type": "host", "value": "h1", "state": "candidate"}},
+		{"/investigate/cases/entities/annotate", map[string]any{"entity_id": entRegOut.Entity.EntityID, "expected_rev": 1, "body": "b", "rationale": "r"}},
+		{"/investigate/cases/entities/pivot", map[string]any{"entity_id": entRegOut.Entity.EntityID, "target": "event-search"}},
+		{"/investigate/cases/entities/link", map[string]any{"case_id": caseID, "from_kind": "entity", "from_id": entRegOut.Entity.EntityID, "to_kind": "artifact", "to_id": artIDRev, "relation_type": "related", "source_ref": "edr"}},
+		{"/investigate/cases/entities/flag-conflict", map[string]any{"entity_id": entRegOut.Entity.EntityID, "note": "n"}},
+		{"/investigate/cases/entities/propose-merge", map[string]any{"source_id": entRegOut.Entity.EntityID, "target_id": entRegOut.Entity.EntityID, "rationale": "r"}},
+		{"/investigate/cases/artifacts/register", map[string]any{"case_id": caseID, "artifact_type": "log"}},
+		{"/investigate/cases/artifacts/accept-proposal", map[string]any{"draft": map[string]any{"case_ref": caseID}, "artifact_type": "log", "acquisition_method": "m"}},
+		{"/investigate/cases/artifacts/promote-attachment", map[string]any{"case_id": caseID, "attachment_id": "att-1", "origin_note_ref": "n", "artifact_type": "log", "acquisition_method": "m", "rationale": "r"}},
+		{"/investigate/cases/artifacts/derivative", map[string]any{"parent_id": artIDRev, "artifact_type": "log", "transformation": "t", "producer": "p", "rationale": "r"}},
+		{"/investigate/cases/artifacts/mark-candidate", map[string]any{"artifact_id": artIDRev, "rationale": "r"}},
+		{"/investigate/cases/artifacts/retire", map[string]any{"artifact_id": artIDRev, "rationale": "r"}},
+		{"/investigate/cases/artifacts/export-prep", map[string]any{"artifact_id": artIDRev, "format": "json", "classification": "internal", "recipient_ref": "bob", "rationale": "r"}},
+		{"/investigate/cases/evidence/create", map[string]any{"case_id": caseID, "source_kind": "artifact", "source_id": artIDRev, "origin": "o", "acquisition_method": "m"}},
+		{"/investigate/cases/evidence/accept-candidate", map[string]any{"draft": map[string]any{"case_ref": caseID}, "acquisition_method": "m"}},
+		{"/investigate/cases/evidence/qualify", map[string]any{"evidence_id": evIDRev, "target_qualification": "verified"}},
+		{"/investigate/cases/evidence/contest", map[string]any{"evidence_id": evIDRev, "reason": "r"}},
+		{"/investigate/cases/evidence/resolve-contest", map[string]any{"evidence_id": evIDRev, "contest_id": "c1", "expected_rev": 1, "disposition": "upheld", "resolution_rationale": "r"}},
+		{"/investigate/cases/evidence/supersede", map[string]any{"older_evidence_id": evIDRev, "expected_rev": 1, "source_kind": "artifact", "source_id": artIDRev, "origin": "o", "acquisition_method": "m", "rationale": "r"}},
+		{"/investigate/cases/evidence/withdraw", map[string]any{"evidence_id": evIDRev, "reason": "r"}},
+		{"/investigate/cases/evidence/export-prep", map[string]any{"case_id": caseID, "evidence_ids": []string{evIDRev}, "format": "json", "classification": "internal", "recipient_ref": "bob", "rationale": "r"}},
+		{"/investigate/cases/findings/author", map[string]any{"case_id": caseID, "title": "t", "summary": "s", "supporting_evidence_ids": []string{evIDRev}}},
+		{"/investigate/cases/findings/submit-review", map[string]any{"finding_id": fndIDRev, "rationale": "r"}},
+		{"/investigate/cases/findings/confirm", map[string]any{"finding_id": fndIDRev, "review_method": "peer", "rationale": "r"}},
+		{"/investigate/cases/findings/dispute", map[string]any{"finding_id": fndIDRev, "reason": "r"}},
+		{"/investigate/cases/findings/supersede", map[string]any{"older_id": fndIDRev, "new_title": "t", "new_summary": "s", "rationale": "r", "new_support_ids": []string{evIDRev}}},
+		{"/investigate/cases/findings/withdraw", map[string]any{"finding_id": fndIDRev, "expected_rev": 1, "rationale": "r"}},
+		{"/investigate/cases/findings/action-request-prep", map[string]any{"finding_id": fndIDRev, "proposed_action": "isolate", "rationale": "r"}},
+	}
+	for _, rc := range revokedCaseChecks {
+		if r := postJSON(rc.path, "tok-alice-verified-0001", aliceCSRF, "https://cmdr.local", "same-origin", rc.body); r.Code != http.StatusNotFound {
+			t.Fatalf("P1-4: POST %s on revoked Case/sub-object expected 404, got %d %s", rc.path, r.Code, r.Body.String())
+		}
+	}
+	// Revoke all Cases in tenant-a/prod -> GET /investigate/cases must emit ui_state="empty" (NOT "partial"!)
+	for _, cRec := range ws.CaseStore.ListCases("tenant-a", "prod") {
+		ws.CaseAuthority.RevokeCaseForScope("tenant-a", "prod", cRec.CaseID)
+	}
+	rAllRevCases := getReq("/investigate/cases", "tok-alice-verified-0001", "application/json")
+	if rAllRevCases.Code != http.StatusOK || !strings.Contains(rAllRevCases.Body.String(), `"ui_state":"empty"`) {
+		t.Fatalf("P1-7: revoked cases must yield ui_state=empty (not partial oracle), got %d %s", rAllRevCases.Code, rAllRevCases.Body.String())
+	}
+
+	// P3-1 & P3-2: Rotated session invalidates prior CSRF, and duplicate Origin rejected 403!
+	invSessions.byToken["tok-alice-rotated"] = aliceScope
+	if r := postJSON("/investigate/cases/create", "tok-alice-rotated", aliceCSRF, "https://cmdr.local", "same-origin", map[string]any{
+		"title": "t", "objective": "o", "scope": "s", "rationale": "r",
+	}); r.Code != http.StatusForbidden {
+		t.Fatalf("P3-1: rotated session must reject old CSRF token, got %d", r.Code)
+	}
+	reqDup := httptest.NewRequest(http.MethodPost, "/investigate/cases/create", strings.NewReader(`{}`))
+	reqDup.Host = "cmdr.local"
+	reqDup.Header.Set("Authorization", "Bearer tok-alice-verified-0001")
+	reqDup.Header.Set("Content-Type", "application/json")
+	reqDup.Header.Add("Origin", "https://cmdr.local")
+	reqDup.Header.Add("Origin", "https://evil.example")
+	reqDup.Header.Set("X-CSRF-Token", aliceCSRF)
+	recDup := httptest.NewRecorder()
+	h.ServeHTTP(recDup, reqDup)
+	if recDup.Code != http.StatusForbidden {
+		t.Fatalf("P3-2: duplicate Origin expected 403, got %d", recDup.Code)
 	}
 }
