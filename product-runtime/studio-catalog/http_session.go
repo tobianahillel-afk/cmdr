@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -86,6 +87,7 @@ type studioPrincipalScopeKey struct {
 type VerifiedStudioSessionResolver struct {
 	mu              sync.RWMutex
 	sessions        map[[32]byte]registeredStudioSession
+	localRevoked    map[[32]byte]bool
 	revokedPerms    map[studioPrincipalScopeKey]map[string]bool
 	grantedPerms    map[studioPrincipalScopeKey]map[string]bool
 	offlineOverride map[studioPrincipalScopeKey]bool
@@ -97,6 +99,7 @@ type VerifiedStudioSessionResolver struct {
 func NewVerifiedStudioSessionResolver() *VerifiedStudioSessionResolver {
 	return &VerifiedStudioSessionResolver{
 		sessions:        make(map[[32]byte]registeredStudioSession),
+		localRevoked:    make(map[[32]byte]bool),
 		revokedPerms:    make(map[studioPrincipalScopeKey]map[string]bool),
 		grantedPerms:    make(map[studioPrincipalScopeKey]map[string]bool),
 		offlineOverride: make(map[studioPrincipalScopeKey]bool),
@@ -219,12 +222,36 @@ func (r *VerifiedStudioSessionResolver) loadLocked() error {
 	return nil
 }
 
-func (r *VerifiedStudioSessionResolver) persistLocked() error {
+func studioPermissionAliases(perm string) []string {
+	p := strings.TrimSpace(perm)
+	if p == "" {
+		return nil
+	}
+	out := []string{p}
+	if alias := resolvePermissionAlias(p); alias != "" && alias != p {
+		out = append(out, alias)
+	}
+	return out
+}
+
+func cloneStudioSessionMap(src map[[32]byte]registeredStudioSession) map[[32]byte]registeredStudioSession {
+	dst := make(map[[32]byte]registeredStudioSession, len(src))
+	for k, v := range src {
+		dst[k] = registeredStudioSession{
+			auth:      cloneStudioAuthContext(v.auth),
+			expiresAt: v.expiresAt,
+			revoked:   v.revoked,
+		}
+	}
+	return dst
+}
+
+func (r *VerifiedStudioSessionResolver) persistCandidateLocked(candidate map[[32]byte]registeredStudioSession) error {
 	if r.storePath == "" {
 		return nil
 	}
-	recs := make([]durableStudioSessionRecord, 0, len(r.sessions))
-	for d, s := range r.sessions {
+	recs := make([]durableStudioSessionRecord, 0, len(candidate))
+	for d, s := range candidate {
 		recs = append(recs, durableStudioSessionRecord{
 			TokenSHA256: hex.EncodeToString(d[:]),
 			Auth:        cloneStudioAuthContext(s.auth),
@@ -265,7 +292,8 @@ func (r *VerifiedStudioSessionResolver) lockAndReload(ctx context.Context) (func
 	}, nil
 }
 
-// RegisterSession registers a session token bound immutably to (PrincipalID, TenantID).
+// RegisterSession registers a fresh session token immutably (rejects any already-registered
+// active, expired, or revoked digest, and persists atomically before committing in memory).
 func (r *VerifiedStudioSessionResolver) RegisterSession(token string, auth AuthContext, expiresAt time.Time) error {
 	if r == nil || len(strings.TrimSpace(token)) < 8 || strings.TrimSpace(token) != token || expiresAt.IsZero() {
 		return ErrStudioSessionUnauthorized
@@ -279,44 +307,65 @@ func (r *VerifiedStudioSessionResolver) RegisterSession(token string, auth AuthC
 	}
 	defer unlock()
 	digest := sha256.Sum256([]byte(token))
-	if existing, ok := r.sessions[digest]; ok {
-		if existing.revoked {
-			return ErrStudioSessionUnauthorized
-		}
-		if existing.auth.PrincipalID != auth.PrincipalID || existing.auth.TenantID != auth.TenantID {
-			return ErrStudioSessionUnauthorized
-		}
+	if r.localRevoked[digest] {
+		return ErrStudioSessionUnauthorized
 	}
-	r.sessions[digest] = registeredStudioSession{
+	if _, exists := r.sessions[digest]; exists {
+		return ErrStudioSessionUnauthorized
+	}
+	candidate := cloneStudioSessionMap(r.sessions)
+	candidate[digest] = registeredStudioSession{
 		auth:      cloneStudioAuthContext(auth),
 		expiresAt: expiresAt.UTC(),
 		revoked:   false,
 	}
-	return r.persistLocked()
+	if err := r.persistCandidateLocked(candidate); err != nil {
+		return err
+	}
+	r.sessions = candidate
+	return nil
 }
 
-// RevokeSession permanently revokes token (survives restart when durable).
+// RevokeSession permanently revokes token fail-closed (records local tombstone before disk/lock I/O
+// so an I/O failure can never resurrect the credential, and persists atomically when durable).
 func (r *VerifiedStudioSessionResolver) RevokeSession(token string) error {
 	if r == nil || strings.TrimSpace(token) == "" {
 		return nil
 	}
+	digest := sha256.Sum256([]byte(token))
+	r.mu.Lock()
+	r.localRevoked[digest] = true
+	if existing, ok := r.sessions[digest]; ok {
+		existing.revoked = true
+		r.sessions[digest] = existing
+	}
+	r.mu.Unlock()
+
 	unlock, err := r.lockAndReload(context.Background())
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	digest := sha256.Sum256([]byte(token))
+	r.localRevoked[digest] = true
 	if existing, ok := r.sessions[digest]; ok {
+		candidate := cloneStudioSessionMap(r.sessions)
 		existing.revoked = true
-		r.sessions[digest] = existing
-		return r.persistLocked()
+		candidate[digest] = existing
+		if err := r.persistCandidateLocked(candidate); err != nil {
+			return err
+		}
+		r.sessions = candidate
 	}
 	return nil
 }
 
-// RevokePermission dynamically revokes perm for (principalID, tenantID) on live session resolution.
+// RevokePermission dynamically revokes perm and all canonical dual-namespace aliases for (principalID, tenantID).
 func (r *VerifiedStudioSessionResolver) RevokePermission(principalID, tenantID, perm string) {
 	if r == nil {
+		return
+	}
+	aliases := studioPermissionAliases(perm)
+	if len(aliases) == 0 {
 		return
 	}
 	k := studioPrincipalScopeKey{principalID: principalID, tenantID: tenantID}
@@ -324,16 +373,22 @@ func (r *VerifiedStudioSessionResolver) RevokePermission(principalID, tenantID, 
 	if r.revokedPerms[k] == nil {
 		r.revokedPerms[k] = make(map[string]bool)
 	}
-	r.revokedPerms[k][perm] = true
-	if r.grantedPerms[k] != nil {
-		delete(r.grantedPerms[k], perm)
+	for _, a := range aliases {
+		r.revokedPerms[k][a] = true
+		if r.grantedPerms[k] != nil {
+			delete(r.grantedPerms[k], a)
+		}
 	}
 	r.mu.Unlock()
 }
 
-// GrantPermission dynamically grants perm for (principalID, tenantID) on live session resolution.
+// GrantPermission dynamically grants perm and clears any prior revocation across dual-namespace aliases.
 func (r *VerifiedStudioSessionResolver) GrantPermission(principalID, tenantID, perm string) {
 	if r == nil {
+		return
+	}
+	aliases := studioPermissionAliases(perm)
+	if len(aliases) == 0 {
 		return
 	}
 	k := studioPrincipalScopeKey{principalID: principalID, tenantID: tenantID}
@@ -341,9 +396,11 @@ func (r *VerifiedStudioSessionResolver) GrantPermission(principalID, tenantID, p
 	if r.grantedPerms[k] == nil {
 		r.grantedPerms[k] = make(map[string]bool)
 	}
-	r.grantedPerms[k][perm] = true
-	if r.revokedPerms[k] != nil {
-		delete(r.revokedPerms[k], perm)
+	for _, a := range aliases {
+		r.grantedPerms[k][a] = true
+		if r.revokedPerms[k] != nil {
+			delete(r.revokedPerms[k], a)
+		}
 	}
 	r.mu.Unlock()
 }
@@ -417,6 +474,9 @@ func (r *VerifiedStudioSessionResolver) ResolveStudioSession(req *http.Request) 
 	}
 	defer unlock()
 	digest := sha256.Sum256([]byte(tok))
+	if r.localRevoked[digest] {
+		return nil, AuthContext{}, ErrStudioSessionUnauthorized
+	}
 	rec, exists := r.sessions[digest]
 	if !exists || rec.revoked {
 		return nil, AuthContext{}, ErrStudioSessionUnauthorized
@@ -431,10 +491,14 @@ func (r *VerifiedStudioSessionResolver) ResolveStudioSession(req *http.Request) 
 	}
 	k := studioPrincipalScopeKey{principalID: auth.PrincipalID, tenantID: auth.TenantID}
 	for p := range r.grantedPerms[k] {
-		auth.Permissions[p] = true
+		for _, a := range studioPermissionAliases(p) {
+			auth.Permissions[a] = true
+		}
 	}
 	for p := range r.revokedPerms[k] {
-		delete(auth.Permissions, p)
+		for _, a := range studioPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
 	}
 	if err := validateStudioSessionAuth(auth); err != nil {
 		return nil, AuthContext{}, ErrStudioSessionUnauthorized
@@ -503,7 +567,8 @@ func setStudioSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Access-Control-Allow-Origin", "")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Del("Access-Control-Allow-Origin")
 }
 
 func writeStudioJSON(w http.ResponseWriter, status int, payload any) {
@@ -571,9 +636,9 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		if err := decTop.Decode(&trailing); err != io.EOF {
 			return "", "", http.StatusBadRequest
 		}
-		// Permanent REQ-PROD-006 guard: reject execution verb attempts in top-level action/verb fields!
-		for _, verbKey := range []string{"action", "verb"} {
-			if rawVal, ok := top[verbKey]; ok {
+		// Permanent REQ-PROD-006 guard: reject execution verb attempts in top-level action/verb fields (case-insensitive)!
+		for key, rawVal := range top {
+			if strings.EqualFold(key, "action") || strings.EqualFold(key, "verb") {
 				var s string
 				if json.Unmarshal(rawVal, &s) == nil {
 					if verb, blocked := isStudioBlockedExecutionVerb(s); blocked {
@@ -615,7 +680,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		if len(vs) != 1 || len(vs[0]) > 4096 || strings.ContainsAny(vs[0], "\x00\r\n") {
 			return "", "", http.StatusBadRequest
 		}
-		if k == "action" || k == "verb" {
+		if strings.EqualFold(k, "action") || strings.EqualFold(k, "verb") {
 			if verb, blocked := isStudioBlockedExecutionVerb(vs[0]); blocked {
 				return "", verb, http.StatusBadRequest
 			}
@@ -626,8 +691,8 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		}
 		switch k {
 		case "expected_revision", "expected_version":
-			var num uint64
-			if _, sErr := fmt.Sscanf(vs[0], "%d", &num); sErr != nil {
+			num, sErr := strconv.ParseUint(strings.TrimSpace(vs[0]), 10, 64)
+			if sErr != nil {
 				return "", "", http.StatusBadRequest
 			}
 			flat[k] = num
@@ -640,7 +705,15 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			}
 			flat[k] = parts
 		case "require_authoritative", "require_available_reference", "is_available":
-			flat[k] = strings.EqualFold(strings.TrimSpace(vs[0]), "true")
+			tr := strings.TrimSpace(vs[0])
+			switch {
+			case strings.EqualFold(tr, "true"):
+				flat[k] = true
+			case strings.EqualFold(tr, "false"):
+				flat[k] = false
+			default:
+				return "", "", http.StatusBadRequest
+			}
 		default:
 			flat[k] = vs[0]
 		}

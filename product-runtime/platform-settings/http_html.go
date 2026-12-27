@@ -212,6 +212,8 @@ func renderSettingsDependenciesListHTML(auth AuthContext, deps []*DependencyProj
 		sb.WriteString(`<input name="kind" value="provider"` + dis + `>`)
 		sb.WriteString(`<input name="display_name" placeholder="Display name"` + dis + `>`)
 		sb.WriteString(`<input name="health_state" value="available"` + dis + `>`)
+		sb.WriteString(`<input name="authoritative_source" placeholder="Authoritative source"` + dis + `>`)
+		sb.WriteString(`<input name="evidence_ref" placeholder="Evidence ref"` + dis + `>`)
 		sb.WriteString(`<button type="submit"` + dis + `>Upsert Dependency</button></form>`)
 	}
 	sb.WriteString(`</main></body></html>`)

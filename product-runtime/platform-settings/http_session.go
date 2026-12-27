@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +75,7 @@ type stepUpState struct {
 type VerifiedSettingsSessionResolver struct {
 	mu              sync.RWMutex
 	sessions        map[[32]byte]registeredSettingsSession
+	localRevoked    map[[32]byte]bool
 	revokedPerms    map[principalScopeKey]map[string]bool
 	grantedPerms    map[principalScopeKey]map[string]bool
 	stepUpOverrides map[principalScopeKey]stepUpState
@@ -86,6 +88,7 @@ type VerifiedSettingsSessionResolver struct {
 func NewVerifiedSettingsSessionResolver() *VerifiedSettingsSessionResolver {
 	return &VerifiedSettingsSessionResolver{
 		sessions:        make(map[[32]byte]registeredSettingsSession),
+		localRevoked:    make(map[[32]byte]bool),
 		revokedPerms:    make(map[principalScopeKey]map[string]bool),
 		grantedPerms:    make(map[principalScopeKey]map[string]bool),
 		stepUpOverrides: make(map[principalScopeKey]stepUpState),
@@ -175,7 +178,65 @@ func validateSettingsSessionAuth(auth AuthContext) error {
 			}
 		}
 	}
+	if err := validateCallerScope(auth, auth.TenantID, auth.EnvironmentID); err != nil {
+		return ErrSettingsSessionUnauthorized
+	}
 	return nil
+}
+
+func settingsPermissionAliases(perm string) []string {
+	p := strings.TrimSpace(perm)
+	if p == "" {
+		return nil
+	}
+	out := []string{p}
+	var alias string
+	switch p {
+	case PermPlatformSettingsTenantRead:
+		alias = PermSettingsTenantRead
+	case PermSettingsTenantRead:
+		alias = PermPlatformSettingsTenantRead
+	case PermPlatformSettingsTenantManage:
+		alias = PermSettingsTenantManage
+	case PermSettingsTenantManage:
+		alias = PermPlatformSettingsTenantManage
+	case PermPlatformSettingsSecretRefRead:
+		alias = PermSettingsSecretReadMetadata
+	case PermSettingsSecretReadMetadata:
+		alias = PermPlatformSettingsSecretRefRead
+	case PermPlatformSettingsSecretRefManage:
+		alias = PermSettingsSecretManage
+	case PermSettingsSecretManage:
+		alias = PermPlatformSettingsSecretRefManage
+	case PermPlatformSettingsModelProviderRead:
+		alias = PermSettingsModelRead
+	case PermSettingsModelRead:
+		alias = PermPlatformSettingsModelProviderRead
+	case PermPlatformSettingsModelProviderManage:
+		alias = PermSettingsModelManage
+	case PermSettingsModelManage:
+		alias = PermPlatformSettingsModelProviderManage
+	case PermPlatformSettingsIntegrationRead:
+		alias = PermSettingsSourceRead
+	case PermSettingsSourceRead:
+		alias = PermPlatformSettingsIntegrationRead
+	case PermPlatformSettingsIntegrationManage:
+		alias = PermSettingsSourceManage
+	case PermSettingsSourceManage:
+		alias = PermPlatformSettingsIntegrationManage
+	case PermPlatformSettingsSandboxRead:
+		alias = PermSettingsSandboxRead
+	case PermSettingsSandboxRead:
+		alias = PermPlatformSettingsSandboxRead
+	case PermPlatformSettingsSandboxManage:
+		alias = PermSettingsSandboxManage
+	case PermSettingsSandboxManage:
+		alias = PermPlatformSettingsSandboxManage
+	}
+	if alias != "" && alias != p {
+		out = append(out, alias)
+	}
+	return out
 }
 
 func (r *VerifiedSettingsSessionResolver) loadLocked() error {
@@ -224,12 +285,12 @@ func (r *VerifiedSettingsSessionResolver) loadLocked() error {
 	return nil
 }
 
-func (r *VerifiedSettingsSessionResolver) persistLocked() error {
+func (r *VerifiedSettingsSessionResolver) persistCandidateLocked(candidate map[[32]byte]registeredSettingsSession) error {
 	if r.storePath == "" {
 		return nil
 	}
-	recs := make([]durableSettingsSessionRecord, 0, len(r.sessions))
-	for d, s := range r.sessions {
+	recs := make([]durableSettingsSessionRecord, 0, len(candidate))
+	for d, s := range candidate {
 		recs = append(recs, durableSettingsSessionRecord{
 			TokenSHA256: hex.EncodeToString(d[:]),
 			Auth:        cloneSettingsAuthContext(s.auth),
@@ -247,6 +308,18 @@ func (r *VerifiedSettingsSessionResolver) persistLocked() error {
 	}
 	payload = append(payload, '\n')
 	return writeSnapshotFileAtomic(r.storePath, payload, maxSettingsSessionStoreBytes)
+}
+
+func cloneSettingsSessionMap(src map[[32]byte]registeredSettingsSession) map[[32]byte]registeredSettingsSession {
+	dst := make(map[[32]byte]registeredSettingsSession, len(src))
+	for k, v := range src {
+		dst[k] = registeredSettingsSession{
+			auth:      cloneSettingsAuthContext(v.auth),
+			expiresAt: v.expiresAt,
+			revoked:   v.revoked,
+		}
+	}
+	return dst
 }
 
 func (r *VerifiedSettingsSessionResolver) lockAndReload(ctx context.Context) (func(), error) {
@@ -270,7 +343,8 @@ func (r *VerifiedSettingsSessionResolver) lockAndReload(ctx context.Context) (fu
 	}, nil
 }
 
-// RegisterSession registers a session token bound immutably to (PrincipalID, TenantID).
+// RegisterSession registers a fresh session token immutably (rejects any already-registered
+// active, expired, or revoked digest, and persists atomically before committing in memory).
 func (r *VerifiedSettingsSessionResolver) RegisterSession(token string, auth AuthContext, expiresAt time.Time) error {
 	if r == nil || len(strings.TrimSpace(token)) < 8 || strings.TrimSpace(token) != token || expiresAt.IsZero() {
 		return ErrSettingsSessionUnauthorized
@@ -284,44 +358,66 @@ func (r *VerifiedSettingsSessionResolver) RegisterSession(token string, auth Aut
 	}
 	defer unlock()
 	digest := sha256.Sum256([]byte(token))
-	if existing, ok := r.sessions[digest]; ok {
-		if existing.revoked {
-			return ErrSettingsSessionUnauthorized
-		}
-		if existing.auth.PrincipalID != auth.PrincipalID || existing.auth.TenantID != auth.TenantID {
-			return ErrSettingsSessionUnauthorized
-		}
+	if r.localRevoked[digest] {
+		return ErrSettingsSessionUnauthorized
 	}
-	r.sessions[digest] = registeredSettingsSession{
+	if _, exists := r.sessions[digest]; exists {
+		return ErrSettingsSessionUnauthorized
+	}
+	candidate := cloneSettingsSessionMap(r.sessions)
+	candidate[digest] = registeredSettingsSession{
 		auth:      cloneSettingsAuthContext(auth),
 		expiresAt: expiresAt.UTC(),
 		revoked:   false,
 	}
-	return r.persistLocked()
+	if err := r.persistCandidateLocked(candidate); err != nil {
+		return err
+	}
+	r.sessions = candidate
+	return nil
 }
 
-// RevokeSession permanently revokes token (survives restart when durable).
+// RevokeSession permanently revokes token fail-closed (records local tombstone before disk/lock I/O
+// so an I/O failure can never resurrect the credential, and persists atomically when durable).
 func (r *VerifiedSettingsSessionResolver) RevokeSession(token string) error {
 	if r == nil || strings.TrimSpace(token) == "" {
 		return nil
 	}
+	digest := sha256.Sum256([]byte(token))
+	// Record monotonic in-process revocation BEFORE any disk/lock I/O (fail-closed P1-3).
+	r.mu.Lock()
+	r.localRevoked[digest] = true
+	if existing, ok := r.sessions[digest]; ok {
+		existing.revoked = true
+		r.sessions[digest] = existing
+	}
+	r.mu.Unlock()
+
 	unlock, err := r.lockAndReload(context.Background())
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	digest := sha256.Sum256([]byte(token))
+	r.localRevoked[digest] = true
 	if existing, ok := r.sessions[digest]; ok {
+		candidate := cloneSettingsSessionMap(r.sessions)
 		existing.revoked = true
-		r.sessions[digest] = existing
-		return r.persistLocked()
+		candidate[digest] = existing
+		if err := r.persistCandidateLocked(candidate); err != nil {
+			return err
+		}
+		r.sessions = candidate
 	}
 	return nil
 }
 
-// RevokePermission dynamically revokes perm for (principalID, tenantID) on live session resolution.
+// RevokePermission dynamically revokes perm and all canonical dual-namespace aliases for (principalID, tenantID).
 func (r *VerifiedSettingsSessionResolver) RevokePermission(principalID, tenantID, perm string) {
 	if r == nil {
+		return
+	}
+	aliases := settingsPermissionAliases(perm)
+	if len(aliases) == 0 {
 		return
 	}
 	k := principalScopeKey{principalID: principalID, tenantID: tenantID}
@@ -329,16 +425,22 @@ func (r *VerifiedSettingsSessionResolver) RevokePermission(principalID, tenantID
 	if r.revokedPerms[k] == nil {
 		r.revokedPerms[k] = make(map[string]bool)
 	}
-	r.revokedPerms[k][perm] = true
-	if r.grantedPerms[k] != nil {
-		delete(r.grantedPerms[k], perm)
+	for _, a := range aliases {
+		r.revokedPerms[k][a] = true
+		if r.grantedPerms[k] != nil {
+			delete(r.grantedPerms[k], a)
+		}
 	}
 	r.mu.Unlock()
 }
 
-// GrantPermission dynamically grants perm for (principalID, tenantID) on live session resolution.
+// GrantPermission dynamically grants perm and clears any prior revocation across dual-namespace aliases.
 func (r *VerifiedSettingsSessionResolver) GrantPermission(principalID, tenantID, perm string) {
 	if r == nil {
+		return
+	}
+	aliases := settingsPermissionAliases(perm)
+	if len(aliases) == 0 {
 		return
 	}
 	k := principalScopeKey{principalID: principalID, tenantID: tenantID}
@@ -346,9 +448,11 @@ func (r *VerifiedSettingsSessionResolver) GrantPermission(principalID, tenantID,
 	if r.grantedPerms[k] == nil {
 		r.grantedPerms[k] = make(map[string]bool)
 	}
-	r.grantedPerms[k][perm] = true
-	if r.revokedPerms[k] != nil {
-		delete(r.revokedPerms[k], perm)
+	for _, a := range aliases {
+		r.grantedPerms[k][a] = true
+		if r.revokedPerms[k] != nil {
+			delete(r.revokedPerms[k], a)
+		}
 	}
 	r.mu.Unlock()
 }
@@ -437,6 +541,9 @@ func (r *VerifiedSettingsSessionResolver) ResolveSettingsSession(req *http.Reque
 	}
 	defer unlock()
 	digest := sha256.Sum256([]byte(tok))
+	if r.localRevoked[digest] {
+		return nil, AuthContext{}, ErrSettingsSessionUnauthorized
+	}
 	rec, exists := r.sessions[digest]
 	if !exists || rec.revoked {
 		return nil, AuthContext{}, ErrSettingsSessionUnauthorized
@@ -451,10 +558,14 @@ func (r *VerifiedSettingsSessionResolver) ResolveSettingsSession(req *http.Reque
 	}
 	k := principalScopeKey{principalID: auth.PrincipalID, tenantID: auth.TenantID}
 	for p := range r.grantedPerms[k] {
-		auth.Permissions[p] = true
+		for _, a := range settingsPermissionAliases(p) {
+			auth.Permissions[a] = true
+		}
 	}
 	for p := range r.revokedPerms[k] {
-		delete(auth.Permissions, p)
+		for _, a := range settingsPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
 	}
 	if su, hasSU := r.stepUpOverrides[k]; hasSU {
 		auth.StepUpVerified = su.verified
@@ -527,7 +638,8 @@ func setSettingsSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Access-Control-Allow-Origin", "")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Del("Access-Control-Allow-Origin")
 }
 
 func writeSettingsJSON(w http.ResponseWriter, status int, payload any) {
@@ -611,13 +723,21 @@ func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (st
 		}
 		switch k {
 		case "expected_version":
-			var num uint64
-			if _, sErr := fmt.Sscanf(vs[0], "%d", &num); sErr != nil {
+			num, sErr := strconv.ParseUint(strings.TrimSpace(vs[0]), 10, 64)
+			if sErr != nil {
 				return "", http.StatusBadRequest
 			}
 			flat[k] = num
 		case "revoked":
-			flat[k] = strings.EqualFold(strings.TrimSpace(vs[0]), "true")
+			tr := strings.TrimSpace(vs[0])
+			switch {
+			case strings.EqualFold(tr, "true"):
+				flat[k] = true
+			case strings.EqualFold(tr, "false"):
+				flat[k] = false
+			default:
+				return "", http.StatusBadRequest
+			}
 		case "allowed_consumers", "allowed_scopes", "compatible_asset_kinds", "constraints":
 			parts := make([]string, 0)
 			for _, p := range strings.Split(vs[0], ",") {

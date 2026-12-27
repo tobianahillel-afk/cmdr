@@ -1054,3 +1054,137 @@ func TestSettingsHTTPEdgeCasesCoverageAndAutoDegradedStates(t *testing.T) {
 		t.Fatalf("nil HealthProducerResolver expected 403, got %d", rr.Code)
 	}
 }
+
+func TestSettingsHTTPL2Round2SecurityRegressions(t *testing.T) {
+	h, sessions, _, depSvc, _, _, now := newTestSettingsHTTPStack(t)
+
+	// P1-1 + CTX-04: Session with explicit empty AuthorizedTenants fails registration closed.
+	emptyATS := testAdminAuth("empty-ats", "tenant-a", "env-prod")
+	emptyATS.AuthorizedTenants = []string{}
+	emptyATS.ExplicitAuthorizedTenants = true
+	if err := sessions.RegisterSession("tok-empty-ats-01", emptyATS, now.Add(time.Hour)); err == nil {
+		t.Fatal("P1-1: explicit empty AuthorizedTenants must fail RegisterSession")
+	}
+
+	// P1-2: Dual-namespace alias RevokePermission revokes BOTH perm.settings.secret.manage AND perm.platform-settings.secret-reference.manage!
+	aliasAdmin := AuthContext{
+		PrincipalID: "alias-admin", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		AuthorizedTenants: []string{"tenant-a"}, AuthorizedEnvironments: []string{"env-prod"},
+		ExplicitAuthorizedTenants: true, ExplicitAuthorizedEnvironments: true,
+		Permissions: map[string]bool{
+			PermSettingsSecretManage:       true,
+			PermSettingsSecretReadMetadata: true,
+		},
+	}
+	const tokAlias = "tok-settings-alias-01"
+	if err := sessions.RegisterSession(tokAlias, aliasAdmin, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register alias admin: %v", err)
+	}
+	sessions.RevokePermission("alias-admin", "tenant-a", PermPlatformSettingsSecretRefManage)
+	reqAlias := httptest.NewRequest(http.MethodGet, "/settings/secrets", http.NoBody)
+	reqAlias.Header.Set("Authorization", "Bearer "+tokAlias)
+	_, resolvedAlias, err := sessions.ResolveSettingsSession(reqAlias)
+	if err != nil {
+		t.Fatalf("resolve alias admin: %v", err)
+	}
+	if resolvedAlias.CanManageSecretReference() {
+		t.Fatal("P1-2: revoking canonical alias must revoke PermSettingsSecretManage too")
+	}
+	for _, perm := range []string{
+		PermPlatformSettingsTenantRead, PermSettingsTenantRead, PermPlatformSettingsTenantManage, PermSettingsTenantManage,
+		PermPlatformSettingsSecretRefRead, PermSettingsSecretReadMetadata, PermSettingsSecretManage,
+		PermPlatformSettingsModelProviderRead, PermSettingsModelRead, PermPlatformSettingsModelProviderManage, PermSettingsModelManage,
+		PermPlatformSettingsIntegrationRead, PermSettingsSourceRead, PermPlatformSettingsIntegrationManage, PermSettingsSourceManage,
+		PermPlatformSettingsSandboxRead, PermSettingsSandboxRead, PermPlatformSettingsSandboxManage, PermSettingsSandboxManage,
+	} {
+		if len(settingsPermissionAliases(perm)) != 2 {
+			t.Fatalf("P1-2: expected bidirectional alias pair for %s", perm)
+		}
+	}
+
+	// P1-3: Duplicate registration of an existing active/expired token digest fails closed, and pre-revoking an unregistered token blocks later registration.
+	if err := sessions.RegisterSession(tokAlias, aliasAdmin, now.Add(2*time.Hour)); err == nil {
+		t.Fatal("P1-3: duplicate RegisterSession of existing token must fail closed")
+	}
+	_ = sessions.RevokeSession("tok-pre-tombstone-01")
+	if err := sessions.RegisterSession("tok-pre-tombstone-01", aliasAdmin, now.Add(time.Hour)); err == nil {
+		t.Fatal("P1-3: pre-revoked token tombstone must block future registration")
+	}
+
+	// P1-1: Offline POST /settings/dependencies/health -> 409 Conflict; cross-env scope -> 403; offline /settings/context/project -> 409.
+	admin := testAdminAuth("admin-l2", "tenant-a", "env-prod")
+	const tokAdmin = "tok-settings-l2-admin"
+	if err := sessions.RegisterSession(tokAdmin, admin, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("register admin: %v", err)
+	}
+	csrf := fetchSettingsCSRF(t, h, tokAdmin)
+	_, _ = depSvc.UpsertProjection(httptest.NewRequest(http.MethodGet, "/", http.NoBody).Context(), admin, UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "runtime-studio-1",
+		Kind: DependencyKindRuntime, DisplayName: "Runner", HealthState: DependencyStateAvailable,
+		CheckedAt: *now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "mon", EvidenceRef: "ev-1",
+	})
+	crossEnvHealth, _ := json.Marshal(map[string]any{
+		"ref_id": "runtime-studio-1", "environment_id": "env-staging", "expected_version": 1,
+		"health_state": "degraded", "authoritative_source": "mon", "evidence_ref": "ev-2",
+	})
+	if rr := doSettingsReq(t, h, http.MethodPost, "/settings/dependencies/health", tokAdmin, "application/json", crossEnvHealth, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Health-Producer": "health-monitor-1",
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("P1-1: cross-env /settings/dependencies/health expected 403, got %d: %s", rr.Code, rr.Body.String())
+	}
+	sessions.SetOffline("admin-l2", "tenant-a", true)
+	validHealth, _ := json.Marshal(map[string]any{
+		"ref_id": "runtime-studio-1", "expected_version": 1,
+		"health_state": "degraded", "authoritative_source": "mon", "evidence_ref": "ev-2",
+	})
+	if rr := doSettingsReq(t, h, http.MethodPost, "/settings/dependencies/health", tokAdmin, "application/json", validHealth, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Health-Producer": "health-monitor-1",
+	}); rr.Code != http.StatusConflict {
+		t.Fatalf("P1-1: offline /settings/dependencies/health expected 409, got %d: %s", rr.Code, rr.Body.String())
+	}
+	projBody, _ := json.Marshal(map[string]any{"source_product": "Settings", "destination_product": "Settings"})
+	if rr := doSettingsReq(t, h, http.MethodPost, "/settings/context/project", tokAdmin, "application/json", projBody, map[string]string{
+		"X-CSRF-Token": csrf,
+	}); rr.Code != http.StatusConflict {
+		t.Fatalf("P3-4: offline /settings/context/project expected 409, got %d", rr.Code)
+	}
+	sessions.SetOffline("admin-l2", "tenant-a", false)
+
+	// P2-2: safeSettingsReturnPath rejects POST-only action routes.
+	for _, postOnly := range []string{"/settings/secrets/register", "/settings/dependencies/upsert", "/settings/context/project"} {
+		if got := safeSettingsReturnPath(postOnly); got != "" {
+			t.Fatalf("P2-2: safeSettingsReturnPath must reject POST-only %s, got %q", postOnly, got)
+		}
+	}
+
+	// P2-3: Strict uint64 & boolean form parsing rejects trailing garbage and invalid booleans (400).
+	if rr := doSettingsReq(t, h, http.MethodPost, "/settings/dependencies/revoke", tokAdmin, "application/x-www-form-urlencoded",
+		[]byte("_csrf="+csrf+"&ref_id=runtime-studio-1&expected_version=1abc&revoked=true&reason=r"), nil); rr.Code != http.StatusBadRequest {
+		t.Fatalf("P2-3: expected_version=1abc must fail 400, got %d", rr.Code)
+	}
+	if rr := doSettingsReq(t, h, http.MethodPost, "/settings/dependencies/revoke", tokAdmin, "application/x-www-form-urlencoded",
+		[]byte("_csrf="+csrf+"&ref_id=runtime-studio-1&expected_version=1&revoked=yes&reason=r"), nil); rr.Code != http.StatusBadRequest {
+		t.Fatalf("P2-3: revoked=yes must fail 400 instead of silently coercing false, got %d", rr.Code)
+	}
+
+	// P3-1: JSON responses omit Access-Control-Allow-Origin and include CSP.
+	rrHdr := doSettingsReq(t, h, http.MethodGet, "/settings/context", tokAdmin, "", nil, map[string]string{"Accept": "application/json"})
+	if _, present := rrHdr.Header()["Access-Control-Allow-Origin"]; present {
+		t.Fatal("P3-1: Access-Control-Allow-Origin header must be omitted, not set empty")
+	}
+	if !strings.Contains(rrHdr.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Fatal("P3-1: JSON response must carry CSP header")
+	}
+
+	// P3-4: Environment-read-only caller is authorized on GET /settings/context.
+	envReader := AuthContext{
+		PrincipalID: "env-reader-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		AuthorizedTenants: []string{"tenant-a"}, AuthorizedEnvironments: []string{"env-prod"},
+		ExplicitAuthorizedTenants: true, ExplicitAuthorizedEnvironments: true,
+		Permissions: map[string]bool{PermPlatformSettingsEnvironmentRead: true},
+	}
+	_ = sessions.RegisterSession("tok-env-reader-01", envReader, now.Add(time.Hour))
+	if rr := doSettingsReq(t, h, http.MethodGet, "/settings/context", "tok-env-reader-01", "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusOK {
+		t.Fatalf("P3-4: PermPlatformSettingsEnvironmentRead caller expected 200 on /settings/context, got %d", rr.Code)
+	}
+}

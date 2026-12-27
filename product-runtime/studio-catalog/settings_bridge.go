@@ -30,7 +30,10 @@ func attachVerifiedStudioConsumerContext(ctx context.Context, auth AuthContext, 
 	}
 	envID := strings.TrimSpace(auth.EnvironmentID)
 	if envID == "" {
-		envID = strings.TrimSpace(effectiveEnv)
+		cand := strings.TrimSpace(effectiveEnv)
+		if cand != "" && EnvironmentVisibleToCaller(auth, cand) {
+			envID = cand
+		}
 	}
 	return platformsettings.WithAuthenticatedConsumerContext(ctx, platformsettings.AuthenticatedConsumerContext{
 		PrincipalID:                    auth.PrincipalID,

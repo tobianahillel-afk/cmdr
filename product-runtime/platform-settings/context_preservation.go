@@ -535,7 +535,11 @@ func (s *ContextPreservationService) ListContextDiagnosticsForScope(auth AuthCon
 	if err := validateCallerScope(auth, tenantID, ""); err != nil {
 		return nil, err
 	}
-	if !auth.CanReadSecretReference() && !auth.CanReadAnyDependency() && !auth.HasPermission(PermPlatformSettingsTenantRead) && !auth.HasPermission(PermSettingsTenantRead) {
+	if !auth.CanReadSecretReference() && !auth.CanReadAnyDependency() &&
+		!auth.HasPermission(PermPlatformSettingsTenantRead) && !auth.HasPermission(PermPlatformSettingsTenantManage) &&
+		!auth.HasPermission(PermSettingsTenantRead) && !auth.HasPermission(PermSettingsTenantManage) &&
+		!auth.HasPermission(PermPlatformSettingsEnvironmentRead) && !auth.HasPermission(PermPlatformSettingsEnvironmentManage) &&
+		!auth.HasPermission(PermSettingsHealthRead) {
 		return nil, ErrPermissionDenied
 	}
 	s.mu.Lock()

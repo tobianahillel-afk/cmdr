@@ -69,13 +69,22 @@ func validSettingsUIState(v string) bool {
 	}
 }
 
+func settingsEntryAllowsGET(entry contextenvelope.RouteEntry) bool {
+	for _, m := range entry.Methods {
+		if strings.EqualFold(m, http.MethodGet) {
+			return true
+		}
+	}
+	return false
+}
+
 func safeSettingsReturnPath(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
 		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
 		return ""
 	}
-	if settingsRegistry.IsMountedHTTP(raw) {
+	if entry, _, ok := settingsRegistry.Lookup(raw); ok && entry.SurfaceKind == contextenvelope.SurfaceMountedHTTP && settingsEntryAllowsGET(entry) {
 		return raw
 	}
 	for _, mounted := range []string{
@@ -396,7 +405,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 	}
 }
 
-func (h *settingsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request, dst any) (context.Context, AuthContext, bool) {
+func (h *settingsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request, dst any, allowOffline bool) (context.Context, AuthContext, bool) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeSettingsJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method-not-allowed"})
@@ -428,6 +437,10 @@ func (h *settingsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Re
 		writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
 		return nil, AuthContext{}, false
 	}
+	if !allowOffline && auth.Offline {
+		writeSettingsJSON(w, http.StatusConflict, map[string]string{"error": ErrOfflineMutationForbidden.Error()})
+		return nil, AuthContext{}, false
+	}
 	return ctx, auth, true
 }
 
@@ -442,7 +455,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID      string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -476,7 +489,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID string                 `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
@@ -502,7 +515,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID    string               `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -540,7 +553,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
@@ -570,7 +583,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID    string               `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -613,7 +626,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID        string   `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -663,7 +676,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID   string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -698,7 +711,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			writeSettingsJSON(w, st, map[string]string{"error": code})
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"reference": ref})
+		writeSettingsJSON(w, http.StatusOK, map[string]any{"reference": ref, "value_exposed": false, "masked_value": MaskedSecretMarker})
 
 	case "/settings/dependencies/upsert":
 		type reqT struct {
@@ -717,7 +730,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Message              string                `json:"message,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -772,8 +785,17 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Message             string                `json:"message,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		if err := validateCallerScope(auth, auth.TenantID, envID); err != nil {
+			st, code := mapSettingsErrStatus(err)
+			writeSettingsJSON(w, st, map[string]string{"error": code})
 			return
 		}
 		if h.cfg.HealthProducerResolver == nil {
@@ -804,10 +826,6 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			}
 			expiresAt = parsed.UTC()
 		}
-		envID := strings.TrimSpace(in.EnvironmentID)
-		if envID == "" {
-			envID = auth.EnvironmentID
-		}
 		dep, err := h.cfg.DependenciesSvc.ReportDependencyHealth(ctx, producer, ReportDependencyHealthRequest{
 			TenantID: auth.TenantID, EnvironmentID: envID, RefID: in.RefID,
 			ExpectedVersion: in.ExpectedVersion, HealthState: in.HealthState,
@@ -831,7 +849,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Reason           string   `json:"reason"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -859,7 +877,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Reason          string `json:"reason"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in)
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
