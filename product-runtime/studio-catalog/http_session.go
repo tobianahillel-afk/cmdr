@@ -958,7 +958,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				return "", "", http.StatusBadRequest
 			}
 			flat[k] = num
-		case "tags", "supported_operations", "targets", "runtime_provider_refs":
+		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions":
 			parts := make([]string, 0)
 			for _, p := range strings.Split(vs[0], ",") {
 				if tr := strings.TrimSpace(p); tr != "" {
@@ -966,7 +966,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				}
 			}
 			flat[k] = parts
-		case "require_authoritative", "require_available_reference", "is_available":
+		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback":
 			tr := strings.TrimSpace(vs[0])
 			switch {
 			case strings.EqualFold(tr, "true"):

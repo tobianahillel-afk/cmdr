@@ -457,3 +457,22 @@ test("P2-4: results.mjs role=grid keyboard navigation tracks DOM row order after
   assert.deepEqual(list.visibleRefs(), ["ev-c", "ev-b", "ev-a"]);
   assert.deepEqual(list.visibleIdentities().map((i) => i.ref), ["ev-c", "ev-b", "ev-a"]);
 });
+
+test("CAP-STD-010: state.mjs accepts mounted /studio/skills and /studio/skills/{id} return routes while rejecting multi-segment execution verbs", () => {
+  const base = {
+    tenantId: "tenant-a", environmentId: "prod",
+    from: "2026-12-21T11:00:00Z", to: "2026-12-21T12:00:00Z",
+    sources: ["edr"], query: "action=login",
+  };
+  for (const okPath of ["/studio/skills", "/studio/skills/sk-triage-01", "/studio/skills/sk-triage-01?version=1.0.0"]) {
+    const norm = normalizeDeepLinkState({ ...base, returnTo: okPath });
+    assert.equal(norm.returnTo, okPath);
+  }
+  for (const badPath of ["/studio/skills/sk-triage-01/invoke", "/studio/skills/sk-triage-01/execute", "/studio/skills/"]) {
+    assert.throws(
+      () => normalizeDeepLinkState({ ...base, returnTo: badPath }),
+      (e) => e instanceof StateValidationError && e.code === "unsafe-return-path",
+      `state.mjs must reject ${badPath}`,
+    );
+  }
+});

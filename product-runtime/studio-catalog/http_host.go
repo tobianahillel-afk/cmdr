@@ -44,6 +44,8 @@ type StudioHTTPConfig struct {
 	EligibilitySvc                *EligibilityService
 	DependencySvc                 *DependencyBoundaryService
 	ToolCallSvc                   *ToolCallService
+	SkillStore                    SkillStore
+	SkillSvc                      *SkillService
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
 	CSRFSecret                    []byte
@@ -234,8 +236,25 @@ func mapStudioErrToEnvelope(err error) *ErrorEnvelope {
 	}
 }
 
-func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth AuthContext, verb string) *ErrorEnvelope {
+func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth AuthContext, verb string, skillPath bool) *ErrorEnvelope {
 	var err error
+	if skillPath && h.cfg.SkillSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.SkillSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.SkillSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.SkillSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.SkillSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.SkillSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
 	switch verb {
 	case "invoke":
 		err = h.cfg.CatalogSvc.Invoke(ctx, auth, nil)
@@ -254,7 +273,8 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 }
 
 func (h *studioHTTPHandler) rejectExecutionBlocked(w http.ResponseWriter, r *http.Request, ctx context.Context, auth AuthContext, verb string) {
-	env := h.invokeServiceBlockedVerb(ctx, auth, verb)
+	isSkillPath := r != nil && r.URL != nil && strings.HasPrefix(r.URL.Path, "/studio/skills")
+	env := h.invokeServiceBlockedVerb(ctx, auth, verb, isSkillPath)
 	if env == nil {
 		env = NewExecutionBlockedError(verb, GenerateCorrelationID())
 	}
@@ -311,13 +331,22 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/control-room/reconcile":
 		h.servePost(w, r, p)
 		return
+	case "/studio/skills/create",
+		"/studio/skills/update",
+		"/studio/skills/version",
+		"/studio/skills/validate",
+		"/studio/skills/lifecycle",
+		"/studio/skills/consumer-ref":
+		h.serveSkillPost(w, r, p)
+		return
 	}
 
 	switch {
 	case p == "/studio/library" || strings.HasPrefix(p, "/studio/library/") ||
 		p == "/studio/tools" || strings.HasPrefix(p, "/studio/tools/") ||
 		p == "/studio/tool-calls" || strings.HasPrefix(p, "/studio/tool-calls/") ||
-		p == "/studio/control-room":
+		p == "/studio/control-room" ||
+		p == "/studio/skills" || strings.HasPrefix(p, "/studio/skills/"):
 		h.serveGet(w, r, p)
 		return
 	default:
@@ -342,7 +371,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	}
 	for k, vs := range q {
 		switch k {
-		case "ui_state", "return", "q", "kind", "version":
+		case "ui_state", "return", "q", "kind", "version", "state":
 			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
@@ -351,7 +380,11 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if k == "version" && !strings.HasPrefix(p, "/studio/tools/") {
+			if k == "state" && p != "/studio/skills" {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+			if k == "version" && !strings.HasPrefix(p, "/studio/tools/") && !strings.HasPrefix(p, "/studio/skills/") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
@@ -379,6 +412,10 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	corrID := GenerateCorrelationID()
 
 	switch {
+	case p == "/studio/skills" || strings.HasPrefix(p, "/studio/skills/"):
+		h.serveSkillGet(w, r, ctx, auth, p, q, uiState, corrID, csrfTok, retPath, offline, wantsJSON)
+		return
+
 	case p == "/studio/library":
 		queryStr := strings.TrimSpace(q.Get("q"))
 		kindStr := strings.TrimSpace(q.Get("kind"))

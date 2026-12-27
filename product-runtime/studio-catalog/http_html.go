@@ -28,6 +28,7 @@ func renderStudioContextBarHTML(auth AuthContext, surfaceTitle, activeObj, retur
 	b.WriteString(`</div><nav aria-label="CMDR Studio navigation">`)
 	b.WriteString(`<a href="/studio/library">Library</a> | `)
 	b.WriteString(`<a href="/studio/tools">Tools</a> | `)
+	b.WriteString(`<a href="/studio/skills">Skills</a> | `)
 	b.WriteString(`<a href="/studio/tool-calls">Tool Calls</a> | `)
 	b.WriteString(`<a href="/studio/control-room">Control Room</a> | `)
 	b.WriteString(`<a href="/settings/secrets">Platform Settings Secrets</a>`)

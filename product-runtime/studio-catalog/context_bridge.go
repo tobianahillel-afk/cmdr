@@ -398,11 +398,20 @@ type StudioReturnRouteAuthorizer struct {
 	catalog Store
 	tools   ToolStore
 	calls   ToolCallStore
+	skills  SkillStore
 }
 
 // NewStudioReturnRouteAuthorizer constructs a live fail-closed Studio ReturnRouteAuthorizer.
 func NewStudioReturnRouteAuthorizer(auth AuthContext, catalog Store, tools ToolStore, calls ToolCallStore) *StudioReturnRouteAuthorizer {
 	return &StudioReturnRouteAuthorizer{auth: auth, catalog: catalog, tools: tools, calls: calls}
+}
+
+// WithSkillStore binds a live SkillStore for CAP-STD-010 /studio/skills/{skill_id} return-route re-authorization.
+func (a *StudioReturnRouteAuthorizer) WithSkillStore(skills SkillStore) *StudioReturnRouteAuthorizer {
+	if a != nil {
+		a.skills = skills
+	}
+	return a
 }
 
 func authorizeStudioCallerScope(auth AuthContext, tenantRef, envRef string) bool {
@@ -519,6 +528,25 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 		}
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 
+	case "skills":
+		if !a.auth.HasPermission(PermStudioLibraryRead) || !a.auth.HasPermission(PermStudioSkillRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeStudioFallback()}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) != 1 || a.skills == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/skills"}, nil
+		}
+		skill, err := a.skills.Get(ctx, req.TenantRef, req.EmbeddedObjectRefs[0])
+		if err != nil || skill == nil || skill.FunctionalState == SkillStateDisabled {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/skills"}, nil
+		}
+		if skill.EnvironmentID != "" && skill.EnvironmentID != req.EnvironmentRef {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/skills"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
 	case "builder":
 		if len(req.EmbeddedObjectRefs) == 0 && a.auth.HasPermission(PermStudioBuilderRead) {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
@@ -567,6 +595,13 @@ func StudioMountedRoutes() []contextenvelope.RouteEntry {
 		{Path: "/studio/tool-calls/handoff", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
 		{Path: "/studio/control-room", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"return", "ui_state"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
 		{Path: "/studio/control-room/reconcile", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		{Path: "/studio/skills", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"version", "state", "return", "ui_state"}, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioSkillRead}},
+		{Path: "/studio/skills/create", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioSkillManage}},
+		{Path: "/studio/skills/update", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioSkillManage}},
+		{Path: "/studio/skills/version", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioSkillManage}},
+		{Path: "/studio/skills/validate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioSkillRead}},
+		{Path: "/studio/skills/lifecycle", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioSkillManage}},
+		{Path: "/studio/skills/consumer-ref", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioSkillRead}},
 	}
 }
 
