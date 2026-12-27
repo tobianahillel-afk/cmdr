@@ -118,6 +118,5 @@
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     }
-  ],
-  "changed_security_critical_scopes": 0
+  ]
 }
