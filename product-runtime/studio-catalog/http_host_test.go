@@ -1415,4 +1415,64 @@ func TestStudioHTTPL2Round2SecurityAndParityRegressions(t *testing.T) {
 	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools/tool-mask-1?version=3.0.0", tok, "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "SECRET-DEF-VAL-123") {
 		t.Fatalf("GET ?version=3.0.0 with derived InputContract failed: %d", rr.Code)
 	}
+
+	// R2-P1-1 Regressions:
+	// (a) operations[*].output_parameters[*].default_value masked across create, update, list, and detail;
+	// (b) non-canonical FunctionalType alias ("secret_reference") with non-keyword param name ("vault_binding", IsSensitive:false) masked everywhere!
+	opOutToolBody, _ := json.Marshal(map[string]any{
+		"id": "tool-r2p1", "name": "r2p1-tool", "display_name": "R2P1 Tool",
+		"purpose":          "Verify operation output_parameters & alias masking",
+		"owner":            map[string]any{"owner_id": "team-sec", "owner_name": "SecOps"},
+		"execution_nature": "deterministic", "supported_operations": []string{"fetch"},
+		"operations": []map[string]any{{
+			"operation_id": "op-1", "name": "fetch",
+			"output_parameters": []map[string]any{{"name": "vault_binding", "type": "secret_reference", "default_value": "RAW-OP-OUT-SECRET-999"}},
+		}},
+		"provider_refs": []map[string]any{{"provider_id": "rt-det-worker", "provider_type": "runtime-host"}},
+		"dependencies":  []map[string]any{{"kind": "runtime", "ref_id": "rt-det-worker"}},
+		"action_class":  0, "risk_classification": "low",
+	})
+	rrR2Cr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/create", tok, "application/json", opOutToolBody, map[string]string{"X-CSRF-Token": csrf})
+	if rrR2Cr.Code != http.StatusCreated || strings.Contains(rrR2Cr.Body.String(), "RAW-OP-OUT-SECRET-999") {
+		t.Fatalf("R2-P1-1: POST /studio/tools/create leaked op output_parameters default: %d %s", rrR2Cr.Code, rrR2Cr.Body.String())
+	}
+	opOutUpdBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-r2p1",
+		"operations": []map[string]any{{
+			"operation_id": "op-1", "name": "fetch",
+			"output_parameters": []map[string]any{{"name": "vault_binding", "type": "secret_ref", "default_value": "RAW-OP-OUT-UPD-888"}},
+		}},
+	})
+	rrR2Upd := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/update", tok, "application/json", opOutUpdBody, map[string]string{"X-CSRF-Token": csrf})
+	if rrR2Upd.Code != http.StatusOK || strings.Contains(rrR2Upd.Body.String(), "RAW-OP-OUT-UPD-888") {
+		t.Fatalf("R2-P1-1: POST /studio/tools/update leaked op output_parameters default: %d %s", rrR2Upd.Code, rrR2Upd.Body.String())
+	}
+	// Register version 1.0.0 with non-canonical FunctionalType "secret_reference" & IsSensitive=false on non-keyword param "vault_binding".
+	r2Base, _ := env.unified.ToolStore().Get(context.Background(), "tenant-a", "tool-r2p1")
+	r2V1 := r2Base.Clone()
+	r2V1.Version = VersionInfo{VersionID: "v-1.0.0", SemVer: "1.0.0", CreatedAt: env.now.Add(3 * time.Minute), IsImmutable: true}
+	r2V1.InputContract = &ToolInputContract{
+		ToolID: "tool-r2p1", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Parameters: []InputParameterDefinition{
+			{Name: "vault_binding", FunctionalType: FunctionalType("secret_reference"), IsSensitive: false, DefaultValue: "RAW-CONTRACT-SECRET-777"},
+		},
+	}
+	if err := env.unified.ToolStore().RegisterVersion(context.Background(), r2V1); err != nil {
+		t.Fatalf("register r2V1: %v", err)
+	}
+	for _, route := range []string{"/studio/tools", "/studio/tools/tool-r2p1", "/studio/tools/tool-r2p1?version=1.0.0"} {
+		rrChk := doStudioReq(t, env.handler, http.MethodGet, route, tok, "", nil, map[string]string{"Accept": "application/json"})
+		if rrChk.Code != http.StatusOK {
+			t.Fatalf("R2-P1-1 GET %s expected 200, got %d", route, rrChk.Code)
+		}
+		body := rrChk.Body.String()
+		for _, leaked := range []string{"RAW-OP-OUT-SECRET-999", "RAW-OP-OUT-UPD-888", "RAW-CONTRACT-SECRET-777"} {
+			if strings.Contains(body, leaked) {
+				t.Fatalf("R2-P1-1 GET %s leaked %s: %s", route, leaked, body)
+			}
+		}
+		if !strings.Contains(body, `"***"`) {
+			t.Fatalf("R2-P1-1 GET %s missing masked *** marker", route)
+		}
+	}
 }

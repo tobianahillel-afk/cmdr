@@ -144,7 +144,7 @@ func maskSensitiveInputContract(c *ToolInputContract) *ToolInputContract {
 		if cp.Parameters[i].DefaultValue == nil {
 			continue
 		}
-		if cp.Parameters[i].FunctionalType == FunctionalTypeSecretRef || cp.Parameters[i].IsSensitive || looksLikeSensitiveParamName(cp.Parameters[i].Name) {
+		if NormalizeFunctionalType(string(cp.Parameters[i].FunctionalType)) == FunctionalTypeSecretRef || cp.Parameters[i].IsSensitive || looksLikeSensitiveParamName(cp.Parameters[i].Name) {
 			cp.Parameters[i].DefaultValue = "***"
 		}
 	}
@@ -161,6 +161,7 @@ func sanitizeToolForHTTP(t *ToolDefinition) *ToolDefinition {
 	maskSensitiveParameters(cp.OutputParameters)
 	for i := range cp.Operations {
 		maskSensitiveParameters(cp.Operations[i].Parameters)
+		maskSensitiveParameters(cp.Operations[i].OutputParameters)
 	}
 	if cp.InputContract != nil {
 		cp.InputContract = maskSensitiveInputContract(cp.InputContract)
