@@ -10,9 +10,15 @@ import (
 func TestLot7CTX01Through04StudioContextServerAuthRouteRegistryAndExplicitEmptyEnvs(t *testing.T) {
 	ctx := context.Background()
 
-	// CTX-02: Studio routes are explicitly registered as SurfaceDomainContract (no unmounted HTTP claim)!
+	// CTX-02: Mounted Studio HTTP routes are SurfaceMountedHTTP while unmounted /studio and /studio/builder stay SurfaceDomainContract!
 	reg := StudioRouteRegistry()
-	for _, p := range []string{"/studio/tools", "/studio/library", "/studio/builder", "/studio/control-room"} {
+	for _, p := range []string{"/studio/tools", "/studio/library", "/studio/tool-calls", "/studio/control-room"} {
+		entry, _, ok := reg.Lookup(p)
+		if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || !reg.IsMountedHTTP(p) {
+			t.Fatalf("CTX-02: expected %s as SurfaceMountedHTTP, got %+v ok=%v", p, entry, ok)
+		}
+	}
+	for _, p := range []string{"/studio", "/studio/builder"} {
 		entry, _, ok := reg.Lookup(p)
 		if !ok || entry.SurfaceKind != contextenvelope.SurfaceDomainContract || reg.IsMountedHTTP(p) {
 			t.Fatalf("CTX-02: expected %s as SurfaceDomainContract (not mounted-http), got %+v ok=%v", p, entry, ok)
@@ -55,7 +61,7 @@ func TestLot7CTX01Through04StudioContextServerAuthRouteRegistryAndExplicitEmptyE
 		ReturnOrigin: "/studio/library",
 	})
 	if okRes.State != contextenvelope.StateContextValid || !okRes.ServerAuthorized ||
-		okRes.ReturnSurfaceKind != contextenvelope.SurfaceDomainContract || okRes.ReturnOrigin != "/studio/library" {
+		okRes.ReturnSurfaceKind != contextenvelope.SurfaceMountedHTTP || okRes.ReturnOrigin != "/studio/library" {
 		t.Fatalf("CTX-01/02: expected valid server-authorized studio context, got %+v", okRes)
 	}
 

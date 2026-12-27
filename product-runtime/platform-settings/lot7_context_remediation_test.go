@@ -11,7 +11,13 @@ import (
 func TestLot7CTX01Through02SettingsServerComputedDestinationAuthAndRouteRegistry(t *testing.T) {
 	ctx := context.Background()
 	reg := SettingsRouteRegistry()
-	for _, p := range []string{"/settings", "/settings/general", "/settings/context", "/settings/tenants", "/settings/environments", "/settings/secrets", "/settings/dependencies"} {
+	for _, p := range []string{"/settings/context", "/settings/secrets", "/settings/dependencies"} {
+		entry, _, ok := reg.Lookup(p)
+		if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || !reg.IsMountedHTTP(p) {
+			t.Fatalf("CTX-02: expected %s as SurfaceMountedHTTP, got %+v ok=%v", p, entry, ok)
+		}
+	}
+	for _, p := range []string{"/settings", "/settings/general", "/settings/tenants", "/settings/environments"} {
 		entry, _, ok := reg.Lookup(p)
 		if !ok || entry.SurfaceKind != contextenvelope.SurfaceDomainContract || reg.IsMountedHTTP(p) {
 			t.Fatalf("CTX-02: expected %s as SurfaceDomainContract (not mounted-http), got %+v ok=%v", p, entry, ok)
@@ -55,7 +61,7 @@ func TestLot7CTX01Through02SettingsServerComputedDestinationAuthAndRouteRegistry
 		ReturnOrigin: "/settings/secrets",
 	}, nil)
 	if okRes.State != contextenvelope.StateContextValid || !okRes.ServerAuthorized ||
-		okRes.ReturnSurfaceKind != contextenvelope.SurfaceDomainContract || okRes.ReturnOrigin != "/settings/secrets" ||
+		okRes.ReturnSurfaceKind != contextenvelope.SurfaceMountedHTTP || okRes.ReturnOrigin != "/settings/secrets" ||
 		okRes.IssuedAt == nil || okRes.ExpiresAt == nil {
 		t.Fatalf("CTX-01/02: expected valid server-authorized settings context, got %+v", okRes)
 	}

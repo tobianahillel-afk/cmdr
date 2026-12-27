@@ -1,0 +1,1147 @@
+package studiocatalog
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	platformsettings "github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings"
+)
+
+type studioHTTPTestEnv struct {
+	handler    http.Handler
+	sessions   *VerifiedStudioSessionResolver
+	unified    *UnifiedStudioStore
+	catalogSvc *DefaultCatalogService
+	toolSvc    *DefaultToolService
+	secretSvc  *platformsettings.SecretReferenceService
+	depSvc     *platformsettings.DependencyProjectionService
+	csrfSecret []byte
+	now        *time.Time
+}
+
+func newTestStudioHTTPStack(t *testing.T) *studioHTTPTestEnv {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+	clock := func() time.Time { return now }
+
+	// 1. Real durable Platform Settings services (CAP-SET-009 + CAP-STD-015 authority).
+	secretStore, err := platformsettings.NewFileSecretReferenceStore(filepath.Join(tmp, "settings-secrets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	depStore, err := platformsettings.NewFileDependencyProjectionStore(filepath.Join(tmp, "settings-deps.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := platformsettings.NewDefaultClass2GovernanceGate()
+	for _, act := range []string{
+		platformsettings.ActionSecretRegister, platformsettings.ActionSecretActivate,
+		platformsettings.ActionSecretStartRotation, platformsettings.ActionSecretCompleteRotation,
+		platformsettings.ActionSecretRevoke, platformsettings.ActionSecretExpire,
+		platformsettings.ActionSecretExternalRotate, platformsettings.ActionSecretExternalRevoke,
+		platformsettings.ActionSecretRecordExternalOutcome,
+	} {
+		gate.AllowScope("tenant-a", "env-prod", act)
+	}
+	consumerPolicy := platformsettings.NewDefaultConsumerAccessPolicy()
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "edr:read", "validate-dependency")
+	consumerPolicy.Allow("tenant-a", "env-prod", studioConsumerProduct, "", "edr:read", "validate-binding")
+	secretSvc := platformsettings.NewSecretReferenceService(secretStore).
+		WithClock(clock).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 15 * time.Minute}).
+		WithClass2GovernanceGate(gate).
+		WithConsumerAccessPolicy(consumerPolicy)
+	depSvc := platformsettings.NewDependencyProjectionService(depStore).WithClock(clock)
+
+	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a",
+		platformsettings.PermPlatformSettingsSecretRefManage,
+		platformsettings.PermPlatformSettingsSandboxManage,
+		platformsettings.PermPlatformSettingsModelProviderManage,
+		platformsettings.PermPlatformSettingsIntegrationManage,
+	).WithEnvironment("env-prod", "env-prod").WithStepUp(now.Add(-time.Minute), "su-http")
+
+	if _, err := secretSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "sec-edr-api",
+		Purpose: "EDR host lookup credential reference", SecretType: "api-token",
+		OpaqueLocator: "opaque:edr-prod-01", AllowedConsumers: []string{"cmdr-studio"},
+		AllowedScopes: []string{"edr:read"}, InitialState: platformsettings.SecretRefStateActive,
+		ExpiresAt: now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := depSvc.UpsertProjection(ctx, setAdmin, platformsettings.UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "rt-det-worker",
+		Kind: platformsettings.DependencyKindRuntime, DisplayName: "Deterministic Runtime Worker",
+		HealthState: platformsettings.DependencyStateAvailable, CompatibleAssetKinds: []string{"tool"},
+		AllowedConsumers: []string{"cmdr-studio"}, CheckedAt: now.Add(-10 * time.Second),
+		ExpiresAt: now.Add(15 * time.Minute), AuthoritativeSource: "settings-health-ctrl",
+		EvidenceRef: "ev-rt-http-01", Message: "healthy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Real durable Studio stores and services.
+	sessions, err := NewDurableVerifiedStudioSessionResolver(filepath.Join(tmp, "studio-sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions.WithClock(clock)
+
+	unified, err := NewFileUnifiedStudioStore(filepath.Join(tmp, "catalog.json"), filepath.Join(tmp, "tools.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callStore, err := NewFileToolCallStore(filepath.Join(tmp, "tool-calls.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outStore, err := NewFileToolOutputContractStore(filepath.Join(tmp, "outputs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	catalogSvc := NewCatalogService(unified.CatalogStore())
+	libraryFacade := NewLibraryCatalogFacade(catalogSvc, nil).WithClock(clock)
+	boundarySvc := NewDependencyBoundaryService(nil, depSvc, secretSvc).
+		WithUnifiedStore(unified).
+		WithClock(clock)
+	healthAuthority := NewPlatformSettingsRuntimeHealthAuthority(depSvc, unified.ToolStore())
+	toolSvc := NewDefaultToolService(unified.ToolStore()).WithRuntimeHealthAuthority(healthAuthority)
+	secretAuthorizer := NewPlatformSettingsSecretAuthorizer(secretSvc)
+	inputSvc := NewDefaultToolInputServiceWithAuthorizer(unified.ToolStore(), secretAuthorizer)
+	sensPolicy := NewDefaultSensitiveInvocationPolicy()
+	sensPolicy.AllowOperator("tenant-a", "studio-op-1")
+	eligSvc := NewEligibilityService(unified.ToolStore(), boundarySvc).
+		WithClock(clock).
+		WithSensitiveInvocationPolicy(sensPolicy)
+	obsAuth := NewDefaultRuntimeObserverAuthorizer()
+	obsAuth.AuthorizeObserver("runtime-owner-1", "tenant-a", "env-prod", "rt-det-worker")
+	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).
+		WithClock(clock).
+		WithRuntimeObserverAuthorizer(obsAuth)
+	provVerifier := NewCanonicalToolCallProvenanceVerifier(callStore).WithClock(clock)
+	outputSvc := NewDefaultToolOutputService(outStore, unified.ToolStore()).
+		WithToolCallProvenanceVerifier(provVerifier)
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-studio-test")
+	handler, err := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions:       sessions,
+		LibraryFacade:  libraryFacade,
+		CatalogSvc:     catalogSvc,
+		ToolStore:      unified.ToolStore(),
+		ToolSvc:        toolSvc,
+		ToolInputSvc:   inputSvc,
+		ToolOutputSvc:  outputSvc,
+		EligibilitySvc: eligSvc,
+		DependencySvc:  boundarySvc,
+		ToolCallSvc:    callSvc,
+		RuntimeHealthReporterResolver: func(r *http.Request, auth AuthContext) (AuthenticatedRuntimeHealthReporter, bool) {
+			if r.Header.Get("X-Test-Server-Health-Reporter") == "health-ctrl" {
+				return AuthenticatedRuntimeHealthReporter{
+					ReporterID: "health-ctrl", TenantID: auth.TenantID, EnvironmentID: auth.EnvironmentID,
+				}, true
+			}
+			return AuthenticatedRuntimeHealthReporter{}, false
+		},
+		RuntimeReconcilerResolver: func(r *http.Request, auth AuthContext) (AuthenticatedRuntimeReconciler, bool) {
+			if r.Header.Get("X-Test-Server-Reconciler") == "runtime-owner-1" {
+				return AuthenticatedRuntimeReconciler{
+					ReconcilerID: "runtime-owner-1", TenantID: auth.TenantID,
+					EnvironmentID: auth.EnvironmentID, RuntimeSource: "rt-det-worker",
+				}, true
+			}
+			return AuthenticatedRuntimeReconciler{}, false
+		},
+		CSRFSecret: csrfSecret,
+		Now:        clock,
+	})
+	if err != nil {
+		t.Fatalf("NewStudioHTTPHandler: %v", err)
+	}
+
+	return &studioHTTPTestEnv{
+		handler:    handler,
+		sessions:   sessions,
+		unified:    unified,
+		catalogSvc: catalogSvc,
+		toolSvc:    toolSvc,
+		secretSvc:  secretSvc,
+		depSvc:     depSvc,
+		csrfSecret: csrfSecret,
+		now:        &now,
+	}
+}
+
+func doStudioReq(
+	t *testing.T,
+	h http.Handler,
+	method, target, token, contentType string,
+	body []byte,
+	headers map[string]string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	var req *http.Request
+	if body != nil {
+		req = httptest.NewRequest(method, target, bytes.NewReader(body))
+	} else {
+		req = httptest.NewRequest(method, target, http.NoBody)
+	}
+	req.Host = "studio.cmdr.local"
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func fetchStudioCSRF(t *testing.T, h http.Handler, token string) string {
+	t.Helper()
+	rr := doStudioReq(t, h, http.MethodGet, "/studio/library", token, "", nil, map[string]string{
+		"Accept": "application/json",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("fetchStudioCSRF expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode CSRF payload: %v", err)
+	}
+	tok, _ := payload["csrf_token"].(string)
+	if len(tok) != 64 {
+		t.Fatalf("expected 64-char CSRF token, got %q", tok)
+	}
+	return tok
+}
+
+func TestStudioHTTPConstructorAndDurableSessionSecurity(t *testing.T) {
+	if _, err := NewStudioHTTPHandler(StudioHTTPConfig{}); err == nil {
+		t.Fatal("expected error for empty StudioHTTPConfig")
+	}
+	env := newTestStudioHTTPStack(t)
+	if _, err := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions:       env.sessions,
+		LibraryFacade:  NewLibraryCatalogFacade(env.catalogSvc, nil),
+		CatalogSvc:     env.catalogSvc,
+		ToolStore:      env.unified.ToolStore(),
+		ToolSvc:        env.toolSvc,
+		ToolInputSvc:   NewDefaultToolInputService(env.unified.ToolStore()),
+		ToolOutputSvc:  NewDefaultToolOutputService(NewInMemoryToolOutputContractStore(), env.unified.ToolStore()),
+		EligibilitySvc: NewEligibilityService(env.unified.ToolStore(), nil),
+		DependencySvc:  NewDependencyBoundaryService(nil, env.depSvc, env.secretSvc),
+		ToolCallSvc:    NewToolCallService(NewInMemoryToolCallStore(), env.unified.ToolStore(), nil, nil),
+		CSRFSecret:     []byte("short"),
+	}); err == nil {
+		t.Fatal("expected error for short CSRF secret")
+	}
+
+	// Durable session lifecycle: restart, cookie auth, dual-channel rejection, revocation, expiry, corrupt store.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	clock := func() time.Time { return now }
+
+	if _, err := NewDurableVerifiedStudioSessionResolver("  "); err == nil {
+		t.Fatal("blank durable session path must fail")
+	}
+	mem := NewVerifiedStudioSessionResolver()
+	if mem.IsDurable() {
+		t.Fatal("in-memory resolver cannot report durable")
+	}
+	var nilSess *VerifiedStudioSessionResolver
+	nilSess.GrantPermission("a", "b", "c")
+	nilSess.RevokePermission("a", "b", "c")
+	nilSess.SetOffline("a", "b", true)
+	if nilSess.IsDurable() {
+		t.Fatal("nil resolver cannot report durable")
+	}
+
+	r1, err := NewDurableVerifiedStudioSessionResolver(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.WithClock(clock)
+	if !r1.IsDurable() {
+		t.Fatal("expected durable resolver")
+	}
+	op := NewAuthContext("studio-op-1", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioArtifactManage).
+		WithEnvironment("env-prod", "env-prod")
+	if err := r1.RegisterSession("tok-studio-dur-01", op, now.Add(time.Hour)); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	if err := r1.RegisterSession("short", op, now.Add(time.Hour)); err == nil {
+		t.Fatal("short token must fail")
+	}
+	otherOp := NewAuthContext("studio-op-2", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+	if err := r1.RegisterSession("tok-studio-dur-01", otherOp, now.Add(time.Hour)); err == nil {
+		t.Fatal("identity rebinding must fail")
+	}
+	rawBytes, _ := os.ReadFile(path)
+	if strings.Contains(string(rawBytes), "tok-studio-dur-01") {
+		t.Fatal("raw session token leaked on disk")
+	}
+
+	r2, err := NewDurableVerifiedStudioSessionResolver(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.WithClock(clock)
+	reqCookie := httptest.NewRequest(http.MethodGet, "/studio/library", http.NoBody)
+	reqCookie.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-studio-dur-01"})
+	if _, got, err := r2.ResolveStudioSession(reqCookie); err != nil || got.PrincipalID != "studio-op-1" {
+		t.Fatalf("cookie resolve failed: %v", err)
+	}
+	reqDual := httptest.NewRequest(http.MethodGet, "/studio/library", http.NoBody)
+	reqDual.Header.Set("Authorization", "Bearer tok-studio-dur-01")
+	reqDual.AddCookie(&http.Cookie{Name: "cmdr_session", Value: "tok-studio-dur-01"})
+	if _, _, err := r2.ResolveStudioSession(reqDual); err == nil {
+		t.Fatal("dual auth must fail closed")
+	}
+	r2.RevokePermission("studio-op-1", "tenant-a", PermStudioArtifactManage)
+	r2.GrantPermission("studio-op-1", "tenant-a", PermStudioControlRoomRead)
+	r2.SetOffline("studio-op-1", "tenant-a", true)
+	reqBearer := httptest.NewRequest(http.MethodGet, "/studio/library", http.NoBody)
+	reqBearer.Header.Set("Authorization", "Bearer tok-studio-dur-01")
+	ctxGot, authGot, err := r2.ResolveStudioSession(reqBearer)
+	if err != nil || authGot.HasPermission(PermStudioArtifactManage) || !authGot.HasPermission(PermStudioControlRoomRead) || !IsStudioOffline(ctxGot) {
+		t.Fatalf("expected live perm+offline overrides, err=%v auth=%+v", err, authGot)
+	}
+	now = now.Add(2 * time.Hour)
+	if _, _, err := r2.ResolveStudioSession(reqBearer); err != ErrStudioSessionExpired {
+		t.Fatalf("expected expired error, got %v", err)
+	}
+	now = now.Add(-2 * time.Hour)
+	_ = r2.RevokeSession("tok-studio-dur-01")
+	r3, _ := NewDurableVerifiedStudioSessionResolver(path)
+	r3.WithClock(clock)
+	if _, _, err := r3.ResolveStudioSession(reqBearer); err == nil {
+		t.Fatal("revoked session must remain rejected after restart")
+	}
+	if err := r3.RegisterSession("tok-studio-dur-01", op, now.Add(time.Hour)); err == nil {
+		t.Fatal("revoked session must never resurrect")
+	}
+
+	badFile := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(badFile, []byte(`{"schema_version":42,"sessions":[]}`), 0o600)
+	if _, err := NewDurableVerifiedStudioSessionResolver(badFile); err == nil {
+		t.Fatal("corrupt schema must fail")
+	}
+}
+
+func TestStudioHTTPPermanentExecutionBlockAllFiveVerbs(t *testing.T) {
+	env := newTestStudioHTTPStack(t)
+	op := NewAuthContext("studio-op-1", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioControlRoomRead, PermStudioDeploymentManage).
+		WithEnvironment("env-prod", "env-prod")
+	const tok = "tok-studio-exec-block-1"
+	_ = env.sessions.RegisterSession(tok, op, env.now.Add(time.Hour))
+	csrf := fetchStudioCSRF(t, env.handler, tok)
+
+	verbs := []string{"invoke", "execute", "run", "call", "trigger"}
+	surfaces := []string{"/studio/library/", "/studio/tools/", "/studio/tools/tool-1/", "/studio/tool-calls/", "/studio/control-room/"}
+	for _, verb := range verbs {
+		for _, surf := range surfaces {
+			// POST JSON -> 400 execution-blocked
+			rrPost := doStudioReq(t, env.handler, http.MethodPost, surf+verb, tok, "application/json", []byte(`{}`), map[string]string{
+				"Accept": "application/json",
+			})
+			if rrPost.Code != http.StatusBadRequest || !strings.Contains(rrPost.Body.String(), `"execution-blocked"`) {
+				t.Fatalf("POST %s%s expected 400 execution-blocked, got %d: %s", surf, verb, rrPost.Code, rrPost.Body.String())
+			}
+			// GET HTML -> 400 with data-error-code="execution-blocked"
+			rrGet := doStudioReq(t, env.handler, http.MethodGet, surf+verb, tok, "", nil, nil)
+			if rrGet.Code != http.StatusBadRequest || !strings.Contains(rrGet.Body.String(), `data-error-code="execution-blocked"`) {
+				t.Fatalf("GET HTML %s%s expected 400 execution-blocked HTML, got %d: %s", surf, verb, rrGet.Code, rrGet.Body.String())
+			}
+		}
+		// JSON action/verb payload on ordinary POST route -> 400 execution-blocked!
+		body, _ := json.Marshal(map[string]any{"_csrf": csrf, "action": verb, "tool_id": "tool-1"})
+		rrJSONVerb := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tok, "application/json", body, nil)
+		if rrJSONVerb.Code != http.StatusBadRequest || !strings.Contains(rrJSONVerb.Body.String(), `"execution-blocked"`) {
+			t.Fatalf("JSON action=%s expected 400 execution-blocked, got %d: %s", verb, rrJSONVerb.Code, rrJSONVerb.Body.String())
+		}
+		// Form verb payload on ordinary POST route -> 400 execution-blocked!
+		form := url.Values{"_csrf": {csrf}, "verb": {verb}, "tool_id": {"tool-1"}}
+		rrFormVerb := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tok, "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
+		if rrFormVerb.Code != http.StatusBadRequest || !strings.Contains(rrFormVerb.Body.String(), `"execution-blocked"`) {
+			t.Fatalf("form verb=%s expected 400 execution-blocked, got %d: %s", verb, rrFormVerb.Code, rrFormVerb.Body.String())
+		}
+	}
+}
+
+func TestStudioHTTPFullEndToEndJourneyHTMLAndSecurityGuards(t *testing.T) {
+	env := newTestStudioHTTPStack(t)
+
+	fullOp := NewAuthContext("studio-op-1", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioSkillRead, PermStudioSkillManage,
+		PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage,
+		PermStudioDeploymentManage, PermStudioControlRoomRead).
+		WithEnvironment("env-prod", "env-prod")
+	libOnly := NewAuthContext("lib-reader", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).
+		WithEnvironment("env-prod", "env-prod")
+	tenantB := NewAuthContext("op-b", "tenant-b", []string{"tenant-b"}, PermStudioLibraryRead, PermStudioControlRoomRead).
+		WithEnvironment("env-prod", "env-prod")
+	zeroPriv := NewAuthContext("zero-1", "tenant-a", []string{"tenant-a"}).WithEnvironment("env-prod", "env-prod")
+
+	const tokOp = "tok-studio-e2e-op-1"
+	const tokLib = "tok-studio-e2e-lib-1"
+	const tokB = "tok-studio-e2e-b-1"
+	const tokZero = "tok-studio-e2e-zero-1"
+	_ = env.sessions.RegisterSession(tokOp, fullOp, env.now.Add(2*time.Hour))
+	_ = env.sessions.RegisterSession(tokLib, libOnly, env.now.Add(2*time.Hour))
+	_ = env.sessions.RegisterSession(tokB, tenantB, env.now.Add(2*time.Hour))
+	_ = env.sessions.RegisterSession(tokZero, zeroPriv, env.now.Add(2*time.Hour))
+	csrfOp := fetchStudioCSRF(t, env.handler, tokOp)
+
+	// 1. Seed a draft Skill asset directly via catalog store so we also test restricted stub masking + Library metadata forms.
+	_, err := env.unified.CatalogStore().Create(context.Background(), &Asset{
+		ID: "skill-enrich-1", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Type: AssetKindSkill, Name: "host-enrichment", DisplayName: "Host <script>alert(1)</script> Enrichment",
+		Description: "Secret skill details", LifecycleState: LifecycleStateDraft,
+		FunctionalState: FunctionalStateReady, Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0"},
+		Owner:     Owner{IsUnknown: true, DisplayName: "owner unknown"},
+		CreatedAt: *env.now, UpdatedAt: *env.now,
+	})
+	if err != nil {
+		t.Fatalf("seed skill-enrich-1: %v", err)
+	}
+	_, err = env.unified.CatalogStore().Create(context.Background(), &Asset{
+		ID: "skill-enrich-2", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Type: AssetKindSkill, Name: "host-enrichment-v2", DisplayName: "Host Enrichment v2",
+		Description: "Replacement", LifecycleState: LifecycleStateDraft,
+		FunctionalState: FunctionalStateReady, Version: VersionInfo{VersionID: "v2", SemVer: "2.0.0"},
+		Owner:     Owner{OwnerID: "team-sec", OwnerName: "SecOps", DisplayName: "SecOps"},
+		CreatedAt: *env.now, UpdatedAt: *env.now,
+	})
+	if err != nil {
+		t.Fatalf("seed skill-enrich-2: %v", err)
+	}
+
+	// 2. GET /studio/library HTML & JSON (XSS escape, owner unknown, Context Bar, 7 UI states).
+	rrLibHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/library?return=/settings/secrets", tokOp, "", nil, nil)
+	if rrLibHTML.Code != http.StatusOK {
+		t.Fatalf("GET /studio/library HTML expected 200, got %d", rrLibHTML.Code)
+	}
+	if strings.Contains(rrLibHTML.Body.String(), "<script>alert(1)</script>") {
+		t.Fatal("XSS payload was not escaped in /studio/library HTML")
+	}
+	for _, want := range []string{`aria-label="Context bar"`, `owner unknown`, `data-executable="false"`, `href="/settings/secrets"`} {
+		if !strings.Contains(rrLibHTML.Body.String(), want) {
+			t.Fatalf("/studio/library HTML missing %q", want)
+		}
+	}
+	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
+		rrSt := doStudioReq(t, env.handler, http.MethodGet, "/studio/library?ui_state="+st, tokOp, "", nil, nil)
+		if rrSt.Code != http.StatusOK || !strings.Contains(rrSt.Body.String(), `data-ui-state="`+st+`"`) {
+			t.Fatalf("/studio/library ui_state=%s failed: %d", st, rrSt.Code)
+		}
+	}
+
+	// Restricted asset stub masking: lib-reader lacks PermStudioSkillRead -> gets 200 sanitized stub (zero leaked Description)!
+	rrStub := doStudioReq(t, env.handler, http.MethodGet, "/studio/library/skill/skill-enrich-1", tokLib, "", nil, nil)
+	if rrStub.Code != http.StatusOK || !strings.Contains(rrStub.Body.String(), `data-restricted-stub="true"`) || strings.Contains(rrStub.Body.String(), "Secret skill details") {
+		t.Fatalf("restricted stub masking failed: %d %s", rrStub.Code, rrStub.Body.String())
+	}
+	// Cross-tenant anti-oracle -> 404.
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/library/skill-enrich-1", tokB, "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant asset probe expected 404, got %d", rr.Code)
+	}
+	// Kind mismatch on /studio/library/{kind}/{id} -> 404.
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/library/tool/skill-enrich-1", tokOp, "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusNotFound {
+		t.Fatalf("kind mismatch probe expected 404, got %d", rr.Code)
+	}
+
+	// 3. Library POST routes: validate-metadata, metadata update (form-urlencoded), assign-owner, clone-prep, supersede.
+	valMeta, _ := json.Marshal(map[string]any{"asset_id": "skill-enrich-1"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/library/validate-metadata", tokOp, "application/json", valMeta, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("validate-metadata expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	metaForm := url.Values{
+		"_csrf":             {csrfOp},
+		"asset_id":          {"skill-enrich-1"},
+		"expected_revision": {"1"},
+		"display_name":      {"Host Enrichment Clean"},
+		"description":       {"Updated draft description"},
+		"tags":              {"enrichment,edr"},
+		"reason":            {"cleanup"},
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/library/metadata", tokOp, "application/x-www-form-urlencoded", []byte(metaForm.Encode()), nil); rr.Code != http.StatusOK {
+		t.Fatalf("library/metadata form expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	assignBody, _ := json.Marshal(map[string]any{
+		"asset_id": "skill-enrich-1", "expected_revision": 2,
+		"new_owner": map[string]any{"owner_id": "team-sec", "owner_name": "SecOps", "owner_type": "team", "display_name": "SecOps"},
+		"reason":    "assign-owner",
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/library/assign-owner", tokOp, "application/json", assignBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("assign-owner expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	cloneBody, _ := json.Marshal(map[string]any{"source_asset_id": "skill-enrich-1"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/library/clone-prep", tokOp, "application/json", cloneBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("clone-prep expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	supBody, _ := json.Marshal(map[string]any{"older_asset_id": "skill-enrich-1", "newer_asset_id": "skill-enrich-2", "reason": "upgrade-to-v2"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/library/supersede", tokOp, "application/json", supBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("supersede expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// GET /studio/library/skill/skill-enrich-1 HTML now renders supersession lineage!
+	rrDetailHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/library/skill/skill-enrich-1", tokOp, "", nil, nil)
+	if rrDetailHTML.Code != http.StatusOK || !strings.Contains(rrDetailHTML.Body.String(), "Supersession Lineage") {
+		t.Fatalf("library detail HTML expected lineage, got %d", rrDetailHTML.Code)
+	}
+
+	// 4. Tools lifecycle: create -> update -> validate -> runtime-availability (forged 403 vs attested 200) -> GET /studio/tools[/{id}].
+	createToolBody, _ := json.Marshal(map[string]any{
+		"id": "tool-edr-http", "name": "edr-host-lookup", "display_name": "EDR Host Lookup",
+		"purpose":              "Deterministic EDR host alert lookup",
+		"owner":                map[string]any{"owner_id": "team-sec", "owner_name": "SecOps"},
+		"execution_nature":     "deterministic",
+		"supported_operations": []string{"lookup-host"},
+		"parameters": []map[string]any{
+			{"name": "hostname", "type": "string", "required": true},
+			{"name": "api_secret", "type": "secret_reference", "required": true},
+		},
+		"provider_refs":       []map[string]any{{"provider_id": "rt-det-worker", "provider_type": "runtime-host"}},
+		"dependencies":        []map[string]any{{"kind": "runtime", "ref_id": "rt-det-worker"}},
+		"action_class":        0,
+		"risk_classification": "low",
+	})
+	rrCreate := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/create", tokOp, "application/json", createToolBody, map[string]string{
+		"X-CSRF-Token": csrfOp, "Origin": "http://studio.cmdr.local", "Sec-Fetch-Site": "same-origin",
+	})
+	if rrCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /studio/tools/create expected 201, got %d: %s", rrCreate.Code, rrCreate.Body.String())
+	}
+	updateToolBody, _ := json.Marshal(map[string]any{"tool_id": "tool-edr-http", "description": "Updated deterministic lookup"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/update", tokOp, "application/json", updateToolBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("POST /studio/tools/update expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	valToolBody, _ := json.Marshal(map[string]any{"tool_id": "tool-edr-http"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tokOp, "application/json", valToolBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("POST /studio/tools/validate expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Register immutable available-reference version 1.0.0 with pinned InputContract (CAP-STD-003/004).
+	baseTool, err := env.unified.ToolStore().Get(context.Background(), "tenant-a", "tool-edr-http")
+	if err != nil || baseTool == nil {
+		t.Fatalf("load created tool: %v", err)
+	}
+	toolVer := baseTool.Clone()
+	toolVer.Version = VersionInfo{VersionID: "v-1.0.0", SemVer: "1.0.0", CreatedAt: *env.now, IsImmutable: true}
+	toolVer.FunctionalState = ToolStateAvailableReference
+	toolVer.InputContract = &ToolInputContract{
+		ToolID: "tool-edr-http", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Parameters: []InputParameterDefinition{
+			{Name: "hostname", FunctionalType: FunctionalTypeString, Required: true},
+			{
+				Name: "api_secret", FunctionalType: FunctionalTypeSecretRef, Required: true, IsSensitive: true,
+				SecretRefPolicy: &SecretRefPolicy{AllowedSecretTypes: []string{"api-token"}, RequiredScope: "edr:read"},
+			},
+		},
+	}
+	if err := env.unified.ToolStore().RegisterVersion(context.Background(), toolVer); err != nil {
+		t.Fatalf("RegisterVersion 1.0.0: %v", err)
+	}
+
+	// Runtime availability: forged without server reporter header -> 403; attested -> 200!
+	rtAvailBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-edr-http", "tool_version": "1.0.0",
+		"status": map[string]any{
+			"is_available": true, "health_status": "available", "runtime_id": "rt-det-worker",
+			"evidence_ref": "ev-rt-http-01", "checked_at": env.now.Format(time.RFC3339),
+		},
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/runtime-availability", tokOp, "application/json", rtAvailBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusForbidden {
+		t.Fatalf("unattested runtime-availability expected 403, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/runtime-availability", tokOp, "application/json", rtAvailBody, map[string]string{
+		"X-CSRF-Token": csrfOp, "X-Test-Server-Health-Reporter": "health-ctrl",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("attested runtime-availability expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 5. SET-06 Input Validation & Prepare Corrected Bindings against REAL Platform Settings secret ref!
+	validBindings := []map[string]any{
+		{"parameter_name": "hostname", "source_type": "literal", "value": "srv-01.corp.local"},
+		{"parameter_name": "api_secret", "source_type": "secret_reference", "tenant_id": "tenant-a", "environment_id": "env-prod", "secret_ref": map[string]any{"ref_id": "sec-edr-api", "owner": "Settings", "tenant_id": "tenant-a", "environment_id": "env-prod", "secret_type": "api-token", "is_masked": true, "masked_value": "***"}},
+	}
+	inValBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-edr-http", "tool_version": "1.0.0", "require_authoritative": true,
+		"bindings": validBindings,
+	})
+	rrInVal := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/inputs/validate", tokOp, "application/json", inValBody, map[string]string{"X-CSRF-Token": csrfOp})
+	if rrInVal.Code != http.StatusOK || !strings.Contains(rrInVal.Body.String(), `"valid"`) {
+		t.Fatalf("POST /studio/tools/inputs/validate expected 200 valid, got %d: %s", rrInVal.Code, rrInVal.Body.String())
+	}
+	inPrepBody, _ := json.Marshal(map[string]any{
+		"tool_id":       "tool-edr-http",
+		"tool_version":  "1.0.0",
+		"base_bindings": []map[string]any{{"parameter_name": "hostname", "source_type": "literal", "value": "srv-01"}},
+		"corrections":   []map[string]any{{"parameter_name": "api_secret", "source_type": "secret_reference", "tenant_id": "tenant-a", "environment_id": "env-prod", "secret_ref": map[string]any{"ref_id": "sec-edr-api", "owner": "Settings", "tenant_id": "tenant-a", "environment_id": "env-prod", "secret_type": "api-token", "is_masked": true, "masked_value": "***"}}},
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/inputs/prepare", tokOp, "application/json", inPrepBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("POST /studio/tools/inputs/prepare expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 6. Dependencies validate, bind (runtime + secret ref), refresh (CAP-STD-015) + Eligibility (CAP-STD-007).
+	depValBody, _ := json.Marshal(map[string]any{
+		"ref_id": "rt-det-worker", "kind": "runtime", "target_asset_kind": "tool",
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/dependencies/validate", tokOp, "application/json", depValBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("dependencies/validate expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	depBindBody, _ := json.Marshal(map[string]any{
+		"asset_id": "tool-edr-http", "asset_kind": "tool", "asset_version": "1.0.0",
+		"ref_id": "rt-det-worker", "kind": "runtime", "purpose": "runtime host binding",
+	})
+	rrBind := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/dependencies/bind", tokOp, "application/json", depBindBody, map[string]string{"X-CSRF-Token": csrfOp})
+	if rrBind.Code != http.StatusCreated {
+		t.Fatalf("dependencies/bind expected 201, got %d: %s", rrBind.Code, rrBind.Body.String())
+	}
+	secBindBody, _ := json.Marshal(map[string]any{
+		"asset_id": "tool-edr-http", "asset_kind": "tool", "asset_version": "1.0.0",
+		"ref_id": "sec-edr-api", "kind": "secret-reference", "purpose": "opaque EDR token ref",
+		"expected_secret_type": "api-token", "required_scope": "edr:read",
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/dependencies/bind", tokOp, "application/json", secBindBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusCreated {
+		t.Fatalf("dependencies/bind secret-ref expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var bindResp StudioDependencyBinding
+	_ = json.Unmarshal(rrBind.Body.Bytes(), &bindResp)
+	depRefBody, _ := json.Marshal(map[string]any{"binding_id": bindResp.BindingID})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/dependencies/refresh", tokOp, "application/json", depRefBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("dependencies/refresh expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	eligBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-edr-http", "tool_version": "1.0.0", "require_available_reference": true,
+		"bindings": validBindings,
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/eligibility", tokOp, "application/json", eligBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("POST /studio/tools/eligibility expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 7. Output Contract register + GET /studio/tools & /studio/tools/{id} HTML+JSON.
+	outRegBody, _ := json.Marshal(map[string]any{
+		"contract": map[string]any{
+			"tool_id": "tool-edr-http", "tool_version": "1.0.0",
+			"description": "EDR lookup output",
+			"fields":      []map[string]any{{"name": "host_status", "functional_type": "string", "required": true}},
+		},
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/outputs/register", tokOp, "application/json", outRegBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusCreated {
+		t.Fatalf("outputs/register expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rrToolsHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools", tokOp, "", nil, nil)
+	if rrToolsHTML.Code != http.StatusOK || !strings.Contains(rrToolsHTML.Body.String(), "tool-edr-http") {
+		t.Fatalf("GET /studio/tools HTML failed: %d", rrToolsHTML.Code)
+	}
+	rrToolDetailHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools/tool-edr-http?version=1.0.0", tokOp, "", nil, nil)
+	if rrToolDetailHTML.Code != http.StatusOK || !strings.Contains(rrToolDetailHTML.Body.String(), "AutoPromoted=false") || !strings.Contains(rrToolDetailHTML.Body.String(), "[restricted: ***]") {
+		t.Fatalf("GET /studio/tools/tool-edr-http HTML failed: %d %s", rrToolDetailHTML.Code, rrToolDetailHTML.Body.String())
+	}
+	rrToolDetailJSON := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools/tool-edr-http", tokOp, "", nil, map[string]string{"Accept": "application/json"})
+	if rrToolDetailJSON.Code != http.StatusOK || !strings.Contains(rrToolDetailJSON.Body.String(), `"is_executable":false`) {
+		t.Fatalf("GET /studio/tools/tool-edr-http JSON failed: %d", rrToolDetailJSON.Code)
+	}
+
+	// 8. Tool Calls prepare -> submit -> Control Room reconcile (forged 403 vs attested 200) -> handoff -> cancel -> HTML/JSON!
+	prepCallBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-edr-http", "tool_version": "1.0.0",
+		"caller_product": "Investigate", "caller_object_ref": "case-42",
+		"reason": "triage host alert", "targets": []string{"srv-01.corp.local"},
+		"bindings":       validBindings,
+		"runtime_source": "rt-det-worker", "runtime_provider_refs": []string{"rt-det-worker"},
+		"return_origin": "/investigate/cases/case-42", "require_available_reference": true,
+	})
+	rrPrepCall := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/prepare", tokOp, "application/json", prepCallBody, map[string]string{"X-CSRF-Token": csrfOp})
+	if rrPrepCall.Code != http.StatusCreated {
+		t.Fatalf("tool-calls/prepare expected 201, got %d: %s", rrPrepCall.Code, rrPrepCall.Body.String())
+	}
+	var prepResp struct {
+		ToolCall ToolCallRecord `json:"tool_call"`
+	}
+	_ = json.Unmarshal(rrPrepCall.Body.Bytes(), &prepResp)
+	callID := prepResp.ToolCall.CallID
+
+	subBody, _ := json.Marshal(map[string]any{"call_id": callID})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/submit", tokOp, "application/json", subBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("tool-calls/submit expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// STD-07: Forged reconcile without server reconciler header -> 403!
+	recBody, _ := json.Marshal(map[string]any{
+		"call_id": callID, "tool_id": "tool-edr-http", "tool_version": "1.0.0",
+		"run_id": "run-http-1", "event_id": "ev-rec-1", "runtime_source": "rt-det-worker",
+		"target_state": "running", "progress_percent": 50, "message": "scanning",
+		"warnings": []string{"partial-telemetry"}, "event_time": env.now.Format(time.RFC3339),
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/control-room/reconcile", tokOp, "application/json", recBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusForbidden {
+		t.Fatalf("forged reconcile expected 403, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/control-room/reconcile", tokOp, "application/json", recBody, map[string]string{
+		"X-CSRF-Token": csrfOp, "X-Test-Server-Reconciler": "runtime-owner-1",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("attested reconcile expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// GET /studio/tool-calls, /studio/tool-calls/{id}, /studio/control-room HTML & JSON.
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/tool-calls", tokOp, "", nil, nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), callID) {
+		t.Fatalf("GET /studio/tool-calls HTML failed: %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/tool-calls/"+callID, tokOp, "", nil, nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "AutoPromoted=false") {
+		t.Fatalf("GET /studio/tool-calls/{id} HTML failed: %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/control-room", tokOp, "", nil, nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "run-http-1") {
+		t.Fatalf("GET /studio/control-room HTML failed: %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/control-room", tokOp, "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"auto_promoted":false`) {
+		t.Fatalf("GET /studio/control-room JSON failed: %d", rr.Code)
+	}
+	// Handoff + Cancel.
+	hBody, _ := json.Marshal(map[string]any{"call_id": callID, "destination_product": "Investigate"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/handoff", tokOp, "application/json", hBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("tool-calls/handoff expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	cBody, _ := json.Marshal(map[string]any{"call_id": callID, "reason": "analyst-stop"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/cancel", tokOp, "application/json", cBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusOK {
+		t.Fatalf("tool-calls/cancel expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 9. Adversarial negative checks: unauth 401, zero-priv 403 HTML/JSON, bad query 400, bad method 405, CSRF/Origin 403, offline 409, 415 media type.
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/library", "", "", nil, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET expected 401, got %d", rr.Code)
+	}
+	for _, route := range []string{"/studio/library", "/studio/tools", "/studio/tool-calls", "/studio/control-room"} {
+		if rr := doStudioReq(t, env.handler, http.MethodGet, route, tokZero, "", nil, nil); rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `data-ui-state="permission-denied"`) {
+			t.Fatalf("zero-priv HTML %s expected 403, got %d", route, rr.Code)
+		}
+		if rr := doStudioReq(t, env.handler, http.MethodGet, route, tokZero, "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusForbidden {
+			t.Fatalf("zero-priv JSON %s expected 403, got %d", route, rr.Code)
+		}
+	}
+	for _, bad := range []string{
+		"/studio/library?tenant=tenant-b",
+		"/studio/library?ui_state=bogus",
+		"/studio/library?kind=not-a-kind",
+		"/studio/tools?q=bad",
+		"/studio/tools/bad..id",
+		"/studio/tool-calls/bad..id",
+	} {
+		if rr := doStudioReq(t, env.handler, http.MethodGet, bad, tokOp, "", nil, nil); rr.Code != http.StatusBadRequest {
+			t.Fatalf("bad GET %q expected 400, got %d", bad, rr.Code)
+		}
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodDelete, "/studio/tools", tokOp, "", nil, nil); rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("DELETE expected 405, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools/create", tokOp, "", nil, nil); rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET on POST route expected 405, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/unknown", tokOp, "", nil, nil); rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown route expected 404, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tokOp, "application/json", valToolBody, map[string]string{"Origin": "https://evil.example", "X-CSRF-Token": csrfOp}); rr.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin expected 403, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tokOp, "application/json", valToolBody, map[string]string{"Sec-Fetch-Site": "cross-site", "X-CSRF-Token": csrfOp}); rr.Code != http.StatusForbidden {
+		t.Fatalf("cross-site expected 403, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tokOp, "application/json", valToolBody, nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF expected 403, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tokOp, "text/plain", valToolBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain expected 415, got %d", rr.Code)
+	}
+	// Offline read-only mode disables HTML forms and rejects mutations with 409 Conflict.
+	env.sessions.SetOffline("studio-op-1", "tenant-a", true)
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools", tokOp, "", nil, nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `data-ui-state="offline"`) {
+		t.Fatalf("offline GET expected 200+offline, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/update", tokOp, "application/json", updateToolBody, map[string]string{"X-CSRF-Token": csrfOp}); rr.Code != http.StatusConflict {
+		t.Fatalf("offline mutation expected 409, got %d", rr.Code)
+	}
+}
+
+func TestStudioHTTPOutputsEdgeCasesAndCoverage(t *testing.T) {
+	env := newTestStudioHTTPStack(t)
+
+	op := NewAuthContext("studio-op-1", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioSkillRead, PermStudioSkillManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage,
+		PermStudioDeploymentManage, PermStudioControlRoomRead).
+		WithEnvironment("env-prod", "env-prod")
+	const tok = "tok-studio-cov-op-1"
+	_ = env.sessions.RegisterSession(tok, op, env.now.Add(2*time.Hour))
+	csrf := fetchStudioCSRF(t, env.handler, tok)
+
+	// In-memory VerifiedStudioSessionResolver full round-trip + invalid auth checks.
+	mem := NewVerifiedStudioSessionResolver()
+	mem.WithClock(func() time.Time { return *env.now })
+	if err := mem.RegisterSession("tok-mem-studio-1", op, env.now.Add(time.Hour)); err != nil {
+		t.Fatalf("in-mem register: %v", err)
+	}
+	reqM := httptest.NewRequest(http.MethodGet, "/studio/library", http.NoBody)
+	reqM.Header.Set("Authorization", "Bearer tok-mem-studio-1")
+	if _, got, err := mem.ResolveStudioSession(reqM); err != nil || got.PrincipalID != "studio-op-1" {
+		t.Fatalf("in-mem resolve: %v", err)
+	}
+	_ = mem.RevokeSession("tok-mem-studio-1")
+	if _, _, err := mem.ResolveStudioSession(reqM); err == nil {
+		t.Fatal("in-mem revoked must fail")
+	}
+	if _, _, err := mem.ResolveStudioSession(nil); err == nil {
+		t.Fatal("nil request must fail")
+	}
+	badAuth := op
+	badAuth.TenantID = "*"
+	if err := mem.RegisterSession("tok-mem-bad", badAuth, env.now.Add(time.Hour)); err == nil {
+		t.Fatal("wildcard tenant must fail")
+	}
+	badEnv := op
+	badEnv.EnvironmentID = "*"
+	if err := mem.RegisterSession("tok-mem-badenv", badEnv, env.now.Add(time.Hour)); err == nil {
+		t.Fatal("wildcard env must fail")
+	}
+
+	// Empty state GETs across Library, Tools, Tool Calls, Control Room (HTML & JSON).
+	for _, route := range []string{"/studio/library", "/studio/tools", "/studio/tool-calls", "/studio/control-room"} {
+		rrJSON := doStudioReq(t, env.handler, http.MethodGet, route, tok, "", nil, map[string]string{"Accept": "application/json"})
+		if rrJSON.Code != http.StatusOK || !strings.Contains(rrJSON.Body.String(), `"empty"`) {
+			t.Fatalf("empty JSON %s expected 200+empty, got %d: %s", route, rrJSON.Code, rrJSON.Body.String())
+		}
+		rrHTML := doStudioReq(t, env.handler, http.MethodGet, route+"?return=/settings/context", tok, "", nil, nil)
+		if rrHTML.Code != http.StatusOK || !strings.Contains(rrHTML.Body.String(), `data-ui-state="empty"`) {
+			t.Fatalf("empty HTML %s expected 200+empty, got %d", route, rrHTML.Code)
+		}
+	}
+
+	// Create tool + immutable v1.0.0 + bind deps + output contract + prepare/submit/reconcile completed ToolCall.
+	createBody, _ := json.Marshal(map[string]any{
+		"id": "tool-out-http", "name": "out-checker", "display_name": "Output Checker",
+		"purpose": "Deterministic output check", "owner": map[string]any{"owner_id": "team-sec", "owner_name": "SecOps"},
+		"execution_nature": "deterministic", "supported_operations": []string{"check"},
+		"provider_refs": []map[string]any{{"provider_id": "rt-det-worker", "provider_type": "runtime-host"}},
+		"dependencies":  []map[string]any{{"kind": "runtime", "ref_id": "rt-det-worker"}},
+		"action_class":  0, "risk_classification": "low",
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/create", tok, "application/json", createBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusCreated {
+		t.Fatalf("create tool expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	baseTool, _ := env.unified.ToolStore().Get(context.Background(), "tenant-a", "tool-out-http")
+	v1 := baseTool.Clone()
+	v1.Version = VersionInfo{VersionID: "v-1.0.0", SemVer: "1.0.0", CreatedAt: *env.now, IsImmutable: true}
+	v1.FunctionalState = ToolStateAvailableReference
+	v1.InputContract = &ToolInputContract{ToolID: "tool-out-http", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod"}
+	if err := env.unified.ToolStore().RegisterVersion(context.Background(), v1); err != nil {
+		t.Fatal(err)
+	}
+	rtBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-out-http", "tool_version": "1.0.0",
+		"status": map[string]any{"is_available": true, "health_status": "available", "runtime_id": "rt-det-worker", "evidence_ref": "ev-rt-http-01", "checked_at": env.now.Format(time.RFC3339)},
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/runtime-availability", tok, "application/json", rtBody, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Health-Reporter": "health-ctrl",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("runtime-availability expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	bindBody, _ := json.Marshal(map[string]any{
+		"asset_id": "tool-out-http", "asset_kind": "tool", "asset_version": "1.0.0",
+		"ref_id": "rt-det-worker", "kind": "runtime", "purpose": "runtime",
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/dependencies/bind", tok, "application/json", bindBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusCreated {
+		t.Fatalf("bind expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	outContractBody, _ := json.Marshal(map[string]any{
+		"contract": map[string]any{
+			"tool_id": "tool-out-http", "tool_version": "1.0.0", "description": "output check",
+			"fields":        []map[string]any{{"name": "status", "functional_type": "string", "required": true}},
+			"error_catalog": []map[string]any{{"code": "ERR_TIMEOUT", "category": "timeout", "description": "Timed out", "retryable": true, "default_state": "timeout"}},
+		},
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/outputs/register", tok, "application/json", outContractBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusCreated {
+		t.Fatalf("outputs/register expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Prepare -> Submit -> Reconcile completed with output digest -> Evaluate -> ExplainError -> ConsumerLink!
+	prepBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-out-http", "tool_version": "1.0.0",
+		"caller_product": "Investigate", "caller_object_ref": "case-99",
+		"reason": "check output", "runtime_source": "rt-det-worker",
+		"runtime_provider_refs": []string{"rt-det-worker"},
+		"return_origin":         "/investigate/cases/case-99", "require_available_reference": true,
+	})
+	rrPrep := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/prepare", tok, "application/json", prepBody, map[string]string{"X-CSRF-Token": csrf})
+	if rrPrep.Code != http.StatusCreated {
+		t.Fatalf("prepare expected 201, got %d: %s", rrPrep.Code, rrPrep.Body.String())
+	}
+	var prepResp struct {
+		ToolCall ToolCallRecord `json:"tool_call"`
+	}
+	_ = json.Unmarshal(rrPrep.Body.Bytes(), &prepResp)
+	callID := prepResp.ToolCall.CallID
+
+	subBody, _ := json.Marshal(map[string]any{"call_id": callID})
+	_ = doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/submit", tok, "application/json", subBody, map[string]string{"X-CSRF-Token": csrf})
+	recRunning, _ := json.Marshal(map[string]any{
+		"call_id": callID, "tool_id": "tool-out-http", "tool_version": "1.0.0",
+		"run_id": "run-out-1", "event_id": "ev-out-0", "runtime_source": "rt-det-worker",
+		"target_state": "running", "progress_percent": 50, "message": "running",
+		"freshness_ttl_seconds": 60, "event_time": env.now.Format(time.RFC3339),
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/control-room/reconcile", tok, "application/json", recRunning, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Reconciler": "runtime-owner-1",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("reconcile running expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	outStructured := map[string]any{"status": "clean"}
+	outSummary := "Host clean"
+	outDigest, dErr := computeCanonicalOutputDigest(ToolExecStateComplete, outStructured, outSummary, nil, nil, nil)
+	if dErr != nil {
+		t.Fatal(dErr)
+	}
+	recComplete, _ := json.Marshal(map[string]any{
+		"call_id": callID, "tool_id": "tool-out-http", "tool_version": "1.0.0",
+		"run_id": "run-out-1", "event_id": "ev-out-1", "runtime_source": "rt-det-worker",
+		"target_state": "completed", "progress_percent": 100, "message": "done",
+		"warnings": []string{"minor-warn"}, "output_digest": outDigest,
+		"freshness_ttl_seconds": 60, "event_time": env.now.Format(time.RFC3339),
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/control-room/reconcile", tok, "application/json", recComplete, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Reconciler": "runtime-owner-1",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("reconcile completed expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Evaluate technical outcome + ExplainToolError + PrepareConsumerOutputLink (server-sealed).
+	rawPayload := map[string]any{
+		"state":           "complete",
+		"structured_data": outStructured,
+		"human_summary":   outSummary,
+		"provenance": map[string]any{
+			"call_id": callID, "run_id": "run-out-1", "tool_id": "tool-out-http",
+			"tool_version": "1.0.0", "tenant_id": "tenant-a", "environment_id": "env-prod",
+			"caller_principal_id": "studio-op-1", "runtime_source": "rt-det-worker",
+			"correlation_id": prepResp.ToolCall.CorrelationID, "freshness_status": "fresh",
+			"started_at": env.now.Format(time.RFC3339), "completed_at": env.now.Format(time.RFC3339),
+		},
+	}
+	evalBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-out-http",
+		"raw":     rawPayload,
+	})
+	rrEval := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/outputs/evaluate", tok, "application/json", evalBody, map[string]string{"X-CSRF-Token": csrf})
+	if rrEval.Code != http.StatusOK || !strings.Contains(rrEval.Body.String(), `"auto_promoted":false`) {
+		t.Fatalf("outputs/evaluate expected 200, got %d: %s", rrEval.Code, rrEval.Body.String())
+	}
+	var evalResp struct {
+		Outcome *ToolExecutionOutcome `json:"outcome"`
+	}
+	_ = json.Unmarshal(rrEval.Body.Bytes(), &evalResp)
+	linkBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-out-http", "target_product": "Investigate", "target_object_ref": "case-99", "raw": rawPayload,
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/outputs/consumer-link", tok, "application/json", linkBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusForbidden {
+		t.Fatalf("outputs/consumer-link without PermInvestigateArtifactRead expected 403, got %d", rr.Code)
+	}
+	env.sessions.GrantPermission("studio-op-1", "tenant-a", PermInvestigateArtifactRead)
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/outputs/consumer-link", tok, "application/json", linkBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusOK {
+		t.Fatalf("outputs/consumer-link expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	errOutcome := *evalResp.Outcome
+	errOutcome.State = ToolExecStateTimeout
+	errOutcome.Error = &ExecutionError{Code: "ERR_TIMEOUT", Category: "timeout", Message: "timed out", Retryable: true}
+	explBody, _ := json.Marshal(map[string]any{"outcome": &errOutcome})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/outputs/explain-error", tok, "application/json", explBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusOK {
+		t.Fatalf("outputs/explain-error expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Advance clock past freshness_ttl_seconds=60 on an active running call -> Control Room auto-detects partial-stale!
+	rrPrep2 := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/prepare", tok, "application/json", prepBody, map[string]string{"X-CSRF-Token": csrf})
+	var prepResp2 struct {
+		ToolCall ToolCallRecord `json:"tool_call"`
+	}
+	_ = json.Unmarshal(rrPrep2.Body.Bytes(), &prepResp2)
+	callID2 := prepResp2.ToolCall.CallID
+	subBody2, _ := json.Marshal(map[string]any{"call_id": callID2})
+	_ = doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/submit", tok, "application/json", subBody2, map[string]string{"X-CSRF-Token": csrf})
+	recRun2, _ := json.Marshal(map[string]any{
+		"call_id": callID2, "tool_id": "tool-out-http", "tool_version": "1.0.0",
+		"run_id": "run-out-2", "event_id": "ev-out-2", "runtime_source": "rt-det-worker",
+		"target_state": "running", "progress_percent": 25, "message": "in-flight",
+		"warnings": []string{"partial-feed"}, "freshness_ttl_seconds": 60,
+		"event_time": env.now.Format(time.RFC3339),
+	})
+	_ = doStudioReq(t, env.handler, http.MethodPost, "/studio/control-room/reconcile", tok, "application/json", recRun2, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Reconciler": "runtime-owner-1",
+	})
+	*env.now = env.now.Add(5 * time.Minute)
+	rrCRStale := doStudioReq(t, env.handler, http.MethodGet, "/studio/control-room", tok, "", nil, map[string]string{"Accept": "application/json"})
+	if rrCRStale.Code != http.StatusOK || !strings.Contains(rrCRStale.Body.String(), `"partial-stale"`) {
+		t.Fatalf("Control Room stale+warning expected partial-stale, got %d: %s", rrCRStale.Code, rrCRStale.Body.String())
+	}
+	rrCallDetailJSON := doStudioReq(t, env.handler, http.MethodGet, "/studio/tool-calls/"+callID2, tok, "", nil, map[string]string{"Accept": "application/json"})
+	if rrCallDetailJSON.Code != http.StatusOK || !strings.Contains(rrCallDetailJSON.Body.String(), `"stale"`) {
+		t.Fatalf("ToolCall detail JSON expected stale, got %d: %s", rrCallDetailJSON.Code, rrCallDetailJSON.Body.String())
+	}
+	rrLibFilter := doStudioReq(t, env.handler, http.MethodGet, "/studio/library?kind=tool&q=out", tok, "", nil, map[string]string{"Accept": "application/json"})
+	if rrLibFilter.Code != http.StatusOK || !strings.Contains(rrLibFilter.Body.String(), "tool-out-http") {
+		t.Fatalf("Library kind+q filter JSON failed: %d", rrLibFilter.Code)
+	}
+	rrLibDetailJSON := doStudioReq(t, env.handler, http.MethodGet, "/studio/library/tool-out-http", tok, "", nil, map[string]string{"Accept": "application/json"})
+	if rrLibDetailJSON.Code != http.StatusOK {
+		t.Fatalf("Library detail JSON expected 200, got %d", rrLibDetailJSON.Code)
+	}
+	rrToolsJSON := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools", tok, "", nil, map[string]string{"Accept": "application/json"})
+	if rrToolsJSON.Code != http.StatusOK || !strings.Contains(rrToolsJSON.Body.String(), "tool-out-http") {
+		t.Fatalf("GET /studio/tools JSON failed: %d", rrToolsJSON.Code)
+	}
+	rrCallsJSON := doStudioReq(t, env.handler, http.MethodGet, "/studio/tool-calls", tok, "", nil, map[string]string{"Accept": "application/json"})
+	if rrCallsJSON.Code != http.StatusOK || !strings.Contains(rrCallsJSON.Body.String(), callID) {
+		t.Fatalf("GET /studio/tool-calls JSON failed: %d", rrCallsJSON.Code)
+	}
+
+	// Edge cases: bad event_time -> 400; CSRF mismatch -> 403; duplicate Origin/Sec-Fetch-Site -> 403; trailing JSON -> 400; bad form int -> 400; helper checks.
+	badTSRec, _ := json.Marshal(map[string]any{
+		"call_id": callID, "event_id": "e2", "runtime_source": "rt-det-worker", "target_state": "running", "event_time": "bad-time",
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/control-room/reconcile", tok, "application/json", badTSRec, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Reconciler": "runtime-owner-1",
+	}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad event_time expected 400, got %d", rr.Code)
+	}
+	misCSRF, _ := json.Marshal(map[string]any{"_csrf": csrf, "tool_id": "tool-out-http"})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tok, "application/json", misCSRF, map[string]string{
+		"X-CSRF-Token": strings.Repeat("b", 64),
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("CSRF mismatch expected 403, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tok, "application/json", []byte(`{"tool_id":"x"}{"extra":1}`), map[string]string{
+		"X-CSRF-Token": csrf,
+	}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON expected 400, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/library/metadata", tok, "application/x-www-form-urlencoded",
+		[]byte("_csrf="+csrf+"&asset_id=a&expected_revision=notint&reason=r"), nil); rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad form expected_revision expected 400, got %d", rr.Code)
+	}
+	// Map error helper branches + safeStudioReturnPath.
+	for _, errIn := range []error{ErrExecutionBlocked, ErrConcurrencyConflict, ErrAssetNotFound, ErrAssetAlreadyExists, ErrImmutableAssetMutation, ErrRestrictedInput, ErrInvalidInput} {
+		if mapStudioErrToEnvelope(errIn) == nil {
+			t.Fatalf("expected non-nil envelope for %v", errIn)
+		}
+	}
+	if safeStudioReturnPath("//evil.example") != "" || safeStudioReturnPath("/studio/builder") != "" || safeStudioReturnPath("/settings/secrets") != "/settings/secrets" {
+		t.Fatal("safeStudioReturnPath failed mounted/unmounted checks")
+	}
+
+	// Nil RuntimeHealthReporterResolver & RuntimeReconcilerResolver fail closed 403.
+	hNoRes, err := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions:       env.sessions,
+		LibraryFacade:  NewLibraryCatalogFacade(env.catalogSvc, nil),
+		CatalogSvc:     env.catalogSvc,
+		ToolStore:      env.unified.ToolStore(),
+		ToolSvc:        env.toolSvc,
+		ToolInputSvc:   NewDefaultToolInputService(env.unified.ToolStore()),
+		ToolOutputSvc:  NewDefaultToolOutputService(NewInMemoryToolOutputContractStore(), env.unified.ToolStore()),
+		EligibilitySvc: NewEligibilityService(env.unified.ToolStore(), nil),
+		DependencySvc:  NewDependencyBoundaryService(nil, env.depSvc, env.secretSvc),
+		ToolCallSvc:    NewToolCallService(NewInMemoryToolCallStore(), env.unified.ToolStore(), nil, nil),
+		CSRFSecret:     env.csrfSecret,
+	})
+	if err != nil {
+		t.Fatalf("hNoRes: %v", err)
+	}
+	if rr := doStudioReq(t, hNoRes, http.MethodPost, "/studio/tools/runtime-availability", tok, "application/json", rtBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusForbidden {
+		t.Fatalf("nil RuntimeHealthReporterResolver expected 403, got %d", rr.Code)
+	}
+	if rr := doStudioReq(t, hNoRes, http.MethodPost, "/studio/control-room/reconcile", tok, "application/json", recComplete, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusForbidden {
+		t.Fatalf("nil RuntimeReconcilerResolver expected 403, got %d", rr.Code)
+	}
+
+	// Render draft detail HTML form + exercise service error branches across GET & POST routes.
+	_, _ = env.unified.CatalogStore().Create(context.Background(), &Asset{
+		ID: "skill-draft-form", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Type: AssetKindSkill, Name: "draft-form", DisplayName: "Draft Form",
+		LifecycleState: LifecycleStateDraft, FunctionalState: FunctionalStateReady,
+		Version: VersionInfo{VersionID: "v1", SemVer: "1.0.0"},
+		Owner:   Owner{IsUnknown: true}, CreatedAt: *env.now, UpdatedAt: *env.now,
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/library/skill/skill-draft-form", tok, "", nil, nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "/studio/library/metadata") {
+		t.Fatalf("draft library detail HTML expected metadata form, got %d", rr.Code)
+	}
+	// GET 400/403/404 detail edge paths (including zero-priv HTML 403 on detail routes).
+	zeroOp := NewAuthContext("zero-cov", "tenant-a", []string{"tenant-a"}).WithEnvironment("env-prod", "env-prod")
+	_ = env.sessions.RegisterSession("tok-zero-cov-1", zeroOp, env.now.Add(time.Hour))
+	for _, p := range []string{"/studio/library/skill-draft-form", "/studio/tools/tool-out-http", "/studio/tool-calls/" + callID2} {
+		if rr := doStudioReq(t, env.handler, http.MethodGet, p, "tok-zero-cov-1", "", nil, nil); rr.Code != http.StatusForbidden {
+			t.Fatalf("zero-priv detail %s expected 403, got %d", p, rr.Code)
+		}
+	}
+	for _, p := range []string{"/studio/library/a/b/c", "/studio/library/badkind/id1", "/studio/library/bad..id"} {
+		if rr := doStudioReq(t, env.handler, http.MethodGet, p, tok, "", nil, nil); rr.Code != http.StatusBadRequest {
+			t.Fatalf("bad library path %s expected 400, got %d", p, rr.Code)
+		}
+	}
+	for _, p := range []string{"/studio/tools/missing-tool", "/studio/tool-calls/missing-call"} {
+		if rr := doStudioReq(t, env.handler, http.MethodGet, p, tok, "", nil, nil); rr.Code != http.StatusNotFound {
+			t.Fatalf("missing detail %s expected 404, got %d", p, rr.Code)
+		}
+	}
+	// POST service error branches (unknown/missing targets return deterministic 4xx envelopes).
+	errPosts := []struct {
+		path string
+		body map[string]any
+		hdrs map[string]string
+	}{
+		{"/studio/library/validate-metadata", map[string]any{"asset_id": "missing-id"}, nil},
+		{"/studio/library/metadata", map[string]any{"asset_id": "missing-id", "expected_revision": 1, "reason": "r"}, nil},
+		{"/studio/library/assign-owner", map[string]any{"asset_id": "missing-id", "expected_revision": 1, "reason": "r"}, nil},
+		{"/studio/library/supersede", map[string]any{"older_asset_id": "missing-1", "newer_asset_id": "missing-2", "reason": "r"}, nil},
+		{"/studio/library/clone-prep", map[string]any{"source_asset_id": "missing-1"}, nil},
+		{"/studio/tools/create", map[string]any{"name": ""}, nil},
+		{"/studio/tools/update", map[string]any{"tool_id": "missing-tool"}, nil},
+		{"/studio/tools/validate", map[string]any{"tool_id": "missing-tool"}, nil},
+		{"/studio/tools/runtime-availability", map[string]any{"tool_id": "missing-tool", "tool_version": "1.0.0"}, map[string]string{"X-Test-Server-Health-Reporter": "health-ctrl"}},
+		{"/studio/tools/inputs/validate", map[string]any{"tool_id": "missing-tool", "tool_version": "1.0.0"}, nil},
+		{"/studio/tools/inputs/prepare", map[string]any{"tool_id": "missing-tool", "tool_version": "1.0.0"}, nil},
+		{"/studio/tools/outputs/register", map[string]any{"contract": map[string]any{"tool_id": ""}}, nil},
+		{"/studio/tools/outputs/evaluate", map[string]any{"tool_id": "missing-tool"}, nil},
+		{"/studio/tools/outputs/explain-error", map[string]any{}, nil},
+		{"/studio/tools/outputs/consumer-link", map[string]any{"tool_id": "missing-tool"}, nil},
+		{"/studio/tools/eligibility", map[string]any{"tool_id": "missing-tool", "tool_version": "1.0.0"}, nil},
+		{"/studio/tools/dependencies/validate", map[string]any{"ref_id": "missing-ref", "kind": "bogus", "target_asset_kind": "tool"}, nil},
+		{"/studio/tools/dependencies/bind", map[string]any{"asset_id": "missing-tool", "asset_kind": "tool", "asset_version": "1.0.0", "ref_id": "missing-ref", "kind": "runtime", "purpose": "p"}, nil},
+		{"/studio/tools/dependencies/refresh", map[string]any{"binding_id": "missing-bind"}, nil},
+		{"/studio/tool-calls/prepare", map[string]any{"tool_id": "missing-tool", "tool_version": "1.0.0"}, nil},
+		{"/studio/tool-calls/submit", map[string]any{"call_id": "missing-call"}, nil},
+		{"/studio/tool-calls/cancel", map[string]any{"call_id": "missing-call", "reason": "r"}, nil},
+		{"/studio/tool-calls/handoff", map[string]any{"call_id": "missing-call", "destination_product": "Investigate"}, nil},
+		{"/studio/control-room/reconcile", map[string]any{"call_id": "missing-call", "event_id": "e1", "runtime_source": "rt-det-worker", "target_state": "running", "event_time": env.now.Format(time.RFC3339)}, map[string]string{"X-Test-Server-Reconciler": "runtime-owner-1"}},
+	}
+	for _, ep := range errPosts {
+		raw, _ := json.Marshal(ep.body)
+		hdrs := map[string]string{"X-CSRF-Token": csrf}
+		for k, v := range ep.hdrs {
+			hdrs[k] = v
+		}
+		if rr := doStudioReq(t, env.handler, http.MethodPost, ep.path, tok, "application/json", raw, hdrs); rr.Code < 400 || rr.Code >= 500 {
+			t.Fatalf("error POST %s expected 4xx, got %d: %s", ep.path, rr.Code, rr.Body.String())
+		}
+	}
+}

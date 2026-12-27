@@ -1,0 +1,1402 @@
+package studiocatalog
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// RuntimeReconcilerRequestResolver extracts a server-verified runtime reconciler identity
+// from an authenticated HTTP request (STD-07). Client-supplied body/header fields NEVER self-declare authority.
+type RuntimeReconcilerRequestResolver func(r *http.Request, auth AuthContext) (AuthenticatedRuntimeReconciler, bool)
+
+// RuntimeHealthReporterRequestResolver extracts a server-verified runtime health reporter identity
+// from an authenticated HTTP request (STD-09). Client-supplied body/header fields NEVER self-declare authority.
+type RuntimeHealthReporterRequestResolver func(r *http.Request, auth AuthContext) (AuthenticatedRuntimeHealthReporter, bool)
+
+// StudioHTTPConfig wires the fail-closed server-authorized CMDR Studio HTTP/HTML host:
+//   - GET /studio/library[/{asset_id}|/{kind}/{asset_id}], POST /studio/library/{validate-metadata,metadata,assign-owner,supersede,clone-prep}
+//   - GET /studio/tools[/{tool_id}], POST /studio/tools/{create,update,validate,runtime-availability}
+//   - POST /studio/tools/inputs/{validate,prepare}
+//   - POST /studio/tools/outputs/{register,evaluate,explain-error,consumer-link}
+//   - POST /studio/tools/eligibility
+//   - POST /studio/tools/dependencies/{validate,bind,refresh}
+//   - GET /studio/tool-calls[/{call_id}], POST /studio/tool-calls/{prepare,submit,cancel,handoff}
+//   - GET /studio/control-room, POST /studio/control-room/reconcile
+//
+// Permanent REQ-PROD-006 guard: ANY path suffix or JSON/form action/verb equal to
+// invoke, execute, run, call, or trigger is rejected with HTTP 400 execution-blocked.
+type StudioHTTPConfig struct {
+	Sessions                      StudioSessionResolver
+	LibraryFacade                 *LibraryCatalogFacade
+	CatalogSvc                    *DefaultCatalogService
+	ToolStore                     ToolStore
+	ToolSvc                       *DefaultToolService
+	ToolInputSvc                  *DefaultToolInputService
+	ToolOutputSvc                 *DefaultToolOutputService
+	EligibilitySvc                *EligibilityService
+	DependencySvc                 *DependencyBoundaryService
+	ToolCallSvc                   *ToolCallService
+	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
+	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
+	CSRFSecret                    []byte
+	Now                           func() time.Time
+}
+
+type studioHTTPHandler struct {
+	cfg        StudioHTTPConfig
+	csrfSecret []byte
+	now        func() time.Time
+}
+
+// NewStudioHTTPHandler constructs the fail-closed server-authorized CMDR Studio HTTP/HTML handler.
+func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
+	if cfg.Sessions == nil || cfg.LibraryFacade == nil || cfg.CatalogSvc == nil ||
+		cfg.ToolStore == nil || cfg.ToolSvc == nil || cfg.ToolInputSvc == nil ||
+		cfg.ToolOutputSvc == nil || cfg.EligibilitySvc == nil ||
+		cfg.DependencySvc == nil || cfg.ToolCallSvc == nil {
+		return nil, errors.New("studio HTTP handler requires all canonical CMDR Studio services and sessions")
+	}
+	if len(cfg.CSRFSecret) < 32 {
+		return nil, errors.New("studio HTTP handler requires CSRF secret >= 32 bytes")
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &studioHTTPHandler{
+		cfg:        cfg,
+		csrfSecret: append([]byte(nil), cfg.CSRFSecret...),
+		now:        nowFn,
+	}, nil
+}
+
+func validStudioUIState(v string) bool {
+	switch v {
+	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
+		return true
+	default:
+		return false
+	}
+}
+
+func safeStudioReturnPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
+		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+		return ""
+	}
+	if studioRegistry.IsMountedHTTP(raw) {
+		return raw
+	}
+	for _, mounted := range []string{
+		"/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
+		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
+		"/investigate/event-search", "/investigate/jobs", "/investigate/hunts", "/investigate/saved-queries",
+		"/investigate/cases", "/settings/context", "/settings/secrets", "/settings/dependencies",
+	} {
+		if raw == mounted {
+			return raw
+		}
+	}
+	return ""
+}
+
+func studioWantsJSON(r *http.Request) bool {
+	acc := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html")
+}
+
+func studioPathBlockedExecutionVerb(p string) (string, bool) {
+	if !strings.HasPrefix(p, "/studio/") {
+		return "", false
+	}
+	trimmed := strings.TrimSuffix(p, "/")
+	idx := strings.LastIndex(trimmed, "/")
+	if idx < 0 || idx+1 >= len(trimmed) {
+		return "", false
+	}
+	return isStudioBlockedExecutionVerb(trimmed[idx+1:])
+}
+
+func mapStudioErrToEnvelope(err error) *ErrorEnvelope {
+	if err == nil {
+		return nil
+	}
+	var env *ErrorEnvelope
+	if errors.As(err, &env) && env != nil {
+		return env
+	}
+	corr := GenerateCorrelationID()
+	switch {
+	case errors.Is(err, ErrExecutionBlocked):
+		return NewExecutionBlockedError("execution", corr)
+	case errors.Is(err, ErrConcurrencyConflict):
+		return NewConcurrencyConflictError("studio-object", corr)
+	case errors.Is(err, ErrAssetNotFound):
+		return NewError(ErrorCodeAssetNotFound, "resource not found", corr, http.StatusNotFound, false)
+	case errors.Is(err, ErrAssetAlreadyExists), errors.Is(err, ErrToolAlreadyExists):
+		return NewError(ErrorCodeAssetAlreadyExists, "resource already exists", corr, http.StatusConflict, false)
+	case errors.Is(err, ErrImmutableAssetMutation):
+		return NewError(ErrorCodeImmutableAssetMutation, "immutable resource cannot be mutated", corr, http.StatusBadRequest, false)
+	case errors.Is(err, ErrRestrictedInput), errors.Is(err, ErrCrossScopeBlocked):
+		return NewError(ErrorCodePermissionDenied, "permission denied", corr, http.StatusForbidden, false)
+	default:
+		return NewError(ErrorCodeInvalidInput, "invalid request", corr, http.StatusBadRequest, false)
+	}
+}
+
+func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth AuthContext, verb string) *ErrorEnvelope {
+	var err error
+	switch verb {
+	case "invoke":
+		err = h.cfg.CatalogSvc.Invoke(ctx, auth, nil)
+	case "execute":
+		err = h.cfg.ToolSvc.Execute(ctx, &auth, "", nil)
+	case "run":
+		err = h.cfg.ToolCallSvc.Run(ctx, auth, nil)
+	case "call":
+		err = h.cfg.EligibilitySvc.Call(ctx, auth, nil)
+	case "trigger":
+		err = h.cfg.DependencySvc.Trigger(ctx, auth, nil)
+	default:
+		err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+	}
+	return mapStudioErrToEnvelope(err)
+}
+
+func (h *studioHTTPHandler) rejectExecutionBlocked(w http.ResponseWriter, r *http.Request, ctx context.Context, auth AuthContext, verb string) {
+	env := h.invokeServiceBlockedVerb(ctx, auth, verb)
+	if env == nil {
+		env = NewExecutionBlockedError(verb, GenerateCorrelationID())
+	}
+	env.HTTPStatus = http.StatusBadRequest
+	if studioWantsJSON(r) || r.Method == http.MethodPost {
+		writeStudioErrorEnvelope(w, env)
+		return
+	}
+	writeStudioHTML(w, http.StatusBadRequest, renderStudioExecutionBlockedHTML(auth, verb, env.CorrelationID))
+}
+
+func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.URL == nil {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "bad request", GenerateCorrelationID(), http.StatusBadRequest, false))
+		return
+	}
+	p := r.URL.Path
+
+	// Permanent REQ-PROD-006 pre-dispatch execution block across ALL 5 verbs on ANY /studio/**/{verb} path!
+	if verb, blocked := studioPathBlockedExecutionVerb(p); blocked {
+		ctx, auth, sErr := h.cfg.Sessions.ResolveStudioSession(r)
+		if sErr != nil || ctx == nil || ctx.Err() != nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "unauthorized", GenerateCorrelationID(), http.StatusUnauthorized, false))
+			return
+		}
+		h.rejectExecutionBlocked(w, r, ctx, auth, verb)
+		return
+	}
+
+	switch p {
+	case "/studio/library/validate-metadata",
+		"/studio/library/metadata",
+		"/studio/library/assign-owner",
+		"/studio/library/supersede",
+		"/studio/library/clone-prep",
+		"/studio/tools/create",
+		"/studio/tools/update",
+		"/studio/tools/validate",
+		"/studio/tools/runtime-availability",
+		"/studio/tools/inputs/validate",
+		"/studio/tools/inputs/prepare",
+		"/studio/tools/outputs/register",
+		"/studio/tools/outputs/evaluate",
+		"/studio/tools/outputs/explain-error",
+		"/studio/tools/outputs/consumer-link",
+		"/studio/tools/eligibility",
+		"/studio/tools/dependencies/validate",
+		"/studio/tools/dependencies/bind",
+		"/studio/tools/dependencies/refresh",
+		"/studio/tool-calls/prepare",
+		"/studio/tool-calls/submit",
+		"/studio/tool-calls/cancel",
+		"/studio/tool-calls/handoff",
+		"/studio/control-room/reconcile":
+		h.servePost(w, r, p)
+		return
+	}
+
+	switch {
+	case p == "/studio/library" || strings.HasPrefix(p, "/studio/library/") ||
+		p == "/studio/tools" || strings.HasPrefix(p, "/studio/tools/") ||
+		p == "/studio/tool-calls" || strings.HasPrefix(p, "/studio/tool-calls/") ||
+		p == "/studio/control-room":
+		h.serveGet(w, r, p)
+		return
+	default:
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "not found", GenerateCorrelationID(), http.StatusNotFound, false))
+	}
+}
+
+func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "method not allowed", GenerateCorrelationID(), http.StatusMethodNotAllowed, false))
+		return
+	}
+	if (r.Body != nil && r.Body != http.NoBody) || len(r.TransferEncoding) != 0 || len(r.URL.RawQuery) > 4096 {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "bad request", GenerateCorrelationID(), http.StatusBadRequest, false))
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "bad query", GenerateCorrelationID(), http.StatusBadRequest, false))
+		return
+	}
+	for k, vs := range q {
+		switch k {
+		case "ui_state", "return", "q", "kind", "version":
+			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+			if (k == "q" || k == "kind") && p != "/studio/library" {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+			if k == "version" && !strings.HasPrefix(p, "/studio/tools/") {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+		default:
+			// Reject client-supplied tenant, principal, permission, or unknown scope query params.
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query parameter", GenerateCorrelationID(), http.StatusBadRequest, false))
+			return
+		}
+	}
+	uiState := q.Get("ui_state")
+	if !validStudioUIState(uiState) {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid ui_state", GenerateCorrelationID(), http.StatusBadRequest, false))
+		return
+	}
+
+	ctx, auth, sErr := h.cfg.Sessions.ResolveStudioSession(r)
+	if sErr != nil || ctx == nil || ctx.Err() != nil {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "unauthorized", GenerateCorrelationID(), http.StatusUnauthorized, false))
+		return
+	}
+	offline := IsStudioOffline(ctx)
+	wantsJSON := studioWantsJSON(r)
+	csrfTok := ComputeStudioCSRFTokenForRequest(h.csrfSecret, auth, r)
+	retPath := safeStudioReturnPath(q.Get("return"))
+	corrID := GenerateCorrelationID()
+
+	switch {
+	case p == "/studio/library":
+		queryStr := strings.TrimSpace(q.Get("q"))
+		kindStr := strings.TrimSpace(q.Get("kind"))
+		var kindFilter AssetKind
+		if kindStr != "" {
+			kindFilter = AssetKind(kindStr)
+			if !IsValidAssetKind(kindFilter) {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidAssetKind, "invalid asset kind", corrID, http.StatusBadRequest, false))
+				return
+			}
+		}
+		view, errEnv := h.cfg.LibraryFacade.DiscoverLibraryAssets(ctx, auth, LibraryCatalogQuery{
+			TenantRef:     auth.TenantID,
+			Query:         queryStr,
+			KindFilter:    kindFilter,
+			ReturnOrigin:  retPath,
+			CorrelationID: corrID,
+		})
+		if errEnv != nil {
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, errEnv)
+				return
+			}
+			if errEnv.HTTPStatus == http.StatusForbidden {
+				writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", errEnv.Message, errEnv.CorrelationID))
+				return
+			}
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		eff := uiState
+		if eff == "" {
+			if offline {
+				eff = "offline"
+			} else if len(view.Items) == 0 {
+				eff = "empty"
+			} else if view.State == FunctionalStatePartial || view.PermissionFiltered {
+				eff = "partial"
+			} else if view.State == FunctionalStateStale {
+				eff = "stale"
+			}
+		}
+		if wantsJSON {
+			writeStudioJSON(w, http.StatusOK, map[string]any{
+				"tenant_id": auth.TenantID, "environment_id": auth.EnvironmentID,
+				"library": view, "is_executable": false, "ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioLibraryListHTML(auth, view, queryStr, kindStr, eff, corrID, csrfTok, retPath, offline))
+
+	case strings.HasPrefix(p, "/studio/library/"):
+		tail := strings.TrimPrefix(p, "/studio/library/")
+		segs := strings.Split(tail, "/")
+		var expectedKind AssetKind
+		var assetID string
+		switch len(segs) {
+		case 1:
+			assetID = segs[0]
+		case 2:
+			expectedKind = AssetKind(segs[0])
+			if !IsValidAssetKind(expectedKind) {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidAssetKind, "invalid asset kind", corrID, http.StatusBadRequest, false))
+				return
+			}
+			assetID = segs[1]
+		default:
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid library asset path", corrID, http.StatusBadRequest, false))
+			return
+		}
+		if validateStoreIdentifier(assetID, "asset_id") != nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid asset_id", corrID, http.StatusBadRequest, false))
+			return
+		}
+		resp, err := h.cfg.CatalogSvc.Inspect(ctx, auth, InspectRequest{
+			TenantRef:     auth.TenantID,
+			AssetID:       assetID,
+			CorrelationID: corrID,
+		})
+		if err != nil {
+			env := mapStudioErrToEnvelope(err)
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, env)
+				return
+			}
+			if env.HTTPStatus == http.StatusForbidden {
+				writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", env.Message, env.CorrelationID))
+				return
+			}
+			writeStudioErrorEnvelope(w, env)
+			return
+		}
+		if expectedKind != "" && resp.Asset != nil && resp.Asset.Type != expectedKind {
+			writeStudioErrorEnvelope(w, NewAssetNotFoundError(assetID, auth.TenantID, corrID))
+			return
+		}
+		restricted := resp.Asset != nil && resp.Asset.FunctionalState == FunctionalStatePermissionFiltered
+		var hist *SupersessionHistoryResponse
+		if !restricted {
+			hist, _ = h.cfg.CatalogSvc.GetSupersessionHistory(ctx, auth, SupersessionHistoryRequest{
+				TenantRef: auth.TenantID, AssetID: assetID, CorrelationID: corrID,
+			})
+		}
+		eff := uiState
+		if eff == "" {
+			if offline {
+				eff = "offline"
+			} else if restricted {
+				eff = "partial"
+			}
+		}
+		if wantsJSON {
+			writeStudioJSON(w, http.StatusOK, map[string]any{
+				"asset": resp.Asset, "restricted": restricted, "history": hist,
+				"is_executable": false, "ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioLibraryDetailHTML(auth, resp.Asset, restricted, hist, eff, corrID, csrfTok, retPath, offline))
+
+	case p == "/studio/tools":
+		if !auth.HasPermission(PermStudioLibraryRead) {
+			env := NewPermissionDeniedError(PermStudioLibraryRead, corrID)
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, env)
+				return
+			}
+			writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", env.Message, corrID))
+			return
+		}
+		rawTools, err := h.cfg.ToolStore.List(ctx, auth.TenantID)
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		visible := make([]*ToolDefinition, 0, len(rawTools))
+		hasUnavailable := false
+		for _, tl := range rawTools {
+			if tl == nil || !EnvironmentVisibleToCaller(auth, tl.EnvironmentID) {
+				continue
+			}
+			cp := tl.Clone()
+			if !cp.RuntimeAvailability.IsAvailable {
+				hasUnavailable = true
+			}
+			visible = append(visible, cp)
+		}
+		eff := uiState
+		if eff == "" {
+			if offline {
+				eff = "offline"
+			} else if len(visible) == 0 {
+				eff = "empty"
+			} else if hasUnavailable {
+				eff = "partial"
+			}
+		}
+		if wantsJSON {
+			writeStudioJSON(w, http.StatusOK, map[string]any{
+				"tenant_id": auth.TenantID, "environment_id": auth.EnvironmentID,
+				"tools": visible, "is_executable": false, "ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioToolsListHTML(auth, visible, eff, corrID, csrfTok, retPath, offline))
+
+	case strings.HasPrefix(p, "/studio/tools/"):
+		toolID := strings.TrimPrefix(p, "/studio/tools/")
+		if validateStoreIdentifier(toolID, "tool_id") != nil || strings.Contains(toolID, "/") {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid tool_id", corrID, http.StatusBadRequest, false))
+			return
+		}
+		var inspectResp *InspectToolResponse
+		var err error
+		if ver := strings.TrimSpace(q.Get("version")); ver != "" {
+			inspectResp, err = h.cfg.ToolSvc.InspectToolVersion(ctx, &auth, TenantRef(auth.TenantID), toolID, ver)
+		} else {
+			inspectResp, err = h.cfg.ToolSvc.InspectTool(ctx, &auth, TenantRef(auth.TenantID), toolID)
+		}
+		if err != nil {
+			env := mapStudioErrToEnvelope(err)
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, env)
+				return
+			}
+			if env.HTTPStatus == http.StatusForbidden {
+				writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", env.Message, env.CorrelationID))
+				return
+			}
+			writeStudioErrorEnvelope(w, env)
+			return
+		}
+		versions, _ := h.cfg.ToolSvc.ListToolVersions(ctx, &auth, TenantRef(auth.TenantID), toolID)
+		inContract, _ := h.cfg.ToolInputSvc.InspectToolInputContract(ctx, &auth, TenantRef(auth.TenantID), toolID)
+		outContract, _ := h.cfg.ToolOutputSvc.InspectToolOutputContract(ctx, &auth, TenantRef(auth.TenantID), toolID, corrID)
+		bindings, _ := h.cfg.DependencySvc.ListBindings(ctx, auth, auth.TenantID, toolID)
+		eff := uiState
+		if eff == "" {
+			if offline {
+				eff = "offline"
+			} else if !inspectResp.RuntimeAvailability.IsAvailable {
+				eff = "partial"
+			}
+		}
+		if wantsJSON {
+			writeStudioJSON(w, http.StatusOK, map[string]any{
+				"inspection": inspectResp, "versions": versions,
+				"input_contract": inContract, "output_contract": outContract,
+				"bindings": bindings, "is_executable": false, "ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioToolDetailHTML(auth, inspectResp.Tool, versions, inContract, outContract, bindings, eff, corrID, csrfTok, retPath, offline))
+
+	case p == "/studio/tool-calls":
+		calls, errEnv := h.cfg.ToolCallSvc.ListToolCalls(ctx, auth, auth.TenantID)
+		if errEnv != nil {
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, errEnv)
+				return
+			}
+			if errEnv.HTTPStatus == http.StatusForbidden {
+				writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", errEnv.Message, errEnv.CorrelationID))
+				return
+			}
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		eff := uiState
+		if eff == "" {
+			if offline {
+				eff = "offline"
+			} else if len(calls) == 0 {
+				eff = "empty"
+			}
+		}
+		if wantsJSON {
+			writeStudioJSON(w, http.StatusOK, map[string]any{
+				"tenant_id": auth.TenantID, "environment_id": auth.EnvironmentID,
+				"tool_calls": calls, "ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioToolCallsListHTML(auth, calls, eff, corrID, csrfTok, retPath, offline))
+
+	case strings.HasPrefix(p, "/studio/tool-calls/"):
+		callID := strings.TrimPrefix(p, "/studio/tool-calls/")
+		if validateStoreIdentifier(callID, "call_id") != nil || strings.Contains(callID, "/") {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid call_id", corrID, http.StatusBadRequest, false))
+			return
+		}
+		view, errEnv := h.cfg.ToolCallSvc.InspectToolCall(ctx, auth, auth.TenantID, callID)
+		if errEnv != nil {
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, errEnv)
+				return
+			}
+			if errEnv.HTTPStatus == http.StatusForbidden {
+				writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", errEnv.Message, errEnv.CorrelationID))
+				return
+			}
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		eff := uiState
+		if eff == "" {
+			if offline {
+				eff = "offline"
+			} else if view.IsStale {
+				eff = "stale"
+			}
+		}
+		if wantsJSON {
+			writeStudioJSON(w, http.StatusOK, map[string]any{
+				"view": view, "ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioToolCallDetailHTML(auth, view, eff, corrID, csrfTok, retPath, offline))
+
+	case p == "/studio/control-room":
+		calls, errEnv := h.cfg.ToolCallSvc.ListToolCalls(ctx, auth, auth.TenantID)
+		if errEnv != nil {
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, errEnv)
+				return
+			}
+			if errEnv.HTTPStatus == http.StatusForbidden {
+				writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", errEnv.Message, errEnv.CorrelationID))
+				return
+			}
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		views := make([]*ToolCallInspectionView, 0, len(calls))
+		hasStale, hasDegraded := false, false
+		for _, c := range calls {
+			if c == nil {
+				continue
+			}
+			v, vErr := h.cfg.ToolCallSvc.InspectToolCall(ctx, auth, auth.TenantID, c.CallID)
+			if vErr != nil || v == nil {
+				continue
+			}
+			if v.IsStale {
+				hasStale = true
+			}
+			if v.Call != nil && (len(v.Call.Warnings) > 0 || len(v.Call.Errors) > 0 ||
+				v.Call.State == CallStatePartial || v.Call.State == CallStateFailed) {
+				hasDegraded = true
+			}
+			views = append(views, v)
+		}
+		eff := uiState
+		if eff == "" {
+			if offline {
+				eff = "offline"
+			} else if len(views) == 0 {
+				eff = "empty"
+			} else if hasStale && hasDegraded {
+				eff = "partial-stale"
+			} else if hasStale {
+				eff = "stale"
+			} else if hasDegraded {
+				eff = "partial"
+			}
+		}
+		if wantsJSON {
+			writeStudioJSON(w, http.StatusOK, map[string]any{
+				"tenant_id": auth.TenantID, "environment_id": auth.EnvironmentID,
+				"views": views, "auto_promoted": false, "ui_state": eff, "csrf_token": csrfTok,
+			})
+			return
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioControlRoomHTML(auth, views, eff, corrID, csrfTok, retPath, offline))
+	}
+}
+
+func (h *studioHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request, dst any, allowOffline bool) (context.Context, AuthContext, bool) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "method not allowed", GenerateCorrelationID(), http.StatusMethodNotAllowed, false))
+		return nil, AuthContext{}, false
+	}
+	if !checkStudioSameOrigin(r) {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "cross-origin request forbidden", GenerateCorrelationID(), http.StatusForbidden, false))
+		return nil, AuthContext{}, false
+	}
+	ctx, auth, sErr := h.cfg.Sessions.ResolveStudioSession(r)
+	if sErr != nil || ctx == nil || ctx.Err() != nil {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "unauthorized", GenerateCorrelationID(), http.StatusUnauthorized, false))
+		return nil, AuthContext{}, false
+	}
+	csrfField, blockedVerb, st := decodeStudioPostBody(w, r, dst)
+	if blockedVerb != "" {
+		h.rejectExecutionBlocked(w, r, ctx, auth, blockedVerb)
+		return nil, AuthContext{}, false
+	}
+	if st != http.StatusOK {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid request body", GenerateCorrelationID(), st, false))
+		return nil, AuthContext{}, false
+	}
+	csrfHdr := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+	csrfCand := csrfField
+	if csrfCand == "" {
+		csrfCand = csrfHdr
+	} else if csrfHdr != "" && subtle.ConstantTimeCompare([]byte(csrfCand), []byte(csrfHdr)) != 1 {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "csrf token mismatch", GenerateCorrelationID(), http.StatusForbidden, false))
+		return nil, AuthContext{}, false
+	}
+	if !VerifyStudioCSRFTokenForRequest(h.csrfSecret, auth, r, csrfCand) {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "invalid csrf token", GenerateCorrelationID(), http.StatusForbidden, false))
+		return nil, AuthContext{}, false
+	}
+	if !allowOffline && IsStudioOffline(ctx) {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeConcurrencyConflict, "offline read-only mode forbids mutations", GenerateCorrelationID(), http.StatusConflict, true))
+		return nil, AuthContext{}, false
+	}
+	return ctx, auth, true
+}
+
+func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p string) {
+	switch p {
+	case "/studio/library/validate-metadata":
+		type reqT struct {
+			AssetID       string `json:"asset_id"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		resp, err := h.cfg.CatalogSvc.ValidateMetadata(ctx, auth, ValidateMetadataRequest{
+			TenantRef: auth.TenantID, AssetID: in.AssetID, CorrelationID: in.CorrelationID,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, resp)
+
+	case "/studio/library/metadata":
+		type reqT struct {
+			AssetID            string             `json:"asset_id"`
+			ExpectedRevision   uint64             `json:"expected_revision"`
+			DisplayName        string             `json:"display_name,omitempty"`
+			Description        string             `json:"description,omitempty"`
+			Tags               []string           `json:"tags,omitempty"`
+			RiskClassification RiskClassification `json:"risk_classification,omitempty"`
+			DeliveryMode       DeliveryMode       `json:"delivery_mode,omitempty"`
+			ExecutionClass     string             `json:"execution_class,omitempty"`
+			IsAIPowered        *bool              `json:"is_ai_powered,omitempty"`
+			HasNonAIFallback   *bool              `json:"has_non_ai_fallback,omitempty"`
+			Reason             string             `json:"reason"`
+			CorrelationID      string             `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		resp, err := h.cfg.CatalogSvc.UpdateDraftMetadata(ctx, auth, UpdateDraftMetadataRequest{
+			TenantRef: auth.TenantID, AssetID: in.AssetID, ExpectedRevision: in.ExpectedRevision,
+			DisplayName: in.DisplayName, Description: in.Description, Tags: in.Tags,
+			RiskClassification: in.RiskClassification, DeliveryMode: in.DeliveryMode,
+			ExecutionClass: in.ExecutionClass, IsAIPowered: in.IsAIPowered,
+			HasNonAIFallback: in.HasNonAIFallback, Actor: auth.PrincipalID,
+			Reason: in.Reason, CorrelationID: in.CorrelationID,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, resp)
+
+	case "/studio/library/assign-owner":
+		type reqT struct {
+			AssetID          string `json:"asset_id"`
+			ExpectedRevision uint64 `json:"expected_revision"`
+			NewOwner         Owner  `json:"new_owner"`
+			Reason           string `json:"reason"`
+			CorrelationID    string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		resp, err := h.cfg.CatalogSvc.AssignOwner(ctx, auth, AssignOwnerRequest{
+			TenantRef: auth.TenantID, AssetID: in.AssetID, ExpectedRevision: in.ExpectedRevision,
+			NewOwner: in.NewOwner, Actor: auth.PrincipalID, Reason: in.Reason, CorrelationID: in.CorrelationID,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, resp)
+
+	case "/studio/library/supersede":
+		type reqT struct {
+			OlderAssetID  string `json:"older_asset_id"`
+			NewerAssetID  string `json:"newer_asset_id"`
+			Reason        string `json:"reason"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		resp, err := h.cfg.CatalogSvc.RecordSupersession(ctx, auth, RecordSupersessionRequest{
+			TenantRef: auth.TenantID, OlderAssetID: in.OlderAssetID, NewerAssetID: in.NewerAssetID,
+			Actor: auth.PrincipalID, Reason: in.Reason, CorrelationID: in.CorrelationID,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, resp)
+
+	case "/studio/library/clone-prep":
+		type reqT struct {
+			SourceAssetID   string `json:"source_asset_id"`
+			SourceVersionID string `json:"source_version_id,omitempty"`
+			CorrelationID   string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		resp, err := h.cfg.CatalogSvc.ClonePreparation(ctx, auth, ClonePreparationRequest{
+			TenantRef: auth.TenantID, TargetTenantRef: auth.TenantID,
+			SourceAssetID: in.SourceAssetID, SourceVersionID: in.SourceVersionID,
+			ClonedBy: auth.PrincipalID, CorrelationID: in.CorrelationID,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, resp)
+
+	case "/studio/tools/create":
+		type reqT struct {
+			EnvironmentID       string               `json:"environment_id,omitempty"`
+			ID                  string               `json:"id,omitempty"`
+			Name                string               `json:"name"`
+			DisplayName         string               `json:"display_name,omitempty"`
+			Description         string               `json:"description,omitempty"`
+			Purpose             string               `json:"purpose"`
+			Owner               Owner                `json:"owner"`
+			ExecutionNature     ExecutionNature      `json:"execution_nature"`
+			Boundary            ToolContractBoundary `json:"boundary,omitempty"`
+			SupportedOperations []string             `json:"supported_operations"`
+			Operations          []ToolOperation      `json:"operations,omitempty"`
+			Parameters          []Parameter          `json:"parameters,omitempty"`
+			OutputParameters    []Parameter          `json:"output_parameters,omitempty"`
+			Dependencies        []Dependency         `json:"dependencies,omitempty"`
+			ProviderRefs        []ProviderReference  `json:"provider_refs,omitempty"`
+			Consumers           []Consumer           `json:"consumers,omitempty"`
+			ActionClass         ActionClass          `json:"action_class,omitempty"`
+			RiskClassification  RiskClassification   `json:"risk_classification,omitempty"`
+			SideEffects         SideEffectContext    `json:"side_effects,omitempty"`
+			Limitations         []string             `json:"limitations,omitempty"`
+			Reason              string               `json:"reason,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		tl, err := h.cfg.ToolSvc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
+			TenantRef: TenantRef(auth.TenantID), EnvironmentID: envID, ID: in.ID,
+			Name: in.Name, DisplayName: in.DisplayName, Description: in.Description,
+			Purpose: in.Purpose, Owner: in.Owner, ExecutionNature: in.ExecutionNature,
+			Boundary: in.Boundary, SupportedOperations: in.SupportedOperations,
+			Operations: in.Operations, Parameters: in.Parameters, OutputParameters: in.OutputParameters,
+			Dependencies: in.Dependencies, ProviderRefs: in.ProviderRefs, Consumers: in.Consumers,
+			ActionClass: in.ActionClass, RiskClassification: in.RiskClassification,
+			SideEffects: in.SideEffects, Limitations: in.Limitations, Reason: in.Reason,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusCreated, map[string]any{"tool": tl, "is_executable": false})
+
+	case "/studio/tools/update":
+		type reqT struct {
+			ToolID              string                `json:"tool_id"`
+			Name                string                `json:"name,omitempty"`
+			DisplayName         string                `json:"display_name,omitempty"`
+			Description         string                `json:"description,omitempty"`
+			Purpose             string                `json:"purpose,omitempty"`
+			Owner               *Owner                `json:"owner,omitempty"`
+			ExecutionNature     ExecutionNature       `json:"execution_nature,omitempty"`
+			Boundary            *ToolContractBoundary `json:"boundary,omitempty"`
+			FunctionalState     ToolFunctionalState   `json:"functional_state,omitempty"`
+			SupportedOperations []string              `json:"supported_operations,omitempty"`
+			Operations          []ToolOperation       `json:"operations,omitempty"`
+			Parameters          []Parameter           `json:"parameters,omitempty"`
+			OutputParameters    []Parameter           `json:"output_parameters,omitempty"`
+			Dependencies        []Dependency          `json:"dependencies,omitempty"`
+			ProviderRefs        []ProviderReference   `json:"provider_refs,omitempty"`
+			Consumers           []Consumer            `json:"consumers,omitempty"`
+			ActionClass         *ActionClass          `json:"action_class,omitempty"`
+			RiskClassification  RiskClassification    `json:"risk_classification,omitempty"`
+			SideEffects         *SideEffectContext    `json:"side_effects,omitempty"`
+			Limitations         []string              `json:"limitations,omitempty"`
+			Reason              string                `json:"reason,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		tl, err := h.cfg.ToolSvc.UpdateDraftTool(ctx, &auth, &UpdateDraftToolRequest{
+			TenantRef: TenantRef(auth.TenantID), ToolID: in.ToolID,
+			Name: in.Name, DisplayName: in.DisplayName, Description: in.Description,
+			Purpose: in.Purpose, Owner: in.Owner, ExecutionNature: in.ExecutionNature,
+			Boundary: in.Boundary, FunctionalState: in.FunctionalState,
+			SupportedOperations: in.SupportedOperations, Operations: in.Operations,
+			Parameters: in.Parameters, OutputParameters: in.OutputParameters,
+			Dependencies: in.Dependencies, ProviderRefs: in.ProviderRefs, Consumers: in.Consumers,
+			ActionClass: in.ActionClass, RiskClassification: in.RiskClassification,
+			SideEffects: in.SideEffects, Limitations: in.Limitations, Reason: in.Reason,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, map[string]any{"tool": tl, "is_executable": false})
+
+	case "/studio/tools/validate":
+		type reqT struct {
+			ToolID string          `json:"tool_id,omitempty"`
+			Tool   *ToolDefinition `json:"tool,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		res, err := h.cfg.ToolSvc.ValidateToolContract(ctx, &auth, &ValidateToolContractRequest{
+			TenantRef: TenantRef(auth.TenantID), ToolID: in.ToolID, Tool: in.Tool,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/tools/runtime-availability":
+		type reqT struct {
+			ToolID      string                    `json:"tool_id"`
+			ToolVersion string                    `json:"tool_version"`
+			Status      RuntimeAvailabilityStatus `json:"status"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		if h.cfg.RuntimeHealthReporterResolver == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "server runtime health reporter resolver is not configured", GenerateCorrelationID(), http.StatusForbidden, false))
+			return
+		}
+		reporter, repOK := h.cfg.RuntimeHealthReporterResolver(r, auth)
+		if !repOK {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "caller is not an authenticated runtime health reporter", GenerateCorrelationID(), http.StatusForbidden, false))
+			return
+		}
+		ctx = WithAuthenticatedRuntimeHealthReporter(ctx, reporter)
+		if err := h.cfg.ToolSvc.SetVersionRuntimeAvailability(ctx, &auth, TenantRef(auth.TenantID), in.ToolID, in.ToolVersion, in.Status); err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, map[string]any{"updated": true, "tool_id": in.ToolID, "tool_version": in.ToolVersion})
+
+	case "/studio/tools/inputs/validate":
+		type reqT struct {
+			EnvironmentID        string             `json:"environment_id,omitempty"`
+			ToolID               string             `json:"tool_id"`
+			ToolVersion          string             `json:"tool_version,omitempty"`
+			Contract             *ToolInputContract `json:"contract,omitempty"`
+			RequireAuthoritative bool               `json:"require_authoritative,omitempty"`
+			Bindings             []InputBinding     `json:"bindings"`
+			CorrelationID        string             `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		// SET-06: Attach server-verified Platform Settings consumer context derived strictly from auth!
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		out, err := h.cfg.ToolInputSvc.ValidateInputBindings(ctx, &auth, &ValidateInputBindingsRequest{
+			TenantRef: TenantRef(auth.TenantID), EnvironmentID: envID, ToolID: in.ToolID,
+			ToolVersion: in.ToolVersion, Contract: in.Contract,
+			RequireAuthoritative: in.RequireAuthoritative, Bindings: in.Bindings,
+			CorrelationID: in.CorrelationID,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, out)
+
+	case "/studio/tools/inputs/prepare":
+		type reqT struct {
+			EnvironmentID string             `json:"environment_id,omitempty"`
+			ToolID        string             `json:"tool_id"`
+			ToolVersion   string             `json:"tool_version,omitempty"`
+			Contract      *ToolInputContract `json:"contract,omitempty"`
+			BaseBindings  []InputBinding     `json:"base_bindings"`
+			Corrections   []InputBinding     `json:"corrections"`
+			CorrelationID string             `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		out, err := h.cfg.ToolInputSvc.PrepareCorrectedBindings(ctx, &auth, &PrepareCorrectedBindingsRequest{
+			TenantRef: TenantRef(auth.TenantID), EnvironmentID: envID, ToolID: in.ToolID,
+			ToolVersion: in.ToolVersion, Contract: in.Contract,
+			BaseBindings: in.BaseBindings, Corrections: in.Corrections, CorrelationID: in.CorrelationID,
+		})
+		if err != nil {
+			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, out)
+
+	case "/studio/tools/outputs/register":
+		type reqT struct {
+			Contract      ToolOutputContract `json:"contract"`
+			CorrelationID string             `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		in.Contract.TenantID = auth.TenantID
+		if in.Contract.EnvironmentID == "" {
+			in.Contract.EnvironmentID = auth.EnvironmentID
+		}
+		reg, errEnv := h.cfg.ToolOutputSvc.RegisterOutputContract(ctx, &auth, in.Contract, in.CorrelationID)
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusCreated, map[string]any{"contract": reg})
+
+	case "/studio/tools/outputs/evaluate":
+		type reqT struct {
+			ToolID         string                  `json:"tool_id"`
+			Raw            RawTechnicalOutputInput `json:"raw"`
+			InlineContract *ToolOutputContract     `json:"inline_contract,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		out, errEnv := h.cfg.ToolOutputSvc.EvaluateTechnicalOutcome(ctx, &auth, TenantRef(auth.TenantID), in.ToolID, in.Raw, in.InlineContract)
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, map[string]any{"outcome": out, "auto_promoted": false})
+
+	case "/studio/tools/outputs/explain-error":
+		type reqT struct {
+			Outcome  *ToolExecutionOutcome `json:"outcome"`
+			Contract *ToolOutputContract   `json:"contract,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		expl, errEnv := h.cfg.ToolOutputSvc.ExplainToolError(ctx, &auth, TenantRef(auth.TenantID), in.Outcome, in.Contract)
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, expl)
+
+	case "/studio/tools/outputs/consumer-link":
+		type reqT struct {
+			EnvironmentRef   string                  `json:"environment_ref,omitempty"`
+			ToolID           string                  `json:"tool_id"`
+			TargetProduct    string                  `json:"target_product"`
+			TargetObjectRef  string                  `json:"target_object_ref"`
+			Raw              RawTechnicalOutputInput `json:"raw"`
+			RequalifyAs      string                  `json:"requalify_as,omitempty"`
+			AutoCreateObject bool                    `json:"auto_create_object,omitempty"`
+			CorrelationID    string                  `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envRef := strings.TrimSpace(in.EnvironmentRef)
+		if envRef == "" {
+			envRef = auth.EnvironmentID
+		}
+		// Re-evaluate strictly server-side against canonical output contract + ToolCall provenance verifier
+		// so clients can NEVER forge or bypass the unexported evaluatedStamp seal (CAP-STD-005 §20).
+		sealedOutcome, evalErr := h.cfg.ToolOutputSvc.EvaluateTechnicalOutcome(ctx, &auth, TenantRef(auth.TenantID), in.ToolID, in.Raw, nil)
+		if evalErr != nil {
+			writeStudioErrorEnvelope(w, evalErr)
+			return
+		}
+		link, errEnv := h.cfg.ToolOutputSvc.PrepareConsumerOutputLink(ctx, &auth, ConsumerOutputLinkRequest{
+			TenantRef: TenantRef(auth.TenantID), EnvironmentRef: envRef,
+			TargetProduct: in.TargetProduct, TargetObjectRef: in.TargetObjectRef,
+			Outcome: sealedOutcome, RequalifyAs: in.RequalifyAs,
+			AutoCreateObject: in.AutoCreateObject, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, link)
+
+	case "/studio/tools/eligibility":
+		type reqT struct {
+			EnvironmentID             string         `json:"environment_id,omitempty"`
+			ToolID                    string         `json:"tool_id"`
+			ToolVersion               string         `json:"tool_version"`
+			GovernAuthorityRef        string         `json:"govern_authority_ref,omitempty"`
+			Bindings                  []InputBinding `json:"bindings,omitempty"`
+			RequireAvailableReference bool           `json:"require_available_reference,omitempty"`
+			CorrelationID             string         `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.EligibilitySvc.EvaluateEligibility(ctx, auth, EvaluateEligibilityRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, ToolID: in.ToolID,
+			ToolVersion: in.ToolVersion, GovernAuthorityRef: in.GovernAuthorityRef,
+			Bindings: in.Bindings, RequireAvailableReference: in.RequireAvailableReference,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/tools/dependencies/validate":
+		type reqT struct {
+			EnvironmentID      string               `json:"environment_id,omitempty"`
+			RefID              string               `json:"ref_id"`
+			Kind               StudioDependencyKind `json:"kind"`
+			TargetAssetKind    AssetKind            `json:"target_asset_kind"`
+			ExpectedSecretType string               `json:"expected_secret_type,omitempty"`
+			RequiredScope      string               `json:"required_scope,omitempty"`
+			CorrelationID      string               `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.DependencySvc.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, RefID: in.RefID,
+			Kind: in.Kind, TargetAssetKind: in.TargetAssetKind,
+			ExpectedSecretType: in.ExpectedSecretType, RequiredScope: in.RequiredScope,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/tools/dependencies/bind":
+		type reqT struct {
+			EnvironmentID      string               `json:"environment_id,omitempty"`
+			AssetID            string               `json:"asset_id"`
+			AssetKind          AssetKind            `json:"asset_kind"`
+			AssetVersion       string               `json:"asset_version"`
+			RefID              string               `json:"ref_id"`
+			Kind               StudioDependencyKind `json:"kind"`
+			Purpose            string               `json:"purpose"`
+			ExpectedSecretType string               `json:"expected_secret_type,omitempty"`
+			RequiredScope      string               `json:"required_scope,omitempty"`
+			CorrelationID      string               `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		binding, errEnv := h.cfg.DependencySvc.BindDependencyReference(ctx, auth, BindDependencyRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, AssetID: in.AssetID,
+			AssetKind: in.AssetKind, AssetVersion: in.AssetVersion, RefID: in.RefID,
+			Kind: in.Kind, Purpose: in.Purpose, ExpectedSecretType: in.ExpectedSecretType,
+			RequiredScope: in.RequiredScope, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusCreated, binding)
+
+	case "/studio/tools/dependencies/refresh":
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			BindingID     string `json:"binding_id"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		binding, errEnv := h.cfg.DependencySvc.RefreshDependencyHealth(ctx, auth, RefreshDependencyHealthRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, BindingID: in.BindingID, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, binding)
+
+	case "/studio/tool-calls/prepare":
+		type reqT struct {
+			EnvironmentID             string         `json:"environment_id,omitempty"`
+			ToolID                    string         `json:"tool_id"`
+			ToolVersion               string         `json:"tool_version"`
+			CallerProduct             string         `json:"caller_product"`
+			CallerObjectRef           string         `json:"caller_object_ref"`
+			Reason                    string         `json:"reason"`
+			Targets                   []string       `json:"targets,omitempty"`
+			Bindings                  []InputBinding `json:"bindings,omitempty"`
+			RuntimeSource             string         `json:"runtime_source"`
+			RuntimeProviderRefs       []string       `json:"runtime_provider_refs,omitempty"`
+			GovernAuthorityRef        string         `json:"govern_authority_ref,omitempty"`
+			ReturnOrigin              string         `json:"return_origin"`
+			TraceRef                  string         `json:"trace_ref,omitempty"`
+			CorrelationID             string         `json:"correlation_id,omitempty"`
+			RequireAvailableReference bool           `json:"require_available_reference,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		rec, errEnv := h.cfg.ToolCallSvc.PrepareToolCall(ctx, auth, PrepareToolCallRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, ToolID: in.ToolID,
+			ToolVersion: in.ToolVersion, CallerProduct: in.CallerProduct,
+			CallerObjectRef: in.CallerObjectRef, Reason: in.Reason, Targets: in.Targets,
+			Bindings: in.Bindings, RuntimeSource: in.RuntimeSource,
+			RuntimeProviderRefs: in.RuntimeProviderRefs, GovernAuthorityRef: in.GovernAuthorityRef,
+			ReturnOrigin: in.ReturnOrigin, TraceRef: in.TraceRef, CorrelationID: in.CorrelationID,
+			RequireAvailableReference: in.RequireAvailableReference,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusCreated, map[string]any{"tool_call": rec})
+
+	case "/studio/tool-calls/submit":
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			CallID        string `json:"call_id"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		rec, errEnv := h.cfg.ToolCallSvc.MarkCallSubmitted(ctx, auth, auth.TenantID, envID, in.CallID, in.CorrelationID)
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, map[string]any{"tool_call": rec})
+
+	case "/studio/tool-calls/cancel":
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			CallID        string `json:"call_id"`
+			Reason        string `json:"reason"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		rec, errEnv := h.cfg.ToolCallSvc.RequestCancel(ctx, auth, CancelToolCallRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, CallID: in.CallID,
+			Reason: in.Reason, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, map[string]any{"tool_call": rec})
+
+	case "/studio/tool-calls/handoff":
+		type reqT struct {
+			CallID             string `json:"call_id"`
+			DestinationProduct string `json:"destination_product"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		pkg, errEnv := h.cfg.ToolCallSvc.PrepareCrossProductHandoff(ctx, auth, auth.TenantID, in.CallID, in.DestinationProduct)
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, pkg)
+
+	case "/studio/control-room/reconcile":
+		type reqT struct {
+			EnvironmentID    string                    `json:"environment_id,omitempty"`
+			CallID           string                    `json:"call_id"`
+			ToolID           string                    `json:"tool_id,omitempty"`
+			ToolVersion      string                    `json:"tool_version,omitempty"`
+			RunID            string                    `json:"run_id,omitempty"`
+			EventID          string                    `json:"event_id"`
+			RuntimeSource    string                    `json:"runtime_source"`
+			TargetState      ToolCallLifecycleState    `json:"target_state"`
+			ProgressPercent  int                       `json:"progress_percent,omitempty"`
+			Message          string                    `json:"message,omitempty"`
+			Warnings         []string                  `json:"warnings,omitempty"`
+			Errors           []string                  `json:"errors,omitempty"`
+			ProducedRefs     []string                  `json:"produced_refs,omitempty"`
+			ReceiptID        string                    `json:"receipt_id,omitempty"`
+			AuthorityID      string                    `json:"authority_id,omitempty"`
+			OutputDigest     string                    `json:"output_digest,omitempty"`
+			ExecutionReceipt *ToolCallExecutionReceipt `json:"execution_receipt,omitempty"`
+			EventTime        string                    `json:"event_time"`
+			FreshnessTTLSec  int64                     `json:"freshness_ttl_seconds,omitempty"`
+			CorrelationID    string                    `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		// STD-07: Runtime reconciler identity MUST be derived strictly server-side, NEVER self-declared!
+		if h.cfg.RuntimeReconcilerResolver == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "server runtime reconciler resolver is not configured", GenerateCorrelationID(), http.StatusForbidden, false))
+			return
+		}
+		reconciler, recOK := h.cfg.RuntimeReconcilerResolver(r, auth)
+		if !recOK {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "caller is not an authenticated runtime reconciler", GenerateCorrelationID(), http.StatusForbidden, false))
+			return
+		}
+		evTime, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.EventTime))
+		if pErr != nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid event_time RFC3339 timestamp", GenerateCorrelationID(), http.StatusBadRequest, false))
+			return
+		}
+		envID := strings.TrimSpace(in.EnvironmentID)
+		if envID == "" {
+			envID = auth.EnvironmentID
+		}
+		var ttl time.Duration
+		if in.FreshnessTTLSec > 0 {
+			ttl = time.Duration(in.FreshnessTTLSec) * time.Second
+		}
+		ctx = WithAuthenticatedRuntimeReconciler(ctx, reconciler)
+		rec, errEnv := h.cfg.ToolCallSvc.ReconcileRuntimeStatus(ctx, auth, ReconcileRuntimeStatusRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, CallID: in.CallID,
+			ToolID: in.ToolID, ToolVersion: in.ToolVersion, RunID: in.RunID,
+			EventID: in.EventID, RuntimeSource: in.RuntimeSource, TargetState: in.TargetState,
+			ProgressPercent: in.ProgressPercent, Message: in.Message, Warnings: in.Warnings,
+			Errors: in.Errors, ProducedRefs: in.ProducedRefs, ReceiptID: in.ReceiptID,
+			AuthorityID: in.AuthorityID, OutputDigest: in.OutputDigest,
+			ExecutionReceipt: in.ExecutionReceipt, EventTime: evTime.UTC(),
+			FreshnessTTL: ttl, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioErrorEnvelope(w, errEnv)
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, map[string]any{"tool_call": rec, "auto_promoted": false})
+	}
+}

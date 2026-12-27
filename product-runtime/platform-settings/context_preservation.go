@@ -224,18 +224,36 @@ func (a *SettingsReturnRouteAuthorizer) hasAnySettingsRead() bool {
 		a.canReadEnvironments() || a.auth.Permissions[PermSettingsHealthRead]
 }
 
-// SettingsRouteRegistry binds Platform Settings context transitions explicitly to logical
-// domain surface contracts (SurfaceDomainContract — platform-settings exposes zero mounted HTTP endpoints, CTX-02 / R-15).
+// SettingsMountedRoutes returns the exact HTTP routes genuinely mounted by NewSettingsHTTPHandler (CTX-02 / R-15).
+func SettingsMountedRoutes() []contextenvelope.RouteEntry {
+	return []contextenvelope.RouteEntry{
+		{Path: "/settings/context", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"ui_state", "return"}, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
+		{Path: "/settings/context/project", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
+		{Path: "/settings/context/evaluate-return", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
+		{Path: "/settings/secrets", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowObjectSuffix: true, MaxObjectSegments: 1, AllowedQueryParams: []string{"ui_state", "return"}, RequiredPermissions: []string{PermPlatformSettingsSecretRefRead}},
+		{Path: "/settings/secrets/register", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsSecretRefManage}},
+		{Path: "/settings/secrets/validate", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsSecretRefRead}},
+		{Path: "/settings/secrets/transition", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsSecretRefManage}},
+		{Path: "/settings/secrets/handoff", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsSecretRefManage}},
+		{Path: "/settings/secrets/external-outcome", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsSecretRefManage}},
+		{Path: "/settings/dependencies", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowObjectSuffix: true, MaxObjectSegments: 1, AllowedQueryParams: []string{"ui_state", "return", "kind"}, RequiredPermissions: []string{PermPlatformSettingsIntegrationRead}},
+		{Path: "/settings/dependencies/upsert", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsIntegrationManage}},
+		{Path: "/settings/dependencies/health", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermSettingsHealthRead}},
+		{Path: "/settings/dependencies/consumers", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsIntegrationManage}},
+		{Path: "/settings/dependencies/revoke", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermPlatformSettingsIntegrationManage}},
+	}
+}
+
+// SettingsRouteRegistry binds mounted Platform Settings HTTP routes (SurfaceMountedHTTP) separately from
+// still-unmounted domain surface contracts (/settings, /settings/general, /settings/tenants, /settings/environments, CTX-02 / R-15).
 func SettingsRouteRegistry() *contextenvelope.RouteRegistry {
-	reg, err := contextenvelope.NewRouteRegistry(
+	entries := append(SettingsMountedRoutes(),
 		contextenvelope.RouteEntry{Path: "/settings", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
 		contextenvelope.RouteEntry{Path: "/settings/general", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
-		contextenvelope.RouteEntry{Path: "/settings/context", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
 		contextenvelope.RouteEntry{Path: "/settings/tenants", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsTenantRead}},
 		contextenvelope.RouteEntry{Path: "/settings/environments", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermPlatformSettingsEnvironmentRead}},
-		contextenvelope.RouteEntry{Path: "/settings/secrets", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermPlatformSettingsSecretRefRead}},
-		contextenvelope.RouteEntry{Path: "/settings/dependencies", OwnerModule: "platform-settings", Product: "settings", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermPlatformSettingsIntegrationRead}},
 	)
+	reg, err := contextenvelope.NewRouteRegistry(entries...)
 	if err != nil {
 		panic("invalid SettingsRouteRegistry: " + err.Error())
 	}

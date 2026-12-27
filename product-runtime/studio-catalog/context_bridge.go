@@ -536,17 +536,48 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 	}
 }
 
-// StudioRouteRegistry binds Studio context transitions explicitly to logical domain surface
-// contracts (SurfaceDomainContract — studio-catalog exposes zero mounted HTTP endpoints, CTX-02 / R-15).
+// StudioMountedRoutes returns the exact HTTP routes genuinely mounted by NewStudioHTTPHandler (CTX-02 / R-15).
+func StudioMountedRoutes() []contextenvelope.RouteEntry {
+	return []contextenvelope.RouteEntry{
+		{Path: "/studio/library", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"q", "kind", "return", "ui_state"}, AllowObjectSuffix: true, MaxObjectSegments: 2, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/library/validate-metadata", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/library/metadata", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/library/assign-owner", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/library/supersede", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/library/clone-prep", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"version", "return", "ui_state"}, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools/create", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/tools/update", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/tools/validate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools/runtime-availability", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/tools/inputs/validate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools/inputs/prepare", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/tools/outputs/register", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/tools/outputs/evaluate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools/outputs/explain-error", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools/outputs/consumer-link", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/tools/eligibility", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools/dependencies/validate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tools/dependencies/bind", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioArtifactManage}},
+		{Path: "/studio/tools/dependencies/refresh", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead}},
+		{Path: "/studio/tool-calls", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"return", "ui_state"}, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		{Path: "/studio/tool-calls/prepare", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		{Path: "/studio/tool-calls/submit", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		{Path: "/studio/tool-calls/cancel", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		{Path: "/studio/tool-calls/handoff", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		{Path: "/studio/control-room", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"return", "ui_state"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
+		{Path: "/studio/control-room/reconcile", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioControlRoomRead}},
+	}
+}
+
+// StudioRouteRegistry binds mounted CMDR Studio HTTP routes (SurfaceMountedHTTP) separately from
+// still-unmounted domain surface contracts (/studio, /studio/builder, CTX-02 / R-15).
 func StudioRouteRegistry() *contextenvelope.RouteRegistry {
-	reg, err := contextenvelope.NewRouteRegistry(
+	entries := append(StudioMountedRoutes(),
 		contextenvelope.RouteEntry{Path: "/studio", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioLibraryRead}},
-		contextenvelope.RouteEntry{Path: "/studio/library", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 2, RequiredPermissions: []string{PermStudioLibraryRead}},
-		contextenvelope.RouteEntry{Path: "/studio/tools", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermStudioLibraryRead}},
-		contextenvelope.RouteEntry{Path: "/studio/tool-calls", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, AllowObjectSuffix: true, MaxObjectSegments: 1, RequiredPermissions: []string{PermStudioControlRoomRead}},
 		contextenvelope.RouteEntry{Path: "/studio/builder", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioBuilderRead}},
-		contextenvelope.RouteEntry{Path: "/studio/control-room", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioControlRoomRead}},
 	)
+	reg, err := contextenvelope.NewRouteRegistry(entries...)
 	if err != nil {
 		panic("invalid StudioRouteRegistry: " + err.Error())
 	}

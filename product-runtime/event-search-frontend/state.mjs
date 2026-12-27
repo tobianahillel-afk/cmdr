@@ -358,6 +358,13 @@ const MOUNTED_HTTP_RETURN_ROUTES = new Set([
   "/investigate/hunts",
   "/investigate/saved-queries",
   "/investigate/cases",
+  "/studio/library",
+  "/studio/tools",
+  "/studio/tool-calls",
+  "/studio/control-room",
+  "/settings/context",
+  "/settings/secrets",
+  "/settings/dependencies",
 ]);
 
 const MOUNTED_HTTP_OBJECT_ROUTE_PREFIXES = new Map([
@@ -367,6 +374,11 @@ const MOUNTED_HTTP_OBJECT_ROUTE_PREFIXES = new Map([
   ["/investigate/hunts/", 1],
   ["/investigate/saved-queries/", 1],
   ["/investigate/jobs/", 1],
+  ["/studio/library/", 2],
+  ["/studio/tools/", 1],
+  ["/studio/tool-calls/", 1],
+  ["/settings/secrets/", 1],
+  ["/settings/dependencies/", 1],
 ]);
 
 export function isMountedCMDRHTTPRoute(pathname) {
