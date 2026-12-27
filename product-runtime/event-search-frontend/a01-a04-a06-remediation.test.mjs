@@ -589,6 +589,18 @@ test("A06: shell.mjs renders clickable <a> for mounted Investigate/Command HTTP 
   assert.equal(stateMod.isMountedCMDRHTTPRoute("/investigate/cases/case-42"), true);
   assert.equal(stateMod.isMountedCMDRHTTPRoute("/command/work-queue"), true);
   assert.equal(stateMod.isMountedCMDRHTTPRoute("/command/incidents/inc-1"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/library"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/library/tool/tl-1"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/tools/tl-1"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/tool-calls/call-1"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/control-room"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/settings/context"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/settings/secrets/sec-1"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/settings/dependencies/dep-1"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/tools/invoke"), false);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/tools/create"), false);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/library/bogus/asset-1"), false);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/settings/secrets/register"), false);
   assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/builder"), false);
   assert.equal(stateMod.isMountedCMDRHTTPRoute("/settings/general"), false);
 

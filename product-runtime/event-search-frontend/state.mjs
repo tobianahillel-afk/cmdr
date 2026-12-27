@@ -358,6 +358,13 @@ const MOUNTED_HTTP_RETURN_ROUTES = new Set([
   "/investigate/hunts",
   "/investigate/saved-queries",
   "/investigate/cases",
+  "/studio/library",
+  "/studio/tools",
+  "/studio/tool-calls",
+  "/studio/control-room",
+  "/settings/context",
+  "/settings/secrets",
+  "/settings/dependencies",
 ]);
 
 const MOUNTED_HTTP_OBJECT_ROUTE_PREFIXES = new Map([
@@ -367,11 +374,38 @@ const MOUNTED_HTTP_OBJECT_ROUTE_PREFIXES = new Map([
   ["/investigate/hunts/", 1],
   ["/investigate/saved-queries/", 1],
   ["/investigate/jobs/", 1],
+  ["/studio/library/", 2],
+  ["/studio/tools/", 1],
+  ["/studio/tool-calls/", 1],
+  ["/settings/secrets/", 1],
+  ["/settings/dependencies/", 1],
+]);
+
+const STUDIO_BLOCKED_EXECUTION_VERBS = new Set(["invoke", "execute", "run", "call", "trigger"]);
+const STUDIO_VALID_ASSET_KINDS = new Set(["tool", "skill", "workflow", "automation-agent", "agent-team"]);
+const MOUNTED_POST_ONLY_ACTION_SEGMENTS = new Map([
+  ["/studio/library/", new Set(["validate-metadata", "metadata", "assign-owner", "supersede", "clone-prep"])],
+  ["/studio/tools/", new Set(["create", "update", "validate", "runtime-availability", "inputs", "outputs", "eligibility", "dependencies"])],
+  ["/studio/tool-calls/", new Set(["prepare", "submit", "cancel", "handoff"])],
+  ["/settings/secrets/", new Set(["register", "validate", "transition", "handoff", "external-outcome"])],
+  ["/settings/dependencies/", new Set(["upsert", "health", "consumers", "revoke"])],
+  ["/investigate/hunts/", new Set(["create", "transition", "contributors", "link-reference", "launch-search", "promote-case", "reuse"])],
+  ["/investigate/saved-queries/", new Set(["create", "version", "validate", "share", "duplicate", "deprecate", "supersede", "archive", "execute"])],
+  ["/investigate/cases/", new Set(["create", "update", "assign", "transition", "link-incident", "accept-hunt", "accept-search-link", "accept-inspection-link", "views", "hypotheses", "entities", "artifacts", "evidence", "findings"])],
+  ["/command/incidents/", new Set(["ingest-alert", "create", "transition", "link-case", "link-govern-result", "action-request", "reconcile-outbox"])],
+  ["/command/tasks/", new Set(["create", "dependency", "transition", "close", "invalidate-relation"])],
 ]);
 
 export function isMountedCMDRHTTPRoute(pathname) {
   if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.includes("..")) {
     return false;
+  }
+  if (pathname.startsWith("/studio/")) {
+    const trimmed = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+    const lastSeg = trimmed.slice(trimmed.lastIndexOf("/") + 1).toLowerCase();
+    if (STUDIO_BLOCKED_EXECUTION_VERBS.has(lastSeg)) {
+      return false;
+    }
   }
   if (MOUNTED_HTTP_RETURN_ROUTES.has(pathname)) {
     return true;
@@ -384,6 +418,13 @@ export function isMountedCMDRHTTPRoute(pathname) {
       }
       const segments = rest.split("/");
       if (segments.length <= maxSegments && segments.every((s) => s.length > 0 && !s.includes("%"))) {
+        const postOnly = MOUNTED_POST_ONLY_ACTION_SEGMENTS.get(prefix);
+        if (postOnly && postOnly.has(segments[0].toLowerCase())) {
+          return false;
+        }
+        if (prefix === "/studio/library/" && segments.length === 2 && !STUDIO_VALID_ASSET_KINDS.has(segments[0])) {
+          return false;
+        }
         return true;
       }
       return false;

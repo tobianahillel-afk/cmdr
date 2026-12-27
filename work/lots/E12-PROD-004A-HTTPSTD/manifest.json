@@ -40,6 +40,7 @@
     "product-runtime/platform-settings/**",
     "product-runtime/context-envelope/**",
     "product-runtime/event-search-frontend/**",
+    "tools/cmdr-dev/**",
     "engineering/**",
     "work/**"
   ],

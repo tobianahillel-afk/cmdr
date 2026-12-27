@@ -964,7 +964,7 @@ func (u *UnifiedStudioStore) recoverWALLocked() error {
 	if err := writeStudioSnapshotAtomic(u.fileCatalog.path, catBytes, u.fileCatalog.snapshotLimit()); err != nil {
 		return err
 	}
-	if err := os.Remove(wp); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(wp); err != nil && !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- wp is derived strictly from constructor-validated local WAL path u.fileCatalog.path
 		return err
 	}
 	return syncStudioDirectory(filepath.Dir(wp))
@@ -1089,7 +1089,7 @@ func (u *UnifiedStudioStore) withUnifiedTxn(ctx context.Context, mutate func(can
 	toolRenamed, err := writeStudioSnapshotAtomicWithPhase(u.fileTools.path, toolPayloadCanonical, u.fileTools.snapshotLimit())
 	if err != nil {
 		if !toolRenamed {
-			_ = os.Remove(wp)
+			_ = os.Remove(wp) // #nosec G703 -- wp is derived strictly from constructor-validated local WAL path u.fileCatalog.path
 			_ = syncStudioDirectory(filepath.Dir(wp))
 		}
 		return err
@@ -1105,7 +1105,7 @@ func (u *UnifiedStudioStore) withUnifiedTxn(ctx context.Context, mutate func(can
 		return err
 	}
 	// Step 4: Remove WAL and fsync parent directory once both files are durably committed.
-	if err := os.Remove(wp); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(wp); err != nil && !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- wp is derived strictly from constructor-validated local WAL path u.fileCatalog.path
 		return err
 	}
 	if err := syncStudioDirectory(filepath.Dir(wp)); err != nil {
