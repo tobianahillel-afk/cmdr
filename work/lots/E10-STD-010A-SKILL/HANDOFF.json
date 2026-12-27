@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-010A-SKILL",
+  "result": "VERIFIED",
+  "implementation_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
+  "final_validated_head": "db8e7140fc8c808124cad00d06088e366213ec81",
+  "pull_request": 275,
+  "evidence": {
+    "push_run": 52153595348,
+    "pull_request_run": 52147724029,
+    "contract": "STUDIO-SKILL-CONTRACT-V1",
+    "fixtures": 16,
+    "negative_fixtures": 12,
+    "runtime_files": 53,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 91.07,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "Net-new CAP-STD-010 (Skill Definition and Reusable Capability Contract, OBJ-SKILL, STD-SKL-001) implemented and verified in PR #275 at post-squash main db8e7140fc8c808124cad00d06088e366213ec81 (tree 2ef37ceecb69f2b2109579b34802b1371fd641e8)",
+    "PR #275 engineering-kernel PR run (52147724029) and post-merge main push run (52153595348) both verified success (studio-catalog coverage 90.6%, global coverage 91.07%, gosec 0 findings)",
+    "Tool invoke permissions are never inherited by Skill read or reuse (ToolInvokePermissionsInherited=false); deterministic AI-free contract/cycle/partial validation; all 5 execution verbs permanently blocked (REQ-PROD-006)",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}

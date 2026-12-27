@@ -5,18 +5,18 @@
   "predecessor_work_unit": "E10-STD-005A-OUTPUT",
   "runtime_boundary": "studio-catalog-runtime",
   "runtime_root": "product-runtime/studio-catalog/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "ACCEPTED",
+  "attestation_state": "settled",
+  "attested_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
+  "attested_tree_sha": "2ef37ceecb69f2b2109579b34802b1371fd641e8",
   "runtime_tree_digest": "sha256:380f24e927746a0c96aaf8b8d250a608bd8d7f53e5975e3c7424e3e25388e4ee",
-  "pull_request": 0,
+  "pull_request": 275,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 52153595370,
+    "pull_request_run": 52147724048,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/studio-catalog test -race -count=1 -cover ./...",
       "go -C product-runtime/studio-catalog vet ./...",
@@ -34,14 +34,16 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/52147724048",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/52153595370",
       "engineering/testing/runtime-security-evidence.json",
       "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md"
     ]
   },
   "invariants": [
     "historical E10-STD-005A-OUTPUT/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:380f24e927746a0c96aaf8b8d250a608bd8d7f53e5975e3c7424e3e25388e4ee matches current product-runtime/studio-catalog tree",
-    "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge Increment 6 main SHA in E12-PROD-006B-SETTLE"
+    "settled runtime_tree_digest sha256:380f24e927746a0c96aaf8b8d250a608bd8d7f53e5975e3c7424e3e25388e4ee matches product-runtime/studio-catalog at main db8e7140fc8c808124cad00d06088e366213ec81 (tree 2ef37ceecb69f2b2109579b34802b1371fd641e8)",
+    "PR #275 engineering-kernel-full (52147724048) and post-merge main push (52153595370) both verified success"
   ],
   "product_spec_mutated": false,
   "next_unlocked": []

@@ -2,10 +2,10 @@
   "schema_version": 2,
   "artifact_kind": "atomic-functional-certification-matrix",
   "campaign_id": "E12-PROD-000",
-  "certification_lot": "E12-PROD-006A-CAP",
+  "certification_lot": "E12-PROD-006B-SETTLE",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+  "reconciled_main_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -26,13 +26,13 @@
     "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
-    "capabilities_formally_ledgered": 10,
-    "capabilities_ledgered_settled": 6,
-    "capabilities_ledgered_in_flight": 4,
-    "ledgered_percent_of_catalog": 2.01,
+    "capabilities_formally_ledgered": 11,
+    "capabilities_ledgered_settled": 11,
+    "capabilities_ledgered_in_flight": 0,
+    "ledgered_percent_of_catalog": 2.21,
     "global_runtime_coverage_percent": 91.07,
-    "work_graph_total_units": 263,
-    "work_graph_accepted_units": 248
+    "work_graph_total_units": 264,
+    "work_graph_accepted_units": 254
   },
   "engaged_summary": {
     "capabilities": 36,
@@ -233,7 +233,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Live external runtime connectors remain external",
+      "next_action": "Settled in ledger via post-merge E10-STD-003H/004H/005H-REVERIFY (PR #275); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -254,7 +254,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "External Vault/KMS rotation remains external",
+      "next_action": "Settled in ledger via post-merge E10-STD-003H/004H/005H-REVERIFY (PR #275); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -275,7 +275,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "External runtime execution receipts remain external",
+      "next_action": "Settled in ledger via post-merge E10-STD-003H/004H/005H-REVERIFY (PR #275); only upstream/external blockers remain.",
       "blocked": 2
     },
     {
@@ -359,8 +359,8 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "ledgered": false,
-      "next_action": "Settle post-merge in E12-PROD-006B-SETTLE to formally register CAP-STD-010 (E10-STD-010A-SKILL) in ledger.json; STD-4 publishing/deployment and OPEN-013 remain bounded"
+      "ledgered": true,
+      "next_action": "Settled in ledger via E10-STD-010A-SKILL (11/11 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
     },
     {
       "capability": "CAP-STD-015",
@@ -380,7 +380,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Formally ledgered (E10-STD-015A-LEDGER; E10-STD-015B-REVERIFY in-flight pending E12-PROD-006B-SETTLE); external LLM/Vault providers & OPEN-008 remain blocked",
+      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015B-REVERIFY (PR #275); only OPEN-008 & external KMS/Provider connectors remain.",
       "blocked": 2
     },
     {
@@ -2458,7 +2458,7 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 authors canonical OBJ-SKILL contracts with purpose, owner, consumers, I/O schemas, constraints, and provenance, while rejecting Tool, Workflow, Agent, subagent, or implicit Tool-invoke boundary violations fail-closed (asserted in TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle, TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2478,7 +2478,7 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_ServiceAndStoreDefensiveBranches"
       ],
       "expected_behavior": "Durable atomic FileSkillStore for CMDR Studio CAP-STD-010 persists Skills and immutable historical versions across restarts with optimistic revision CAS, while corrupt, truncated, duplicate, orphan, or stale-revision mutations fail closed (asserted in TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle, TestCAPSTD010_ComprehensiveValidationStoreAndEdgeCaseCoverage).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2498,7 +2498,7 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_L2Round1SecurityAndLifecycleRegressions"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 enforces valid transitions across the 7 canonical functional states, preserves immutable historical snapshots on CreateSkillVersion, and marks DeploymentDeferredSTD4=true, while rejecting invalid state jumps, edits on immutable versions, and terminal superseded mutations (asserted in TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle, TestCAPSTD010_ServiceAndStoreDefensiveBranches).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2516,7 +2516,7 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_Given1_ToolDependencyNeverInheritsToolInvokePermissions"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 allows authorized Skill readers holding perm.studio.skill.read or perm.cmdr-studio.skill.read to inspect and project Tool-linked Skills with ToolInvokePermissionsInherited=false and IsExecutable=false locked on MarshalJSON, while never granting or leaking Tool invoke permissions (asserted in TestCAPSTD010_Given1_ToolDependencyNeverInheritsToolInvokePermissions).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2538,7 +2538,7 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_CodexP2VersionedGraphAndSkillReturnContext"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 resolves live pinned Tool and Skill dependencies deterministically and blocks promotion with ResolvedState=partial and Substituted=false whenever required dependencies are missing, incompatible, or disabled, while rejecting direct and transitive Skill cycles via DFS (asserted in TestCAPSTD010_Given2_MissingOrIncompatibleDependencyTransitionsToPartialWithoutSubstitution, TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2556,7 +2556,7 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_Given3_AIOffDeterministicDiscoveryValidationAndFallbackParity"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 keeps discovery, deterministic validation, and projection operational with AIEnabled=false (CorePathFunctionalWithAIOff=true, AIUsed=false), while failing validation on AI-powered Skills lacking a documented non-AI fallback path (asserted in TestCAPSTD010_Given3_AIOffDeterministicDiscoveryValidationAndFallbackParity).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2576,7 +2576,7 @@
         "product-runtime/studio-catalog/skill_http_test.go::TestStudioHTTP_CAPSTD010_CSRFOriginAndREQPROD006FiveVerbBlock"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 isolates Skills by verified tenant and environment with anti-oracle 404 responses, rejects plaintext secrets and cross-tenant mutations, and permanently blocks invoke, execute, run, call, and trigger verbs with HTTP 400 execution-blocked across service and mounted HTTP routes (asserted in TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock, TestStudioHTTP_CAPSTD010_CSRFOriginAndREQPROD006FiveVerbBlock).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2600,7 +2600,7 @@
         "product-runtime/event-search-frontend/lot7-ux-and-actions.test.mjs::CAP-STD-010: state.mjs accepts mounted /studio/skills and /studio/skills/{id} return routes while rejecting POST-only actions and execution verbs"
       ],
       "expected_behavior": "Mounted HTTP/HTML CMDR Studio CAP-STD-010 STD-SKL-001 routes render all 6 mandatory UI states, versioned deep-links, escaped HTML, and authorized Command/Investigate consumer references with CSRF and same-origin checks, while live permission revocations, offline mutations, unsafe return routes, and XSS payloads fail closed (asserted in TestStudioHTTP_CAPSTD010_SkillsCRUDVersioningValidationLifecycleAndConsumerRef, TestStudioHTTP_STDSKL001_SixMandatoryUIStatesDeepLinksXSSAndAuthRevocation).",
-      "audited_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
       "positive_negative_verified": true
     },
     {
@@ -2619,7 +2619,8 @@
         "CAP-STD-017..068",
         "CAP-STD-011..014",
         "REQ-PROD-006"
-      ]
+      ],
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81"
     },
     {
       "id": "OBL-STD-010-10",
@@ -2635,7 +2636,8 @@
       "blocker_category": "PRODUCT_DECISION_PENDING",
       "blocker_owner_refs": [
         "OPEN-013"
-      ]
+      ],
+      "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81"
     },
     {
       "id": "OBL-STD-015-01",

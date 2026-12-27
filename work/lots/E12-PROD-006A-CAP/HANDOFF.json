@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "work_unit": "E12-PROD-006A-CAP",
+  "title": "Increment 6 — Implement CAP-STD-010 Skill Definition and Reusable Capability Contract",
+  "result": "ACCEPTED",
+  "pull_request": 275,
+  "pr_head_commit": "2e9d45afbb7caad9612d5d559011117c7855b967",
+  "merged_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
+  "merged_tree_sha": "2ef37ceecb69f2b2109579b34802b1371fd641e8",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "ff8f8a09-63ea-4287-9de5-8dc6e79fae66",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 2,
+    "non_blocking_notes": "All L2 Round 1 blocking findings (P1-1..P1-3, P2-1..P2-3) and both Codex P2 threads (versioned skill dependency cycle graph keys id@version; SkillStore threading in Studio context helpers) fixed with adversarial regressions; L2 Round 3 L2_APPROVE at final PR #275 HEAD 2e9d45af"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 52147724029,
+      "engineering-kernel-full": 52147724048,
+      "joint-tree-tests": 52147724006,
+      "browser-to-host": 52147724101
+    },
+    "post_merge_main_runs_verified_success": {
+      "engineering-kernel": 52153595348,
+      "engineering-kernel-full": 52153595370,
+      "joint-tree-tests": 52153595332,
+      "browser-to-host": 52153595401
+    },
+    "additional_closures": [
+      "Delivered net-new unblocked CAP-STD-010 (Skill Definition and Reusable Capability Contract, OBJ-SKILL, STD-SKL-001, 0 OPEN-*) with durable atomic FileSkillStore, SkillService, 7 functional states, deterministic AI-free contract/cycle/dependency validation, permanent Tool invoke non-inheritance, and REQ-PROD-006 5-verb execution block",
+      "Mounted server-authorized /studio/skills[/{skill_id}] HTML/JSON and 6 CSRF-protected POST endpoints on Studio HTTP host, wired StudioReturnRouteAuthorizer/context helpers and state.mjs return route registries",
+      "Expanded atomic certification matrix to 36 engaged CAPs / 334 obligations (270/270 actionable COMPLETE, 80.84% strict, 656 A05 AST/Node verified test symbols)",
+      "Settled E12-PROD-005A-CERT and reconciled PR #274"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E12-PROD-006B-SETTLE",
+    "E10-STD-010A-SKILL"
+  ]
+}
