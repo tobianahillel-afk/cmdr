@@ -1,57 +1,80 @@
 {
   "schema_version": 2,
   "id": "E12-PROD-006A-CAP",
-  "title": "Increment 6 \u2014 Implement Next Highest-Leverage Unblocked Net-New Product Capability",
+  "title": "Increment 6 — Implement CAP-STD-010 Skill Definition and Reusable Capability Contract",
   "type": "task",
   "parent": "E12-PROD-000",
-  "goal": "Select and deliver the highest-leverage unblocked internal CMDR product capability per multi-dimensional-v1 and INTERNAL_DEPENDENCY_PENDING inventory, complete with durable service, mounted HTTP/HTML surface, real consumer wiring, tests, ledger registration, and certification update.",
+  "goal": "Deliver the highest-leverage unblocked net-new CMDR capability CAP-STD-010 (Skill Definition and Reusable Capability Contract, OBJ-SKILL, STD-SKL-001, 0 OPEN-*, score 110.0) complete with durable atomic FileSkillStore, SkillService (7 functional states, deterministic AI-free contract & cycle/dependency validation, non-inheritance of Tool invoke permissions, permanent REQ-PROD-006 execution block), mounted server-authorized HTTP/HTML surface (/studio/skills[/{skill_id}] + CSRF POST endpoints), Investigate/Command consumer reuse projection & route registry wiring, comprehensive positive/adversarial tests, and updated certification matrix.",
   "product_refs": {
     "capabilities": [
-      "CAP-SET-012"
+      "CAP-STD-010"
     ],
     "requirements": [
-      "REQ-PROD-005",
       "REQ-PROD-006",
-      "REQ-PROD-008",
+      "REQ-PROD-016",
+      "REQ-OBJ-009",
+      "REQ-AI-002",
       "REQ-SEC-001"
     ],
-    "screens": [],
-    "permissions": [],
+    "screens": [
+      "STD-SKL-001"
+    ],
+    "permissions": [
+      "perm.studio.skill.read",
+      "perm.studio.skill.manage",
+      "perm.cmdr-studio.skill.read",
+      "perm.cmdr-studio.skill.manage",
+      "perm.studio.library.read",
+      "perm.studio.artifact.manage"
+    ],
     "open_decisions": [],
     "implementation_contracts": [
       "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
-      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md"
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
     ],
-    "canonical_objects": []
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/skill.md"
+    ]
   },
   "depends_on": [
     "E12-PROD-005A-CERT"
   ],
   "allowed_paths": [
-    "product-runtime/platform-settings/**",
+    "product-runtime/studio-catalog/**",
+    "product-runtime/event-search-frontend/**",
     "tools/cmdr-dev/**",
     "engineering/**",
-    "work/**"
+    "work/**",
+    "tests/**"
   ],
   "forbidden_paths": [
     "cmdr-product-spec/**"
   ],
   "inputs": [
-    "Canonical Product Spec",
+    "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-010-skill-definition-and-reusable-capability-contract.md",
+    "cmdr-product-spec/05-domain-model/objects/skill.md",
+    "cmdr-product-spec/09-cmdr-studio/skills/screens/skill-detail.md",
     "Atomic Functional Certification Matrix"
   ],
   "outputs": [
-    "Verified code, regression tests, and evidence for E12-PROD-006A-CAP"
+    "Verified CAP-STD-010 runtime, mounted HTTP/HTML surface, consumer projection, regression tests, and governance evidence for E12-PROD-006A-CAP"
   ],
   "invariants": [
     "cmdr-product-spec/** remains read-only (0-byte diff)",
     "Zero third-party dependencies in product-runtime/",
+    "Skill != Tool != Workflow != Agent; Tool invoke permissions are never inherited by Skill read or reuse",
+    "Permanent REQ-PROD-006 execution block across invoke, execute, run, call, trigger",
     "No --admin merge bypass"
   ],
   "security_properties": [
-    "Fail-closed enforcement with positive and adversarial negative tests"
+    "Fail-closed tenant/environment isolation with anti-oracle 404 responses",
+    "Explicit ToolInvokePermissionsInherited=false invariant enforced on service and JSON projection",
+    "CSRF, same-origin, live session revocation, XSS escaping, and secret-leak rejection on all Skill routes",
+    "Durable atomic 0600 file persistence rejecting corrupt snapshots and silent version overwrite"
   ],
   "acceptance_tests": [
+    "CAP-STD-010 §25 Given 1/2/3 and STD-SKL-001 §26 positive and adversarial tests pass with -race and >= 90% coverage",
     "Full Go -race and Node test suites pass without cache",
     "engineering-kernel and engineering-kernel-full pass on PR and post-merge main"
   ],

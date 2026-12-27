@@ -360,6 +360,7 @@ const MOUNTED_HTTP_RETURN_ROUTES = new Set([
   "/investigate/cases",
   "/studio/library",
   "/studio/tools",
+  "/studio/skills",
   "/studio/tool-calls",
   "/studio/control-room",
   "/settings/context",
@@ -376,6 +377,7 @@ const MOUNTED_HTTP_OBJECT_ROUTE_PREFIXES = new Map([
   ["/investigate/jobs/", 1],
   ["/studio/library/", 2],
   ["/studio/tools/", 1],
+  ["/studio/skills/", 1],
   ["/studio/tool-calls/", 1],
   ["/settings/secrets/", 1],
   ["/settings/dependencies/", 1],
@@ -386,6 +388,7 @@ const STUDIO_VALID_ASSET_KINDS = new Set(["tool", "skill", "workflow", "automati
 const MOUNTED_POST_ONLY_ACTION_SEGMENTS = new Map([
   ["/studio/library/", new Set(["validate-metadata", "metadata", "assign-owner", "supersede", "clone-prep"])],
   ["/studio/tools/", new Set(["create", "update", "validate", "runtime-availability", "inputs", "outputs", "eligibility", "dependencies"])],
+  ["/studio/skills/", new Set(["create", "update", "version", "validate", "lifecycle", "consumer-ref"])],
   ["/studio/tool-calls/", new Set(["prepare", "submit", "cancel", "handoff"])],
   ["/settings/secrets/", new Set(["register", "validate", "transition", "handoff", "external-outcome"])],
   ["/settings/dependencies/", new Set(["upsert", "health", "consumers", "revoke"])],
@@ -463,6 +466,7 @@ const REGISTERED_EXACT_RETURN_ROUTES = new Set([
   "/studio",
   "/studio/library",
   "/studio/tools",
+  "/studio/skills",
   "/studio/tool-calls",
   "/studio/builder",
   "/studio/control-room",
@@ -485,6 +489,7 @@ const REGISTERED_OBJECT_ROUTE_PREFIXES = new Map([
   ["/investigate/jobs/", 1],
   ["/studio/library/", 2],
   ["/studio/tools/", 1],
+  ["/studio/skills/", 1],
   ["/studio/tool-calls/", 1],
   ["/settings/secrets/", 1],
   ["/settings/dependencies/", 1],
@@ -493,6 +498,13 @@ const REGISTERED_OBJECT_ROUTE_PREFIXES = new Map([
 export function isRegisteredCMDRReturnPathname(pathname) {
   if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.includes("..")) {
     return false;
+  }
+  if (pathname.startsWith("/studio/")) {
+    const trimmed = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+    const lastSeg = trimmed.slice(trimmed.lastIndexOf("/") + 1).toLowerCase();
+    if (STUDIO_BLOCKED_EXECUTION_VERBS.has(lastSeg)) {
+      return false;
+    }
   }
   if (REGISTERED_EXACT_RETURN_ROUTES.has(pathname)) {
     return true;
@@ -505,6 +517,10 @@ export function isRegisteredCMDRReturnPathname(pathname) {
       }
       const segments = rest.split("/");
       if (segments.length <= maxSegments && segments.every((s) => s.length > 0 && !s.includes("%"))) {
+        const postOnly = MOUNTED_POST_ONLY_ACTION_SEGMENTS.get(prefix);
+        if (postOnly && postOnly.has(segments[0].toLowerCase())) {
+          return false;
+        }
         return true;
       }
       return false;

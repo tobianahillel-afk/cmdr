@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { normalizeDeepLinkState, StateValidationError } from "./state.mjs";
+import { isMountedCMDRHTTPRoute, normalizeDeepLinkState, StateValidationError } from "./state.mjs";
 import { createShellModel, renderEventSearchShell, ShellValidationError } from "./shell.mjs";
 import { createResultRenderer, createResultWindow } from "./results.mjs";
 import { createEventSearchController } from "./integration.mjs";
@@ -456,4 +456,50 @@ test("P2-4: results.mjs role=grid keyboard navigation tracks DOM row order after
   assert.equal(nodeA.focused, true, "End must focus reordered last row A");
   assert.deepEqual(list.visibleRefs(), ["ev-c", "ev-b", "ev-a"]);
   assert.deepEqual(list.visibleIdentities().map((i) => i.ref), ["ev-c", "ev-b", "ev-a"]);
+});
+
+test("CAP-STD-010: state.mjs accepts mounted /studio/skills and /studio/skills/{id} return routes while rejecting POST-only actions and execution verbs", () => {
+  const base = {
+    tenantId: "tenant-a", environmentId: "prod",
+    from: "2026-12-21T11:00:00Z", to: "2026-12-21T12:00:00Z",
+    sources: ["edr"], query: "action=login",
+  };
+  assert.equal(isMountedCMDRHTTPRoute("/studio/skills"), true);
+  assert.equal(isMountedCMDRHTTPRoute("/studio/skills/sk-triage-01"), true);
+  for (const okPath of ["/studio/skills", "/studio/skills/sk-triage-01", "/studio/skills/sk-triage-01?version=1.0.0"]) {
+    const norm = normalizeDeepLinkState({ ...base, returnTo: okPath });
+    assert.equal(norm.returnTo, okPath);
+  }
+  for (const postOnly of [
+    "/studio/skills/create",
+    "/studio/skills/update",
+    "/studio/skills/version",
+    "/studio/skills/validate",
+    "/studio/skills/lifecycle",
+    "/studio/skills/consumer-ref",
+  ]) {
+    assert.equal(isMountedCMDRHTTPRoute(postOnly), false, `POST-only route ${postOnly} must not be clickable GET`);
+    assert.throws(
+      () => normalizeDeepLinkState({ ...base, returnTo: postOnly }),
+      (e) => e instanceof StateValidationError && e.code === "unsafe-return-path",
+      `state.mjs must reject POST-only return route ${postOnly}`,
+    );
+  }
+  for (const badPath of [
+    "/studio/skills/invoke",
+    "/studio/skills/execute",
+    "/studio/skills/run",
+    "/studio/skills/call",
+    "/studio/skills/trigger",
+    "/studio/skills/sk-triage-01/invoke",
+    "/studio/skills/sk-triage-01/execute",
+    "/studio/skills/",
+  ]) {
+    assert.equal(isMountedCMDRHTTPRoute(badPath), false, `isMountedCMDRHTTPRoute must reject ${badPath}`);
+    assert.throws(
+      () => normalizeDeepLinkState({ ...base, returnTo: badPath }),
+      (e) => e instanceof StateValidationError && e.code === "unsafe-return-path",
+      `state.mjs must reject ${badPath}`,
+    );
+  }
 });

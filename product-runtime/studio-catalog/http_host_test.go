@@ -23,6 +23,8 @@ type studioHTTPTestEnv struct {
 	unified    *UnifiedStudioStore
 	catalogSvc *DefaultCatalogService
 	toolSvc    *DefaultToolService
+	skillStore *FileSkillStore
+	skillSvc   *SkillService
 	secretSvc  *platformsettings.SecretReferenceService
 	depSvc     *platformsettings.DependencyProjectionService
 	csrfSecret []byte
@@ -112,6 +114,11 @@ func newTestStudioHTTPStack(t *testing.T) *studioHTTPTestEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	skillStore, err := NewFileSkillStore(filepath.Join(tmp, "skills.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	skillSvc := NewSkillService(skillStore, unified.ToolStore()).WithClock(clock)
 
 	catalogSvc := NewCatalogService(unified.CatalogStore())
 	libraryFacade := NewLibraryCatalogFacade(catalogSvc, nil).WithClock(clock)
@@ -148,6 +155,7 @@ func newTestStudioHTTPStack(t *testing.T) *studioHTTPTestEnv {
 		EligibilitySvc: eligSvc,
 		DependencySvc:  boundarySvc,
 		ToolCallSvc:    callSvc,
+		SkillSvc:       skillSvc,
 		RuntimeHealthReporterResolver: func(r *http.Request, auth AuthContext) (AuthenticatedRuntimeHealthReporter, bool) {
 			if r.Header.Get("X-Test-Server-Health-Reporter") == "health-ctrl" {
 				return AuthenticatedRuntimeHealthReporter{
@@ -178,6 +186,8 @@ func newTestStudioHTTPStack(t *testing.T) *studioHTTPTestEnv {
 		unified:    unified,
 		catalogSvc: catalogSvc,
 		toolSvc:    toolSvc,
+		skillStore: skillStore,
+		skillSvc:   skillSvc,
 		secretSvc:  secretSvc,
 		depSvc:     depSvc,
 		csrfSecret: csrfSecret,
