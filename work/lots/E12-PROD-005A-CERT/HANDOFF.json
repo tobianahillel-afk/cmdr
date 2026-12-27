@@ -23,9 +23,9 @@
     },
     "post_merge_main_runs_verified_success": {
       "engineering-kernel": 52120939184,
+      "engineering-kernel-full": 52120939227,
       "joint-tree-tests": 52120939140
     },
-    "post_merge_main_runs_note": "engineering-kernel-full run 52120939227 on d8aebdff was still executing at Lot 6 creation time and is not claimed complete here",
     "additional_closures": [
       "Upgraded certification-matrix-audit with A05 Go AST and node:test symbol verification (631 verified symbols across 145 test files) and product/layer-consistent expected_behavior checks",
       "Eliminated coarse EXTERNAL_BLOCKED globally in favor of A08 4-category blocker taxonomy (30 INTERNAL_DEPENDENCY_PENDING, 30 PRODUCT_DECISION_PENDING, 6 THIRD_PARTY_INTEGRATION_PENDING, 0 DEPLOYMENT_VALIDATION_PENDING)",

@@ -22,7 +22,7 @@
 |---:|---|---:|---|---|
 | 1 | Canonical Product Spec Catalog | **498** | `cmdr-product-spec` (`82e630fc`) | 498 capabilities, 122 requirements, 17 open decisions, 56 active screens |
 | 2 | Engaged Capabilities Started | **36 / 498** | **7.23%** of catalog | Includes net-new `CAP-STD-010`; excludes `CAP-INV-112` & `CAP-INV-114` (2 bounded preps); **460** `NOT_STARTED` |
-| 3 | Capabilities with First-Party Implementation | **36 / 498** | **7.23%** of catalog | 14 stdlib-only runtime modules under `product-runtime/` (global coverage **91.16%**) |
+| 3 | Capabilities with First-Party Implementation | **36 / 498** | **7.23%** of catalog | 14 stdlib-only runtime modules under `product-runtime/` (global coverage **91.08%**) |
 | 4 | Capabilities Product-Wired & HTTP/UI Verified | **36 / 36** | **all engaged (36/36)** | All 36 engaged capabilities across Investigate (13), Command (10), CMDR Studio (11, incl. `CAP-STD-010` `/studio/skills`), and Platform Settings (2) are `PRODUCT_VERIFIED` with mounted server-authorized HTTP/HTML surfaces; unmounted `/studio/builder` and `/settings/{general,tenants,environments}` remain honestly marked `domain-surface-contract` |
 | 5 | Capabilities Verified in Bounded Scope | **36 `VERIFIED_BOUNDED`** | **36 / 36** (0 `VERIFIED_DOMAIN_BOUNDED`, 0 `PARTIAL_BOUNDED`) | All 36 engaged capabilities hold **0 first-party gaps** (270/270 actionable obligations `COMPLETE` with A05 disk-verified Go AST & `node:test` symbol proofs, 270/334 = 80.84% strict completeness); 64 `BLOCKED` obligations classified across 4 canonical A08 categories (29 internal CMDR deps, 29 product `OPEN-*` decisions, 6 third-party integrations, 0 deployment validation) |
 | 6 | Capabilities Fully Verified Unbounded | **0 / 498** | **0.00%** | Every engaged CAP has >= 1 `BLOCKED` dependency (across internal CMDR deps, `OPEN-*` decisions, or third-party integrations) (`OPEN-007/008/013/014/015`, `REQ-PROD-006`, external Govern/IAM/KMS/SIEM/Export/Reporting) |
@@ -58,17 +58,17 @@
 
 | CAP | Domain | Total | Complete | Partial | Absent | Blocked | Unverified | Strict % | Actionable | Module Coverage % | Integration Level | Residual Non-External Gaps | Verdict | Next Action |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|---|---|
-| `CAP-STD-001` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External enterprise Shared Search & Govern backends remain external boundaries |
-| `CAP-STD-002` | CMDR Studio | 9 | 8 | 0 | 0 | 1 | 0 | 88.89% | 8/8 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-013/014 external governance; mounted Studio Library metadata UI verified |
-| `CAP-STD-003` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Live external runtime connectors remain external |
-| `CAP-STD-004` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Vault/KMS rotation remains external |
-| `CAP-STD-005` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External runtime execution receipts remain external |
-| `CAP-STD-007` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-013 & live Govern Class 3/4 authority; mounted eligibility endpoint verified |
-| `CAP-STD-008` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External runtime execution engine & OPEN-013/015 remain external boundaries |
-| `CAP-STD-009` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-015 automation/response bridges; mounted Control Room verified |
-| `CAP-STD-010` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settle post-merge in E12-PROD-006B-SETTLE to formally register CAP-STD-010 (E10-STD-010A-SKILL) in ledger.json; STD-4 publishing/deployment and OPEN-013 remain bounded |
-| `CAP-STD-015` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Formally ledgered (E10-STD-015A-LEDGER, settled); external LLM/Vault providers & OPEN-008 remain blocked |
-| `CAP-STD-016` | CMDR Studio | 8 | 6 | 0 | 0 | 2 | 0 | 75.00% | 6/6 | 90.2% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Govern/Response destination runtimes remain external boundaries |
+| `CAP-STD-001` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External enterprise Shared Search & Govern backends remain external boundaries |
+| `CAP-STD-002` | CMDR Studio | 9 | 8 | 0 | 0 | 1 | 0 | 88.89% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-013/014 external governance; mounted Studio Library metadata UI verified |
+| `CAP-STD-003` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Live external runtime connectors remain external |
+| `CAP-STD-004` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Vault/KMS rotation remains external |
+| `CAP-STD-005` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External runtime execution receipts remain external |
+| `CAP-STD-007` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-013 & live Govern Class 3/4 authority; mounted eligibility endpoint verified |
+| `CAP-STD-008` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External runtime execution engine & OPEN-013/015 remain external boundaries |
+| `CAP-STD-009` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-015 automation/response bridges; mounted Control Room verified |
+| `CAP-STD-010` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settle post-merge in E12-PROD-006B-SETTLE to formally register CAP-STD-010 (E10-STD-010A-SKILL) in ledger.json; STD-4 publishing/deployment and OPEN-013 remain bounded |
+| `CAP-STD-015` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Formally ledgered (E10-STD-015A-LEDGER; E10-STD-015B-REVERIFY in-flight pending E12-PROD-006B-SETTLE); external LLM/Vault providers & OPEN-008 remain blocked |
+| `CAP-STD-016` | CMDR Studio | 8 | 6 | 0 | 0 | 2 | 0 | 75.00% | 6/6 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Govern/Response destination runtimes remain external boundaries |
 | `CAP-SET-004` | Platform Settings | 9 | 8 | 0 | 0 | 1 | 0 | 88.89% | 8/8 | 96.1% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Govern/Response/Endpoint destination hosts remain external boundaries |
 | `CAP-SET-009` | Platform Settings | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.4% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External KMS/Vault rotation & OPEN-013 external IAM/SoD remain external boundaries |
 | `CAP-INV-002` | Investigate — Signals & Hunt | 11 | 9 | 0 | 0 | 2 | 0 | 81.82% | 9/9 | 90.3% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Connect external SIEM/Shared Query engine; resolve OPEN-013 & OPEN-014 |
@@ -97,12 +97,15 @@
 
 ---
 
-## 4. Separate Bounded Preparations (Excluded from Engaged Totals)
+## 4. Honest Non-External Residual Gaps Disclosure (0 `PARTIAL` + 0 `ABSENT`)
 
-| CAP | Name | Total | Complete | Partial | Absent | Blocked | Unverified | Strict % | Module | Verdict | Next Action |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| `CAP-INV-112` | Case Replay & Investigation Review | 8 | 2 | 0 | 4 | 2 | 0 | 25.00% | product-runtime/investigation-timeline (PrepareReplayContext helper only) | `BOUNDED_PREPARATION_ONLY` | Implement dedicated Case Replay CRUD/diff/UI module as a future net-new capability wave |
-| `CAP-INV-114` | Case Reporting Preparation | 9 | 2 | 0 | 5 | 2 | 0 | 22.22% | product-runtime/investigation-timeline (PrepareReportExportContext helper only) | `BOUNDED_PREPARATION_ONLY` | Implement dedicated Report draft/editorial/UI module as a future net-new capability wave |
+1. **0 First-Party `ABSENT` Domain Obligations** and **0 First-Party `PARTIAL` UI Obligations** across all 36 engaged CAPs (`270 / 270` all actionable obligations `COMPLETE` with A05 Go AST / `node:test` symbol verification, `270 / 334 = 80.84%` strict completeness).
+2. **A08 4-Category Blocker Honesty (64 Engaged + 4 Bounded Prep = 68 `BLOCKED`):**
+   - `INTERNAL_DEPENDENCY_PENDING`: **29 engaged + 2 prep = 31** — unimplemented internal CMDR modules/shared capabilities (Govern, Shared Capabilities, Settings Sources/Health/IAM, Studio STD-2/3/4 execution & publishing under `REQ-PROD-006`, Detection Engineering, Collection/Workbench, Endpoint Agent).
+   - `PRODUCT_DECISION_PENDING`: **29 engaged + 2 prep = 31** — active canonical `OPEN-*` decisions (`OPEN-007`, `OPEN-008`, `OPEN-013`, `OPEN-014`, `OPEN-015`, plus capability §26 decisions).
+   - `THIRD_PARTY_INTEGRATION_PENDING`: **6 engaged + 0 prep = 6** — external KMS/Vault/HSM, LLM Model Providers/vendor integrations, SIEM/EDR telemetry pipelines, enterprise SSO/IdP, and external Customer/Contract source (`ADR-0008`).
+   - `DEPLOYMENT_VALIDATION_PENDING`: **0 primary** (6 rows carry secondary production-infrastructure / multi-host / WORM custody deployment validation dimensions).
+3. **Net-New Capability Delivery (`CAP-STD-010`):** `E12-PROD-006A-CAP` delivers net-new `CAP-STD-010` (Skill Definition and Reusable Capability Contract, `OBJ-SKILL`, `STD-SKL-001`, 0 `OPEN-*`, 8/8 actionable `COMPLETE`, `PRODUCT_VERIFIED`, `VERIFIED_BOUNDED`); post-merge settlement `E12-PROD-006B-SETTLE` settles the 4 in-flight Studio reverifications and registers `E10-STD-010A-SKILL` (`11/11` settled, `0 in_flight`).
 
 ---
 
@@ -461,3 +464,26 @@
 | `OBL-INV-114-07` | `CAP-INV-114` | `cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-reporting-preparation.md#§15,§17` | Mounted Investigation Report preparation UI rendering 7 states & citation-to-source return navigation | `ABSENT` | `none` | `none` | `IMPLEMENTED_COMPONENT` | Not started (bounded Timeline prep only) |
 | `OBL-INV-114-08` | `CAP-INV-114` | `cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-reporting-preparation.md#§4,§12,§26` | Attachment/Artifact reporting boundary (OPEN-014) & default Class-2 draft governance (OPEN-013) | `BLOCKED` | `none` | `none` | `BLOCKED` | `PRODUCT_DECISION_PENDING` — OPEN-014; OPEN-013 |
 | `OBL-INV-114-09` | `CAP-INV-114` | `cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-reporting-preparation.md#§1,§4,§16,§18,§24` | External Shared Reporting Engine & Export format rendering/delivery | `BLOCKED` | `none` | `none` | `BLOCKED` | `INTERNAL_DEPENDENCY_PENDING` — External Shared Reporting/Export Engine |
+
+---
+
+## 6. Separate Bounded Preparations (Excluded from Engaged Totals)
+
+| CAP | Name | Total | Complete | Partial | Absent | Blocked | Unverified | Strict % | Module | Verdict | Next Action |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| `CAP-INV-112` | Case Replay & Investigation Review | 8 | 2 | 0 | 4 | 2 | 0 | 25.00% | product-runtime/investigation-timeline (PrepareReplayContext helper only) | `BOUNDED_PREPARATION_ONLY` | Implement dedicated Case Replay CRUD/diff/UI module as a future net-new capability wave |
+| `CAP-INV-114` | Case Reporting Preparation | 9 | 2 | 0 | 5 | 2 | 0 | 22.22% | product-runtime/investigation-timeline (PrepareReportExportContext helper only) | `BOUNDED_PREPARATION_ONLY` | Implement dedicated Report draft/editorial/UI module as a future net-new capability wave |
+
+---
+
+## 7. Open Product Decisions & External Boundaries (Unmodified — Product Owner Owned)
+
+| Decision / Requirement | Owner / Status | Affected Capabilities | Repository Posture |
+|---|---|---|---|
+| `OPEN-007` | Studio + Govern / `open` | `CAP-STD-008` | Human Gate vs Approval bridge remains fail-closed; Studio prepares version-pinned requests without bypassing Govern |
+| `OPEN-008` | Platform / `open` | `CAP-STD-015` | Endpoint/Cloud/Mobile runtime profiles deferred; provider-neutral binding model enforced |
+| `OPEN-013` | Security / `open` | `CAP-SET-009`, `CAP-STD-002/007/010`, `CAP-INV-002..110`, `CAP-CMD-101..110` | Reversible Class-2 default governance/step-up remains fail-closed via explicit `Class2GovernanceGate` / `Open013PolicyPort` ports |
+| `OPEN-014` | Investigate / `open` | `CAP-INV-002/004/105/107/114` | Referenced Event != stored Artifact != qualified Evidence strictly enforced; no automatic promotion |
+| `OPEN-015` | Studio + Govern / `open` | `CAP-STD-005/008/009/016`, `CAP-INV-112` | Cross-product Tool Call / Automation Run / Response Run provenance bridge bounded to Studio verification ports |
+| `OPEN-019` | Security + Investigate / `open` | `CAP-INV-106` (`NOT_STARTED`) | External dissemination / releasability remains `NOT_STARTED`; internal read-only MSSP (`ADR-0008`) never leaks externally |
+| `REQ-PROD-006` | Canonical Product Spec | `CAP-STD-001/003/009/010` | All 5 Studio execution verbs remain permanently blocked (`400 execution-blocked`); no execution runner inside Studio |
