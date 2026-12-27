@@ -592,6 +592,31 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		if _, err := runCertificationMatrixAudit(tmpUnverifiedProof); err == nil || !strings.Contains(err.Error(), "unverified obligation") {
 			t.Fatalf("expected UNVERIFIED row with proof fields to fail closed, got: %v", err)
 		}
+
+		// R2-F-01: Cross-product & non-HTTP expected_behavior misattribution must fail closed.
+		tmpCrossProd := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			for i, ob := range doc.EngagedObligations {
+				if ob.Status == "COMPLETE" && strings.HasPrefix(ob.Cap, "CAP-INV-") {
+					doc.EngagedObligations[i].ExpectedBehavior = "CMDR Studio " + ob.Cap + " enforces permanent 400 execution-blocked rejection across all five execution verbs."
+					break
+				}
+			}
+		})
+		if _, err := runCertificationMatrixAudit(tmpCrossProd); err == nil || !strings.Contains(err.Error(), "falsely attributes behavior to CMDR Studio") {
+			t.Fatalf("expected cross-product Studio expected_behavior rejection, got: %v", err)
+		}
+
+		tmpNonHTTP := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			for i, ob := range doc.EngagedObligations {
+				if ob.Status == "COMPLETE" && !rowCitesHTTPSurface(ob) {
+					doc.EngagedObligations[i].ExpectedBehavior = "Mounted " + ob.Cap + " HTTP/HTML surface renders state with CSP/no-store headers and server-validated CSRF controls."
+					break
+				}
+			}
+		})
+		if _, err := runCertificationMatrixAudit(tmpNonHTTP); err == nil || !strings.Contains(err.Error(), "falsely claims mounted HTTP/HTML") {
+			t.Fatalf("expected non-HTTP CSP/CSRF expected_behavior rejection, got: %v", err)
+		}
 	})
 
 	t.Run("a05_rejects_nonexistent_and_foreign_branch_audited_commit_in_real_git_repo", func(t *testing.T) {

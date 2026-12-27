@@ -1029,6 +1029,16 @@ func formatBlockerCategoryCell(row CertificationObligationRow) string {
 	return fmt.Sprintf("`%s` — %s", row.BlockerCategory, row.Blocker)
 }
 
+func rowCitesHTTPSurface(row CertificationObligationRow) bool {
+	combined := strings.ToLower(row.Code + " " + row.Tests)
+	for _, marker := range []string{"http", "html", "frontend", ".mjs", "search_page"} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateExpectedBehavior(row CertificationObligationRow) error {
 	eb := strings.TrimSpace(row.ExpectedBehavior)
 	if len(eb) < 20 {
@@ -1044,6 +1054,22 @@ func validateExpectedBehavior(row CertificationObligationRow) error {
 	lowerSummary := strings.ToLower(strings.TrimSpace(row.Summary))
 	if lowerSummary != "" && (lowerEB == lowerSummary || strings.HasPrefix(lowerEB, lowerSummary)) {
 		return fmt.Errorf("complete obligation %s expected_behavior must state testable positive/negative behavior rather than echoing summary verbatim", row.ID)
+	}
+	// Product & layer consistency guards (R2-F-01): prevent cross-product or non-HTTP misattributions.
+	if strings.HasPrefix(lowerEB, "cmdr studio ") && !strings.HasPrefix(row.Cap, "CAP-STD-") {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely attributes behavior to CMDR Studio", row.ID, row.Cap)
+	}
+	if strings.HasPrefix(lowerEB, "investigate ") && !strings.HasPrefix(row.Cap, "CAP-INV-") {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely attributes behavior to Investigate", row.ID, row.Cap)
+	}
+	if strings.HasPrefix(lowerEB, "command ") && !strings.HasPrefix(row.Cap, "CAP-CMD-") {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely attributes behavior to Command", row.ID, row.Cap)
+	}
+	if strings.Contains(lowerEB, "step-up") && row.Cap != "CAP-SET-009" {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely claims Platform Settings Step-Up gating", row.ID, row.Cap)
+	}
+	if strings.Contains(lowerEB, "csp/no-store headers and server-validated csrf") && !rowCitesHTTPSurface(row) {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely claims mounted HTTP/HTML CSP/CSRF surface without citing an HTTP/frontend file", row.ID, row.Cap)
 	}
 	return nil
 }
