@@ -450,6 +450,9 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		// Mutating actionable column of TOTAL ENGAGED row in Markdown must fail closed!
 		es := doc.EngagedSummary
 		oldTotal := fmt.Sprintf("**%d/%d (%.2f%%)**", es.Complete, es.ActionableObligations, es.ActionableCompletenessPercent)
+		if es.ActionableObligations > 0 && es.Complete == es.ActionableObligations {
+			oldTotal = fmt.Sprintf("**%d/%d (all actionable)**", es.Complete, es.ActionableObligations)
+		}
 		tmp3 := mutateMD(t, func(s string) string {
 			return strings.Replace(s, oldTotal, "**999/999 (99.99%)**", 1)
 		})
