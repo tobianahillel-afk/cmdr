@@ -6,12 +6,13 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -207,6 +208,8 @@ type CertificationMatrixAuditSummary struct {
 
 var (
 	certificationCapIDPattern = regexp.MustCompile(`^CAP-[A-Z]+-[0-9]+$`)
+	mdObligationRowPattern    = regexp.MustCompile(`^\| ` + "`OBL-[A-Z0-9-]+`" + ` \|`)
+	mdCapabilityRowPattern    = regexp.MustCompile(`^\| ` + "`CAP-[A-Z]+-[0-9]+`" + ` \|`)
 	allowedObligationStatuses = map[string]bool{
 		"COMPLETE":   true,
 		"PARTIAL":    true,
@@ -395,145 +398,286 @@ type parsedGoTestFile struct {
 	subtests map[string]map[string]bool
 }
 
+func goTestingKindForName(name string) (string, bool) {
+	if name == "TestMain" {
+		return "", false
+	}
+	for _, spec := range []struct {
+		prefix string
+		kind   string
+	}{
+		{"Test", "T"},
+		{"Benchmark", "B"},
+		{"Fuzz", "F"},
+	} {
+		if !strings.HasPrefix(name, spec.prefix) {
+			continue
+		}
+		rest := name[len(spec.prefix):]
+		if rest != "" {
+			r, _ := utf8.DecodeRuneInString(rest)
+			if unicode.IsLower(r) {
+				return "", false
+			}
+		}
+		return spec.kind, true
+	}
+	return "", false
+}
+
+func isPointerToTestingType(expr ast.Expr, testingAliases map[string]bool, dotImported bool, wantType string) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.SelectorExpr:
+		id, ok := x.X.(*ast.Ident)
+		return ok && testingAliases[id.Name] && x.Sel != nil && x.Sel.Name == wantType
+	case *ast.Ident:
+		return dotImported && x.Name == wantType
+	default:
+		return false
+	}
+}
+
+func extractSingleTestingParamName(ft *ast.FuncType, testingAliases map[string]bool, dotImported bool, wantType string) (string, bool) {
+	if ft == nil || ft.Params == nil {
+		return "", false
+	}
+	if ft.TypeParams != nil && ft.TypeParams.NumFields() > 0 {
+		return "", false
+	}
+	if ft.Results != nil && ft.Results.NumFields() > 0 {
+		return "", false
+	}
+	if len(ft.Params.List) != 1 {
+		return "", false
+	}
+	field := ft.Params.List[0]
+	if len(field.Names) > 1 {
+		return "", false
+	}
+	if !isPointerToTestingType(field.Type, testingAliases, dotImported, wantType) {
+		return "", false
+	}
+	if len(field.Names) == 1 {
+		return field.Names[0].Name, true
+	}
+	return "", true
+}
+
+func collectGoSubtests(body *ast.BlockStmt, testingAliases map[string]bool, dotImported bool, wantType string, activeIdents map[string]bool, out map[string]bool) {
+	if body == nil || len(activeIdents) == 0 {
+		return
+	}
+	var walk func(n ast.Node, idents map[string]bool)
+	walk = func(n ast.Node, idents map[string]bool) {
+		if n == nil {
+			return
+		}
+		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 2 {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "Run" {
+				if recv, ok := sel.X.(*ast.Ident); ok && idents[recv.Name] {
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						validCB := false
+						var nestedLit *ast.FuncLit
+						var nestedParam string
+						switch cb := call.Args[1].(type) {
+						case *ast.FuncLit:
+							if pName, ok := extractSingleTestingParamName(cb.Type, testingAliases, dotImported, wantType); ok {
+								validCB = true
+								nestedLit = cb
+								nestedParam = pName
+							}
+						case *ast.Ident, *ast.SelectorExpr:
+							validCB = true
+						}
+						if validCB {
+							if unq, err := strconv.Unquote(lit.Value); err == nil && unq != "" {
+								out[unq] = true
+							}
+							if nestedLit != nil && nestedLit.Body != nil {
+								nextIdents := make(map[string]bool, len(idents)+1)
+								for k, v := range idents {
+									nextIdents[k] = v
+								}
+								if nestedParam != "" && nestedParam != "_" {
+									nextIdents[nestedParam] = true
+								}
+								for _, st := range nestedLit.Body.List {
+									walk(st, nextIdents)
+								}
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			if call, ok := child.(*ast.CallExpr); ok {
+				walk(call, idents)
+				return false
+			}
+			return true
+		})
+	}
+	for _, st := range body.List {
+		walk(st, activeIdents)
+	}
+}
+
 func parseGoTestSymbols(absPath string, src []byte) (*parsedGoTestFile, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, absPath, src, 0)
 	if err != nil {
 		return nil, fmt.Errorf("parse Go test AST %s: %w", absPath, err)
 	}
+	testingAliases := make(map[string]bool)
+	dotImported := false
+	for _, imp := range file.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		unq, uErr := strconv.Unquote(imp.Path.Value)
+		if uErr != nil || unq != "testing" {
+			continue
+		}
+		if imp.Name == nil {
+			testingAliases["testing"] = true
+		} else if imp.Name.Name == "." {
+			dotImported = true
+		} else if imp.Name.Name != "_" {
+			testingAliases[imp.Name.Name] = true
+		}
+	}
 	out := &parsedGoTestFile{
 		funcs:    make(map[string]bool),
 		subtests: make(map[string]map[string]bool),
 	}
+	if len(testingAliases) == 0 && !dotImported {
+		return out, nil
+	}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Recv != nil || fn.Name == nil {
+		if !ok || fn.Recv != nil || fn.Name == nil || fn.Body == nil {
 			continue
 		}
 		name := fn.Name.Name
-		if !strings.HasPrefix(name, "Test") && !strings.HasPrefix(name, "Fuzz") && !strings.HasPrefix(name, "Benchmark") {
+		wantType, validName := goTestingKindForName(name)
+		if !validName {
+			continue
+		}
+		paramName, validSig := extractSingleTestingParamName(fn.Type, testingAliases, dotImported, wantType)
+		if !validSig {
 			continue
 		}
 		out.funcs[name] = true
-		if fn.Body == nil {
-			continue
-		}
-		subs := make(map[string]bool)
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) < 2 {
-				return true
+		if (wantType == "T" || wantType == "B") && paramName != "" && paramName != "_" {
+			subs := make(map[string]bool)
+			collectGoSubtests(fn.Body, testingAliases, dotImported, wantType, map[string]bool{paramName: true}, subs)
+			if len(subs) > 0 {
+				out.subtests[name] = subs
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel == nil || sel.Sel.Name != "Run" {
-				return true
-			}
-			lit, ok := call.Args[0].(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			if unq, uErr := strconv.Unquote(lit.Value); uErr == nil && unq != "" {
-				subs[unq] = true
-			}
-			return true
-		})
-		if len(subs) > 0 {
-			out.subtests[name] = subs
 		}
 	}
 	return out, nil
 }
 
-// parseNodeTestSymbols tokenizes JS/MJS source respecting comments, string literals,
-// and template literals, extracting only real top-level/nested node:test calls
-// test("name", ...) / it('name', ...) and ignoring identifiers inside comments or strings.
-func parseNodeTestSymbols(src []byte) map[string]bool {
-	s := string(src)
-	n := len(s)
-	out := make(map[string]bool)
+type jsTokKind int
+
+const (
+	jsTokIdent jsTokKind = iota + 1
+	jsTokString
+	jsTokPunct
+	jsTokOther
+)
+
+type jsToken struct {
+	kind jsTokKind
+	val  string
+}
+
+var jsRegexPrecedingKeywords = map[string]bool{
+	"return": true, "case": true, "throw": true, "typeof": true,
+	"void": true, "delete": true, "in": true, "of": true,
+	"yield": true, "await": true, "else": true, "do": true, "new": true,
+}
+
+// tokenizeJS lexes JS/MJS source respecting comments, quoted strings, nested template literals
+// (${...} brace stacks), and regex literals (/.../flags with [...] character classes).
+func tokenizeJS(src string) []jsToken {
+	n := len(src)
+	var toks []jsToken
 	isIdentStart := func(c byte) bool {
 		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
 	}
 	isIdentPart := func(c byte) bool {
 		return isIdentStart(c) || (c >= '0' && c <= '9')
 	}
-	skipWSAndComments := func(i int) int {
-		for i < n {
-			c := s[i]
-			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-				i++
-				continue
-			}
-			if c == '/' && i+1 < n && s[i+1] == '/' {
-				i += 2
-				for i < n && s[i] != '\n' {
-					i++
-				}
-				continue
-			}
-			if c == '/' && i+1 < n && s[i+1] == '*' {
-				i += 2
-				for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
-					i++
-				}
-				if i+1 < n {
-					i += 2
-				}
-				continue
-			}
-			break
+	canPrecedeRegex := func() bool {
+		if len(toks) == 0 {
+			return true
 		}
-		return i
+		last := toks[len(toks)-1]
+		if last.kind == jsTokIdent {
+			return jsRegexPrecedingKeywords[last.val]
+		}
+		if last.kind == jsTokPunct {
+			switch last.val {
+			case "(", "[", "{", ",", ";", ":", "?", "=", "!", "&", "|", "^", "~", "+", "-", "*", "%", "<", ">":
+				return true
+			}
+		}
+		return false
 	}
-	readQuoted := func(i int) (string, int, bool) {
-		if i >= n || (s[i] != '"' && s[i] != '\'') {
-			return "", i, false
-		}
-		quote := s[i]
-		start := i
-		i++
+
+	// templateStack tracks open brace depths inside `${ ... }` template interpolations.
+	var templateStack []int
+	braceDepth := 0
+	i := 0
+	skipTemplateChunk := func() {
 		for i < n {
-			if s[i] == '\\' && i+1 < n {
+			if src[i] == '\\' && i+1 < n {
 				i += 2
 				continue
 			}
-			if s[i] == quote {
-				raw := s[start : i+1]
+			if src[i] == '`' {
 				i++
-				if quote == '"' {
-					if unq, err := strconv.Unquote(raw); err == nil {
-						return unq, i, true
-					}
-					return "", i, false
-				}
-				inner := raw[1 : len(raw)-1]
-				inner = strings.ReplaceAll(inner, `\'`, `'`)
-				inner = strings.ReplaceAll(inner, `\\`, `\`)
-				return inner, i, true
+				toks = append(toks, jsToken{kind: jsTokOther, val: "`"})
+				return
+			}
+			if src[i] == '$' && i+1 < n && src[i+1] == '{' {
+				i += 2
+				braceDepth++
+				templateStack = append(templateStack, braceDepth)
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+				return
 			}
 			i++
 		}
-		return "", n, false
 	}
 
-	var prevNonWS byte
-	i := 0
 	for i < n {
-		c := s[i]
+		c := src[i]
 		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 			i++
 			continue
 		}
-		if c == '/' && i+1 < n && s[i+1] == '/' {
+		if c == '/' && i+1 < n && src[i+1] == '/' {
 			i += 2
-			for i < n && s[i] != '\n' {
+			for i < n && src[i] != '\n' {
 				i++
 			}
 			continue
 		}
-		if c == '/' && i+1 < n && s[i+1] == '*' {
+		if c == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
-			for i+1 < n && !(s[i] == '*' && s[i+1] == '/') {
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
 				i++
 			}
 			if i+1 < n {
@@ -541,47 +685,224 @@ func parseNodeTestSymbols(src []byte) map[string]bool {
 			}
 			continue
 		}
-		if c == '"' || c == '\'' || c == '`' {
-			quote := c
+		if c == '/' && canPrecedeRegex() {
 			i++
-			for i < n {
-				if s[i] == '\\' && i+1 < n {
+			inClass := false
+			for i < n && src[i] != '\n' {
+				if src[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}
-				if s[i] == quote {
+				if src[i] == '[' {
+					inClass = true
+				} else if src[i] == ']' {
+					inClass = false
+				} else if src[i] == '/' && !inClass {
 					i++
+					for i < n && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
+						i++
+					}
 					break
 				}
 				i++
 			}
-			prevNonWS = quote
+			toks = append(toks, jsToken{kind: jsTokOther, val: "/re/"})
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote := c
+			start := i
+			i++
+			for i < n {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if src[i] == quote {
+					raw := src[start : i+1]
+					i++
+					var val string
+					if quote == '"' {
+						if unq, err := strconv.Unquote(raw); err == nil {
+							val = unq
+						}
+					} else {
+						inner := raw[1 : len(raw)-1]
+						inner = strings.ReplaceAll(inner, `\'`, `'`)
+						inner = strings.ReplaceAll(inner, `\\`, `\`)
+						val = inner
+					}
+					toks = append(toks, jsToken{kind: jsTokString, val: val})
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '`' {
+			i++
+			skipTemplateChunk()
+			continue
+		}
+		if c == '{' {
+			braceDepth++
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+			i++
+			continue
+		}
+		if c == '}' {
+			if len(templateStack) > 0 && templateStack[len(templateStack)-1] == braceDepth {
+				templateStack = templateStack[:len(templateStack)-1]
+				braceDepth--
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+				i++
+				skipTemplateChunk()
+				continue
+			}
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+			i++
 			continue
 		}
 		if isIdentStart(c) {
 			start := i
 			i++
-			for i < n && isIdentPart(s[i]) {
+			for i < n && isIdentPart(src[i]) {
 				i++
 			}
-			ident := s[start:i]
-			if (ident == "test" || ident == "it") && prevNonWS != '.' {
-				j := skipWSAndComments(i)
-				if j < n && s[j] == '(' {
-					k := skipWSAndComments(j + 1)
-					if name, nextIdx, ok := readQuoted(k); ok && strings.TrimSpace(name) != "" {
-						out[name] = true
-						i = nextIdx
-						prevNonWS = '"'
-						continue
-					}
-				}
-			}
-			prevNonWS = 'a'
+			toks = append(toks, jsToken{kind: jsTokIdent, val: src[start:i]})
 			continue
 		}
-		prevNonWS = c
+		if c >= '0' && c <= '9' {
+			start := i
+			i++
+			for i < n && (isIdentPart(src[i]) || src[i] == '.') {
+				i++
+			}
+			toks = append(toks, jsToken{kind: jsTokOther, val: src[start:i]})
+			continue
+		}
+		toks = append(toks, jsToken{kind: jsTokPunct, val: string(c)})
 		i++
+	}
+	return toks
+}
+
+func hasNodeTestImport(toks []jsToken) bool {
+	for i := 0; i < len(toks); i++ {
+		// import ... from "node:test"
+		if toks[i].kind == jsTokIdent && toks[i].val == "from" && i+1 < len(toks) && toks[i+1].kind == jsTokString && toks[i+1].val == "node:test" {
+			return true
+		}
+		// require("node:test")
+		if toks[i].kind == jsTokIdent && toks[i].val == "require" && i+3 < len(toks) &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" &&
+			toks[i+2].kind == jsTokString && toks[i+2].val == "node:test" &&
+			toks[i+3].kind == jsTokPunct && toks[i+3].val == ")" {
+			return true
+		}
+	}
+	return false
+}
+
+// jsOptionsObjHasSkipOrTodo inspects a `{ ... }` options object literal at toks[openIdx]
+// returning (closingIdx, hasSkipOrTodo, ok). Any `skip` or `todo` property whose value is
+// anything other than literal `false` is rejected fail-closed.
+func jsOptionsObjHasSkipOrTodo(toks []jsToken, openIdx int) (int, bool, bool) {
+	if openIdx >= len(toks) || toks[openIdx].kind != jsTokPunct || toks[openIdx].val != "{" {
+		return openIdx, false, false
+	}
+	depth := 0
+	for i := openIdx; i < len(toks); i++ {
+		if toks[i].kind == jsTokPunct {
+			if toks[i].val == "{" {
+				depth++
+				continue
+			}
+			if toks[i].val == "}" {
+				depth--
+				if depth == 0 {
+					return i, false, true
+				}
+				continue
+			}
+		}
+		if depth == 1 && (toks[i].kind == jsTokIdent || toks[i].kind == jsTokString) && (toks[i].val == "skip" || toks[i].val == "todo") {
+			// Check whether this token is a property key (preceded by `{` or `,`, followed by `:`, `,`, or `}` for shorthand)
+			prevOK := i > openIdx && toks[i-1].kind == jsTokPunct && (toks[i-1].val == "{" || toks[i-1].val == ",")
+			if !prevOK {
+				continue
+			}
+			if i+1 < len(toks) && toks[i+1].kind == jsTokPunct && toks[i+1].val == ":" {
+				if i+2 < len(toks) && toks[i+2].kind == jsTokIdent && toks[i+2].val == "false" &&
+					i+3 < len(toks) && toks[i+3].kind == jsTokPunct && (toks[i+3].val == "," || toks[i+3].val == "}") {
+					continue
+				}
+				return i, true, true
+			}
+			// Shorthand `{ skip }` or `{ todo }` is truthy/dynamic -> reject fail-closed
+			if i+1 < len(toks) && toks[i+1].kind == jsTokPunct && (toks[i+1].val == "," || toks[i+1].val == "}") {
+				return i, true, true
+			}
+		}
+	}
+	return len(toks), true, false
+}
+
+// parseNodeTestSymbols extracts active (non-skipped, non-todo) node:test test/it calls from
+// a JS/MJS test file that explicitly imports "node:test".
+func parseNodeTestSymbols(src []byte) map[string]bool {
+	toks := tokenizeJS(string(src))
+	out := make(map[string]bool)
+	if !hasNodeTestImport(toks) {
+		return out
+	}
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind != jsTokIdent || (toks[i].val != "test" && toks[i].val != "it") {
+			continue
+		}
+		if i > 0 {
+			prev := toks[i-1]
+			if prev.kind == jsTokPunct && prev.val == "." {
+				continue
+			}
+			if prev.kind == jsTokIdent && prev.val == "new" {
+				continue
+			}
+		}
+		if i+4 >= len(toks) {
+			continue
+		}
+		if toks[i+1].kind != jsTokPunct || toks[i+1].val != "(" {
+			continue
+		}
+		if toks[i+2].kind != jsTokString || strings.TrimSpace(toks[i+2].val) == "" {
+			continue
+		}
+		// Must have comma + 2nd argument (reject 1-arg `test("name")`)
+		if toks[i+3].kind != jsTokPunct || toks[i+3].val != "," {
+			continue
+		}
+		arg2 := i + 4
+		if toks[arg2].kind == jsTokPunct && toks[arg2].val == ")" {
+			continue
+		}
+		if toks[arg2].kind == jsTokPunct && toks[arg2].val == "{" {
+			closeIdx, skipped, ok := jsOptionsObjHasSkipOrTodo(toks, arg2)
+			if !ok || skipped {
+				continue
+			}
+			// Options object must be followed by `, <callback>`
+			if closeIdx+2 >= len(toks) || toks[closeIdx+1].kind != jsTokPunct || toks[closeIdx+1].val != "," {
+				continue
+			}
+			if toks[closeIdx+2].kind == jsTokPunct && toks[closeIdx+2].val == ")" {
+				continue
+			}
+		}
+		out[toks[i+2].val] = true
 	}
 	return out
 }
@@ -591,22 +912,20 @@ type certificationSymbolIndex struct {
 	goFiles    map[string]*parsedGoTestFile
 	jsFiles    map[string]map[string]bool
 	gitCommits map[string]bool
-	hasGit     bool
+	headCommit string
 }
 
 func newCertificationSymbolIndex(root string) *certificationSymbolIndex {
-	_, err := os.Stat(filepath.Join(root, ".git"))
 	return &certificationSymbolIndex{
 		root:       root,
 		goFiles:    make(map[string]*parsedGoTestFile),
 		jsFiles:    make(map[string]map[string]bool),
 		gitCommits: make(map[string]bool),
-		hasGit:     err == nil,
 	}
 }
 
 func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error {
-	if strings.HasSuffix(relFile, ".go") {
+	if strings.HasSuffix(relFile, "_test.go") {
 		parsed, ok := idx.goFiles[relFile]
 		if !ok {
 			src, err := readRepoFile(idx.root, relFile)
@@ -624,19 +943,19 @@ func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error 
 			parent := symbol[:slash]
 			sub := symbol[slash+1:]
 			if !parsed.funcs[parent] {
-				return fmt.Errorf("Go test symbol %q not found in %s (missing parent %q)", symbol, relFile, parent)
+				return fmt.Errorf("Go test symbol %q not found in %s (missing valid Go test parent %q)", symbol, relFile, parent)
 			}
 			if sub == "" || !parsed.subtests[parent][sub] {
-				return fmt.Errorf("Go subtest %q not found in %s::%s", sub, relFile, parent)
+				return fmt.Errorf("Go subtest %q not found on active testing parameter in %s::%s", sub, relFile, parent)
 			}
 			return nil
 		}
 		if !parsed.funcs[symbol] {
-			return fmt.Errorf("Go test function %q not found as top-level Test*/Fuzz*/Benchmark* in %s", symbol, relFile)
+			return fmt.Errorf("Go test function %q not found as valid top-level Go testing function in %s", symbol, relFile)
 		}
 		return nil
 	}
-	if strings.HasSuffix(relFile, ".mjs") || strings.HasSuffix(relFile, ".js") {
+	if strings.HasSuffix(relFile, ".test.mjs") || strings.HasSuffix(relFile, ".test.js") {
 		syms, ok := idx.jsFiles[relFile]
 		if !ok {
 			src, err := readRepoFile(idx.root, relFile)
@@ -647,21 +966,25 @@ func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error 
 			idx.jsFiles[relFile] = syms
 		}
 		if !syms[symbol] {
-			return fmt.Errorf("node:test symbol %q not found in %s", symbol, relFile)
+			return fmt.Errorf("active node:test symbol %q not found in %s", symbol, relFile)
 		}
 		return nil
 	}
-	return fmt.Errorf("unsupported test file extension for symbol verification: %q", relFile)
+	return fmt.Errorf("test symbol file %q must end with _test.go, .test.mjs, or .test.js", relFile)
 }
 
 func (idx *certificationSymbolIndex) verifyGitCommit(commit string) error {
-	if !idx.hasGit {
-		return nil
-	}
 	if idx.gitCommits[commit] {
 		return nil
 	}
-	if err := ensureGitCommit(idx.root, commit); err != nil {
+	if idx.headCommit == "" {
+		head, err := localGitHead(idx.root)
+		if err != nil {
+			return fmt.Errorf("resolve local git HEAD: %w", err)
+		}
+		idx.headCommit = head
+	}
+	if err := ensureGitAncestor(idx.root, commit, idx.headCommit); err != nil {
 		return err
 	}
 	idx.gitCommits[commit] = true
@@ -706,6 +1029,25 @@ func formatBlockerCategoryCell(row CertificationObligationRow) string {
 	return fmt.Sprintf("`%s` — %s", row.BlockerCategory, row.Blocker)
 }
 
+func validateExpectedBehavior(row CertificationObligationRow) error {
+	eb := strings.TrimSpace(row.ExpectedBehavior)
+	if len(eb) < 20 {
+		return fmt.Errorf("complete obligation %s requires a substantive expected_behavior invariant (>= 20 chars)", row.ID)
+	}
+	lowerEB := strings.ToLower(eb)
+	if disallowedExpectedBehaviorPlaceholders[lowerEB] {
+		return fmt.Errorf("complete obligation %s expected_behavior %q is a disallowed placeholder", row.ID, eb)
+	}
+	if strings.Contains(lowerEB, "verified via positive and adversarial negative assertions against") {
+		return fmt.Errorf("complete obligation %s expected_behavior uses disallowed boilerplate template", row.ID)
+	}
+	lowerSummary := strings.ToLower(strings.TrimSpace(row.Summary))
+	if lowerSummary != "" && (lowerEB == lowerSummary || strings.HasPrefix(lowerEB, lowerSummary)) {
+		return fmt.Errorf("complete obligation %s expected_behavior must state testable positive/negative behavior rather than echoing summary verbatim", row.ID)
+	}
+	return nil
+}
+
 func runCertificationMatrixAuditWithOptions(root string, opts certificationMatrixAuditOptions) (CertificationMatrixAuditSummary, error) {
 	summary := CertificationMatrixAuditSummary{
 		DatasetPath:  certificationObligationsJSONPath,
@@ -722,8 +1064,8 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		summary.ForbiddenOverclaimsDetected++
 		return summary, fmt.Errorf("%s contains forbidden overclaim/stale path %q", certificationObligationsJSONPath, forbidden)
 	}
-	if strings.Contains(string(rawJSON), `"EXTERNAL_BLOCKED"`) {
-		return summary, fmt.Errorf("%s contains deprecated coarse status EXTERNAL_BLOCKED; must use BLOCKED + 4 canonical A08 blocker categories", certificationObligationsJSONPath)
+	if strings.Contains(rawLower, "external_blocked") {
+		return summary, fmt.Errorf("%s contains deprecated coarse EXTERNAL_BLOCKED reference; must use BLOCKED + 4 canonical A08 blocker categories", certificationObligationsJSONPath)
 	}
 
 	var doc CertificationObligationsDataset
@@ -856,9 +1198,8 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 
 		// A05: Disk-verified code/test files & Go AST / node:test symbol proof verification
 		if row.Status == "COMPLETE" {
-			eb := strings.TrimSpace(row.ExpectedBehavior)
-			if len(eb) < 12 || disallowedExpectedBehaviorPlaceholders[strings.ToLower(eb)] {
-				return fmt.Errorf("complete obligation %s requires a substantive expected_behavior invariant", row.ID)
+			if err := validateExpectedBehavior(row); err != nil {
+				return err
 			}
 			if !row.PositiveNegativeVerified {
 				return fmt.Errorf("complete obligation %s must set positive_negative_verified=true", row.ID)
@@ -869,7 +1210,7 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 			}
 			if opts.checkGitCommits {
 				if err := symIdx.verifyGitCommit(commit); err != nil {
-					return fmt.Errorf("complete obligation %s audited_commit %s not present in git history: %w", row.ID, commit, err)
+					return fmt.Errorf("complete obligation %s audited_commit %s not an ancestor of HEAD: %w", row.ID, commit, err)
 				}
 			}
 
@@ -936,9 +1277,9 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 				}
 				verifiedSymbolsTotal++
 			}
-		} else if row.Status == "ABSENT" {
+		} else if row.Status == "ABSENT" || row.Status == "UNVERIFIED" {
 			if len(row.VerifiedTestSymbols) > 0 || row.PositiveNegativeVerified {
-				return fmt.Errorf("absent obligation %s must not claim verified_test_symbols or positive_negative_verified", row.ID)
+				return fmt.Errorf("%s obligation %s must not claim verified_test_symbols or positive_negative_verified", strings.ToLower(row.Status), row.ID)
 			}
 		}
 		return nil
@@ -1352,17 +1693,48 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		return summary, fmt.Errorf("read %s: %w", certificationMatrixMarkdownPath, err)
 	}
 	mdText := string(mdBytes)
-	if forbidden, found := containsForbiddenMatrixText(strings.ToLower(mdText)); found {
+	mdLower := strings.ToLower(mdText)
+	if forbidden, found := containsForbiddenMatrixText(mdLower); found {
 		summary.ForbiddenOverclaimsDetected++
 		return summary, fmt.Errorf("%s contains forbidden overclaim/stale path %q", certificationMatrixMarkdownPath, forbidden)
 	}
-	if strings.Contains(mdText, "| `EXTERNAL_BLOCKED` |") {
-		return summary, fmt.Errorf("%s contains deprecated coarse status badge | `EXTERNAL_BLOCKED` |", certificationMatrixMarkdownPath)
+	if strings.Contains(mdLower, "external_blocked") {
+		return summary, fmt.Errorf("%s contains deprecated coarse EXTERNAL_BLOCKED reference; must use BLOCKED + 4 canonical A08 blocker categories", certificationMatrixMarkdownPath)
+	}
+
+	// Header parity: Campaign, Certification Lot, and Reconciled Runtime main Commit (F-03)
+	if !strings.Contains(mdText, fmt.Sprintf("(`%s`)", doc.CertificationLot)) {
+		return summary, fmt.Errorf("%s heading missing certification_lot %q", certificationMatrixMarkdownPath, doc.CertificationLot)
+	}
+	if !strings.Contains(mdText, fmt.Sprintf("- **Campaign:** `%s` (Certification Lot `%s`)", doc.CampaignID, doc.CertificationLot)) {
+		return summary, fmt.Errorf("%s campaign header does not match dataset (%s / %s)", certificationMatrixMarkdownPath, doc.CampaignID, doc.CertificationLot)
+	}
+	if !strings.Contains(mdText, fmt.Sprintf("- **Reconciled Runtime `main` Commit:** `%s`", doc.ReconciledMainCommit)) {
+		return summary, fmt.Errorf("%s reconciled_main_commit header does not match dataset %q", certificationMatrixMarkdownPath, doc.ReconciledMainCommit)
 	}
 
 	mdLines := make(map[string]bool)
+	mdOblRowCount := 0
+	mdCapRowCount := 0
 	for _, rawLine := range strings.Split(mdText, "\n") {
-		mdLines[strings.TrimRight(rawLine, "\r")] = true
+		ln := strings.TrimRight(rawLine, "\r")
+		mdLines[ln] = true
+		if mdObligationRowPattern.MatchString(ln) {
+			mdOblRowCount++
+		}
+		if mdCapabilityRowPattern.MatchString(ln) {
+			mdCapRowCount++
+		}
+	}
+
+	// Exact Markdown row cardinality parity (F-05: rejects extra fabricated obligation or capability rows)
+	expectedOblCount := len(doc.EngagedObligations) + len(doc.BoundedPreparations)
+	if mdOblRowCount != expectedOblCount {
+		return summary, fmt.Errorf("%s obligation row count (%d) != dataset count (%d)", certificationMatrixMarkdownPath, mdOblRowCount, expectedOblCount)
+	}
+	expectedCapCount := len(doc.CapabilityDashboard) + len(doc.BoundedPreparationsDashboard)
+	if mdCapRowCount != expectedCapCount {
+		return summary, fmt.Errorf("%s capability dashboard row count (%d) != dataset count (%d)", certificationMatrixMarkdownPath, mdCapRowCount, expectedCapCount)
 	}
 
 	formatActionableCell := func(complete, actionable int, pct float64) string {

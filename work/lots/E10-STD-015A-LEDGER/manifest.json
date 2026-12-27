@@ -19,10 +19,10 @@
     "permissions": [
       "perm.studio.library.read",
       "perm.studio.artifact.manage",
-      "perm.platform-settings.secret-ref.read",
+      "perm.platform-settings.secret-reference.read",
       "perm.platform-settings.model-provider.read",
       "perm.platform-settings.integration.read",
-      "perm.platform-settings.sandbox.read"
+      "perm.platform-settings.sandbox-environment.read"
     ],
     "open_decisions": [],
     "implementation_contracts": [
