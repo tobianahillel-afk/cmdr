@@ -155,7 +155,6 @@ func newTestStudioHTTPStack(t *testing.T) *studioHTTPTestEnv {
 		EligibilitySvc: eligSvc,
 		DependencySvc:  boundarySvc,
 		ToolCallSvc:    callSvc,
-		SkillStore:     skillStore,
 		SkillSvc:       skillSvc,
 		RuntimeHealthReporterResolver: func(r *http.Request, auth AuthContext) (AuthenticatedRuntimeHealthReporter, bool) {
 			if r.Header.Get("X-Test-Server-Health-Reporter") == "health-ctrl" {

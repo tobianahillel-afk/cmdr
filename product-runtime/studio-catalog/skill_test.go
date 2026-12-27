@@ -155,11 +155,11 @@ func TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle(t *testing.T
 		TenantRef: "tenant-a", SkillID: "sk-triage-01", ExpectedRevision: updated.Revision,
 		TargetState: SkillStateReviewReady, Reason: "ready for studio review",
 	})
-	if errEnv != nil || revReady.FunctionalState != SkillStateReviewReady || !revReady.Version.IsImmutable || valRes == nil || !valRes.Valid {
+	if errEnv != nil || revReady.FunctionalState != SkillStateReviewReady || revReady.Version.IsImmutable || valRes == nil || !valRes.Valid {
 		t.Fatalf("draft->review-ready failed: %v %+v %+v", errEnv, revReady, valRes)
 	}
 
-	// Immutable once in review-ready: draft edits rejected with 400 immutable-asset-mutation.
+	// Non-mutable while in review-ready: draft edits rejected with 400 immutable-asset-mutation.
 	if _, immErr := svc.UpdateDraftSkill(ctx, designer, UpdateDraftSkillRequest{
 		TenantRef: "tenant-a", SkillID: "sk-triage-01", ExpectedRevision: revReady.Revision,
 		Purpose: "mutate immutable", Reason: "should fail",
@@ -171,7 +171,7 @@ func TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle(t *testing.T
 		TenantRef: "tenant-a", SkillID: "sk-triage-01", ExpectedRevision: revReady.Revision,
 		TargetState: SkillStateAvailable, Reason: "approved for reuse",
 	})
-	if errEnv != nil || avail.FunctionalState != SkillStateAvailable || valRes2 == nil || !valRes2.Valid {
+	if errEnv != nil || avail.FunctionalState != SkillStateAvailable || !avail.Version.IsImmutable || valRes2 == nil || !valRes2.Valid {
 		t.Fatalf("review-ready->available failed: %v %+v", errEnv, avail)
 	}
 
@@ -234,7 +234,7 @@ func TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle(t *testing.T
 	}
 	v2Sup, _, errEnv := svc2.TransitionSkillState(ctx, designer, TransitionSkillStateRequest{
 		TenantRef: "tenant-a", SkillID: "sk-triage-01", ExpectedRevision: v2Dep.Revision,
-		TargetState: SkillStateSuperseded, SupersededBySkillID: repl.ID, Reason: "superseded by sk-triage-v2",
+		TargetState: SkillStateSuperseded, SupersededBySkillID: repl.ID, Reason: "superseded by newer replacement skill",
 	})
 	if errEnv != nil || v2Sup.FunctionalState != SkillStateSuperseded || v2Sup.SupersededBy != repl.ID {
 		t.Fatalf("superseded failed: %v %+v", errEnv, v2Sup)
@@ -1137,5 +1137,250 @@ func TestCAPSTD010_ServiceAndStoreDefensiveBranches(t *testing.T) {
 	refSup, errEnv := svc.ProjectSkillForConsumer(ctx, designer, SkillConsumerProjectionRequest{TenantRef: "tenant-a", SkillID: skSup.ID, ConsumerProduct: "command"})
 	if errEnv != nil || !strings.Contains(refSup.DeprecationWarning, "superseded") {
 		t.Fatalf("expected superseded warning in consumer projection, got %v %+v", errEnv, refSup)
+	}
+}
+
+func TestCAPSTD010_L2Round1SecurityAndLifecycleRegressions(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemorySkillStore()
+	toolStore := NewInMemoryToolStore()
+	svc := NewSkillService(store, toolStore)
+
+	designerA := NewAuthContext("designer-a", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioSkillRead, PermStudioSkillManage).
+		WithEnvironment("env-prod", "env-prod")
+	designerMultiEnv := NewAuthContext("designer-multi", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioSkillRead, PermStudioSkillManage).
+		WithAuthorizedEnvironments("env-prod", "env-staging")
+
+	// P1-1 Repro A/B/C/D/E/F: return-route authorization, AUDIT-L cross-tenant scrubbing, invalid principal fail-closed, req.EnvironmentID enforcement.
+	skProd, errEnv := svc.CreateDraftSkill(ctx, designerA, baseSkillDraftReq("sk-p11-prod"))
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	skDis, errEnv := svc.CreateDraftSkill(ctx, designerA, baseSkillDraftReq("sk-p11-disabled"))
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	if _, _, errEnv := svc.TransitionSkillState(ctx, designerA, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: skDis.ID, ExpectedRevision: skDis.Revision, TargetState: SkillStateDisabled, Reason: "disable",
+	}); errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	// Repro A: Unauthorized /studio/control-room & disabled /studio/skills/sk-p11-disabled must NOT echo back verbatim!
+	refUnauth, errEnv := svc.ProjectSkillForConsumer(ctx, designerA, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: skProd.ID,
+		ConsumerProduct: "studio", ReturnOrigin: "/studio/control-room",
+	})
+	if errEnv != nil {
+		t.Fatalf("unexpected error on fallback return route: %v", errEnv)
+	}
+	if refUnauth.ReturnOrigin == "/studio/control-room" || refUnauth.ReturnOrigin != refUnauth.ContextEnvelope.ReturnOrigin {
+		t.Fatalf("P1-1 Repro A failed: unauthorized return origin leaked: ref=%q env=%q", refUnauth.ReturnOrigin, refUnauth.ContextEnvelope.ReturnOrigin)
+	}
+	refDisRet, errEnv := svc.ProjectSkillForConsumer(ctx, designerA, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: skProd.ID,
+		ConsumerProduct: "studio", ReturnOrigin: "/studio/skills/" + skDis.ID,
+	})
+	if errEnv != nil {
+		t.Fatalf("unexpected error on disabled return route: %v", errEnv)
+	}
+	if strings.Contains(refDisRet.ReturnOrigin, skDis.ID) || refDisRet.ReturnOrigin != refDisRet.ContextEnvelope.ReturnOrigin {
+		t.Fatalf("P1-1 Repro A disabled route leaked: ref=%q env=%q", refDisRet.ReturnOrigin, refDisRet.ContextEnvelope.ReturnOrigin)
+	}
+	// Repro B: MSSP cross-tenant projection scrubs ReturnOrigin cleanly in BOTH ref and ContextEnvelope.
+	designerB := NewAuthContext("designer-b", "tenant-b", []string{"tenant-b"},
+		PermStudioLibraryRead, PermStudioSkillRead, PermStudioSkillManage).
+		WithEnvironment("env-prod", "env-prod")
+	reqB := baseSkillDraftReq("sk-p11-tenantb")
+	reqB.TenantRef = "tenant-b"
+	if _, errEnv := svc.CreateDraftSkill(ctx, designerB, reqB); errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	msspA := NewAuthContext("mssp-a", "tenant-a", []string{"tenant-a", "tenant-b"},
+		PermStudioLibraryRead, PermStudioSkillRead).
+		WithEnvironment("env-prod", "env-prod")
+	refMSSP, errEnv := svc.ProjectSkillForConsumer(ctx, msspA, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-b", EnvironmentID: "env-prod", SkillID: "sk-p11-tenantb",
+		ConsumerProduct: "studio", ReturnOrigin: "/studio/skills/" + skProd.ID,
+	})
+	if errEnv != nil {
+		t.Fatalf("MSSP read projection failed: %v", errEnv)
+	}
+	if refMSSP.ReturnOrigin != "" || refMSSP.ContextEnvelope.ReturnOrigin != "" {
+		t.Fatalf("P1-1 Repro B cross-tenant return origin leak: ref=%q env=%q", refMSSP.ReturnOrigin, refMSSP.ContextEnvelope.ReturnOrigin)
+	}
+	// Repro C: Invalid principal ("*") fails closed with 403.
+	badPrincipal := NewAuthContext("*", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioSkillRead).WithEnvironment("env-prod", "env-prod")
+	if _, e := svc.ProjectSkillForConsumer(ctx, badPrincipal, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: skProd.ID, ConsumerProduct: "studio",
+	}); e == nil || e.HTTPStatus != 403 {
+		t.Fatalf("P1-1 Repro C expected 403 for wildcard principal, got %v", e)
+	}
+	// Repro D: Same-tenant Command/Investigate collection return origin aligns BOTH ref.ReturnOrigin and ContextEnvelope.ReturnOrigin!
+	refInv, errEnv := svc.ProjectSkillForConsumer(ctx, designerA, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: skProd.ID,
+		ConsumerProduct: "investigate", ReturnOrigin: "/investigate/cases",
+	})
+	if errEnv != nil || refInv.ReturnOrigin != "/investigate/cases" || refInv.ContextEnvelope.ReturnOrigin != "/investigate/cases" {
+		t.Fatalf("P1-1 Repro D split-brain return origin: ref=%q env=%q (%v)", refInv.ReturnOrigin, refInv.ContextEnvelope.ReturnOrigin, errEnv)
+	}
+	// Repro E: Unauthorized req.EnvironmentID fails closed 403 cross-scope-blocked.
+	if _, e := svc.ProjectSkillForConsumer(ctx, designerA, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-staging", SkillID: skProd.ID, ConsumerProduct: "investigate",
+	}); e == nil || e.HTTPStatus != 403 || e.Code != ErrorCodeCrossScopeBlocked {
+		t.Fatalf("P1-1 Repro E expected 403 cross-scope-blocked, got %v", e)
+	}
+	// Repro F: Multi-env caller requesting env-staging for an env-prod Skill receives uniform 404 anti-oracle!
+	if _, e := svc.ProjectSkillForConsumer(ctx, designerMultiEnv, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-staging", SkillID: skProd.ID, ConsumerProduct: "investigate",
+	}); e == nil || e.HTTPStatus != 404 {
+		t.Fatalf("P1-1 Repro F expected 404 anti-oracle for mismatched env, got %v", e)
+	}
+
+	// P1-3: Non-string Parameter.DefaultValue, canonical secret patterns (JWT, cred URL), owner/desc/correlationID rejection.
+	nonStrObj := baseSkillDraftReq("sk-p13-obj")
+	nonStrObj.InputSchema = []Parameter{{Name: "config", Type: "object", DefaultValue: map[string]any{"auth": "Bearer sk-live-secret123456"}}}
+	if _, e := svc.CreateDraftSkill(ctx, designerA, nonStrObj); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P1-3 expected 400 for secret inside map DefaultValue, got %v", e)
+	}
+	nonStrSlice := baseSkillDraftReq("sk-p13-slice")
+	nonStrSlice.InputSchema = []Parameter{{Name: "args", Type: "array", DefaultValue: []any{"https://user:pass@internal.example/api"}}}
+	if _, e := svc.CreateDraftSkill(ctx, designerA, nonStrSlice); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P1-3 expected 400 for cred URL inside slice DefaultValue, got %v", e)
+	}
+	nonStrSecretRef := baseSkillDraftReq("sk-p13-secref")
+	nonStrSecretRef.InputSchema = []Parameter{{Name: "api_token", Type: "secret_ref", DefaultValue: map[string]any{"raw": "plaintext-secret"}}}
+	if _, e := svc.CreateDraftSkill(ctx, designerA, nonStrSecretRef); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P1-3 expected 400 for non-string default on secret_ref, got %v", e)
+	}
+	jwtName := baseSkillDraftReq("sk-p13-jwt")
+	jwtName.Name = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue12345"
+	if _, e := svc.CreateDraftSkill(ctx, designerA, jwtName); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P1-3 expected 400 for JWT literal in Name, got %v", e)
+	}
+	badOwner := baseSkillDraftReq("sk-p13-owner")
+	badOwner.Owner = Owner{OwnerID: "owner-1", OwnerName: "token=secretvalue12345", OwnerType: "user"}
+	if _, e := svc.CreateDraftSkill(ctx, designerA, badOwner); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P1-3 expected 400 for secret in Owner, got %v", e)
+	}
+	badDesc := baseSkillDraftReq("sk-p13-desc")
+	badDesc.InputSchema = []Parameter{{Name: "host", Type: "string", Description: "use password: supersecret"}}
+	if _, e := svc.CreateDraftSkill(ctx, designerA, badDesc); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P1-3 expected 400 for secret in Parameter.Description, got %v", e)
+	}
+	badCorr := baseSkillDraftReq("sk-p13-corr")
+	badCorr.CorrelationID = "corr\r\ninject"
+	if _, e := svc.CreateDraftSkill(ctx, designerA, badCorr); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P1-3 expected 400 for control rune in CorrelationID, got %v", e)
+	}
+
+	// P2-1: 3-node supersession cycle & superseded/cross-env replacement rejection.
+	promoteAvail := func(id, env string) *SkillDefinition {
+		req := baseSkillDraftReq(id)
+		req.EnvironmentID = env
+		auth := designerMultiEnv
+		sk, e := svc.CreateDraftSkill(ctx, auth, req)
+		if e != nil {
+			t.Fatalf("create %s: %v", id, e)
+		}
+		rr, _, e := svc.TransitionSkillState(ctx, auth, TransitionSkillStateRequest{TenantRef: "tenant-a", SkillID: id, ExpectedRevision: sk.Revision, TargetState: SkillStateReviewReady, Reason: "r"})
+		if e != nil {
+			t.Fatalf("rr %s: %v", id, e)
+		}
+		av, _, e := svc.TransitionSkillState(ctx, auth, TransitionSkillStateRequest{TenantRef: "tenant-a", SkillID: id, ExpectedRevision: rr.Revision, TargetState: SkillStateAvailable, Reason: "a"})
+		if e != nil {
+			t.Fatalf("av %s: %v", id, e)
+		}
+		return av
+	}
+	s1 := promoteAvail("sk-sup-1", "env-prod")
+	s2 := promoteAvail("sk-sup-2", "env-prod")
+	s3 := promoteAvail("sk-sup-3", "env-prod")
+	sStg := promoteAvail("sk-sup-stg", "env-staging")
+	// Cross-env replacement rejected with 404 anti-oracle!
+	if _, _, e := svc.TransitionSkillState(ctx, designerMultiEnv, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: s1.ID, ExpectedRevision: s1.Revision, TargetState: SkillStateSuperseded, SupersededBySkillID: sStg.ID, Reason: "cross-env",
+	}); e == nil || e.HTTPStatus != 404 {
+		t.Fatalf("P2-1 expected 404 cross-env supersession, got %v", e)
+	}
+	// s1 -> s2 -> s3; then s3 -> s1 must be rejected as circular (and superseded replacement rejected)!
+	if _, _, e := svc.TransitionSkillState(ctx, designerMultiEnv, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: s1.ID, ExpectedRevision: s1.Revision, TargetState: SkillStateSuperseded, SupersededBySkillID: s2.ID, Reason: "1->2",
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e := svc.TransitionSkillState(ctx, designerMultiEnv, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: s2.ID, ExpectedRevision: s2.Revision, TargetState: SkillStateSuperseded, SupersededBySkillID: s3.ID, Reason: "2->3",
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e := svc.TransitionSkillState(ctx, designerMultiEnv, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: s3.ID, ExpectedRevision: s3.Revision, TargetState: SkillStateSuperseded, SupersededBySkillID: s1.ID, Reason: "3->1 cycle",
+	}); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P2-1 expected 400 rejecting 3-node cycle / superseded replacement, got %v", e)
+	}
+
+	// P2-2: review-ready -> draft returns candidate to editable draft; available -> disabled -> draft is blocked (requires CreateSkillVersion).
+	cand, errEnv := svc.CreateDraftSkill(ctx, designerA, baseSkillDraftReq("sk-p22-cand"))
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	candRR, _, errEnv := svc.TransitionSkillState(ctx, designerA, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: cand.ID, ExpectedRevision: cand.Revision, TargetState: SkillStateReviewReady, Reason: "review",
+	})
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	candBack, _, errEnv := svc.TransitionSkillState(ctx, designerA, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: cand.ID, ExpectedRevision: candRR.Revision, TargetState: SkillStateDraft, Reason: "rework draft",
+	})
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	candEdited, errEnv := svc.UpdateDraftSkill(ctx, designerA, UpdateDraftSkillRequest{
+		TenantRef: "tenant-a", SkillID: cand.ID, ExpectedRevision: candBack.Revision, Purpose: "Reworked cleanly after review", Reason: "edit after rework",
+	})
+	if errEnv != nil || candEdited.Purpose != "Reworked cleanly after review" {
+		t.Fatalf("P2-2 review-ready -> draft must remain editable, got %v", errEnv)
+	}
+	// Now promote to available (freezes IsImmutable=true) -> disabled -> attempting disabled -> draft MUST fail with immutable-asset-mutation!
+	candRR2, _, _ := svc.TransitionSkillState(ctx, designerA, TransitionSkillStateRequest{TenantRef: "tenant-a", SkillID: cand.ID, ExpectedRevision: candEdited.Revision, TargetState: SkillStateReviewReady, Reason: "r2"})
+	candAv, _, _ := svc.TransitionSkillState(ctx, designerA, TransitionSkillStateRequest{TenantRef: "tenant-a", SkillID: cand.ID, ExpectedRevision: candRR2.Revision, TargetState: SkillStateAvailable, Reason: "av"})
+	candDis, _, _ := svc.TransitionSkillState(ctx, designerA, TransitionSkillStateRequest{TenantRef: "tenant-a", SkillID: cand.ID, ExpectedRevision: candAv.Revision, TargetState: SkillStateDisabled, Reason: "dis"})
+	if _, _, immErr := svc.TransitionSkillState(ctx, designerA, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: cand.ID, ExpectedRevision: candDis.Revision, TargetState: SkillStateDraft, Reason: "illegal regression",
+	}); immErr == nil || immErr.Code != ErrorCodeImmutableAssetMutation {
+		t.Fatalf("P2-2 expected immutable-asset-mutation on available->disabled->draft, got %v", immErr)
+	}
+
+	// P2-3: Multi-env caller cannot satisfy env-prod Skill with an env-staging Tool or Skill dependency!
+	seedAvailableToolForSkillTest(t, toolStore, "tenant-a", "env-staging", "tool-stg-only", "1.0.0")
+	reqCrossDep := baseSkillDraftReq("sk-p23-prod")
+	reqCrossDep.EnvironmentID = "env-prod"
+	reqCrossDep.ToolDependencies = []SkillToolDependencyRef{{ToolID: "tool-stg-only", PinnedVersion: "1.0.0", Required: true}}
+	reqCrossDep.SkillDependencies = []SkillDependencyRef{{SkillID: sStg.ID, PinnedVersion: "1.0.0", Required: true}}
+	if _, errEnv := svc.CreateDraftSkill(ctx, designerMultiEnv, reqCrossDep); errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	valCross, errEnv := svc.ValidateSkillContract(ctx, designerMultiEnv, ValidateSkillContractRequest{
+		TenantRef: "tenant-a", SkillID: "sk-p23-prod",
+	})
+	if errEnv != nil || valCross.Valid || valCross.ResolvedState != SkillStatePartial || len(valCross.MissingDependencies) != 2 {
+		t.Fatalf("P2-3 expected cross-env deps treated as missing/partial, got %v %+v", errEnv, valCross)
+	}
+
+	// P3-4: Verify dependency status reports "cycle-detected" when participating in a cycle.
+	cA, _ := svc.CreateDraftSkill(ctx, designerA, baseSkillDraftReq("sk-p34-a"))
+	reqCB := baseSkillDraftReq("sk-p34-b")
+	reqCB.SkillDependencies = []SkillDependencyRef{{SkillID: cA.ID, PinnedVersion: "1.0.0", Required: true}}
+	_, _ = svc.CreateDraftSkill(ctx, designerA, reqCB)
+	_, _ = svc.UpdateDraftSkill(ctx, designerA, UpdateDraftSkillRequest{
+		TenantRef: "tenant-a", SkillID: cA.ID, ExpectedRevision: cA.Revision,
+		SkillDependencies: []SkillDependencyRef{{SkillID: "sk-p34-b", PinnedVersion: "1.0.0", Required: true}}, Reason: "cycle",
+	})
+	valP34, _ := svc.ValidateSkillContract(ctx, designerA, ValidateSkillContractRequest{TenantRef: "tenant-a", SkillID: cA.ID})
+	if valP34.Valid || len(valP34.Dependencies) != 1 || valP34.Dependencies[0].Status != "cycle-detected" {
+		t.Fatalf("P3-4 expected cycle-detected dependency status, got %+v", valP34)
 	}
 }

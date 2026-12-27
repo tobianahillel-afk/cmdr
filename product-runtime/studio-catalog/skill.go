@@ -173,6 +173,11 @@ func (s *SkillDefinition) Clone() *SkillDefinition {
 	}
 	cp.DeploymentDeferredSTD4 = true
 	cp.IsExecutable = false
+	for i := range cp.ToolDependencies {
+		cp.ToolDependencies[i].PermissionDisclosure = "tool-invoke-not-inherited"
+	}
+	maskSensitiveParameters(cp.InputSchema)
+	maskSensitiveParameters(cp.OutputSchema)
 	return &cp
 }
 
@@ -1011,15 +1016,117 @@ func validateSkillBoundary(boundary SkillContractBoundary) []ValidationIssue {
 }
 
 func containsPotentialSecretLiteral(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	if looksLikeRawSecret(raw) {
+		return true
+	}
 	lower := strings.ToLower(raw)
 	for _, marker := range []string{
-		"-----begin ", "private key", "sk-live-", "sk_live_", "bearer ", "password=", "api_key=", "apikey=", "secret=",
+		"-----begin ", "private key", "sk-live-", "sk_live_", "sk_test_", "bearer ", "password=", "password:", "api_key=", "apikey=", "secret=", "token=", "akia",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
+	// Detect compact JWT-like strings (three base64url segments starting with eyJ).
+	if strings.Contains(raw, "eyJ") && strings.Count(raw, ".") >= 2 {
+		for _, tok := range strings.Fields(raw) {
+			if strings.HasPrefix(tok, "eyJ") && strings.Count(tok, ".") == 2 && len(tok) >= 24 {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+func containsSecretInAny(val any) bool {
+	if val == nil {
+		return false
+	}
+	switch v := val.(type) {
+	case string:
+		return hasControlRune(v) || containsPotentialSecretLiteral(v)
+	case []string:
+		for _, item := range v {
+			if hasControlRune(item) || containsPotentialSecretLiteral(item) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range v {
+			if containsSecretInAny(item) {
+				return true
+			}
+		}
+		return false
+	case map[string]string:
+		for k, item := range v {
+			if hasControlRune(k) || containsPotentialSecretLiteral(k) || hasControlRune(item) || containsPotentialSecretLiteral(item) {
+				return true
+			}
+		}
+		return false
+	case map[string]any:
+		for k, item := range v {
+			if hasControlRune(k) || containsPotentialSecretLiteral(k) || containsSecretInAny(item) {
+				return true
+			}
+		}
+		return false
+	default:
+		rv := reflect.ValueOf(val)
+		switch rv.Kind() {
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < rv.Len(); i++ {
+				if containsSecretInAny(rv.Index(i).Interface()) {
+					return true
+				}
+			}
+		case reflect.Map:
+			iter := rv.MapRange()
+			for iter.Next() {
+				if containsSecretInAny(iter.Key().Interface()) || containsSecretInAny(iter.Value().Interface()) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+func validateSkillCorrelationID(raw string) (string, *ErrorEnvelope) {
+	if raw == "" {
+		return GenerateCorrelationID(), nil
+	}
+	if hasControlRune(raw) || containsPotentialSecretLiteral(raw) || len(raw) > 128 {
+		return "", NewError(ErrorCodeInvalidInput, "correlation_id contains forbidden control characters or secret material", GenerateCorrelationID(), 400, false)
+	}
+	cleaned := sanitizeAuditCorrelationID(raw)
+	if cleaned == "" {
+		return GenerateCorrelationID(), nil
+	}
+	return cleaned, nil
+}
+
+func validateSkillOwnerInput(o Owner, corrID string) *ErrorEnvelope {
+	for _, field := range []string{o.OwnerID, o.OwnerName, o.OwnerType, o.DisplayName} {
+		if hasControlRune(field) || containsPotentialSecretLiteral(field) {
+			return NewError(ErrorCodeRestrictedInput, "owner metadata contains forbidden control characters or secret literals", corrID, 400, false)
+		}
+	}
+	return nil
+}
+
+func dependencyEnvCompatible(skillEnv, depEnv string) bool {
+	sEnv := strings.TrimSpace(skillEnv)
+	dEnv := strings.TrimSpace(depEnv)
+	if sEnv != "" && dEnv != "" && sEnv != dEnv {
+		return false
+	}
+	return true
 }
 
 func validateSkillParameters(fieldPrefix string, params []Parameter) []ValidationIssue {
@@ -1027,7 +1134,7 @@ func validateSkillParameters(fieldPrefix string, params []Parameter) []Validatio
 	seen := make(map[string]bool, len(params))
 	for i, p := range params {
 		name := strings.TrimSpace(p.Name)
-		if name == "" || hasControlRune(p.Name) {
+		if name == "" || hasControlRune(p.Name) || containsPotentialSecretLiteral(p.Name) {
 			issues = append(issues, ValidationIssue{
 				Field:    fmt.Sprintf("%s[%d].name", fieldPrefix, i),
 				Code:     "invalid-skill-parameter",
@@ -1045,7 +1152,7 @@ func validateSkillParameters(fieldPrefix string, params []Parameter) []Validatio
 			})
 		}
 		seen[name] = true
-		if strings.TrimSpace(p.Type) == "" || hasControlRune(p.Type) {
+		if strings.TrimSpace(p.Type) == "" || hasControlRune(p.Type) || containsPotentialSecretLiteral(p.Type) {
 			issues = append(issues, ValidationIssue{
 				Field:    fmt.Sprintf("%s[%d].type", fieldPrefix, i),
 				Code:     "invalid-skill-parameter-type",
@@ -1053,24 +1160,33 @@ func validateSkillParameters(fieldPrefix string, params []Parameter) []Validatio
 				Message:  fmt.Sprintf("Parameter %q requires a valid functional type", name),
 			})
 		}
+		if hasControlRune(p.Description) || containsPotentialSecretLiteral(p.Description) {
+			issues = append(issues, ValidationIssue{
+				Field:    fmt.Sprintf("%s[%d].description", fieldPrefix, i),
+				Code:     "secret-literal-forbidden",
+				Severity: "error",
+				Message:  fmt.Sprintf("Parameter %q description contains forbidden control characters or secret literals", name),
+			})
+		}
 		if p.DefaultValue != nil {
 			isSensitive := NormalizeFunctionalType(p.Type) == FunctionalTypeSecretRef || looksLikeSensitiveParamName(name)
-			if s, ok := p.DefaultValue.(string); ok {
-				if isSensitive && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != "***" {
+			if isSensitive {
+				s, isStr := p.DefaultValue.(string)
+				if !isStr || (strings.TrimSpace(s) != "" && strings.TrimSpace(s) != "***") {
 					issues = append(issues, ValidationIssue{
 						Field:    fmt.Sprintf("%s[%d].default_value", fieldPrefix, i),
 						Code:     "secret-default-forbidden",
 						Severity: "error",
-						Message:  fmt.Sprintf("Sensitive parameter %q cannot embed a plaintext default value", name),
-					})
-				} else if containsPotentialSecretLiteral(s) {
-					issues = append(issues, ValidationIssue{
-						Field:    fmt.Sprintf("%s[%d].default_value", fieldPrefix, i),
-						Code:     "secret-literal-forbidden",
-						Severity: "error",
-						Message:  fmt.Sprintf("Parameter %q default value contains forbidden secret-like literal", name),
+						Message:  fmt.Sprintf("Sensitive parameter %q cannot embed a non-empty or non-masked default value", name),
 					})
 				}
+			} else if containsSecretInAny(p.DefaultValue) {
+				issues = append(issues, ValidationIssue{
+					Field:    fmt.Sprintf("%s[%d].default_value", fieldPrefix, i),
+					Code:     "secret-literal-forbidden",
+					Severity: "error",
+					Message:  fmt.Sprintf("Parameter %q default value contains forbidden secret-like literal or control character", name),
+				})
 			}
 		}
 	}
@@ -1169,9 +1285,9 @@ func normalizeSkillSkillDeps(in []SkillDependencyRef) ([]SkillDependencyRef, err
 
 // CreateDraftSkill creates a new tenant/env-scoped Skill draft (Class 2, CAP-STD-010 §10, §12).
 func (s *SkillService) CreateDraftSkill(ctx context.Context, auth AuthContext, req CreateDraftSkillRequest) (*SkillDefinition, *ErrorEnvelope) {
-	corrID := strings.TrimSpace(req.CorrelationID)
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
+	corrID, corrErr := validateSkillCorrelationID(req.CorrelationID)
+	if corrErr != nil {
+		return nil, corrErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1194,15 +1310,19 @@ func (s *SkillService) CreateDraftSkill(ctx context.Context, auth AuthContext, r
 		behavior == "" || hasControlRune(req.BehaviorSummary) || reason == "" || hasControlRune(req.Reason) {
 		return nil, NewError(ErrorCodeInvalidInput, "name, purpose, behavior_summary, and reason are required without control characters", corrID, 400, false)
 	}
-	if containsPotentialSecretLiteral(purpose) || containsPotentialSecretLiteral(behavior) || containsPotentialSecretLiteral(reason) {
-		return nil, NewError(ErrorCodeRestrictedInput, "plaintext secret literals are forbidden in Skill definitions", corrID, 400, false)
-	}
 	displayName := strings.TrimSpace(req.DisplayName)
 	if displayName == "" {
 		displayName = name
 	}
 	if hasControlRune(displayName) {
 		return nil, NewError(ErrorCodeInvalidInput, "display_name contains forbidden control characters", corrID, 400, false)
+	}
+	if containsPotentialSecretLiteral(name) || containsPotentialSecretLiteral(displayName) ||
+		containsPotentialSecretLiteral(purpose) || containsPotentialSecretLiteral(behavior) || containsPotentialSecretLiteral(reason) {
+		return nil, NewError(ErrorCodeRestrictedInput, "plaintext secret literals are forbidden in Skill definitions", corrID, 400, false)
+	}
+	if ownerErr := validateSkillOwnerInput(req.Owner, corrID); ownerErr != nil {
+		return nil, ownerErr
 	}
 	if boundaryIssues := validateSkillBoundary(req.Boundary); len(boundaryIssues) > 0 {
 		return nil, NewError(ErrorCodeInvalidInput, boundaryIssues[0].Message, corrID, 400, false)
@@ -1324,8 +1444,9 @@ func (s *SkillService) CreateDraftSkill(ctx context.Context, auth AuthContext, r
 
 // InspectSkill returns the latest tenant+env visible SkillDefinition (Class 0, uniform 404 anti-oracle).
 func (s *SkillService) InspectSkill(ctx context.Context, auth AuthContext, tenantRef, skillID, corrID string) (*SkillDefinition, *ErrorEnvelope) {
-	if strings.TrimSpace(corrID) == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(corrID)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1348,8 +1469,9 @@ func (s *SkillService) InspectSkill(ctx context.Context, auth AuthContext, tenan
 
 // InspectSkillVersion returns a specific immutable historical or active Skill version (Class 0, uniform 404 anti-oracle).
 func (s *SkillService) InspectSkillVersion(ctx context.Context, auth AuthContext, tenantRef, skillID, version, corrID string) (*SkillDefinition, *ErrorEnvelope) {
-	if strings.TrimSpace(corrID) == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(corrID)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1372,8 +1494,9 @@ func (s *SkillService) InspectSkillVersion(ctx context.Context, auth AuthContext
 
 // ListSkills lists all tenant+env visible Skills, optionally filtered by FunctionalState (Class 0, AI-free).
 func (s *SkillService) ListSkills(ctx context.Context, auth AuthContext, tenantRef string, stateFilter SkillFunctionalState, corrID string) ([]*SkillDefinition, *ErrorEnvelope) {
-	if strings.TrimSpace(corrID) == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(corrID)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1403,8 +1526,9 @@ func (s *SkillService) ListSkills(ctx context.Context, auth AuthContext, tenantR
 
 // ListSkillVersions lists all visible versions of a Skill in deterministic semantic order (Class 0).
 func (s *SkillService) ListSkillVersions(ctx context.Context, auth AuthContext, tenantRef, skillID, corrID string) ([]*SkillDefinition, *ErrorEnvelope) {
-	if strings.TrimSpace(corrID) == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(corrID)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1433,9 +1557,9 @@ func (s *SkillService) ListSkillVersions(ctx context.Context, auth AuthContext, 
 
 // UpdateDraftSkill edits a draft or partial Skill contract under mandatory optimistic concurrency (Class 2).
 func (s *SkillService) UpdateDraftSkill(ctx context.Context, auth AuthContext, req UpdateDraftSkillRequest) (*SkillDefinition, *ErrorEnvelope) {
-	corrID := strings.TrimSpace(req.CorrelationID)
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
+	corrID, corrErr := validateSkillCorrelationID(req.CorrelationID)
+	if corrErr != nil {
+		return nil, corrErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1469,13 +1593,13 @@ func (s *SkillService) UpdateDraftSkill(ctx context.Context, auth AuthContext, r
 		existing.Name, existing.FunctionalState, len(existing.IntendedConsumers), len(existing.ToolDependencies), len(existing.SkillDependencies))
 
 	if strings.TrimSpace(req.Name) != "" {
-		if hasControlRune(req.Name) {
+		if hasControlRune(req.Name) || containsPotentialSecretLiteral(req.Name) {
 			return nil, NewError(ErrorCodeInvalidInput, "invalid name", corrID, 400, false)
 		}
 		updated.Name = strings.TrimSpace(req.Name)
 	}
 	if strings.TrimSpace(req.DisplayName) != "" {
-		if hasControlRune(req.DisplayName) {
+		if hasControlRune(req.DisplayName) || containsPotentialSecretLiteral(req.DisplayName) {
 			return nil, NewError(ErrorCodeInvalidInput, "invalid display_name", corrID, 400, false)
 		}
 		updated.DisplayName = strings.TrimSpace(req.DisplayName)
@@ -1493,6 +1617,9 @@ func (s *SkillService) UpdateDraftSkill(ctx context.Context, auth AuthContext, r
 		updated.BehaviorSummary = strings.TrimSpace(req.BehaviorSummary)
 	}
 	if req.Owner != nil {
+		if ownerErr := validateSkillOwnerInput(*req.Owner, corrID); ownerErr != nil {
+			return nil, ownerErr
+		}
 		o := *req.Owner
 		o.Normalize()
 		updated.Owner = o
@@ -1607,9 +1734,9 @@ func (s *SkillService) UpdateDraftSkill(ctx context.Context, auth AuthContext, r
 
 // CreateSkillVersion creates a new mutable draft version while freezing prior version snapshots immutably (OBJ-SKILL / STD-SKL-001 §8).
 func (s *SkillService) CreateSkillVersion(ctx context.Context, auth AuthContext, req CreateSkillVersionRequest) (*SkillDefinition, *ErrorEnvelope) {
-	corrID := strings.TrimSpace(req.CorrelationID)
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(req.CorrelationID)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1687,9 +1814,9 @@ func (s *SkillService) CreateSkillVersion(ctx context.Context, auth AuthContext,
 // ValidateSkillContract executes deterministic AI-free Skill validation including live Tool/Skill dependency
 // checks and transitive cycle detection (CAP-STD-010 §12, §13, §22, §25 Given 1/2/3).
 func (s *SkillService) ValidateSkillContract(ctx context.Context, auth AuthContext, req ValidateSkillContractRequest) (*SkillValidationResult, *ErrorEnvelope) {
-	corrID := strings.TrimSpace(req.CorrelationID)
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(req.CorrelationID)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -1801,7 +1928,7 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 		}
 		if toolDef == nil {
 			latestTool, lErr := s.toolStore.Get(ctx, skill.TenantID, td.ToolID)
-			if lErr == nil && latestTool != nil && EnvironmentVisibleToCaller(auth, latestTool.EnvironmentID) {
+			if lErr == nil && latestTool != nil && EnvironmentVisibleToCaller(auth, latestTool.EnvironmentID) && dependencyEnvCompatible(skill.EnvironmentID, latestTool.EnvironmentID) {
 				if latestTool.Version.SemVer == td.PinnedVersion {
 					toolDef = latestTool
 					tErr = nil
@@ -1820,7 +1947,7 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 				}
 			}
 		}
-		if tErr != nil || toolDef == nil || !EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) {
+		if tErr != nil || toolDef == nil || !EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) || !dependencyEnvCompatible(skill.EnvironmentID, toolDef.EnvironmentID) {
 			chk.Status = "missing"
 			chk.Reason = fmt.Sprintf("referenced tool %s@%s is missing in active tenant/environment; no silent substitution", td.ToolID, td.PinnedVersion)
 			if td.Required {
@@ -1852,8 +1979,12 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 	}
 
 	// 3. Live Skill dependency verification + DFS transitive cycle detection (CAP-STD-010 §22).
+	cycleMembers := make(map[string]bool)
 	if cyclePath := s.detectSkillCycle(ctx, auth, skill); len(cyclePath) > 0 {
 		res.CyclePath = cyclePath
+		for _, id := range cyclePath {
+			cycleMembers[id] = true
+		}
 		hasStructuralErr = true
 		res.Issues = append(res.Issues, ValidationIssue{
 			Field:    "skill_dependencies",
@@ -1872,9 +2003,9 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 			ToolInvokeInherited: false,
 		}
 		depSkill, dErr := s.store.GetByVersion(ctx, skill.TenantID, sd.SkillID, sd.PinnedVersion)
-		if dErr != nil || depSkill == nil || !EnvironmentVisibleToCaller(auth, depSkill.EnvironmentID) {
+		if dErr != nil || depSkill == nil || !EnvironmentVisibleToCaller(auth, depSkill.EnvironmentID) || !dependencyEnvCompatible(skill.EnvironmentID, depSkill.EnvironmentID) {
 			latestDep, lErr := s.store.Get(ctx, skill.TenantID, sd.SkillID)
-			if lErr == nil && latestDep != nil && EnvironmentVisibleToCaller(auth, latestDep.EnvironmentID) {
+			if lErr == nil && latestDep != nil && EnvironmentVisibleToCaller(auth, latestDep.EnvironmentID) && dependencyEnvCompatible(skill.EnvironmentID, latestDep.EnvironmentID) {
 				chk.Status = "incompatible-version"
 				chk.Reason = fmt.Sprintf("pinned skill version %s does not exist (active version %s); no silent upgrade", sd.PinnedVersion, latestDep.Version.SemVer)
 			} else {
@@ -1888,6 +2019,12 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 					Field: "skill_dependencies", Code: "missing-dependency", Severity: "error", Message: chk.Reason,
 				})
 			}
+			res.Dependencies = append(res.Dependencies, chk)
+			continue
+		}
+		if cycleMembers[sd.SkillID] {
+			chk.Status = "cycle-detected"
+			chk.Reason = fmt.Sprintf("referenced skill %s@%s participates in dependency cycle (%s)", sd.SkillID, sd.PinnedVersion, strings.Join(res.CyclePath, " -> "))
 			res.Dependencies = append(res.Dependencies, chk)
 			continue
 		}
@@ -1956,7 +2093,7 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 			if err != nil {
 				next, err = s.store.Get(ctx, cur.TenantID, dep.SkillID)
 			}
-			if err != nil || next == nil || !EnvironmentVisibleToCaller(auth, next.EnvironmentID) {
+			if err != nil || next == nil || !EnvironmentVisibleToCaller(auth, next.EnvironmentID) || !dependencyEnvCompatible(root.EnvironmentID, next.EnvironmentID) {
 				continue
 			}
 			if dfs(next) {
@@ -1996,13 +2133,35 @@ func isAllowedSkillTransition(from, to SkillFunctionalState) bool {
 	}
 }
 
+// wouldCreateSkillSupersessionCycle traverses the full transitive SupersededBy graph
+// to reject arbitrary N-node supersession cycles (P2-1).
+func (s *SkillService) wouldCreateSkillSupersessionCycle(ctx context.Context, tenantID, olderID, newerID string) bool {
+	if olderID == newerID {
+		return true
+	}
+	visited := map[string]bool{olderID: true}
+	cur := newerID
+	for cur != "" {
+		if visited[cur] {
+			return true
+		}
+		visited[cur] = true
+		sk, err := s.store.Get(ctx, tenantID, cur)
+		if err != nil || sk == nil {
+			return false
+		}
+		cur = strings.TrimSpace(sk.SupersededBy)
+	}
+	return false
+}
+
 // TransitionSkillState enforces the canonical 7-state CAP-STD-010 §14 lifecycle server-side (Class 2).
 // Promotion to review-ready or available requires passing deterministic validation; missing dependencies
 // block promotion and force explicit partial handling rather than silent substitution.
 func (s *SkillService) TransitionSkillState(ctx context.Context, auth AuthContext, req TransitionSkillStateRequest) (*SkillDefinition, *SkillValidationResult, *ErrorEnvelope) {
-	corrID := strings.TrimSpace(req.CorrelationID)
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(req.CorrelationID)
+	if cErr != nil {
+		return nil, nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
@@ -2035,6 +2194,11 @@ func (s *SkillService) TransitionSkillState(ctx context.Context, auth AuthContex
 			fmt.Sprintf("invalid Skill state transition %q -> %q (CAP-STD-010 §14 / OBJ-SKILL)", existing.FunctionalState, req.TargetState),
 			corrID, 400, false)
 	}
+	// P2-2: A previously published/immutable version cannot regress in-place from disabled back to draft;
+	// callers must use CreateSkillVersion to author a new mutable draft version while keeping historical snapshots immutable.
+	if existing.FunctionalState == SkillStateDisabled && req.TargetState == SkillStateDraft && existing.Version.IsImmutable {
+		return nil, nil, NewImmutableAssetMutationError(existing.ID, string(existing.FunctionalState), corrID)
+	}
 
 	var valRes *SkillValidationResult
 	if req.TargetState == SkillStateReviewReady || req.TargetState == SkillStateAvailable {
@@ -2053,10 +2217,13 @@ func (s *SkillService) TransitionSkillState(ctx context.Context, auth AuthContex
 			return nil, nil, NewError(ErrorCodeInvalidInput, "valid distinct superseded_by_skill_id is required when superseding a Skill", corrID, 400, false)
 		}
 		repl, rErr := s.store.Get(ctx, existing.TenantID, supersededBy)
-		if rErr != nil || repl == nil || !EnvironmentVisibleToCaller(auth, repl.EnvironmentID) || repl.FunctionalState == SkillStateDisabled {
+		if rErr != nil || repl == nil || !EnvironmentVisibleToCaller(auth, repl.EnvironmentID) || !dependencyEnvCompatible(existing.EnvironmentID, repl.EnvironmentID) {
 			return nil, nil, NewAssetNotFoundError(supersededBy, existing.TenantID, corrID)
 		}
-		if repl.SupersededBy == existing.ID {
+		if repl.FunctionalState == SkillStateDisabled || repl.FunctionalState == SkillStateSuperseded {
+			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("superseding Skill %q in state %q cannot replace %q", repl.ID, repl.FunctionalState, existing.ID), corrID, 400, false)
+		}
+		if s.wouldCreateSkillSupersessionCycle(ctx, existing.TenantID, existing.ID, repl.ID) {
 			return nil, nil, NewCircularSupersessionError(existing.ID, corrID)
 		}
 	}
@@ -2068,7 +2235,9 @@ func (s *SkillService) TransitionSkillState(ctx context.Context, auth AuthContex
 	if req.TargetState == SkillStateSuperseded {
 		updated.SupersededBy = supersededBy
 	}
-	if req.TargetState == SkillStateReviewReady || req.TargetState == SkillStateAvailable ||
+	// P2-2: Freeze version immutability upon entering available, deprecated, or superseded
+	// (review-ready remains non-editable via !IsMutable() while still allowing review-ready -> draft/partial edits).
+	if req.TargetState == SkillStateAvailable ||
 		req.TargetState == SkillStateDeprecated || req.TargetState == SkillStateSuperseded {
 		updated.Version.IsImmutable = true
 	}
@@ -2112,19 +2281,78 @@ func normalizeSkillConsumerProduct(raw string) (string, bool) {
 	}
 }
 
+// skillConsumerReturnRegistry extends StudioRouteRegistry with registered read-only Command/Investigate
+// collection return routes so same-tenant consumer projections validate both ref.ReturnOrigin and
+// ref.ContextEnvelope.ReturnOrigin through one authoritative server-side policy (P1-1).
+var skillConsumerRouteRegistry = func() *contextenvelope.RouteRegistry {
+	entries := append(StudioMountedRoutes(),
+		contextenvelope.RouteEntry{Path: "/studio", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioLibraryRead}},
+		contextenvelope.RouteEntry{Path: "/studio/builder", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioBuilderRead}},
+		contextenvelope.RouteEntry{Path: "/command/work-queue", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/command/incident-detail", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/command/incidents", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/command/tasks", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/investigate/event-search", OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/investigate/cases", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/investigate/hunts", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/investigate/saved-queries", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/investigate/timeline", OwnerModule: "investigation-timeline", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+	)
+	reg, err := contextenvelope.NewRouteRegistry(entries...)
+	if err != nil {
+		panic("invalid skillConsumerRouteRegistry: " + err.Error())
+	}
+	return reg
+}()
+
+type skillConsumerReturnAuthorizer struct {
+	studioAuth      *StudioReturnRouteAuthorizer
+	consumerProduct string
+	auth            AuthContext
+}
+
+func (a *skillConsumerReturnAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
+	return skillConsumerRouteRegistry
+}
+
+func (a *skillConsumerReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+	if a == nil || a.studioAuth == nil || ctx == nil || ctx.Err() != nil {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
+	if !authorizeStudioCallerScope(a.auth, req.TenantRef, req.EnvironmentRef) {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	}
+	if req.ProductRoot == "studio" {
+		return a.studioAuth.AuthorizeReturnRoute(ctx, req)
+	}
+	// Allow only matching same-tenant collection routes (no unverified foreign embedded object refs) for Command/Investigate consumers.
+	if len(req.EmbeddedObjectRefs) == 0 && req.ProductRoot == a.consumerProduct &&
+		(req.ProductRoot == "command" || req.ProductRoot == "investigate") {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+	}
+	return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+}
+
 // ProjectSkillForConsumer builds an explicit read-only reusable reference for authorized Studio, Command,
 // or Investigate consumers (CAP-STD-010 §16, §17, §25 Given 1/3) with server-verified CAP-SET-004 context
 // preservation and permanent non-inheritance of Tool invoke permissions.
 func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthContext, req SkillConsumerProjectionRequest) (*SkillConsumerReference, *ErrorEnvelope) {
-	corrID := strings.TrimSpace(req.CorrelationID)
-	if corrID == "" {
-		corrID = GenerateCorrelationID()
+	corrID, cErr := validateSkillCorrelationID(req.CorrelationID)
+	if cErr != nil {
+		return nil, cErr
 	}
 	if s == nil || s.store == nil {
 		return nil, NewError(ErrorCodeInternalError, "skill store unavailable", corrID, 500, false)
 	}
 	if errEnv := checkSkillReadAuth(auth, req.TenantRef, corrID); errEnv != nil {
 		return nil, errEnv
+	}
+	// P1-1: Validate req.EnvironmentID explicitly fail-closed inside ProjectSkillForConsumer!
+	reqEnv := strings.TrimSpace(req.EnvironmentID)
+	if req.EnvironmentID != "" {
+		if hasControlRune(req.EnvironmentID) || validateStoreIdentifier(reqEnv, "environment_id") != nil || isWildcardScopeSelector(reqEnv) || !EnvironmentVisibleToCaller(auth, reqEnv) {
+			return nil, NewError(ErrorCodeCrossScopeBlocked, "requested environment is not authorized for caller (cross-scope-blocked)", corrID, 403, false)
+		}
 	}
 	consumerProd, ok := normalizeSkillConsumerProduct(req.ConsumerProduct)
 	if !ok {
@@ -2133,7 +2361,7 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 	if validateStoreIdentifier(req.SkillID, "skill_id") != nil {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid skill_id", corrID, 400, false)
 	}
-	if req.ConsumerObjectRef != "" && (hasControlRune(req.ConsumerObjectRef) || len(req.ConsumerObjectRef) > 128) {
+	if req.ConsumerObjectRef != "" && (hasControlRune(req.ConsumerObjectRef) || containsPotentialSecretLiteral(req.ConsumerObjectRef) || len(req.ConsumerObjectRef) > 128) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid consumer_object_ref", corrID, 400, false)
 	}
 	retOrigin := ""
@@ -2159,6 +2387,9 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 	if err != nil || !EnvironmentVisibleToCaller(auth, skill.EnvironmentID) {
 		return nil, NewAssetNotFoundError(req.SkillID, req.TenantRef, corrID)
 	}
+	if reqEnv != "" && skill.EnvironmentID != "" && skill.EnvironmentID != reqEnv {
+		return nil, NewAssetNotFoundError(req.SkillID, req.TenantRef, corrID)
+	}
 	if skill.FunctionalState == SkillStateDisabled {
 		return nil, NewAssetNotFoundError(req.SkillID, req.TenantRef, corrID)
 	}
@@ -2173,9 +2404,17 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 
 	envRef := skill.EnvironmentID
 	if envRef == "" {
+		envRef = reqEnv
+	}
+	if envRef == "" {
 		envRef = auth.EnvironmentID
 	}
 	retAuth := NewStudioReturnRouteAuthorizer(auth, nil, s.toolStore, nil).WithSkillStore(s.store)
+	consumerRetAuth := &skillConsumerReturnAuthorizer{
+		studioAuth:      retAuth,
+		consumerProduct: consumerProd,
+		auth:            auth,
+	}
 	ctxProj := contextenvelope.ProjectServerAuthorized(ctx, contextenvelope.Input{
 		SourceProduct:        consumerProd,
 		DestinationProduct:   "Studio",
@@ -2184,7 +2423,13 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		EnvironmentRef:       envRef,
 		EnvironmentTenantRef: skill.TenantID,
 		ReturnOrigin:         retOrigin,
-	}, retAuth, retAuth, studioRegistry)
+	}, retAuth, consumerRetAuth, skillConsumerRouteRegistry)
+	if ctxProj.Error != "" {
+		return nil, NewError(ErrorCodeInvalidInput, "context envelope rejected consumer projection parameters", corrID, 400, false)
+	}
+	if !ctxProj.ProtectedRefsVisible {
+		return nil, NewPermissionDeniedError(PermStudioSkillRead, corrID)
+	}
 
 	depWarn := ""
 	switch skill.FunctionalState {
@@ -2212,7 +2457,7 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		NonAIFallbackAvailable:         !skill.Constraints.IsAIPowered || skill.Constraints.HasNonAIFallback,
 		ConsumerProduct:                consumerProd,
 		ConsumerObjectRef:              strings.TrimSpace(req.ConsumerObjectRef),
-		ReturnOrigin:                   retOrigin,
+		ReturnOrigin:                   ctxProj.ReturnOrigin,
 		DeprecationWarning:             depWarn,
 		SupersededBy:                   skill.SupersededBy,
 		AutoUpgraded:                   false,

@@ -44,7 +44,6 @@ type StudioHTTPConfig struct {
 	EligibilitySvc                *EligibilityService
 	DependencySvc                 *DependencyBoundaryService
 	ToolCallSvc                   *ToolCallService
-	SkillStore                    SkillStore
 	SkillSvc                      *SkillService
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
