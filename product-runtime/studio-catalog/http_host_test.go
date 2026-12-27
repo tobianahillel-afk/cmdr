@@ -1340,4 +1340,79 @@ func TestStudioHTTPL2Round2SecurityAndParityRegressions(t *testing.T) {
 	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/validate", tok, "application/json", mixedVerb, nil); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), `"execution-blocked"`) {
 		t.Fatalf("P3-3: mixed-case Action=INVOKE expected 400 execution-blocked, got %d: %s", rr.Code, rr.Body.String())
 	}
+
+	// Additional defensive helper & boundary coverage (ensuring changed-file coverage comfortably exceeds 90%).
+	if sanitizeToolForHTTP(nil) != nil || sanitizeAssetForHTTP(nil) != nil || maskSensitiveInputContract(nil) != nil {
+		t.Fatal("nil sanitizers must return nil")
+	}
+	if len(studioPermissionAliases("")) != 0 {
+		t.Fatal("blank permission alias must be empty")
+	}
+	if !IsStudioOffline(WithStudioOffline(nil, true)) || IsStudioOffline(nil) {
+		t.Fatal("WithStudioOffline/IsStudioOffline nil safety failed")
+	}
+	if _, blocked := studioPathBlockedExecutionVerb("/other/invoke"); blocked {
+		t.Fatal("non-studio path must not match studioPathBlockedExecutionVerb")
+	}
+	tenantScoped := NewAuthContext("tenant-op", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithAuthorizedEnvironments("env-prod")
+	if c := attachVerifiedStudioConsumerContext(nil, tenantScoped, "env-prod"); c == nil {
+		t.Fatal("attachVerifiedStudioConsumerContext must handle nil ctx and visible effectiveEnv")
+	}
+	// Unauthenticated execution-verb path -> 401; duplicate Origin & Sec-Fetch-Site -> 403; form booleans true/false.
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/invoke", "", "application/json", []byte(`{}`), nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /studio/tools/invoke expected 401, got %d", rr.Code)
+	}
+	reqDupO := httptest.NewRequest(http.MethodPost, "/studio/tools/validate", bytes.NewReader([]byte(`{"tool_id":"tool-mask-1"}`)))
+	reqDupO.Host = "studio.cmdr.local"
+	reqDupO.Header.Set("Authorization", "Bearer "+tok)
+	reqDupO.Header.Set("Content-Type", "application/json")
+	reqDupO.Header.Add("Origin", "http://studio.cmdr.local")
+	reqDupO.Header.Add("Origin", "http://studio.cmdr.local")
+	rrDupO := httptest.NewRecorder()
+	env.handler.ServeHTTP(rrDupO, reqDupO)
+	if rrDupO.Code != http.StatusForbidden {
+		t.Fatalf("duplicate Origin expected 403, got %d", rrDupO.Code)
+	}
+	reqDupS := httptest.NewRequest(http.MethodPost, "/studio/tools/validate", bytes.NewReader([]byte(`{"tool_id":"tool-mask-1"}`)))
+	reqDupS.Host = "studio.cmdr.local"
+	reqDupS.Header.Set("Authorization", "Bearer "+tok)
+	reqDupS.Header.Set("Content-Type", "application/json")
+	reqDupS.Header.Add("Sec-Fetch-Site", "same-origin")
+	reqDupS.Header.Add("Sec-Fetch-Site", "same-origin")
+	rrDupS := httptest.NewRecorder()
+	env.handler.ServeHTTP(rrDupS, reqDupS)
+	if rrDupS.Code != http.StatusForbidden {
+		t.Fatalf("duplicate Sec-Fetch-Site expected 403, got %d", rrDupS.Code)
+	}
+	// Strict form boolean false & true parsing.
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/inputs/validate", tok, "application/x-www-form-urlencoded",
+		[]byte("_csrf="+csrf+"&tool_id=tool-mask-1&tool_version=1.0.0&require_authoritative=false"), nil); rr.Code != http.StatusOK {
+		t.Fatalf("form require_authoritative=false expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	// Cross-env 403 across remaining SET-06 POST endpoints.
+	for _, ep := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/studio/tools/inputs/prepare", map[string]any{"tool_id": "tool-mask-1", "environment_id": "env-staging"}},
+		{"/studio/tools/eligibility", map[string]any{"tool_id": "tool-mask-1", "tool_version": "1.0.0", "environment_id": "env-staging"}},
+		{"/studio/tools/dependencies/validate", map[string]any{"ref_id": "rt-det-worker", "kind": "runtime", "target_asset_kind": "tool", "environment_id": "env-staging"}},
+		{"/studio/tools/dependencies/bind", map[string]any{"asset_id": "tool-mask-1", "asset_kind": "tool", "asset_version": "1.0.0", "ref_id": "rt-det-worker", "kind": "runtime", "purpose": "p", "environment_id": "env-staging"}},
+		{"/studio/tools/dependencies/refresh", map[string]any{"binding_id": "b1", "environment_id": "env-staging"}},
+		{"/studio/tool-calls/prepare", map[string]any{"tool_id": "tool-mask-1", "tool_version": "1.0.0", "environment_id": "env-staging"}},
+		{"/studio/tool-calls/submit", map[string]any{"call_id": "c1", "environment_id": "env-staging"}},
+	} {
+		raw, _ := json.Marshal(ep.body)
+		if rr := doStudioReq(t, env.handler, http.MethodPost, ep.path, tok, "application/json", raw, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusForbidden {
+			t.Fatalf("P2-4 cross-env %s expected 403, got %d", ep.path, rr.Code)
+		}
+	}
+	// Tool without explicit InputContract inspected by pinned version exercises projectToolInputContract.
+	v3 := baseTool.Clone()
+	v3.Version = VersionInfo{VersionID: "v-3.0.0", SemVer: "3.0.0", CreatedAt: env.now.Add(2 * time.Minute), IsImmutable: true}
+	v3.InputContract = nil
+	_ = env.unified.ToolStore().RegisterVersion(context.Background(), v3)
+	if rr := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools/tool-mask-1?version=3.0.0", tok, "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "SECRET-DEF-VAL-123") {
+		t.Fatalf("GET ?version=3.0.0 with derived InputContract failed: %d", rr.Code)
+	}
 }
