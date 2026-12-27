@@ -2,9 +2,9 @@
   "schema_version": 1,
   "status": "measured",
   "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
-  "source_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
+  "source_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
   "watched_tree_digest": "sha256:713455904179b6f9a876a59397e34d8dd84fce7dacd0797e08a58d652ddf1393",
-  "global_coverage_percent": 91.12516491110506,
+  "global_coverage_percent": 91.14555750193506,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

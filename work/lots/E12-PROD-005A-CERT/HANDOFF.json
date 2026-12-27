@@ -1,0 +1,40 @@
+{
+  "schema_version": 2,
+  "work_unit": "E12-PROD-005A-CERT",
+  "title": "Increment 5 — Upgrade Certification Verifier (A05), 4-Category Blocker Taxonomy (A08), CAP-STD-015 Ledger Reconciliation & PR #273 Settlement",
+  "result": "ACCEPTED",
+  "pull_request": 274,
+  "pr_head_commit": "e4084062b757efbeb16c7c0f07bfacc20afcc739",
+  "merged_commit": "d8aebdffd73b34243a0905154d1b322380b286ad",
+  "merged_tree_sha": "740d27d7c64be98d47637df80f972828620a84fd",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "a7fcdfd3-12c5-4900-82fb-8f1557aea1da",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 3,
+    "non_blocking_notes": "All L2 Rounds 1-3 findings and all 3 Codex threads (OBL-STD-001-07 alignment, unresolved 3-arg JS options variable rejection, imported node:test identifier binding) fixed and regression-tested; L2 Round 4 L2_APPROVE at final HEAD e4084062"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 52115483918,
+      "engineering-kernel-full": 52115483893,
+      "joint-tree-tests": 52115483986
+    },
+    "post_merge_main_runs_verified_success": {
+      "engineering-kernel": 52120939184,
+      "joint-tree-tests": 52120939140
+    },
+    "post_merge_main_runs_note": "engineering-kernel-full run 52120939227 on d8aebdff was still executing at Lot 6 creation time and is not claimed complete here",
+    "additional_closures": [
+      "Upgraded certification-matrix-audit with A05 Go AST and node:test symbol verification (631 verified symbols across 145 test files) and product/layer-consistent expected_behavior checks",
+      "Eliminated coarse EXTERNAL_BLOCKED globally in favor of A08 4-category blocker taxonomy (30 INTERNAL_DEPENDENCY_PENDING, 30 PRODUCT_DECISION_PENDING, 6 THIRD_PARTY_INTEGRATION_PENDING, 0 DEPLOYMENT_VALIDATION_PENDING)",
+      "Formally reconciled pre-existing verified CAP-STD-015 via E10-STD-015A-LEDGER (10/10 settled, 0 in_flight under --require-settled)",
+      "Settled E12-PROD-004A-HTTPSTD, E10-STD-003G/004G/005G-REVERIFY, and PR #273"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E12-PROD-006A-CAP"
+  ]
+}

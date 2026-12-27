@@ -2953,7 +2953,7 @@
       "id": "E12-PROD-005A-CERT",
       "title": "Increment 5 — Upgrade Certification Verifier (A05), 4-Category Blocker Taxonomy (A08), CAP-STD-015 Ledger Onboarding & Recalculation",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E12-PROD-004A-HTTPSTD"
       ],
@@ -2963,13 +2963,15 @@
     },
     {
       "id": "E12-PROD-006A-CAP",
-      "title": "Increment 6 — Implement Next Highest-Leverage Unblocked Net-New Product Capability",
+      "title": "Increment 6 — Implement CAP-STD-010 Skill Definition and Reusable Capability Contract",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E12-PROD-005A-CERT"
       ],
-      "unlocks": []
+      "unlocks": [
+        "E12-PROD-006B-SETTLE"
+      ]
     },
     {
       "id": "E10-INV-101J-REVERIFY",
@@ -3023,6 +3025,60 @@
       "depends_on": [
         "E10-STD-005A-OUTPUT",
         "E12-PROD-004A-HTTPSTD"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-003H-REVERIFY",
+      "type": "task",
+      "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Increment 6",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-003G-REVERIFY",
+        "E12-PROD-005A-CERT"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-004H-REVERIFY",
+      "type": "task",
+      "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Increment 6",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-004G-REVERIFY",
+        "E12-PROD-005A-CERT"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-005H-REVERIFY",
+      "type": "task",
+      "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Increment 6",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-005G-REVERIFY",
+        "E12-PROD-005A-CERT"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-015B-REVERIFY",
+      "type": "task",
+      "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in Increment 6",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-015A-LEDGER",
+        "E12-PROD-005A-CERT"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E12-PROD-006B-SETTLE",
+      "type": "task",
+      "title": "Increment 6 Post-Merge Settlement — Settle CAP-STD-010 (E10-STD-010A-SKILL) & Studio Reverifications",
+      "status": "PLANNED",
+      "depends_on": [
+        "E12-PROD-006A-CAP"
       ],
       "unlocks": []
     }

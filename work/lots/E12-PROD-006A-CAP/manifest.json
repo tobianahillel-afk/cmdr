@@ -34,7 +34,7 @@
       "cmdr-product-spec/17-implementation-contracts/error-contract.md"
     ],
     "canonical_objects": [
-      "OBJ-SKILL"
+      "cmdr-product-spec/05-domain-model/objects/skill.md"
     ]
   },
   "depends_on": [

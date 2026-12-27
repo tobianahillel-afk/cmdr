@@ -6271,5 +6271,37 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Closes E12-PROD-004A-HTTPSTD: mounts all 12 CMDR Studio + Platform Settings interactive HTTP/HTML surfaces (35/35 PRODUCT_VERIFIED & VERIFIED_BOUNDED, 262/262 all actionable complete, 0 PARTIAL, 0 ABSENT), persists durable permission revocations across resolvers, adds browser Tool Call input binding forms, and settles Increment 3 + PR #272."
+  },
+  {
+    "pr_number": 274,
+    "title": "feat(cert,ledger): Increment 5 (E12-PROD-005A-CERT) — A05 AST/MJS symbol verifier, A08 4-category blockers, CAP-STD-015 ledger reconciliation & PR #273 settlement",
+    "head_branch": "feat/e12-lot5-cert-verifier-ledger",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Campaign E12-PROD-000 Increment 5 (E12-PROD-005A-CERT): upgrades tools/cmdr-dev/certification_matrix_audit.go with A05 disk-verified Go AST and node:test MJS symbol verification (631 verified symbols across 145 test files, strict imported node:test bindings, 3-arg options literal enforcement, product/layer-consistent expected_behavior, and real git ancestry checks); replaces coarse EXTERNAL_BLOCKED globally with A08 4-category canonical blocker taxonomy across all 66 blocked rows (30 INTERNAL_DEPENDENCY_PENDING, 30 PRODUCT_DECISION_PENDING, 6 THIRD_PARTY_INTEGRATION_PENDING, 0 DEPLOYMENT_VALIDATION_PENDING); formally reconciles pre-existing verified CAP-STD-015 via E10-STD-015A-LEDGER (10/10 settled, 0 in_flight under --require-settled); settles E12-PROD-004A-HTTPSTD, E10-STD-003G/004G/005G-REVERIFY, and PR #273; updates TestT3_08; all L2 Rounds 1-3 findings and 3/3 Codex threads resolved, L2 Round 4 L2_APPROVE (a7fcdfd3 at e4084062), PR #274 CI PASS (kernel 52115483918, full-kernel 52115483893, joint-tree 52115483986), post-merge main kernel 52120939184 and joint-tree 52120939140 PASS, squash-merged without --admin at d8aebdffd73b34243a0905154d1b322380b286ad.",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/implementation/ledger.json",
+      "engineering/state/current.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "tests/e2e/tier3_pairwise/pr_traceability_test.go",
+      "tools/cmdr-dev/certification_matrix_audit.go",
+      "tools/cmdr-dev/certification_matrix_audit_test.go",
+      "tools/cmdr-dev/health_gate.go",
+      "tools/cmdr-dev/main.go",
+      "work/graph.json",
+      "work/lots/E10-STD-003G-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-004G-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-005G-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-015A-LEDGER/HANDOFF.json",
+      "work/lots/E10-STD-015A-LEDGER/manifest.json",
+      "work/lots/E12-PROD-004A-HTTPSTD/HANDOFF.json",
+      "work/lots/E12-PROD-005A-CERT/manifest.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Closes E12-PROD-005A-CERT: hardens certification verifier (A05 Go AST + node:test symbol proofs), enforces 4-category A08 blocker taxonomy (0 EXTERNAL_BLOCKED), formally reconciles CAP-STD-015 (10/10 settled), and settles Increment 4 + PR #273."
   }
 ]

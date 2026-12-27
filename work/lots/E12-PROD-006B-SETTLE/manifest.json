@@ -1,0 +1,110 @@
+{
+  "schema_version": 2,
+  "id": "E12-PROD-006B-SETTLE",
+  "title": "Increment 6 Post-Merge Settlement — Settle CAP-STD-010 (E10-STD-010A-SKILL) & Studio Reverifications to 11/11 Settled",
+  "type": "task",
+  "parent": "E12-PROD-000",
+  "goal": "Zero-runtime post-merge settlement for Increment 6 (PR #275): settle E12-PROD-006A-CAP, E10-STD-003H/004H/005H-REVERIFY, and E10-STD-015B-REVERIFY against post-merge main SHA and CI runs, formally onboard net-new CAP-STD-010 via E10-STD-010A-SKILL (11/11 settled, 0 in_flight under --require-settled), reconcile PR #275, and certify final main.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-010"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-OBJ-009",
+      "REQ-AI-002",
+      "REQ-SEC-001"
+    ],
+    "screens": [
+      "STD-SKL-001"
+    ],
+    "permissions": [
+      "perm.studio.skill.read",
+      "perm.studio.skill.manage",
+      "perm.cmdr-studio.skill.read",
+      "perm.cmdr-studio.skill.manage",
+      "perm.studio.library.read",
+      "perm.studio.artifact.manage"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/skill.md"
+    ]
+  },
+  "depends_on": [
+    "E12-PROD-006A-CAP"
+  ],
+  "allowed_paths": [
+    "engineering/**",
+    "work/**",
+    "tests/e2e/tier3_pairwise/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "product-runtime/**"
+  ],
+  "inputs": [
+    "Post-merge main SHA and verified GitHub Actions run IDs from Increment 6 (PR #275)"
+  ],
+  "outputs": [
+    "Settled E12-PROD-006A-CAP, E10-STD-003H/004H/005H-REVERIFY, E10-STD-015B-REVERIFY handoffs",
+    "Settled E10-STD-010A-SKILL ledger entry (11/11 settled, 0 in_flight)"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "product-runtime/** remains untouched (zero runtime edits)",
+    "implementation-ledger-audit --require-settled passes with 11/11 settled and 0 in_flight"
+  ],
+  "security_properties": [
+    "No borrowed CI runs; exact post-merge main SHA and tree bindings"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit --require-settled passes (11/11 settled)",
+    "cmdr-dev mainline-health-gate returns MAIN_HEALTHY"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "settlement metadata only",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "settlement metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert settlement PR commit cleanly",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E12-PROD-006A-CAP (PR #275) merged on main and post-merge CI verified success"
+  ],
+  "definition_of_done": [
+    "11/11 ledger entries settled (0 in_flight), PR #275 reconciled, MAIN_HEALTHY certified"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 14,
+    "estimated_net_loc": 250,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}
