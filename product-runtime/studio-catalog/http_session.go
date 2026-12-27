@@ -71,9 +71,17 @@ type durableStudioSessionRecord struct {
 	Revoked     bool        `json:"revoked"`
 }
 
+type durableStudioPermissionOverride struct {
+	PrincipalID string   `json:"principal_id"`
+	TenantID    string   `json:"tenant_id"`
+	Revoked     []string `json:"revoked,omitempty"`
+	Granted     []string `json:"granted,omitempty"`
+}
+
 type durableStudioSessionSnapshot struct {
-	SchemaVersion int                          `json:"schema_version"`
-	Sessions      []durableStudioSessionRecord `json:"sessions"`
+	SchemaVersion       int                               `json:"schema_version"`
+	Sessions            []durableStudioSessionRecord      `json:"sessions"`
+	PermissionOverrides []durableStudioPermissionOverride `json:"permission_overrides,omitempty"`
 }
 
 type studioPrincipalScopeKey struct {
@@ -85,25 +93,27 @@ type studioPrincipalScopeKey struct {
 // Sessions are keyed exclusively by SHA-256 token digests, identity bindings are immutable,
 // revoked tokens cannot be resurrected, and duplicate or dual Authorization/cookie credentials fail closed.
 type VerifiedStudioSessionResolver struct {
-	mu              sync.RWMutex
-	sessions        map[[32]byte]registeredStudioSession
-	localRevoked    map[[32]byte]bool
-	revokedPerms    map[studioPrincipalScopeKey]map[string]bool
-	grantedPerms    map[studioPrincipalScopeKey]map[string]bool
-	offlineOverride map[studioPrincipalScopeKey]bool
-	now             func() time.Time
-	storePath       string
+	mu                    sync.RWMutex
+	sessions              map[[32]byte]registeredStudioSession
+	localRevoked          map[[32]byte]bool
+	revokedPerms          map[studioPrincipalScopeKey]map[string]bool
+	failedLocalRevokedPrm map[studioPrincipalScopeKey]map[string]bool
+	grantedPerms          map[studioPrincipalScopeKey]map[string]bool
+	offlineOverride       map[studioPrincipalScopeKey]bool
+	now                   func() time.Time
+	storePath             string
 }
 
 // NewVerifiedStudioSessionResolver constructs an in-memory, fail-closed VerifiedStudioSessionResolver.
 func NewVerifiedStudioSessionResolver() *VerifiedStudioSessionResolver {
 	return &VerifiedStudioSessionResolver{
-		sessions:        make(map[[32]byte]registeredStudioSession),
-		localRevoked:    make(map[[32]byte]bool),
-		revokedPerms:    make(map[studioPrincipalScopeKey]map[string]bool),
-		grantedPerms:    make(map[studioPrincipalScopeKey]map[string]bool),
-		offlineOverride: make(map[studioPrincipalScopeKey]bool),
-		now:             func() time.Time { return time.Now().UTC() },
+		sessions:              make(map[[32]byte]registeredStudioSession),
+		localRevoked:          make(map[[32]byte]bool),
+		revokedPerms:          make(map[studioPrincipalScopeKey]map[string]bool),
+		failedLocalRevokedPrm: make(map[studioPrincipalScopeKey]map[string]bool),
+		grantedPerms:          make(map[studioPrincipalScopeKey]map[string]bool),
+		offlineOverride:       make(map[studioPrincipalScopeKey]bool),
+		now:                   func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -186,6 +196,8 @@ func (r *VerifiedStudioSessionResolver) loadLocked() error {
 	}
 	if !exists {
 		r.sessions = make(map[[32]byte]registeredStudioSession)
+		r.revokedPerms = make(map[studioPrincipalScopeKey]map[string]bool)
+		r.grantedPerms = make(map[studioPrincipalScopeKey]map[string]bool)
 		return nil
 	}
 	if len(data) == 0 {
@@ -218,7 +230,48 @@ func (r *VerifiedStudioSessionResolver) loadLocked() error {
 			revoked:   rec.Revoked,
 		}
 	}
+	loadedRevoked := make(map[studioPrincipalScopeKey]map[string]bool, len(snap.PermissionOverrides))
+	loadedGranted := make(map[studioPrincipalScopeKey]map[string]bool, len(snap.PermissionOverrides))
+	seenOverrideKeys := make(map[studioPrincipalScopeKey]bool, len(snap.PermissionOverrides))
+	for _, ov := range snap.PermissionOverrides {
+		if validateStoreIdentifier(ov.PrincipalID, "principal_id") != nil || isWildcardScopeSelector(ov.PrincipalID) ||
+			validateStoreIdentifier(ov.TenantID, "tenant_id") != nil || isWildcardScopeSelector(ov.TenantID) {
+			return fmt.Errorf("%w: invalid studio permission override scope", ErrStudioCorruptSnapshot)
+		}
+		k := studioPrincipalScopeKey{principalID: ov.PrincipalID, tenantID: ov.TenantID}
+		if seenOverrideKeys[k] {
+			return fmt.Errorf("%w: duplicate studio permission override scope", ErrStudioCorruptSnapshot)
+		}
+		seenOverrideKeys[k] = true
+		if len(ov.Revoked) > 0 {
+			loadedRevoked[k] = make(map[string]bool, len(ov.Revoked))
+			for _, p := range ov.Revoked {
+				if strings.TrimSpace(p) == "" {
+					return fmt.Errorf("%w: empty studio revoked permission entry", ErrStudioCorruptSnapshot)
+				}
+				for _, a := range studioPermissionAliases(p) {
+					loadedRevoked[k][a] = true
+				}
+			}
+		}
+		if len(ov.Granted) > 0 {
+			loadedGranted[k] = make(map[string]bool, len(ov.Granted))
+			for _, p := range ov.Granted {
+				if strings.TrimSpace(p) == "" {
+					return fmt.Errorf("%w: empty studio granted permission entry", ErrStudioCorruptSnapshot)
+				}
+				for _, a := range studioPermissionAliases(p) {
+					if loadedRevoked[k][a] {
+						return fmt.Errorf("%w: conflicting studio granted and revoked permission %q", ErrStudioCorruptSnapshot, a)
+					}
+					loadedGranted[k][a] = true
+				}
+			}
+		}
+	}
 	r.sessions = loaded
+	r.revokedPerms = loadedRevoked
+	r.grantedPerms = loadedGranted
 	return nil
 }
 
@@ -246,7 +299,30 @@ func cloneStudioSessionMap(src map[[32]byte]registeredStudioSession) map[[32]byt
 	return dst
 }
 
-func (r *VerifiedStudioSessionResolver) persistCandidateLocked(candidate map[[32]byte]registeredStudioSession) error {
+func cloneStudioPermOverrideMap(src map[studioPrincipalScopeKey]map[string]bool) map[studioPrincipalScopeKey]map[string]bool {
+	dst := make(map[studioPrincipalScopeKey]map[string]bool, len(src))
+	for k, perms := range src {
+		if len(perms) == 0 {
+			continue
+		}
+		cp := make(map[string]bool, len(perms))
+		for p, v := range perms {
+			if v {
+				cp[p] = true
+			}
+		}
+		if len(cp) > 0 {
+			dst[k] = cp
+		}
+	}
+	return dst
+}
+
+func (r *VerifiedStudioSessionResolver) persistCandidateLocked(
+	candidate map[[32]byte]registeredStudioSession,
+	revoked map[studioPrincipalScopeKey]map[string]bool,
+	granted map[studioPrincipalScopeKey]map[string]bool,
+) error {
 	if r.storePath == "" {
 		return nil
 	}
@@ -260,9 +336,53 @@ func (r *VerifiedStudioSessionResolver) persistCandidateLocked(candidate map[[32
 		})
 	}
 	sort.Slice(recs, func(i, j int) bool { return recs[i].TokenSHA256 < recs[j].TokenSHA256 })
+
+	scopeKeys := make(map[studioPrincipalScopeKey]bool)
+	for k, m := range revoked {
+		if len(m) > 0 {
+			scopeKeys[k] = true
+		}
+	}
+	for k, m := range granted {
+		if len(m) > 0 {
+			scopeKeys[k] = true
+		}
+	}
+	overrides := make([]durableStudioPermissionOverride, 0, len(scopeKeys))
+	for k := range scopeKeys {
+		var revList, grantList []string
+		for p, v := range revoked[k] {
+			if v {
+				revList = append(revList, p)
+			}
+		}
+		for p, v := range granted[k] {
+			if v && !revoked[k][p] {
+				grantList = append(grantList, p)
+			}
+		}
+		sort.Strings(revList)
+		sort.Strings(grantList)
+		if len(revList) > 0 || len(grantList) > 0 {
+			overrides = append(overrides, durableStudioPermissionOverride{
+				PrincipalID: k.principalID,
+				TenantID:    k.tenantID,
+				Revoked:     revList,
+				Granted:     grantList,
+			})
+		}
+	}
+	sort.Slice(overrides, func(i, j int) bool {
+		if overrides[i].TenantID != overrides[j].TenantID {
+			return overrides[i].TenantID < overrides[j].TenantID
+		}
+		return overrides[i].PrincipalID < overrides[j].PrincipalID
+	})
+
 	payload, err := json.MarshalIndent(durableStudioSessionSnapshot{
-		SchemaVersion: 1,
-		Sessions:      recs,
+		SchemaVersion:       1,
+		Sessions:            recs,
+		PermissionOverrides: overrides,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -319,7 +439,7 @@ func (r *VerifiedStudioSessionResolver) RegisterSession(token string, auth AuthC
 		expiresAt: expiresAt.UTC(),
 		revoked:   false,
 	}
-	if err := r.persistCandidateLocked(candidate); err != nil {
+	if err := r.persistCandidateLocked(candidate, r.revokedPerms, r.grantedPerms); err != nil {
 		return err
 	}
 	r.sessions = candidate
@@ -351,7 +471,7 @@ func (r *VerifiedStudioSessionResolver) RevokeSession(token string) error {
 		candidate := cloneStudioSessionMap(r.sessions)
 		existing.revoked = true
 		candidate[digest] = existing
-		if err := r.persistCandidateLocked(candidate); err != nil {
+		if err := r.persistCandidateLocked(candidate, r.revokedPerms, r.grantedPerms); err != nil {
 			return err
 		}
 		r.sessions = candidate
@@ -359,7 +479,8 @@ func (r *VerifiedStudioSessionResolver) RevokeSession(token string) error {
 	return nil
 }
 
-// RevokePermission dynamically revokes perm and all canonical dual-namespace aliases for (principalID, tenantID).
+// RevokePermission dynamically revokes perm and all canonical dual-namespace aliases for (principalID, tenantID),
+// persisting the revocation atomically when the resolver is durable and failing closed in-process on I/O error.
 func (r *VerifiedStudioSessionResolver) RevokePermission(principalID, tenantID, perm string) {
 	if r == nil {
 		return
@@ -373,16 +494,58 @@ func (r *VerifiedStudioSessionResolver) RevokePermission(principalID, tenantID, 
 	if r.revokedPerms[k] == nil {
 		r.revokedPerms[k] = make(map[string]bool)
 	}
+	if r.failedLocalRevokedPrm[k] == nil {
+		r.failedLocalRevokedPrm[k] = make(map[string]bool)
+	}
 	for _, a := range aliases {
 		r.revokedPerms[k][a] = true
+		r.failedLocalRevokedPrm[k][a] = true
 		if r.grantedPerms[k] != nil {
 			delete(r.grantedPerms[k], a)
 		}
 	}
+	durable := r.storePath != ""
 	r.mu.Unlock()
+	if !durable {
+		return
+	}
+	if validateStoreIdentifier(principalID, "principal_id") != nil || isWildcardScopeSelector(principalID) ||
+		validateStoreIdentifier(tenantID, "tenant_id") != nil || isWildcardScopeSelector(tenantID) {
+		return
+	}
+	unlock, err := r.lockAndReload(context.Background())
+	if err != nil {
+		return
+	}
+	defer unlock()
+	candRevoked := cloneStudioPermOverrideMap(r.revokedPerms)
+	candGranted := cloneStudioPermOverrideMap(r.grantedPerms)
+	if candRevoked[k] == nil {
+		candRevoked[k] = make(map[string]bool)
+	}
+	for _, a := range aliases {
+		candRevoked[k][a] = true
+		if candGranted[k] != nil {
+			delete(candGranted[k], a)
+		}
+	}
+	if err := r.persistCandidateLocked(r.sessions, candRevoked, candGranted); err != nil {
+		return
+	}
+	r.revokedPerms = candRevoked
+	r.grantedPerms = candGranted
+	if r.failedLocalRevokedPrm[k] != nil {
+		for _, a := range aliases {
+			delete(r.failedLocalRevokedPrm[k], a)
+		}
+		if len(r.failedLocalRevokedPrm[k]) == 0 {
+			delete(r.failedLocalRevokedPrm, k)
+		}
+	}
 }
 
-// GrantPermission dynamically grants perm and clears any prior revocation across dual-namespace aliases.
+// GrantPermission dynamically grants perm and clears any prior revocation across dual-namespace aliases,
+// persisting atomically when durable (failing closed without committing in memory if disk persistence fails).
 func (r *VerifiedStudioSessionResolver) GrantPermission(principalID, tenantID, perm string) {
 	if r == nil {
 		return
@@ -392,17 +555,59 @@ func (r *VerifiedStudioSessionResolver) GrantPermission(principalID, tenantID, p
 		return
 	}
 	k := studioPrincipalScopeKey{principalID: principalID, tenantID: tenantID}
-	r.mu.Lock()
-	if r.grantedPerms[k] == nil {
-		r.grantedPerms[k] = make(map[string]bool)
+	r.mu.RLock()
+	durable := r.storePath != ""
+	r.mu.RUnlock()
+	if !durable {
+		r.mu.Lock()
+		if r.grantedPerms[k] == nil {
+			r.grantedPerms[k] = make(map[string]bool)
+		}
+		for _, a := range aliases {
+			r.grantedPerms[k][a] = true
+			if r.revokedPerms[k] != nil {
+				delete(r.revokedPerms[k], a)
+			}
+			if r.failedLocalRevokedPrm[k] != nil {
+				delete(r.failedLocalRevokedPrm[k], a)
+			}
+		}
+		r.mu.Unlock()
+		return
+	}
+	if validateStoreIdentifier(principalID, "principal_id") != nil || isWildcardScopeSelector(principalID) ||
+		validateStoreIdentifier(tenantID, "tenant_id") != nil || isWildcardScopeSelector(tenantID) {
+		return
+	}
+	unlock, err := r.lockAndReload(context.Background())
+	if err != nil {
+		return
+	}
+	defer unlock()
+	candRevoked := cloneStudioPermOverrideMap(r.revokedPerms)
+	candGranted := cloneStudioPermOverrideMap(r.grantedPerms)
+	if candGranted[k] == nil {
+		candGranted[k] = make(map[string]bool)
 	}
 	for _, a := range aliases {
-		r.grantedPerms[k][a] = true
-		if r.revokedPerms[k] != nil {
-			delete(r.revokedPerms[k], a)
+		candGranted[k][a] = true
+		if candRevoked[k] != nil {
+			delete(candRevoked[k], a)
 		}
 	}
-	r.mu.Unlock()
+	if err := r.persistCandidateLocked(r.sessions, candRevoked, candGranted); err != nil {
+		return
+	}
+	r.revokedPerms = candRevoked
+	r.grantedPerms = candGranted
+	if r.failedLocalRevokedPrm[k] != nil {
+		for _, a := range aliases {
+			delete(r.failedLocalRevokedPrm[k], a)
+		}
+		if len(r.failedLocalRevokedPrm[k]) == 0 {
+			delete(r.failedLocalRevokedPrm, k)
+		}
+	}
 }
 
 // SetOffline toggles server-side offline read-only mode for (principalID, tenantID).
@@ -496,6 +701,11 @@ func (r *VerifiedStudioSessionResolver) ResolveStudioSession(req *http.Request) 
 		}
 	}
 	for p := range r.revokedPerms[k] {
+		for _, a := range studioPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	for p := range r.failedLocalRevokedPrm[k] {
 		for _, a := range studioPermissionAliases(p) {
 			delete(auth.Permissions, a)
 		}
@@ -676,6 +886,18 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 	}
 	flat := make(map[string]any, len(vals))
 	var csrfField string
+	type formBindingSlot struct {
+		name         string
+		sourceType   string
+		funcType     string
+		value        string
+		secretRefID  string
+		secretType   string
+		entityRefID  string
+		entityKind   string
+		queryAssetID string
+	}
+	bindingSlots := make(map[int]*formBindingSlot)
 	for k, vs := range vals {
 		if len(vs) != 1 || len(vs[0]) > 4096 || strings.ContainsAny(vs[0], "\x00\r\n") {
 			return "", "", http.StatusBadRequest
@@ -687,6 +909,46 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		}
 		if k == "_csrf" {
 			csrfField = strings.TrimSpace(vs[0])
+			continue
+		}
+		if strings.HasPrefix(k, "binding_") {
+			rest := strings.TrimPrefix(k, "binding_")
+			sep := strings.IndexByte(rest, '_')
+			if sep <= 0 || sep >= len(rest)-1 {
+				return "", "", http.StatusBadRequest
+			}
+			idx, idxErr := strconv.Atoi(rest[:sep])
+			if idxErr != nil || idx < 0 || idx >= 64 {
+				return "", "", http.StatusBadRequest
+			}
+			slot := bindingSlots[idx]
+			if slot == nil {
+				slot = &formBindingSlot{}
+				bindingSlots[idx] = slot
+			}
+			field := rest[sep+1:]
+			switch field {
+			case "name":
+				slot.name = strings.TrimSpace(vs[0])
+			case "source_type":
+				slot.sourceType = strings.TrimSpace(vs[0])
+			case "type":
+				slot.funcType = strings.TrimSpace(vs[0])
+			case "value":
+				slot.value = vs[0]
+			case "secret_ref_id":
+				slot.secretRefID = strings.TrimSpace(vs[0])
+			case "secret_type":
+				slot.secretType = strings.TrimSpace(vs[0])
+			case "entity_ref_id":
+				slot.entityRefID = strings.TrimSpace(vs[0])
+			case "entity_kind":
+				slot.entityKind = strings.TrimSpace(vs[0])
+			case "query_asset_id":
+				slot.queryAssetID = strings.TrimSpace(vs[0])
+			default:
+				return "", "", http.StatusBadRequest
+			}
 			continue
 		}
 		switch k {
@@ -718,6 +980,87 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			flat[k] = vs[0]
 		}
 	}
+	if len(bindingSlots) > 0 {
+		indices := make([]int, 0, len(bindingSlots))
+		for idx := range bindingSlots {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		assembled := make([]InputBinding, 0, len(indices))
+		for _, idx := range indices {
+			sl := bindingSlots[idx]
+			hasPayload := strings.TrimSpace(sl.value) != "" || sl.secretRefID != "" || sl.entityRefID != "" || sl.queryAssetID != ""
+			if sl.name == "" && !hasPayload {
+				continue
+			}
+			if sl.name == "" && hasPayload {
+				return "", "", http.StatusBadRequest
+			}
+			if !hasPayload {
+				// Optional parameter left blank in typed Tool Detail form.
+				continue
+			}
+			srcType := BindingSourceType(sl.sourceType)
+			if srcType == "" {
+				switch {
+				case sl.secretRefID != "":
+					srcType = BindingSourceSecretRef
+				case sl.entityRefID != "":
+					srcType = BindingSourceEntityRef
+				case sl.queryAssetID != "":
+					srcType = BindingSourceAssetRef
+				default:
+					srcType = BindingSourceLiteral
+				}
+			}
+			b := InputBinding{
+				ParameterName: sl.name,
+				SourceType:    srcType,
+			}
+			switch srcType {
+			case BindingSourceSecretRef:
+				if strings.TrimSpace(sl.value) != "" || sl.secretRefID == "" || sl.entityRefID != "" || sl.queryAssetID != "" {
+					return "", "", http.StatusBadRequest
+				}
+				b.SecretRef = &SecretReference{
+					RefID:       sl.secretRefID,
+					Owner:       "Settings",
+					SecretType:  sl.secretType,
+					IsMasked:    true,
+					MaskedValue: "***",
+				}
+				b.IsSensitive = true
+			case BindingSourceEntityRef:
+				if sl.entityRefID == "" || strings.TrimSpace(sl.value) != "" || sl.secretRefID != "" || sl.queryAssetID != "" {
+					return "", "", http.StatusBadRequest
+				}
+				b.EntityRef = &EntityReference{
+					RefID: sl.entityRefID,
+					Kind:  sl.entityKind,
+				}
+			case BindingSourceAssetRef:
+				if sl.queryAssetID == "" || strings.TrimSpace(sl.value) != "" || sl.secretRefID != "" || sl.entityRefID != "" {
+					return "", "", http.StatusBadRequest
+				}
+				b.QueryAssetRef = &QueryAssetReference{
+					AssetID: sl.queryAssetID,
+				}
+			case BindingSourceLiteral:
+				if strings.TrimSpace(sl.value) == "" || sl.secretRefID != "" || sl.entityRefID != "" || sl.queryAssetID != "" {
+					return "", "", http.StatusBadRequest
+				}
+				coerced, cOK := coerceFormLiteralBindingValue(sl.funcType, sl.value)
+				if !cOK {
+					return "", "", http.StatusBadRequest
+				}
+				b.Value = coerced
+			default:
+				return "", "", http.StatusBadRequest
+			}
+			assembled = append(assembled, b)
+		}
+		flat["bindings"] = assembled
+	}
 	encoded, mErr := json.Marshal(flat)
 	if mErr != nil {
 		return "", "", http.StatusBadRequest
@@ -728,4 +1071,42 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		return "", "", http.StatusBadRequest
 	}
 	return csrfField, "", http.StatusOK
+}
+
+func coerceFormLiteralBindingValue(funcType, raw string) (any, bool) {
+	ft := strings.ToLower(strings.TrimSpace(funcType))
+	if ft != "" {
+		ft = string(NormalizeFunctionalType(ft))
+	}
+	switch ft {
+	case string(FunctionalTypeInteger), "int":
+		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		return n, true
+	case string(FunctionalTypeNumber), "float":
+		f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil {
+			return nil, false
+		}
+		return f, true
+	case string(FunctionalTypeBoolean), "bool":
+		tr := strings.TrimSpace(raw)
+		if strings.EqualFold(tr, "true") {
+			return true, true
+		}
+		if strings.EqualFold(tr, "false") {
+			return false, true
+		}
+		return nil, false
+	case string(FunctionalTypeArray), string(FunctionalTypeObject), "json":
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return nil, false
+		}
+		return parsed, true
+	default:
+		return raw, true
+	}
 }

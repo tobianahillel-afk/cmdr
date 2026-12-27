@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1474,5 +1475,398 @@ func TestStudioHTTPL2Round2SecurityAndParityRegressions(t *testing.T) {
 		if !strings.Contains(body, `"***"`) {
 			t.Fatalf("R2-P1-1 GET %s missing masked *** marker", route)
 		}
+	}
+}
+
+func TestStudioDurableSessionPermissionRevocationPersistsAcrossResolvers(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "durable-studio-sessions.json")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	r1, err := NewDurableVerifiedStudioSessionResolver(storePath)
+	if err != nil {
+		t.Fatalf("open studio r1: %v", err)
+	}
+	r1.WithClock(func() time.Time { return now })
+
+	rConcurrent, err := NewDurableVerifiedStudioSessionResolver(storePath)
+	if err != nil {
+		t.Fatalf("open studio rConcurrent: %v", err)
+	}
+	rConcurrent.WithClock(func() time.Time { return now })
+
+	auth := NewAuthContext("studio-persist-op", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioDeploymentManage, PermStudioControlRoomRead,
+	).WithEnvironment("env-prod", "env-prod")
+	const tok = "tok-studio-persist-rev-01"
+	if err := r1.RegisterSession(tok, auth, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// Revoke deployment-manage permission on r1; must survive process restart / second resolver.
+	r1.RevokePermission("studio-persist-op", "tenant-a", PermStudioDeploymentManage)
+
+	// Registering another session must preserve persisted permission overrides.
+	other := NewAuthContext("studio-other-op", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).
+		WithEnvironment("env-prod", "env-prod")
+	if err := r1.RegisterSession("tok-studio-persist-other", other, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("RegisterSession other: %v", err)
+	}
+
+	rReopened, err := NewDurableVerifiedStudioSessionResolver(storePath)
+	if err != nil {
+		t.Fatalf("reopen studio rReopened: %v", err)
+	}
+	rReopened.WithClock(func() time.Time { return now })
+
+	for name, res := range map[string]*VerifiedStudioSessionResolver{
+		"reopened":   rReopened,
+		"concurrent": rConcurrent,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/studio/tools", http.NoBody)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		_, gotAuth, rErr := res.ResolveStudioSession(req)
+		if rErr != nil {
+			t.Fatalf("%s ResolveStudioSession failed: %v", name, rErr)
+		}
+		if gotAuth.HasPermission(PermStudioDeploymentManage) {
+			t.Fatalf("%s resolver resurrected revoked PermStudioDeploymentManage: %+v", name, gotAuth.Permissions)
+		}
+		if !gotAuth.HasPermission(PermStudioLibraryRead) {
+			t.Fatalf("%s resolver unexpectedly dropped PermStudioLibraryRead", name)
+		}
+	}
+
+	// Re-granting on rReopened must persist and become visible to rConcurrent.
+	rReopened.GrantPermission("studio-persist-op", "tenant-a", PermStudioDeploymentManage)
+	reqAfterGrant := httptest.NewRequest(http.MethodGet, "/studio/tools", http.NoBody)
+	reqAfterGrant.Header.Set("Authorization", "Bearer "+tok)
+	_, gotAfterGrant, rErr := rConcurrent.ResolveStudioSession(reqAfterGrant)
+	if rErr != nil {
+		t.Fatalf("concurrent resolve after grant failed: %v", rErr)
+	}
+	if !gotAfterGrant.HasPermission(PermStudioDeploymentManage) {
+		t.Fatalf("concurrent resolver did not observe persisted GrantPermission: %+v", gotAfterGrant.Permissions)
+	}
+
+	// Non-durable in-memory and corrupt permission_overrides fail closed.
+	mem := NewVerifiedStudioSessionResolver()
+	mem.RevokePermission("u1", "tenant-a", PermStudioDeploymentManage)
+	mem.GrantPermission("u1", "tenant-a", PermStudioDeploymentManage)
+	r1.RevokePermission("*", "tenant-a", PermStudioDeploymentManage)
+	r1.GrantPermission("*", "tenant-a", PermStudioDeploymentManage)
+	depAlias := resolvePermissionAlias(PermStudioDeploymentManage)
+	if depAlias == "" {
+		depAlias = PermStudioDeploymentManage
+	}
+	for name, badJSON := range map[string]string{
+		"bad_scope":  fmt.Sprintf(`{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"*","tenant_id":"tenant-a","revoked":[%q]}]}`, PermStudioDeploymentManage),
+		"dup_scope":  fmt.Sprintf(`{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","revoked":[%q]},{"principal_id":"u1","tenant_id":"tenant-a","granted":[%q]}]}`, PermStudioDeploymentManage, PermStudioLibraryRead),
+		"empty_rev":  `{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","revoked":[""]}]}`,
+		"empty_grnt": `{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","granted":[""]}]}`,
+		"conflict":   fmt.Sprintf(`{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","revoked":[%q],"granted":[%q]}]}`, PermStudioDeploymentManage, depAlias),
+	} {
+		corruptPath := filepath.Join(t.TempDir(), name+".json")
+		if err := os.WriteFile(corruptPath, []byte(badJSON), 0o600); err != nil {
+			t.Fatalf("write corrupt %s: %v", name, err)
+		}
+		if _, err := NewDurableVerifiedStudioSessionResolver(corruptPath); err == nil {
+			t.Fatalf("expected corrupt studio permission_overrides %s to fail closed", name)
+		}
+	}
+}
+
+func TestStudioBrowserHTMLToolCallFormBindingsAndCorrectionFlow(t *testing.T) {
+	env := newTestStudioHTTPStack(t)
+	admin := NewAuthContext("studio-op-1", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioSkillRead, PermStudioSkillManage,
+		PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage,
+		PermStudioDeploymentManage, PermStudioControlRoomRead,
+	).WithEnvironment("env-prod", "env-prod")
+	const tok = "tok-studio-html-bindings"
+	if err := env.sessions.RegisterSession(tok, admin, env.now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	csrf := fetchStudioCSRF(t, env.handler, tok)
+
+	// Create and register an available-reference Tool v1.0.0 with required inputs without defaults.
+	createReqBody, _ := json.Marshal(map[string]any{
+		"id": "tool-req-inputs", "name": "tool-req-inputs", "display_name": "Required Inputs Tool",
+		"purpose":              "Verify browser HTML manual input bindings",
+		"owner":                map[string]any{"owner_id": "team-sec", "owner_name": "SecOps"},
+		"execution_nature":     "deterministic",
+		"supported_operations": []string{"enrich"},
+		"parameters": []map[string]any{
+			{"name": "target_host", "type": "string", "required": true},
+			{"name": "max_hops", "type": "integer", "required": true},
+			{"name": "include_raw", "type": "boolean", "required": true},
+			{"name": "case_ref", "type": "entity_reference", "required": true},
+			{"name": "saved_query", "type": "query_asset_reference", "required": true},
+			{"name": "api_key_ref", "type": "secret_reference", "required": true},
+			{"name": "optional_note", "type": "string", "required": false},
+		},
+		"provider_refs":       []map[string]any{{"provider_id": "rt-det-worker", "provider_type": "runtime-host"}},
+		"dependencies":        []map[string]any{{"kind": "runtime", "ref_id": "rt-det-worker"}},
+		"action_class":        0,
+		"risk_classification": "low",
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/create", tok, "application/json", createReqBody, map[string]string{"X-CSRF-Token": csrf}); rr.Code != http.StatusCreated {
+		t.Fatalf("create tool-req-inputs expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	baseReqTool, err := env.unified.ToolStore().Get(context.Background(), "tenant-a", "tool-req-inputs")
+	if err != nil || baseReqTool == nil {
+		t.Fatalf("load tool-req-inputs: %v", err)
+	}
+	reqToolVer := baseReqTool.Clone()
+	reqToolVer.Version = VersionInfo{VersionID: "v-1.0.0", SemVer: "1.0.0", CreatedAt: *env.now, IsImmutable: true}
+	reqToolVer.FunctionalState = ToolStateAvailableReference
+	reqToolVer.InputContract = &ToolInputContract{
+		ToolID: "tool-req-inputs", ToolVersion: "1.0.0", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Parameters: []InputParameterDefinition{
+			{Name: "target_host", FunctionalType: FunctionalTypeString, Required: true},
+			{Name: "max_hops", FunctionalType: FunctionalTypeInteger, Required: true},
+			{Name: "include_raw", FunctionalType: FunctionalTypeBoolean, Required: true},
+			{Name: "case_ref", FunctionalType: FunctionalTypeEntityRef, Required: true, EntityScope: &EntityScope{ExpectedTenant: "tenant-a", TargetKind: "case"}},
+			{Name: "saved_query", FunctionalType: FunctionalTypeQueryAssetRef, Required: true},
+			{Name: "api_key_ref", FunctionalType: FunctionalTypeSecretRef, Required: true, IsSensitive: true, SecretRefPolicy: &SecretRefPolicy{AllowedSecretTypes: []string{"api-token"}, RequiredScope: "edr:read", AllowPlaintext: false}},
+			{Name: "severity_filter", FunctionalType: FunctionalTypeEnum, Required: false, AllowedValues: []any{"low", "high"}},
+			{Name: "optional_note", FunctionalType: FunctionalTypeString, Required: false},
+		},
+	}
+	if err := env.unified.ToolStore().RegisterVersion(context.Background(), reqToolVer); err != nil {
+		t.Fatalf("register version reqToolVer: %v", err)
+	}
+	rtAvailBody, _ := json.Marshal(map[string]any{
+		"tool_id": "tool-req-inputs", "tool_version": "1.0.0",
+		"status": map[string]any{
+			"is_available": true, "health_status": "available", "runtime_id": "rt-det-worker",
+			"evidence_ref": "ev-rt-http-01", "checked_at": env.now.Format(time.RFC3339),
+		},
+	})
+	if rr := doStudioReq(t, env.handler, http.MethodPost, "/studio/tools/runtime-availability", tok, "application/json", rtAvailBody, map[string]string{
+		"X-CSRF-Token": csrf, "X-Test-Server-Health-Reporter": "health-ctrl",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("runtime-availability expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 1. GET /studio/tools/tool-req-inputs?version=1.0.0 HTML must render typed manual binding inputs for all parameters.
+	rrToolHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/tools/tool-req-inputs?version=1.0.0", tok, "", nil, nil)
+	if rrToolHTML.Code != http.StatusOK {
+		t.Fatalf("GET tool detail HTML expected 200, got %d", rrToolHTML.Code)
+	}
+	toolHTML := rrToolHTML.Body.String()
+	for _, want := range []string{
+		`action="/studio/tool-calls/prepare"`,
+		`data-binding-controls="true"`,
+		`name="binding_0_name" value="target_host"`,
+		`name="binding_1_name" value="max_hops"`,
+		`name="binding_2_name" value="include_raw"`,
+		`name="binding_3_entity_ref_id"`,
+		`name="binding_4_query_asset_id"`,
+		`name="binding_5_secret_ref_id"`,
+		`<select name="binding_6_value">`,
+	} {
+		if !strings.Contains(toolHTML, want) {
+			t.Fatalf("tool detail HTML missing %q", want)
+		}
+	}
+
+	// 2. GET /studio/tool-calls HTML must expose manual typed binding controls too.
+	rrListHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/tool-calls", tok, "", nil, nil)
+	if rrListHTML.Code != http.StatusOK || !strings.Contains(rrListHTML.Body.String(), `name="binding_0_secret_ref_id"`) {
+		t.Fatalf("GET /studio/tool-calls HTML missing manual binding controls: %d", rrListHTML.Code)
+	}
+
+	// 3. Submitting without required bindings creates a validation-pending call, and its HTML detail page renders the correction form!
+	emptyForm := url.Values{
+		"_csrf":             {csrf},
+		"tool_id":           {"tool-req-inputs"},
+		"tool_version":      {"1.0.0"},
+		"caller_product":    {"Investigate"},
+		"caller_object_ref": {"case:case-html-1"},
+		"runtime_source":    {"rt-det-worker"},
+		"return_origin":     {"/studio/tools/tool-req-inputs"},
+		"reason":            {"initial empty browser submit"},
+	}
+	rrPend := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/prepare", tok, "application/x-www-form-urlencoded", []byte(emptyForm.Encode()), nil)
+	if rrPend.Code != http.StatusCreated {
+		t.Fatalf("empty browser prepare expected 201 validation-pending record, got %d: %s", rrPend.Code, rrPend.Body.String())
+	}
+	var pendResp struct {
+		ToolCall ToolCallRecord `json:"tool_call"`
+	}
+	if err := json.Unmarshal(rrPend.Body.Bytes(), &pendResp); err != nil {
+		t.Fatalf("decode pending call: %v", err)
+	}
+	if pendResp.ToolCall.RequestState != CallReqStateValidationPending {
+		t.Fatalf("expected validation-pending without bindings, got %q", pendResp.ToolCall.RequestState)
+	}
+	rrDetailHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/tool-calls/"+pendResp.ToolCall.CallID, tok, "", nil, nil)
+	if rrDetailHTML.Code != http.StatusOK || !strings.Contains(rrDetailHTML.Body.String(), "Correct Input Bindings and Re-Prepare Call") || !strings.Contains(rrDetailHTML.Body.String(), `name="binding_5_secret_ref_id"`) {
+		t.Fatalf("validation-pending detail HTML missing correction form: %d %s", rrDetailHTML.Code, rrDetailHTML.Body.String())
+	}
+
+	// 4. Submitting the browser HTML form WITH all required typed bindings produces a valid CallReqStatePrepared call!
+	validForm := url.Values{
+		"_csrf":                    {csrf},
+		"tool_id":                  {"tool-req-inputs"},
+		"tool_version":             {"1.0.0"},
+		"caller_product":           {"Investigate"},
+		"caller_object_ref":        {"case:case-html-1"},
+		"runtime_source":           {"rt-det-worker"},
+		"return_origin":            {"/studio/tools/tool-req-inputs"},
+		"reason":                   {"browser manual typed bindings"},
+		"binding_0_name":           {"target_host"},
+		"binding_0_source_type":    {"literal"},
+		"binding_0_type":           {"string"},
+		"binding_0_value":          {"host-01.corp.local"},
+		"binding_1_name":           {"max_hops"},
+		"binding_1_source_type":    {"literal"},
+		"binding_1_type":           {"integer"},
+		"binding_1_value":          {"4"},
+		"binding_2_name":           {"include_raw"},
+		"binding_2_source_type":    {"literal"},
+		"binding_2_type":           {"boolean"},
+		"binding_2_value":          {"true"},
+		"binding_3_name":           {"case_ref"},
+		"binding_3_source_type":    {"entity-ref"},
+		"binding_3_entity_ref_id":  {"case-html-1"},
+		"binding_3_entity_kind":    {"case"},
+		"binding_4_name":           {"saved_query"},
+		"binding_4_source_type":    {"asset-ref"},
+		"binding_4_query_asset_id": {"sq-html-1"},
+		"binding_5_name":           {"api_key_ref"},
+		"binding_5_source_type":    {"secret-ref"},
+		"binding_5_secret_ref_id":  {"sec-edr-api"},
+		"binding_5_secret_type":    {"api-token"},
+		"binding_6_name":           {"optional_note"},
+		"binding_6_source_type":    {"literal"},
+		"binding_6_type":           {"string"},
+		"binding_6_value":          {""},
+	}
+	rrPrep := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/prepare", tok, "application/x-www-form-urlencoded", []byte(validForm.Encode()), nil)
+	if rrPrep.Code != http.StatusCreated {
+		t.Fatalf("browser form prepare with bindings expected 201, got %d: %s", rrPrep.Code, rrPrep.Body.String())
+	}
+	var okResp struct {
+		ToolCall ToolCallRecord `json:"tool_call"`
+	}
+	if err := json.Unmarshal(rrPrep.Body.Bytes(), &okResp); err != nil {
+		t.Fatalf("decode prepared call: %v", err)
+	}
+	if okResp.ToolCall.RequestState != CallReqStateReady {
+		t.Fatalf("expected CallReqStateReady from browser HTML form bindings, got %q (errors=%v)", okResp.ToolCall.RequestState, okResp.ToolCall.Errors)
+	}
+	// Mark the browser-prepared call as submitted via form POST!
+	submitForm := url.Values{"_csrf": {csrf}, "call_id": {okResp.ToolCall.CallID}}
+	if rrSub := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/submit", tok, "application/x-www-form-urlencoded", []byte(submitForm.Encode()), nil); rrSub.Code != http.StatusOK {
+		t.Fatalf("browser submit after HTML form prepare expected 200, got %d: %s", rrSub.Code, rrSub.Body.String())
+	}
+	if len(okResp.ToolCall.SecretRefIDs) != 1 || okResp.ToolCall.SecretRefIDs[0] != "sec-edr-api" {
+		t.Fatalf("expected opaque secret ref sec-edr-api captured, got %v", okResp.ToolCall.SecretRefIDs)
+	}
+
+	// 5. Adversarial form decoding checks: raw plaintext value on secret-ref, bad integer coercion, bad index, mixed payload -> 400!
+	for name, badVals := range map[string]url.Values{
+		"plaintext_on_secret_ref": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"api_key_ref"}, "binding_0_source_type": {"secret-ref"},
+			"binding_0_secret_ref_id": {"sec-studio-1"}, "binding_0_value": {"plaintext-secret-forbidden"},
+		},
+		"invalid_integer_coercion": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"max_hops"}, "binding_0_source_type": {"literal"},
+			"binding_0_type": {"integer"}, "binding_0_value": {"not-a-number"},
+		},
+		"out_of_range_binding_index": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_99_name": {"target_host"}, "binding_99_value": {"x"},
+		},
+		"mixed_literal_and_secret_ref": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"target_host"}, "binding_0_source_type": {"literal"},
+			"binding_0_value": {"host-1"}, "binding_0_secret_ref_id": {"sec-edr-api"},
+		},
+		"unknown_binding_field": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_bogus": {"x"},
+		},
+		"malformed_binding_key": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_no_sep": {"x"},
+		},
+		"payload_without_name": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_value": {"orphan"},
+		},
+		"unknown_source_type": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"target_host"}, "binding_0_source_type": {"bogus-src"}, "binding_0_value": {"x"},
+		},
+		"entity_ref_with_literal_value": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"case_ref"}, "binding_0_source_type": {"entity-ref"}, "binding_0_value": {"x"},
+		},
+		"asset_ref_with_literal_value": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"saved_query"}, "binding_0_source_type": {"asset-ref"}, "binding_0_value": {"x"},
+		},
+		"invalid_number_coercion": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"score"}, "binding_0_type": {"number"}, "binding_0_value": {"nan-val"},
+		},
+		"invalid_boolean_coercion": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"include_raw"}, "binding_0_type": {"boolean"}, "binding_0_value": {"yes"},
+		},
+		"invalid_json_array_coercion": {
+			"_csrf": {csrf}, "tool_id": {"tool-req-inputs"}, "tool_version": {"1.0.0"},
+			"caller_product": {"Investigate"}, "caller_object_ref": {"case:1"}, "runtime_source": {"rt-det-worker"},
+			"return_origin": {"/studio/tool-calls"}, "reason": {"bad"},
+			"binding_0_name": {"items"}, "binding_0_type": {"array"}, "binding_0_value": {"[broken"},
+		},
+	} {
+		rrBad := doStudioReq(t, env.handler, http.MethodPost, "/studio/tool-calls/prepare", tok, "application/x-www-form-urlencoded", []byte(badVals.Encode()), nil)
+		if rrBad.Code != http.StatusBadRequest {
+			t.Fatalf("adversarial form %s expected 400, got %d: %s", name, rrBad.Code, rrBad.Body.String())
+		}
+	}
+
+	// Direct unit verification of coerceFormLiteralBindingValue for number, false boolean, and JSON array/object.
+	if v, ok := coerceFormLiteralBindingValue("number", "3.14"); !ok || v.(float64) != 3.14 {
+		t.Fatalf("number coercion failed: %v %v", v, ok)
+	}
+	if v, ok := coerceFormLiteralBindingValue("boolean", "false"); !ok || v.(bool) != false {
+		t.Fatalf("false boolean coercion failed: %v %v", v, ok)
+	}
+	if v, ok := coerceFormLiteralBindingValue("array", `["a","b"]`); !ok || len(v.([]any)) != 2 {
+		t.Fatalf("array coercion failed: %v %v", v, ok)
+	}
+	if v, ok := coerceFormLiteralBindingValue("object", `{"k":"v"}`); !ok || v.(map[string]any)["k"] != "v" {
+		t.Fatalf("object coercion failed: %v %v", v, ok)
 	}
 }

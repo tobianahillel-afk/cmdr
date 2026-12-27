@@ -711,7 +711,17 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioToolCallDetailHTML(auth, view, eff, corrID, csrfTok, retPath, offline))
+		var callInputContract *ToolInputContract
+		if view != nil && view.Call != nil && h.cfg.ToolSvc != nil {
+			if insp, iErr := h.cfg.ToolSvc.InspectToolVersion(ctx, &auth, TenantRef(auth.TenantID), view.Call.ToolID, view.Call.ToolVersion); iErr == nil && insp != nil && insp.Tool != nil {
+				if insp.Tool.InputContract != nil {
+					callInputContract = maskSensitiveInputContract(insp.Tool.InputContract)
+				} else {
+					callInputContract = maskSensitiveInputContract(projectToolInputContract(insp.Tool))
+				}
+			}
+		}
+		writeStudioHTML(w, http.StatusOK, renderStudioToolCallDetailHTML(auth, view, callInputContract, eff, corrID, csrfTok, retPath, offline))
 
 	case p == "/studio/control-room":
 		calls, errEnv := h.cfg.ToolCallSvc.ListToolCalls(ctx, auth, auth.TenantID)
@@ -1275,6 +1285,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			writeStudioErrorEnvelope(w, envErr)
 			return
 		}
+		stampStudioBindingScopes(in.Bindings, auth.TenantID, envID)
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
 		res, errEnv := h.cfg.EligibilitySvc.EvaluateEligibility(ctx, auth, EvaluateEligibilityRequest{
 			TenantRef: auth.TenantID, EnvironmentID: envID, ToolID: in.ToolID,
@@ -1411,6 +1422,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			writeStudioErrorEnvelope(w, envErr)
 			return
 		}
+		stampStudioBindingScopes(in.Bindings, auth.TenantID, envID)
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
 		rec, errEnv := h.cfg.ToolCallSvc.PrepareToolCall(ctx, auth, PrepareToolCallRequest{
 			TenantRef: auth.TenantID, EnvironmentID: envID, ToolID: in.ToolID,
@@ -1561,5 +1573,43 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			return
 		}
 		writeStudioJSON(w, http.StatusOK, map[string]any{"tool_call": rec.Call, "duplicate_ignored": rec.DuplicateIgnored, "auto_promoted": false})
+	}
+}
+
+// stampStudioBindingScopes fills empty tenant/environment scopes on browser form bindings
+// strictly from the server-verified auth/env context without masking explicit cross-tenant mismatches.
+func stampStudioBindingScopes(bindings []InputBinding, tenantID, envID string) {
+	for i := range bindings {
+		if strings.TrimSpace(bindings[i].TenantID) == "" {
+			bindings[i].TenantID = tenantID
+		}
+		if strings.TrimSpace(bindings[i].EnvironmentID) == "" {
+			bindings[i].EnvironmentID = envID
+		}
+		if bindings[i].SecretRef != nil {
+			bindings[i].SecretRef.Mask()
+			if strings.TrimSpace(bindings[i].SecretRef.TenantID) == "" {
+				bindings[i].SecretRef.TenantID = tenantID
+			}
+			if strings.TrimSpace(bindings[i].SecretRef.EnvironmentID) == "" {
+				bindings[i].SecretRef.EnvironmentID = envID
+			}
+		}
+		if bindings[i].EntityRef != nil {
+			if strings.TrimSpace(bindings[i].EntityRef.TenantID) == "" {
+				bindings[i].EntityRef.TenantID = tenantID
+			}
+			if strings.TrimSpace(bindings[i].EntityRef.EnvironmentID) == "" {
+				bindings[i].EntityRef.EnvironmentID = envID
+			}
+		}
+		if bindings[i].QueryAssetRef != nil {
+			if strings.TrimSpace(bindings[i].QueryAssetRef.TenantID) == "" {
+				bindings[i].QueryAssetRef.TenantID = tenantID
+			}
+			if strings.TrimSpace(bindings[i].QueryAssetRef.EnvironmentID) == "" {
+				bindings[i].QueryAssetRef.EnvironmentID = envID
+			}
+		}
 	}
 }

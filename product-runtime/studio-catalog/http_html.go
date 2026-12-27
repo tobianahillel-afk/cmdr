@@ -315,9 +315,128 @@ func renderStudioToolDetailHTML(
 		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
 		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
 		b.WriteString(`<button type="submit"` + dis + `>Validate Contract</button></form>`)
+		runtimeSrc := ""
+		if len(tool.ProviderRefs) > 0 {
+			runtimeSrc = tool.ProviderRefs[0].ProviderID
+		}
+		b.WriteString(`<h2>Prepare Tool Call (Manual Input Bindings)</h2>`)
+		b.WriteString(renderStudioPrepareCallFormHTML(
+			tool.ID, tool.Version.SemVer, "Investigate", "", runtimeSrc,
+			"/studio/tools/"+tool.ID, "", inputContract, csrfToken, offline, "Prepare Tool Call",
+		))
 	}
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc(title, b.String())
+}
+
+func renderStudioTypedBindingFieldsHTML(inputContract *ToolInputContract) string {
+	var b strings.Builder
+	b.WriteString(`<fieldset data-binding-controls="true"><legend>Input Bindings (CAP-STD-008 Deterministic Form Path)</legend>`)
+	if inputContract != nil && len(inputContract.Parameters) > 0 {
+		for i, p := range inputContract.Parameters {
+			idx := fmt.Sprintf("binding_%d_", i)
+			normType := NormalizeFunctionalType(string(p.FunctionalType))
+			reqAttr := ""
+			reqMark := ""
+			if p.Required && p.DefaultValue == nil {
+				reqAttr = " required"
+				reqMark = " *"
+			}
+			b.WriteString(`<div data-binding-param="` + escStudio(p.Name) + `" data-binding-type="` + escStudio(string(normType)) + `">`)
+			b.WriteString(`<input type="hidden" name="` + idx + `name" value="` + escStudio(p.Name) + `">`)
+			b.WriteString(`<input type="hidden" name="` + idx + `type" value="` + escStudio(string(normType)) + `">`)
+			switch {
+			case normType == FunctionalTypeSecretRef || p.SecretRefPolicy != nil:
+				b.WriteString(`<input type="hidden" name="` + idx + `source_type" value="secret-ref">`)
+				secTypeVal := ""
+				if p.SecretRefPolicy != nil && len(p.SecretRefPolicy.AllowedSecretTypes) > 0 {
+					secTypeVal = p.SecretRefPolicy.AllowedSecretTypes[0]
+				}
+				b.WriteString(`<label>` + escStudio(p.Name) + reqMark + ` (Secret Reference ID only; raw secrets forbidden) `)
+				b.WriteString(`<input name="` + idx + `secret_ref_id" placeholder="sec-ref-id"` + reqAttr + `></label>`)
+				b.WriteString(`<label>Secret Type <input name="` + idx + `secret_type" value="` + escStudio(secTypeVal) + `"></label>`)
+			case normType == FunctionalTypeEntityRef:
+				b.WriteString(`<input type="hidden" name="` + idx + `source_type" value="entity-ref">`)
+				kindVal := ""
+				if p.EntityScope != nil {
+					kindVal = p.EntityScope.TargetKind
+				}
+				b.WriteString(`<label>` + escStudio(p.Name) + reqMark + ` (Entity Reference ID) `)
+				b.WriteString(`<input name="` + idx + `entity_ref_id" placeholder="entity-ref-id"` + reqAttr + `></label>`)
+				b.WriteString(`<label>Entity Kind <input name="` + idx + `entity_kind" value="` + escStudio(kindVal) + `"></label>`)
+			case normType == FunctionalTypeQueryAssetRef:
+				b.WriteString(`<input type="hidden" name="` + idx + `source_type" value="asset-ref">`)
+				b.WriteString(`<label>` + escStudio(p.Name) + reqMark + ` (Saved Query Asset ID) `)
+				b.WriteString(`<input name="` + idx + `query_asset_id" placeholder="query-asset-id"` + reqAttr + `></label>`)
+			default:
+				b.WriteString(`<input type="hidden" name="` + idx + `source_type" value="literal">`)
+				sensitive := p.IsSensitive || looksLikeSensitiveParamName(p.Name)
+				if normType == FunctionalTypeBoolean {
+					b.WriteString(`<label>` + escStudio(p.Name) + reqMark + ` (boolean) `)
+					b.WriteString(`<select name="` + idx + `value"` + reqAttr + `><option value="">-- select --</option><option value="true">true</option><option value="false">false</option></select></label>`)
+				} else if !sensitive && len(p.AllowedValues) > 0 {
+					b.WriteString(`<label>` + escStudio(p.Name) + reqMark + ` (` + escStudio(string(normType)) + `) `)
+					b.WriteString(`<select name="` + idx + `value"` + reqAttr + `><option value="">-- select --</option>`)
+					for _, av := range p.AllowedValues {
+						sv := fmt.Sprintf("%v", av)
+						b.WriteString(`<option value="` + escStudio(sv) + `">` + escStudio(sv) + `</option>`)
+					}
+					b.WriteString(`</select></label>`)
+				} else {
+					b.WriteString(`<label>` + escStudio(p.Name) + reqMark + ` (` + escStudio(string(normType)) + `) `)
+					b.WriteString(`<input name="` + idx + `value"` + reqAttr + `></label>`)
+				}
+			}
+			b.WriteString(`</div>`)
+		}
+	} else {
+		for i := 0; i < 2; i++ {
+			idx := fmt.Sprintf("binding_%d_", i)
+			b.WriteString(`<div data-manual-binding-slot="` + fmt.Sprintf("%d", i) + `">`)
+			b.WriteString(`<label>Param Name <input name="` + idx + `name" placeholder="parameter_name"></label>`)
+			b.WriteString(`<label>Source <select name="` + idx + `source_type">`)
+			b.WriteString(`<option value="literal">literal</option><option value="secret-ref">secret-ref</option><option value="entity-ref">entity-ref</option><option value="asset-ref">asset-ref</option></select></label>`)
+			b.WriteString(`<label>Type <input name="` + idx + `type" placeholder="string|integer|number|boolean|array|object"></label>`)
+			b.WriteString(`<label>Literal Value <input name="` + idx + `value"></label>`)
+			b.WriteString(`<label>Secret Ref ID <input name="` + idx + `secret_ref_id" placeholder="opaque settings secret ref"></label>`)
+			b.WriteString(`<label>Secret Type <input name="` + idx + `secret_type"></label>`)
+			b.WriteString(`<label>Entity Ref ID <input name="` + idx + `entity_ref_id"></label>`)
+			b.WriteString(`<label>Entity Kind <input name="` + idx + `entity_kind"></label>`)
+			b.WriteString(`<label>Query Asset ID <input name="` + idx + `query_asset_id"></label>`)
+			b.WriteString(`</div>`)
+		}
+	}
+	b.WriteString(`</fieldset>`)
+	return b.String()
+}
+
+func renderStudioPrepareCallFormHTML(
+	toolID, toolVersion, callerProduct, callerObjectRef, runtimeSource, returnOrigin, reason string,
+	inputContract *ToolInputContract,
+	csrfToken string,
+	offline bool,
+	submitLabel string,
+) string {
+	var b strings.Builder
+	dis := studioDisabledAttr(offline)
+	if strings.TrimSpace(callerProduct) == "" {
+		callerProduct = "Investigate"
+	}
+	if strings.TrimSpace(returnOrigin) == "" {
+		returnOrigin = "/studio/tool-calls"
+	}
+	b.WriteString(`<form method="POST" action="/studio/tool-calls/prepare">`)
+	b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+	b.WriteString(`<label>Tool ID <input name="tool_id" value="` + escStudio(toolID) + `" required></label>`)
+	b.WriteString(`<label>Tool Version <input name="tool_version" value="` + escStudio(toolVersion) + `" required></label>`)
+	b.WriteString(`<label>Caller Product <input name="caller_product" value="` + escStudio(callerProduct) + `" required></label>`)
+	b.WriteString(`<label>Caller Object Ref <input name="caller_object_ref" value="` + escStudio(callerObjectRef) + `" required></label>`)
+	b.WriteString(`<label>Runtime Source <input name="runtime_source" value="` + escStudio(runtimeSource) + `" required></label>`)
+	b.WriteString(`<label>Return Origin <input name="return_origin" value="` + escStudio(returnOrigin) + `" required></label>`)
+	b.WriteString(`<label>Reason <input name="reason" value="` + escStudio(reason) + `" required></label>`)
+	b.WriteString(renderStudioTypedBindingFieldsHTML(inputContract))
+	b.WriteString(`<button type="submit"` + dis + `>` + escStudio(submitLabel) + `</button></form>`)
+	return b.String()
 }
 
 func renderStudioToolCallsListHTML(
@@ -349,17 +468,12 @@ func renderStudioToolCallsListHTML(
 		b.WriteString(`</tr>`)
 	}
 	b.WriteString(`</tbody></table>`)
-	dis := studioDisabledAttr(offline)
-	b.WriteString(`<h2>Prepare Tool Call</h2><form method="POST" action="/studio/tool-calls/prepare">`)
-	b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
-	b.WriteString(`<label>Tool ID <input name="tool_id" required></label>`)
-	b.WriteString(`<label>Tool Version <input name="tool_version" required></label>`)
-	b.WriteString(`<label>Caller Product <input name="caller_product" value="Investigate" required></label>`)
-	b.WriteString(`<label>Caller Object Ref <input name="caller_object_ref" required></label>`)
-	b.WriteString(`<label>Runtime Source <input name="runtime_source" required></label>`)
-	b.WriteString(`<label>Return Origin <input name="return_origin" value="/studio/tool-calls" required></label>`)
-	b.WriteString(`<label>Reason <input name="reason" required></label>`)
-	b.WriteString(`<button type="submit"` + dis + `>Prepare Call</button></form>`)
+	b.WriteString(`<h2>Prepare Tool Call</h2>`)
+	b.WriteString(`<p>For schema-driven per-parameter controls, open any <a href="/studio/tools">Tool Detail</a> page, or supply manual typed bindings below.</p>`)
+	b.WriteString(renderStudioPrepareCallFormHTML(
+		"", "", "Investigate", "", "", "/studio/tool-calls", "",
+		nil, csrfToken, offline, "Prepare Call",
+	))
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Tool Calls", b.String())
 }
@@ -367,6 +481,7 @@ func renderStudioToolCallsListHTML(
 func renderStudioToolCallDetailHTML(
 	auth AuthContext,
 	view *ToolCallInspectionView,
+	inputContract *ToolInputContract,
 	uiState, corrID, csrfToken, returnPath string,
 	offline bool,
 ) string {
@@ -386,11 +501,26 @@ func renderStudioToolCallDetailHTML(
 		b.WriteString(`<dt>Call ID</dt><dd>` + escStudio(c.CallID) + `</dd>`)
 		b.WriteString(`<dt>Run ID</dt><dd>` + escStudio(c.RunID) + `</dd>`)
 		b.WriteString(`<dt>Tool</dt><dd>` + escStudio(c.ToolID) + `@` + escStudio(c.ToolVersion) + `</dd>`)
+		b.WriteString(`<dt>Request State</dt><dd>` + escStudio(string(c.RequestState)) + `</dd>`)
 		b.WriteString(`<dt>State</dt><dd>` + escStudio(string(c.State)) + ` (last known: ` + escStudio(string(view.LastKnownState)) + `)</dd>`)
 		b.WriteString(`<dt>Correlation ID</dt><dd>` + escStudio(c.CorrelationID) + `</dd>`)
 		b.WriteString(`<dt>Secret Display</dt><dd>***</dd>`)
 		b.WriteString(`<dt>Auto-Promotion</dt><dd>AutoPromoted=false (Evidence=` + fmt.Sprintf("%t", c.AutoCreatedEvidence) + `, Finding=` + fmt.Sprintf("%t", c.AutoCreatedFinding) + `, Incident=` + fmt.Sprintf("%t", c.AutoCreatedIncident) + `)</dd>`)
 		b.WriteString(`</dl>`)
+		if len(c.Errors) > 0 {
+			b.WriteString(`<h2>Validation / Preparation Errors</h2><ul>`)
+			for _, e := range c.Errors {
+				b.WriteString(`<li>` + escStudio(e) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		if c.RequestState == CallReqStateValidationPending || c.RequestState == CallReqStateRejected || len(c.Errors) > 0 {
+			b.WriteString(`<h2>Correct Input Bindings and Re-Prepare Call</h2>`)
+			b.WriteString(renderStudioPrepareCallFormHTML(
+				c.ToolID, c.ToolVersion, c.CallerProduct, c.CallerObjectRef, c.RuntimeSource,
+				c.ReturnOrigin, c.Reason, inputContract, csrfToken, offline, "Re-Prepare with Corrected Bindings",
+			))
+		}
 		dis := studioDisabledAttr(offline)
 		b.WriteString(`<form method="POST" action="/studio/tool-calls/submit">`)
 		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)

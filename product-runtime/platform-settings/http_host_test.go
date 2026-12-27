@@ -3,6 +3,7 @@ package platformsettings
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1186,5 +1187,97 @@ func TestSettingsHTTPL2Round2SecurityRegressions(t *testing.T) {
 	_ = sessions.RegisterSession("tok-env-reader-01", envReader, now.Add(time.Hour))
 	if rr := doSettingsReq(t, h, http.MethodGet, "/settings/context", "tok-env-reader-01", "", nil, map[string]string{"Accept": "application/json"}); rr.Code != http.StatusOK {
 		t.Fatalf("P3-4: PermPlatformSettingsEnvironmentRead caller expected 200 on /settings/context, got %d", rr.Code)
+	}
+}
+
+func TestSettingsDurableSessionPermissionRevocationPersistsAcrossResolvers(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "durable-settings-sessions.json")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	r1, err := NewDurableVerifiedSettingsSessionResolver(storePath)
+	if err != nil {
+		t.Fatalf("open r1: %v", err)
+	}
+	r1.WithClock(func() time.Time { return now })
+
+	rConcurrent, err := NewDurableVerifiedSettingsSessionResolver(storePath)
+	if err != nil {
+		t.Fatalf("open rConcurrent: %v", err)
+	}
+	rConcurrent.WithClock(func() time.Time { return now })
+
+	admin := testAdminAuth("admin-persist", "tenant-a", "env-prod")
+	const tok = "tok-settings-persist-rev-01"
+	if err := r1.RegisterSession(tok, admin, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// Revoke secret management permission on r1; must persist atomically across reopened & concurrent resolvers.
+	r1.RevokePermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+
+	// Registering another session must preserve persisted permission overrides.
+	other := testAdminAuth("admin-other", "tenant-a", "env-prod")
+	if err := r1.RegisterSession("tok-settings-persist-other", other, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("RegisterSession other: %v", err)
+	}
+
+	rReopened, err := NewDurableVerifiedSettingsSessionResolver(storePath)
+	if err != nil {
+		t.Fatalf("reopen rReopened: %v", err)
+	}
+	rReopened.WithClock(func() time.Time { return now })
+
+	for name, res := range map[string]*VerifiedSettingsSessionResolver{
+		"reopened":   rReopened,
+		"concurrent": rConcurrent,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/settings/secrets", http.NoBody)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		_, gotAuth, rErr := res.ResolveSettingsSession(req)
+		if rErr != nil {
+			t.Fatalf("%s ResolveSettingsSession failed: %v", name, rErr)
+		}
+		if gotAuth.HasPermission(PermSettingsSecretManage) || gotAuth.HasPermission(PermPlatformSettingsSecretRefManage) {
+			t.Fatalf("%s resolver resurrected revoked secret-manage permission: %+v", name, gotAuth.Permissions)
+		}
+		if !gotAuth.HasPermission(PermSettingsSecretReadMetadata) {
+			t.Fatalf("%s resolver unexpectedly dropped unrelated read permission", name)
+		}
+	}
+
+	// Re-granting on rReopened must persist and become visible to rConcurrent.
+	rReopened.GrantPermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+	reqAfterGrant := httptest.NewRequest(http.MethodGet, "/settings/secrets", http.NoBody)
+	reqAfterGrant.Header.Set("Authorization", "Bearer "+tok)
+	_, gotAfterGrant, rErr := rConcurrent.ResolveSettingsSession(reqAfterGrant)
+	if rErr != nil {
+		t.Fatalf("concurrent resolve after grant failed: %v", rErr)
+	}
+	if !gotAfterGrant.HasPermission(PermSettingsSecretManage) || !gotAfterGrant.HasPermission(PermPlatformSettingsSecretRefManage) {
+		t.Fatalf("concurrent resolver did not observe persisted GrantPermission: %+v", gotAfterGrant.Permissions)
+	}
+
+	// Non-durable in-memory GrantPermission/RevokePermission and corrupt permission_overrides fail closed.
+	mem := NewVerifiedSettingsSessionResolver()
+	mem.RevokePermission("u1", "tenant-a", PermSettingsSecretManage)
+	mem.GrantPermission("u1", "tenant-a", PermSettingsSecretManage)
+	// Invalid scope identifiers on durable resolver are safely ignored without corrupting store.
+	r1.RevokePermission("*", "tenant-a", PermSettingsSecretManage)
+	r1.GrantPermission("*", "tenant-a", PermSettingsSecretManage)
+
+	for name, badJSON := range map[string]string{
+		"bad_scope":  fmt.Sprintf(`{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"*","tenant_id":"tenant-a","revoked":[%q]}]}`, PermSettingsSecretManage),
+		"dup_scope":  fmt.Sprintf(`{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","revoked":[%q]},{"principal_id":"u1","tenant_id":"tenant-a","granted":[%q]}]}`, PermSettingsSecretManage, PermSettingsSecretReadMetadata),
+		"empty_rev":  `{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","revoked":[""]}]}`,
+		"empty_grnt": `{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","granted":[""]}]}`,
+		"conflict":   fmt.Sprintf(`{"schema_version":1,"sessions":[],"permission_overrides":[{"principal_id":"u1","tenant_id":"tenant-a","revoked":[%q],"granted":[%q]}]}`, PermSettingsSecretManage, PermPlatformSettingsSecretRefManage),
+	} {
+		corruptPath := filepath.Join(t.TempDir(), name+".json")
+		if err := os.WriteFile(corruptPath, []byte(badJSON), 0o600); err != nil {
+			t.Fatalf("write corrupt %s: %v", name, err)
+		}
+		if _, err := NewDurableVerifiedSettingsSessionResolver(corruptPath); err == nil {
+			t.Fatalf("expected corrupt permission_overrides %s to fail closed", name)
+		}
 	}
 }

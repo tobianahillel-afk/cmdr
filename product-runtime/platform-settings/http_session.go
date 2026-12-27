@@ -52,9 +52,17 @@ type durableSettingsSessionRecord struct {
 	Revoked     bool        `json:"revoked"`
 }
 
+type durableSettingsPermissionOverride struct {
+	PrincipalID string   `json:"principal_id"`
+	TenantID    string   `json:"tenant_id"`
+	Revoked     []string `json:"revoked,omitempty"`
+	Granted     []string `json:"granted,omitempty"`
+}
+
 type durableSettingsSessionSnapshot struct {
-	SchemaVersion int                            `json:"schema_version"`
-	Sessions      []durableSettingsSessionRecord `json:"sessions"`
+	SchemaVersion       int                                 `json:"schema_version"`
+	Sessions            []durableSettingsSessionRecord      `json:"sessions"`
+	PermissionOverrides []durableSettingsPermissionOverride `json:"permission_overrides,omitempty"`
 }
 
 type principalScopeKey struct {
@@ -73,27 +81,29 @@ type stepUpState struct {
 // revoked tokens cannot be resurrected, duplicate or dual Authorization/cookie credentials fail closed,
 // and Step-Up authentication state is strictly server-resolved (never client-supplied).
 type VerifiedSettingsSessionResolver struct {
-	mu              sync.RWMutex
-	sessions        map[[32]byte]registeredSettingsSession
-	localRevoked    map[[32]byte]bool
-	revokedPerms    map[principalScopeKey]map[string]bool
-	grantedPerms    map[principalScopeKey]map[string]bool
-	stepUpOverrides map[principalScopeKey]stepUpState
-	offlineOverride map[principalScopeKey]bool
-	now             func() time.Time
-	storePath       string
+	mu                    sync.RWMutex
+	sessions              map[[32]byte]registeredSettingsSession
+	localRevoked          map[[32]byte]bool
+	revokedPerms          map[principalScopeKey]map[string]bool
+	failedLocalRevokedPrm map[principalScopeKey]map[string]bool
+	grantedPerms          map[principalScopeKey]map[string]bool
+	stepUpOverrides       map[principalScopeKey]stepUpState
+	offlineOverride       map[principalScopeKey]bool
+	now                   func() time.Time
+	storePath             string
 }
 
 // NewVerifiedSettingsSessionResolver constructs an in-memory, fail-closed VerifiedSettingsSessionResolver.
 func NewVerifiedSettingsSessionResolver() *VerifiedSettingsSessionResolver {
 	return &VerifiedSettingsSessionResolver{
-		sessions:        make(map[[32]byte]registeredSettingsSession),
-		localRevoked:    make(map[[32]byte]bool),
-		revokedPerms:    make(map[principalScopeKey]map[string]bool),
-		grantedPerms:    make(map[principalScopeKey]map[string]bool),
-		stepUpOverrides: make(map[principalScopeKey]stepUpState),
-		offlineOverride: make(map[principalScopeKey]bool),
-		now:             func() time.Time { return time.Now().UTC() },
+		sessions:              make(map[[32]byte]registeredSettingsSession),
+		localRevoked:          make(map[[32]byte]bool),
+		revokedPerms:          make(map[principalScopeKey]map[string]bool),
+		failedLocalRevokedPrm: make(map[principalScopeKey]map[string]bool),
+		grantedPerms:          make(map[principalScopeKey]map[string]bool),
+		stepUpOverrides:       make(map[principalScopeKey]stepUpState),
+		offlineOverride:       make(map[principalScopeKey]bool),
+		now:                   func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -249,6 +259,8 @@ func (r *VerifiedSettingsSessionResolver) loadLocked() error {
 	}
 	if !exists {
 		r.sessions = make(map[[32]byte]registeredSettingsSession)
+		r.revokedPerms = make(map[principalScopeKey]map[string]bool)
+		r.grantedPerms = make(map[principalScopeKey]map[string]bool)
 		return nil
 	}
 	if len(data) == 0 {
@@ -281,11 +293,75 @@ func (r *VerifiedSettingsSessionResolver) loadLocked() error {
 			revoked:   rec.Revoked,
 		}
 	}
+	loadedRevoked := make(map[principalScopeKey]map[string]bool, len(snap.PermissionOverrides))
+	loadedGranted := make(map[principalScopeKey]map[string]bool, len(snap.PermissionOverrides))
+	seenOverrideKeys := make(map[principalScopeKey]bool, len(snap.PermissionOverrides))
+	for _, ov := range snap.PermissionOverrides {
+		if !validIdentifier(ov.PrincipalID) || isWildcardScope(ov.PrincipalID) ||
+			!validIdentifier(ov.TenantID) || isWildcardScope(ov.TenantID) {
+			return fmt.Errorf("%w: invalid permission override scope", ErrCorruptSnapshot)
+		}
+		k := principalScopeKey{principalID: ov.PrincipalID, tenantID: ov.TenantID}
+		if seenOverrideKeys[k] {
+			return fmt.Errorf("%w: duplicate permission override scope", ErrCorruptSnapshot)
+		}
+		seenOverrideKeys[k] = true
+		if len(ov.Revoked) > 0 {
+			loadedRevoked[k] = make(map[string]bool, len(ov.Revoked))
+			for _, p := range ov.Revoked {
+				if strings.TrimSpace(p) == "" {
+					return fmt.Errorf("%w: empty revoked permission entry", ErrCorruptSnapshot)
+				}
+				for _, a := range settingsPermissionAliases(p) {
+					loadedRevoked[k][a] = true
+				}
+			}
+		}
+		if len(ov.Granted) > 0 {
+			loadedGranted[k] = make(map[string]bool, len(ov.Granted))
+			for _, p := range ov.Granted {
+				if strings.TrimSpace(p) == "" {
+					return fmt.Errorf("%w: empty granted permission entry", ErrCorruptSnapshot)
+				}
+				for _, a := range settingsPermissionAliases(p) {
+					if loadedRevoked[k][a] {
+						return fmt.Errorf("%w: conflicting granted and revoked permission %q", ErrCorruptSnapshot, a)
+					}
+					loadedGranted[k][a] = true
+				}
+			}
+		}
+	}
 	r.sessions = loaded
+	r.revokedPerms = loadedRevoked
+	r.grantedPerms = loadedGranted
 	return nil
 }
 
-func (r *VerifiedSettingsSessionResolver) persistCandidateLocked(candidate map[[32]byte]registeredSettingsSession) error {
+func cloneSettingsPermOverrideMap(src map[principalScopeKey]map[string]bool) map[principalScopeKey]map[string]bool {
+	dst := make(map[principalScopeKey]map[string]bool, len(src))
+	for k, perms := range src {
+		if len(perms) == 0 {
+			continue
+		}
+		cp := make(map[string]bool, len(perms))
+		for p, v := range perms {
+			if v {
+				cp[p] = true
+			}
+		}
+		if len(cp) > 0 {
+			dst[k] = cp
+		}
+	}
+	return dst
+}
+
+func (r *VerifiedSettingsSessionResolver) persistCandidateLocked(
+	candidate map[[32]byte]registeredSettingsSession,
+	revoked map[principalScopeKey]map[string]bool,
+	granted map[principalScopeKey]map[string]bool,
+) error {
 	if r.storePath == "" {
 		return nil
 	}
@@ -299,9 +375,53 @@ func (r *VerifiedSettingsSessionResolver) persistCandidateLocked(candidate map[[
 		})
 	}
 	sort.Slice(recs, func(i, j int) bool { return recs[i].TokenSHA256 < recs[j].TokenSHA256 })
+
+	scopeKeys := make(map[principalScopeKey]bool)
+	for k, m := range revoked {
+		if len(m) > 0 {
+			scopeKeys[k] = true
+		}
+	}
+	for k, m := range granted {
+		if len(m) > 0 {
+			scopeKeys[k] = true
+		}
+	}
+	overrides := make([]durableSettingsPermissionOverride, 0, len(scopeKeys))
+	for k := range scopeKeys {
+		var revList, grantList []string
+		for p, v := range revoked[k] {
+			if v {
+				revList = append(revList, p)
+			}
+		}
+		for p, v := range granted[k] {
+			if v && !revoked[k][p] {
+				grantList = append(grantList, p)
+			}
+		}
+		sort.Strings(revList)
+		sort.Strings(grantList)
+		if len(revList) > 0 || len(grantList) > 0 {
+			overrides = append(overrides, durableSettingsPermissionOverride{
+				PrincipalID: k.principalID,
+				TenantID:    k.tenantID,
+				Revoked:     revList,
+				Granted:     grantList,
+			})
+		}
+	}
+	sort.Slice(overrides, func(i, j int) bool {
+		if overrides[i].TenantID != overrides[j].TenantID {
+			return overrides[i].TenantID < overrides[j].TenantID
+		}
+		return overrides[i].PrincipalID < overrides[j].PrincipalID
+	})
+
 	payload, err := json.MarshalIndent(durableSettingsSessionSnapshot{
-		SchemaVersion: 1,
-		Sessions:      recs,
+		SchemaVersion:       1,
+		Sessions:            recs,
+		PermissionOverrides: overrides,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -370,7 +490,7 @@ func (r *VerifiedSettingsSessionResolver) RegisterSession(token string, auth Aut
 		expiresAt: expiresAt.UTC(),
 		revoked:   false,
 	}
-	if err := r.persistCandidateLocked(candidate); err != nil {
+	if err := r.persistCandidateLocked(candidate, r.revokedPerms, r.grantedPerms); err != nil {
 		return err
 	}
 	r.sessions = candidate
@@ -403,7 +523,7 @@ func (r *VerifiedSettingsSessionResolver) RevokeSession(token string) error {
 		candidate := cloneSettingsSessionMap(r.sessions)
 		existing.revoked = true
 		candidate[digest] = existing
-		if err := r.persistCandidateLocked(candidate); err != nil {
+		if err := r.persistCandidateLocked(candidate, r.revokedPerms, r.grantedPerms); err != nil {
 			return err
 		}
 		r.sessions = candidate
@@ -411,7 +531,8 @@ func (r *VerifiedSettingsSessionResolver) RevokeSession(token string) error {
 	return nil
 }
 
-// RevokePermission dynamically revokes perm and all canonical dual-namespace aliases for (principalID, tenantID).
+// RevokePermission dynamically revokes perm and all canonical dual-namespace aliases for (principalID, tenantID),
+// persisting the revocation atomically when the resolver is durable and failing closed in-process on I/O error.
 func (r *VerifiedSettingsSessionResolver) RevokePermission(principalID, tenantID, perm string) {
 	if r == nil {
 		return
@@ -421,20 +542,63 @@ func (r *VerifiedSettingsSessionResolver) RevokePermission(principalID, tenantID
 		return
 	}
 	k := principalScopeKey{principalID: principalID, tenantID: tenantID}
+	// Apply fail-closed in-process revocation BEFORE any disk/lock I/O.
 	r.mu.Lock()
 	if r.revokedPerms[k] == nil {
 		r.revokedPerms[k] = make(map[string]bool)
 	}
+	if r.failedLocalRevokedPrm[k] == nil {
+		r.failedLocalRevokedPrm[k] = make(map[string]bool)
+	}
 	for _, a := range aliases {
 		r.revokedPerms[k][a] = true
+		r.failedLocalRevokedPrm[k][a] = true
 		if r.grantedPerms[k] != nil {
 			delete(r.grantedPerms[k], a)
 		}
 	}
+	durable := r.storePath != ""
 	r.mu.Unlock()
+	if !durable {
+		return
+	}
+	if !validIdentifier(principalID) || isWildcardScope(principalID) ||
+		!validIdentifier(tenantID) || isWildcardScope(tenantID) {
+		return
+	}
+	unlock, err := r.lockAndReload(context.Background())
+	if err != nil {
+		return
+	}
+	defer unlock()
+	candRevoked := cloneSettingsPermOverrideMap(r.revokedPerms)
+	candGranted := cloneSettingsPermOverrideMap(r.grantedPerms)
+	if candRevoked[k] == nil {
+		candRevoked[k] = make(map[string]bool)
+	}
+	for _, a := range aliases {
+		candRevoked[k][a] = true
+		if candGranted[k] != nil {
+			delete(candGranted[k], a)
+		}
+	}
+	if err := r.persistCandidateLocked(r.sessions, candRevoked, candGranted); err != nil {
+		return
+	}
+	r.revokedPerms = candRevoked
+	r.grantedPerms = candGranted
+	if r.failedLocalRevokedPrm[k] != nil {
+		for _, a := range aliases {
+			delete(r.failedLocalRevokedPrm[k], a)
+		}
+		if len(r.failedLocalRevokedPrm[k]) == 0 {
+			delete(r.failedLocalRevokedPrm, k)
+		}
+	}
 }
 
-// GrantPermission dynamically grants perm and clears any prior revocation across dual-namespace aliases.
+// GrantPermission dynamically grants perm and clears any prior revocation across dual-namespace aliases,
+// persisting atomically when durable (failing closed without committing in memory if disk persistence fails).
 func (r *VerifiedSettingsSessionResolver) GrantPermission(principalID, tenantID, perm string) {
 	if r == nil {
 		return
@@ -444,17 +608,59 @@ func (r *VerifiedSettingsSessionResolver) GrantPermission(principalID, tenantID,
 		return
 	}
 	k := principalScopeKey{principalID: principalID, tenantID: tenantID}
-	r.mu.Lock()
-	if r.grantedPerms[k] == nil {
-		r.grantedPerms[k] = make(map[string]bool)
+	r.mu.RLock()
+	durable := r.storePath != ""
+	r.mu.RUnlock()
+	if !durable {
+		r.mu.Lock()
+		if r.grantedPerms[k] == nil {
+			r.grantedPerms[k] = make(map[string]bool)
+		}
+		for _, a := range aliases {
+			r.grantedPerms[k][a] = true
+			if r.revokedPerms[k] != nil {
+				delete(r.revokedPerms[k], a)
+			}
+			if r.failedLocalRevokedPrm[k] != nil {
+				delete(r.failedLocalRevokedPrm[k], a)
+			}
+		}
+		r.mu.Unlock()
+		return
+	}
+	if !validIdentifier(principalID) || isWildcardScope(principalID) ||
+		!validIdentifier(tenantID) || isWildcardScope(tenantID) {
+		return
+	}
+	unlock, err := r.lockAndReload(context.Background())
+	if err != nil {
+		return
+	}
+	defer unlock()
+	candRevoked := cloneSettingsPermOverrideMap(r.revokedPerms)
+	candGranted := cloneSettingsPermOverrideMap(r.grantedPerms)
+	if candGranted[k] == nil {
+		candGranted[k] = make(map[string]bool)
 	}
 	for _, a := range aliases {
-		r.grantedPerms[k][a] = true
-		if r.revokedPerms[k] != nil {
-			delete(r.revokedPerms[k], a)
+		candGranted[k][a] = true
+		if candRevoked[k] != nil {
+			delete(candRevoked[k], a)
 		}
 	}
-	r.mu.Unlock()
+	if err := r.persistCandidateLocked(r.sessions, candRevoked, candGranted); err != nil {
+		return
+	}
+	r.revokedPerms = candRevoked
+	r.grantedPerms = candGranted
+	if r.failedLocalRevokedPrm[k] != nil {
+		for _, a := range aliases {
+			delete(r.failedLocalRevokedPrm[k], a)
+		}
+		if len(r.failedLocalRevokedPrm[k]) == 0 {
+			delete(r.failedLocalRevokedPrm, k)
+		}
+	}
 }
 
 // SetStepUp records server-verified step-up authentication state for (principalID, tenantID).
@@ -563,6 +769,11 @@ func (r *VerifiedSettingsSessionResolver) ResolveSettingsSession(req *http.Reque
 		}
 	}
 	for p := range r.revokedPerms[k] {
+		for _, a := range settingsPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	for p := range r.failedLocalRevokedPrm[k] {
 		for _, a := range settingsPermissionAliases(p) {
 			delete(auth.Permissions, a)
 		}
