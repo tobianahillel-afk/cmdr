@@ -741,7 +741,7 @@ type InvestigateCallerScope struct {
 }
 
 // InvestigateRouteRegistry binds Investigate context transitions to the exact mounted HTTP routes
-// (from event-inspection-host + /case-timeline) plus explicitly labeled logical domain surface contracts (CTX-02 / R-15).
+// across event-inspection-host, case-search-workbench, and investigation-timeline (CTX-02 / R-15).
 func InvestigateRouteRegistry() *contextenvelope.RouteRegistry {
 	entries := append(inspectionhost.MountedRoutes(),
 		contextenvelope.RouteEntry{
@@ -754,49 +754,125 @@ func InvestigateRouteRegistry() *contextenvelope.RouteRegistry {
 			RequiredPermissions: []string{casequeue.PermCaseRead},
 		},
 		contextenvelope.RouteEntry{
-			Path:                "/investigate/event-search",
-			OwnerModule:         "event-search-frontend",
+			Path:                "/investigate/timeline",
+			OwnerModule:         "case-search-workbench",
 			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
-			RequiredPermissions: []string{search.PermissionSearchExecute, search.PermissionSearchJobRead},
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "return", "ui_state"},
+			RequiredPermissions: []string{casequeue.PermCaseRead},
 		},
 		contextenvelope.RouteEntry{
 			Path:                "/investigate/cases",
-			OwnerModule:         "case-queue",
+			OwnerModule:         "case-search-workbench",
 			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"tab", "view", "status", "selected", "scroll", "return", "return_token", "ui_state"},
 			AllowObjectSuffix:   true,
 			MaxObjectSegments:   1,
 			RequiredPermissions: []string{casequeue.PermCaseRead},
 		},
 		contextenvelope.RouteEntry{
 			Path:                "/investigate/hunts",
-			OwnerModule:         "hunt-management",
+			OwnerModule:         "case-search-workbench",
 			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"ui_state", "return"},
 			AllowObjectSuffix:   true,
 			MaxObjectSegments:   1,
 			RequiredPermissions: []string{hunt.PermissionHypothesisRead, hunt.PermissionQueryRead, hunt.PermissionCaseRead},
 		},
 		contextenvelope.RouteEntry{
 			Path:                "/investigate/saved-queries",
-			OwnerModule:         "saved-query-assets",
+			OwnerModule:         "case-search-workbench",
 			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"GET"},
+			AllowedQueryParams:  []string{"ui_state", "return"},
 			AllowObjectSuffix:   true,
 			MaxObjectSegments:   1,
 			RequiredPermissions: []string{savedquery.PermissionQueryRead},
 		},
-		contextenvelope.RouteEntry{
-			Path:                "/investigate/jobs",
-			OwnerModule:         "event-search",
-			Product:             "investigate",
-			SurfaceKind:         contextenvelope.SurfaceDomainContract,
-			AllowObjectSuffix:   true,
-			MaxObjectSegments:   1,
-			RequiredPermissions: []string{search.PermissionSearchJobRead, search.PermissionTelemetryRead},
-		},
 	)
+	invPosts := []struct {
+		path  string
+		perms []string
+	}{
+		{"/investigate/timeline/entries", []string{timeline.PermTimelineManage}},
+		{"/investigate/timeline/entries/correct", []string{timeline.PermTimelineManage}},
+		{"/investigate/timeline/entries/dispute", []string{timeline.PermTimelineManage}},
+		{"/investigate/hunts/create", []string{hunt.PermissionHypothesisManage}},
+		{"/investigate/hunts/transition", []string{hunt.PermissionHypothesisManage}},
+		{"/investigate/hunts/contributors", []string{hunt.PermissionHypothesisManage}},
+		{"/investigate/hunts/link-reference", []string{hunt.PermissionHypothesisManage}},
+		{"/investigate/hunts/launch-search", []string{search.PermissionSearchExecute}},
+		{"/investigate/hunts/promote-case", []string{casequeue.PermCaseCreate}},
+		{"/investigate/hunts/reuse", []string{hunt.PermissionHypothesisManage}},
+		{"/investigate/saved-queries/create", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/version", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/validate", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/share", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/duplicate", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/deprecate", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/supersede", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/archive", []string{savedquery.PermissionQueryManage}},
+		{"/investigate/saved-queries/execute", []string{search.PermissionSearchExecute}},
+		{"/investigate/cases/create", []string{casequeue.PermCaseCreate}},
+		{"/investigate/cases/update", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/assign", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/transition", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/link-incident", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/accept-hunt", []string{casequeue.PermCaseCreate}},
+		{"/investigate/cases/accept-search-link", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/accept-inspection-link", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/views/save", []string{casequeue.PermSavedViewManage}},
+		{"/investigate/cases/views/revoke", []string{casequeue.PermSavedViewManage}},
+		{"/investigate/cases/hypotheses/propose", []string{casequeue.PermHypothesisManage}},
+		{"/investigate/cases/hypotheses/link-evidence", []string{casequeue.PermHypothesisManage}},
+		{"/investigate/cases/hypotheses/transition", []string{casequeue.PermHypothesisManage}},
+		{"/investigate/cases/hypotheses/supersede", []string{casequeue.PermHypothesisManage}},
+		{"/investigate/cases/entities/register", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/entities/annotate", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/entities/pivot", []string{casequeue.PermCaseRead}},
+		{"/investigate/cases/entities/link", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/entities/flag-conflict", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/entities/propose-merge", []string{casequeue.PermCaseManage}},
+		{"/investigate/cases/entities/approve-merge", []string{casequeue.PermSharedEntityManage}},
+		{"/investigate/cases/artifacts/register", []string{casequeue.PermArtifactManage}},
+		{"/investigate/cases/artifacts/accept-proposal", []string{casequeue.PermArtifactManage}},
+		{"/investigate/cases/artifacts/promote-attachment", []string{casequeue.PermArtifactManage}},
+		{"/investigate/cases/artifacts/derivative", []string{casequeue.PermArtifactManage}},
+		{"/investigate/cases/artifacts/mark-candidate", []string{casequeue.PermArtifactManage}},
+		{"/investigate/cases/artifacts/retire", []string{casequeue.PermArtifactManage}},
+		{"/investigate/cases/artifacts/export-prep", []string{casequeue.PermArtifactRead}},
+		{"/investigate/cases/evidence/create", []string{casequeue.PermEvidenceManage}},
+		{"/investigate/cases/evidence/accept-candidate", []string{casequeue.PermEvidenceManage}},
+		{"/investigate/cases/evidence/qualify", []string{casequeue.PermEvidenceManage}},
+		{"/investigate/cases/evidence/contest", []string{casequeue.PermEvidenceManage}},
+		{"/investigate/cases/evidence/resolve-contest", []string{casequeue.PermEvidenceManage}},
+		{"/investigate/cases/evidence/supersede", []string{casequeue.PermEvidenceManage}},
+		{"/investigate/cases/evidence/withdraw", []string{casequeue.PermEvidenceManage}},
+		{"/investigate/cases/evidence/export-prep", []string{casequeue.PermEvidenceRead}},
+		{"/investigate/cases/findings/author", []string{casequeue.PermFindingManage}},
+		{"/investigate/cases/findings/submit-review", []string{casequeue.PermFindingManage}},
+		{"/investigate/cases/findings/confirm", []string{casequeue.PermFindingApprove}},
+		{"/investigate/cases/findings/dispute", []string{casequeue.PermFindingManage}},
+		{"/investigate/cases/findings/supersede", []string{casequeue.PermFindingManage}},
+		{"/investigate/cases/findings/withdraw", []string{casequeue.PermFindingManage}},
+		{"/investigate/cases/findings/action-request-prep", []string{casequeue.PermFindingRead}},
+	}
+	for _, p := range invPosts {
+		entries = append(entries, contextenvelope.RouteEntry{
+			Path:                p.path,
+			OwnerModule:         "case-search-workbench",
+			Product:             "investigate",
+			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+			Methods:             []string{"POST"},
+			RequiredPermissions: p.perms,
+		})
+	}
 	reg, err := contextenvelope.NewRouteRegistry(entries...)
 	if err != nil {
 		panic("invalid InvestigateRouteRegistry: " + err.Error())
@@ -1040,6 +1116,12 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 
 	case "event-inspection":
 		if len(req.EmbeddedObjectRefs) == 0 && canJobRead && canTelemetry && a.hasAnyAuthorizedSource(ctx, req.TenantRef, req.EnvironmentRef) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil
+
+	case "timeline":
+		if canCase && len(req.EmbeddedObjectRefs) == 0 {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 		}
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: fb}, nil

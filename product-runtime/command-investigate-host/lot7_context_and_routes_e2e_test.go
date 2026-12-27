@@ -213,8 +213,13 @@ func TestLot7CTX01Through03ServerComputedDestinationAuthRouteRegistryAndExpiry(t
 		t.Fatal("CTX-02: unmounted /investigate/case-timeline ghost route must NOT be registered")
 	}
 	merged, mErr := contextenvelope.MergeRouteRegistries(reg)
-	if mErr != nil || len(merged.Entries()) != len(reg.Entries()) || len(CommandInvestigateMountedRoutes()) != 3 {
-		t.Fatalf("expected %d merged entries and 3 mounted routes, got merged=%d mounted=%d err=%v", len(reg.Entries()), len(merged.Entries()), len(CommandInvestigateMountedRoutes()), mErr)
+	if mErr != nil || len(merged.Entries()) != len(reg.Entries()) || len(CommandInvestigateMountedRoutes()) != 54 {
+		t.Fatalf("expected %d merged entries and 54 mounted routes, got merged=%d mounted=%d err=%v", len(reg.Entries()), len(merged.Entries()), len(CommandInvestigateMountedRoutes()), mErr)
+	}
+	for _, mountedPath := range []string{"/command/incidents", "/command/tasks", "/command/bulk", "/command/escalations", "/investigate/timeline", "/command/incidents/create", "/investigate/timeline/entries"} {
+		if !reg.IsMountedHTTP(mountedPath) {
+			t.Fatalf("CTX-02: expected %s to be registered as SurfaceMountedHTTP", mountedPath)
+		}
 	}
 
 	// CTX-01: Zero-permission caller with EMPTY ReturnOrigin and forged DestinationAuthorization=Allow MUST FAIL CLOSED!

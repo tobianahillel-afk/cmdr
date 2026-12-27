@@ -2917,7 +2917,7 @@
       "id": "E12-PROD-002A-DOMAIN",
       "title": "Increment 2 — Complete 7 First-Party Domain Gaps (CAP-INV-103/104/105/107/108/109, CAP-CMD-108)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E12-PROD-001A-SEC"
       ],
@@ -2929,7 +2929,7 @@
       "id": "E12-PROD-003A-HTTPINV",
       "title": "Increment 3 — Mount Real First-Party HTTP/HTML Surfaces for Investigate and Command Mutations",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E12-PROD-002A-DOMAIN"
       ],
@@ -2975,7 +2975,7 @@
       "id": "E10-INV-101J-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Increment 2 (E12-PROD-002A-DOMAIN)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-101I-REVERIFY",
         "E12-PROD-001A-SEC"

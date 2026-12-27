@@ -1,0 +1,53 @@
+{
+  "schema_version": 2,
+  "work_unit": "E12-PROD-002A-DOMAIN",
+  "title": "Increment 2 — Complete All 7 First-Party Domain Functional Gaps + Defensive Read Listers",
+  "result": "ACCEPTED",
+  "pull_request": 271,
+  "pr_head_commit": "0610ae7e4d4c5c76a17152672109aa8cc77d90d2",
+  "merged_commit": "0363c42265d5fa56b3fe76717cde7ed9d3bdfa42",
+  "merged_tree_sha": "d9e523250f800d97a56e7e673380d62ca1711286",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "8b1abc46-9cac-4fd0-a262-487f05fb1573",
+    "blocking_findings": 0,
+    "rounds_completed": 3,
+    "non_blocking_notes": "All 14 Round 1 & Round 2 findings fixed and regression-tested; zero P0/P1/P2/P3 at final HEAD 0610ae7e"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 51826881284,
+      "engineering-kernel-full": 51826881295,
+      "case-queue-closure": 51826881206
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 51831695839,
+      "engineering-kernel-full": 51831695834,
+      "case-queue-closure": 51831695884,
+      "command-investigate-readonly-host": 51831695894,
+      "joint-tree-tests": 51831695851,
+      "command-work-queue-runtime": 51831695803,
+      "security-deep": 51922924806,
+      "performance-deep": 51935366031
+    },
+    "capabilities_completed_domain": [
+      "CAP-INV-103",
+      "CAP-INV-104",
+      "CAP-INV-105",
+      "CAP-INV-107",
+      "CAP-INV-108",
+      "CAP-INV-109",
+      "CAP-CMD-108"
+    ],
+    "additional_closures": [
+      "Added 7 defensive read-only store listers on InvestigateCaseStore and FileCommandStore",
+      "Settled E12-PROD-001A-SEC and E9-PILOT-001D-REVERIFY against 0a08d162",
+      "Reconciled PR #270 into prs.json and PR_CLOSURE_REGISTER.md"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E12-PROD-003A-HTTPINV"
+  ]
+}

@@ -481,6 +481,7 @@ func (s *TimelineMutationService) CreateEntry(ctx context.Context, principal Pri
 type CorrectTimelineEntryRequest struct {
 	EntryID            string // optional caller-supplied canonical ID; auto-generated when empty
 	PredecessorID      string
+	ExpectedRevision   uint64 // optional for legacy direct callers; when > 0 enforced atomically under store lock (A07)
 	Kind               string
 	SourceTime         string
 	Timezone           string
@@ -534,7 +535,7 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 	if !ok || orig.EnvironmentRef != principal.EnvironmentRef {
 		return StoredTimelineEntry{}, ErrTimelineNotFound
 	}
-	if orig.SupersededByID != "" || orig.Revision != snap.Revision {
+	if orig.SupersededByID != "" || orig.Revision != snap.Revision || (req.ExpectedRevision > 0 && orig.Revision != req.ExpectedRevision) {
 		return StoredTimelineEntry{}, ErrTimelineConflict
 	}
 	kind := req.Kind
@@ -611,6 +612,19 @@ func (s *TimelineMutationService) CorrectEntry(ctx context.Context, principal Pr
 // DisputeEntry attaches a non-destructive dispute record while preserving the original entry unchanged
 // and re-authorizing Case & linked source outside the store lock (P1-2).
 func (s *TimelineMutationService) DisputeEntry(ctx context.Context, principal PrincipalIdentity, entryID, reason string) (StoredTimelineEntry, error) {
+	return s.disputeEntry(ctx, principal, entryID, 0, reason)
+}
+
+// DisputeEntryWithRevision enforces mandatory optimistic concurrency (expectedRev > 0) atomically
+// under the durable store lock before appending a non-destructive dispute record (A07).
+func (s *TimelineMutationService) DisputeEntryWithRevision(ctx context.Context, principal PrincipalIdentity, entryID string, expectedRev uint64, reason string) (StoredTimelineEntry, error) {
+	if expectedRev == 0 {
+		return StoredTimelineEntry{}, ErrTimelineInvalidInput
+	}
+	return s.disputeEntry(ctx, principal, entryID, expectedRev, reason)
+}
+
+func (s *TimelineMutationService) disputeEntry(ctx context.Context, principal PrincipalIdentity, entryID string, expectedRev uint64, reason string) (StoredTimelineEntry, error) {
 	if !tlValidStrictID(entryID) || !tlValidText(reason, 500) {
 		return StoredTimelineEntry{}, ErrTimelineInvalidInput
 	}
@@ -634,7 +648,7 @@ func (s *TimelineMutationService) DisputeEntry(ctx context.Context, principal Pr
 	if !ok || orig.EnvironmentRef != principal.EnvironmentRef {
 		return StoredTimelineEntry{}, ErrTimelineNotFound
 	}
-	if orig.Revision != snap.Revision {
+	if orig.Revision != snap.Revision || (expectedRev > 0 && orig.Revision != expectedRev) {
 		return StoredTimelineEntry{}, ErrTimelineConflict
 	}
 	now := s.now()
@@ -1118,15 +1132,24 @@ func NewCanonicalTimelineProvider(
 }
 
 func (p *CanonicalTimelineProvider) ResolveCaseTimelineSession(r *http.Request) (context.Context, Scope, error) {
-	if r == nil {
-		return nil, Scope{}, ErrTimelineUnauthorized
+	ctx, principal, err := p.ResolveTimelinePrincipal(r)
+	if err != nil {
+		return nil, Scope{}, err
+	}
+	return ctx, Scope{Tenant: principal.TenantRef, Environment: principal.EnvironmentRef}, nil
+}
+
+// ResolveTimelinePrincipal implements TimelinePrincipalSessionResolver over the canonical authenticator.
+func (p *CanonicalTimelineProvider) ResolveTimelinePrincipal(r *http.Request) (context.Context, PrincipalIdentity, error) {
+	if p == nil || p.authenticate == nil || r == nil {
+		return nil, PrincipalIdentity{}, ErrTimelineUnauthorized
 	}
 	principal, err := p.authenticate(r)
 	if err != nil || validateTimelinePrincipal(r.Context(), principal, "") != nil {
-		return nil, Scope{}, ErrTimelineUnauthorized
+		return nil, PrincipalIdentity{}, ErrTimelineUnauthorized
 	}
 	ctx := context.WithValue(r.Context(), canonicalPrincipalCtxKey{}, principal)
-	return ctx, Scope{Tenant: principal.TenantRef, Environment: principal.EnvironmentRef}, nil
+	return ctx, principal, nil
 }
 
 func (p *CanonicalTimelineProvider) CheckAccess(ctx context.Context, req AccessRequest) (string, error) {

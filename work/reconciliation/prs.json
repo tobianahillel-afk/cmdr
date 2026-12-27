@@ -6140,5 +6140,40 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Closes E12-PROD-001A-SEC (A01-A04, A06, A07, A09): pre-fix reproduced and post-fix verified security, provenance, RouteRegistry, and universal Command optimistic concurrency remediations (113/113 frontend tests, 90.92% global coverage), ERR-01/PR #269 reconciliation, and E12-PROD-000 campaign bootstrap."
+  },
+  {
+    "pr_number": 271,
+    "title": "feat(investigate,command): Increment 2 (E12-PROD-002A-DOMAIN) — complete all 7 first-party domain gaps",
+    "head_branch": "feat/e12-lot2-first-party-domain-gaps",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Campaign E12-PROD-000 Increment 2 (E12-PROD-002A-DOMAIN): completes all 7 first-party domain functional gaps across CAP-INV-103 (CompareHypotheses), CAP-INV-104 (AnnotateEntity & PrepareEntityPivot), CAP-INV-105 (PrepareArtifactExport with multi-hop restricted lineage pruning), CAP-INV-107 (SupersedeEvidence & PrepareEvidenceExportPackage), CAP-INV-108 (ResolveContest SoD & collection draft), CAP-INV-109 (WithdrawFinding non-destructive SoD workflow), and CAP-CMD-108 (BulkAddLabel, BulkRemoveLabel, reversible BulkTransitionState with Govern boundary guards), plus 7 defensive read-only store listers; settles E12-PROD-001A-SEC, E9-PILOT-001D-REVERIFY, and PR #270; L2_APPROVE (8b1abc46, 3 rounds, 0 P0/P1/P2/P3 at 0610ae7e), PR #271 12/12 PASS (kernel 51826881284, full-kernel 51826881295), post-merge main 8/8 workflows PASS (kernel 51831695839, full-kernel 51831695834, security-deep 51922924806, performance-deep 51935366031), squash-merged without --admin at 0363c42265d5fa56b3fe76717cde7ed9d3bdfa42.",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/state/current.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/case-queue/domain_extensions.go",
+      "product-runtime/case-queue/evidence_findings.go",
+      "product-runtime/case-queue/increment2_domain_test.go",
+      "product-runtime/case-queue/store.go",
+      "product-runtime/case-search-workbench/increment2_wiring_test.go",
+      "product-runtime/command-investigate-host/increment2_wiring_test.go",
+      "product-runtime/work-queue/command_coordination.go",
+      "product-runtime/work-queue/command_store.go",
+      "product-runtime/work-queue/increment2_bulk_test.go",
+      "tools/cmdr-dev/certification_matrix_audit_test.go",
+      "work/graph.json",
+      "work/lots/E10-INV-101F/RUNTIME-EVIDENCE-SUCCESSOR.json",
+      "work/lots/E10-INV-101J-REVERIFY/HANDOFF.json",
+      "work/lots/E10-INV-101J-REVERIFY/manifest.json",
+      "work/lots/E12-PROD-001A-SEC/HANDOFF.json",
+      "work/lots/E12-PROD-002A-DOMAIN/manifest.json",
+      "work/lots/E9-PILOT-001D-REVERIFY/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Closes E12-PROD-002A-DOMAIN: zero first-party domain gaps remain across all 35 engaged CAPs (233/324 = 71.91% strict, 233/262 = 88.93% actionable, 29 VERIFIED_DOMAIN_BOUNDED, 0 PARTIAL_BOUNDED), adds read-only store listers for Increment 3 HTTP surfaces, and settles Increment 1 + PR #270."
   }
 ]

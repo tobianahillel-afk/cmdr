@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "status": "measured",
-  "reason": "Measured runtime security evidence for Increment 2 (E12-PROD-002A-DOMAIN) candidate tree anchored to main 0a08d1626e12b38e513bb6e9eb0011a45ce352e0",
-  "source_commit": "0a08d1626e12b38e513bb6e9eb0011a45ce352e0",
-  "watched_tree_digest": "sha256:1fc46ed6801c6d4759f29fb51196c1da35e282cea8f950d3880ba5697394a5a1",
-  "global_coverage_percent": 90.94159713945173,
+  "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
+  "source_commit": "0363c42265d5fa56b3fe76717cde7ed9d3bdfa42",
+  "watched_tree_digest": "sha256:bbc8a5a7f2430c6f387ca0bab8ac7dbf8bdc57991e7f75fa51bdb6691981f8fa",
+  "global_coverage_percent": 91.07770096427053,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",

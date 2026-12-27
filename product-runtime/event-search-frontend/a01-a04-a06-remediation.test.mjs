@@ -583,44 +583,55 @@ test("A04: normalizeInspection and createEventInspectionJourney reject mismatche
 // A06: Unmounted domain-surface-contract is NOT rendered as broken clickable <a>
 // ============================================================================
 
-test("A06: shell.mjs does not render clickable <a href=/investigate/event-search> while route is an unmounted domain-surface-contract", () => {
+test("A06: shell.mjs renders clickable <a> for mounted Investigate/Command HTTP routes and never for unmounted domain-surface-contract routes", () => {
   assert.equal(typeof stateMod.isMountedCMDRHTTPRoute, "function");
-  assert.equal(stateMod.isMountedCMDRHTTPRoute("/investigate/event-search"), false);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/investigate/event-search"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/investigate/cases/case-42"), true);
   assert.equal(stateMod.isMountedCMDRHTTPRoute("/command/work-queue"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/command/incidents/inc-1"), true);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/studio/builder"), false);
+  assert.equal(stateMod.isMountedCMDRHTTPRoute("/settings/general"), false);
 
+  // Unmounted domain-surface-contract route (/studio/builder) MUST NOT render as a clickable returnTo <a>!
   const doc = new FakeDocument();
   const mount = new FakeElement("div");
   const model = createShellModel(
-    { ...CONTEXT, returnTo: "/investigate/cases/case-42" },
+    { ...CONTEXT, returnTo: "/studio/builder" },
     { kind: "empty" },
   );
   renderEventSearchShell(doc, mount, model);
   const links = walk(mount, (n) => n.tagName === "a");
   assert.equal(
     links.some((a) => a.attributes.href === "/investigate/event-search"),
-    false,
-    "A06: must not render clickable link to unmounted domain-surface-contract /investigate/event-search",
+    true,
+    "A06: mounted /investigate/event-search must render as a clickable link",
   );
   assert.equal(
-    links.some((a) => a.attributes.href === "/investigate/cases/case-42"),
+    links.some((a) => a.attributes.href === "/studio/builder"),
     false,
-    "A06: must not render clickable returnTo link to unmounted domain-surface-contract /investigate/cases/case-42",
+    "A06: must not render clickable returnTo link to unmounted domain-surface-contract /studio/builder",
   );
-  const contractNav = walk(mount, (n) => n.tagName === "span" && n.attributes["data-surface-kind"] === "domain-surface-contract");
+
+  // When a host restricts mountedRoutes, unmounted nav renders as non-link span[data-surface-kind=domain-surface-contract]!
+  const unmountedMount = new FakeElement("div");
+  renderEventSearchShell(doc, unmountedMount, model, {
+    mountedRoutes: new Set(["/command/work-queue"]),
+  });
+  const unmountedLinks = walk(unmountedMount, (n) => n.tagName === "a");
+  assert.equal(unmountedLinks.some((a) => a.attributes.href === "/investigate/event-search"), false);
+  const contractNav = walk(unmountedMount, (n) => n.tagName === "span" && n.attributes["data-surface-kind"] === "domain-surface-contract");
   assert.ok(contractNav.length >= 1, "unmounted nav surface must be explicitly marked domain-surface-contract");
 
-  // When a route IS mounted (e.g. /command/work-queue or explicitly opted in via mountedRoutes), clickable <a> IS rendered!
+  // Mounted returnTo (/investigate/cases/case-42) renders clickable <a>!
   const mountedMount = new FakeElement("div");
   const mountedModel = createShellModel(
-    { ...CONTEXT, returnTo: "/command/work-queue" },
+    { ...CONTEXT, returnTo: "/investigate/cases/case-42" },
     { kind: "empty" },
   );
-  renderEventSearchShell(doc, mountedMount, mountedModel, {
-    mountedRoutes: new Set(["/investigate/event-search", "/command/work-queue"]),
-  });
+  renderEventSearchShell(doc, mountedMount, mountedModel);
   const mountedLinks = walk(mountedMount, (n) => n.tagName === "a");
   assert.equal(mountedLinks.some((a) => a.attributes.href === "/investigate/event-search"), true);
-  assert.equal(mountedLinks.some((a) => a.attributes.href === "/command/work-queue"), true);
+  assert.equal(mountedLinks.some((a) => a.attributes.href === "/investigate/cases/case-42"), true);
 });
 
 // ============================================================================
