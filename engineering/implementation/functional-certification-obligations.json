@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 3,
     "ledgered_percent_of_catalog": 1.81,
-    "global_runtime_coverage_percent": 91.06,
+    "global_runtime_coverage_percent": 91.1,
     "work_graph_total_units": 257,
     "work_graph_accepted_units": 242
   },
@@ -377,7 +377,7 @@
       "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.3,
+      "measured_module_coverage_percent": 90.5,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
