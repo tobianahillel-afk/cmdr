@@ -1157,3 +1157,283 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 		t.Fatalf("P3-2: duplicate Origin expected 403, got %d", recDup.Code)
 	}
 }
+
+type stubCodexIncidentPort struct{}
+
+func (stubCodexIncidentPort) ResolveIncidentReadOnly(_ context.Context, tenantRef, environmentRef, _ string) (casequeue.ResolvedIncident, error) {
+	return casequeue.ResolvedIncident{
+		Exists:         true,
+		Allowed:        true,
+		TenantRef:      tenantRef,
+		EnvironmentRef: environmentRef,
+		State:          "open",
+	}, nil
+}
+
+func TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	opAuth := NewWorkspaceOperationAuthorizer()
+	opAuth.GrantOperation("alice", "tenant-a", "prod",
+		search.OpJobCreate, search.OpJobStart, search.OpJobExecute, search.OpJobRead, search.OpJobCancel, search.OpJobRetry,
+	)
+	opAuth.AllowSource("alice", "tenant-a", "prod", "edr")
+	schemaCat, err := NewFileSourceSchemaCatalog(filepath.Join(dir, "schema.json"))
+	if err != nil {
+		t.Fatalf("schema catalog: %v", err)
+	}
+	_ = schemaCat.RegisterSource(ctx, SourceSchemaEntry{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", SourceID: "edr",
+		Allowed: true, State: savedquery.SourceAvailable,
+		Fields: []SourceFieldSpec{{Name: "source.ip", Allowed: true, State: savedquery.FieldAvailable}},
+	})
+	ws, err := NewInvestigateWorkspace(dir, opAuth, schemaCat, stubCodexIncidentPort{})
+	if err != nil {
+		t.Fatalf("NewInvestigateWorkspace: %v", err)
+	}
+	if err := ws.TelemetryStore.PutEvent(ctx, search.TelemetryRecord{
+		EventRef: "ev-codex-1", TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr",
+		DataSourceRef: "edr-prod", SourceKind: "edr", OccurredAt: now.Add(-time.Minute), IngestedAt: now,
+		ParserRef: "p1", ParserVersion: "1.0", ParserStatus: "ok",
+		SourceFields: map[string]string{"source.ip": "198.51.100.9"},
+	}); err != nil {
+		t.Fatalf("PutEvent: %v", err)
+	}
+	_ = ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr",
+		Available: true, Status: search.FreshnessFresh, CheckedAt: now, ExpiresAt: now.Add(time.Hour),
+	})
+
+	fullPerms := []string{
+		search.PermissionSearchExecute, search.PermissionSearchJobRead, search.PermissionSearchManage,
+		search.PermissionTelemetryRead, search.PermissionQueryRead,
+		casequeue.PermCaseRead, casequeue.PermCaseCreate, casequeue.PermCaseManage, casequeue.PermIncidentRead,
+		casequeue.PermEntityRead, casequeue.PermInvestigateEntityManage,
+		casequeue.PermArtifactRead, casequeue.PermArtifactManage,
+		casequeue.PermHypothesisRead, casequeue.PermEvidenceRead, casequeue.PermFindingRead,
+		hunt.PermissionHypothesisRead,
+	}
+	fullPermMap := make(map[string]bool, len(fullPerms))
+	for _, p := range fullPerms {
+		fullPermMap[p] = true
+	}
+	aliceScope := InvestigateCallerScope{
+		PrincipalID: "alice", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: fullPerms,
+		SourceAuthorizer: opAuth, LiveAuthorizer: &stubLivePermAuth{scopeOK: true, allowed: fullPermMap},
+	}
+	caseOnlyScope := InvestigateCallerScope{
+		PrincipalID: "case-only", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		Permissions:    []string{casequeue.PermCaseRead},
+		LiveAuthorizer: &stubLivePermAuth{scopeOK: true, allowed: map[string]bool{casequeue.PermCaseRead: true}},
+	}
+	telNoSrcScope := InvestigateCallerScope{
+		PrincipalID: "tel-nosrc", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		Permissions:      []string{casequeue.PermCaseRead, casequeue.PermIncidentRead, search.PermissionTelemetryRead},
+		SourceAuthorizer: opAuth,
+		LiveAuthorizer: &stubLivePermAuth{scopeOK: true, allowed: map[string]bool{
+			casequeue.PermCaseRead: true, casequeue.PermIncidentRead: true, search.PermissionTelemetryRead: true,
+		}},
+	}
+
+	inspSessions := inspectionhost.NewVerifiedSessionResolver()
+	_ = inspSessions.RegisterSession("tok-alice-codex", inspectionhost.Session{
+		Principal: "alice", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"},
+	}, now.Add(time.Hour))
+	accessPol := inspectionhost.NewCanonicalInspectionAccessPolicy()
+	accessPol.Grant("alice", "tenant-a", "prod", fullPerms...)
+	accessPol.AllowSource("alice", "tenant-a", "prod", "edr")
+	accessPol.AllowRenderedAccess("alice", "tenant-a", "prod")
+	readPol := search.NewCanonicalTelemetryReadPolicy()
+	readPol.GrantScope("alice", "tenant-a", "prod", true, true, true, true, true)
+	readPol.GrantSource("alice", "tenant-a", "prod", "edr")
+
+	invSessions := &stubInvHTTPSessions{byToken: map[string]InvestigateCallerScope{
+		"tok-alice-codex": aliceScope, "tok-case-only": caseOnlyScope, "tok-tel-nosrc": telNoSrcScope,
+	}}
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef")
+	h, err := ws.NewFullInvestigateHTTPHandler(FullInvestigateHTTPConfig{
+		Sessions: inspSessions, InvestigateAuth: invSessions, AccessPolicy: accessPol, ReadPolicy: readPol, CSRFSecret: csrfSecret,
+	})
+	if err != nil {
+		t.Fatalf("NewFullInvestigateHTTPHandler: %v", err)
+	}
+
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(path, tok, csrf string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Host = "cmdr.local"
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("X-CSRF-Token", csrf)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Obtain Alice's CSRF tokens.
+	var csrfOut map[string]any
+	_ = json.Unmarshal(getReq("/investigate/cases", "tok-alice-codex", "application/json").Body.Bytes(), &csrfOut)
+	aliceCSRF, _ := csrfOut["csrf_token"].(string)
+
+	// Create Case, link real Incident, execute real Search via HTML form submit, accept real Search Event Link, register Entity & Object Link!
+	rCase := postJSON("/investigate/cases/create", "tok-alice-codex", aliceCSRF, map[string]any{
+		"title": "Codex Audit Case", "objective": "o", "scope": "s", "rationale": "r",
+	})
+	if rCase.Code != http.StatusCreated {
+		t.Fatalf("create case expected 201, got %d %s", rCase.Code, rCase.Body.String())
+	}
+	var cOut struct {
+		Case casequeue.CaseRecord `json:"case"`
+	}
+	_ = json.Unmarshal(rCase.Body.Bytes(), &cOut)
+	caseID := cOut.Case.CaseID
+
+	rLinkInc := postJSON("/investigate/cases/link-incident", "tok-alice-codex", aliceCSRF, map[string]any{
+		"case_id": caseID, "expected_rev": cOut.Case.Revision, "incident_id": "inc-restricted-999", "rationale": "incident link",
+	})
+	if rLinkInc.Code != http.StatusOK {
+		t.Fatalf("link-incident expected 200, got %d %s", rLinkInc.Code, rLinkInc.Body.String())
+	}
+
+	// Codex P2: Submit Event Search HTML form -> 303 redirect to /investigate/event-search?job_id=...
+	var inspCSRFOut map[string]any
+	_ = json.Unmarshal(getReq("/investigate/event-search", "tok-alice-codex", "application/json").Body.Bytes(), &inspCSRFOut)
+	inspCSRF, _ := inspCSRFOut["csrf_token"].(string)
+	reqFormSub := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(url.Values{
+		"_csrf": {inspCSRF}, "q": {`source.ip = "198.51.100.9"`},
+	}.Encode()))
+	reqFormSub.Host = "cmdr.local"
+	reqFormSub.Header.Set("Authorization", "Bearer tok-alice-codex")
+	reqFormSub.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqFormSub.Header.Set("Origin", "https://cmdr.local")
+	reqFormSub.Header.Set("Sec-Fetch-Site", "same-origin")
+	recFormSub := httptest.NewRecorder()
+	h.ServeHTTP(recFormSub, reqFormSub)
+	if recFormSub.Code != http.StatusSeeOther || !strings.Contains(recFormSub.Header().Get("Location"), "job_id=") {
+		t.Fatalf("Codex P2: FullInvestigateHTTPHandler Search form submit expected 303 with job_id, got %d loc=%q body=%s", recFormSub.Code, recFormSub.Header().Get("Location"), recFormSub.Body.String())
+	}
+	redirURL, _ := url.Parse(recFormSub.Header().Get("Location"))
+	jobID := redirURL.Query().Get("job_id")
+	jobRec, err := ws.JobStore.Get(ctx, "tenant-a", jobID)
+	if err != nil {
+		t.Fatalf("Get created job %s: %v", jobID, err)
+	}
+	linkDraft, err := search.PrepareCaseResultLink(ctx, ws.JobStore, ws.Policy, search.CaseResultLinkRequest{
+		Policy: readPol, ExecutionStore: ws.ExecutionStore,
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: fullPerms,
+		ActorRef: "alice", JobID: jobRec.ID, CaseRef: caseID,
+		SelectedEventRefs: []string{"ev-codex-1"}, Rationale: "matched telemetry", CorrelationID: "corr-codex-link",
+		HandoffStore: ws.SearchHandoffStore,
+	})
+	if err != nil {
+		t.Fatalf("PrepareCaseResultLink: %v", err)
+	}
+	cCur, _ := ws.CaseStore.GetCase("tenant-a", caseID)
+	rLinkEv := postJSON("/investigate/cases/accept-search-link", "tok-alice-codex", aliceCSRF, map[string]any{
+		"expected_rev": cCur.Revision,
+		"draft":        linkDraft,
+	})
+	if rLinkEv.Code != http.StatusOK {
+		t.Fatalf("accept-search-link expected 200, got %d %s", rLinkEv.Code, rLinkEv.Body.String())
+	}
+	rEnt := postJSON("/investigate/cases/entities/register", "tok-alice-codex", aliceCSRF, map[string]any{
+		"case_id": caseID, "entity_type": "host", "value": "srv-secret-host-01", "state": "resolved",
+	})
+	if rEnt.Code != http.StatusCreated {
+		t.Fatalf("entity register expected 201, got %d %s", rEnt.Code, rEnt.Body.String())
+	}
+	var entOut struct {
+		Entity casequeue.EntityRefRecord `json:"entity"`
+	}
+	_ = json.Unmarshal(rEnt.Body.Bytes(), &entOut)
+	rArt := postJSON("/investigate/cases/artifacts/register", "tok-alice-codex", aliceCSRF, map[string]any{
+		"case_id": caseID, "artifact_type": "log", "origin": "edr", "acquisition_method": "capture",
+	})
+	if rArt.Code != http.StatusCreated {
+		t.Fatalf("artifact register expected 201, got %d %s", rArt.Code, rArt.Body.String())
+	}
+	var artOut struct {
+		Artifact casequeue.ArtifactRecord `json:"artifact"`
+	}
+	_ = json.Unmarshal(rArt.Body.Bytes(), &artOut)
+	if rLnk := postJSON("/investigate/cases/entities/link", "tok-alice-codex", aliceCSRF, map[string]any{
+		"case_id": caseID, "from_kind": "entity", "from_id": entOut.Entity.EntityID,
+		"to_kind": "artifact", "to_id": artOut.Artifact.ArtifactID, "relation_type": "connected-to", "source_ref": "edr", "observed_at": now,
+	}); rLnk.Code != http.StatusCreated {
+		t.Fatalf("entity link expected 201, got %d %s", rLnk.Code, rLnk.Body.String())
+	}
+
+	// Authorized Alice sees inc-restricted-999 and ev-codex-1 in GET /investigate/cases JSON, and entities + links on detail!
+	rColAlice := getReq("/investigate/cases", "tok-alice-codex", "application/json")
+	if rColAlice.Code != http.StatusOK || !strings.Contains(rColAlice.Body.String(), "inc-restricted-999") || !strings.Contains(rColAlice.Body.String(), "ev-codex-1") {
+		t.Fatalf("authorized GET /investigate/cases expected incident & event links, got %d %s", rColAlice.Code, rColAlice.Body.String())
+	}
+	rDetAlice := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-alice-codex", "application/json")
+	if rDetAlice.Code != http.StatusOK || !strings.Contains(rDetAlice.Body.String(), "srv-secret-host-01") || !strings.Contains(rDetAlice.Body.String(), `"entities_restricted":false`) {
+		t.Fatalf("authorized GET /investigate/cases/{id} expected entity visible, got %d %s", rDetAlice.Code, rDetAlice.Body.String())
+	}
+
+	// Codex P1-1: case-only caller (lacking PermIncidentRead & PermissionTelemetryRead) MUST have LinkedIncidentIDs, EventLinks, and AuditTrail masked in GET /investigate/cases JSON!
+	rColCaseOnly := getReq("/investigate/cases", "tok-case-only", "application/json")
+	if rColCaseOnly.Code != http.StatusOK || strings.Contains(rColCaseOnly.Body.String(), "inc-restricted-999") || strings.Contains(rColCaseOnly.Body.String(), "ev-codex-1") {
+		t.Fatalf("Codex P1-1: restricted links leaked in GET /investigate/cases: %d %s", rColCaseOnly.Code, rColCaseOnly.Body.String())
+	}
+	var colParsed struct {
+		Cases []casequeue.CaseRecord `json:"cases"`
+	}
+	if err := json.Unmarshal(rColCaseOnly.Body.Bytes(), &colParsed); err != nil || len(colParsed.Cases) != 1 || len(colParsed.Cases[0].AuditTrail) != 0 {
+		t.Fatalf("Codex P1-1: masked Case in GET /investigate/cases must suppress AuditTrail, got %+v", colParsed.Cases)
+	}
+	// Codex P1-1 (source revocation): tel-nosrc has PermIncidentRead + PermissionTelemetryRead but NO "edr" source -> EventLinks & AuditTrail masked!
+	rColNoSrc := getReq("/investigate/cases", "tok-tel-nosrc", "application/json")
+	if rColNoSrc.Code != http.StatusOK || !strings.Contains(rColNoSrc.Body.String(), "inc-restricted-999") || strings.Contains(rColNoSrc.Body.String(), "ev-codex-1") {
+		t.Fatalf("Codex P1-1: unauthorized-source event link leaked in GET /investigate/cases: %d %s", rColNoSrc.Code, rColNoSrc.Body.String())
+	}
+
+	// Codex P1-2: case-only caller (WITHOUT PermEntityRead) MUST NOT receive entities (JSON or HTML) or unauthorized object_links!
+	rDetNoEntJSON := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-case-only", "application/json")
+	if rDetNoEntJSON.Code != http.StatusOK || strings.Contains(rDetNoEntJSON.Body.String(), "srv-secret-host-01") || strings.Contains(rDetNoEntJSON.Body.String(), entOut.Entity.EntityID) {
+		t.Fatalf("Codex P1-2: entities leaked without PermEntityRead in JSON: %d %s", rDetNoEntJSON.Code, rDetNoEntJSON.Body.String())
+	}
+	var detParsed struct {
+		Entities           []casequeue.EntityRefRecord  `json:"entities"`
+		EntitiesRestricted bool                         `json:"entities_restricted"`
+		ObjectLinks        []casequeue.ObjectLinkRecord `json:"object_links"`
+	}
+	if err := json.Unmarshal(rDetNoEntJSON.Body.Bytes(), &detParsed); err != nil || !detParsed.EntitiesRestricted || len(detParsed.Entities) != 0 || len(detParsed.ObjectLinks) != 0 {
+		t.Fatalf("Codex P1-2: expected restricted entities & filtered object_links, got %+v", detParsed)
+	}
+	rDetNoEntHTML := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-case-only", "text/html")
+	if rDetNoEntHTML.Code != http.StatusOK || !strings.Contains(rDetNoEntHTML.Body.String(), `data-ui-state="permission-denied"`) || strings.Contains(rDetNoEntHTML.Body.String(), "srv-secret-host-01") {
+		t.Fatalf("Codex P1-2: HTML entities tab without PermEntityRead must show restricted notice and zero entities, got %d %s", rDetNoEntHTML.Code, rDetNoEntHTML.Body.String())
+	}
+
+	// Verify canReadLinkedObjectKind covers all canonical kinds + fail-closed default.
+	wb := &fullInvestigateWorkbenchHandler{ws: ws}
+	for _, kind := range []string{"case", "entity", "hypothesis", "artifact", "evidence", "finding", "incident", "hunt", "event"} {
+		if !wb.canReadLinkedObjectKind(ctx, aliceScope, kind) {
+			t.Fatalf("expected alice to read linked kind %s", kind)
+		}
+	}
+	if wb.canReadLinkedObjectKind(ctx, aliceScope, "unknown-kind") {
+		t.Fatal("unknown linked object kind must fail closed")
+	}
+}

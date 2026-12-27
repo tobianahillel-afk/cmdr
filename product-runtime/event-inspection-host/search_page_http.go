@@ -6,9 +6,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"sort"
@@ -19,22 +22,25 @@ import (
 )
 
 const (
-	searchPageRoute = "/investigate/event-search"
-	jobsPageRoute   = "/investigate/jobs"
+	searchPageRoute       = "/investigate/event-search"
+	searchPageSubmitRoute = "/investigate/event-search/submit"
+	jobsPageRoute         = "/investigate/jobs"
 )
 
-// SearchPageConfig configures the server-authorized GET /investigate/event-search
-// and GET /investigate/jobs[/{job_id}] HTML/JSON host wired directly to durable
-// SearchJobStore, QueryExecutionStore, TelemetryEventStore, and CanonicalInspectionAccessPolicy.
+// SearchPageConfig configures the server-authorized GET /investigate/event-search,
+// POST /investigate/event-search/submit, and GET /investigate/jobs[/{job_id}] HTML/JSON host
+// wired directly to durable SearchJobCoordinator, SearchJobStore, QueryExecutionStore,
+// TelemetryEventStore, and CanonicalInspectionAccessPolicy.
 type SearchPageConfig struct {
-	Sessions   SessionResolver
-	JobStore   eventsearch.SearchJobStore
-	ExecStore  eventsearch.QueryExecutionStore
-	Events     eventsearch.TelemetryEventStore
-	ReadPolicy eventsearch.TelemetryReadPolicy
-	Policy     *CanonicalInspectionAccessPolicy
-	CSRFSecret []byte
-	Now        func() time.Time
+	Sessions    SessionResolver
+	Coordinator *eventsearch.SearchJobCoordinator
+	JobStore    eventsearch.SearchJobStore
+	ExecStore   eventsearch.QueryExecutionStore
+	Events      eventsearch.TelemetryEventStore
+	ReadPolicy  eventsearch.TelemetryReadPolicy
+	Policy      *CanonicalInspectionAccessPolicy
+	CSRFSecret  []byte
+	Now         func() time.Time
 }
 
 type searchPageHandler struct {
@@ -204,6 +210,10 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Path
+	if path == searchPageSubmitRoute {
+		h.serveSearchFormSubmit(w, r)
+		return
+	}
 	isSearchPage := path == searchPageRoute
 	isJobsList := path == jobsPageRoute
 	isJobDetail := strings.HasPrefix(path, jobsPageRoute+"/")
@@ -668,10 +678,15 @@ func renderEventSearchPageHTML(
 	sb.WriteString(renderSearchContextBar(session, activeLabel, retPath))
 	sb.WriteString(`<main><h1>Event Search</h1>`)
 	sb.WriteString(renderSearchStateBanner(uiState, corrID))
-	sb.WriteString(`<form method="GET" action="/investigate/event-search" data-surface="event-search-form">`)
+	sb.WriteString(`<form method="POST" action="/investigate/event-search/submit" data-surface="event-search-form">`)
+	sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+	if retPath != "" {
+		sb.WriteString(`<input type="hidden" name="return" value="` + html.EscapeString(retPath) + `">`)
+	}
 	sb.WriteString(`<label>Query <input name="q" value="` + html.EscapeString(query.Get("q")) + `"` + disabledAttr + `></label>`)
 	sb.WriteString(`<label>From <input name="from" value="` + html.EscapeString(query.Get("from")) + `"` + disabledAttr + `></label>`)
 	sb.WriteString(`<label>To <input name="to" value="` + html.EscapeString(query.Get("to")) + `"` + disabledAttr + `></label>`)
+	sb.WriteString(`<label>Source <input name="source" value="` + html.EscapeString(query.Get("source")) + `"` + disabledAttr + `></label>`)
 	sb.WriteString(`<button type="submit"` + disabledAttr + `>Search</button></form>`)
 	if activeJob != nil && !jobExpired && page != nil && len(page.Rows) > 0 {
 		sb.WriteString(`<section data-section="search-results" data-job-id="` + html.EscapeString(activeJob.ID) + `" data-run-id="` + html.EscapeString(activeJob.RunID) + `">`)
@@ -688,15 +703,338 @@ func renderEventSearchPageHTML(
 	return sb.String()
 }
 
+func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		setStrictJSONHeaders(w)
+		w.Header().Set("Allow", http.MethodPost)
+		unavailable(w, http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.RawQuery != "" || r.Body == nil {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusBadRequest)
+		return
+	}
+	if !checkInspectionSameOrigin(r) {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusForbidden)
+		return
+	}
+	ctx, session, sErr := h.cfg.Sessions.ResolveInspectionSession(r)
+	if sErr != nil || ctx == nil || ctx.Err() != nil || !validStrictSessionIdent(session.Principal) ||
+		!validStrictSessionIdent(session.Tenant) || !validStrictSessionIdent(session.Environment) {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusUnauthorized)
+		return
+	}
+	if _, envOK := resolvedAuthorizedEnvironments(session); !envOK {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusUnauthorized)
+		return
+	}
+
+	wantsJSON := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
+		!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+
+	media, _, mErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mErr != nil || (media != "application/x-www-form-urlencoded" && media != "application/json") {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusUnsupportedMediaType)
+		return
+	}
+
+	var (
+		csrfField    string
+		queryText    string
+		fromRaw      string
+		toRaw        string
+		rawSources   []string
+		rawReturn    string
+		corrID       string
+		queryVersion string
+		rationale    string
+	)
+	if media == "application/x-www-form-urlencoded" {
+		rawBody, rErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+		if rErr != nil {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusBadRequest)
+			return
+		}
+		vals, pErr := url.ParseQuery(string(rawBody))
+		if pErr != nil {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusBadRequest)
+			return
+		}
+		for k, vs := range vals {
+			switch k {
+			case "_csrf", "q", "from", "to", "return", "correlation_id", "query_version", "rationale":
+				if len(vs) != 1 || len(vs[0]) > 1024 || strings.ContainsAny(vs[0], "\x00\r\n") {
+					setStrictJSONHeaders(w)
+					unavailable(w, http.StatusBadRequest)
+					return
+				}
+			case "source":
+				if len(vs) > 16 {
+					setStrictJSONHeaders(w)
+					unavailable(w, http.StatusBadRequest)
+					return
+				}
+				for _, sv := range vs {
+					if len(sv) > 256 || strings.ContainsAny(sv, "\x00\r\n") {
+						setStrictJSONHeaders(w)
+						unavailable(w, http.StatusBadRequest)
+						return
+					}
+				}
+			default:
+				setStrictJSONHeaders(w)
+				unavailable(w, http.StatusBadRequest)
+				return
+			}
+		}
+		csrfField = strings.TrimSpace(vals.Get("_csrf"))
+		queryText = strings.TrimSpace(vals.Get("q"))
+		fromRaw = strings.TrimSpace(vals.Get("from"))
+		toRaw = strings.TrimSpace(vals.Get("to"))
+		rawSources = vals["source"]
+		rawReturn = vals.Get("return")
+		corrID = strings.TrimSpace(vals.Get("correlation_id"))
+		queryVersion = strings.TrimSpace(vals.Get("query_version"))
+		rationale = strings.TrimSpace(vals.Get("rationale"))
+	} else {
+		type submitJSON struct {
+			CSRFToken     string   `json:"_csrf,omitempty"`
+			Query         string   `json:"q"`
+			From          string   `json:"from,omitempty"`
+			To            string   `json:"to,omitempty"`
+			Sources       []string `json:"sources,omitempty"`
+			Return        string   `json:"return,omitempty"`
+			CorrelationID string   `json:"correlation_id,omitempty"`
+			QueryVersion  string   `json:"query_version,omitempty"`
+			Rationale     string   `json:"rationale,omitempty"`
+		}
+		var body submitJSON
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusBadRequest)
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusBadRequest)
+			return
+		}
+		csrfField = strings.TrimSpace(body.CSRFToken)
+		queryText = strings.TrimSpace(body.Query)
+		fromRaw = strings.TrimSpace(body.From)
+		toRaw = strings.TrimSpace(body.To)
+		rawSources = body.Sources
+		rawReturn = body.Return
+		corrID = strings.TrimSpace(body.CorrelationID)
+		queryVersion = strings.TrimSpace(body.QueryVersion)
+		rationale = strings.TrimSpace(body.Rationale)
+	}
+
+	csrfHeader := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+	csrfCand := csrfField
+	if csrfCand == "" {
+		csrfCand = csrfHeader
+	} else if csrfHeader != "" && subtle.ConstantTimeCompare([]byte(csrfCand), []byte(csrfHeader)) != 1 {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusForbidden)
+		return
+	}
+	if !VerifyInspectionCSRFTokenForRequest(h.csrfSecret, session, r, csrfCand) {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusForbidden)
+		return
+	}
+
+	if !h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchExecute) {
+		if wantsJSON {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusForbidden)
+			return
+		}
+		writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
+		return
+	}
+	if h.cfg.Coordinator == nil {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusServiceUnavailable)
+		return
+	}
+
+	now := h.cfg.Now().UTC()
+	if queryText == "" || len(queryText) > 1024 || strings.ContainsAny(queryText, "\x00\r\n") || !eventsearch.ValidateQueryStructure(queryText) {
+		if wantsJSON {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusBadRequest)
+			return
+		}
+		writeSearchHTML(w, http.StatusBadRequest, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {fromRaw}, "to": {toRaw}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), safeInvestigateReturnPath(rawReturn)))
+		return
+	}
+
+	var timeStartStr, timeEndStr string
+	if fromRaw == "" && toRaw == "" {
+		timeEndStr = now.Format(time.RFC3339)
+		timeStartStr = now.Add(-time.Hour).Format(time.RFC3339)
+	} else if fromRaw == "" || toRaw == "" {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusBadRequest)
+		return
+	} else {
+		ft, fErr := time.Parse(time.RFC3339, fromRaw)
+		tt, tErr := time.Parse(time.RFC3339, toRaw)
+		if fErr != nil || tErr != nil || !ft.Before(tt) {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusBadRequest)
+			return
+		}
+		timeStartStr = ft.UTC().Format(time.RFC3339)
+		timeEndStr = tt.UTC().Format(time.RFC3339)
+	}
+
+	authSources := h.cfg.Policy.AuthorizedSources(session.Principal, session.Tenant, session.Environment)
+	authSrcSet := make(map[string]bool, len(authSources))
+	for _, s := range authSources {
+		authSrcSet[s] = true
+	}
+	reqSources := make([]string, 0, len(rawSources))
+	for _, sv := range rawSources {
+		trimmed := strings.TrimSpace(sv)
+		if trimmed == "" {
+			continue
+		}
+		if !validRef(trimmed) {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusBadRequest)
+			return
+		}
+		if !authSrcSet[trimmed] {
+			if wantsJSON {
+				setStrictJSONHeaders(w)
+				unavailable(w, http.StatusForbidden)
+				return
+			}
+			writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
+			return
+		}
+		reqSources = append(reqSources, trimmed)
+	}
+	if len(reqSources) == 0 {
+		reqSources = append([]string(nil), authSources...)
+	}
+	if len(reqSources) == 0 {
+		if wantsJSON {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusForbidden)
+			return
+		}
+		writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
+		return
+	}
+
+	if queryVersion == "" {
+		queryVersion = "v1"
+	}
+	if !validRef(queryVersion) {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusBadRequest)
+		return
+	}
+	if corrID == "" {
+		corrID = fmt.Sprintf("corr-form-%d", now.UnixNano())
+	} else if !validRef(corrID) {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusBadRequest)
+		return
+	}
+	if rationale == "" {
+		rationale = "http-search-form-submit"
+	}
+	audit := eventsearch.AuditContext{ActorRef: session.Principal, Rationale: rationale}
+	in := eventsearch.Input{
+		TenantRef:              session.Tenant,
+		AuthorizedTenants:      []string{session.Tenant},
+		EnvironmentRef:         session.Environment,
+		AuthorizedEnvironments: append([]string(nil), session.AuthorizedEnvironments...),
+		TimeStart:              timeStartStr,
+		TimeEnd:                timeEndStr,
+		Sources:                reqSources,
+		AuthorizedSources:      authSources,
+		Permissions:            h.cfg.Policy.GrantedPermissions(session.Principal, session.Tenant, session.Environment),
+		QueryPresent:           true,
+		QueryValid:             true,
+		QueryText:              queryText,
+		RequireQueryText:       true,
+		CorrelationID:          corrID,
+		QueryVersion:           queryVersion,
+	}
+	created, err := h.cfg.Coordinator.Create(ctx, in, audit)
+	if err != nil {
+		status := mapSearchErrorStatus(err)
+		if wantsJSON {
+			setStrictJSONHeaders(w)
+			unavailable(w, status)
+			return
+		}
+		if status == http.StatusForbidden {
+			writeSearchHTML(w, status, renderSearchPermissionDeniedHTML(session))
+			return
+		}
+		writeSearchHTML(w, status, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {timeStartStr}, "to": {timeEndStr}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), safeInvestigateReturnPath(rawReturn)))
+		return
+	}
+	finalJob, err := h.cfg.Coordinator.Execute(ctx, session.Tenant, created.ID, audit)
+	if err != nil && !isTerminalSearchState(finalJob) {
+		setStrictJSONHeaders(w)
+		unavailable(w, mapSearchErrorStatus(err))
+		return
+	}
+
+	retPath := safeInvestigateReturnPath(rawReturn)
+	redirParams := url.Values{}
+	redirParams.Set("job_id", finalJob.ID)
+	redirParams.Set("q", queryText)
+	redirParams.Set("from", timeStartStr)
+	redirParams.Set("to", timeEndStr)
+	if retPath != "" {
+		redirParams.Set("return", retPath)
+	}
+	redirURL := searchPageRoute + "?" + redirParams.Encode()
+
+	if wantsJSON {
+		setStrictJSONHeaders(w)
+		writeBoundedJSON(w, http.StatusOK, map[string]any{
+			"job_id":       finalJob.ID,
+			"run_id":       finalJob.RunID,
+			"state":        finalJob.State,
+			"redirect_url": redirURL,
+			"job":          finalJob,
+		})
+		return
+	}
+	w.Header().Set("Location", redirURL)
+	writeSearchHTML(w, http.StatusSeeOther, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Search Executed</title></head><body><a href="`+html.EscapeString(redirURL)+`">View Search Job `+html.EscapeString(finalJob.ID)+`</a></body></html>`)
+}
+
 // NewUnifiedInvestigateHandlerWithPages composes the Event Inspection/Pivot handler,
 // Event Search POST lifecycle handler, Inspection Actions handler, AND the server-authorized
-// GET /investigate/event-search and GET /investigate/jobs[/{job_id}] HTML/JSON page handler.
+// GET /investigate/event-search, POST /investigate/event-search/submit, and GET /investigate/jobs[/{job_id}]
+// HTML/JSON page handler.
 // Existing NewUnifiedInvestigateHandler remains 100% backward-compatible.
 func NewUnifiedInvestigateHandlerWithPages(inspectionHandler, searchHandler, actionsHandler, pageHandler http.Handler) http.Handler {
 	base := NewUnifiedInvestigateHandler(inspectionHandler, searchHandler, actionsHandler)
 	ph, _ := pageHandler.(*searchPageHandler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL != nil && (r.URL.Path == searchPageRoute || r.URL.Path == jobsPageRoute || strings.HasPrefix(r.URL.Path, jobsPageRoute+"/")) {
+		if r.URL != nil && (r.URL.Path == searchPageRoute || r.URL.Path == searchPageSubmitRoute || r.URL.Path == jobsPageRoute || strings.HasPrefix(r.URL.Path, jobsPageRoute+"/")) {
 			if pageHandler != nil {
 				pageHandler.ServeHTTP(w, r)
 				return

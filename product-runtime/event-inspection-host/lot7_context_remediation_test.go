@@ -15,11 +15,11 @@ func TestLot7CTX01Through03InspectionRouteRegistryDestinationAuthAndSearchJobRet
 	dir := t.TempDir()
 	now := time.Now().UTC()
 
-	// CTX-02: Verify InspectionRouteRegistry exposes ALL 13 mounted HTTP routes from NewUnifiedInvestigateHandlerWithPages!
+	// CTX-02: Verify InspectionRouteRegistry exposes ALL 14 mounted HTTP routes from NewUnifiedInvestigateHandlerWithPages!
 	reg := InspectionRouteRegistry()
 	mounted := MountedRoutes()
-	if len(mounted) != 13 {
-		t.Fatalf("expected 13 mounted HTTP routes, got %d", len(mounted))
+	if len(mounted) != 14 {
+		t.Fatalf("expected 14 mounted HTTP routes, got %d", len(mounted))
 	}
 	for _, entry := range mounted {
 		if !reg.IsMountedHTTP(entry.Path) {

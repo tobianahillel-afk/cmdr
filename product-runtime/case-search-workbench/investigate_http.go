@@ -208,14 +208,15 @@ func (w *InvestigateWorkspace) NewFullInvestigateHTTPHandler(cfg FullInvestigate
 		return nil, err
 	}
 	pageHandler, err := inspectionhost.NewSearchPageHandler(inspectionhost.SearchPageConfig{
-		Sessions:   cfg.Sessions,
-		JobStore:   w.JobStore,
-		ExecStore:  w.ExecutionStore,
-		Events:     w.TelemetryStore,
-		ReadPolicy: cfg.ReadPolicy,
-		Policy:     cfg.AccessPolicy,
-		CSRFSecret: cfg.CSRFSecret,
-		Now:        nowFn,
+		Sessions:    cfg.Sessions,
+		Coordinator: w.SearchCoordinator,
+		JobStore:    w.JobStore,
+		ExecStore:   w.ExecutionStore,
+		Events:      w.TelemetryStore,
+		ReadPolicy:  cfg.ReadPolicy,
+		Policy:      cfg.AccessPolicy,
+		CSRFSecret:  cfg.CSRFSecret,
+		Now:         nowFn,
 	})
 	if err != nil {
 		return nil, err
@@ -1304,7 +1305,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			if statusFilter != "" && !strings.EqualFold(string(c.State), statusFilter) {
 				continue
 			}
-			visible = append(visible, c)
+			visible = append(visible, h.maskCaseForCaller(ctx, caller, c))
 		}
 		var views []casequeue.SavedViewRecord
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermSavedViewRead) {
@@ -1362,33 +1363,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
 		}
-		maskedCase := false
-		if !invCallerHasLivePerm(ctx, caller, casequeue.PermIncidentRead) {
-			if len(cRec.LinkedIncidentIDs) > 0 {
-				maskedCase = true
-			}
-			cRec.LinkedIncidentIDs = nil
-		}
-		if !invCallerHasLivePerm(ctx, caller, search.PermissionTelemetryRead) {
-			if len(cRec.EventLinks) > 0 {
-				maskedCase = true
-			}
-			cRec.EventLinks = nil
-		} else if len(cRec.EventLinks) > 0 {
-			visLinks := make([]casequeue.CaseEventLink, 0, len(cRec.EventLinks))
-			for _, lnk := range cRec.EventLinks {
-				if h.isEventLinkAllowed(ctx, caller, lnk) {
-					visLinks = append(visLinks, lnk)
-				}
-			}
-			if len(visLinks) < len(cRec.EventLinks) {
-				maskedCase = true
-			}
-			cRec.EventLinks = visLinks
-		}
-		if maskedCase {
-			cRec.AuditTrail = nil
-		}
+		cRec = h.maskCaseForCaller(ctx, caller, cRec)
 		tab := q.Get("tab")
 		if tab == "" {
 			tab = "overview"
@@ -1421,8 +1396,8 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			}
 		}
 		var entities []casequeue.EntityRefRecord
-		var links []casequeue.ObjectLinkRecord
-		if invCallerHasLivePerm(ctx, caller, casequeue.PermCaseRead) {
+		canEntityRead := invCallerHasLivePerm(ctx, caller, casequeue.PermEntityRead)
+		if canEntityRead {
 			rawEnts := h.ws.CaseStore.ListEntitiesForCase(caller.TenantRef, objectID)
 			entities = make([]casequeue.EntityRefRecord, 0, len(rawEnts))
 			for _, e := range rawEnts {
@@ -1431,14 +1406,18 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 				}
 				entities = append(entities, maskEntityRecord(e))
 			}
-			rawLinks := h.ws.CaseStore.ListObjectLinksForCase(caller.TenantRef, objectID)
-			links = make([]casequeue.ObjectLinkRecord, 0, len(rawLinks))
-			for _, lnk := range rawLinks {
-				if h.isSubObjectRevoked(caller, lnk.FromKind, lnk.FromID) || h.isSubObjectRevoked(caller, lnk.ToKind, lnk.ToID) {
-					continue
-				}
-				links = append(links, lnk)
+		}
+		var links []casequeue.ObjectLinkRecord
+		rawLinks := h.ws.CaseStore.ListObjectLinksForCase(caller.TenantRef, objectID)
+		links = make([]casequeue.ObjectLinkRecord, 0, len(rawLinks))
+		for _, lnk := range rawLinks {
+			if !h.canReadLinkedObjectKind(ctx, caller, lnk.FromKind) || !h.canReadLinkedObjectKind(ctx, caller, lnk.ToKind) {
+				continue
 			}
+			if h.isSubObjectRevoked(caller, lnk.FromKind, lnk.FromID) || h.isSubObjectRevoked(caller, lnk.ToKind, lnk.ToID) {
+				continue
+			}
+			links = append(links, lnk)
 		}
 		var arts []casequeue.ArtifactRecord
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactRead) {
@@ -1473,14 +1452,14 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		if wantsJSON {
 			writeInvJSON(w, http.StatusOK, map[string]any{
 				"case": cRec, "tab": tab, "hypotheses": hyps, "hypothesis_comparison": comp,
-				"entities": entities, "object_links": links, "artifacts": arts,
-				"evidence": evs, "findings": fnds, "ui_state": uiState, "csrf_token": csrfTok,
+				"entities": entities, "entities_restricted": !canEntityRead, "object_links": links,
+				"artifacts": arts, "evidence": evs, "findings": fnds, "ui_state": uiState, "csrf_token": csrfTok,
 			})
 			return
 		}
 		writeInvHTML(w, http.StatusOK, renderCaseWorkspaceHTML(caller, caseWorkspaceRenderData{
 			Case: cRec, Tab: tab, Hypotheses: hyps, Comparison: comp,
-			Entities: entities, ObjectLinks: links, Artifacts: arts, Evidence: evs, Findings: fnds,
+			Entities: entities, CanEntityRead: canEntityRead, ObjectLinks: links, Artifacts: arts, Evidence: evs, Findings: fnds,
 			UIState:   uiState,
 			CanManage: invCallerHasLivePerm(ctx, caller, casequeue.PermCaseManage),
 			CanHyp:    invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisManage),
@@ -1489,6 +1468,62 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			CanFind:   invCallerHasLivePerm(ctx, caller, casequeue.PermFindingManage),
 			CSRFTok:   csrfTok, RetPath: retPath,
 		}))
+	}
+}
+
+func (h *fullInvestigateWorkbenchHandler) maskCaseForCaller(ctx context.Context, caller InvestigateCallerScope, cRec casequeue.CaseRecord) casequeue.CaseRecord {
+	maskedCase := false
+	if !invCallerHasLivePerm(ctx, caller, casequeue.PermIncidentRead) {
+		if len(cRec.LinkedIncidentIDs) > 0 {
+			maskedCase = true
+		}
+		cRec.LinkedIncidentIDs = nil
+	}
+	if !invCallerHasLivePerm(ctx, caller, search.PermissionTelemetryRead) {
+		if len(cRec.EventLinks) > 0 {
+			maskedCase = true
+		}
+		cRec.EventLinks = nil
+	} else if len(cRec.EventLinks) > 0 {
+		visLinks := make([]casequeue.CaseEventLink, 0, len(cRec.EventLinks))
+		for _, lnk := range cRec.EventLinks {
+			if h.isEventLinkAllowed(ctx, caller, lnk) {
+				visLinks = append(visLinks, lnk)
+			}
+		}
+		if len(visLinks) < len(cRec.EventLinks) {
+			maskedCase = true
+		}
+		cRec.EventLinks = visLinks
+	}
+	if maskedCase {
+		cRec.AuditTrail = nil
+	}
+	return cRec
+}
+
+func (h *fullInvestigateWorkbenchHandler) canReadLinkedObjectKind(ctx context.Context, caller InvestigateCallerScope, kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "case":
+		return invCallerHasLivePerm(ctx, caller, casequeue.PermCaseRead)
+	case "entity":
+		return invCallerHasLivePerm(ctx, caller, casequeue.PermEntityRead)
+	case "hypothesis":
+		return invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisRead)
+	case "artifact":
+		return invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactRead)
+	case "evidence":
+		return invCallerHasLivePerm(ctx, caller, casequeue.PermEvidenceRead)
+	case "finding":
+		return invCallerHasLivePerm(ctx, caller, casequeue.PermFindingRead)
+	case "incident":
+		return invCallerHasLivePerm(ctx, caller, casequeue.PermIncidentRead)
+	case "hunt":
+		return invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisRead)
+	case "event":
+		return invCallerHasLivePerm(ctx, caller, search.PermissionTelemetryRead)
+	default:
+		return false
 	}
 }
 

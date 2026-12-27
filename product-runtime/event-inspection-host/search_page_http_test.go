@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -123,13 +124,14 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 		return rec
 	}
 
-	// 1. Authorized HTML render of /investigate/event-search with active job_id, Context Bar, CSRF meta, GET form, and results!
+	// 1. Authorized HTML render of /investigate/event-search with active job_id, Context Bar, CSRF meta, POST form, and results!
 	rOK := doReq(http.MethodGet, "/investigate/event-search?q=host%3D%22srv-1%22&job_id=job-page-1&return=%2Finvestigate%2Fcases", "tok-alice-1234", "text/html")
 	if rOK.Code != http.StatusOK ||
 		!strings.Contains(rOK.Body.String(), `aria-label="Context bar"`) ||
 		!strings.Contains(rOK.Body.String(), "ev-page-1") ||
 		!strings.Contains(rOK.Body.String(), `name="csrf-token"`) ||
-		!strings.Contains(rOK.Body.String(), `<form method="GET" action="/investigate/event-search"`) ||
+		!strings.Contains(rOK.Body.String(), `<form method="POST" action="/investigate/event-search/submit"`) ||
+		!strings.Contains(rOK.Body.String(), `<input type="hidden" name="_csrf"`) ||
 		!strings.Contains(rOK.Body.String(), `href="/investigate/cases"`) ||
 		!strings.Contains(rOK.Header().Get("Content-Security-Policy"), "form-action 'self'") {
 		t.Fatalf("unexpected authorized HTML response: code=%d csp=%q body=%s", rOK.Code, rOK.Header().Get("Content-Security-Policy"), rOK.Body.String())
@@ -529,4 +531,315 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 	if recBadQuery.Code != http.StatusBadRequest {
 		t.Fatalf("malformed query expected 400, got %d", recBadQuery.Code)
 	}
+}
+
+func TestSearchPageHTTP_FormSubmitExecutesSearchAndSecurity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 26, 20, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	jobStore, err := eventsearch.NewFileSearchJobStore(filepath.Join(dir, "jobs.json"))
+	if err != nil {
+		t.Fatalf("NewFileSearchJobStore: %v", err)
+	}
+	execStore, err := eventsearch.NewFileQueryExecutionStore(filepath.Join(dir, "execs.json"))
+	if err != nil {
+		t.Fatalf("NewFileQueryExecutionStore: %v", err)
+	}
+	evStore, err := eventsearch.NewFileTelemetryEventStore(filepath.Join(dir, "events.json"))
+	if err != nil {
+		t.Fatalf("NewFileTelemetryEventStore: %v", err)
+	}
+	if err := evStore.PutEvent(ctx, eventsearch.TelemetryRecord{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr", DataSourceRef: "ds-edr",
+		EventRef: "ev-submit-1", OccurredAt: now.Add(-15 * time.Minute), IngestedAt: now,
+		SourceFields: map[string]string{"host": "srv-submit"}, NormalizedFields: map[string]string{"host": "srv-submit"},
+		RawPayload: []byte("raw"), RenderedPayload: []byte("rendered-submit-hit"), ParserRef: "p1", ParserVersion: "1.0", ParserStatus: "ok",
+	}); err != nil {
+		t.Fatalf("PutEvent: %v", err)
+	}
+	_ = evStore.SetSourceFreshness(ctx, eventsearch.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr",
+		Available: true, Status: eventsearch.FreshnessFresh, CheckedAt: now, ExpiresAt: now.Add(time.Hour),
+	})
+
+	pol := NewCanonicalInspectionAccessPolicy()
+	pol.Grant("alice", "tenant-a", "prod", eventsearch.PermissionSearchExecute, eventsearch.PermissionQueryRead, eventsearch.PermissionSearchManage, eventsearch.PermissionSearchJobRead, eventsearch.PermissionTelemetryRead)
+	pol.AllowSource("alice", "tenant-a", "prod", "edr")
+	pol.AllowRenderedAccess("alice", "tenant-a", "prod")
+	pol.Grant("readonly", "tenant-a", "prod", eventsearch.PermissionSearchJobRead)
+	pol.Grant("nosrc", "tenant-a", "prod", eventsearch.PermissionSearchExecute, eventsearch.PermissionQueryRead, eventsearch.PermissionSearchManage, eventsearch.PermissionSearchJobRead)
+
+	backend, err := eventsearch.NewDeterministicQueryBackend(evStore, execStore)
+	if err != nil {
+		t.Fatalf("NewDeterministicQueryBackend: %v", err)
+	}
+	backend.WithClock(nowFn).WithResultTTL(15 * time.Minute).WithReadPolicy(pol)
+	orch, err := eventsearch.NewAuthorizedOrchestrator(backend, pol)
+	if err != nil {
+		t.Fatalf("NewAuthorizedOrchestrator: %v", err)
+	}
+	coord, err := eventsearch.NewSearchJobCoordinator(orch, jobStore, eventsearch.WithExecutionStore(execStore))
+	if err != nil {
+		t.Fatalf("NewSearchJobCoordinator: %v", err)
+	}
+
+	sessions := NewVerifiedSessionResolver().WithClock(nowFn)
+	_ = sessions.RegisterSession("tok-alice-sub", Session{Principal: "alice", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}, now.Add(time.Hour))
+	_ = sessions.RegisterSession("tok-readonly-sub", Session{Principal: "readonly", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}, now.Add(time.Hour))
+	_ = sessions.RegisterSession("tok-nosrc-sub", Session{Principal: "nosrc", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}, now.Add(time.Hour))
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef")
+	pageH, err := NewSearchPageHandler(SearchPageConfig{
+		Sessions: sessions, Coordinator: coord, JobStore: jobStore, ExecStore: execStore,
+		Events: evStore, ReadPolicy: pol, Policy: pol, CSRFSecret: csrfSecret, Now: nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewSearchPageHandler: %v", err)
+	}
+	unified := NewUnifiedInvestigateHandlerWithPages(nil, nil, nil, pageH)
+
+	// Step 1: Fetch /investigate/event-search JSON to obtain live request-bound CSRF token.
+	getCSRF := func(tok string) string {
+		req := httptest.NewRequest(http.MethodGet, "/investigate/event-search", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "application/json")
+		rec := httptest.NewRecorder()
+		unified.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		s, _ := out["csrf_token"].(string)
+		return s
+	}
+	aliceCSRF := getCSRF("tok-alice-sub")
+
+	postForm := func(tok, accept, origin, sfs string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(vals.Encode()))
+		req.Host = "cmdr.local"
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if sfs != "" {
+			req.Header.Set("Sec-Fetch-Site", sfs)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		unified.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Step 2: Authorized HTML form submit creates & executes a real Search Job and redirects (303) to /investigate/event-search?job_id=...
+	rSubmit := postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf":  {aliceCSRF},
+		"q":      {`host = "srv-submit"`},
+		"from":   {now.Add(-time.Hour).Format(time.RFC3339)},
+		"to":     {now.Format(time.RFC3339)},
+		"source": {"edr"},
+		"return": {"/investigate/cases"},
+	})
+	if rSubmit.Code != http.StatusSeeOther {
+		t.Fatalf("Codex P2: expected 303 See Other from Search form submit, got %d body=%s", rSubmit.Code, rSubmit.Body.String())
+	}
+	loc := rSubmit.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/investigate/event-search?") || !strings.Contains(loc, "job_id=") || !strings.Contains(loc, "return=%2Finvestigate%2Fcases") {
+		t.Fatalf("Codex P2: unexpected redirect Location %q", loc)
+	}
+	// Follow the 303 Location -> renders real results from the newly executed Search Job!
+	reqFollow := httptest.NewRequest(http.MethodGet, loc, nil)
+	reqFollow.Header.Set("Authorization", "Bearer tok-alice-sub")
+	reqFollow.Header.Set("Accept", "text/html")
+	recFollow := httptest.NewRecorder()
+	unified.ServeHTTP(recFollow, reqFollow)
+	if recFollow.Code != http.StatusOK || !strings.Contains(recFollow.Body.String(), "ev-submit-1") {
+		t.Fatalf("Codex P2: following Search submit redirect expected rendered hit ev-submit-1, got %d %s", recFollow.Code, recFollow.Body.String())
+	}
+
+	// Step 3: Default blank from/to & blank source form submit works cleanly with JSON Accept!
+	rJSONSub := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf":  {aliceCSRF},
+		"q":      {`host = "srv-submit"`},
+		"source": {""},
+	})
+	if rJSONSub.Code != http.StatusOK || !strings.Contains(rJSONSub.Body.String(), `"job_id"`) {
+		t.Fatalf("JSON form submit with default window/sources expected 200, got %d %s", rJSONSub.Code, rJSONSub.Body.String())
+	}
+
+	// Step 4: JSON body submit works cleanly with X-CSRF-Token header!
+	reqJSONBody := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(`{"q":"host = \"srv-submit\""}`))
+	reqJSONBody.Host = "cmdr.local"
+	reqJSONBody.Header.Set("Authorization", "Bearer tok-alice-sub")
+	reqJSONBody.Header.Set("Accept", "application/json")
+	reqJSONBody.Header.Set("Content-Type", "application/json")
+	reqJSONBody.Header.Set("Origin", "https://cmdr.local")
+	reqJSONBody.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqJSONBody.Header.Set("X-CSRF-Token", aliceCSRF)
+	recJSONBody := httptest.NewRecorder()
+	unified.ServeHTTP(recJSONBody, reqJSONBody)
+	if recJSONBody.Code != http.StatusOK || !strings.Contains(recJSONBody.Body.String(), `"redirect_url"`) {
+		t.Fatalf("JSON body submit expected 200, got %d %s", recJSONBody.Code, recJSONBody.Body.String())
+	}
+
+	// Step 5: Adversarial negative checks on POST /investigate/event-search/submit!
+	// GET -> 405
+	reqGetSub := httptest.NewRequest(http.MethodGet, "/investigate/event-search/submit", nil)
+	reqGetSub.Header.Set("Authorization", "Bearer tok-alice-sub")
+	recGetSub := httptest.NewRecorder()
+	unified.ServeHTTP(recGetSub, reqGetSub)
+	if recGetSub.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /investigate/event-search/submit expected 405, got %d", recGetSub.Code)
+	}
+	// Cross-origin -> 403
+	if r := postForm("tok-alice-sub", "text/html", "https://evil.example", "cross-site", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}}); r.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin submit expected 403, got %d", r.Code)
+	}
+	// Missing/bad CSRF -> 403
+	if r := postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{"q": {`host = "x"`}}); r.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF submit expected 403, got %d", r.Code)
+	}
+	// Unauthenticated -> 401
+	if r := postForm("", "text/html", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}}); r.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated submit expected 401, got %d", r.Code)
+	}
+	// Missing PermissionSearchExecute -> 403 (both HTML & JSON)
+	roCSRF := getCSRF("tok-readonly-sub")
+	if r := postForm("tok-readonly-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{"_csrf": {roCSRF}, "q": {`host = "x"`}}); r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), `permission-denied`) {
+		t.Fatalf("readonly HTML submit expected 403 permission-denied, got %d", r.Code)
+	}
+	if r := postForm("tok-readonly-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {roCSRF}, "q": {`host = "x"`}}); r.Code != http.StatusForbidden {
+		t.Fatalf("readonly JSON submit expected 403, got %d", r.Code)
+	}
+	// No authorized sources -> 403
+	noSrcCSRF := getCSRF("tok-nosrc-sub")
+	if r := postForm("tok-nosrc-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{"_csrf": {noSrcCSRF}, "q": {`host = "x"`}}); r.Code != http.StatusForbidden {
+		t.Fatalf("no authorized sources submit expected 403, got %d", r.Code)
+	}
+	// Unknown / client-supplied scope param -> 400
+	if r := postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}, "tenant": {"tenant-b"}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("client-supplied tenant param expected 400, got %d", r.Code)
+	}
+	// Invalid query / partial time range / bad RFC3339 -> 400
+	if r := postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {""}}); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), `data-ui-state="error"`) {
+		t.Fatalf("empty query submit expected 400 error banner, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {""}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("empty query JSON submit expected 400, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}, "from": {now.Format(time.RFC3339)}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("missing to param expected 400, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}, "from": {now.Format(time.RFC3339)}, "to": {now.Add(-time.Hour).Format(time.RFC3339)}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("inverted time range expected 400, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}, "source": {"bad*src"}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("invalid source submit expected 400, got %d", r.Code)
+	}
+	// Unsupported media type -> 415
+	reqBadCT := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader("plain"))
+	reqBadCT.Host = "cmdr.local"
+	reqBadCT.Header.Set("Authorization", "Bearer tok-alice-sub")
+	reqBadCT.Header.Set("Content-Type", "text/plain")
+	recBadCT := httptest.NewRecorder()
+	unified.ServeHTTP(recBadCT, reqBadCT)
+	if recBadCT.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain submit expected 415, got %d", recBadCT.Code)
+	}
+	// Nil coordinator -> 503 fail-closed
+	noCoordH, _ := NewSearchPageHandler(SearchPageConfig{
+		Sessions: sessions, JobStore: jobStore, ExecStore: execStore, Events: evStore,
+		ReadPolicy: pol, Policy: pol, CSRFSecret: csrfSecret, Now: nowFn,
+	})
+	reqNoCoord := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}}.Encode()))
+	reqNoCoord.Host = "cmdr.local"
+	reqNoCoord.Header.Set("Authorization", "Bearer tok-alice-sub")
+	reqNoCoord.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recNoCoord := httptest.NewRecorder()
+	noCoordH.ServeHTTP(recNoCoord, reqNoCoord)
+	if recNoCoord.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil Coordinator submit expected 503, got %d", recNoCoord.Code)
+	}
+	// Unauthorized source -> 403 (both HTML & JSON)
+	if r := postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}, "source": {"siem"}}); r.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized source HTML submit expected 403, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}, "source": {"siem"}}); r.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized source JSON submit expected 403, got %d", r.Code)
+	}
+	if r := postForm("tok-nosrc-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {noSrcCSRF}, "q": {`host = "x"`}}); r.Code != http.StatusForbidden {
+		t.Fatalf("no authorized sources JSON submit expected 403, got %d", r.Code)
+	}
+	// Extra negative branch coverage on serveSearchFormSubmit:
+	// query string on POST, mismatched _csrf vs X-CSRF-Token, duplicate form key, >16 sources, bad query_version/correlation_id, bad/trailing/unknown JSON!
+	reqQS := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit?extra=1", strings.NewReader(""))
+	reqQS.Header.Set("Authorization", "Bearer tok-alice-sub")
+	recQS := httptest.NewRecorder()
+	unified.ServeHTTP(recQS, reqQS)
+	if recQS.Code != http.StatusBadRequest {
+		t.Fatalf("POST submit with query string expected 400, got %d", recQS.Code)
+	}
+	reqMismatchCSRF := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(url.Values{"_csrf": {aliceCSRF}, "q": {`host = "x"`}}.Encode()))
+	reqMismatchCSRF.Host = "cmdr.local"
+	reqMismatchCSRF.Header.Set("Authorization", "Bearer tok-alice-sub")
+	reqMismatchCSRF.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqMismatchCSRF.Header.Set("X-CSRF-Token", "0000000000000000000000000000000000000000000000000000000000000000")
+	recMismatch := httptest.NewRecorder()
+	unified.ServeHTTP(recMismatch, reqMismatchCSRF)
+	if recMismatch.Code != http.StatusForbidden {
+		t.Fatalf("mismatched _csrf vs X-CSRF-Token expected 403, got %d", recMismatch.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "a"`, `host = "b"`}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate q form param expected 400, got %d", r.Code)
+	}
+	manySources := make([]string, 17)
+	for i := range manySources {
+		manySources[i] = "edr"
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "a"`}, "source": manySources}); r.Code != http.StatusBadRequest {
+		t.Fatalf(">16 source values expected 400, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "a"`}, "source": {"bad\x00src"}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("control char source expected 400, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "a"`}, "query_version": {"bad*ver"}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("invalid query_version expected 400, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "a"`}, "correlation_id": {"bad*corr"}}); r.Code != http.StatusBadRequest {
+		t.Fatalf("invalid correlation_id expected 400, got %d", r.Code)
+	}
+	for _, badJSON := range []string{`{"unknown":1}`, `{"q":"a"} {"q":"b"}`, `{invalid`} {
+		reqBJ := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(badJSON))
+		reqBJ.Host = "cmdr.local"
+		reqBJ.Header.Set("Authorization", "Bearer tok-alice-sub")
+		reqBJ.Header.Set("Content-Type", "application/json")
+		reqBJ.Header.Set("X-CSRF-Token", aliceCSRF)
+		recBJ := httptest.NewRecorder()
+		unified.ServeHTTP(recBJ, reqBJ)
+		if recBJ.Code != http.StatusBadRequest {
+			t.Fatalf("bad JSON %q expected 400, got %d", badJSON, recBJ.Code)
+		}
+	}
+	reqBadForm := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader("q=%zz"))
+	reqBadForm.Host = "cmdr.local"
+	reqBadForm.Header.Set("Authorization", "Bearer tok-alice-sub")
+	reqBadForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recBF := httptest.NewRecorder()
+	unified.ServeHTTP(recBF, reqBadForm)
+	if recBF.Code != http.StatusBadRequest {
+		t.Fatalf("malformed form body expected 400, got %d", recBF.Code)
+	}
+	// Missing PermissionSearchManage fails Coordinator.Create -> HTML error / JSON status.
+	pol.RevokePermission("alice", "tenant-a", "prod", eventsearch.PermissionSearchManage)
+	if r := postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}}); r.Code != http.StatusNotFound {
+		t.Fatalf("coordinator reject HTML expected 404, got %d", r.Code)
+	}
+	if r := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}}); r.Code != http.StatusNotFound {
+		t.Fatalf("coordinator reject JSON expected 404, got %d", r.Code)
+	}
+	pol.Grant("alice", "tenant-a", "prod", eventsearch.PermissionSearchManage)
 }

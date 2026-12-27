@@ -279,23 +279,24 @@ func renderCasesQueueHTML(caller InvestigateCallerScope, cases []casequeue.CaseR
 }
 
 type caseWorkspaceRenderData struct {
-	Case        casequeue.CaseRecord
-	Tab         string
-	Hypotheses  []casequeue.HypothesisRecord
-	Comparison  *casequeue.HypothesisComparison
-	Entities    []casequeue.EntityRefRecord
-	ObjectLinks []casequeue.ObjectLinkRecord
-	Artifacts   []casequeue.ArtifactRecord
-	Evidence    []casequeue.EvidenceRecord
-	Findings    []casequeue.FindingRecord
-	UIState     string
-	CanManage   bool
-	CanHyp      bool
-	CanArt      bool
-	CanEv       bool
-	CanFind     bool
-	CSRFTok     string
-	RetPath     string
+	Case          casequeue.CaseRecord
+	Tab           string
+	Hypotheses    []casequeue.HypothesisRecord
+	Comparison    *casequeue.HypothesisComparison
+	Entities      []casequeue.EntityRefRecord
+	CanEntityRead bool
+	ObjectLinks   []casequeue.ObjectLinkRecord
+	Artifacts     []casequeue.ArtifactRecord
+	Evidence      []casequeue.EvidenceRecord
+	Findings      []casequeue.FindingRecord
+	UIState       string
+	CanManage     bool
+	CanHyp        bool
+	CanArt        bool
+	CanEv         bool
+	CanFind       bool
+	CSRFTok       string
+	RetPath       string
 }
 
 func renderCaseWorkspaceHTML(caller InvestigateCallerScope, d caseWorkspaceRenderData) string {
@@ -337,12 +338,18 @@ func renderCaseWorkspaceHTML(caller InvestigateCallerScope, d caseWorkspaceRende
 		}
 		sb.WriteString(`</section>`)
 	case "entities":
-		sb.WriteString(`<section data-panel="entities"><h2>Entities &amp; Relationships</h2><ul>`)
-		for _, e := range d.Entities {
-			masked := maskSensitiveEntityValue(e.EntityType, e.Value)
-			sb.WriteString(`<li>` + html.EscapeString(e.EntityID) + ` (` + html.EscapeString(e.EntityType) + `): ` + html.EscapeString(masked) + `</li>`)
+		sb.WriteString(`<section data-panel="entities"><h2>Entities &amp; Relationships</h2>`)
+		if !d.CanEntityRead {
+			sb.WriteString(`<section data-ui-state="permission-denied" role="alert">Entity metadata restricted (requires perm.shared-capabilities.entity.read).</section>`)
+		} else {
+			sb.WriteString(`<ul>`)
+			for _, e := range d.Entities {
+				masked := maskSensitiveEntityValue(e.EntityType, e.Value)
+				sb.WriteString(`<li>` + html.EscapeString(e.EntityID) + ` (` + html.EscapeString(e.EntityType) + `): ` + html.EscapeString(masked) + `</li>`)
+			}
+			sb.WriteString(`</ul>`)
 		}
-		sb.WriteString(`</ul><p>Links: ` + strconv.Itoa(len(d.ObjectLinks)) + `</p></section>`)
+		sb.WriteString(`<p>Links: ` + strconv.Itoa(len(d.ObjectLinks)) + `</p></section>`)
 	case "artifacts":
 		sb.WriteString(`<section data-panel="artifacts"><h2>Artifacts</h2><ul>`)
 		for _, a := range d.Artifacts {
