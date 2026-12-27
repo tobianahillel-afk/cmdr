@@ -296,6 +296,8 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		sb.WriteString("const tmplSpoof = `a ${`b`} test(\"template-desync-spoof\", () => {})`;\n")
 		sb.WriteString("test(\"skipped-js-test\", { skip: true }, () => {});\n")
 		sb.WriteString("test(\"todo-js-test\", { todo: 'later' }, () => {});\n")
+		sb.WriteString("const skipOpts = { skip: true };\n")
+		sb.WriteString("test(\"unresolved-opts-js-spoof\", skipOpts, () => {});\n")
 		sb.WriteString("test(\"one-arg-js-spoof\");\n")
 		sb.WriteString("new test(\"ctor-js-spoof\", () => {});\n")
 		names := make([]string, 0, len(syms))
@@ -537,6 +539,7 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 			"template-desync-spoof",
 			"skipped-js-test",
 			"todo-js-test",
+			"unresolved-opts-js-spoof",
 			"one-arg-js-spoof",
 			"ctor-js-spoof",
 		} {
@@ -548,6 +551,17 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 			if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "node:test symbol") {
 				t.Fatalf("expected MJS spoof %q to fail closed, got: %v", badSym, err)
 			}
+		}
+
+		// Codex P2: Unbound local `test()` when only `{ describe }` is imported from "node:test" MUST fail closed,
+		// while aliased `import { test as myTest } from "node:test"` resolves only `myTest(...)`!
+		unboundSrc := []byte("import { describe } from \"node:test\";\nfunction test(name, cb) {}\ntest(\"not-a-node-test\", () => {});\n")
+		if syms := parseNodeTestSymbols(unboundSrc); len(syms) != 0 {
+			t.Fatalf("expected unbound local test() with describe-only import to yield 0 symbols, got %v", syms)
+		}
+		aliasedSrc := []byte("import { test as myTest } from \"node:test\";\nmyTest(\"aliased-active\", () => {});\nit(\"unimported-it\", () => {});\n")
+		if syms := parseNodeTestSymbols(aliasedSrc); !syms["aliased-active"] || syms["unimported-it"] {
+			t.Fatalf("expected only aliased-active to be recognized, got %v", syms)
 		}
 	})
 

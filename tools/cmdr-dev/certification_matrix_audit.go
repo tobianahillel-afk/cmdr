@@ -790,21 +790,107 @@ func tokenizeJS(src string) []jsToken {
 	return toks
 }
 
-func hasNodeTestImport(toks []jsToken) bool {
-	for i := 0; i < len(toks); i++ {
-		// import ... from "node:test"
-		if toks[i].kind == jsTokIdent && toks[i].val == "from" && i+1 < len(toks) && toks[i+1].kind == jsTokString && toks[i+1].val == "node:test" {
-			return true
+// extractNodeTestBindings parses ESM import and CommonJS require declarations from "node:test"
+// and returns the exact local identifier names bound to test/it (rejecting shadowed local function decls).
+func extractNodeTestBindings(toks []jsToken) map[string]bool {
+	bindings := make(map[string]bool)
+	n := len(toks)
+	for i := 0; i < n; i++ {
+		// ESM: import ... from "node:test"
+		if toks[i].kind == jsTokIdent && toks[i].val == "import" {
+			// Scan forward to `from "node:test"` within this statement
+			j := i + 1
+			fromIdx := -1
+			for j < n {
+				if toks[j].kind == jsTokPunct && toks[j].val == ";" {
+					break
+				}
+				if toks[j].kind == jsTokIdent && toks[j].val == "from" && j+1 < n && toks[j+1].kind == jsTokString {
+					if toks[j+1].val == "node:test" {
+						fromIdx = j
+					}
+					break
+				}
+				j++
+			}
+			if fromIdx < 0 {
+				continue
+			}
+			k := i + 1
+			// Optional default import: `import test from "node:test"` or `import test, { ... } from "node:test"`
+			if k < fromIdx && toks[k].kind == jsTokIdent {
+				bindings[toks[k].val] = true
+				k++
+				if k < fromIdx && toks[k].kind == jsTokPunct && toks[k].val == "," {
+					k++
+				}
+			}
+			// Optional named imports: `{ test, it as myIt }`
+			if k < fromIdx && toks[k].kind == jsTokPunct && toks[k].val == "{" {
+				k++
+				for k < fromIdx && !(toks[k].kind == jsTokPunct && toks[k].val == "}") {
+					if toks[k].kind == jsTokIdent {
+						exported := toks[k].val
+						local := exported
+						k++
+						if k+1 < fromIdx && toks[k].kind == jsTokIdent && toks[k].val == "as" && toks[k+1].kind == jsTokIdent {
+							local = toks[k+1].val
+							k += 2
+						}
+						if exported == "test" || exported == "it" || exported == "default" {
+							bindings[local] = true
+						}
+					} else {
+						k++
+					}
+				}
+			}
+			i = fromIdx + 1
+			continue
 		}
-		// require("node:test")
-		if toks[i].kind == jsTokIdent && toks[i].val == "require" && i+3 < len(toks) &&
+		// CommonJS: const/let/var test = require("node:test") or const { test, it: myIt } = require("node:test")
+		if toks[i].kind == jsTokIdent && toks[i].val == "require" && i+3 < n &&
 			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" &&
 			toks[i+2].kind == jsTokString && toks[i+2].val == "node:test" &&
 			toks[i+3].kind == jsTokPunct && toks[i+3].val == ")" {
-			return true
+			if i >= 2 && toks[i-1].kind == jsTokPunct && toks[i-1].val == "=" {
+				if toks[i-2].kind == jsTokIdent {
+					bindings[toks[i-2].val] = true
+				} else if toks[i-2].kind == jsTokPunct && toks[i-2].val == "}" {
+					openBrace := i - 3
+					for openBrace >= 0 && !(toks[openBrace].kind == jsTokPunct && toks[openBrace].val == "{") {
+						openBrace--
+					}
+					if openBrace >= 0 {
+						k := openBrace + 1
+						for k < i-2 {
+							if toks[k].kind == jsTokIdent {
+								exported := toks[k].val
+								local := exported
+								k++
+								if k+1 < i-2 && toks[k].kind == jsTokPunct && toks[k].val == ":" && toks[k+1].kind == jsTokIdent {
+									local = toks[k+1].val
+									k += 2
+								}
+								if exported == "test" || exported == "it" || exported == "default" {
+									bindings[local] = true
+								}
+							} else {
+								k++
+							}
+						}
+					}
+				}
+			}
 		}
 	}
-	return false
+	// Fail-closed against local `function <ident>(` shadowing any imported binding.
+	for i := 0; i+2 < n; i++ {
+		if toks[i].kind == jsTokIdent && toks[i].val == "function" && toks[i+1].kind == jsTokIdent && toks[i+2].kind == jsTokPunct && toks[i+2].val == "(" {
+			delete(bindings, toks[i+1].val)
+		}
+	}
+	return bindings
 }
 
 // jsOptionsObjHasSkipOrTodo inspects a `{ ... }` options object literal at toks[openIdx]
@@ -830,7 +916,6 @@ func jsOptionsObjHasSkipOrTodo(toks []jsToken, openIdx int) (int, bool, bool) {
 			}
 		}
 		if depth == 1 && (toks[i].kind == jsTokIdent || toks[i].kind == jsTokString) && (toks[i].val == "skip" || toks[i].val == "todo") {
-			// Check whether this token is a property key (preceded by `{` or `,`, followed by `:`, `,`, or `}` for shorthand)
 			prevOK := i > openIdx && toks[i-1].kind == jsTokPunct && (toks[i-1].val == "{" || toks[i-1].val == ",")
 			if !prevOK {
 				continue
@@ -842,7 +927,6 @@ func jsOptionsObjHasSkipOrTodo(toks []jsToken, openIdx int) (int, bool, bool) {
 				}
 				return i, true, true
 			}
-			// Shorthand `{ skip }` or `{ todo }` is truthy/dynamic -> reject fail-closed
 			if i+1 < len(toks) && toks[i+1].kind == jsTokPunct && (toks[i+1].val == "," || toks[i+1].val == "}") {
 				return i, true, true
 			}
@@ -851,16 +935,65 @@ func jsOptionsObjHasSkipOrTodo(toks []jsToken, openIdx int) (int, bool, bool) {
 	return len(toks), true, false
 }
 
-// parseNodeTestSymbols extracts active (non-skipped, non-todo) node:test test/it calls from
-// a JS/MJS test file that explicitly imports "node:test".
+// splitJSCallArgs splits the top-level argument token index ranges [start, end) of a call
+// whose opening `(` is at toks[openParenIdx]. Returns (args, ok).
+func splitJSCallArgs(toks []jsToken, openParenIdx int) ([][2]int, bool) {
+	if openParenIdx >= len(toks) || toks[openParenIdx].kind != jsTokPunct || toks[openParenIdx].val != "(" {
+		return nil, false
+	}
+	var args [][2]int
+	depthParen, depthBrace, depthBracket := 1, 0, 0
+	argStart := openParenIdx + 1
+	for i := openParenIdx + 1; i < len(toks); i++ {
+		if toks[i].kind == jsTokPunct {
+			switch toks[i].val {
+			case "(":
+				depthParen++
+			case ")":
+				depthParen--
+				if depthParen == 0 && depthBrace == 0 && depthBracket == 0 {
+					if i > argStart {
+						args = append(args, [2]int{argStart, i})
+					}
+					return args, true
+				}
+			case "{":
+				depthBrace++
+			case "}":
+				if depthBrace > 0 {
+					depthBrace--
+				}
+			case "[":
+				depthBracket++
+			case "]":
+				if depthBracket > 0 {
+					depthBracket--
+				}
+			case ",":
+				if depthParen == 1 && depthBrace == 0 && depthBracket == 0 {
+					if i == argStart {
+						return nil, false
+					}
+					args = append(args, [2]int{argStart, i})
+					argStart = i + 1
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// parseNodeTestSymbols extracts active (non-skipped, non-todo) node:test calls bound strictly
+// to identifiers imported from "node:test", rejecting unresolved non-literal options variables.
 func parseNodeTestSymbols(src []byte) map[string]bool {
 	toks := tokenizeJS(string(src))
 	out := make(map[string]bool)
-	if !hasNodeTestImport(toks) {
+	bindings := extractNodeTestBindings(toks)
+	if len(bindings) == 0 {
 		return out
 	}
 	for i := 0; i < len(toks); i++ {
-		if toks[i].kind != jsTokIdent || (toks[i].val != "test" && toks[i].val != "it") {
+		if toks[i].kind != jsTokIdent || !bindings[toks[i].val] {
 			continue
 		}
 		if i > 0 {
@@ -868,41 +1001,44 @@ func parseNodeTestSymbols(src []byte) map[string]bool {
 			if prev.kind == jsTokPunct && prev.val == "." {
 				continue
 			}
-			if prev.kind == jsTokIdent && prev.val == "new" {
+			if prev.kind == jsTokIdent && (prev.val == "new" || prev.val == "function") {
 				continue
 			}
 		}
-		if i+4 >= len(toks) {
+		if i+1 >= len(toks) || toks[i+1].kind != jsTokPunct || toks[i+1].val != "(" {
 			continue
 		}
-		if toks[i+1].kind != jsTokPunct || toks[i+1].val != "(" {
+		args, ok := splitJSCallArgs(toks, i+1)
+		if !ok || (len(args) != 2 && len(args) != 3) {
 			continue
 		}
-		if toks[i+2].kind != jsTokString || strings.TrimSpace(toks[i+2].val) == "" {
+		// Arg 0 must be a single non-empty string literal test name
+		if args[0][1]-args[0][0] != 1 || toks[args[0][0]].kind != jsTokString || strings.TrimSpace(toks[args[0][0]].val) == "" {
 			continue
 		}
-		// Must have comma + 2nd argument (reject 1-arg `test("name")`)
-		if toks[i+3].kind != jsTokPunct || toks[i+3].val != "," {
-			continue
-		}
-		arg2 := i + 4
-		if toks[arg2].kind == jsTokPunct && toks[arg2].val == ")" {
-			continue
-		}
-		if toks[arg2].kind == jsTokPunct && toks[arg2].val == "{" {
-			closeIdx, skipped, ok := jsOptionsObjHasSkipOrTodo(toks, arg2)
-			if !ok || skipped {
+		name := toks[args[0][0]].val
+		if len(args) == 2 {
+			// 2-arg form: test("name", callback) — reject an object literal as 2nd arg (no callback!)
+			if toks[args[1][0]].kind == jsTokPunct && toks[args[1][0]].val == "{" {
 				continue
 			}
-			// Options object must be followed by `, <callback>`
-			if closeIdx+2 >= len(toks) || toks[closeIdx+1].kind != jsTokPunct || toks[closeIdx+1].val != "," {
-				continue
-			}
-			if toks[closeIdx+2].kind == jsTokPunct && toks[closeIdx+2].val == ")" {
-				continue
-			}
+			out[name] = true
+			continue
 		}
-		out[toks[i+2].val] = true
+		// 3-arg form: test("name", { ... }, callback) — 2nd arg MUST be an exact inline object literal
+		// with no truthy/dynamic skip/todo options (unresolved options variables fail closed!).
+		if toks[args[1][0]].kind != jsTokPunct || toks[args[1][0]].val != "{" {
+			continue
+		}
+		closeIdx, skipped, optsOK := jsOptionsObjHasSkipOrTodo(toks, args[1][0])
+		if !optsOK || skipped || closeIdx != args[1][1]-1 {
+			continue
+		}
+		// 3rd arg callback must be non-empty
+		if args[2][1] <= args[2][0] {
+			continue
+		}
+		out[name] = true
 	}
 	return out
 }

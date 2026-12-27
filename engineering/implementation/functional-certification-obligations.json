@@ -1096,7 +1096,7 @@
         "product-runtime/studio-catalog/context_bridge_test.go::TestStudioReturnRouteAuthorizerAndContextEnvelopeBridge",
         "product-runtime/studio-catalog/lot7_context_remediation_test.go::TestLot7CTX01Through04StudioContextServerAuthRouteRegistryAndExplicitEmptyEnvs"
       ],
-      "expected_behavior": "CMDR Studio CAP-STD-001 accepts only tenant- and environment-scoped opaque Settings secret references masked as ***, while raw secret values, plaintext bypasses, and sensitive parameter leaks fail closed across validation, diffs, and responses (asserted in TestStudioReturnRouteAuthorizerAndContextEnvelopeBridge).",
+      "expected_behavior": "CMDR Studio CAP-STD-001 context bridge preserves asset, version, tenant, environment, and safe return-origin across owning-surface navigation with server-computed route authorization, while rejecting unauthorized destinations, unmounted routes, and cross-tenant or unsafe return paths fail-closed (asserted in TestStudioReturnRouteAuthorizerAndContextEnvelopeBridge).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
       "positive_negative_verified": true
     },
@@ -1927,7 +1927,7 @@
         "product-runtime/studio-catalog/studio_e2e_journey_test.go::TestStudioEndToEndAIFreeJourney",
         "product-runtime/studio-catalog/studio_chain_coverage_test.go::TestPR255ChangedSecurityCriticalBranchCoverage"
       ],
-      "expected_behavior": "CMDR Studio CAP-STD-007 accepts only tenant- and environment-scoped opaque Settings secret references masked as ***, while raw secret values, plaintext bypasses, and sensitive parameter leaks fail closed across validation, diffs, and responses (asserted in TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases).",
+      "expected_behavior": "CMDR Studio CAP-STD-007 eligibility assessment distinguishes metadata read, invoke, sensitive invoke, risk/action class, and dependency compatibility under server-verified permissions, while denying cross-tenant probes and unapproved sensitive invocations fail-closed (asserted in TestCAP_STD_007_008_009_SecurityNegativeAndEdgeCases).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
       "positive_negative_verified": true
     },
@@ -2098,7 +2098,7 @@
         "product-runtime/studio-catalog/studio_e2e_journey_test.go::TestL2Round1PR255SecurityRegressions",
         "product-runtime/studio-catalog/lot4_studio_functional_remediation_test.go::TestLot4_L2Round1_AdversarialSecurityAndIntegrityRegressions"
       ],
-      "expected_behavior": "CMDR Studio CAP-STD-008 accepts only tenant- and environment-scoped opaque Settings secret references masked as ***, while raw secret values, plaintext bypasses, and sensitive parameter leaks fail closed across validation, diffs, and responses (asserted in TestL2Round1PR255SecurityRegressions).",
+      "expected_behavior": "CMDR Studio CAP-STD-008 PrepareToolCall pins Tool identity, immutable version, initiator, caller product/object, tenant/environment, bindings, opaque secret references, runtime source, correlation, and return-origin, while rejecting unpinned versions, mismatched runtimes, and spoofed caller scopes fail-closed (asserted in TestL2Round1PR255SecurityRegressions).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
       "positive_negative_verified": true
     },
@@ -2117,7 +2117,7 @@
         "product-runtime/studio-catalog/lot4_studio_functional_remediation_test.go::TestLot4_STD05_BindingsVerifyCanonicalAssetAndFeedEligibility",
         "product-runtime/studio-catalog/lot4_studio_functional_remediation_test.go::TestLot4_STD06_SecretReverificationBetweenPrepareAndSubmit"
       ],
-      "expected_behavior": "CMDR Studio CAP-STD-008 accepts only tenant- and environment-scoped opaque Settings secret references masked as ***, while raw secret values, plaintext bypasses, and sensitive parameter leaks fail closed across validation, diffs, and responses (asserted in TestLot4_STD05_BindingsVerifyCanonicalAssetAndFeedEligibility).",
+      "expected_behavior": "CMDR Studio CAP-STD-008 composes CAP-STD-004 input validation, CAP-STD-007 eligibility, and live Platform Settings secret-reference re-verification before call readiness, while missing inputs, revoked secrets, or ineligible runtime states block progression fail-closed (asserted in TestLot4_STD05_BindingsVerifyCanonicalAssetAndFeedEligibility).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
       "positive_negative_verified": true
     },
@@ -2436,7 +2436,7 @@
         "product-runtime/studio-catalog/dependency_boundary_test.go::TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh",
         "product-runtime/studio-catalog/lot4_studio_functional_remediation_test.go::TestLot4_Section75_StudioSettingsDurableEndToEndJourney"
       ],
-      "expected_behavior": "CMDR Studio CAP-STD-015 accepts only tenant- and environment-scoped opaque Settings secret references masked as ***, while raw secret values, plaintext bypasses, and sensitive parameter leaks fail closed across validation, diffs, and responses (asserted in TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh).",
+      "expected_behavior": "CMDR Studio CAP-STD-015 binds provider, runtime, integration, and opaque secret references against Platform Settings canonical projections without transferring ownership, while unknown references, cross-tenant bindings, and incompatible asset kinds fail closed (asserted in TestCAP_STD_015_DependencyBoundaryDiscoveryValidationBindingAndRefresh).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
       "positive_negative_verified": true
     },
