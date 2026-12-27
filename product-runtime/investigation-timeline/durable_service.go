@@ -669,7 +669,19 @@ func (s *TimelineMutationService) disputeEntry(ctx context.Context, principal Pr
 		s.store.entries[k] = orig
 		return StoredTimelineEntry{}, err
 	}
-	return cloneStoredEntry(updated), nil
+	res := cloneStoredEntry(updated)
+	// F01: Scrub SupersededByID from the returned projection if the successor's backing source is unauthorized/revoked.
+	if res.SupersededByID != "" {
+		if succ, ok := s.store.entries[timelineStoreKey{principal.TenantRef, res.SupersededByID}]; ok {
+			if succ.EnvironmentRef != principal.EnvironmentRef ||
+				s.authorizeLinkedSource(ctx, principal, succ.CaseID, succ.Entry.SourceRef) != nil {
+				res.SupersededByID = ""
+			}
+		} else {
+			res.SupersededByID = ""
+		}
+	}
+	return res, nil
 }
 
 type timelineCompletenessDiagnostics struct {

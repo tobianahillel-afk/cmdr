@@ -17,6 +17,7 @@ type ArtifactService struct {
 	store           *InvestigateCaseStore
 	policy          Class2PolicyPort
 	handoffVerifier CaseHandoffVerifierPort
+	objAuth         ObjectAuthorizerPort
 	now             func() time.Time
 }
 
@@ -31,6 +32,14 @@ func NewArtifactService(store *InvestigateCaseStore, policy Class2PolicyPort) (*
 func (s *ArtifactService) WithHandoffVerifier(v CaseHandoffVerifierPort) *ArtifactService {
 	if s != nil {
 		s.handoffVerifier = v
+	}
+	return s
+}
+
+// WithObjectAuthorizer attaches the live object-level revocation/authorization port (F01/F02).
+func (s *ArtifactService) WithObjectAuthorizer(auth ObjectAuthorizerPort) *ArtifactService {
+	if s != nil {
+		s.objAuth = auth
 	}
 	return s
 }
@@ -154,6 +163,9 @@ func (s *ArtifactService) CreateDerivative(ctx context.Context, caller CallerCon
 	if !ok || parent.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
 	}
+	if !s.store.isArtifactLineageAuthorizedLocked(ctx, s.objAuth, caller, parent.CaseID, parent) {
+		return ArtifactRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, parent.CaseID); err != nil {
 		return ArtifactRecord{}, err
 	}
@@ -213,6 +225,9 @@ func (s *ArtifactService) MarkCandidateEvidence(ctx context.Context, caller Call
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactRecord{}, ErrNotFound
 	}
+	if !s.store.isArtifactLineageAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
+		return ArtifactRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return ArtifactRecord{}, err
 	}
@@ -257,6 +272,9 @@ func (s *ArtifactService) RetireArtifact(ctx context.Context, caller CallerConte
 	defer unlock()
 	orig, ok := s.store.artifacts[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return ArtifactRecord{}, ErrNotFound
+	}
+	if !s.store.isArtifactLineageAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
 		return ArtifactRecord{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -340,6 +358,10 @@ func (s *ArtifactService) createArtifactWithHandoff(ctx context.Context, caller 
 			return ArtifactRecord{}, ErrConflict
 		}
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", rec.CaseID) ||
+		!isArtifactSourceAuthorized(ctx, s.objAuth, caller, rec) {
+		return ArtifactRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, rec.CaseID); err != nil {
 		return ArtifactRecord{}, err
 	}
@@ -418,6 +440,7 @@ type EvidenceService struct {
 	policy          Class2PolicyPort
 	sourceResolver  EvidenceSourceResolverPort
 	handoffVerifier CaseHandoffVerifierPort
+	objAuth         ObjectAuthorizerPort
 	now             func() time.Time
 }
 
@@ -440,6 +463,14 @@ func (s *EvidenceService) WithSourceResolver(resolver EvidenceSourceResolverPort
 func (s *EvidenceService) WithHandoffVerifier(v CaseHandoffVerifierPort) *EvidenceService {
 	if s != nil {
 		s.handoffVerifier = v
+	}
+	return s
+}
+
+// WithObjectAuthorizer attaches the live object-level revocation/authorization port (F01/F02).
+func (s *EvidenceService) WithObjectAuthorizer(auth ObjectAuthorizerPort) *EvidenceService {
+	if s != nil {
+		s.objAuth = auth
 	}
 	return s
 }
@@ -502,6 +533,9 @@ func (s *EvidenceService) createEvidenceWithHandoff(ctx context.Context, caller 
 			return EvidenceRecord{}, ErrConflict
 		}
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", req.CaseID) {
+		return EvidenceRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return EvidenceRecord{}, err
 	}
@@ -511,6 +545,9 @@ func (s *EvidenceService) createEvidenceWithHandoff(ctx context.Context, caller 
 		if !ok || art.EnvironmentRef != caller.EnvironmentRef || art.CaseID != req.CaseID {
 			return EvidenceRecord{}, ErrNotFound
 		}
+		if !s.store.isArtifactLineageAuthorizedLocked(ctx, s.objAuth, caller, req.CaseID, art) {
+			return EvidenceRecord{}, ErrNotFound
+		}
 		if strings.TrimSpace(art.Origin) == "" || strings.TrimSpace(art.AcquisitionMethod) == "" ||
 			art.State == ArtifactMetadataPending || art.State == ArtifactRetired || art.State == ArtifactUnavailable || art.State == ArtifactSuperseded {
 			return EvidenceRecord{}, ErrForbiddenInvariant
@@ -518,6 +555,8 @@ func (s *EvidenceService) createEvidenceWithHandoff(ctx context.Context, caller 
 		if contentDigest == "" {
 			contentDigest = art.DigestRef
 		}
+	} else if !s.store.isEvidenceSourceAuthorizedLocked(ctx, s.objAuth, caller, req.CaseID, req.SourceKind, req.SourceID, strings.TrimSpace(req.Origin)) {
+		return EvidenceRecord{}, ErrNotFound
 	}
 	rec := EvidenceRecord{
 		EvidenceID:        id,
@@ -683,6 +722,9 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return QualifyEvidenceResult{}, ErrNotFound
 	}
+	if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
+		return QualifyEvidenceResult{}, ErrNotFound
+	}
 	if orig.Revision != snap.Revision {
 		return QualifyEvidenceResult{}, ErrConflict
 	}
@@ -796,6 +838,9 @@ func (s *EvidenceService) ContestEvidence(ctx context.Context, caller CallerCont
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EvidenceRecord{}, 0, ErrNotFound
 	}
+	if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
+		return EvidenceRecord{}, 0, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return EvidenceRecord{}, 0, err
 	}
@@ -852,6 +897,9 @@ func (s *EvidenceService) WithdrawEvidence(ctx context.Context, caller CallerCon
 	defer unlock()
 	orig, ok := s.store.evidence[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return EvidenceRecord{}, 0, ErrNotFound
+	}
+	if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
 		return EvidenceRecord{}, 0, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -973,6 +1021,7 @@ type FindingService struct {
 	store          *InvestigateCaseStore
 	policy         Class2PolicyPort
 	sourceResolver EvidenceSourceResolverPort
+	objAuth        ObjectAuthorizerPort
 	now            func() time.Time
 }
 
@@ -987,6 +1036,14 @@ func NewFindingService(store *InvestigateCaseStore, policy Class2PolicyPort) (*F
 func (s *FindingService) WithSourceResolver(resolver EvidenceSourceResolverPort) *FindingService {
 	if s != nil {
 		s.sourceResolver = resolver
+	}
+	return s
+}
+
+// WithObjectAuthorizer attaches the live object-level revocation/authorization port (F01/F02).
+func (s *FindingService) WithObjectAuthorizer(auth ObjectAuthorizerPort) *FindingService {
+	if s != nil {
+		s.objAuth = auth
 	}
 	return s
 }
@@ -1048,10 +1105,13 @@ func (s *FindingService) AuthorFinding(ctx context.Context, caller CallerContext
 		return FindingRecord{}, err
 	}
 	defer unlock()
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", req.CaseID) {
+		return FindingRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return FindingRecord{}, err
 	}
-	if err := s.validateFindingReferencesLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID, supportIDs, contraIDs, hypIDs); err != nil {
+	if err := s.validateFindingReferencesLocked(ctx, caller, req.CaseID, supportIDs, contraIDs, hypIDs); err != nil {
 		return FindingRecord{}, err
 	}
 	now := s.now()
@@ -1114,6 +1174,10 @@ func (s *FindingService) SubmitForReview(ctx context.Context, caller CallerConte
 	defer unlock()
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return FindingRecord{}, ErrNotFound
+	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", orig.FindingID) {
 		return FindingRecord{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -1196,6 +1260,10 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", orig.FindingID) {
+		return FindingRecord{}, ErrNotFound
+	}
 	if orig.Revision != snap.Revision {
 		return FindingRecord{}, ErrConflict
 	}
@@ -1216,6 +1284,9 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 		ev, exists := s.store.evidence[scopedKey{caller.TenantRef, evID}]
 		if !exists || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID {
 			return FindingRecord{}, ErrForbiddenInvariant
+		}
+		if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, ev) {
+			return FindingRecord{}, ErrUnauthorized
 		}
 		if ev.State == EvidenceWithdrawn || ev.State == EvidenceContested || ev.State == EvidenceUnavailable || ev.State == EvidenceSuperseded {
 			return FindingRecord{}, fmt.Errorf("%w: supporting evidence %s is %s", ErrForbiddenInvariant, evID, ev.State)
@@ -1277,6 +1348,10 @@ func (s *FindingService) DisputeFinding(ctx context.Context, caller CallerContex
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", orig.FindingID) {
+		return FindingRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return FindingRecord{}, err
 	}
@@ -1320,13 +1395,17 @@ func (s *FindingService) SupersedeFinding(ctx context.Context, caller CallerCont
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", orig.FindingID) {
+		return FindingRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return FindingRecord{}, err
 	}
 	if orig.State == FindingSuperseded || orig.SupersededByID != "" || orig.State == FindingWithdrawn {
 		return FindingRecord{}, ErrConflict
 	}
-	if err := s.validateFindingReferencesLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID, dedupSupport, nil, nil); err != nil {
+	if err := s.validateFindingReferencesLocked(ctx, caller, orig.CaseID, dedupSupport, nil, nil); err != nil {
 		return FindingRecord{}, err
 	}
 	now := s.now()
@@ -1446,6 +1525,10 @@ func (s *FindingService) PrepareActionRequestInput(ctx context.Context, caller C
 	if !ok || f.EnvironmentRef != caller.EnvironmentRef {
 		return ActionRequestInputDraft{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", f.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", f.FindingID) {
+		return ActionRequestInputDraft{}, ErrNotFound
+	}
 	if f.Revision != snap.Revision {
 		return ActionRequestInputDraft{}, ErrConflict
 	}
@@ -1461,6 +1544,9 @@ func (s *FindingService) PrepareActionRequestInput(ctx context.Context, caller C
 		ev, exists := s.store.evidence[scopedKey{caller.TenantRef, evID}]
 		if !exists || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != f.CaseID {
 			return ActionRequestInputDraft{}, ErrForbiddenInvariant
+		}
+		if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, f.CaseID, ev) {
+			return ActionRequestInputDraft{}, ErrUnauthorized
 		}
 		if ev.State == EvidenceWithdrawn || ev.State == EvidenceContested || ev.State == EvidenceUnavailable || ev.State == EvidenceSuperseded {
 			return ActionRequestInputDraft{}, fmt.Errorf("%w: supporting evidence %s is %s", ErrForbiddenInvariant, evID, ev.State)
@@ -1497,16 +1583,22 @@ func (s *FindingService) PrepareActionRequestInput(ctx context.Context, caller C
 	}, nil
 }
 
-func (s *FindingService) validateFindingReferencesLocked(tenantRef, envRef, caseID string, supportIDs, contraIDs, hypIDs []string) error {
+func (s *FindingService) validateFindingReferencesLocked(ctx context.Context, caller CallerContext, caseID string, supportIDs, contraIDs, hypIDs []string) error {
 	for _, evID := range append(append([]string(nil), supportIDs...), contraIDs...) {
-		ev, ok := s.store.evidence[scopedKey{tenantRef, evID}]
-		if !ok || ev.EnvironmentRef != envRef || ev.CaseID != caseID {
+		ev, ok := s.store.evidence[scopedKey{caller.TenantRef, evID}]
+		if !ok || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != caseID {
+			return ErrNotFound
+		}
+		if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, caseID, ev) {
 			return ErrNotFound
 		}
 	}
 	for _, hID := range hypIDs {
-		h, ok := s.store.hypotheses[scopedKey{tenantRef, hID}]
-		if !ok || h.EnvironmentRef != envRef || h.CaseID != caseID {
+		h, ok := s.store.hypotheses[scopedKey{caller.TenantRef, hID}]
+		if !ok || h.EnvironmentRef != caller.EnvironmentRef || h.CaseID != caseID {
+			return ErrNotFound
+		}
+		if !isObjectAuthorized(ctx, s.objAuth, caller, "hypothesis", hID) {
 			return ErrNotFound
 		}
 	}

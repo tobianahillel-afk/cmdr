@@ -565,6 +565,33 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 		t.Fatalf("Codex P1 E2E: recovered telemetry source must qualify: %v", err)
 	}
 
+	// 3d. Unified canonical Origin event:<source>@<eventRef> from server-issued AcceptArtifactProposal resolves via StoreSourceAuthority (P1-10 / INV-C03)!
+	// Forged/unregistered client struct MUST fail closed!
+	if _, forgedErr := ws.Artifacts.AcceptArtifactProposal(ctx, aliceCase, &inspection.ArtifactProposalDraft{
+		DraftID: "ap-forged", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: caseB.CaseID,
+		EventRef: "ev-dns-1", SourceRef: "src-dns", Rationale: "forged capture", Open014ReferenceOnly: true,
+	}, "dns-cap", "edr-pull"); !errors.Is(forgedErr, casequeue.ErrUnauthorized) {
+		t.Fatalf("INV-C03: forged unregistered ArtifactProposalDraft must fail closed, got %v", forgedErr)
+	}
+	artPropRes := inspection.PrepareArtifactProposal(ctx, &inspection.Projection{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", EventRef: "ev-dns-1", CorrelationID: "corr-ap-e2e", State: inspection.StateAvailable,
+		Source: inspection.SourceMetadata{SourceRef: "src-dns", DataSourceRef: "ds-dns"},
+	}, inspection.ProposalContext{
+		ActorRef: "alice", CaseRef: caseB.CaseID, Permissions: allPerms,
+		JobID: execResp.Job.ID, RunID: execResp.Job.RunID,
+		Rationale: "dns capture", CorrelationID: "corr-ap-e2e", HandoffStore: ws.InspectionHandoffStore,
+	}, inspectionPolicyAdapter{base: ws.Policy})
+	if !artPropRes.Allowed || artPropRes.Draft == nil {
+		t.Fatalf("PrepareArtifactProposal failed: %+v", artPropRes)
+	}
+	artFromProp, err := ws.Artifacts.AcceptArtifactProposal(ctx, aliceCase, artPropRes.Draft, "dns-cap", "edr-pull")
+	if err != nil {
+		t.Fatalf("AcceptArtifactProposal: %v", err)
+	}
+	if ident, err := ws.SourceAuthority.ResolveSourceIdentity(ctx, "tenant-a", "prod", caseB.CaseID, artFromProp.Origin); err != nil || ident.ObjectID != "src-dns@ev-dns-1" {
+		t.Fatalf("P1-10: unified event Origin %q must resolve via StoreSourceAuthority: %+v err=%v", artFromProp.Origin, ident, err)
+	}
+
 	// =========================================================================
 	// ADVERSARIAL: Live Revocation Between Actions + OPEN-013 Policy Denial +
 	//              Incompatible Environment + Durable Disk Restart Reload
@@ -637,51 +664,39 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 	}, casequeue.PermArtifactRead); dec != "deny" {
 		t.Fatal("P1-1: wrong permission for finding kind must deny")
 	}
-	// 3d. Unified canonical Origin event:<source>@<eventRef> from server-issued AcceptArtifactProposal resolves via StoreSourceAuthority (P1-10 / INV-C03)!
-	// Forged/unregistered client struct MUST fail closed!
-	if _, forgedErr := ws.Artifacts.AcceptArtifactProposal(ctx, aliceCase, &inspection.ArtifactProposalDraft{
-		DraftID: "ap-forged", TenantRef: "tenant-a", EnvironmentRef: "prod", CaseRef: caseB.CaseID,
-		EventRef: "ev-dns-1", SourceRef: "src-dns", Rationale: "forged capture", Open014ReferenceOnly: true,
-	}, "dns-cap", "edr-pull"); !errors.Is(forgedErr, casequeue.ErrUnauthorized) {
-		t.Fatalf("INV-C03: forged unregistered ArtifactProposalDraft must fail closed, got %v", forgedErr)
-	}
-	artPropRes := inspection.PrepareArtifactProposal(ctx, &inspection.Projection{
-		TenantRef: "tenant-a", EnvironmentRef: "prod", EventRef: "ev-dns-1", CorrelationID: "corr-ap-e2e", State: inspection.StateAvailable,
+	// 3d (post-revocation F01/F02 check): AcceptArtifactProposal referencing revoked ev-dns-1 or revoked caseB MUST fail closed!
+	artPropRevRes := inspection.PrepareArtifactProposal(ctx, &inspection.Projection{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", EventRef: "ev-dns-1", CorrelationID: "corr-ap-rev", State: inspection.StateAvailable,
 		Source: inspection.SourceMetadata{SourceRef: "src-dns", DataSourceRef: "ds-dns"},
 	}, inspection.ProposalContext{
 		ActorRef: "alice", CaseRef: caseB.CaseID, Permissions: allPerms,
 		JobID: execResp.Job.ID, RunID: execResp.Job.RunID,
-		Rationale: "dns capture", CorrelationID: "corr-ap-e2e", HandoffStore: ws.InspectionHandoffStore,
+		Rationale: "revoked dns capture", CorrelationID: "corr-ap-rev", HandoffStore: ws.InspectionHandoffStore,
 	}, inspectionPolicyAdapter{base: ws.Policy})
-	if !artPropRes.Allowed || artPropRes.Draft == nil {
-		t.Fatalf("PrepareArtifactProposal failed: %+v", artPropRes)
+	if artPropRevRes.Allowed && artPropRevRes.Draft != nil {
+		if _, revErr := ws.Artifacts.AcceptArtifactProposal(ctx, aliceCase, artPropRevRes.Draft, "dns-cap", "edr-pull"); revErr == nil {
+			t.Fatal("F01/F02: AcceptArtifactProposal on revoked caseB/ev-dns-1 must fail closed")
+		}
 	}
-	artFromProp, err := ws.Artifacts.AcceptArtifactProposal(ctx, aliceCase, artPropRes.Draft, "dns-cap", "edr-pull")
-	if err != nil {
-		t.Fatalf("AcceptArtifactProposal: %v", err)
-	}
-	if ident, err := ws.SourceAuthority.ResolveSourceIdentity(ctx, "tenant-a", "prod", caseB.CaseID, artFromProp.Origin); err != nil || ident.ObjectID != "src-dns@ev-dns-1" {
-		t.Fatalf("P1-10: unified event Origin %q must resolve via StoreSourceAuthority: %+v err=%v", artFromProp.Origin, ident, err)
-	}
-	// 3e. Codex P1 E2E: non-artifact Evidence source validation in WorkspaceEvidenceSourceResolver!
+	// 3e. Codex P1 E2E: non-artifact Evidence source validation in WorkspaceEvidenceSourceResolver (on non-revoked caseC)!
 	if _, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
-		CaseID: caseB.CaseID, SourceKind: "telemetry-event", SourceID: "ev-nonexistent",
+		CaseID: caseC.CaseID, SourceKind: "telemetry-event", SourceID: "ev-nonexistent",
 		Origin: "event:src-dns@ev-nonexistent", AcquisitionMethod: "pull", QualificationNote: "forged",
 	}); !errors.Is(err, casequeue.ErrUnauthorized) {
 		t.Fatalf("Codex P1 E2E: fabricated telemetry-event must fail closed, got %v", err)
 	}
 	if _, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
-		CaseID: caseB.CaseID, SourceKind: "document", SourceID: "doc-unregistered",
+		CaseID: caseC.CaseID, SourceKind: "document", SourceID: "doc-unregistered",
 		Origin: "doc:doc-unregistered", AcquisitionMethod: "ref", QualificationNote: "unregistered",
 	}); !errors.Is(err, casequeue.ErrUnauthorized) {
 		t.Fatalf("Codex P1 E2E: unregistered document source must fail closed, got %v", err)
 	}
 	// Register an unavailable document -> draft candidate allowed, qualification BLOCKED!
 	ws.EvidenceSources.RegisterExternalSource(RegisteredExternalSource{
-		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: caseB.CaseID, Kind: "document", ID: "doc-1", Available: false,
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: caseC.CaseID, Kind: "document", ID: "doc-1", Available: false,
 	})
 	evDocC, err := ws.Evidence.CreateEvidence(ctx, aliceCase, casequeue.CreateEvidenceRequest{
-		CaseID: caseB.CaseID, SourceKind: "document", SourceID: "doc-1",
+		CaseID: caseC.CaseID, SourceKind: "document", SourceID: "doc-1",
 		Origin: "doc:doc-1", AcquisitionMethod: "ref", QualificationNote: "external memo",
 	})
 	if err != nil || evDocC.State != casequeue.EvidenceDraft {
@@ -696,7 +711,7 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 	}
 	// Mark document available -> qualify -> author Finding -> revoke before Confirm -> Confirm BLOCKED!
 	ws.EvidenceSources.RegisterExternalSource(RegisteredExternalSource{
-		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: caseB.CaseID, Kind: "document", ID: "doc-1", Available: true,
+		TenantRef: "tenant-a", EnvironmentRef: "prod", CaseID: caseC.CaseID, Kind: "document", ID: "doc-1", Available: true,
 	})
 	if _, err := ws.Evidence.ReviewAndQualify(ctx, bobCase, casequeue.QualifyEvidenceRequest{
 		EvidenceID: evDocC.EvidenceID, TargetQualification: casequeue.QualQualified,
@@ -705,7 +720,7 @@ func TestAuthorizedInvestigateJourneysAtoEAndAdversarial(t *testing.T) {
 		t.Fatalf("Codex P1 E2E: available document should qualify: %v", err)
 	}
 	fDocC, err := ws.Findings.AuthorFinding(ctx, aliceCase, casequeue.AuthorFindingRequest{
-		CaseID: caseB.CaseID, Title: "Doc Finding", Summary: "Backed by doc-1", SupportingEvidenceIDs: []string{evDocC.EvidenceID},
+		CaseID: caseC.CaseID, Title: "Doc Finding", Summary: "Backed by doc-1", SupportingEvidenceIDs: []string{evDocC.EvidenceID},
 	})
 	if err != nil {
 		t.Fatalf("AuthorFinding doc-1: %v", err)

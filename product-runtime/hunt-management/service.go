@@ -1924,12 +1924,28 @@ func (s *HuntService) ReuseFromArchive(ctx context.Context, caller CallerContext
 		return nil, ErrorInvalidReference
 	}
 	now := s.now().UTC()
-	// Copy only reusable Query references (not stale historical SearchJob runs).
+	// Copy only live-authorized reusable Query references (not stale historical SearchJob runs or revoked queries) (F01).
 	reusableRefs := make([]Reference, 0)
 	for _, r := range arch.References {
-		if r.Kind == ReferenceQuery {
-			reusableRefs = append(reusableRefs, r)
+		if r.Kind != ReferenceQuery {
+			continue
 		}
+		if s.resolver != nil {
+			resolved, rErr := s.resolver.ResolveReference(ctx, ReferenceResolutionRequest{
+				Kind:           r.Kind,
+				ID:             r.ID,
+				Version:        r.Version,
+				TenantRef:      tenantRef,
+				EnvironmentRef: envRef,
+				CorrelationID:  corr,
+				Caller:         &caller,
+			})
+			if rErr != nil || !resolved.Exists || !resolved.Allowed || resolved.TenantRef != tenantRef ||
+				(resolved.EnvironmentRef != "" && resolved.EnvironmentRef != envRef) {
+				continue
+			}
+		}
+		reusableRefs = append(reusableRefs, r)
 	}
 	rec := &HuntRecord{
 		HuntID:               newHuntID,

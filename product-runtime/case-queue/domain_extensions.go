@@ -116,13 +116,37 @@ func (s *HypothesisService) CompareHypotheses(ctx context.Context, caller Caller
 	if !hasPermission(caller.Permissions, PermCaseRead) || !hasPermission(caller.Permissions, PermEvidenceRead) {
 		return HypothesisComparison{}, ErrUnauthorized
 	}
+	// Pre-verify non-artifact linked Evidence sources outside the store lock to avoid lock re-entry (F01).
+	nonArtifactAllowed := make(map[string]bool)
+	nonArtifactRevs := make(map[string]uint64)
+	if !isNilInterface(s.sourceResolver) {
+		for _, hid := range orderedIDs {
+			hSnap, exists := s.store.GetHypothesis(caller.TenantRef, hid)
+			if !exists || hSnap.EnvironmentRef != caller.EnvironmentRef || hSnap.CaseID != caseID {
+				continue
+			}
+			for _, lnk := range hSnap.EvidenceLinks {
+				if _, seen := nonArtifactRevs[lnk.EvidenceID]; seen {
+					continue
+				}
+				evSnap, eOK := s.store.GetEvidence(caller.TenantRef, lnk.EvidenceID)
+				if !eOK || evSnap.EnvironmentRef != caller.EnvironmentRef || evSnap.CaseID != caseID || evSnap.SourceKind == "artifact" {
+					continue
+				}
+				nonArtifactRevs[lnk.EvidenceID] = evSnap.Revision
+				if _, vErr := verifyNonArtifactSource(ctx, s.sourceResolver, caller, caseID, evSnap.SourceKind, evSnap.SourceID, evSnap.Origin); vErr == nil {
+					nonArtifactAllowed[lnk.EvidenceID] = true
+				}
+			}
+		}
+	}
 	unlock, err := s.store.lockAndReload(ctx)
 	if err != nil {
 		return HypothesisComparison{}, err
 	}
 	defer unlock()
 	c, ok := s.store.cases[scopedKey{caller.TenantRef, caseID}]
-	if !ok || c.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || c.EnvironmentRef != caller.EnvironmentRef || !isObjectAuthorized(ctx, s.objAuth, caller, "case", caseID) {
 		return HypothesisComparison{}, ErrNotFound
 	}
 	now := s.now()
@@ -134,8 +158,17 @@ func (s *HypothesisService) CompareHypotheses(ctx context.Context, caller Caller
 
 	for _, hid := range orderedIDs {
 		h, exists := s.store.hypotheses[scopedKey{caller.TenantRef, hid}]
-		if !exists || h.EnvironmentRef != caller.EnvironmentRef || h.CaseID != caseID {
+		if !exists || h.EnvironmentRef != caller.EnvironmentRef || h.CaseID != caseID ||
+			!isObjectAuthorized(ctx, s.objAuth, caller, "hypothesis", hid) {
 			return HypothesisComparison{}, ErrNotFound
+		}
+		supersedesID := h.SupersedesID
+		if supersedesID != "" && !isObjectAuthorized(ctx, s.objAuth, caller, "hypothesis", supersedesID) {
+			supersedesID = ""
+		}
+		supersededByID := h.SupersededByID
+		if supersededByID != "" && !isObjectAuthorized(ctx, s.objAuth, caller, "hypothesis", supersededByID) {
+			supersededByID = ""
 		}
 		entry := ComparedHypothesisEntry{
 			HypothesisID:         h.HypothesisID,
@@ -153,8 +186,8 @@ func (s *HypothesisService) CompareHypotheses(ctx context.Context, caller Caller
 			Contradicting:        make([]HypothesisEvidenceSummary, 0),
 			Insufficient:         make([]HypothesisEvidenceSummary, 0),
 			ConfidenceFactors:    make([]string, 0),
-			SupersedesID:         h.SupersedesID,
-			SupersededByID:       h.SupersededByID,
+			SupersedesID:         supersedesID,
+			SupersededByID:       supersededByID,
 			Revision:             h.Revision,
 		}
 		score := 0
@@ -162,6 +195,15 @@ func (s *HypothesisService) CompareHypotheses(ctx context.Context, caller Caller
 			ev, eOK := s.store.evidence[scopedKey{caller.TenantRef, lnk.EvidenceID}]
 			if !eOK || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != caseID {
 				continue
+			}
+			// F01: enforce live object-level revocation & backing-source authorization on every indirect Evidence reference!
+			if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, caseID, ev) {
+				continue
+			}
+			if ev.SourceKind != "artifact" && !isNilInterface(s.sourceResolver) {
+				if rev, seen := nonArtifactRevs[ev.EvidenceID]; !seen || rev != ev.Revision || !nonArtifactAllowed[ev.EvidenceID] {
+					continue
+				}
 			}
 			confRating, relRating := "", ""
 			if len(ev.Assessments) > 0 {
@@ -244,9 +286,13 @@ func (s *HypothesisService) CompareHypotheses(ctx context.Context, caller Caller
 			})
 		}
 		if h.State == HypothesisSuperseded {
+			desc := fmt.Sprintf("hypothesis %s has been superseded", h.HypothesisID)
+			if supersededByID != "" {
+				desc = fmt.Sprintf("hypothesis %s has been superseded by %s", h.HypothesisID, supersededByID)
+			}
 			tensions = append(tensions, HypothesisTension{
 				Kind: "superseded-in-comparison", HypothesisIDs: []string{h.HypothesisID},
-				Description: fmt.Sprintf("hypothesis %s has been superseded by %s", h.HypothesisID, h.SupersededByID),
+				Description: desc,
 			})
 		}
 		entry.ConfidenceScore = score
@@ -395,6 +441,10 @@ func (s *ObjectLinkService) AnnotateEntity(ctx context.Context, caller CallerCon
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return EntityRefRecord{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "entity", orig.EntityID) {
+		return EntityRefRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return EntityRefRecord{}, err
 	}
@@ -539,11 +589,13 @@ func (s *ObjectLinkService) PrepareEntityPivot(ctx context.Context, caller Calle
 	}
 	defer unlock()
 	ent, ok := s.store.entities[scopedKey{caller.TenantRef, req.EntityID}]
-	if !ok || ent.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || ent.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "entity", ent.EntityID) {
 		return EntityPivotDraft{}, ErrNotFound
 	}
 	c, cOK := s.store.cases[scopedKey{caller.TenantRef, ent.CaseID}]
-	if !cOK || c.EnvironmentRef != caller.EnvironmentRef {
+	if !cOK || c.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", ent.CaseID) {
 		return EntityPivotDraft{}, ErrNotFound
 	}
 	now := s.now()
@@ -554,6 +606,12 @@ func (s *ObjectLinkService) PrepareEntityPivot(ctx context.Context, caller Calle
 			if lnk.TenantRef == caller.TenantRef && lnk.EnvironmentRef == caller.EnvironmentRef && lnk.CaseID == ent.CaseID &&
 				((lnk.FromKind == "entity" && lnk.FromID == ent.EntityID) || (lnk.ToKind == "entity" && lnk.ToID == ent.EntityID)) &&
 				!lnk.ObservedAt.IsZero() {
+				// F01: Exclude links referencing unauthorized/revoked objects or revoked sources from pivot time window.
+				if !isObjectAuthorized(ctx, s.objAuth, caller, lnk.FromKind, lnk.FromID) ||
+					!isObjectAuthorized(ctx, s.objAuth, caller, lnk.ToKind, lnk.ToID) ||
+					(lnk.SourceRef != "" && !isObjectAuthorized(ctx, s.objAuth, caller, "object-link-source", lnk.SourceRef)) {
+					continue
+				}
 				if minObs.IsZero() || lnk.ObservedAt.Before(minObs) {
 					minObs = lnk.ObservedAt.UTC()
 				}
@@ -609,7 +667,7 @@ func (s *ObjectLinkService) PrepareEntityPivot(ctx context.Context, caller Calle
 	if caller.CorrelationID != "" {
 		retCtx["correlation_id"] = caller.CorrelationID
 	}
-	if ent.MergedIntoID != "" {
+	if ent.MergedIntoID != "" && isObjectAuthorized(ctx, s.objAuth, caller, "entity", ent.MergedIntoID) {
 		retCtx["merged_into_id"] = ent.MergedIntoID
 	}
 	startStr, endStr := "", ""
@@ -777,6 +835,10 @@ func (s *ArtifactService) PrepareArtifactExport(ctx context.Context, caller Call
 	if !cOK || c.EnvironmentRef != caller.EnvironmentRef {
 		return ArtifactExportPackage{}, ErrNotFound
 	}
+	// F02: Fail closed if Case, primary Artifact, any ancestor along ParentArtifactID, or primary source/attachment/note is revoked!
+	if !s.store.isArtifactLineageAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
+		return ArtifactExportPackage{}, ErrNotFound
+	}
 	lineageRestricted, lineageInactive := s.store.artifactLineageFlagsLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID, orig)
 	if lineageInactive {
 		return ArtifactExportPackage{}, fmt.Errorf("%w: artifact %s or an ancestor is inactive and cannot be exported", ErrForbiddenInvariant, orig.ArtifactID)
@@ -793,8 +855,8 @@ func (s *ArtifactService) PrepareArtifactExport(ctx context.Context, caller Call
 	if req.IncludeDerivatives {
 		excludedRestricted := false
 		excludedInactive := false
-		// Traverse strictly through export-eligible nodes so restricted/inactive subtrees are completely pruned
-		// (never leaking downstream derivatives or restricted/inactive ParentArtifactIDs).
+		// Traverse strictly through export-eligible & live-authorized nodes so revoked, restricted,
+		// or inactive subtrees are completely pruned without leaking downstream derivatives or oracle markers (F02).
 		eligible := map[string]bool{orig.ArtifactID: true}
 		changed := true
 		for changed {
@@ -803,6 +865,11 @@ func (s *ArtifactService) PrepareArtifactExport(ctx context.Context, caller Call
 				if candidate.TenantRef != caller.TenantRef || candidate.EnvironmentRef != caller.EnvironmentRef ||
 					candidate.CaseID != orig.CaseID || candidate.ParentArtifactID == "" ||
 					!eligible[candidate.ParentArtifactID] || eligible[candidate.ArtifactID] {
+					continue
+				}
+				// F02: Silently prune revoked/unauthorized derivatives and their entire subtrees with ZERO RedactionsApplied oracle!
+				if !isObjectAuthorized(ctx, s.objAuth, caller, "artifact", candidate.ArtifactID) ||
+					!isArtifactSourceAuthorized(ctx, s.objAuth, caller, candidate) {
 					continue
 				}
 				if isInactiveArtifactState(candidate.State) {
@@ -1000,6 +1067,9 @@ func (s *EvidenceService) SupersedeEvidence(ctx context.Context, caller CallerCo
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
 		return SupersedeEvidenceResult{}, ErrNotFound
 	}
+	if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
+		return SupersedeEvidenceResult{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
 		return SupersedeEvidenceResult{}, err
 	}
@@ -1011,6 +1081,9 @@ func (s *EvidenceService) SupersedeEvidence(ctx context.Context, caller CallerCo
 	}
 	if orig.State == EvidenceWithdrawn {
 		return SupersedeEvidenceResult{}, fmt.Errorf("%w: withdrawn evidence cannot be superseded", ErrForbiddenInvariant)
+	}
+	if !s.store.isEvidenceSourceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, effKind, effSourceID, effOrigin) {
+		return SupersedeEvidenceResult{}, ErrNotFound
 	}
 	restrictedLineage := orig.State == EvidenceRestricted
 	restrictedArtifactBacked := false
@@ -1215,13 +1288,32 @@ func (s *EvidenceService) PrepareEvidenceExportPackage(ctx context.Context, call
 		return EvidenceExportPackage{}, err
 	}
 	sort.Strings(dedupIDs)
+	// F02: Pre-verify every non-artifact Evidence source live outside the store lock to avoid lock re-entry.
+	nonArtifactRevs := make(map[string]uint64)
+	for _, evID := range dedupIDs {
+		evSnap, exists := s.store.GetEvidence(caller.TenantRef, evID)
+		if !exists || evSnap.EnvironmentRef != caller.EnvironmentRef || evSnap.CaseID != req.CaseID {
+			return EvidenceExportPackage{}, ErrNotFound
+		}
+		if evSnap.SourceKind != "artifact" {
+			available, vErr := verifyNonArtifactSource(ctx, s.sourceResolver, caller, req.CaseID, evSnap.SourceKind, evSnap.SourceID, evSnap.Origin)
+			if vErr != nil {
+				return EvidenceExportPackage{}, vErr
+			}
+			if !available {
+				return EvidenceExportPackage{}, fmt.Errorf("%w: backing source for evidence %s is unavailable", ErrForbiddenInvariant, evID)
+			}
+			nonArtifactRevs[evID] = evSnap.Revision
+		}
+	}
 	unlock, err := s.store.lockAndReload(ctx)
 	if err != nil {
 		return EvidenceExportPackage{}, err
 	}
 	defer unlock()
 	c, cOK := s.store.cases[scopedKey{caller.TenantRef, req.CaseID}]
-	if !cOK || c.EnvironmentRef != caller.EnvironmentRef {
+	if !cOK || c.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", req.CaseID) {
 		return EvidenceExportPackage{}, ErrNotFound
 	}
 	now := s.now()
@@ -1238,6 +1330,15 @@ func (s *EvidenceService) PrepareEvidenceExportPackage(ctx context.Context, call
 		}
 		if ev.SourceKind == "artifact" && !hasPermission(caller.Permissions, PermArtifactRead) {
 			return EvidenceExportPackage{}, ErrUnauthorized
+		}
+		// F02: Enforce live object-level revocation on Evidence, backing Artifact + ancestor lineage, and non-artifact sources!
+		if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, req.CaseID, ev) {
+			return EvidenceExportPackage{}, ErrNotFound
+		}
+		if ev.SourceKind != "artifact" {
+			if rev, verified := nonArtifactRevs[evID]; !verified || rev != ev.Revision {
+				return EvidenceExportPackage{}, ErrConflict
+			}
 		}
 		if ev.State == EvidenceUnavailable {
 			return EvidenceExportPackage{}, fmt.Errorf("%w: unavailable evidence %s cannot be exported", ErrForbiddenInvariant, evID)
@@ -1265,19 +1366,9 @@ func (s *EvidenceService) PrepareEvidenceExportPackage(ctx context.Context, call
 			}
 			redactions = append(redactions, "restricted-evidence-reference-only:"+evID)
 		}
-		chain := append([]CustodyEvent(nil), ev.CustodyChain...)
-		if len(chain) == 0 {
-			chain = append(chain, CustodyEvent{
-				EventID:       "cst-genesis-" + ev.EvidenceID,
-				Timestamp:     ev.CreatedAt,
-				ActorRef:      ev.AuthorRef,
-				Action:        "created",
-				SourceKind:    ev.SourceKind,
-				SourceID:      ev.SourceID,
-				ContentDigest: ev.ContentDigest,
-				Rationale:     ev.QualificationNote,
-			})
-		}
+		// F02: Sanitize transitive predecessor/successor provenance, custody chain, and inherited transformations
+		// BEFORE computing IntegrityHash and ManifestDigest so zero revoked references leak!
+		supersedesID, supersededByID, transforms, chain := s.store.sanitizeEvidenceForExportLocked(ctx, s.objAuth, caller, req.CaseID, ev)
 		entry := EvidenceCustodyManifestEntry{
 			EvidenceID:         ev.EvidenceID,
 			Version:            ev.Version,
@@ -1288,9 +1379,9 @@ func (s *EvidenceService) PrepareEvidenceExportPackage(ctx context.Context, call
 			Origin:             ev.Origin,
 			AcquisitionMethod:  ev.AcquisitionMethod,
 			ContentDigest:      ev.ContentDigest,
-			Transformations:    append([]string(nil), ev.Transformations...),
-			SupersedesID:       ev.SupersedesID,
-			SupersededByID:     ev.SupersededByID,
+			Transformations:    transforms,
+			SupersedesID:       supersedesID,
+			SupersededByID:     supersededByID,
 			CustodyChain:       chain,
 			Assessments:        append([]EvidenceQualification(nil), ev.Assessments...),
 			Contests:           append([]EvidenceContest(nil), ev.Contests...),
@@ -1435,6 +1526,9 @@ func (s *EvidenceService) ResolveContest(ctx context.Context, caller CallerConte
 	defer unlock()
 	orig, ok := s.store.evidence[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return ResolveContestResult{}, ErrNotFound
+	}
+	if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, orig) {
 		return ResolveContestResult{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -1585,6 +1679,10 @@ func (s *FindingService) WithdrawFinding(ctx context.Context, caller CallerConte
 	defer unlock()
 	orig, ok := s.store.findings[k]
 	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+		return FindingRecord{}, ErrNotFound
+	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", orig.FindingID) {
 		return FindingRecord{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
