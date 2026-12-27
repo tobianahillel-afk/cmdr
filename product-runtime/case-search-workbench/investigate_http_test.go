@@ -1437,18 +1437,99 @@ func TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm(t *testi
 		t.Fatal("non-canonical/unknown linked object kind must fail closed")
 	}
 
-	// L2 P2-1: Link entity -> canonical "telemetry-event" and verify authorized Alice sees it,
-	// while case-only (no TelemetryRead) AND tel-nosrc (PermEntityRead + TelemetryRead WITHOUT edr source grant) do NOT!
+	// L2 P2-1 & L2-R2 P1-1: Link entity -> canonical "telemetry-event" with provenance source_ref="analyst-triage"
+	// AND test cross-source spoofed source_ref ("siem@ev-siem-secret" linked with source_ref="edr")!
+	// Seed a second source ("siem") for Alice only (NOT for edr-only caller) and link ev-siem-secret to Case.
+	opAuth.AllowSource("alice", "tenant-a", "prod", "siem")
+	opAuth.GrantOperation("edr-only", "tenant-a", "prod", search.OpJobRead)
+	opAuth.AllowSource("edr-only", "tenant-a", "prod", "edr")
+	_ = schemaCat.RegisterSource(ctx, SourceSchemaEntry{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", SourceID: "siem",
+		Allowed: true, State: savedquery.SourceAvailable,
+		Fields: []SourceFieldSpec{{Name: "source.ip", Allowed: true, State: savedquery.FieldAvailable}},
+	})
+	_ = ws.TelemetryStore.PutEvent(ctx, search.TelemetryRecord{
+		EventRef: "ev-siem-secret", TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "siem",
+		DataSourceRef: "siem-prod", SourceKind: "siem", OccurredAt: now.Add(-time.Minute), IngestedAt: now,
+		ParserRef: "p1", ParserVersion: "1.0", ParserStatus: "ok",
+		SourceFields: map[string]string{"source.ip": "203.0.113.55"},
+	})
+	_ = ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "siem",
+		Available: true, Status: search.FreshnessFresh, CheckedAt: now, ExpiresAt: now.Add(time.Hour),
+	})
+	accessPol.AllowSource("alice", "tenant-a", "prod", "siem")
+	readPol.GrantSource("alice", "tenant-a", "prod", "siem")
+	aliceScope.AuthorizedSources = []string{"edr", "siem"}
+	invSessions.byToken["tok-alice-codex"] = aliceScope
+
+	reqSiemSub := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(url.Values{
+		"_csrf": {inspCSRF}, "q": {`source.ip = "203.0.113.55"`}, "source": {"siem"},
+	}.Encode()))
+	reqSiemSub.Host = "cmdr.local"
+	reqSiemSub.Header.Set("Authorization", "Bearer tok-alice-codex")
+	reqSiemSub.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqSiemSub.Header.Set("Origin", "https://cmdr.local")
+	reqSiemSub.Header.Set("Sec-Fetch-Site", "same-origin")
+	recSiemSub := httptest.NewRecorder()
+	h.ServeHTTP(recSiemSub, reqSiemSub)
+	if recSiemSub.Code != http.StatusSeeOther {
+		t.Fatalf("siem search submit expected 303, got %d %s", recSiemSub.Code, recSiemSub.Body.String())
+	}
+	siemURL, _ := url.Parse(recSiemSub.Header().Get("Location"))
+	siemJobID := siemURL.Query().Get("job_id")
+	siemLinkDraft, err := search.PrepareCaseResultLink(ctx, ws.JobStore, ws.Policy, search.CaseResultLinkRequest{
+		Policy: readPol, ExecutionStore: ws.ExecutionStore,
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"siem"}, Permissions: fullPerms,
+		ActorRef: "alice", JobID: siemJobID, CaseRef: caseID,
+		SelectedEventRefs: []string{"ev-siem-secret"}, Rationale: "siem hit", CorrelationID: "corr-siem-link",
+		HandoffStore: ws.SearchHandoffStore,
+	})
+	if err != nil {
+		t.Fatalf("PrepareCaseResultLink siem: %v", err)
+	}
+	cCur2, _ := ws.CaseStore.GetCase("tenant-a", caseID)
+	if rLinkSiem := postJSON("/investigate/cases/accept-search-link", "tok-alice-codex", aliceCSRF, map[string]any{
+		"expected_rev": cCur2.Revision, "draft": siemLinkDraft,
+	}); rLinkSiem.Code != http.StatusOK {
+		t.Fatalf("accept-search-link siem expected 200, got %d %s", rLinkSiem.Code, rLinkSiem.Body.String())
+	}
+	// Link edr@ev-codex-1 with non-source provenance source_ref="analyst-triage" AND siem@ev-siem-secret with spoofed source_ref="edr"!
 	if rTelLnk := postJSON("/investigate/cases/entities/link", "tok-alice-codex", aliceCSRF, map[string]any{
 		"case_id": caseID, "from_kind": "entity", "from_id": entOut.Entity.EntityID,
-		"to_kind": "telemetry-event", "to_id": "edr@ev-codex-1", "relation_type": "observed-in", "source_ref": "edr", "observed_at": now,
+		"to_kind": "telemetry-event", "to_id": "edr@ev-codex-1", "relation_type": "observed-in", "source_ref": "analyst-triage", "observed_at": now,
 	}); rTelLnk.Code != http.StatusCreated {
-		t.Fatalf("L2 P2-1: entity->telemetry-event link expected 201, got %d %s", rTelLnk.Code, rTelLnk.Body.String())
+		t.Fatalf("L2 P2-1: entity->telemetry-event provenance link expected 201, got %d %s", rTelLnk.Code, rTelLnk.Body.String())
 	}
+	if rSpoofLnk := postJSON("/investigate/cases/entities/link", "tok-alice-codex", aliceCSRF, map[string]any{
+		"case_id": caseID, "from_kind": "entity", "from_id": entOut.Entity.EntityID,
+		"to_kind": "telemetry-event", "to_id": "siem@ev-siem-secret", "relation_type": "observed-in", "source_ref": "edr", "observed_at": now,
+	}); rSpoofLnk.Code != http.StatusCreated {
+		t.Fatalf("L2-R2 P1-1: entity->siem telemetry-event link expected 201, got %d %s", rSpoofLnk.Code, rSpoofLnk.Body.String())
+	}
+	// Authorized Alice sees BOTH edr@ev-codex-1 (despite source_ref="analyst-triage") and siem@ev-siem-secret!
 	rAliceTel := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-alice-codex", "application/json")
-	if rAliceTel.Code != http.StatusOK || !strings.Contains(rAliceTel.Body.String(), "edr@ev-codex-1") {
-		t.Fatalf("L2 P2-1: authorized Alice must see telemetry-event object_link, got %d %s", rAliceTel.Code, rAliceTel.Body.String())
+	if rAliceTel.Code != http.StatusOK || !strings.Contains(rAliceTel.Body.String(), "edr@ev-codex-1") || !strings.Contains(rAliceTel.Body.String(), "siem@ev-siem-secret") {
+		t.Fatalf("L2-R2 P1-1: authorized Alice must see both telemetry-event links (incl. analyst-triage provenance), got %d %s", rAliceTel.Code, rAliceTel.Body.String())
 	}
+	// Caller with edr ONLY (no siem) sees edr@ev-codex-1 and MUST NOT see siem@ev-siem-secret despite spoofed source_ref="edr"!
+	invSessions.byToken["tok-edr-only"] = InvestigateCallerScope{
+		PrincipalID: "edr-only", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"},
+		Permissions:       []string{casequeue.PermCaseRead, casequeue.PermEntityRead, search.PermissionTelemetryRead},
+		SourceAuthorizer:  opAuth,
+		LiveAuthorizer: &stubLivePermAuth{scopeOK: true, allowed: map[string]bool{
+			casequeue.PermCaseRead: true, casequeue.PermEntityRead: true, search.PermissionTelemetryRead: true,
+		}},
+	}
+	rEdrOnly := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-edr-only", "application/json")
+	if rEdrOnly.Code != http.StatusOK || !strings.Contains(rEdrOnly.Body.String(), "edr@ev-codex-1") || strings.Contains(rEdrOnly.Body.String(), "ev-siem-secret") {
+		t.Fatalf("L2-R2 P1-1: edr-only caller must see edr@ev-codex-1 and NEVER siem@ev-siem-secret via spoofed source_ref, got %d %s", rEdrOnly.Code, rEdrOnly.Body.String())
+	}
+	// Caller with NO source grants sees NEITHER telemetry-event link!
 	invSessions.byToken["tok-tel-nosrc-ent"] = InvestigateCallerScope{
 		PrincipalID: "tel-nosrc-ent", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
 		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
@@ -1459,8 +1540,16 @@ func TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm(t *testi
 		}},
 	}
 	rNoSrcTel := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-tel-nosrc-ent", "application/json")
-	if rNoSrcTel.Code != http.StatusOK || strings.Contains(rNoSrcTel.Body.String(), "edr@ev-codex-1") {
-		t.Fatalf("L2 P2-1: caller without source grant edr must NOT see telemetry-event object_link, got %d %s", rNoSrcTel.Code, rNoSrcTel.Body.String())
+	if rNoSrcTel.Code != http.StatusOK || strings.Contains(rNoSrcTel.Body.String(), "edr@ev-codex-1") || strings.Contains(rNoSrcTel.Body.String(), "ev-siem-secret") {
+		t.Fatalf("L2 P2-1: caller without source grants must NOT see any telemetry-event object_link, got %d %s", rNoSrcTel.Code, rNoSrcTel.Body.String())
+	}
+	// Direct helper edge check for bare eventRef (without @) and blank ID!
+	if !isTelemetryObjectLinkAllowed([]casequeue.CaseEventLink{{SourceRef: "edr", EventRef: "ev-bare"}}, casequeue.ObjectLinkRecord{
+		FromKind: "entity", FromID: "e1", ToKind: "telemetry-event", ToID: "ev-bare",
+	}) || isTelemetryObjectLinkAllowed(nil, casequeue.ObjectLinkRecord{
+		FromKind: "telemetry-event", FromID: "", ToKind: "entity", ToID: "e1",
+	}) {
+		t.Fatal("isTelemetryObjectLinkAllowed bare/blank edge check failed")
 	}
 
 	// L2 P1-2: Caller with PermCaseRead + PermCaseManage (WITHOUT PermIncidentRead / PermissionTelemetryRead)

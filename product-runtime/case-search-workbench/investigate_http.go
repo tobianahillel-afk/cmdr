@@ -1414,7 +1414,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			if !h.canReadLinkedObjectKind(ctx, caller, lnk.FromKind) || !h.canReadLinkedObjectKind(ctx, caller, lnk.ToKind) {
 				continue
 			}
-			if !h.isTelemetryObjectLinkAllowed(ctx, caller, lnk) {
+			if !isTelemetryObjectLinkAllowed(cRec.EventLinks, lnk) {
 				continue
 			}
 			if h.isSubObjectRevoked(caller, lnk.FromKind, lnk.FromID) || h.isSubObjectRevoked(caller, lnk.ToKind, lnk.ToID) {
@@ -1530,23 +1530,26 @@ func (h *fullInvestigateWorkbenchHandler) canReadLinkedObjectKind(ctx context.Co
 	}
 }
 
-func (h *fullInvestigateWorkbenchHandler) isTelemetryObjectLinkAllowed(ctx context.Context, caller InvestigateCallerScope, lnk casequeue.ObjectLinkRecord) bool {
+func isTelemetryObjectLinkAllowed(authorizedEventLinks []casequeue.CaseEventLink, lnk casequeue.ObjectLinkRecord) bool {
 	checkEnd := func(kind, rawID string) bool {
 		if !strings.EqualFold(strings.TrimSpace(kind), "telemetry-event") {
 			return true
 		}
-		src := strings.TrimSpace(lnk.SourceRef)
-		evID := strings.TrimSpace(rawID)
-		if parts := strings.SplitN(evID, "@", 2); len(parts) == 2 {
-			if src == "" {
-				src = strings.TrimSpace(parts[0])
-			}
-			evID = strings.TrimSpace(parts[1])
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			return false
 		}
-		return h.isEventLinkAllowed(ctx, caller, casequeue.CaseEventLink{
-			SourceRef: src,
-			EventRef:  evID,
-		})
+		hasAt := strings.Contains(id, "@")
+		for _, ev := range authorizedEventLinks {
+			if hasAt {
+				if ev.SourceRef != "" && ev.SourceRef+"@"+ev.EventRef == id {
+					return true
+				}
+			} else if ev.EventRef == id {
+				return true
+			}
+		}
+		return false
 	}
 	return checkEnd(lnk.FromKind, lnk.FromID) && checkEnd(lnk.ToKind, lnk.ToID)
 }
