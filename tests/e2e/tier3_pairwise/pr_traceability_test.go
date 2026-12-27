@@ -363,7 +363,7 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 		}
 	}
 
-	// 4. Execute cmdr-dev implementation-wave and verify multi-dimensional-v1 advances to CAP-STD-015
+	// 4. Execute cmdr-dev implementation-wave and verify multi-dimensional-v1 advances past ledgered CAP-STD-015
 	waveRes := harness.RunCmdrDev(ctx, "implementation-wave", "--json")
 	if waveRes.ExitCode != 0 {
 		t.Fatalf("expected implementation-wave exit 0, got %d: %s", waveRes.ExitCode, waveRes.Stderr)
@@ -384,9 +384,9 @@ func TestT3_08_WaveRoadmapCoupling_F12_F15(t *testing.T) {
 	if selection.PreferredFamily != "CAP-STD" {
 		t.Fatalf("expected preferred_family CAP-STD, got %q", selection.PreferredFamily)
 	}
-	if selection.Capability != "CAP-STD-015" {
-		t.Fatalf("expected wave selector to advance to CAP-STD-015 after CAP-STD-005 acceptance, got %q", selection.Capability)
+	if selection.Capability == "CAP-STD-005" || selection.Capability == "CAP-STD-015" || !strings.HasPrefix(selection.Capability, "CAP-STD-") {
+		t.Fatalf("expected wave selector to advance past ledgered CAP-STD-005 and CAP-STD-015 to next READY CAP-STD-* candidate, got %q", selection.Capability)
 	}
 
-	t.Log("T3.08 PASS: E10-STD-005A-OUTPUT (CAP-STD-005) is ACCEPTED and wave selector (multi-dimensional-v1) advances cleanly to CAP-STD-015")
+	t.Logf("T3.08 PASS: E10-STD-005A-OUTPUT (CAP-STD-005) and E10-STD-015A-LEDGER (CAP-STD-015) are ACCEPTED and wave selector (multi-dimensional-v1) advances cleanly to %s", selection.Capability)
 }

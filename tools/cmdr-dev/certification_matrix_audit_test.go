@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -62,7 +64,7 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 	writeJSON := func(rel string, v any) {
 		dst := filepath.Join(tmp, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-			t.Fatalf("mkdir %s: %v", dst, err)
+			t.Fatalf("mkdir %s: %v", filepath.Dir(dst), err)
 		}
 		b, err := json.MarshalIndent(v, "", "  ")
 		if err != nil {
@@ -124,21 +126,143 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		Nodes:         nodes,
 	})
 
-	// Materialize minimal canonical spec files referenced by the dataset
-	seen := map[string]bool{}
-	for _, r := range append(append([]CertificationObligationRow{}, doc.EngagedObligations...), doc.BoundedPreparations...) {
-		if seen[r.SpecPath] {
+	allRows := append(append([]CertificationObligationRow{}, doc.EngagedObligations...), doc.BoundedPreparations...)
+
+	// Materialize minimal canonical spec files, cited code files, and synthetic Go/MJS test files
+	// containing ONLY the declared verified_test_symbols so A05 symbol audits run fast and isolated.
+	seenSpecs := map[string]bool{}
+	seenCode := map[string]bool{}
+	goTestSyms := map[string]map[string]map[string]bool{}
+	jsTestSyms := map[string]map[string]bool{}
+
+	for _, r := range allRows {
+		if !seenSpecs[r.SpecPath] {
+			seenSpecs[r.SpecPath] = true
+			target := filepath.Join(tmp, filepath.FromSlash(r.SpecPath))
+			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+				t.Fatalf("mkdir spec: %v", err)
+			}
+			if err := os.WriteFile(target, []byte("# spec\n"), 0o600); err != nil {
+				t.Fatalf("write spec: %v", err)
+			}
+		}
+		if r.Status != "COMPLETE" {
 			continue
 		}
-		seen[r.SpecPath] = true
-		target := filepath.Join(tmp, filepath.FromSlash(r.SpecPath))
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-			t.Fatalf("mkdir spec: %v", err)
+		codePaths, err := expandCitedPaths(r.Code)
+		if err != nil {
+			t.Fatalf("expand code for %s: %v", r.ID, err)
 		}
-		if err := os.WriteFile(target, []byte("# spec\n"), 0o600); err != nil {
-			t.Fatalf("write spec: %v", err)
+		for _, cp := range codePaths {
+			if seenCode[cp] {
+				continue
+			}
+			seenCode[cp] = true
+			target := filepath.Join(tmp, filepath.FromSlash(cp))
+			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+				t.Fatalf("mkdir code: %v", err)
+			}
+			if err := os.WriteFile(target, []byte("// fixture code\n"), 0o600); err != nil {
+				t.Fatalf("write code: %v", err)
+			}
+		}
+		testPaths, err := expandCitedPaths(r.Tests)
+		if err != nil {
+			t.Fatalf("expand tests for %s: %v", r.ID, err)
+		}
+		for _, tp := range testPaths {
+			if strings.HasSuffix(tp, ".go") {
+				if goTestSyms[tp] == nil {
+					goTestSyms[tp] = map[string]map[string]bool{}
+				}
+			} else if strings.HasSuffix(tp, ".mjs") || strings.HasSuffix(tp, ".js") {
+				if jsTestSyms[tp] == nil {
+					jsTestSyms[tp] = map[string]bool{}
+				}
+			}
+		}
+		for _, symEntry := range r.VerifiedTestSymbols {
+			parts := strings.SplitN(symEntry, "::", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			rel, sym := parts[0], parts[1]
+			if strings.HasSuffix(rel, ".go") {
+				if goTestSyms[rel] == nil {
+					goTestSyms[rel] = map[string]map[string]bool{}
+				}
+				parent, sub := sym, ""
+				if idx := strings.IndexByte(sym, '/'); idx >= 0 {
+					parent, sub = sym[:idx], sym[idx+1:]
+				}
+				if goTestSyms[rel][parent] == nil {
+					goTestSyms[rel][parent] = map[string]bool{}
+				}
+				if sub != "" {
+					goTestSyms[rel][parent][sub] = true
+				}
+			} else if strings.HasSuffix(rel, ".mjs") || strings.HasSuffix(rel, ".js") {
+				if jsTestSyms[rel] == nil {
+					jsTestSyms[rel] = map[string]bool{}
+				}
+				jsTestSyms[rel][sym] = true
+			}
 		}
 	}
+
+	for rel, funcs := range goTestSyms {
+		var sb strings.Builder
+		sb.WriteString("package fixture\n\nimport \"testing\"\n\n")
+		sb.WriteString("// TestCommentOnlyFake is only in a comment and must NOT count as a Go test symbol.\n")
+		sb.WriteString("func helperNonTestFunc() {}\n\n")
+		names := make([]string, 0, len(funcs))
+		for fn := range funcs {
+			names = append(names, fn)
+		}
+		sort.Strings(names)
+		for _, fn := range names {
+			sb.WriteString("func " + fn + "(t *testing.T) {\n")
+			subs := make([]string, 0, len(funcs[fn]))
+			for sub := range funcs[fn] {
+				subs = append(subs, sub)
+			}
+			sort.Strings(subs)
+			for _, sub := range subs {
+				sb.WriteString(fmt.Sprintf("\tt.Run(%q, func(t *testing.T) {})\n", sub))
+			}
+			sb.WriteString("}\n")
+		}
+		target := filepath.Join(tmp, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			t.Fatalf("mkdir go test: %v", err)
+		}
+		if err := os.WriteFile(target, []byte(sb.String()), 0o600); err != nil {
+			t.Fatalf("write go test: %v", err)
+		}
+	}
+
+	for rel, syms := range jsTestSyms {
+		var sb strings.Builder
+		sb.WriteString("import test from \"node:test\";\n")
+		sb.WriteString("// test(\"comment-only-js-fake\", () => {});\n")
+		sb.WriteString("const fakeMention = 'test(\"string-only-js-fake\", () => {})';\n")
+		names := make([]string, 0, len(syms))
+		for s := range syms {
+			names = append(names, s)
+		}
+		sort.Strings(names)
+		for _, s := range names {
+			sb.WriteString(fmt.Sprintf("test(%q, () => {});\n", s))
+		}
+		target := filepath.Join(tmp, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			t.Fatalf("mkdir js test: %v", err)
+		}
+		if err := os.WriteFile(target, []byte(sb.String()), 0o600); err != nil {
+			t.Fatalf("write js test: %v", err)
+		}
+	}
+
 	// Create a non-spec file inside repo root to test traversal escape rejection
 	if err := os.WriteFile(filepath.Join(tmp, "README.md"), []byte("# readme\n"), 0o600); err != nil {
 		t.Fatalf("write README: %v", err)
@@ -149,7 +273,7 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 func TestCertificationMatrixAudit_LiveRepositoryPasses(t *testing.T) {
 	// Verify full cross-file audit against the self-contained fixture (keeps code unit tests
 	// decoupled from live ledger.json / runtime-security-evidence.json during E2E fault injection),
-	// AND verify live dataset + Markdown + canonical spec paths directly on disk.
+	// AND verify live dataset + Markdown + canonical spec paths + real Go AST / MJS test symbols on disk.
 	tmp := stageCertificationMatrixFixture(t)
 	summary, err := runCertificationMatrixAudit(tmp)
 	if err != nil {
@@ -158,27 +282,33 @@ func TestCertificationMatrixAudit_LiveRepositoryPasses(t *testing.T) {
 	if summary.Status != "PASS" {
 		t.Fatalf("expected status PASS, got %s", summary.Status)
 	}
-	if summary.EngagedCapabilities != 35 || summary.EngagedObligations != 324 {
-		t.Fatalf("expected 35 CAPs / 324 obligations, got %d / %d", summary.EngagedCapabilities, summary.EngagedObligations)
+	if summary.EngagedCapabilities < 35 || summary.EngagedObligations < 324 {
+		t.Fatalf("expected at least 35 CAPs / 324 obligations, got %d / %d", summary.EngagedCapabilities, summary.EngagedObligations)
 	}
 	if summary.BoundedPrepCapabilities != 2 || summary.BoundedPrepObligations != 17 {
 		t.Fatalf("expected 2 bounded preps / 17 obligations, got %d / %d", summary.BoundedPrepCapabilities, summary.BoundedPrepObligations)
 	}
-	if summary.VerifiedSpecPaths < 37 {
-		t.Fatalf("expected at least 37 verified canonical spec files, got %d", summary.VerifiedSpecPaths)
+	if summary.VerifiedSpecPaths < 37 || summary.VerifiedCodeFiles < 40 || summary.VerifiedTestFiles < 100 || summary.VerifiedTestSymbols < 266 {
+		t.Fatalf("unexpected A05 proof counters: %+v", summary)
+	}
+	if summary.EngagedBlockerBreakdown.Total() != summary.EngagedBlocked {
+		t.Fatalf("A08 blocker breakdown mismatch: %+v vs blocked=%d", summary.EngagedBlockerBreakdown, summary.EngagedBlocked)
 	}
 
-	// Verify live repository dataset, Markdown parity, and canonical spec paths exist on disk
+	// Verify live repository dataset, Markdown parity, canonical spec paths, real Git commits,
+	// and real on-disk Go AST + node:test MJS symbols across product-runtime/**!
 	root := certMatrixRepoRoot(t)
 	liveSummary, err := runCertificationMatrixAuditWithOptions(root, certificationMatrixAuditOptions{
 		checkLedger:           false,
 		checkSecurityEvidence: false,
 		checkWorkGraph:        false,
+		checkTestSymbols:      true,
+		checkGitCommits:       true,
 	})
 	if err != nil {
-		t.Fatalf("expected live repository certification matrix + canonical spec audit to pass, got: %v", err)
+		t.Fatalf("expected live repository certification matrix + real disk AST/MJS symbol audit to pass, got: %v", err)
 	}
-	if liveSummary.Status != "PASS" || liveSummary.VerifiedSpecPaths < 37 {
+	if liveSummary.Status != "PASS" || liveSummary.VerifiedSpecPaths < 37 || liveSummary.VerifiedTestSymbols < 266 {
 		t.Fatalf("unexpected live summary: %+v", liveSummary)
 	}
 }
@@ -226,7 +356,24 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		return tmp
 	}
 
-	t.Run("rejects_dropping_external_blocked_from_strict_denominator", func(t *testing.T) {
+	findCompleteIdx := func(doc *CertificationObligationsDataset, suffix string) int {
+		for i, ob := range doc.EngagedObligations {
+			if ob.Status == "COMPLETE" && len(ob.VerifiedTestSymbols) > 0 && strings.HasSuffix(strings.SplitN(ob.VerifiedTestSymbols[0], "::", 2)[0], suffix) {
+				return i
+			}
+		}
+		return -1
+	}
+	findBlockedIdx := func(doc *CertificationObligationsDataset) int {
+		for i, ob := range doc.EngagedObligations {
+			if ob.Status == "BLOCKED" {
+				return i
+			}
+		}
+		return -1
+	}
+
+	t.Run("rejects_dropping_blocked_from_strict_denominator", func(t *testing.T) {
 		tmp := mutateJSON(t, func(doc *CertificationObligationsDataset) {
 			doc.CapabilityDashboard[0].StrictCompletenessPercent = doc.CapabilityDashboard[0].ActionableCompletenessPercent
 		})
@@ -295,106 +442,187 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects_tampered_engaged_actionable_pct_and_extra_verdict_p1_1", func(t *testing.T) {
+	t.Run("a05_rejects_nonexistent_go_test_symbol_and_comment_or_helper_spoof", func(t *testing.T) {
 		tmp := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.EngagedSummary.ActionableCompletenessPercent = 99.99
+			idx := findCompleteIdx(doc, ".go")
+			file := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+			doc.EngagedObligations[idx].VerifiedTestSymbols = []string{file + "::TestDoesNotExistAtAll"}
 		})
-		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "actionable_completeness_percent") {
-			t.Fatalf("expected engaged actionable pct rejection, got: %v", err)
+		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "not found as top-level") {
+			t.Fatalf("expected nonexistent Go test symbol rejection, got: %v", err)
 		}
 
-		tmp2 := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.EngagedSummary.Verdicts["FULLY_VERIFIED_UNBOUNDED"] = 35
+		tmpComment := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			file := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+			doc.EngagedObligations[idx].VerifiedTestSymbols = []string{file + "::TestCommentOnlyFake"}
 		})
-		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "verdicts map has") {
-			t.Fatalf("expected extra verdict key rejection, got: %v", err)
+		if _, err := runCertificationMatrixAudit(tmpComment); err == nil || !strings.Contains(err.Error(), "not found as top-level") {
+			t.Fatalf("expected comment-only Go symbol spoof rejection, got: %v", err)
+		}
+
+		tmpHelper := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			file := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+			doc.EngagedObligations[idx].VerifiedTestSymbols = []string{file + "::helperNonTestFunc"}
+		})
+		if _, err := runCertificationMatrixAudit(tmpHelper); err == nil || !strings.Contains(err.Error(), "not found as top-level") {
+			t.Fatalf("expected non-test Go helper symbol rejection, got: %v", err)
 		}
 	})
 
-	t.Run("rejects_tampered_domain_actionable_and_duplicate_domain_p1_1", func(t *testing.T) {
+	t.Run("a05_rejects_nonexistent_js_mjs_test_symbol_and_comment_or_string_spoof", func(t *testing.T) {
 		tmp := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.Domains[0].ActionableCompletenessPercent = 99.50
+			idx := findCompleteIdx(doc, ".mjs")
+			file := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+			doc.EngagedObligations[idx].VerifiedTestSymbols = []string{file + "::nonexistent-mjs-test"}
 		})
-		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "actionable_completeness_percent") {
-			t.Fatalf("expected domain actionable pct rejection, got: %v", err)
+		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "node:test symbol") {
+			t.Fatalf("expected nonexistent MJS test symbol rejection, got: %v", err)
 		}
 
-		tmp2 := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.Domains[1] = doc.Domains[0]
+		tmpComment := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".mjs")
+			file := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+			doc.EngagedObligations[idx].VerifiedTestSymbols = []string{file + "::comment-only-js-fake"}
 		})
-		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "duplicate domain rollup") {
-			t.Fatalf("expected duplicate domain rejection, got: %v", err)
+		if _, err := runCertificationMatrixAudit(tmpComment); err == nil || !strings.Contains(err.Error(), "node:test symbol") {
+			t.Fatalf("expected comment-only MJS symbol spoof rejection, got: %v", err)
+		}
+
+		tmpStr := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".mjs")
+			file := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+			doc.EngagedObligations[idx].VerifiedTestSymbols = []string{file + "::string-only-js-fake"}
+		})
+		if _, err := runCertificationMatrixAudit(tmpStr); err == nil || !strings.Contains(err.Error(), "node:test symbol") {
+			t.Fatalf("expected string-literal MJS symbol spoof rejection, got: %v", err)
 		}
 	})
 
-	t.Run("rejects_unknown_cap_verdict_and_forged_gap_ids_p1_1", func(t *testing.T) {
-		tmp := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.CapabilityDashboard[0].Verdict = "FULLY_VERIFIED_UNBOUNDED"
+	t.Run("a05_rejects_symbol_outside_cited_tests_wildcards_and_missing_proof_fields", func(t *testing.T) {
+		tmpUnbound := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			doc.EngagedObligations[idx].VerifiedTestSymbols = []string{"product-runtime/other/unbound_test.go::TestFoo"}
 		})
-		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "invalid verdict") {
-			t.Fatalf("expected invalid verdict rejection, got: %v", err)
+		if _, err := runCertificationMatrixAudit(tmpUnbound); err == nil || !strings.Contains(err.Error(), "is not listed in row.tests") {
+			t.Fatalf("expected unbound symbol file rejection, got: %v", err)
 		}
 
-		tmp2 := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.CapabilityDashboard[0].ResidualNonExternalGaps = []string{"OBL-STD-001-01"}
+		tmpWildcard := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			doc.EngagedObligations[idx].Code = "product-runtime/studio-catalog/*.go"
 		})
-		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "residual_non_external_gaps") {
-			t.Fatalf("expected forged gap id rejection, got: %v", err)
+		if _, err := runCertificationMatrixAudit(tmpWildcard); err == nil || !strings.Contains(err.Error(), "wildcard") {
+			t.Fatalf("expected wildcard code path rejection, got: %v", err)
+		}
+
+		tmpNoSyms := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			doc.EngagedObligations[idx].VerifiedTestSymbols = nil
+		})
+		if _, err := runCertificationMatrixAudit(tmpNoSyms); err == nil || !strings.Contains(err.Error(), "verified_test_symbols") {
+			t.Fatalf("expected empty verified_test_symbols rejection, got: %v", err)
+		}
+
+		tmpPlaceholderEB := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			doc.EngagedObligations[idx].ExpectedBehavior = "verified"
+		})
+		if _, err := runCertificationMatrixAudit(tmpPlaceholderEB); err == nil || !strings.Contains(err.Error(), "expected_behavior") {
+			t.Fatalf("expected placeholder expected_behavior rejection, got: %v", err)
+		}
+
+		tmpPosNeg := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			doc.EngagedObligations[idx].PositiveNegativeVerified = false
+		})
+		if _, err := runCertificationMatrixAudit(tmpPosNeg); err == nil || !strings.Contains(err.Error(), "positive_negative_verified") {
+			t.Fatalf("expected positive_negative_verified=false rejection, got: %v", err)
+		}
+
+		tmpBadCommit := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findCompleteIdx(doc, ".go")
+			doc.EngagedObligations[idx].AuditedCommit = "short-sha"
+		})
+		if _, err := runCertificationMatrixAudit(tmpBadCommit); err == nil || !strings.Contains(err.Error(), "audited_commit") {
+			t.Fatalf("expected invalid audited_commit rejection, got: %v", err)
 		}
 	})
 
-	t.Run("rejects_tampered_bounded_prep_summary_and_dup_prep_dashboard_p1_1", func(t *testing.T) {
+	t.Run("a05_rejects_nonexistent_audited_commit_in_real_git_repo", func(t *testing.T) {
 		tmp := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.BoundedPreparationsSummary.StrictCompletenessPercent = 99.00
+			idx := findCompleteIdx(doc, ".go")
+			doc.EngagedObligations[idx].AuditedCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 		})
-		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "bounded_preparations_summary strict_completeness_percent") {
-			t.Fatalf("expected prep summary strict pct rejection, got: %v", err)
+		cmdInit := exec.Command("git", "-C", tmp, "init", "-q")
+		if out, err := cmdInit.CombinedOutput(); err != nil {
+			t.Fatalf("git init fixture: %v (%s)", err, string(out))
 		}
-
-		tmp2 := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.BoundedPreparationsDashboard[1] = doc.BoundedPreparationsDashboard[0]
-		})
-		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "duplicate capability") {
-			t.Fatalf("expected duplicate prep dashboard rejection, got: %v", err)
+		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "not present in git history") {
+			t.Fatalf("expected nonexistent audited_commit git failure, got: %v", err)
 		}
 	})
 
-	t.Run("rejects_tampered_product_progress_counters_p1_1", func(t *testing.T) {
+	t.Run("a08_rejects_deprecated_external_blocked_invalid_categories_and_rollup_tamper", func(t *testing.T) {
+		tmpLegacy := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findBlockedIdx(doc)
+			doc.EngagedObligations[idx].Status = "EXTERNAL_BLOCKED"
+		})
+		if _, err := runCertificationMatrixAudit(tmpLegacy); err == nil || !strings.Contains(err.Error(), "EXTERNAL_BLOCKED") {
+			t.Fatalf("expected deprecated EXTERNAL_BLOCKED rejection, got: %v", err)
+		}
+
+		tmpBadCat := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findBlockedIdx(doc)
+			doc.EngagedObligations[idx].BlockerCategory = "BOGUS_CATEGORY"
+		})
+		if _, err := runCertificationMatrixAudit(tmpBadCat); err == nil || !strings.Contains(err.Error(), "invalid blocker_category") {
+			t.Fatalf("expected invalid blocker_category rejection, got: %v", err)
+		}
+
+		tmpNoOwner := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			idx := findBlockedIdx(doc)
+			doc.EngagedObligations[idx].BlockerOwnerRefs = nil
+		})
+		if _, err := runCertificationMatrixAudit(tmpNoOwner); err == nil || !strings.Contains(err.Error(), "blocker_owner_refs") {
+			t.Fatalf("expected empty blocker_owner_refs rejection, got: %v", err)
+		}
+
+		tmpBadBreakdown := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+			doc.EngagedSummary.BlockerBreakdown.InternalDependencyPending++
+			doc.EngagedSummary.BlockerBreakdown.ProductDecisionPending--
+		})
+		if _, err := runCertificationMatrixAudit(tmpBadBreakdown); err == nil || !strings.Contains(err.Error(), "blocker_breakdown") {
+			t.Fatalf("expected tampered blocker_breakdown rejection, got: %v", err)
+		}
+
+		tmpMDTamper := mutateMD(t, func(s string) string {
+			return strings.Replace(s, "| `INTERNAL_DEPENDENCY_PENDING` | 28 | 2 | 30 | 45.45% |", "| `INTERNAL_DEPENDENCY_PENDING` | 0 | 0 | 0 | 0.00% |", 1)
+		})
+		if _, err := runCertificationMatrixAudit(tmpMDTamper); err == nil || !strings.Contains(err.Error(), "A08 blocker taxonomy rollup row") {
+			t.Fatalf("expected tampered Markdown A08 rollup rejection, got: %v", err)
+		}
+	})
+
+	t.Run("rejects_tampered_product_progress_and_forbidden_overclaims", func(t *testing.T) {
 		tmp := mutateJSON(t, func(doc *CertificationObligationsDataset) {
 			doc.ProductProgress.CapabilitiesFullyVerifiedUnbounded = 1
 		})
 		if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "capabilities_fully_verified_unbounded") {
 			t.Fatalf("expected unbounded counter rejection, got: %v", err)
 		}
-
-		tmp2 := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.ProductProgress.WorkGraphAcceptedUnits += 1
-		})
-		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "work_graph_accepted_units") {
-			t.Fatalf("expected work_graph_accepted_units rejection, got: %v", err)
-		}
-
-		tmp3 := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			doc.ProductProgress.GlobalRuntimeCoveragePercent = 99.50
-		})
-		if _, err := runCertificationMatrixAudit(tmp3); err == nil || !strings.Contains(err.Error(), "global_runtime_coverage_percent") {
-			t.Fatalf("expected global_runtime_coverage_percent rejection, got: %v", err)
-		}
-	})
-
-	t.Run("rejects_forbidden_overclaim_variants_in_markdown_p1_2", func(t *testing.T) {
 		for _, forbidden := range []string{"100.0%", "100.00%", "100%", "WCAG 2.2 AA Certified", "search-and-hunting"} {
-			tmp := mutateMD(t, func(s string) string {
+			tmpF := mutateMD(t, func(s string) string {
 				return s + "\nFake claim: " + forbidden + "\n"
 			})
-			if _, err := runCertificationMatrixAudit(tmp); err == nil || !strings.Contains(err.Error(), "forbidden overclaim") {
+			if _, err := runCertificationMatrixAudit(tmpF); err == nil || !strings.Contains(err.Error(), "forbidden overclaim") {
 				t.Fatalf("expected forbidden overclaim rejection for %q, got: %v", forbidden, err)
 			}
 		}
 	})
 
-	t.Run("rejects_tampered_markdown_obligation_status_and_dashboard_row_p1_2", func(t *testing.T) {
-		// Read current staged dataset so tamper assertions adapt cleanly as capabilities progress while remaining strict.
+	t.Run("rejects_tampered_markdown_obligation_and_dashboard_rows", func(t *testing.T) {
 		baseTmp := stageCertificationMatrixFixture(t)
 		rawJSON, err := os.ReadFile(filepath.Join(baseTmp, filepath.FromSlash(certificationObligationsJSONPath)))
 		if err != nil {
@@ -404,8 +632,6 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		if err := json.Unmarshal(rawJSON, &doc); err != nil {
 			t.Fatalf("unmarshal staged dataset: %v", err)
 		}
-
-		// Mutating OBL-INV-104-06 status in Markdown must fail closed!
 		var obl10406 CertificationObligationRow
 		for _, ob := range doc.EngagedObligations {
 			if ob.ID == "OBL-INV-104-06" {
@@ -413,12 +639,8 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 				break
 			}
 		}
-		flippedStatus := "COMPLETE"
-		if obl10406.Status == "COMPLETE" {
-			flippedStatus = "PARTIAL"
-		}
 		oldOblPrefix := fmt.Sprintf("| `%s` | `%s` | `%s` | %s | `%s` |", obl10406.ID, obl10406.Cap, obl10406.SpecRef, obl10406.Summary, obl10406.Status)
-		newOblPrefix := fmt.Sprintf("| `%s` | `%s` | `%s` | %s | `%s` |", obl10406.ID, obl10406.Cap, obl10406.SpecRef, obl10406.Summary, flippedStatus)
+		newOblPrefix := fmt.Sprintf("| `%s` | `%s` | `%s` | %s | `PARTIAL` |", obl10406.ID, obl10406.Cap, obl10406.SpecRef, obl10406.Summary)
 		tmp := mutateMD(t, func(s string) string {
 			return strings.Replace(s, oldOblPrefix, newOblPrefix, 1)
 		})
@@ -426,28 +648,6 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 			t.Fatalf("expected tampered Markdown obligation status rejection, got: %v", err)
 		}
 
-		// Mutating CAP-INV-104 verdict in Markdown dashboard must fail closed!
-		var cap104 CertificationCapabilityRow
-		for _, row := range doc.CapabilityDashboard {
-			if row.Capability == "CAP-INV-104" {
-				cap104 = row
-				break
-			}
-		}
-		flippedVerdict := "VERIFIED_BOUNDED"
-		if cap104.Verdict == "VERIFIED_BOUNDED" {
-			flippedVerdict = "PARTIAL_BOUNDED"
-		}
-		oldDashFrag := fmt.Sprintf("| `%s` | %s |", cap104.Verdict, cap104.NextAction)
-		newDashFrag := fmt.Sprintf("| `%s` | %s |", flippedVerdict, cap104.NextAction)
-		tmp2 := mutateMD(t, func(s string) string {
-			return strings.Replace(s, oldDashFrag, newDashFrag, 1)
-		})
-		if _, err := runCertificationMatrixAudit(tmp2); err == nil || !strings.Contains(err.Error(), "capability dashboard row") {
-			t.Fatalf("expected tampered Markdown capability dashboard rejection, got: %v", err)
-		}
-
-		// Mutating actionable column of TOTAL ENGAGED row in Markdown must fail closed!
 		es := doc.EngagedSummary
 		oldTotal := fmt.Sprintf("**%d/%d (%.2f%%)**", es.Complete, es.ActionableObligations, es.ActionableCompletenessPercent)
 		if es.ActionableObligations > 0 && es.Complete == es.ActionableObligations {

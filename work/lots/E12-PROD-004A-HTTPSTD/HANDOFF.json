@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "work_unit": "E12-PROD-004A-HTTPSTD",
+  "title": "Increment 4 — Mount Real First-Party HTTP/HTML & CSRF-Protected POST Surfaces for CMDR Studio and Platform Settings",
+  "result": "ACCEPTED",
+  "pull_request": 273,
+  "pr_head_commit": "205fd4a590b657d57b02f33f2b0f43f80f95a72b",
+  "merged_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
+  "merged_tree_sha": "f1f3cdbb95c65eb45305ace7481e8b84ac2611fc",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "b7ce2d2e-96cb-447d-9858-03532b8ca9a6",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 2,
+    "non_blocking_notes": "All 15 internal L2 findings across Rounds 1-4 and both Codex findings (durable permission override persistence across resolvers in platform-settings and studio-catalog; browser HTML manual input binding forms and correction flow in CMDR Studio) fixed and regression-tested; L2 Round 5 L2_APPROVE at final HEAD 205fd4a5"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 52051569703,
+      "engineering-kernel-full": 52051569612
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 52108539831,
+      "engineering-kernel-full": 52108539837,
+      "joint-tree-tests": 52108539846,
+      "event-search-inspection-local-http": 52108539885
+    },
+    "capabilities_mounted_product_verified": [
+      "CAP-STD-001",
+      "CAP-STD-002",
+      "CAP-STD-003",
+      "CAP-STD-004",
+      "CAP-STD-005",
+      "CAP-STD-007",
+      "CAP-STD-008",
+      "CAP-STD-009",
+      "CAP-STD-015",
+      "CAP-STD-016",
+      "CAP-SET-004",
+      "CAP-SET-009"
+    ],
+    "additional_closures": [
+      "Settled E12-PROD-003A-HTTPINV and PR #272 against 590f8925",
+      "Flipped final 9 PARTIAL UI obligations to COMPLETE (262/262 all actionable complete, 35/35 PRODUCT_VERIFIED & VERIFIED_BOUNDED)"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E12-PROD-005A-CERT"
+  ]
+}

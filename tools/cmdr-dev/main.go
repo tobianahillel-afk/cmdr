@@ -1418,10 +1418,14 @@ func printValue(v any, asJSON bool) {
 		fmt.Printf("preflight satisfied: %d\n", x.PreflightSatisfied)
 	case CertificationMatrixAuditSummary:
 		fmt.Printf("certification matrix dataset: %s\n", x.DatasetPath)
-		fmt.Printf("engaged: %d CAPs / %d obligations (%d complete, %d partial, %d absent, %d external_blocked, %d unverified; strict=%.2f%%)\n",
-			x.EngagedCapabilities, x.EngagedObligations, x.EngagedComplete, x.EngagedPartial, x.EngagedAbsent, x.EngagedExternalBlocked, x.EngagedUnverified, x.StrictCompletenessPercent)
+		fmt.Printf("engaged: %d CAPs / %d obligations (%d complete, %d partial, %d absent, %d blocked [internal=%d, decision=%d, third_party=%d, deployment=%d], %d unverified; strict=%.2f%%)\n",
+			x.EngagedCapabilities, x.EngagedObligations, x.EngagedComplete, x.EngagedPartial, x.EngagedAbsent, x.EngagedBlocked,
+			x.EngagedBlockerBreakdown.InternalDependencyPending, x.EngagedBlockerBreakdown.ProductDecisionPending,
+			x.EngagedBlockerBreakdown.ThirdPartyIntegrationPending, x.EngagedBlockerBreakdown.DeploymentValidationPending,
+			x.EngagedUnverified, x.StrictCompletenessPercent)
 		fmt.Printf("separate bounded preparations: %d CAPs / %d obligations\n", x.BoundedPrepCapabilities, x.BoundedPrepObligations)
-		fmt.Printf("verified canonical spec paths: %d\n", x.VerifiedSpecPaths)
+		fmt.Printf("verified canonical spec paths: %d (code files: %d, test files: %d, test symbols: %d)\n",
+			x.VerifiedSpecPaths, x.VerifiedCodeFiles, x.VerifiedTestFiles, x.VerifiedTestSymbols)
 		fmt.Printf("status: %s\n", x.Status)
 	default:
 		b, _ := json.MarshalIndent(v, "", "  ")

@@ -622,7 +622,7 @@ func evaluateTraceabilityDimension(root string, state CurrentState, graph WorkGr
 	res.Details = append(res.Details,
 		fmt.Sprintf("implementation ledger %d entries verified against spec baseline %s", ledger.Entries, ledger.ProductSpecBaseline),
 		fmt.Sprintf("decision registry %d decisions reconciled with work graph", dec.Decisions),
-		fmt.Sprintf("atomic certification matrix verified (%d engaged CAPs / %d obligations, strict=%.2f%%, %d separate bounded preps)", certMatrix.EngagedCapabilities, certMatrix.EngagedObligations, certMatrix.StrictCompletenessPercent, certMatrix.BoundedPrepCapabilities),
+		fmt.Sprintf("atomic certification matrix verified (%d engaged CAPs / %d obligations, strict=%.2f%%, %d verified test symbols, %d separate bounded preps)", certMatrix.EngagedCapabilities, certMatrix.EngagedObligations, certMatrix.StrictCompletenessPercent, certMatrix.VerifiedTestSymbols, certMatrix.BoundedPrepCapabilities),
 	)
 	return res
 }
