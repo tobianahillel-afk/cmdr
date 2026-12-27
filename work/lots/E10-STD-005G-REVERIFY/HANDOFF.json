@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:3cfcf84a9203e7add7c366bf2368d0a698f9754be41fcb8bf702790411b68800",
+  "runtime_tree_digest": "sha256:8730d48f08390d79a86f641d205fc0a4b0d37265337477c99c899008bfbe60a9",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -26,10 +26,10 @@
       "go -C tools/cmdr-dev run . mainline-health-gate --root ../.. --json"
     ],
     "test_results": {
-      "passed": 160,
+      "passed": 268,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 91.1,
+      "runtime_global_coverage_percent": 91.11,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },
@@ -40,7 +40,7 @@
   },
   "invariants": [
     "historical E10-STD-005A-OUTPUT/HANDOFF.json and prior settled E10-STD-005F-REVERIFY/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:3cfcf84a9203e7add7c366bf2368d0a698f9754be41fcb8bf702790411b68800 matches current product-runtime/studio-catalog tree",
+    "in-flight runtime_tree_digest sha256:8730d48f08390d79a86f641d205fc0a4b0d37265337477c99c899008bfbe60a9 matches current product-runtime/studio-catalog tree",
     "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge Increment 4 main SHA in Increment 5"
   ],
   "product_spec_mutated": false,
