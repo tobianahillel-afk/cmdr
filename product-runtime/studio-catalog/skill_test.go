@@ -1384,3 +1384,126 @@ func TestCAPSTD010_L2Round1SecurityAndLifecycleRegressions(t *testing.T) {
 		t.Fatalf("P3-4 expected cycle-detected dependency status, got %+v", valP34)
 	}
 }
+
+func TestCAPSTD010_CodexP2VersionedGraphAndSkillReturnContext(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemorySkillStore()
+	toolStore := NewInMemoryToolStore()
+	svc := NewSkillService(store, toolStore)
+
+	designer := NewAuthContext("designer-codex", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioSkillRead, PermStudioSkillManage).
+		WithEnvironment("env-prod", "env-prod")
+
+	// Codex P2 #1: Acyclic versioned graph A@2.0.0 -> B@1.0.0 -> A@1.0.0 (where A@1.0.0 has no deps) MUST validate cleanly and promote to available!
+	reqA := baseSkillDraftReq("skill-ver-a")
+	reqA.Purpose = "Regional enrichment for Slovakia and EU hosts" // Also verifies benign "akia" substring is not false-positived!
+	skA1, errEnv := svc.CreateDraftSkill(ctx, designer, reqA)
+	if errEnv != nil {
+		t.Fatalf("create skill-ver-a v1: %v", errEnv)
+	}
+	skA1RR, _, errEnv := svc.TransitionSkillState(ctx, designer, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: skA1.ID, ExpectedRevision: skA1.Revision, TargetState: SkillStateReviewReady, Reason: "review a1",
+	})
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	skA1Av, _, errEnv := svc.TransitionSkillState(ctx, designer, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: skA1.ID, ExpectedRevision: skA1RR.Revision, TargetState: SkillStateAvailable, Reason: "avail a1",
+	})
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+
+	reqB := baseSkillDraftReq("skill-ver-b")
+	reqB.SkillDependencies = []SkillDependencyRef{{SkillID: skA1.ID, PinnedVersion: "1.0.0", Required: true}}
+	skB1, errEnv := svc.CreateDraftSkill(ctx, designer, reqB)
+	if errEnv != nil {
+		t.Fatalf("create skill-ver-b v1: %v", errEnv)
+	}
+	skB1RR, _, errEnv := svc.TransitionSkillState(ctx, designer, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: skB1.ID, ExpectedRevision: skB1.Revision, TargetState: SkillStateReviewReady, Reason: "review b1",
+	})
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	if _, _, errEnv := svc.TransitionSkillState(ctx, designer, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: skB1.ID, ExpectedRevision: skB1RR.Revision, TargetState: SkillStateAvailable, Reason: "avail b1",
+	}); errEnv != nil {
+		t.Fatal(errEnv)
+	}
+
+	// Create A@2.0.0 depending on B@1.0.0 (which depends on A@1.0.0) -> strictly acyclic!
+	skA2, errEnv := svc.CreateSkillVersion(ctx, designer, CreateSkillVersionRequest{
+		TenantRef: "tenant-a", SkillID: skA1.ID, ExpectedRevision: skA1Av.Revision, NewSemVer: "2.0.0", Reason: "v2",
+	})
+	if errEnv != nil {
+		t.Fatal(errEnv)
+	}
+	skA2Upd, errEnv := svc.UpdateDraftSkill(ctx, designer, UpdateDraftSkillRequest{
+		TenantRef: "tenant-a", SkillID: skA2.ID, ExpectedRevision: skA2.Revision,
+		SkillDependencies: []SkillDependencyRef{{SkillID: skB1.ID, PinnedVersion: "1.0.0", Required: true}},
+		Reason:            "depend on B@1.0.0 which pins A@1.0.0",
+	})
+	if errEnv != nil {
+		t.Fatalf("update A@2.0.0 failed: %v", errEnv)
+	}
+	valA2, errEnv := svc.ValidateSkillContract(ctx, designer, ValidateSkillContractRequest{
+		TenantRef: "tenant-a", SkillID: skA2Upd.ID, Version: "2.0.0",
+	})
+	if errEnv != nil || !valA2.Valid || len(valA2.CyclePath) != 0 {
+		t.Fatalf("Codex P2 #1 failed: A@2.0.0 -> B@1.0.0 -> A@1.0.0 must be acyclic and valid, got %v %+v", errEnv, valA2)
+	}
+	skA2RR, _, errEnv := svc.TransitionSkillState(ctx, designer, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: skA2Upd.ID, ExpectedRevision: skA2Upd.Revision, TargetState: SkillStateReviewReady, Reason: "review a2",
+	})
+	if errEnv != nil {
+		t.Fatalf("promote A@2.0.0 to review-ready failed: %v", errEnv)
+	}
+	if _, _, errEnv := svc.TransitionSkillState(ctx, designer, TransitionSkillStateRequest{
+		TenantRef: "tenant-a", SkillID: skA2Upd.ID, ExpectedRevision: skA2RR.Revision, TargetState: SkillStateAvailable, Reason: "avail a2",
+	}); errEnv != nil {
+		t.Fatalf("promote A@2.0.0 to available failed: %v", errEnv)
+	}
+
+	// Codex P2 #2: Thread SkillStore through ProjectStudioContext, ProjectStudioCrossProductContext, and EvaluateStudioReturn!
+	ref, errEnv := svc.ProjectSkillForConsumer(ctx, designer, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: skA1.ID,
+		ConsumerProduct: "studio", ReturnOrigin: "/studio/skills/" + skB1.ID,
+	})
+	if errEnv != nil || ref.ReturnOrigin != "/studio/skills/"+skB1.ID || ref.ContextEnvelope == nil {
+		t.Fatalf("ProjectSkillForConsumer failed: %v %+v", errEnv, ref)
+	}
+	evalOK := EvaluateStudioReturn(ctx, designer, nil, toolStore, nil, *ref.ContextEnvelope, store)
+	if !evalOK.Allowed || evalOK.ReturnOrigin != "/studio/skills/"+skB1.ID {
+		t.Fatalf("Codex P2 #2 failed: EvaluateStudioReturn with SkillStore rejected valid skill route: %+v", evalOK)
+	}
+
+	projCtx := ProjectStudioContext(ctx, designer, nil, toolStore, nil, contextenvelope.Input{
+		SourceProduct: "Studio", DestinationProduct: "Studio",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "env-prod", EnvironmentTenantRef: "tenant-a",
+		ReturnOrigin: "/studio/skills/" + skB1.ID,
+	}, store)
+	if !projCtx.ProtectedRefsVisible || projCtx.ReturnOrigin != "/studio/skills/"+skB1.ID {
+		t.Fatalf("ProjectStudioContext with SkillStore rejected valid skill route: %+v", projCtx)
+	}
+
+	destAuth := NewStudioReturnRouteAuthorizer(designer, nil, toolStore, nil).WithSkillStore(store)
+	crossProj := ProjectStudioCrossProductContext(ctx, designer, nil, toolStore, nil, destAuth, contextenvelope.Input{
+		SourceProduct: "Studio", DestinationProduct: "Studio",
+		SourceTenantRef: "tenant-a", DestinationTenantRef: "tenant-a",
+		EnvironmentRef: "env-prod", EnvironmentTenantRef: "tenant-a",
+		ReturnOrigin: "/studio/skills/" + skB1.ID,
+	}, store)
+	if !crossProj.ProtectedRefsVisible || crossProj.ReturnOrigin != "/studio/skills/"+skB1.ID {
+		t.Fatalf("ProjectStudioCrossProductContext with SkillStore rejected valid skill route: %+v", crossProj)
+	}
+
+	// Negative check: revoking perm.studio.skill.read immediately fails closed on EvaluateStudioReturn!
+	noSkillRead := NewAuthContext("designer-codex", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
+	evalRevoked := EvaluateStudioReturn(ctx, noSkillRead, nil, toolStore, nil, *ref.ContextEnvelope, store)
+	if evalRevoked.Allowed || evalRevoked.ReturnOrigin == "/studio/skills/"+skB1.ID {
+		t.Fatalf("EvaluateStudioReturn must fail closed after skill.read revocation: %+v", evalRevoked)
+	}
+}

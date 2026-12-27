@@ -1024,7 +1024,7 @@ func containsPotentialSecretLiteral(raw string) bool {
 	}
 	lower := strings.ToLower(raw)
 	for _, marker := range []string{
-		"-----begin ", "private key", "sk-live-", "sk_live_", "sk_test_", "bearer ", "password=", "password:", "api_key=", "apikey=", "secret=", "token=", "akia",
+		"-----begin ", "private key", "sk-live-", "sk_live_", "sk_test_", "bearer ", "password=", "password:", "api_key=", "apikey=", "secret=", "token=",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
@@ -1656,7 +1656,7 @@ func (s *SkillService) UpdateDraftSkill(ctx context.Context, auth AuthContext, r
 			return nil, NewError(ErrorCodeInvalidInput, "invalid skill_dependencies", corrID, 400, false)
 		}
 		for _, d := range sd {
-			if d.SkillID == updated.ID {
+			if d.SkillID == updated.ID && d.PinnedVersion == updated.Version.SemVer {
 				return nil, NewError(ErrorCodeInvalidInput, "direct self-dependency cycle is forbidden", corrID, 400, false)
 			}
 		}
@@ -2022,7 +2022,7 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 			res.Dependencies = append(res.Dependencies, chk)
 			continue
 		}
-		if cycleMembers[sd.SkillID] {
+		if cycleMembers[skillVersionNodeKey(sd.SkillID, sd.PinnedVersion)] {
 			chk.Status = "cycle-detected"
 			chk.Reason = fmt.Sprintf("referenced skill %s@%s participates in dependency cycle (%s)", sd.SkillID, sd.PinnedVersion, strings.Join(res.CyclePath, " -> "))
 			res.Dependencies = append(res.Dependencies, chk)
@@ -2064,9 +2064,13 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 	return res
 }
 
+func skillVersionNodeKey(skillID, version string) string {
+	return strings.TrimSpace(skillID) + "@" + strings.TrimSpace(version)
+}
+
 func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, root *SkillDefinition) []string {
 	var cycle []string
-	visited := make(map[string]int) // 0=unvisited, 1=visiting, 2=done
+	visited := make(map[string]int) // 0=unvisited, 1=visiting, 2=done keyed by (skillID@version)
 	stack := make([]string, 0, 8)
 
 	var dfs func(cur *SkillDefinition) bool
@@ -2074,25 +2078,24 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 		if cur == nil {
 			return false
 		}
-		visited[cur.ID] = 1
-		stack = append(stack, cur.ID)
+		curKey := skillVersionNodeKey(cur.ID, cur.Version.SemVer)
+		visited[curKey] = 1
+		stack = append(stack, curKey)
 		for _, dep := range cur.SkillDependencies {
-			if visited[dep.SkillID] == 1 {
-				for idx, id := range stack {
-					if id == dep.SkillID {
+			depKey := skillVersionNodeKey(dep.SkillID, dep.PinnedVersion)
+			if visited[depKey] == 1 {
+				for idx, key := range stack {
+					if key == depKey {
 						cycle = append([]string(nil), stack[idx:]...)
-						cycle = append(cycle, dep.SkillID)
+						cycle = append(cycle, depKey)
 						return true
 					}
 				}
 			}
-			if visited[dep.SkillID] == 2 {
+			if visited[depKey] == 2 {
 				continue
 			}
 			next, err := s.store.GetByVersion(ctx, cur.TenantID, dep.SkillID, dep.PinnedVersion)
-			if err != nil {
-				next, err = s.store.Get(ctx, cur.TenantID, dep.SkillID)
-			}
 			if err != nil || next == nil || !EnvironmentVisibleToCaller(auth, next.EnvironmentID) || !dependencyEnvCompatible(root.EnvironmentID, next.EnvironmentID) {
 				continue
 			}
@@ -2101,7 +2104,7 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 			}
 		}
 		stack = stack[:len(stack)-1]
-		visited[cur.ID] = 2
+		visited[curKey] = 2
 		return false
 	}
 

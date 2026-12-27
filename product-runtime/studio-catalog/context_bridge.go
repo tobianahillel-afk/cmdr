@@ -668,8 +668,18 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Co
 	}, nil
 }
 
+func firstSkillStore(skills ...SkillStore) SkillStore {
+	for _, s := range skills {
+		if s != nil {
+			return s
+		}
+	}
+	return nil
+}
+
 // ProjectStudioContext computes destination authorization, freshness, environment compatibility,
 // and return-route authorization strictly server-side via StudioReturnRouteAuthorizer & StudioRouteRegistry (CTX-01 / CTX-02).
+// Optional skills binds a live SkillStore for /studio/skills/{skill_id} return-route re-authorization (STD-SKL-001).
 // For cross-product transitions targeting a foreign DestinationProduct, use ProjectStudioCrossProductContext
 // with the destination product's own DestinationContextAuthorizer.
 func ProjectStudioContext(
@@ -679,14 +689,15 @@ func ProjectStudioContext(
 	tools ToolStore,
 	calls ToolCallStore,
 	in contextenvelope.Input,
+	skills ...SkillStore,
 ) contextenvelope.Result {
-	authz := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls)
+	authz := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls).WithSkillStore(firstSkillStore(skills...))
 	return contextenvelope.ProjectServerAuthorized(ctx, in, authz, authz, studioRegistry)
 }
 
 // ProjectStudioCrossProductContext projects a Studio context envelope to a foreign destination product
 // using an explicit destination-owned DestinationContextAuthorizer while preserving live Studio
-// return-route authorization against StudioRouteRegistry (CTX-01 / CTX-02).
+// return-route authorization against StudioRouteRegistry (CTX-01 / CTX-02 / STD-SKL-001).
 func ProjectStudioCrossProductContext(
 	ctx context.Context,
 	auth AuthContext,
@@ -695,16 +706,17 @@ func ProjectStudioCrossProductContext(
 	calls ToolCallStore,
 	destAuth contextenvelope.DestinationContextAuthorizer,
 	in contextenvelope.Input,
+	skills ...SkillStore,
 ) contextenvelope.Result {
 	if !authorizeStudioCallerScope(auth, in.SourceTenantRef, in.EnvironmentRef) {
 		return contextenvelope.ProjectServerAuthorized(ctx, in, nil, nil, nil)
 	}
-	returnAuth := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls)
+	returnAuth := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls).WithSkillStore(firstSkillStore(skills...))
 	return contextenvelope.ProjectServerAuthorized(ctx, in, destAuth, returnAuth, studioRegistry)
 }
 
 // EvaluateStudioReturn re-authorizes a previously projected Studio Context Envelope on return
-// without ever resurrecting a tenant revoked from AuthorizedTenantSet or synthesizing revoked environments (CTX-04).
+// without ever resurrecting a tenant revoked from AuthorizedTenantSet or synthesizing revoked environments (CTX-04 / STD-SKL-001).
 func EvaluateStudioReturn(
 	ctx context.Context,
 	auth AuthContext,
@@ -712,6 +724,7 @@ func EvaluateStudioReturn(
 	tools ToolStore,
 	calls ToolCallStore,
 	envelope contextenvelope.Result,
+	skills ...SkillStore,
 ) contextenvelope.ReturnEvaluation {
 	explicitATS := auth.ExplicitAuthorizedTenants || auth.AuthorizedTenantSet != nil
 	var authTenants []string
@@ -736,7 +749,8 @@ func EvaluateStudioReturn(
 		AuthorizedTenants:      authTenants,
 		AuthorizedEnvironments: authEnvs,
 	}
-	return contextenvelope.EvaluateReturn(ctx, envelope, scope, NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls))
+	returnAuth := NewStudioReturnRouteAuthorizer(auth, catalog, tools, calls).WithSkillStore(firstSkillStore(skills...))
+	return contextenvelope.EvaluateReturn(ctx, envelope, scope, returnAuth)
 }
 
 // ContextualOwnerSurfaceNavigationLink pairs a validated CAP-STD-001 OwnerSurfaceNavigationLink
@@ -757,6 +771,7 @@ func (f *LibraryCatalogFacade) OpenOwningSurfaceWithContext(
 	tenantRef, assetID, returnOrigin string,
 	filters map[string]string,
 	correlationID string,
+	skills ...SkillStore,
 ) (*ContextualOwnerSurfaceNavigationLink, *ErrorEnvelope) {
 	link, errEnv := f.OpenOwningSurface(ctx, auth, tenantRef, assetID, returnOrigin, filters, correlationID)
 	if errEnv != nil {
@@ -772,6 +787,8 @@ func (f *LibraryCatalogFacade) OpenOwningSurfaceWithContext(
 		requiredPerm = PermStudioBuilderRead
 	} else if strings.HasPrefix(link.OwningSurface, "/studio/control-room") || strings.HasPrefix(link.OwningSurface, "/studio/tool-calls") {
 		requiredPerm = PermStudioControlRoomRead
+	} else if strings.HasPrefix(link.OwningSurface, "/studio/skills") {
+		requiredPerm = PermStudioSkillRead
 	}
 	if !auth.HasPermission(requiredPerm) {
 		return nil, NewPermissionDeniedError(requiredPerm, link.CorrelationID)
@@ -784,7 +801,7 @@ func (f *LibraryCatalogFacade) OpenOwningSurfaceWithContext(
 		EnvironmentRef:       envRef,
 		EnvironmentTenantRef: link.TenantID,
 		ReturnOrigin:         link.ReturnOrigin,
-	})
+	}, skills...)
 	if proj.Error != "" {
 		return nil, NewError(ErrorCodeInvalidInput, "context envelope rejected navigation parameters", link.CorrelationID, 400, false)
 	}
