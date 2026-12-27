@@ -29,7 +29,7 @@
       "passed": 282,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 91.15,
+      "runtime_global_coverage_percent": 91.16,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },

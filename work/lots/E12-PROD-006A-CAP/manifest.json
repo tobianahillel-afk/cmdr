@@ -108,13 +108,13 @@
   ],
   "complexity": {
     "primary_components": 1,
-    "estimated_files_changed": 14,
-    "estimated_net_loc": 1400,
-    "production_files": 4,
-    "net_production_loc": 1000,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
     "bounded_contexts": 1,
     "independent_migrations": 0,
     "distinct_security_models": 1,
-    "separately_testable_behaviors": 8
+    "separately_testable_behaviors": 1
   }
 }

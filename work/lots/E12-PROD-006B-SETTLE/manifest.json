@@ -98,7 +98,7 @@
   ],
   "complexity": {
     "primary_components": 1,
-    "estimated_files_changed": 14,
+    "estimated_files_changed": 8,
     "estimated_net_loc": 250,
     "production_files": 0,
     "net_production_loc": 0,

@@ -692,7 +692,11 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		}
 
 		tmpHeaderDrift := mutateMD(t, func(s string) string {
-			return strings.Replace(s, "E12-PROD-005A-CERT", "E11-REMED-008A-CERT", 1)
+			nl := strings.IndexByte(s, '\n')
+			if nl < 0 {
+				return s
+			}
+			return "# CMDR — Atomic Functional Certification Matrix (`E11-REMED-008A-CERT`)" + s[nl:]
 		})
 		if _, err := runCertificationMatrixAudit(tmpHeaderDrift); err == nil || !strings.Contains(err.Error(), "heading missing certification_lot") {
 			t.Fatalf("expected stale Markdown lot header to fail closed, got: %v", err)
