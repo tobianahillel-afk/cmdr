@@ -1,0 +1,108 @@
+{
+  "schema_version": 2,
+  "id": "E13-FINAL-002A-APP",
+  "title": "Lot 2 (P2 App Integration) — Unified CMDR HTTP Composition Root (F03) & Complete HTML PRG User Workflows (F04)",
+  "type": "task",
+  "parent": "E13-FINAL-000",
+  "goal": "Remediate F03 (extract importable case-search-workbench/workbench library, mount Command + Investigate + CMDR Studio + Platform Settings on one coherent unified CMDR HTTP composition root with shared durable stores, unified RouteRegistry, unified ReturnRouteAuthorizer, and documented local launch binary) and F04 (support real HTML browser PRG 303 See Other / in-screen confirmation & error workflows preserving context across all 44 HTML POST forms while keeping 100% of JSON API contracts intact).",
+  "product_refs": {
+    "capabilities": [
+      "CAP-CMD-101",
+      "CAP-INV-101",
+      "CAP-SET-004",
+      "CAP-SET-009",
+      "CAP-STD-001",
+      "CAP-STD-010"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-008",
+      "REQ-SEC-001"
+    ],
+    "screens": [
+      "INV-CAS-001",
+      "STD-SKL-001"
+    ],
+    "permissions": [],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/screen-routing-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/frontend-state-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E13-FINAL-001A-SEC"
+  ],
+  "allowed_paths": [
+    "product-runtime/case-search-workbench/**",
+    "product-runtime/command-investigate-host/**",
+    "product-runtime/work-queue/**",
+    "product-runtime/studio-catalog/**",
+    "product-runtime/platform-settings/**",
+    "product-runtime/investigation-timeline/**",
+    "engineering/**",
+    "work/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Audit findings F03 and F04 on main 76d6abc2"
+  ],
+  "outputs": [
+    "Unified CMDR HTTP composition root + runnable local server",
+    "Complete HTML browser PRG/feedback workflows across all 5 modules"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "JSON API contracts preserved without regression"
+  ],
+  "security_properties": [
+    "Unified server-side auth, CSRF, fail-closed cross-product return authorization"
+  ],
+  "acceptance_tests": [
+    "Unified app cross-product journey tests and HTML PRG form tests pass with -race"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "governed by registered performance targets",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "additive unified composition root and HTML content negotiation",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert Lot 2 PR commit cleanly",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E13-FINAL-001A-SEC merged on main"
+  ],
+  "definition_of_done": [
+    "F03 and F04 verified, L2-reviewed, and merged without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

@@ -3076,11 +3076,14 @@
       "id": "E12-PROD-006B-SETTLE",
       "type": "task",
       "title": "Increment 6 Post-Merge Settlement — Settle CAP-STD-010 (E10-STD-010A-SKILL) & Studio Reverifications",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E12-PROD-006A-CAP"
       ],
-      "unlocks": []
+      "unlocks": [
+        "E13-FINAL-000",
+        "E13-FINAL-001A-SEC"
+      ]
     },
     {
       "id": "E10-STD-010A-SKILL",
@@ -3090,6 +3093,86 @@
       "depends_on": [
         "E10-STD-005A-OUTPUT",
         "E12-PROD-006A-CAP"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E13-FINAL-000",
+      "title": "Targeted Final Remediation (F01-F09), Real Unified CMDR App Integration, Certification Hardening & Roadmap Continuation",
+      "type": "epic",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E12-PROD-006B-SETTLE"
+      ],
+      "unlocks": [
+        "E13-FINAL-001A-SEC"
+      ]
+    },
+    {
+      "id": "E13-FINAL-001A-SEC",
+      "title": "Lot 1 (P1 Security) — Remediate F01 Indirect Revocation Scrubbing & F02 Transitive Export Authorization",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E12-PROD-006B-SETTLE"
+      ],
+      "unlocks": [
+        "E13-FINAL-002A-APP"
+      ]
+    },
+    {
+      "id": "E13-FINAL-002A-APP",
+      "title": "Lot 2 (P2 App Integration) — Unified CMDR HTTP Composition Root (F03) & Complete HTML PRG User Workflows (F04)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E13-FINAL-001A-SEC"
+      ],
+      "unlocks": [
+        "E13-FINAL-003A-SKILL"
+      ]
+    },
+    {
+      "id": "E13-FINAL-003A-SKILL",
+      "title": "Lot 3 (P2 CAP-STD-010 & UX) — Transitive Skill Validation (F05), Return-Route Auth (F06), Full Skill UI (F07) & Remove Synthetic ui_state (F08)",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E13-FINAL-002A-APP"
+      ],
+      "unlocks": [
+        "E13-FINAL-004A-CERT"
+      ]
+    },
+    {
+      "id": "E13-FINAL-004A-CERT",
+      "title": "Lot 4 (P2 Certification Proofs) — Real Execution-Backed Verifier (F09), Horizontal Verification & Honest Final Recertification",
+      "type": "task",
+      "status": "PLANNED",
+      "depends_on": [
+        "E13-FINAL-003A-SKILL"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-005H-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) in Lot 1 (E13-FINAL-001A-SEC)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-005G-REVERIFY",
+        "E12-PROD-006B-SETTLE"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-INV-101K-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Lot 1 (E13-FINAL-001A-SEC)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-INV-101J-REVERIFY",
+        "E12-PROD-006B-SETTLE"
       ],
       "unlocks": []
     }

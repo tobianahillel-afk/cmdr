@@ -6350,5 +6350,32 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Delivers net-new CAP-STD-010 Skill Definition runtime, mounted HTTP/HTML surface, and consumer reuse projection, expands atomic certification matrix to 36 CAPs / 334 obligations, and settles Increment 5 + PR #274."
+  },
+  {
+    "pr_number": 276,
+    "title": "chore(cert,ledger): Increment 6 final settlement (E12-PROD-006B-SETTLE) — settle 11/11 ledger incl. CAP-STD-010 & reconcile PR #275",
+    "head_branch": "chore/e12-lot6-final-settlement",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Campaign E12-PROD-000 final post-merge settlement (E12-PROD-006B-SETTLE, zero runtime edits): settles all 11/11 implementation ledger entries (0 in_flight under --require-settled) including net-new CAP-STD-010 via E10-STD-010A-SKILL and Studio reverifications E10-STD-003H/004H/005H-REVERIFY & E10-STD-015B-REVERIFY against main db8e7140, settles E12-PROD-006A-CAP, reconciles PR #275, and certifies main with L2_APPROVE (1e613a46 at 0ba8d362) and independent final audit FINAL_CERTIFICATION_APPROVED (20e460f3); PR #276 CI PASS (kernel 52159611268, full-kernel 52159611288, joint-tree 52159611259), post-merge main 5/5 workflows PASS (kernel 52164765233, full-kernel 52164765190, joint-tree 52164765462, security-deep 52164773064 25/25, performance-deep 52164776794 20/20), squash-merged without --admin at 76d6abc2aad85876804b37dc8d80bfbea8588107.",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/implementation/ledger.json",
+      "engineering/state/current.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "work/graph.json",
+      "work/lots/E10-STD-003H-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-004H-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-005H-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-010A-SKILL/HANDOFF.json",
+      "work/lots/E10-STD-010A-SKILL/manifest.json",
+      "work/lots/E10-STD-015B-REVERIFY/HANDOFF.json",
+      "work/lots/E12-PROD-006A-CAP/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Closes E12-PROD-006B-SETTLE: zero-runtime final settlement of 11/11 ledger entries (including CAP-STD-010), PR #275 reconciliation, and verified 5/5 post-merge main CI on 76d6abc2."
   }
 ]

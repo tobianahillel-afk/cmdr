@@ -1,0 +1,114 @@
+{
+  "schema_version": 2,
+  "id": "E13-FINAL-000",
+  "title": "Targeted Final Remediation (F01-F09), Real Unified CMDR App Integration, Certification Hardening & Roadmap Continuation",
+  "type": "epic",
+  "parent": "",
+  "goal": "Remediate all 9 independent audit findings F01-F09 on main 76d6abc2 across 4 sequential verified PR lots (Lot 1 P1 indirect revocation & transitive export authz, Lot 2 unified CMDR HTTP app & full HTML user workflows, Lot 3 CAP-STD-010 transitive deps/return-route/HTML UI & synthetic ui_state removal, Lot 4 certification proof hardening & horizontal verification), then immediately continue the canonical product roadmap.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-INV-005",
+      "CAP-INV-006",
+      "CAP-INV-101",
+      "CAP-INV-103",
+      "CAP-INV-104",
+      "CAP-INV-105",
+      "CAP-INV-107",
+      "CAP-INV-109",
+      "CAP-INV-110",
+      "CAP-CMD-101",
+      "CAP-SET-004",
+      "CAP-SET-009",
+      "CAP-STD-010"
+    ],
+    "requirements": [
+      "REQ-PROD-005",
+      "REQ-PROD-006",
+      "REQ-PROD-014",
+      "REQ-PROD-016",
+      "REQ-PROD-020",
+      "REQ-SEC-001"
+    ],
+    "screens": [
+      "STD-SKL-001",
+      "INV-CAS-001"
+    ],
+    "permissions": [],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/frontend-state-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E12-PROD-006B-SETTLE"
+  ],
+  "allowed_paths": [
+    "engineering/**",
+    "work/**",
+    "tools/cmdr-dev/**",
+    "tests/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Independent post-E12-PROD-000 audit findings F01-F09 on main 76d6abc2",
+    "Canonical read-only Product Spec (82e630fc)"
+  ],
+  "outputs": [
+    "4 sequential verified PR lots (E13-FINAL-001A-SEC through E13-FINAL-004A-CERT)"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "No --admin merge bypass; every lot passes CI and independent read-only L2 review"
+  ],
+  "security_properties": [
+    "Fail-closed indirect revocation, transitive export provenance authz, owner-authorized return routes, zero synthetic ui_state overrides, and real execution-backed certification proofs"
+  ],
+  "acceptance_tests": [
+    "All 4 child lots pass CI, L2 review, and post-merge mainline verification"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "umbrella campaign epic decomposed into bounded task lots",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "umbrella epic metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert individual lot PRs cleanly without mutating historical handoffs",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY"
+  ],
+  "definition_of_ready": [
+    "E12-PROD-006B-SETTLE merged and verified on main (76d6abc2)"
+  ],
+  "definition_of_done": [
+    "E13-FINAL-001A-SEC through E13-FINAL-004A-CERT merged and certified on main"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 6,
+    "estimated_net_loc": 200,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}
