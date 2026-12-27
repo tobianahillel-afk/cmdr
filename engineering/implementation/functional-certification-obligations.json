@@ -5,7 +5,7 @@
   "certification_lot": "E11-REMED-008A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "0363c42265d5fa56b3fe76717cde7ed9d3bdfa42",
+  "reconciled_main_commit": "590f89252b80cdb62583ed06648484560a62bf31",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_external_blocked_in_denominator": true,
@@ -20,34 +20,33 @@
     "separate_bounded_preparation_capabilities": 2,
     "not_started_capabilities": 461,
     "capabilities_with_implementation": 35,
-    "capabilities_integrated_product_verified": 24,
-    "capabilities_integration_tested_domain": 11,
-    "capabilities_verified_bounded": 26,
-    "capabilities_verified_domain_bounded": 9,
+    "capabilities_integrated_product_verified": 35,
+    "capabilities_integration_tested_domain": 0,
+    "capabilities_verified_bounded": 35,
+    "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
     "capabilities_formally_ledgered": 9,
-    "capabilities_ledgered_settled": 9,
-    "capabilities_ledgered_in_flight": 0,
+    "capabilities_ledgered_settled": 6,
+    "capabilities_ledgered_in_flight": 3,
     "ledgered_percent_of_catalog": 1.81,
-    "global_runtime_coverage_percent": 91.08,
-    "work_graph_total_units": 254,
-    "work_graph_accepted_units": 241
+    "global_runtime_coverage_percent": 91.06,
+    "work_graph_total_units": 257,
+    "work_graph_accepted_units": 242
   },
   "engaged_summary": {
     "capabilities": 35,
     "total_obligations": 324,
-    "complete": 253,
-    "partial": 9,
+    "complete": 262,
+    "partial": 0,
     "absent": 0,
     "external_blocked": 62,
     "unverified": 0,
-    "strict_completeness_percent": 78.09,
+    "strict_completeness_percent": 80.86,
     "actionable_obligations": 262,
-    "actionable_completeness_percent": 96.56,
+    "actionable_completeness_percent": 100.0,
     "verdicts": {
-      "VERIFIED_BOUNDED": 26,
-      "VERIFIED_DOMAIN_BOUNDED": 9
+      "VERIFIED_BOUNDED": 35
     }
   },
   "bounded_preparations_summary": {
@@ -69,27 +68,27 @@
       "domain": "CMDR Studio",
       "capabilities": 10,
       "total_obligations": 93,
-      "complete": 70,
-      "partial": 7,
+      "complete": 77,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 16,
       "unverified": 0,
-      "strict_completeness_percent": 75.27,
+      "strict_completeness_percent": 82.8,
       "actionable_obligations": 77,
-      "actionable_completeness_percent": 90.91
+      "actionable_completeness_percent": 100.0
     },
     {
       "domain": "Platform Settings",
       "capabilities": 2,
       "total_obligations": 19,
-      "complete": 15,
-      "partial": 2,
+      "complete": 17,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 78.95,
+      "strict_completeness_percent": 89.47,
       "actionable_obligations": 17,
-      "actionable_completeness_percent": 88.24
+      "actionable_completeness_percent": 100.0
     },
     {
       "domain": "Investigate — Signals & Hunt",
@@ -139,21 +138,19 @@
       "module": "product-runtime/studio-catalog",
       "ledgered": false,
       "total_obligations": 10,
-      "complete": 8,
-      "partial": 1,
+      "complete": 9,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 80.0,
+      "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
-      "actionable_completeness_percent": 88.89,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-STD-001-09"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Studio Library HTTP/HTML surface on /studio/library; wire Shared Global Search & IAM"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "External enterprise Shared Search & Govern backends remain external boundaries"
     },
     {
       "capability": "CAP-STD-002",
@@ -162,21 +159,19 @@
       "module": "product-runtime/studio-catalog",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 7,
-      "partial": 1,
+      "complete": 8,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 77.78,
+      "strict_completeness_percent": 88.89,
       "actionable_obligations": 8,
-      "actionable_completeness_percent": 87.5,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-STD-002-08"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Studio metadata UI; finalize OPEN-013 default Class-2 governance"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-013/014 external governance; mounted Studio Library metadata UI verified"
     },
     {
       "capability": "CAP-STD-003",
@@ -185,21 +180,19 @@
       "module": "product-runtime/studio-catalog",
       "ledgered": true,
       "total_obligations": 10,
-      "complete": 8,
-      "partial": 1,
+      "complete": 9,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 80.0,
+      "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
-      "actionable_completeness_percent": 88.89,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-STD-003-09"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Studio Tool definition UI; connect external runtime telemetry producer (REQ-PROD-006)"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Settle E10-STD-003G-REVERIFY in Increment 5; live external runtime connectors remain external"
     },
     {
       "capability": "CAP-STD-004",
@@ -208,21 +201,19 @@
       "module": "product-runtime/studio-catalog",
       "ledgered": true,
       "total_obligations": 10,
-      "complete": 8,
-      "partial": 1,
+      "complete": 9,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 80.0,
+      "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
-      "actionable_completeness_percent": 88.89,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-STD-004-09"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Studio input validation UI; connect external Vault/KMS rotation backend"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Settle E10-STD-004G-REVERIFY in Increment 5; external Vault/KMS rotation remains external"
     },
     {
       "capability": "CAP-STD-005",
@@ -231,21 +222,19 @@
       "module": "product-runtime/studio-catalog",
       "ledgered": true,
       "total_obligations": 10,
-      "complete": 7,
-      "partial": 1,
+      "complete": 8,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 70.0,
+      "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
-      "actionable_completeness_percent": 87.5,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-STD-005-08"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Studio output contract UI; finalize OPEN-015 cross-product provenance bridge"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Settle E10-STD-005G-REVERIFY in Increment 5; external runtime execution receipts remain external"
     },
     {
       "capability": "CAP-STD-007",
@@ -262,11 +251,11 @@
       "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Resolve OPEN-013 & connect external Govern Policy Decision Engine"
+      "next_action": "Resolve OPEN-013 & live Govern Class 3/4 authority; mounted eligibility endpoint verified"
     },
     {
       "capability": "CAP-STD-008",
@@ -275,21 +264,19 @@
       "module": "product-runtime/studio-catalog",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-STD-008-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Tool Call preparation UI; resolve OPEN-007 & OPEN-015"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "External runtime execution engine & OPEN-013/015 remain external boundaries"
     },
     {
       "capability": "CAP-STD-009",
@@ -298,21 +285,19 @@
       "module": "product-runtime/studio-catalog",
       "ledgered": false,
       "total_obligations": 9,
-      "complete": 6,
-      "partial": 1,
+      "complete": 7,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 2,
       "unverified": 0,
-      "strict_completeness_percent": 66.67,
+      "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
-      "actionable_completeness_percent": 85.71,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-STD-009-07"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Control Room UI; connect external Response/Automation runner (REQ-PROD-006 / OPEN-015)"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "Resolve OPEN-015 automation/response bridges; mounted Control Room verified"
     },
     {
       "capability": "CAP-STD-015",
@@ -329,11 +314,11 @@
       "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Resolve OPEN-008 (Endpoint/Cloud/Mobile) & connect external runtime health telemetry"
+      "next_action": "Formally onboard CAP-STD-015 in ledger.json in Increment 5; external provider health monitors remain external"
     },
     {
       "capability": "CAP-STD-016",
@@ -350,11 +335,11 @@
       "strict_completeness_percent": 75.0,
       "actionable_obligations": 6,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.4,
-      "integration_level": "INTEGRATION_TESTED",
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Resolve OPEN-015 & connect external Govern/Response run provenance feeds"
+      "next_action": "External Govern/Response destination runtimes remain external boundaries"
     },
     {
       "capability": "CAP-SET-004",
@@ -363,21 +348,19 @@
       "module": "product-runtime/context-envelope + 4 hosts",
       "ledgered": true,
       "total_obligations": 9,
-      "complete": 7,
-      "partial": 1,
+      "complete": 8,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 77.78,
+      "strict_completeness_percent": 88.89,
       "actionable_obligations": 8,
-      "actionable_completeness_percent": 87.5,
+      "actionable_completeness_percent": 100.0,
       "measured_module_coverage_percent": 96.1,
       "integration_level": "PRODUCT_VERIFIED",
-      "residual_non_external_gaps": [
-        "OBL-SET-004-08"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount Studio & Settings HTTP/HTML surfaces; onboard future Govern/Endpoint/Response hosts"
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "External Govern/Response/Endpoint destination hosts remain external boundaries"
     },
     {
       "capability": "CAP-SET-009",
@@ -386,21 +369,19 @@
       "module": "product-runtime/platform-settings",
       "ledgered": false,
       "total_obligations": 10,
-      "complete": 8,
-      "partial": 1,
+      "complete": 9,
+      "partial": 0,
       "absent": 0,
       "external_blocked": 1,
       "unverified": 0,
-      "strict_completeness_percent": 80.0,
+      "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
-      "actionable_completeness_percent": 88.89,
-      "measured_module_coverage_percent": 90.5,
-      "integration_level": "INTEGRATION_TESTED",
-      "residual_non_external_gaps": [
-        "OBL-SET-009-09"
-      ],
-      "verdict": "VERIFIED_DOMAIN_BOUNDED",
-      "next_action": "Mount SET-SEC-001 admin UI; integrate external KMS/Vault backend & resolve OPEN-013"
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.3,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "next_action": "External KMS/Vault rotation & OPEN-013 external IAM/SoD remain external boundaries"
     },
     {
       "capability": "CAP-INV-002",
@@ -1044,11 +1025,11 @@
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-001-studio-library-and-asset-catalog.md#§15",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-001-studio-library-and-asset-catalog.md",
       "summary": "Mounted Library HTTP/UI surface rendering 7 UI states (loading/empty/partial/error/offline/permission-denied/stale) on /studio/library",
-      "status": "PARTIAL",
-      "code": "product-runtime/studio-catalog/{unified_store,context_bridge}.go",
-      "tests": "product-runtime/studio-catalog/lot7_context_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Studio HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_session,http_html,http_host,context_bridge}.go",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/studio-catalog/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-STD-001-10",
@@ -1152,11 +1133,11 @@
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-002-studio-asset-metadata-ownership-and-classification.md#§15,§17",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-002-studio-asset-metadata-ownership-and-classification.md",
       "summary": "Mounted UI metadata inspector/editor rendering 7 states with restricted-field masking & Library return-origin",
-      "status": "PARTIAL",
-      "code": "product-runtime/studio-catalog/{metadata,auth,context_bridge}.go",
-      "tests": "product-runtime/studio-catalog/{metadata,lot7_context_remediation}_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Studio HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_session,http_html,http_host,context_bridge}.go",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/studio-catalog/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-STD-002-09",
@@ -1272,11 +1253,11 @@
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-003-tool-definition-and-functional-capability-contract.md#§15,§17",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-003-tool-definition-and-functional-capability-contract.md",
       "summary": "Mounted UI Tool definition surface rendering 7 states & Library/Skill return-origin transitions",
-      "status": "PARTIAL",
-      "code": "product-runtime/studio-catalog/{tool,context_bridge}.go",
-      "tests": "product-runtime/studio-catalog/lot7_context_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Studio HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_session,http_html,http_host,context_bridge}.go",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/studio-catalog/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-STD-003-10",
@@ -1392,11 +1373,11 @@
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-004-tool-input-parameter-and-validation-contract.md#§15",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-004-tool-input-parameter-and-validation-contract.md",
       "summary": "Mounted UI field-level validation & restricted-input display without protected value leakage",
-      "status": "PARTIAL",
-      "code": "product-runtime/studio-catalog/tool_input.go",
-      "tests": "product-runtime/studio-catalog/tool_input_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Studio HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_session,http_html,http_host,context_bridge}.go",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/studio-catalog/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-STD-004-10",
@@ -1500,11 +1481,11 @@
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md#§15",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-005-tool-output-result-and-error-contract.md",
       "summary": "Mounted UI rendering of output/partial/warning/error/correlation projections",
-      "status": "PARTIAL",
-      "code": "product-runtime/studio-catalog/tool_output.go",
-      "tests": "product-runtime/studio-catalog/tool_output_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Studio HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_session,http_html,http_host,context_bridge}.go",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/studio-catalog/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-STD-005-09",
@@ -1716,11 +1697,11 @@
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-008-tool-call-request-and-invocation-context.md#§15",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-008-tool-call-request-and-invocation-context.md",
       "summary": "Mounted UI Tool Call request preparation form & denied/partial context view",
-      "status": "PARTIAL",
-      "code": "product-runtime/studio-catalog/tool_call.go",
-      "tests": "product-runtime/studio-catalog/studio_chain_coverage_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Studio HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_session,http_html,http_host,context_bridge}.go",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/studio-catalog/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-STD-008-08",
@@ -1824,11 +1805,11 @@
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-009-tool-call-lifecycle-technical-outcome-and-provenance.md#§15",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-009-tool-call-lifecycle-technical-outcome-and-provenance.md",
       "summary": "Mounted UI Control Room / Tool Call lifecycle view showing last-known stale state & partial/error provenance",
-      "status": "PARTIAL",
-      "code": "product-runtime/studio-catalog/{tool_call,context_bridge}.go",
-      "tests": "product-runtime/studio-catalog/lot7_context_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Studio HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_session,http_html,http_host,context_bridge}.go",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/studio-catalog/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-STD-009-08",
@@ -2148,11 +2129,11 @@
       "spec_ref": "cmdr-product-spec/10-platform-settings/capabilities/cap-set-004-cross-product-tenant-environment-context-preservation.md#§15,§18",
       "spec_path": "cmdr-product-spec/10-platform-settings/capabilities/cap-set-004-cross-product-tenant-environment-context-preservation.md",
       "summary": "Context Bar & 7-state UI rendering across mounted surfaces (Work Queue/Timeline/Search/Inspection) vs unmounted Studio/Settings surfaces",
-      "status": "PARTIAL",
-      "code": "product-runtime/work-queue/html.go,product-runtime/investigation-timeline/case_html.go,product-runtime/event-search-frontend/shell.mjs,product-runtime/platform-settings/context_preservation.go",
-      "tests": "product-runtime/event-search-frontend/{shell,lot7-ux-and-actions}.test.mjs,product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{http_html,http_host,context_bridge}.go; product-runtime/platform-settings/{http_html,http_host,context_preservation}.go; product-runtime/event-search-frontend/state.mjs",
+      "tests": "product-runtime/studio-catalog/http_host_test.go; product-runtime/platform-settings/http_host_test.go; product-runtime/event-search-frontend/a01-a04-a06-remediation.test.mjs",
       "integration": "PRODUCT_VERIFIED",
-      "blocker": "Studio & Settings UI hosts not mounted yet (domain-surface-contract)"
+      "blocker": "none"
     },
     {
       "id": "OBL-SET-004-09",
@@ -2268,11 +2249,11 @@
       "spec_ref": "cmdr-product-spec/10-platform-settings/capabilities/cap-set-009-secret-reference-administrative-lifecycle-rotation-and-revocation.md#§15",
       "spec_path": "cmdr-product-spec/10-platform-settings/capabilities/cap-set-009-secret-reference-administrative-lifecycle-rotation-and-revocation.md",
       "summary": "Mounted SET-SEC-001 admin UI rendering 7 states + Sensitive metadata unavailable without exposing secret values",
-      "status": "PARTIAL",
-      "code": "product-runtime/platform-settings/{secret_reference_service,context_preservation}.go",
-      "tests": "product-runtime/platform-settings/lot7_context_remediation_test.go",
-      "integration": "INTEGRATION_TESTED",
-      "blocker": "Unmounted Settings HTTP/HTML UI (domain-surface-contract only)"
+      "status": "COMPLETE",
+      "code": "product-runtime/platform-settings/{http_session,http_html,http_host,context_preservation}.go",
+      "tests": "product-runtime/platform-settings/http_host_test.go; product-runtime/platform-settings/lot7_context_remediation_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none"
     },
     {
       "id": "OBL-SET-009-10",

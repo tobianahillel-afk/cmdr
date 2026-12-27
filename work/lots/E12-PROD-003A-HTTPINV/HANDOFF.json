@@ -1,0 +1,66 @@
+{
+  "schema_version": 2,
+  "work_unit": "E12-PROD-003A-HTTPINV",
+  "title": "Increment 3 — Mount Real First-Party HTTP/HTML & CSRF-Protected POST Surfaces for Investigate and Command",
+  "result": "ACCEPTED",
+  "pull_request": 272,
+  "pr_head_commit": "020b2eff41b3e96c242044fa09627803fc91a71d",
+  "merged_commit": "590f89252b80cdb62583ed06648484560a62bf31",
+  "merged_tree_sha": "de654c407808843ab0d5c04629935af63f2ba7db",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "a00127c4-0e45-4149-87f1-bbaf30cc71da",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 3,
+    "non_blocking_notes": "All 3 Codex review findings (Case collection masking, Case detail PermEntityRead & telemetry object-link filtering, Event Search HTML POST PRG execution) and all 5 follow-up L2 findings fixed and regression-tested; zero P0/P1/P2/P3 at final HEAD 020b2eff"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 52037333375,
+      "engineering-kernel-full": 52037333438
+    },
+    "post_merge_main_runs": {
+      "engineering-kernel": 52040573526,
+      "engineering-kernel-full": 52040573448,
+      "command-investigate-readonly-host": 52040573438,
+      "investigation-timeline-runtime": 52040573431,
+      "command-work-queue-runtime": 52040573484,
+      "event-inspection-http-host": 52040573435,
+      "event-search-inspection-local-http": 52040573451,
+      "joint-tree-tests": 52040573459
+    },
+    "capabilities_mounted_product_verified": [
+      "CAP-INV-002",
+      "CAP-INV-005",
+      "CAP-INV-006",
+      "CAP-INV-101",
+      "CAP-INV-102",
+      "CAP-INV-103",
+      "CAP-INV-104",
+      "CAP-INV-105",
+      "CAP-INV-107",
+      "CAP-INV-108",
+      "CAP-INV-109",
+      "CAP-INV-110",
+      "CAP-CMD-102",
+      "CAP-CMD-103",
+      "CAP-CMD-104",
+      "CAP-CMD-105",
+      "CAP-CMD-106",
+      "CAP-CMD-107",
+      "CAP-CMD-108",
+      "CAP-CMD-109",
+      "CAP-CMD-110"
+    ],
+    "additional_closures": [
+      "Settled E12-PROD-002A-DOMAIN and E10-INV-101J-REVERIFY against 0363c422 (9/9 ledger settled)",
+      "Reconciled PR #271 into prs.json and PR_CLOSURE_REGISTER.md",
+      "Fixed TestT3_04 git log window in tests/e2e/tier3_pairwise/pr_traceability_test.go"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E12-PROD-004A-HTTPSTD"
+  ]
+}
