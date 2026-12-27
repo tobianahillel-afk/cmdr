@@ -1,4 +1,4 @@
-# CMDR — Atomic Functional Certification Matrix (`E12-PROD-006A-CAP`)
+# CMDR — Atomic Functional Certification Matrix (`E12-PROD-006B-SETTLE`)
 
 > [!IMPORTANT]
 > **Post-PR-#260 Atomic Recertification (`ENG-02` / `§85`):** This matrix replaces the withdrawn PR #260 coarse 12-row snapshot (`e359af88`, which aggregated 304 obligations and claimed unconditional full conformance). Every number below is deterministically computed from [functional-certification-obligations.json](functional-certification-obligations.json) and enforced fail-closed by `cmdr-dev certification-matrix-audit` and `cmdr-dev mainline-health-gate`.
@@ -6,10 +6,10 @@
 > - **Zero Artificial Inflation:** `CAP-INV-112` and `CAP-INV-114` are tracked in a dedicated Bounded Preparations section and excluded from the 36 engaged capabilities total.
 > - **Accessibility Honesty (`R-14`):** Scoped semantic HTML/ARIA and keyboard navigation behaviors are verified in automated Go/Node suites; no blanket WCAG 2.2 AA certification is claimed (see [INTERFACE-INTEGRATION-INVENTORY.md](INTERFACE-INTEGRATION-INVENTORY.md)).
 
-- **Campaign:** `E12-PROD-000` (Certification Lot `E12-PROD-006A-CAP`)
+- **Campaign:** `E12-PROD-000` (Certification Lot `E12-PROD-006B-SETTLE`)
 - **Canonical Product Spec Baseline:** `82e630fce3a7f6236e03709116eca6dd0a1acd40` (`cmdr-product-spec/**`, 0-byte diff invariant)
 - **Audited Reference Baseline:** `e359af88c269b289f36e5c6bfc1591c337aac79c` (PR #260)
-- **Reconciled Runtime `main` Commit:** `d8aebdffd73b34243a0905154d1b322380b286ad` (PR #274, `E12-PROD-005A-CERT`)
+- **Reconciled Runtime `main` Commit:** `db8e7140fc8c808124cad00d06088e366213ec81` (PR #275, `E12-PROD-006A-CAP`)
 - **Remediation Register:** [POST-PR260-REMEDIATION-REGISTER.md](POST-PR260-REMEDIATION-REGISTER.md)
 - **Integration & UX Inventory:** [INTERFACE-INTEGRATION-INVENTORY.md](INTERFACE-INTEGRATION-INVENTORY.md)
 - **Overall Matrix Verdict:** `CERTIFIED_BOUNDED_HONEST_RECERTIFICATION`
@@ -26,7 +26,7 @@
 | 4 | Capabilities Product-Wired & HTTP/UI Verified | **36 / 36** | **all engaged (36/36)** | All 36 engaged capabilities across Investigate (13), Command (10), CMDR Studio (11, incl. `CAP-STD-010` `/studio/skills`), and Platform Settings (2) are `PRODUCT_VERIFIED` with mounted server-authorized HTTP/HTML surfaces; unmounted `/studio/builder` and `/settings/{general,tenants,environments}` remain honestly marked `domain-surface-contract` |
 | 5 | Capabilities Verified in Bounded Scope | **36 `VERIFIED_BOUNDED`** | **36 / 36** (0 `VERIFIED_DOMAIN_BOUNDED`, 0 `PARTIAL_BOUNDED`) | All 36 engaged capabilities hold **0 first-party gaps** (270/270 actionable obligations `COMPLETE` with A05 disk-verified Go AST & `node:test` symbol proofs, 270/334 = 80.84% strict completeness); 64 `BLOCKED` obligations classified across 4 canonical A08 categories (29 internal CMDR deps, 29 product `OPEN-*` decisions, 6 third-party integrations, 0 deployment validation) |
 | 6 | Capabilities Fully Verified Unbounded | **0 / 498** | **0.00%** | Every engaged CAP has >= 1 `BLOCKED` dependency (across internal CMDR deps, `OPEN-*` decisions, or third-party integrations) (`OPEN-007/008/013/014/015`, `REQ-PROD-006`, external Govern/IAM/KMS/SIEM/Export/Reporting) |
-| 7 | Capabilities Formally Registered in Ledger | **10 / 498** | **2.01%** of catalog | **6 settled, 4 in-flight** (`E10-STD-003H/004H/005H-REVERIFY` & `E10-STD-015B-REVERIFY` in-flight for Increment 6 `studio-catalog` additions; `CAP-STD-010` formal onboarding via `E10-STD-010A-SKILL` queued in post-merge `E12-PROD-006B-SETTLE` -> 11/11 settled); distinct from work-graph acceptance (248/263 units) |
+| 7 | Capabilities Formally Registered in Ledger | **11 / 498** | **2.21%** of catalog | **11 settled, 0 in-flight** (`implementation-ledger-audit --require-settled` PASS; includes net-new `CAP-STD-010` via `E10-STD-010A-SKILL`, reconciled `CAP-STD-015` via `E10-STD-015A-LEDGER`, and settled `E10-STD-003H/004H/005H/015B-REVERIFY`); distinct from work-graph acceptance (254/264 units) |
 
 ---
 
@@ -60,14 +60,14 @@
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|---|---|
 | `CAP-STD-001` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External enterprise Shared Search & Govern backends remain external boundaries |
 | `CAP-STD-002` | CMDR Studio | 9 | 8 | 0 | 0 | 1 | 0 | 88.89% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-013/014 external governance; mounted Studio Library metadata UI verified |
-| `CAP-STD-003` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Live external runtime connectors remain external |
-| `CAP-STD-004` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Vault/KMS rotation remains external |
-| `CAP-STD-005` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External runtime execution receipts remain external |
+| `CAP-STD-003` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via post-merge E10-STD-003H/004H/005H-REVERIFY (PR #275); only upstream/external blockers remain. |
+| `CAP-STD-004` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via post-merge E10-STD-003H/004H/005H-REVERIFY (PR #275); only upstream/external blockers remain. |
+| `CAP-STD-005` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via post-merge E10-STD-003H/004H/005H-REVERIFY (PR #275); only upstream/external blockers remain. |
 | `CAP-STD-007` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-013 & live Govern Class 3/4 authority; mounted eligibility endpoint verified |
 | `CAP-STD-008` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External runtime execution engine & OPEN-013/015 remain external boundaries |
 | `CAP-STD-009` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-015 automation/response bridges; mounted Control Room verified |
-| `CAP-STD-010` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settle post-merge in E12-PROD-006B-SETTLE to formally register CAP-STD-010 (E10-STD-010A-SKILL) in ledger.json; STD-4 publishing/deployment and OPEN-013 remain bounded |
-| `CAP-STD-015` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Formally ledgered (E10-STD-015A-LEDGER; E10-STD-015B-REVERIFY in-flight pending E12-PROD-006B-SETTLE); external LLM/Vault providers & OPEN-008 remain blocked |
+| `CAP-STD-010` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via E10-STD-010A-SKILL (11/11 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain. |
+| `CAP-STD-015` | CMDR Studio | 9 | 7 | 0 | 0 | 2 | 0 | 77.78% | 7/7 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015B-REVERIFY (PR #275); only OPEN-008 & external KMS/Provider connectors remain. |
 | `CAP-STD-016` | CMDR Studio | 8 | 6 | 0 | 0 | 2 | 0 | 75.00% | 6/6 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Govern/Response destination runtimes remain external boundaries |
 | `CAP-SET-004` | Platform Settings | 9 | 8 | 0 | 0 | 1 | 0 | 88.89% | 8/8 | 96.1% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External Govern/Response/Endpoint destination hosts remain external boundaries |
 | `CAP-SET-009` | Platform Settings | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.4% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External KMS/Vault rotation & OPEN-013 external IAM/SoD remain external boundaries |
@@ -105,7 +105,7 @@
    - `PRODUCT_DECISION_PENDING`: **29 engaged + 2 prep = 31** — active canonical `OPEN-*` decisions (`OPEN-007`, `OPEN-008`, `OPEN-013`, `OPEN-014`, `OPEN-015`, plus capability §26 decisions).
    - `THIRD_PARTY_INTEGRATION_PENDING`: **6 engaged + 0 prep = 6** — external KMS/Vault/HSM, LLM Model Providers/vendor integrations, SIEM/EDR telemetry pipelines, enterprise SSO/IdP, and external Customer/Contract source (`ADR-0008`).
    - `DEPLOYMENT_VALIDATION_PENDING`: **0 primary** (6 rows carry secondary production-infrastructure / multi-host / WORM custody deployment validation dimensions).
-3. **Net-New Capability Delivery (`CAP-STD-010`):** `E12-PROD-006A-CAP` delivers net-new `CAP-STD-010` (Skill Definition and Reusable Capability Contract, `OBJ-SKILL`, `STD-SKL-001`, 0 `OPEN-*`, 8/8 actionable `COMPLETE`, `PRODUCT_VERIFIED`, `VERIFIED_BOUNDED`); post-merge settlement `E12-PROD-006B-SETTLE` settles the 4 in-flight Studio reverifications and registers `E10-STD-010A-SKILL` (`11/11` settled, `0 in_flight`).
+3. **Net-New Capability Delivery & Final Settlement (`CAP-STD-010`):** `E12-PROD-006A-CAP` (PR #275 `db8e7140fc8c808124cad00d06088e366213ec81`) delivered net-new `CAP-STD-010` (Skill Definition and Reusable Capability Contract, `OBJ-SKILL`, `STD-SKL-001`, 0 `OPEN-*`, 8/8 actionable `COMPLETE`, `PRODUCT_VERIFIED`, `VERIFIED_BOUNDED`), and `E12-PROD-006B-SETTLE` settles all 4 Studio reverifications (`E10-STD-003H/004H/005H/015B-REVERIFY`) and formally registers `E10-STD-010A-SKILL` (`11/11` settled, `0 in_flight`).
 
 ---
 
