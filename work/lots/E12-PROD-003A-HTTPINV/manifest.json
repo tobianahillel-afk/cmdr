@@ -58,6 +58,7 @@
     "product-runtime/command-investigate-host/**",
     "product-runtime/context-envelope/**",
     "tools/cmdr-dev/**",
+    "tests/e2e/**",
     "engineering/**",
     "work/**"
   ],

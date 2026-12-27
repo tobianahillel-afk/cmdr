@@ -69,18 +69,17 @@ func TestT3_04_TraceabilityFromPRsToMainline_F11_F12_F14(t *testing.T) {
 		prMap[pr.PRNumber] = pr
 	}
 
-	// Check PR #230, #231, #232 in Git history
-	// PR #231 and #232 exist in git log on main
-	gitLogRes := harness.RunCmd(ctx, root, nil, "git", "log", "-n", "50", "--oneline")
+	// Check PR #231 and #232 exist in Git history on HEAD ancestry (unbounded so advancing mainline never evicts them)
+	gitLogRes := harness.RunCmd(ctx, root, nil, "git", "log", "--oneline")
 	if gitLogRes.ExitCode != 0 {
 		t.Fatalf("git log failed: %s", gitLogRes.Stderr)
 	}
 
 	if !strings.Contains(gitLogRes.Stdout, "#231") {
-		t.Fatalf("PR #231 commit not found in recent git history on main")
+		t.Fatalf("PR #231 commit not found in git history")
 	}
 	if !strings.Contains(gitLogRes.Stdout, "#232") {
-		t.Fatalf("PR #232 commit not found in recent git history on main")
+		t.Fatalf("PR #232 commit not found in git history")
 	}
 
 	// 2. Inspect engineering/state/current.json (F12)
