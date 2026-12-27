@@ -901,10 +901,25 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 		timeEndStr = tt.UTC().Format(time.RFC3339)
 	}
 
-	authSources := h.cfg.Policy.AuthorizedSources(session.Principal, session.Tenant, session.Environment)
-	authSrcSet := make(map[string]bool, len(authSources))
-	for _, s := range authSources {
-		authSrcSet[s] = true
+	if len(rawSources) > 16 {
+		setStrictJSONHeaders(w)
+		unavailable(w, http.StatusBadRequest)
+		return
+	}
+	policySources := h.cfg.Policy.AuthorizedSources(session.Principal, session.Tenant, session.Environment)
+	authSources := make([]string, 0, len(policySources))
+	authSrcSet := make(map[string]bool, len(policySources))
+	for _, s := range policySources {
+		dec, rErr := h.cfg.ReadPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+			ActorRef:       session.Principal,
+			TenantRef:      session.Tenant,
+			EnvironmentRef: session.Environment,
+			Source:         s,
+		})
+		if rErr == nil && dec.Allowed && dec.TelemetryReadAllowed {
+			authSources = append(authSources, s)
+			authSrcSet[s] = true
+		}
 	}
 	reqSources := make([]string, 0, len(rawSources))
 	for _, sv := range rawSources {
@@ -1017,12 +1032,71 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 			"run_id":       finalJob.RunID,
 			"state":        finalJob.State,
 			"redirect_url": redirURL,
-			"job":          finalJob,
+			"job":          h.projectSubmittedJob(ctx, session, finalJob),
 		})
 		return
 	}
 	w.Header().Set("Location", redirURL)
 	writeSearchHTML(w, http.StatusSeeOther, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Search Executed</title></head><body><a href="`+html.EscapeString(redirURL)+`">View Search Job `+html.EscapeString(finalJob.ID)+`</a></body></html>`)
+}
+
+func (h *searchPageHandler) projectSubmittedJob(ctx context.Context, session Session, job eventsearch.SearchJob) browserSearchJobResponse {
+	canJobRead := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchJobRead)
+	canTelRead := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionTelemetryRead)
+	authSrcs := make(map[string]bool)
+	if canJobRead && canTelRead {
+		for _, s := range h.cfg.Policy.AuthorizedSources(session.Principal, session.Tenant, session.Environment) {
+			dec, err := h.cfg.ReadPolicy.EvaluateTelemetryRead(ctx, eventsearch.TelemetryReadRequest{
+				ActorRef:       session.Principal,
+				TenantRef:      session.Tenant,
+				EnvironmentRef: session.Environment,
+				JobID:          job.ID,
+				RunID:          job.RunID,
+				Source:         s,
+			})
+			if err == nil && dec.Allowed && dec.SearchJobReadAllowed && dec.TelemetryReadAllowed {
+				authSrcs[s] = true
+			}
+		}
+	}
+	refs := make([]browserSearchResultRef, 0)
+	for _, rr := range job.ResultRefs {
+		if authSrcs[rr.Source] {
+			refs = append(refs, browserSearchResultRef{Source: rr.Source, Ref: rr.Ref})
+		}
+	}
+	fails := make([]browserSourceFailure, 0)
+	for _, fs := range job.FailedSources {
+		if authSrcs[fs.Source] {
+			fails = append(fails, browserSourceFailure{Source: fs.Source, Code: fs.Code})
+		}
+	}
+	sources := make([]string, 0)
+	for _, s := range job.Provenance.Sources {
+		if authSrcs[s] {
+			sources = append(sources, s)
+		}
+	}
+	return browserSearchJobResponse{
+		Kind:            "search-job",
+		JobID:           job.ID,
+		RunID:           job.RunID,
+		ParentRunID:     job.Provenance.ParentRunID,
+		State:           job.State,
+		FunctionalState: string(job.State),
+		TenantRef:       job.Provenance.TenantRef,
+		EnvironmentRef:  job.Provenance.EnvironmentRef,
+		QueryRef:        job.Provenance.QueryRef,
+		QueryVersion:    job.Provenance.QueryVersion,
+		CorrelationID:   job.Provenance.CorrelationID,
+		TimeStart:       job.Provenance.TimeStart.UTC().Format(time.RFC3339Nano),
+		TimeEnd:         job.Provenance.TimeEnd.UTC().Format(time.RFC3339Nano),
+		Sources:         sources,
+		ResultRefs:      refs,
+		FailedSources:   fails,
+		SourceFreshness: []browserSourceFreshness{},
+		TotalMatches:    len(refs),
+	}
 }
 
 // NewUnifiedInvestigateHandlerWithPages composes the Event Inspection/Pivot handler,

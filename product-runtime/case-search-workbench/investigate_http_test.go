@@ -1428,12 +1428,69 @@ func TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm(t *testi
 
 	// Verify canReadLinkedObjectKind covers all canonical kinds + fail-closed default.
 	wb := &fullInvestigateWorkbenchHandler{ws: ws}
-	for _, kind := range []string{"case", "entity", "hypothesis", "artifact", "evidence", "finding", "incident", "hunt", "event"} {
+	for _, kind := range []string{"case", "entity", "hypothesis", "artifact", "evidence", "finding", "incident", "hunt", "telemetry-event"} {
 		if !wb.canReadLinkedObjectKind(ctx, aliceScope, kind) {
 			t.Fatalf("expected alice to read linked kind %s", kind)
 		}
 	}
-	if wb.canReadLinkedObjectKind(ctx, aliceScope, "unknown-kind") {
-		t.Fatal("unknown linked object kind must fail closed")
+	if wb.canReadLinkedObjectKind(ctx, aliceScope, "event") || wb.canReadLinkedObjectKind(ctx, aliceScope, "unknown-kind") {
+		t.Fatal("non-canonical/unknown linked object kind must fail closed")
+	}
+
+	// L2 P2-1: Link entity -> canonical "telemetry-event" and verify authorized Alice sees it,
+	// while case-only (no TelemetryRead) AND tel-nosrc (PermEntityRead + TelemetryRead WITHOUT edr source grant) do NOT!
+	if rTelLnk := postJSON("/investigate/cases/entities/link", "tok-alice-codex", aliceCSRF, map[string]any{
+		"case_id": caseID, "from_kind": "entity", "from_id": entOut.Entity.EntityID,
+		"to_kind": "telemetry-event", "to_id": "edr@ev-codex-1", "relation_type": "observed-in", "source_ref": "edr", "observed_at": now,
+	}); rTelLnk.Code != http.StatusCreated {
+		t.Fatalf("L2 P2-1: entity->telemetry-event link expected 201, got %d %s", rTelLnk.Code, rTelLnk.Body.String())
+	}
+	rAliceTel := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-alice-codex", "application/json")
+	if rAliceTel.Code != http.StatusOK || !strings.Contains(rAliceTel.Body.String(), "edr@ev-codex-1") {
+		t.Fatalf("L2 P2-1: authorized Alice must see telemetry-event object_link, got %d %s", rAliceTel.Code, rAliceTel.Body.String())
+	}
+	invSessions.byToken["tok-tel-nosrc-ent"] = InvestigateCallerScope{
+		PrincipalID: "tel-nosrc-ent", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		Permissions:      []string{casequeue.PermCaseRead, casequeue.PermEntityRead, search.PermissionTelemetryRead},
+		SourceAuthorizer: opAuth,
+		LiveAuthorizer: &stubLivePermAuth{scopeOK: true, allowed: map[string]bool{
+			casequeue.PermCaseRead: true, casequeue.PermEntityRead: true, search.PermissionTelemetryRead: true,
+		}},
+	}
+	rNoSrcTel := getReq("/investigate/cases/"+caseID+"?tab=entities", "tok-tel-nosrc-ent", "application/json")
+	if rNoSrcTel.Code != http.StatusOK || strings.Contains(rNoSrcTel.Body.String(), "edr@ev-codex-1") {
+		t.Fatalf("L2 P2-1: caller without source grant edr must NOT see telemetry-event object_link, got %d %s", rNoSrcTel.Code, rNoSrcTel.Body.String())
+	}
+
+	// L2 P1-2: Caller with PermCaseRead + PermCaseManage (WITHOUT PermIncidentRead / PermissionTelemetryRead)
+	// calling POST /investigate/cases/update MUST receive a masked Case (zero LinkedIncidentIDs, EventLinks, AuditTrail)!
+	caseMgrScope := InvestigateCallerScope{
+		PrincipalID: "case-mgr", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		Permissions: []string{casequeue.PermCaseRead, casequeue.PermCaseManage},
+		LiveAuthorizer: &stubLivePermAuth{scopeOK: true, allowed: map[string]bool{
+			casequeue.PermCaseRead: true, casequeue.PermCaseManage: true,
+		}},
+	}
+	invSessions.byToken["tok-case-mgr"] = caseMgrScope
+	var mgrCSRFOut map[string]any
+	_ = json.Unmarshal(getReq("/investigate/cases", "tok-case-mgr", "application/json").Body.Bytes(), &mgrCSRFOut)
+	mgrCSRF, _ := mgrCSRFOut["csrf_token"].(string)
+	cLatest, _ := ws.CaseStore.GetCase("tenant-a", caseID)
+	rUpdMask := postJSON("/investigate/cases/update", "tok-case-mgr", mgrCSRF, map[string]any{
+		"case_id": caseID, "expected_rev": cLatest.Revision,
+		"objective": "updated objective", "scope": "updated scope", "rationale": "benign update",
+	})
+	if rUpdMask.Code != http.StatusOK ||
+		strings.Contains(rUpdMask.Body.String(), "inc-restricted-999") ||
+		strings.Contains(rUpdMask.Body.String(), "ev-codex-1") {
+		t.Fatalf("L2 P1-2: POST /investigate/cases/update leaked restricted links: %d %s", rUpdMask.Code, rUpdMask.Body.String())
+	}
+	var updParsed struct {
+		Case casequeue.CaseRecord `json:"case"`
+	}
+	if err := json.Unmarshal(rUpdMask.Body.Bytes(), &updParsed); err != nil || len(updParsed.Case.AuditTrail) != 0 {
+		t.Fatalf("L2 P1-2: POST /investigate/cases/update must suppress AuditTrail on masked Case, got %+v", updParsed.Case)
 	}
 }

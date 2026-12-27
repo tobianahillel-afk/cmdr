@@ -1414,6 +1414,9 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			if !h.canReadLinkedObjectKind(ctx, caller, lnk.FromKind) || !h.canReadLinkedObjectKind(ctx, caller, lnk.ToKind) {
 				continue
 			}
+			if !h.isTelemetryObjectLinkAllowed(ctx, caller, lnk) {
+				continue
+			}
 			if h.isSubObjectRevoked(caller, lnk.FromKind, lnk.FromID) || h.isSubObjectRevoked(caller, lnk.ToKind, lnk.ToID) {
 				continue
 			}
@@ -1520,11 +1523,32 @@ func (h *fullInvestigateWorkbenchHandler) canReadLinkedObjectKind(ctx context.Co
 		return invCallerHasLivePerm(ctx, caller, casequeue.PermIncidentRead)
 	case "hunt":
 		return invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisRead)
-	case "event":
+	case "telemetry-event":
 		return invCallerHasLivePerm(ctx, caller, search.PermissionTelemetryRead)
 	default:
 		return false
 	}
+}
+
+func (h *fullInvestigateWorkbenchHandler) isTelemetryObjectLinkAllowed(ctx context.Context, caller InvestigateCallerScope, lnk casequeue.ObjectLinkRecord) bool {
+	checkEnd := func(kind, rawID string) bool {
+		if !strings.EqualFold(strings.TrimSpace(kind), "telemetry-event") {
+			return true
+		}
+		src := strings.TrimSpace(lnk.SourceRef)
+		evID := strings.TrimSpace(rawID)
+		if parts := strings.SplitN(evID, "@", 2); len(parts) == 2 {
+			if src == "" {
+				src = strings.TrimSpace(parts[0])
+			}
+			evID = strings.TrimSpace(parts[1])
+		}
+		return h.isEventLinkAllowed(ctx, caller, casequeue.CaseEventLink{
+			SourceRef: src,
+			EventRef:  evID,
+		})
+	}
+	return checkEnd(lnk.FromKind, lnk.FromID) && checkEnd(lnk.ToKind, lnk.ToID)
 }
 
 // -------------------------------------------------------------------------
@@ -1875,6 +1899,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseCreate(w http.ResponseWriter,
 			NextAction: in.NextAction, OwnerRef: in.OwnerRef, ContributorRefs: in.ContributorRefs,
 			InitialState: in.InitialState, Rationale: in.Rationale,
 		})
+		if err == nil {
+			rec = h.maskCaseForCaller(ctx, caller, rec)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
 	})
@@ -1897,6 +1924,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseUpdate(w http.ResponseWriter,
 			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, Objective: in.Objective,
 			Scope: in.Scope, NextAction: in.NextAction, Rationale: in.Rationale,
 		})
+		if err == nil {
+			rec = h.maskCaseForCaller(ctx, caller, rec)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
 	})
@@ -1919,6 +1949,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAssign(w http.ResponseWriter,
 			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, OwnerRef: in.OwnerRef,
 			ContributorRefs: in.ContributorRefs, Rationale: in.Rationale, FromCaseQueue: in.FromCaseQueue,
 		})
+		if err == nil {
+			rec = h.maskCaseForCaller(ctx, caller, rec)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
 	})
@@ -1938,6 +1971,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseTransition(w http.ResponseWri
 		rec, err := h.ws.Cases.TransitionState(ctx, toCaseCaller(ctx, caller), casequeue.TransitionCaseRequest{
 			CaseID: in.CaseID, ExpectedRevision: in.ExpectedRevision, TargetState: in.TargetState, Rationale: in.Rationale,
 		})
+		if err == nil {
+			rec = h.maskCaseForCaller(ctx, caller, rec)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
 	})
@@ -1956,6 +1992,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseLinkIncident(w http.ResponseW
 		}
 		ctxWithPrincipal := WithCommandIncidentPrincipal(ctx, caller.PrincipalID)
 		res, err := h.ws.Cases.LinkIncident(ctxWithPrincipal, toCaseCaller(ctx, caller), in.CaseID, in.ExpectedRevision, in.IncidentID, in.Rationale)
+		if err == nil {
+			res.Case = h.maskCaseForCaller(ctx, caller, res.Case)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"link": res}, st, msg
 	})
@@ -1971,6 +2010,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptHunt(w http.ResponseWri
 			return nil, http.StatusNotFound, "not-found"
 		}
 		rec, err := h.ws.Cases.AcceptHuntPromotion(ctx, toCaseCaller(ctx, caller), in.Promotion, in.Title)
+		if err == nil {
+			rec = h.maskCaseForCaller(ctx, caller, rec)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
 	})
@@ -1988,6 +2030,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptSearchLink(w http.Respo
 			}
 		}
 		rec, err := h.ws.Cases.AcceptEventSearchLink(ctx, toCaseCaller(ctx, caller), in.ExpectedRevision, in.Draft)
+		if err == nil {
+			rec = h.maskCaseForCaller(ctx, caller, rec)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
 	})
@@ -2005,6 +2050,9 @@ func (h *fullInvestigateWorkbenchHandler) routeCaseAcceptInspectionLink(w http.R
 			}
 		}
 		rec, err := h.ws.Cases.AcceptEventInspectionLink(ctx, toCaseCaller(ctx, caller), in.ExpectedRevision, in.Draft)
+		if err == nil {
+			rec = h.maskCaseForCaller(ctx, caller, rec)
+		}
 		st, msg := mapCaseErr(err)
 		return map[string]any{"case": rec}, st, msg
 	})

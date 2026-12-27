@@ -842,4 +842,66 @@ func TestSearchPageHTTP_FormSubmitExecutesSearchAndSecurity(t *testing.T) {
 		t.Fatalf("coordinator reject JSON expected 404, got %d", r.Code)
 	}
 	pol.Grant("alice", "tenant-a", "prod", eventsearch.PermissionSearchManage)
+
+	// L2 P3-2: JSON submit with >16 sources rejected with 400 (parity with form-urlencoded)!
+	manyJSONSources, _ := json.Marshal(map[string]any{"q": `host = "srv-submit"`, "sources": manySources})
+	reqManyJSON := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(string(manyJSONSources)))
+	reqManyJSON.Host = "cmdr.local"
+	reqManyJSON.Header.Set("Authorization", "Bearer tok-alice-sub")
+	reqManyJSON.Header.Set("Content-Type", "application/json")
+	reqManyJSON.Header.Set("X-CSRF-Token", aliceCSRF)
+	recManyJSON := httptest.NewRecorder()
+	unified.ServeHTTP(recManyJSON, reqManyJSON)
+	if recManyJSON.Code != http.StatusBadRequest {
+		t.Fatalf("L2 P3-2: >16 JSON sources expected 400, got %d", recManyJSON.Code)
+	}
+
+	// L2 P1-1 (a): Separate ReadPolicy revoking "edr" MUST block POST /investigate/event-search/submit with 403 (HTML & JSON) without executing a job!
+	sepReadPol := eventsearch.NewCanonicalTelemetryReadPolicy()
+	sepReadPol.GrantScope("alice", "tenant-a", "prod", true, true, true, true, true)
+	// Intentionally do NOT grant "edr" on sepReadPol while pol still allows "edr"!
+	sepPageH, err := NewSearchPageHandler(SearchPageConfig{
+		Sessions: sessions, Coordinator: coord, JobStore: jobStore, ExecStore: execStore,
+		Events: evStore, ReadPolicy: sepReadPol, Policy: pol, CSRFSecret: csrfSecret, Now: nowFn,
+	})
+	if err != nil {
+		t.Fatalf("sepPageH: %v", err)
+	}
+	beforeJobs, _ := jobStore.ListByTenant(ctx, "tenant-a")
+	for _, acc := range []string{"text/html", "application/json"} {
+		reqRevRP := httptest.NewRequest(http.MethodPost, "/investigate/event-search/submit", strings.NewReader(url.Values{
+			"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "source": {"edr"},
+		}.Encode()))
+		reqRevRP.Host = "cmdr.local"
+		reqRevRP.Header.Set("Authorization", "Bearer tok-alice-sub")
+		reqRevRP.Header.Set("Accept", acc)
+		reqRevRP.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		recRevRP := httptest.NewRecorder()
+		sepPageH.ServeHTTP(recRevRP, reqRevRP)
+		if recRevRP.Code != http.StatusForbidden {
+			t.Fatalf("L2 P1-1 (a): separate ReadPolicy revoking edr (%s) expected 403, got %d %s", acc, recRevRP.Code, recRevRP.Body.String())
+		}
+	}
+	afterJobs, _ := jobStore.ListByTenant(ctx, "tenant-a")
+	if len(afterJobs) != len(beforeJobs) {
+		t.Fatalf("L2 P1-1 (a): denied ReadPolicy submit must not create jobs: before=%d after=%d", len(beforeJobs), len(afterJobs))
+	}
+
+	// L2 P1-1 (b): Caller with PermissionSearchExecute (+ QueryRead/SearchManage/TelemetryRead) WITHOUT PermissionSearchJobRead
+	// MUST receive sanitized JSON with empty resultRefs and ZERO leaked ev-submit-1 or audit_trail!
+	pol.RevokePermission("alice", "tenant-a", "prod", eventsearch.PermissionSearchJobRead)
+	rNoJobRead := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "source": {"edr"},
+	})
+	pol.Grant("alice", "tenant-a", "prod", eventsearch.PermissionSearchJobRead)
+	if rNoJobRead.Code != http.StatusOK || strings.Contains(rNoJobRead.Body.String(), "ev-submit-1") || strings.Contains(rNoJobRead.Body.String(), "audit_trail") {
+		t.Fatalf("L2 P1-1 (b): JSON submit without PermissionSearchJobRead leaked ResultRefs or AuditTrail: %d %s", rNoJobRead.Code, rNoJobRead.Body.String())
+	}
+	// Verify projectSubmittedJob returns matched resultRefs when authorized AND zero audit_trail!
+	rAuthJSON := postForm("tok-alice-sub", "application/json", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "source": {"edr"},
+	})
+	if rAuthJSON.Code != http.StatusOK || !strings.Contains(rAuthJSON.Body.String(), "ev-submit-1") || strings.Contains(rAuthJSON.Body.String(), "audit_trail") {
+		t.Fatalf("L2 P1-1: authorized JSON submit expected sanitized browserSearchJobResponse with ev-submit-1 and zero audit_trail, got %d %s", rAuthJSON.Code, rAuthJSON.Body.String())
+	}
 }
