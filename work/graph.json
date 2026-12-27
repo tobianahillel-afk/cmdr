@@ -2941,7 +2941,7 @@
       "id": "E12-PROD-004A-HTTPSTD",
       "title": "Increment 4 — Mount Real First-Party HTTP/HTML Surfaces for Studio and Platform Settings",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E12-PROD-003A-HTTPINV"
       ],
@@ -2953,7 +2953,7 @@
       "id": "E12-PROD-005A-CERT",
       "title": "Increment 5 — Upgrade Certification Verifier (A05), 4-Category Blocker Taxonomy (A08), CAP-STD-015 Ledger Onboarding & Recalculation",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E12-PROD-004A-HTTPSTD"
       ],
@@ -2986,7 +2986,7 @@
       "id": "E10-STD-003G-REVERIFY",
       "type": "task",
       "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Increment 4",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-003F-REVERIFY",
         "E12-PROD-003A-HTTPINV"
@@ -2997,7 +2997,7 @@
       "id": "E10-STD-004G-REVERIFY",
       "type": "task",
       "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Increment 4",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004F-REVERIFY",
         "E12-PROD-003A-HTTPINV"
@@ -3008,10 +3008,21 @@
       "id": "E10-STD-005G-REVERIFY",
       "type": "task",
       "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Increment 4",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-005F-REVERIFY",
         "E12-PROD-003A-HTTPINV"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-015A-LEDGER",
+      "title": "Formal ledger reconciliation for pre-existing verified CAP-STD-015 runtime (studio-catalog-runtime)",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-STD-005A-OUTPUT",
+        "E12-PROD-004A-HTTPSTD"
       ],
       "unlocks": []
     }

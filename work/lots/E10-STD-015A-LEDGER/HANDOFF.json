@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-015A-LEDGER",
+  "result": "VERIFIED",
+  "implementation_commit": "4744eecd1883e1f7e3b6235de0cdce894b448258",
+  "final_validated_head": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
+  "pull_request": 273,
+  "evidence": {
+    "push_run": 52108539831,
+    "pull_request_run": 52051569703,
+    "contract": "STUDIO-DEPENDENCY-BOUNDARY-CONTRACT-V1",
+    "fixtures": 12,
+    "negative_fixtures": 8,
+    "runtime_files": 21,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 91.13,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "Formal ledger reconciliation of pre-existing verified CAP-STD-015 implementation (originally delivered in PR #254 4744eecd1883e1f7e3b6235de0cdce894b448258, hardened in PRs #262/#263/#264/#268, mounted on HTTP/HTML host and verified at main e1559b03a2c92e860a88a7b3dad9a8bef766ce78 in PR #273), explicitly distinguished from net-new capability delivery",
+    "Settled against post-squash main commit e1559b03a2c92e860a88a7b3dad9a8bef766ce78 (PR #273 engineering-kernel PR run 52051569703, post-merge push run 52108539831; studio-catalog package coverage 90.8%, global coverage 91.13%, gosec 0 findings)",
+    "Consumes Platform Settings canonical projections (product-runtime/platform-settings/dependency_projection.go and secret_reference.go) via permitted architecture edge without transferring ownership or revealing raw secret material",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": []
+}

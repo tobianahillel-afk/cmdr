@@ -2,23 +2,58 @@ package main
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	certificationObligationsJSONPath = "engineering/implementation/functional-certification-obligations.json"
 	certificationMatrixMarkdownPath  = "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md"
+
+	BlockerCategoryInternalDependency    = "INTERNAL_DEPENDENCY_PENDING"
+	BlockerCategoryProductDecision       = "PRODUCT_DECISION_PENDING"
+	BlockerCategoryThirdPartyIntegration = "THIRD_PARTY_INTEGRATION_PENDING"
+	BlockerCategoryDeploymentValidation  = "DEPLOYMENT_VALIDATION_PENDING"
 )
 
 type CertificationAccountingRules struct {
-	StrictCompletenessKeepsExternalBlocked bool `json:"strict_completeness_keeps_external_blocked_in_denominator"`
+	StrictCompletenessKeepsBlocked         bool `json:"strict_completeness_keeps_blocked_in_denominator"`
 	BoundedPreparationsExcludedFromEngaged bool `json:"bounded_preparations_excluded_from_engaged_totals"`
 	BlanketWCAG22AAClaimed                 bool `json:"blanket_wcag_2_2_aa_claimed"`
 	Unbounded100PercentConformanceClaimed  bool `json:"unbounded_100_percent_conformance_claimed"`
+}
+
+type CertificationBlockerBreakdown struct {
+	InternalDependencyPending    int `json:"internal_dependency_pending"`
+	ProductDecisionPending       int `json:"product_decision_pending"`
+	ThirdPartyIntegrationPending int `json:"third_party_integration_pending"`
+	DeploymentValidationPending  int `json:"deployment_validation_pending"`
+}
+
+func (b CertificationBlockerBreakdown) Total() int {
+	return b.InternalDependencyPending + b.ProductDecisionPending + b.ThirdPartyIntegrationPending + b.DeploymentValidationPending
+}
+
+func (b *CertificationBlockerBreakdown) Add(category string) {
+	switch category {
+	case BlockerCategoryInternalDependency:
+		b.InternalDependencyPending++
+	case BlockerCategoryProductDecision:
+		b.ProductDecisionPending++
+	case BlockerCategoryThirdPartyIntegration:
+		b.ThirdPartyIntegrationPending++
+	case BlockerCategoryDeploymentValidation:
+		b.DeploymentValidationPending++
+	}
 }
 
 type CertificationProductProgress struct {
@@ -44,43 +79,46 @@ type CertificationProductProgress struct {
 }
 
 type CertificationEngagedSummary struct {
-	Capabilities                  int            `json:"capabilities"`
-	TotalObligations              int            `json:"total_obligations"`
-	Complete                      int            `json:"complete"`
-	Partial                       int            `json:"partial"`
-	Absent                        int            `json:"absent"`
-	ExternalBlocked               int            `json:"external_blocked"`
-	Unverified                    int            `json:"unverified"`
-	StrictCompletenessPercent     float64        `json:"strict_completeness_percent"`
-	ActionableObligations         int            `json:"actionable_obligations"`
-	ActionableCompletenessPercent float64        `json:"actionable_completeness_percent"`
-	Verdicts                      map[string]int `json:"verdicts"`
+	Capabilities                  int                           `json:"capabilities"`
+	TotalObligations              int                           `json:"total_obligations"`
+	Complete                      int                           `json:"complete"`
+	Partial                       int                           `json:"partial"`
+	Absent                        int                           `json:"absent"`
+	Blocked                       int                           `json:"blocked"`
+	Unverified                    int                           `json:"unverified"`
+	StrictCompletenessPercent     float64                       `json:"strict_completeness_percent"`
+	ActionableObligations         int                           `json:"actionable_obligations"`
+	ActionableCompletenessPercent float64                       `json:"actionable_completeness_percent"`
+	BlockerBreakdown              CertificationBlockerBreakdown `json:"blocker_breakdown"`
+	Verdicts                      map[string]int                `json:"verdicts"`
 }
 
 type CertificationPrepSummary struct {
-	Capabilities              int      `json:"capabilities"`
-	CapabilityIDs             []string `json:"capability_ids"`
-	TotalObligations          int      `json:"total_obligations"`
-	Complete                  int      `json:"complete"`
-	Partial                   int      `json:"partial"`
-	Absent                    int      `json:"absent"`
-	ExternalBlocked           int      `json:"external_blocked"`
-	Unverified                int      `json:"unverified"`
-	StrictCompletenessPercent float64  `json:"strict_completeness_percent"`
+	Capabilities              int                           `json:"capabilities"`
+	CapabilityIDs             []string                      `json:"capability_ids"`
+	TotalObligations          int                           `json:"total_obligations"`
+	Complete                  int                           `json:"complete"`
+	Partial                   int                           `json:"partial"`
+	Absent                    int                           `json:"absent"`
+	Blocked                   int                           `json:"blocked"`
+	Unverified                int                           `json:"unverified"`
+	StrictCompletenessPercent float64                       `json:"strict_completeness_percent"`
+	BlockerBreakdown          CertificationBlockerBreakdown `json:"blocker_breakdown"`
 }
 
 type CertificationDomainRollup struct {
-	Domain                        string  `json:"domain"`
-	Capabilities                  int     `json:"capabilities"`
-	TotalObligations              int     `json:"total_obligations"`
-	Complete                      int     `json:"complete"`
-	Partial                       int     `json:"partial"`
-	Absent                        int     `json:"absent"`
-	ExternalBlocked               int     `json:"external_blocked"`
-	Unverified                    int     `json:"unverified"`
-	StrictCompletenessPercent     float64 `json:"strict_completeness_percent"`
-	ActionableObligations         int     `json:"actionable_obligations"`
-	ActionableCompletenessPercent float64 `json:"actionable_completeness_percent"`
+	Domain                        string                        `json:"domain"`
+	Capabilities                  int                           `json:"capabilities"`
+	TotalObligations              int                           `json:"total_obligations"`
+	Complete                      int                           `json:"complete"`
+	Partial                       int                           `json:"partial"`
+	Absent                        int                           `json:"absent"`
+	Blocked                       int                           `json:"blocked"`
+	Unverified                    int                           `json:"unverified"`
+	StrictCompletenessPercent     float64                       `json:"strict_completeness_percent"`
+	ActionableObligations         int                           `json:"actionable_obligations"`
+	ActionableCompletenessPercent float64                       `json:"actionable_completeness_percent"`
+	BlockerBreakdown              CertificationBlockerBreakdown `json:"blocker_breakdown"`
 }
 
 type CertificationCapabilityRow struct {
@@ -93,7 +131,7 @@ type CertificationCapabilityRow struct {
 	Complete                      int      `json:"complete"`
 	Partial                       int      `json:"partial"`
 	Absent                        int      `json:"absent"`
-	ExternalBlocked               int      `json:"external_blocked"`
+	Blocked                       int      `json:"blocked"`
 	Unverified                    int      `json:"unverified"`
 	StrictCompletenessPercent     float64  `json:"strict_completeness_percent"`
 	ActionableObligations         int      `json:"actionable_obligations"`
@@ -106,16 +144,23 @@ type CertificationCapabilityRow struct {
 }
 
 type CertificationObligationRow struct {
-	ID          string `json:"id"`
-	Cap         string `json:"cap"`
-	SpecRef     string `json:"spec_ref"`
-	SpecPath    string `json:"spec_path"`
-	Summary     string `json:"summary"`
-	Status      string `json:"status"`
-	Code        string `json:"code"`
-	Tests       string `json:"tests"`
-	Integration string `json:"integration"`
-	Blocker     string `json:"blocker"`
+	ID                         string   `json:"id"`
+	Cap                        string   `json:"cap"`
+	SpecRef                    string   `json:"spec_ref"`
+	SpecPath                   string   `json:"spec_path"`
+	Summary                    string   `json:"summary"`
+	Status                     string   `json:"status"`
+	Code                       string   `json:"code"`
+	Tests                      string   `json:"tests"`
+	Integration                string   `json:"integration"`
+	Blocker                    string   `json:"blocker"`
+	BlockerCategory            string   `json:"blocker_category,omitempty"`
+	BlockerOwnerRefs           []string `json:"blocker_owner_refs,omitempty"`
+	SecondaryBlockerCategories []string `json:"secondary_blocker_categories,omitempty"`
+	VerifiedTestSymbols        []string `json:"verified_test_symbols,omitempty"`
+	ExpectedBehavior           string   `json:"expected_behavior,omitempty"`
+	AuditedCommit              string   `json:"audited_commit,omitempty"`
+	PositiveNegativeVerified   bool     `json:"positive_negative_verified,omitempty"`
 }
 
 type CertificationObligationsDataset struct {
@@ -139,31 +184,44 @@ type CertificationObligationsDataset struct {
 }
 
 type CertificationMatrixAuditSummary struct {
-	DatasetPath                 string  `json:"dataset_path"`
-	MarkdownPath                string  `json:"markdown_path"`
-	EngagedCapabilities         int     `json:"engaged_capabilities"`
-	EngagedObligations          int     `json:"engaged_obligations"`
-	EngagedComplete             int     `json:"engaged_complete"`
-	EngagedPartial              int     `json:"engaged_partial"`
-	EngagedAbsent               int     `json:"engaged_absent"`
-	EngagedExternalBlocked      int     `json:"engaged_external_blocked"`
-	EngagedUnverified           int     `json:"engaged_unverified"`
-	StrictCompletenessPercent   float64 `json:"strict_completeness_percent"`
-	BoundedPrepCapabilities     int     `json:"bounded_prep_capabilities"`
-	BoundedPrepObligations      int     `json:"bounded_prep_obligations"`
-	VerifiedSpecPaths           int     `json:"verified_spec_paths"`
-	ForbiddenOverclaimsDetected int     `json:"forbidden_overclaims_detected"`
-	Status                      string  `json:"status"`
+	DatasetPath                 string                        `json:"dataset_path"`
+	MarkdownPath                string                        `json:"markdown_path"`
+	EngagedCapabilities         int                           `json:"engaged_capabilities"`
+	EngagedObligations          int                           `json:"engaged_obligations"`
+	EngagedComplete             int                           `json:"engaged_complete"`
+	EngagedPartial              int                           `json:"engaged_partial"`
+	EngagedAbsent               int                           `json:"engaged_absent"`
+	EngagedBlocked              int                           `json:"engaged_blocked"`
+	EngagedUnverified           int                           `json:"engaged_unverified"`
+	StrictCompletenessPercent   float64                       `json:"strict_completeness_percent"`
+	EngagedBlockerBreakdown     CertificationBlockerBreakdown `json:"engaged_blocker_breakdown"`
+	BoundedPrepCapabilities     int                           `json:"bounded_prep_capabilities"`
+	BoundedPrepObligations      int                           `json:"bounded_prep_obligations"`
+	BoundedPrepBlockerBreakdown CertificationBlockerBreakdown `json:"bounded_prep_blocker_breakdown"`
+	VerifiedSpecPaths           int                           `json:"verified_spec_paths"`
+	VerifiedCodeFiles           int                           `json:"verified_code_files"`
+	VerifiedTestFiles           int                           `json:"verified_test_files"`
+	VerifiedTestSymbols         int                           `json:"verified_test_symbols"`
+	ForbiddenOverclaimsDetected int                           `json:"forbidden_overclaims_detected"`
+	Status                      string                        `json:"status"`
 }
 
 var (
 	certificationCapIDPattern = regexp.MustCompile(`^CAP-[A-Z]+-[0-9]+$`)
+	mdObligationRowPattern    = regexp.MustCompile(`^\| ` + "`OBL-[A-Z0-9-]+`" + ` \|`)
+	mdCapabilityRowPattern    = regexp.MustCompile(`^\| ` + "`CAP-[A-Z]+-[0-9]+`" + ` \|`)
 	allowedObligationStatuses = map[string]bool{
-		"COMPLETE":         true,
-		"PARTIAL":          true,
-		"ABSENT":           true,
-		"EXTERNAL_BLOCKED": true,
-		"UNVERIFIED":       true,
+		"COMPLETE":   true,
+		"PARTIAL":    true,
+		"ABSENT":     true,
+		"BLOCKED":    true,
+		"UNVERIFIED": true,
+	}
+	allowedBlockerCategories = map[string]bool{
+		BlockerCategoryInternalDependency:    true,
+		BlockerCategoryProductDecision:       true,
+		BlockerCategoryThirdPartyIntegration: true,
+		BlockerCategoryDeploymentValidation:  true,
 	}
 	allowedEngagedVerdicts = map[string]bool{
 		"VERIFIED_BOUNDED":        true,
@@ -175,7 +233,7 @@ var (
 		"INTEGRATION_TESTED":    true,
 		"PRODUCT_WIRED":         true,
 		"PRODUCT_VERIFIED":      true,
-		"EXTERNAL_BLOCKED":      true,
+		"BLOCKED":               true,
 	}
 	forbiddenMatrixOverclaimsLower = []string{
 		"100.0%",
@@ -183,6 +241,16 @@ var (
 		"100%",
 		"wcag 2.2 aa certified",
 		"search-and-hunting",
+	}
+	disallowedExpectedBehaviorPlaceholders = map[string]bool{
+		"todo":     true,
+		"tbd":      true,
+		"n/a":      true,
+		"none":     true,
+		"pass":     true,
+		"verified": true,
+		"complete": true,
+		"ok":       true,
 	}
 )
 
@@ -220,10 +288,851 @@ func containsForbiddenMatrixText(lowerText string) (string, bool) {
 	return "", false
 }
 
+// expandCitedPaths deterministically expands comma/semicolon-separated repository paths
+// supporting single-level brace expansion (e.g. dir/{a,b}_test.go). Rejects wildcards,
+// traversal escapes, backslashes, nested/unbalanced braces, and paths outside approved roots.
+func expandCitedPaths(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+		return nil, fmt.Errorf("cited path list is empty or none")
+	}
+	var segments []string
+	var cur strings.Builder
+	depth := 0
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		switch ch {
+		case '{':
+			if depth > 0 {
+				return nil, fmt.Errorf("nested brace expansion is not allowed in %q", raw)
+			}
+			depth++
+			cur.WriteByte(ch)
+		case '}':
+			if depth == 0 {
+				return nil, fmt.Errorf("unbalanced closing brace in %q", raw)
+			}
+			depth--
+			cur.WriteByte(ch)
+		case ',', ';':
+			if depth == 0 {
+				s := strings.TrimSpace(cur.String())
+				if s == "" {
+					return nil, fmt.Errorf("empty path segment in %q", raw)
+				}
+				segments = append(segments, s)
+				cur.Reset()
+			} else {
+				cur.WriteByte(ch)
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	if depth != 0 {
+		return nil, fmt.Errorf("unbalanced opening brace in %q", raw)
+	}
+	if tail := strings.TrimSpace(cur.String()); tail != "" {
+		segments = append(segments, tail)
+	} else {
+		return nil, fmt.Errorf("trailing separator in %q", raw)
+	}
+
+	var expanded []string
+	seen := make(map[string]bool)
+	addClean := func(candidate string) error {
+		c := strings.TrimSpace(candidate)
+		if c == "" {
+			return fmt.Errorf("empty expanded path in %q", raw)
+		}
+		if strings.ContainsAny(c, `*?\`) || strings.HasPrefix(c, "/") || strings.Contains(c, "..") {
+			return fmt.Errorf("invalid or wildcard path %q in %q", c, raw)
+		}
+		cleaned := path.Clean(c)
+		if cleaned != c {
+			return fmt.Errorf("non-canonical path %q in %q", c, raw)
+		}
+		if !strings.HasPrefix(cleaned, "product-runtime/") && !strings.HasPrefix(cleaned, "tools/cmdr-dev/") {
+			return fmt.Errorf("path %q must reside under product-runtime/ or tools/cmdr-dev/", cleaned)
+		}
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			expanded = append(expanded, cleaned)
+		}
+		return nil
+	}
+
+	for _, seg := range segments {
+		openIdx := strings.IndexByte(seg, '{')
+		if openIdx < 0 {
+			if err := addClean(seg); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		closeIdx := strings.IndexByte(seg, '}')
+		if closeIdx <= openIdx+1 || strings.IndexByte(seg[closeIdx+1:], '{') >= 0 {
+			return nil, fmt.Errorf("malformed brace group in %q", seg)
+		}
+		prefix := seg[:openIdx]
+		suffix := seg[closeIdx+1:]
+		items := strings.Split(seg[openIdx+1:closeIdx], ",")
+		for _, item := range items {
+			it := strings.TrimSpace(item)
+			if it == "" {
+				return nil, fmt.Errorf("empty brace item in %q", seg)
+			}
+			if err := addClean(prefix + it + suffix); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(expanded) == 0 {
+		return nil, fmt.Errorf("no concrete paths resolved from %q", raw)
+	}
+	return expanded, nil
+}
+
+type parsedGoTestFile struct {
+	funcs    map[string]bool
+	subtests map[string]map[string]bool
+}
+
+func goTestingKindForName(name string) (string, bool) {
+	if name == "TestMain" {
+		return "", false
+	}
+	for _, spec := range []struct {
+		prefix string
+		kind   string
+	}{
+		{"Test", "T"},
+		{"Benchmark", "B"},
+		{"Fuzz", "F"},
+	} {
+		if !strings.HasPrefix(name, spec.prefix) {
+			continue
+		}
+		rest := name[len(spec.prefix):]
+		if rest != "" {
+			r, _ := utf8.DecodeRuneInString(rest)
+			if unicode.IsLower(r) {
+				return "", false
+			}
+		}
+		return spec.kind, true
+	}
+	return "", false
+}
+
+func isPointerToTestingType(expr ast.Expr, testingAliases map[string]bool, dotImported bool, wantType string) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.SelectorExpr:
+		id, ok := x.X.(*ast.Ident)
+		return ok && testingAliases[id.Name] && x.Sel != nil && x.Sel.Name == wantType
+	case *ast.Ident:
+		return dotImported && x.Name == wantType
+	default:
+		return false
+	}
+}
+
+func extractSingleTestingParamName(ft *ast.FuncType, testingAliases map[string]bool, dotImported bool, wantType string) (string, bool) {
+	if ft == nil || ft.Params == nil {
+		return "", false
+	}
+	if ft.TypeParams != nil && ft.TypeParams.NumFields() > 0 {
+		return "", false
+	}
+	if ft.Results != nil && ft.Results.NumFields() > 0 {
+		return "", false
+	}
+	if len(ft.Params.List) != 1 {
+		return "", false
+	}
+	field := ft.Params.List[0]
+	if len(field.Names) > 1 {
+		return "", false
+	}
+	if !isPointerToTestingType(field.Type, testingAliases, dotImported, wantType) {
+		return "", false
+	}
+	if len(field.Names) == 1 {
+		return field.Names[0].Name, true
+	}
+	return "", true
+}
+
+func collectGoSubtests(body *ast.BlockStmt, testingAliases map[string]bool, dotImported bool, wantType string, activeIdents map[string]bool, out map[string]bool) {
+	if body == nil || len(activeIdents) == 0 {
+		return
+	}
+	var walk func(n ast.Node, idents map[string]bool)
+	walk = func(n ast.Node, idents map[string]bool) {
+		if n == nil {
+			return
+		}
+		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 2 {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && sel.Sel.Name == "Run" {
+				if recv, ok := sel.X.(*ast.Ident); ok && idents[recv.Name] {
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						validCB := false
+						var nestedLit *ast.FuncLit
+						var nestedParam string
+						switch cb := call.Args[1].(type) {
+						case *ast.FuncLit:
+							if pName, ok := extractSingleTestingParamName(cb.Type, testingAliases, dotImported, wantType); ok {
+								validCB = true
+								nestedLit = cb
+								nestedParam = pName
+							}
+						case *ast.Ident, *ast.SelectorExpr:
+							validCB = true
+						}
+						if validCB {
+							if unq, err := strconv.Unquote(lit.Value); err == nil && unq != "" {
+								out[unq] = true
+							}
+							if nestedLit != nil && nestedLit.Body != nil {
+								nextIdents := make(map[string]bool, len(idents)+1)
+								for k, v := range idents {
+									nextIdents[k] = v
+								}
+								if nestedParam != "" && nestedParam != "_" {
+									nextIdents[nestedParam] = true
+								}
+								for _, st := range nestedLit.Body.List {
+									walk(st, nextIdents)
+								}
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			if call, ok := child.(*ast.CallExpr); ok {
+				walk(call, idents)
+				return false
+			}
+			return true
+		})
+	}
+	for _, st := range body.List {
+		walk(st, activeIdents)
+	}
+}
+
+func parseGoTestSymbols(absPath string, src []byte) (*parsedGoTestFile, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, absPath, src, 0)
+	if err != nil {
+		return nil, fmt.Errorf("parse Go test AST %s: %w", absPath, err)
+	}
+	testingAliases := make(map[string]bool)
+	dotImported := false
+	for _, imp := range file.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		unq, uErr := strconv.Unquote(imp.Path.Value)
+		if uErr != nil || unq != "testing" {
+			continue
+		}
+		if imp.Name == nil {
+			testingAliases["testing"] = true
+		} else if imp.Name.Name == "." {
+			dotImported = true
+		} else if imp.Name.Name != "_" {
+			testingAliases[imp.Name.Name] = true
+		}
+	}
+	out := &parsedGoTestFile{
+		funcs:    make(map[string]bool),
+		subtests: make(map[string]map[string]bool),
+	}
+	if len(testingAliases) == 0 && !dotImported {
+		return out, nil
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Name == nil || fn.Body == nil {
+			continue
+		}
+		name := fn.Name.Name
+		wantType, validName := goTestingKindForName(name)
+		if !validName {
+			continue
+		}
+		paramName, validSig := extractSingleTestingParamName(fn.Type, testingAliases, dotImported, wantType)
+		if !validSig {
+			continue
+		}
+		out.funcs[name] = true
+		if (wantType == "T" || wantType == "B") && paramName != "" && paramName != "_" {
+			subs := make(map[string]bool)
+			collectGoSubtests(fn.Body, testingAliases, dotImported, wantType, map[string]bool{paramName: true}, subs)
+			if len(subs) > 0 {
+				out.subtests[name] = subs
+			}
+		}
+	}
+	return out, nil
+}
+
+type jsTokKind int
+
+const (
+	jsTokIdent jsTokKind = iota + 1
+	jsTokString
+	jsTokPunct
+	jsTokOther
+)
+
+type jsToken struct {
+	kind jsTokKind
+	val  string
+}
+
+var jsRegexPrecedingKeywords = map[string]bool{
+	"return": true, "case": true, "throw": true, "typeof": true,
+	"void": true, "delete": true, "in": true, "of": true,
+	"yield": true, "await": true, "else": true, "do": true, "new": true,
+}
+
+// tokenizeJS lexes JS/MJS source respecting comments, quoted strings, nested template literals
+// (${...} brace stacks), and regex literals (/.../flags with [...] character classes).
+func tokenizeJS(src string) []jsToken {
+	n := len(src)
+	var toks []jsToken
+	isIdentStart := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+	}
+	isIdentPart := func(c byte) bool {
+		return isIdentStart(c) || (c >= '0' && c <= '9')
+	}
+	canPrecedeRegex := func() bool {
+		if len(toks) == 0 {
+			return true
+		}
+		last := toks[len(toks)-1]
+		if last.kind == jsTokIdent {
+			return jsRegexPrecedingKeywords[last.val]
+		}
+		if last.kind == jsTokPunct {
+			switch last.val {
+			case "(", "[", "{", ",", ";", ":", "?", "=", "!", "&", "|", "^", "~", "+", "-", "*", "%", "<", ">":
+				return true
+			}
+		}
+		return false
+	}
+
+	// templateStack tracks open brace depths inside `${ ... }` template interpolations.
+	var templateStack []int
+	braceDepth := 0
+	i := 0
+	skipTemplateChunk := func() {
+		for i < n {
+			if src[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if src[i] == '`' {
+				i++
+				toks = append(toks, jsToken{kind: jsTokOther, val: "`"})
+				return
+			}
+			if src[i] == '$' && i+1 < n && src[i+1] == '{' {
+				i += 2
+				braceDepth++
+				templateStack = append(templateStack, braceDepth)
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+				return
+			}
+			i++
+		}
+	}
+
+	for i < n {
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+			continue
+		}
+		if c == '/' && canPrecedeRegex() {
+			i++
+			inClass := false
+			for i < n && src[i] != '\n' {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if src[i] == '[' {
+					inClass = true
+				} else if src[i] == ']' {
+					inClass = false
+				} else if src[i] == '/' && !inClass {
+					i++
+					for i < n && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
+						i++
+					}
+					break
+				}
+				i++
+			}
+			toks = append(toks, jsToken{kind: jsTokOther, val: "/re/"})
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote := c
+			start := i
+			i++
+			for i < n {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if src[i] == quote {
+					raw := src[start : i+1]
+					i++
+					var val string
+					if quote == '"' {
+						if unq, err := strconv.Unquote(raw); err == nil {
+							val = unq
+						}
+					} else {
+						inner := raw[1 : len(raw)-1]
+						inner = strings.ReplaceAll(inner, `\'`, `'`)
+						inner = strings.ReplaceAll(inner, `\\`, `\`)
+						val = inner
+					}
+					toks = append(toks, jsToken{kind: jsTokString, val: val})
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '`' {
+			i++
+			skipTemplateChunk()
+			continue
+		}
+		if c == '{' {
+			braceDepth++
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+			i++
+			continue
+		}
+		if c == '}' {
+			if len(templateStack) > 0 && templateStack[len(templateStack)-1] == braceDepth {
+				templateStack = templateStack[:len(templateStack)-1]
+				braceDepth--
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+				i++
+				skipTemplateChunk()
+				continue
+			}
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+			i++
+			continue
+		}
+		if isIdentStart(c) {
+			start := i
+			i++
+			for i < n && isIdentPart(src[i]) {
+				i++
+			}
+			toks = append(toks, jsToken{kind: jsTokIdent, val: src[start:i]})
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			start := i
+			i++
+			for i < n && (isIdentPart(src[i]) || src[i] == '.') {
+				i++
+			}
+			toks = append(toks, jsToken{kind: jsTokOther, val: src[start:i]})
+			continue
+		}
+		toks = append(toks, jsToken{kind: jsTokPunct, val: string(c)})
+		i++
+	}
+	return toks
+}
+
+// extractNodeTestBindings parses ESM import and CommonJS require declarations from "node:test"
+// and returns the exact local identifier names bound to test/it (rejecting shadowed local function decls).
+func extractNodeTestBindings(toks []jsToken) map[string]bool {
+	bindings := make(map[string]bool)
+	n := len(toks)
+	for i := 0; i < n; i++ {
+		// ESM: import ... from "node:test"
+		if toks[i].kind == jsTokIdent && toks[i].val == "import" {
+			// Scan forward to `from "node:test"` within this statement
+			j := i + 1
+			fromIdx := -1
+			for j < n {
+				if toks[j].kind == jsTokPunct && toks[j].val == ";" {
+					break
+				}
+				if toks[j].kind == jsTokIdent && toks[j].val == "from" && j+1 < n && toks[j+1].kind == jsTokString {
+					if toks[j+1].val == "node:test" {
+						fromIdx = j
+					}
+					break
+				}
+				j++
+			}
+			if fromIdx < 0 {
+				continue
+			}
+			k := i + 1
+			// Optional default import: `import test from "node:test"` or `import test, { ... } from "node:test"`
+			if k < fromIdx && toks[k].kind == jsTokIdent {
+				bindings[toks[k].val] = true
+				k++
+				if k < fromIdx && toks[k].kind == jsTokPunct && toks[k].val == "," {
+					k++
+				}
+			}
+			// Optional named imports: `{ test, it as myIt }`
+			if k < fromIdx && toks[k].kind == jsTokPunct && toks[k].val == "{" {
+				k++
+				for k < fromIdx && !(toks[k].kind == jsTokPunct && toks[k].val == "}") {
+					if toks[k].kind == jsTokIdent {
+						exported := toks[k].val
+						local := exported
+						k++
+						if k+1 < fromIdx && toks[k].kind == jsTokIdent && toks[k].val == "as" && toks[k+1].kind == jsTokIdent {
+							local = toks[k+1].val
+							k += 2
+						}
+						if exported == "test" || exported == "it" || exported == "default" {
+							bindings[local] = true
+						}
+					} else {
+						k++
+					}
+				}
+			}
+			i = fromIdx + 1
+			continue
+		}
+		// CommonJS: const/let/var test = require("node:test") or const { test, it: myIt } = require("node:test")
+		if toks[i].kind == jsTokIdent && toks[i].val == "require" && i+3 < n &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" &&
+			toks[i+2].kind == jsTokString && toks[i+2].val == "node:test" &&
+			toks[i+3].kind == jsTokPunct && toks[i+3].val == ")" {
+			if i >= 2 && toks[i-1].kind == jsTokPunct && toks[i-1].val == "=" {
+				if toks[i-2].kind == jsTokIdent {
+					bindings[toks[i-2].val] = true
+				} else if toks[i-2].kind == jsTokPunct && toks[i-2].val == "}" {
+					openBrace := i - 3
+					for openBrace >= 0 && !(toks[openBrace].kind == jsTokPunct && toks[openBrace].val == "{") {
+						openBrace--
+					}
+					if openBrace >= 0 {
+						k := openBrace + 1
+						for k < i-2 {
+							if toks[k].kind == jsTokIdent {
+								exported := toks[k].val
+								local := exported
+								k++
+								if k+1 < i-2 && toks[k].kind == jsTokPunct && toks[k].val == ":" && toks[k+1].kind == jsTokIdent {
+									local = toks[k+1].val
+									k += 2
+								}
+								if exported == "test" || exported == "it" || exported == "default" {
+									bindings[local] = true
+								}
+							} else {
+								k++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	// Fail-closed against local `function <ident>(` shadowing any imported binding.
+	for i := 0; i+2 < n; i++ {
+		if toks[i].kind == jsTokIdent && toks[i].val == "function" && toks[i+1].kind == jsTokIdent && toks[i+2].kind == jsTokPunct && toks[i+2].val == "(" {
+			delete(bindings, toks[i+1].val)
+		}
+	}
+	return bindings
+}
+
+// jsOptionsObjHasSkipOrTodo inspects a `{ ... }` options object literal at toks[openIdx]
+// returning (closingIdx, hasSkipOrTodo, ok). Any `skip` or `todo` property whose value is
+// anything other than literal `false` is rejected fail-closed.
+func jsOptionsObjHasSkipOrTodo(toks []jsToken, openIdx int) (int, bool, bool) {
+	if openIdx >= len(toks) || toks[openIdx].kind != jsTokPunct || toks[openIdx].val != "{" {
+		return openIdx, false, false
+	}
+	depth := 0
+	for i := openIdx; i < len(toks); i++ {
+		if toks[i].kind == jsTokPunct {
+			if toks[i].val == "{" {
+				depth++
+				continue
+			}
+			if toks[i].val == "}" {
+				depth--
+				if depth == 0 {
+					return i, false, true
+				}
+				continue
+			}
+		}
+		if depth == 1 && (toks[i].kind == jsTokIdent || toks[i].kind == jsTokString) && (toks[i].val == "skip" || toks[i].val == "todo") {
+			prevOK := i > openIdx && toks[i-1].kind == jsTokPunct && (toks[i-1].val == "{" || toks[i-1].val == ",")
+			if !prevOK {
+				continue
+			}
+			if i+1 < len(toks) && toks[i+1].kind == jsTokPunct && toks[i+1].val == ":" {
+				if i+2 < len(toks) && toks[i+2].kind == jsTokIdent && toks[i+2].val == "false" &&
+					i+3 < len(toks) && toks[i+3].kind == jsTokPunct && (toks[i+3].val == "," || toks[i+3].val == "}") {
+					continue
+				}
+				return i, true, true
+			}
+			if i+1 < len(toks) && toks[i+1].kind == jsTokPunct && (toks[i+1].val == "," || toks[i+1].val == "}") {
+				return i, true, true
+			}
+		}
+	}
+	return len(toks), true, false
+}
+
+// splitJSCallArgs splits the top-level argument token index ranges [start, end) of a call
+// whose opening `(` is at toks[openParenIdx]. Returns (args, ok).
+func splitJSCallArgs(toks []jsToken, openParenIdx int) ([][2]int, bool) {
+	if openParenIdx >= len(toks) || toks[openParenIdx].kind != jsTokPunct || toks[openParenIdx].val != "(" {
+		return nil, false
+	}
+	var args [][2]int
+	depthParen, depthBrace, depthBracket := 1, 0, 0
+	argStart := openParenIdx + 1
+	for i := openParenIdx + 1; i < len(toks); i++ {
+		if toks[i].kind == jsTokPunct {
+			switch toks[i].val {
+			case "(":
+				depthParen++
+			case ")":
+				depthParen--
+				if depthParen == 0 && depthBrace == 0 && depthBracket == 0 {
+					if i > argStart {
+						args = append(args, [2]int{argStart, i})
+					}
+					return args, true
+				}
+			case "{":
+				depthBrace++
+			case "}":
+				if depthBrace > 0 {
+					depthBrace--
+				}
+			case "[":
+				depthBracket++
+			case "]":
+				if depthBracket > 0 {
+					depthBracket--
+				}
+			case ",":
+				if depthParen == 1 && depthBrace == 0 && depthBracket == 0 {
+					if i == argStart {
+						return nil, false
+					}
+					args = append(args, [2]int{argStart, i})
+					argStart = i + 1
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// parseNodeTestSymbols extracts active (non-skipped, non-todo) node:test calls bound strictly
+// to identifiers imported from "node:test", rejecting unresolved non-literal options variables.
+func parseNodeTestSymbols(src []byte) map[string]bool {
+	toks := tokenizeJS(string(src))
+	out := make(map[string]bool)
+	bindings := extractNodeTestBindings(toks)
+	if len(bindings) == 0 {
+		return out
+	}
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind != jsTokIdent || !bindings[toks[i].val] {
+			continue
+		}
+		if i > 0 {
+			prev := toks[i-1]
+			if prev.kind == jsTokPunct && prev.val == "." {
+				continue
+			}
+			if prev.kind == jsTokIdent && (prev.val == "new" || prev.val == "function") {
+				continue
+			}
+		}
+		if i+1 >= len(toks) || toks[i+1].kind != jsTokPunct || toks[i+1].val != "(" {
+			continue
+		}
+		args, ok := splitJSCallArgs(toks, i+1)
+		if !ok || (len(args) != 2 && len(args) != 3) {
+			continue
+		}
+		// Arg 0 must be a single non-empty string literal test name
+		if args[0][1]-args[0][0] != 1 || toks[args[0][0]].kind != jsTokString || strings.TrimSpace(toks[args[0][0]].val) == "" {
+			continue
+		}
+		name := toks[args[0][0]].val
+		if len(args) == 2 {
+			// 2-arg form: test("name", callback) — reject an object literal as 2nd arg (no callback!)
+			if toks[args[1][0]].kind == jsTokPunct && toks[args[1][0]].val == "{" {
+				continue
+			}
+			out[name] = true
+			continue
+		}
+		// 3-arg form: test("name", { ... }, callback) — 2nd arg MUST be an exact inline object literal
+		// with no truthy/dynamic skip/todo options (unresolved options variables fail closed!).
+		if toks[args[1][0]].kind != jsTokPunct || toks[args[1][0]].val != "{" {
+			continue
+		}
+		closeIdx, skipped, optsOK := jsOptionsObjHasSkipOrTodo(toks, args[1][0])
+		if !optsOK || skipped || closeIdx != args[1][1]-1 {
+			continue
+		}
+		// 3rd arg callback must be non-empty
+		if args[2][1] <= args[2][0] {
+			continue
+		}
+		out[name] = true
+	}
+	return out
+}
+
+type certificationSymbolIndex struct {
+	root       string
+	goFiles    map[string]*parsedGoTestFile
+	jsFiles    map[string]map[string]bool
+	gitCommits map[string]bool
+	headCommit string
+}
+
+func newCertificationSymbolIndex(root string) *certificationSymbolIndex {
+	return &certificationSymbolIndex{
+		root:       root,
+		goFiles:    make(map[string]*parsedGoTestFile),
+		jsFiles:    make(map[string]map[string]bool),
+		gitCommits: make(map[string]bool),
+	}
+}
+
+func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error {
+	if strings.HasSuffix(relFile, "_test.go") {
+		parsed, ok := idx.goFiles[relFile]
+		if !ok {
+			src, err := readRepoFile(idx.root, relFile)
+			if err != nil {
+				return fmt.Errorf("read Go test file %q: %w", relFile, err)
+			}
+			absPath := filepath.Join(idx.root, filepath.FromSlash(relFile))
+			parsed, err = parseGoTestSymbols(absPath, src)
+			if err != nil {
+				return err
+			}
+			idx.goFiles[relFile] = parsed
+		}
+		if slash := strings.IndexByte(symbol, '/'); slash >= 0 {
+			parent := symbol[:slash]
+			sub := symbol[slash+1:]
+			if !parsed.funcs[parent] {
+				return fmt.Errorf("Go test symbol %q not found in %s (missing valid Go test parent %q)", symbol, relFile, parent)
+			}
+			if sub == "" || !parsed.subtests[parent][sub] {
+				return fmt.Errorf("Go subtest %q not found on active testing parameter in %s::%s", sub, relFile, parent)
+			}
+			return nil
+		}
+		if !parsed.funcs[symbol] {
+			return fmt.Errorf("Go test function %q not found as valid top-level Go testing function in %s", symbol, relFile)
+		}
+		return nil
+	}
+	if strings.HasSuffix(relFile, ".test.mjs") || strings.HasSuffix(relFile, ".test.js") {
+		syms, ok := idx.jsFiles[relFile]
+		if !ok {
+			src, err := readRepoFile(idx.root, relFile)
+			if err != nil {
+				return fmt.Errorf("read JS/MJS test file %q: %w", relFile, err)
+			}
+			syms = parseNodeTestSymbols(src)
+			idx.jsFiles[relFile] = syms
+		}
+		if !syms[symbol] {
+			return fmt.Errorf("active node:test symbol %q not found in %s", symbol, relFile)
+		}
+		return nil
+	}
+	return fmt.Errorf("test symbol file %q must end with _test.go, .test.mjs, or .test.js", relFile)
+}
+
+func (idx *certificationSymbolIndex) verifyGitCommit(commit string) error {
+	if idx.gitCommits[commit] {
+		return nil
+	}
+	if idx.headCommit == "" {
+		head, err := localGitHead(idx.root)
+		if err != nil {
+			return fmt.Errorf("resolve local git HEAD: %w", err)
+		}
+		idx.headCommit = head
+	}
+	if err := ensureGitAncestor(idx.root, commit, idx.headCommit); err != nil {
+		return err
+	}
+	idx.gitCommits[commit] = true
+	return nil
+}
+
 type certificationMatrixAuditOptions struct {
 	checkLedger           bool
 	checkSecurityEvidence bool
 	checkWorkGraph        bool
+	checkTestSymbols      bool
+	checkGitCommits       bool
 }
 
 func runCertificationMatrixAudit(root string) (CertificationMatrixAuditSummary, error) {
@@ -231,6 +1140,8 @@ func runCertificationMatrixAudit(root string) (CertificationMatrixAuditSummary, 
 		checkLedger:           true,
 		checkSecurityEvidence: true,
 		checkWorkGraph:        true,
+		checkTestSymbols:      true,
+		checkGitCommits:       true,
 	})
 }
 
@@ -242,7 +1153,61 @@ func runCertificationMatrixAuditForTraceability(root string) (CertificationMatri
 		checkLedger:           true,
 		checkSecurityEvidence: false,
 		checkWorkGraph:        true,
+		checkTestSymbols:      true,
+		checkGitCommits:       true,
 	})
+}
+
+func formatBlockerCategoryCell(row CertificationObligationRow) string {
+	if row.Status != "BLOCKED" {
+		return row.Blocker
+	}
+	return fmt.Sprintf("`%s` — %s", row.BlockerCategory, row.Blocker)
+}
+
+func rowCitesHTTPSurface(row CertificationObligationRow) bool {
+	combined := strings.ToLower(row.Code + " " + row.Tests)
+	for _, marker := range []string{"http", "html", "frontend", ".mjs", "search_page"} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExpectedBehavior(row CertificationObligationRow) error {
+	eb := strings.TrimSpace(row.ExpectedBehavior)
+	if len(eb) < 20 {
+		return fmt.Errorf("complete obligation %s requires a substantive expected_behavior invariant (>= 20 chars)", row.ID)
+	}
+	lowerEB := strings.ToLower(eb)
+	if disallowedExpectedBehaviorPlaceholders[lowerEB] {
+		return fmt.Errorf("complete obligation %s expected_behavior %q is a disallowed placeholder", row.ID, eb)
+	}
+	if strings.Contains(lowerEB, "verified via positive and adversarial negative assertions against") {
+		return fmt.Errorf("complete obligation %s expected_behavior uses disallowed boilerplate template", row.ID)
+	}
+	lowerSummary := strings.ToLower(strings.TrimSpace(row.Summary))
+	if lowerSummary != "" && (lowerEB == lowerSummary || strings.HasPrefix(lowerEB, lowerSummary)) {
+		return fmt.Errorf("complete obligation %s expected_behavior must state testable positive/negative behavior rather than echoing summary verbatim", row.ID)
+	}
+	// Product & layer consistency guards (R2-F-01): prevent cross-product or non-HTTP misattributions.
+	if strings.HasPrefix(lowerEB, "cmdr studio ") && !strings.HasPrefix(row.Cap, "CAP-STD-") {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely attributes behavior to CMDR Studio", row.ID, row.Cap)
+	}
+	if strings.HasPrefix(lowerEB, "investigate ") && !strings.HasPrefix(row.Cap, "CAP-INV-") {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely attributes behavior to Investigate", row.ID, row.Cap)
+	}
+	if strings.HasPrefix(lowerEB, "command ") && !strings.HasPrefix(row.Cap, "CAP-CMD-") {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely attributes behavior to Command", row.ID, row.Cap)
+	}
+	if strings.Contains(lowerEB, "step-up") && row.Cap != "CAP-SET-009" {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely claims Platform Settings Step-Up gating", row.ID, row.Cap)
+	}
+	if strings.Contains(lowerEB, "csp/no-store headers and server-validated csrf") && !rowCitesHTTPSurface(row) {
+		return fmt.Errorf("complete obligation %s (%s) expected_behavior falsely claims mounted HTTP/HTML CSP/CSRF surface without citing an HTTP/frontend file", row.ID, row.Cap)
+	}
+	return nil
 }
 
 func runCertificationMatrixAuditWithOptions(root string, opts certificationMatrixAuditOptions) (CertificationMatrixAuditSummary, error) {
@@ -256,9 +1221,13 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	if err != nil {
 		return summary, fmt.Errorf("read certification obligations dataset: %w", err)
 	}
-	if forbidden, found := containsForbiddenMatrixText(strings.ToLower(string(rawJSON))); found {
+	rawLower := strings.ToLower(string(rawJSON))
+	if forbidden, found := containsForbiddenMatrixText(rawLower); found {
 		summary.ForbiddenOverclaimsDetected++
 		return summary, fmt.Errorf("%s contains forbidden overclaim/stale path %q", certificationObligationsJSONPath, forbidden)
+	}
+	if strings.Contains(rawLower, "external_blocked") {
+		return summary, fmt.Errorf("%s contains deprecated coarse EXTERNAL_BLOCKED reference; must use BLOCKED + 4 canonical A08 blocker categories", certificationObligationsJSONPath)
 	}
 
 	var doc CertificationObligationsDataset
@@ -267,8 +1236,8 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		return summary, fmt.Errorf("load certification obligations dataset: %w", err)
 	}
 
-	if doc.SchemaVersion != 1 {
-		return summary, fmt.Errorf("certification obligations dataset schema_version must be 1, got %d", doc.SchemaVersion)
+	if doc.SchemaVersion != 2 {
+		return summary, fmt.Errorf("certification obligations dataset schema_version must be 2, got %d", doc.SchemaVersion)
 	}
 	if doc.ArtifactKind != "atomic-functional-certification-matrix" {
 		return summary, fmt.Errorf("unexpected certification dataset artifact_kind %q", doc.ArtifactKind)
@@ -277,7 +1246,7 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	if doc.ProductSpecBaseline != canonicalSpecBaseline {
 		return summary, fmt.Errorf("product_spec_baseline %q does not match canonical baseline %s", doc.ProductSpecBaseline, canonicalSpecBaseline)
 	}
-	if !doc.AccountingRules.StrictCompletenessKeepsExternalBlocked ||
+	if !doc.AccountingRules.StrictCompletenessKeepsBlocked ||
 		!doc.AccountingRules.BoundedPreparationsExcludedFromEngaged ||
 		doc.AccountingRules.BlanketWCAG22AAClaimed ||
 		doc.AccountingRules.Unbounded100PercentConformanceClaimed {
@@ -305,6 +1274,10 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 
 	seenIDs := make(map[string]bool, len(doc.EngagedObligations)+len(doc.BoundedPreparations))
 	verifiedSpecPaths := make(map[string]bool)
+	verifiedCodeFiles := make(map[string]bool)
+	verifiedTestFiles := make(map[string]bool)
+	verifiedSymbolsTotal := 0
+	symIdx := newCertificationSymbolIndex(root)
 
 	validateObligationRow := func(row CertificationObligationRow, group string) error {
 		if strings.TrimSpace(row.ID) == "" || row.ID != strings.TrimSpace(row.ID) {
@@ -340,33 +1313,166 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		if strings.TrimSpace(row.Summary) == "" {
 			return fmt.Errorf("obligation %s has empty summary", row.ID)
 		}
+
+		// A08: Strict 4-category blocker taxonomy validation
+		if row.Status == "BLOCKED" {
+			if row.Integration != "BLOCKED" {
+				return fmt.Errorf("blocked obligation %s must have integration=BLOCKED, got %q", row.ID, row.Integration)
+			}
+			if !allowedBlockerCategories[row.BlockerCategory] {
+				return fmt.Errorf("blocked obligation %s has invalid blocker_category %q", row.ID, row.BlockerCategory)
+			}
+			if len(row.BlockerOwnerRefs) == 0 {
+				return fmt.Errorf("blocked obligation %s must declare at least one blocker_owner_refs entry", row.ID)
+			}
+			seenRefs := make(map[string]bool, len(row.BlockerOwnerRefs))
+			for _, ref := range row.BlockerOwnerRefs {
+				tr := strings.TrimSpace(ref)
+				if tr == "" || tr != ref {
+					return fmt.Errorf("blocked obligation %s has empty or padded blocker_owner_refs entry %q", row.ID, ref)
+				}
+				if seenRefs[tr] {
+					return fmt.Errorf("blocked obligation %s has duplicate blocker_owner_refs entry %q", row.ID, tr)
+				}
+				seenRefs[tr] = true
+			}
+			seenSec := make(map[string]bool, len(row.SecondaryBlockerCategories))
+			for _, sec := range row.SecondaryBlockerCategories {
+				if !allowedBlockerCategories[sec] || sec == row.BlockerCategory || seenSec[sec] {
+					return fmt.Errorf("blocked obligation %s has invalid secondary_blocker_categories entry %q", row.ID, sec)
+				}
+				seenSec[sec] = true
+			}
+			if strings.TrimSpace(row.Blocker) == "" || strings.EqualFold(strings.TrimSpace(row.Blocker), "none") {
+				return fmt.Errorf("blocked obligation %s must describe its blocker", row.ID)
+			}
+			if len(row.VerifiedTestSymbols) > 0 || row.PositiveNegativeVerified {
+				return fmt.Errorf("blocked obligation %s must not claim verified_test_symbols or positive_negative_verified", row.ID)
+			}
+		} else {
+			if row.Integration == "BLOCKED" {
+				return fmt.Errorf("non-blocked obligation %s cannot set integration=BLOCKED", row.ID)
+			}
+			if row.BlockerCategory != "" || len(row.BlockerOwnerRefs) > 0 || len(row.SecondaryBlockerCategories) > 0 {
+				return fmt.Errorf("non-blocked obligation %s must not set blocker_category, blocker_owner_refs, or secondary_blocker_categories", row.ID)
+			}
+		}
+
+		// A05: Disk-verified code/test files & Go AST / node:test symbol proof verification
+		if row.Status == "COMPLETE" {
+			if err := validateExpectedBehavior(row); err != nil {
+				return err
+			}
+			if !row.PositiveNegativeVerified {
+				return fmt.Errorf("complete obligation %s must set positive_negative_verified=true", row.ID)
+			}
+			commit, cErr := validateFullCommitID(row.AuditedCommit)
+			if cErr != nil {
+				return fmt.Errorf("complete obligation %s audited_commit invalid: %w", row.ID, cErr)
+			}
+			if opts.checkGitCommits {
+				if err := symIdx.verifyGitCommit(commit); err != nil {
+					return fmt.Errorf("complete obligation %s audited_commit %s not an ancestor of HEAD: %w", row.ID, commit, err)
+				}
+			}
+
+			codePaths, err := expandCitedPaths(row.Code)
+			if err != nil {
+				return fmt.Errorf("complete obligation %s invalid code path list: %w", row.ID, err)
+			}
+			if opts.checkTestSymbols {
+				for _, cp := range codePaths {
+					if !verifiedCodeFiles[cp] {
+						info, sErr := statRepoPath(root, cp)
+						if sErr != nil || !info.Mode().IsRegular() {
+							return fmt.Errorf("complete obligation %s references non-existent code file %q", row.ID, cp)
+						}
+						verifiedCodeFiles[cp] = true
+					}
+				}
+			}
+
+			testPaths, err := expandCitedPaths(row.Tests)
+			if err != nil {
+				return fmt.Errorf("complete obligation %s invalid tests path list: %w", row.ID, err)
+			}
+			testPathSet := make(map[string]bool, len(testPaths))
+			for _, tp := range testPaths {
+				testPathSet[tp] = true
+				if opts.checkTestSymbols && !verifiedTestFiles[tp] {
+					info, sErr := statRepoPath(root, tp)
+					if sErr != nil || !info.Mode().IsRegular() {
+						return fmt.Errorf("complete obligation %s references non-existent test file %q", row.ID, tp)
+					}
+					verifiedTestFiles[tp] = true
+				}
+			}
+
+			if len(row.VerifiedTestSymbols) == 0 {
+				return fmt.Errorf("complete obligation %s must list at least one concrete verified_test_symbols entry (file::symbol)", row.ID)
+			}
+			seenRowSyms := make(map[string]bool, len(row.VerifiedTestSymbols))
+			for _, rawSym := range row.VerifiedTestSymbols {
+				if rawSym != strings.TrimSpace(rawSym) || rawSym == "" {
+					return fmt.Errorf("complete obligation %s contains empty or whitespace-padded verified_test_symbols entry %q", row.ID, rawSym)
+				}
+				if seenRowSyms[rawSym] {
+					return fmt.Errorf("complete obligation %s contains duplicate verified_test_symbols entry %q", row.ID, rawSym)
+				}
+				seenRowSyms[rawSym] = true
+				parts := strings.SplitN(rawSym, "::", 2)
+				if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" ||
+					parts[0] != strings.TrimSpace(parts[0]) || parts[1] != strings.TrimSpace(parts[1]) {
+					return fmt.Errorf("complete obligation %s verified_test_symbols entry %q must follow '<rel-test-file>::<TestSymbol>'", row.ID, rawSym)
+				}
+				symFile, symName := parts[0], parts[1]
+				if strings.ContainsAny(symFile, `*?\`) || strings.Contains(symFile, "..") || path.Clean(symFile) != symFile {
+					return fmt.Errorf("complete obligation %s verified_test_symbols file %q is not a clean repo path", row.ID, symFile)
+				}
+				if !testPathSet[symFile] {
+					return fmt.Errorf("complete obligation %s verified_test_symbols file %q is not listed in row.tests (%q)", row.ID, symFile, row.Tests)
+				}
+				if opts.checkTestSymbols {
+					if err := symIdx.verifySymbol(symFile, symName); err != nil {
+						return fmt.Errorf("complete obligation %s symbol verification failed: %w", row.ID, err)
+					}
+				}
+				verifiedSymbolsTotal++
+			}
+		} else if row.Status == "ABSENT" || row.Status == "UNVERIFIED" {
+			if len(row.VerifiedTestSymbols) > 0 || row.PositiveNegativeVerified {
+				return fmt.Errorf("%s obligation %s must not claim verified_test_symbols or positive_negative_verified", strings.ToLower(row.Status), row.ID)
+			}
+		}
 		return nil
 	}
 
 	type counts struct {
 		total, complete, partial, absent, blocked, unverified int
+		breakdown                                             CertificationBlockerBreakdown
 		nonExternalGapIDs                                     map[string]bool
 	}
 	newCounts := func() *counts {
 		return &counts{nonExternalGapIDs: map[string]bool{}}
 	}
-	addCount := func(c *counts, status, id string) {
+	addCount := func(c *counts, row CertificationObligationRow) {
 		c.total++
-		switch status {
+		switch row.Status {
 		case "COMPLETE":
 			c.complete++
 		case "PARTIAL":
 			c.partial++
-			if id != "" {
-				c.nonExternalGapIDs[id] = true
+			if row.ID != "" {
+				c.nonExternalGapIDs[row.ID] = true
 			}
 		case "ABSENT":
 			c.absent++
-			if id != "" {
-				c.nonExternalGapIDs[id] = true
+			if row.ID != "" {
+				c.nonExternalGapIDs[row.ID] = true
 			}
-		case "EXTERNAL_BLOCKED":
+		case "BLOCKED":
 			c.blocked++
+			c.breakdown.Add(row.BlockerCategory)
 		case "UNVERIFIED":
 			c.unverified++
 		}
@@ -386,8 +1492,8 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 			c = newCounts()
 			engagedByCap[row.Cap] = c
 		}
-		addCount(c, row.Status, row.ID)
-		addCount(engagedTotal, row.Status, row.ID)
+		addCount(c, row)
+		addCount(engagedTotal, row)
 	}
 
 	prepByCap := map[string]*counts{}
@@ -404,8 +1510,8 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 			c = newCounts()
 			prepByCap[row.Cap] = c
 		}
-		addCount(c, row.Status, row.ID)
-		addCount(prepTotal, row.Status, row.ID)
+		addCount(c, row)
+		addCount(prepTotal, row)
 	}
 
 	// Verify capability_dashboard against engagedByCap
@@ -431,12 +1537,12 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 			return summary, fmt.Errorf("capability_dashboard entry %s has no engaged obligations", row.Capability)
 		}
 		if row.TotalObligations != c.total || row.Complete != c.complete || row.Partial != c.partial ||
-			row.Absent != c.absent || row.ExternalBlocked != c.blocked || row.Unverified != c.unverified {
+			row.Absent != c.absent || row.Blocked != c.blocked || row.Unverified != c.unverified {
 			return summary, fmt.Errorf("capability_dashboard counts for %s do not match atomic rows", row.Capability)
 		}
 		expectedStrict := roundTwoDecimals((float64(c.complete) / float64(c.total)) * 100.0)
 		if !almostEqualTwoDecimals(row.StrictCompletenessPercent, expectedStrict) {
-			return summary, fmt.Errorf("capability %s strict_completeness_percent=%.2f != expected %.2f (must keep EXTERNAL_BLOCKED in denominator)", row.Capability, row.StrictCompletenessPercent, expectedStrict)
+			return summary, fmt.Errorf("capability %s strict_completeness_percent=%.2f != expected %.2f (must keep BLOCKED in denominator)", row.Capability, row.StrictCompletenessPercent, expectedStrict)
 		}
 		actionable := c.total - c.blocked
 		if row.ActionableObligations != actionable {
@@ -496,6 +1602,10 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		da.absent += c.absent
 		da.blocked += c.blocked
 		da.unverified += c.unverified
+		da.breakdown.InternalDependencyPending += c.breakdown.InternalDependencyPending
+		da.breakdown.ProductDecisionPending += c.breakdown.ProductDecisionPending
+		da.breakdown.ThirdPartyIntegrationPending += c.breakdown.ThirdPartyIntegrationPending
+		da.breakdown.DeploymentValidationPending += c.breakdown.DeploymentValidationPending
 		domainCapCount[row.Domain]++
 	}
 
@@ -515,8 +1625,11 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		}
 		if d.Capabilities != domainCapCount[d.Domain] || d.TotalObligations != da.total ||
 			d.Complete != da.complete || d.Partial != da.partial || d.Absent != da.absent ||
-			d.ExternalBlocked != da.blocked || d.Unverified != da.unverified {
+			d.Blocked != da.blocked || d.Unverified != da.unverified {
 			return summary, fmt.Errorf("domain rollup %q counts do not match capability_dashboard", d.Domain)
+		}
+		if d.BlockerBreakdown != da.breakdown || d.BlockerBreakdown.Total() != d.Blocked {
+			return summary, fmt.Errorf("domain rollup %q blocker_breakdown %+v does not match atomic breakdown %+v", d.Domain, d.BlockerBreakdown, da.breakdown)
 		}
 		expectedStrict := roundTwoDecimals((float64(da.complete) / float64(da.total)) * 100.0)
 		if !almostEqualTwoDecimals(d.StrictCompletenessPercent, expectedStrict) {
@@ -539,9 +1652,12 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	es := doc.EngagedSummary
 	if es.Capabilities != len(engagedByCap) || es.TotalObligations != engagedTotal.total ||
 		es.Complete != engagedTotal.complete || es.Partial != engagedTotal.partial ||
-		es.Absent != engagedTotal.absent || es.ExternalBlocked != engagedTotal.blocked ||
+		es.Absent != engagedTotal.absent || es.Blocked != engagedTotal.blocked ||
 		es.Unverified != engagedTotal.unverified {
 		return summary, fmt.Errorf("engaged_summary counts do not match engaged_obligations")
+	}
+	if es.BlockerBreakdown != engagedTotal.breakdown || es.BlockerBreakdown.Total() != es.Blocked {
+		return summary, fmt.Errorf("engaged_summary blocker_breakdown %+v does not match atomic breakdown %+v", es.BlockerBreakdown, engagedTotal.breakdown)
 	}
 	expectedEngagedStrict := roundTwoDecimals((float64(engagedTotal.complete) / float64(engagedTotal.total)) * 100.0)
 	if !almostEqualTwoDecimals(es.StrictCompletenessPercent, expectedEngagedStrict) {
@@ -586,7 +1702,7 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 			return summary, fmt.Errorf("bounded_preparations_dashboard entry %s has no obligations", row.Capability)
 		}
 		if row.TotalObligations != c.total || row.Complete != c.complete || row.Partial != c.partial ||
-			row.Absent != c.absent || row.ExternalBlocked != c.blocked || row.Unverified != c.unverified {
+			row.Absent != c.absent || row.Blocked != c.blocked || row.Unverified != c.unverified {
 			return summary, fmt.Errorf("bounded_preparations_dashboard counts for %s mismatch", row.Capability)
 		}
 		expectedPrepStrict := roundTwoDecimals((float64(c.complete) / float64(c.total)) * 100.0)
@@ -614,9 +1730,12 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	ps := doc.BoundedPreparationsSummary
 	if ps.Capabilities != len(prepByCap) || ps.TotalObligations != prepTotal.total ||
 		ps.Complete != prepTotal.complete || ps.Partial != prepTotal.partial ||
-		ps.Absent != prepTotal.absent || ps.ExternalBlocked != prepTotal.blocked ||
+		ps.Absent != prepTotal.absent || ps.Blocked != prepTotal.blocked ||
 		ps.Unverified != prepTotal.unverified {
 		return summary, fmt.Errorf("bounded_preparations_summary counts do not match bounded_preparations")
+	}
+	if ps.BlockerBreakdown != prepTotal.breakdown || ps.BlockerBreakdown.Total() != ps.Blocked {
+		return summary, fmt.Errorf("bounded_preparations_summary blocker_breakdown %+v does not match atomic breakdown %+v", ps.BlockerBreakdown, prepTotal.breakdown)
 	}
 	if err := checkExactIDSet(ps.CapabilityIDs, prepCapSet, "bounded_preparations_summary.capability_ids"); err != nil {
 		return summary, err
@@ -736,15 +1855,48 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		return summary, fmt.Errorf("read %s: %w", certificationMatrixMarkdownPath, err)
 	}
 	mdText := string(mdBytes)
-	if forbidden, found := containsForbiddenMatrixText(strings.ToLower(mdText)); found {
+	mdLower := strings.ToLower(mdText)
+	if forbidden, found := containsForbiddenMatrixText(mdLower); found {
 		summary.ForbiddenOverclaimsDetected++
 		return summary, fmt.Errorf("%s contains forbidden overclaim/stale path %q", certificationMatrixMarkdownPath, forbidden)
 	}
+	if strings.Contains(mdLower, "external_blocked") {
+		return summary, fmt.Errorf("%s contains deprecated coarse EXTERNAL_BLOCKED reference; must use BLOCKED + 4 canonical A08 blocker categories", certificationMatrixMarkdownPath)
+	}
 
-	// Build exact line set of Markdown for full-row verification
+	// Header parity: Campaign, Certification Lot, and Reconciled Runtime main Commit (F-03)
+	if !strings.Contains(mdText, fmt.Sprintf("(`%s`)", doc.CertificationLot)) {
+		return summary, fmt.Errorf("%s heading missing certification_lot %q", certificationMatrixMarkdownPath, doc.CertificationLot)
+	}
+	if !strings.Contains(mdText, fmt.Sprintf("- **Campaign:** `%s` (Certification Lot `%s`)", doc.CampaignID, doc.CertificationLot)) {
+		return summary, fmt.Errorf("%s campaign header does not match dataset (%s / %s)", certificationMatrixMarkdownPath, doc.CampaignID, doc.CertificationLot)
+	}
+	if !strings.Contains(mdText, fmt.Sprintf("- **Reconciled Runtime `main` Commit:** `%s`", doc.ReconciledMainCommit)) {
+		return summary, fmt.Errorf("%s reconciled_main_commit header does not match dataset %q", certificationMatrixMarkdownPath, doc.ReconciledMainCommit)
+	}
+
 	mdLines := make(map[string]bool)
+	mdOblRowCount := 0
+	mdCapRowCount := 0
 	for _, rawLine := range strings.Split(mdText, "\n") {
-		mdLines[strings.TrimRight(rawLine, "\r")] = true
+		ln := strings.TrimRight(rawLine, "\r")
+		mdLines[ln] = true
+		if mdObligationRowPattern.MatchString(ln) {
+			mdOblRowCount++
+		}
+		if mdCapabilityRowPattern.MatchString(ln) {
+			mdCapRowCount++
+		}
+	}
+
+	// Exact Markdown row cardinality parity (F-05: rejects extra fabricated obligation or capability rows)
+	expectedOblCount := len(doc.EngagedObligations) + len(doc.BoundedPreparations)
+	if mdOblRowCount != expectedOblCount {
+		return summary, fmt.Errorf("%s obligation row count (%d) != dataset count (%d)", certificationMatrixMarkdownPath, mdOblRowCount, expectedOblCount)
+	}
+	expectedCapCount := len(doc.CapabilityDashboard) + len(doc.BoundedPreparationsDashboard)
+	if mdCapRowCount != expectedCapCount {
+		return summary, fmt.Errorf("%s capability dashboard row count (%d) != dataset count (%d)", certificationMatrixMarkdownPath, mdCapRowCount, expectedCapCount)
 	}
 
 	formatActionableCell := func(complete, actionable int, pct float64) string {
@@ -757,7 +1909,7 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	// 1. Domain rollup rows
 	for _, d := range doc.Domains {
 		expectedDomainLine := fmt.Sprintf("| %s | %d | %d | %d | %d | %d | %d | %d | **%.2f%%** | %s |",
-			d.Domain, d.Capabilities, d.TotalObligations, d.Complete, d.Partial, d.Absent, d.ExternalBlocked, d.Unverified,
+			d.Domain, d.Capabilities, d.TotalObligations, d.Complete, d.Partial, d.Absent, d.Blocked, d.Unverified,
 			d.StrictCompletenessPercent, formatActionableCell(d.Complete, d.ActionableObligations, d.ActionableCompletenessPercent))
 		if !mdLines[expectedDomainLine] {
 			return summary, fmt.Errorf("%s domain rollup row for %q does not match dataset JSON", certificationMatrixMarkdownPath, d.Domain)
@@ -766,26 +1918,54 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 
 	// 2. Full TOTAL ENGAGED row (including actionable column)
 	expectedTotalLine := fmt.Sprintf("| **TOTAL ENGAGED (%d CAPs)** | **%d** | **%d** | **%d** | **%d** | **%d** | **%d** | **%d** | **%.2f%%** | **%s** |",
-		es.Capabilities, es.Capabilities, es.TotalObligations, es.Complete, es.Partial, es.Absent, es.ExternalBlocked, es.Unverified,
+		es.Capabilities, es.Capabilities, es.TotalObligations, es.Complete, es.Partial, es.Absent, es.Blocked, es.Unverified,
 		es.StrictCompletenessPercent, formatActionableCell(es.Complete, es.ActionableObligations, es.ActionableCompletenessPercent))
 	if !mdLines[expectedTotalLine] {
 		return summary, fmt.Errorf("%s total engaged summary row does not match dataset JSON", certificationMatrixMarkdownPath)
 	}
 
 	// 3. Separate bounded preparations summary row
-	prepActTotal := ps.TotalObligations - ps.ExternalBlocked
+	prepActTotal := ps.TotalObligations - ps.Blocked
 	prepActPct := 0.0
 	if prepActTotal > 0 {
 		prepActPct = roundTwoDecimals((float64(ps.Complete) / float64(prepActTotal)) * 100.0)
 	}
 	expectedPrepSummaryLine := fmt.Sprintf("| *Separate Bounded Preps (%s — excluded above)* | *%d* | *%d* | *%d* | *%d* | *%d* | *%d* | *%d* | *%.2f%%* | *%s* |",
-		strings.Join(ps.CapabilityIDs, ", "), ps.Capabilities, ps.TotalObligations, ps.Complete, ps.Partial, ps.Absent, ps.ExternalBlocked, ps.Unverified,
+		strings.Join(ps.CapabilityIDs, ", "), ps.Capabilities, ps.TotalObligations, ps.Complete, ps.Partial, ps.Absent, ps.Blocked, ps.Unverified,
 		ps.StrictCompletenessPercent, formatActionableCell(ps.Complete, prepActTotal, prepActPct))
 	if !mdLines[expectedPrepSummaryLine] {
 		return summary, fmt.Errorf("%s separate bounded preps summary row does not match dataset JSON", certificationMatrixMarkdownPath)
 	}
 
-	// 4. All 35 engaged capability dashboard rows
+	// 3b. A08 4-category blocker taxonomy rollup table parity
+	totBlk := es.Blocked + ps.Blocked
+	blockerCats := []struct {
+		cat  string
+		eng  int
+		prep int
+	}{
+		{BlockerCategoryInternalDependency, es.BlockerBreakdown.InternalDependencyPending, ps.BlockerBreakdown.InternalDependencyPending},
+		{BlockerCategoryProductDecision, es.BlockerBreakdown.ProductDecisionPending, ps.BlockerBreakdown.ProductDecisionPending},
+		{BlockerCategoryThirdPartyIntegration, es.BlockerBreakdown.ThirdPartyIntegrationPending, ps.BlockerBreakdown.ThirdPartyIntegrationPending},
+		{BlockerCategoryDeploymentValidation, es.BlockerBreakdown.DeploymentValidationPending, ps.BlockerBreakdown.DeploymentValidationPending},
+	}
+	for _, bc := range blockerCats {
+		tot := bc.eng + bc.prep
+		share := 0.0
+		if totBlk > 0 {
+			share = roundTwoDecimals((float64(tot) / float64(totBlk)) * 100.0)
+		}
+		expectedCatLine := fmt.Sprintf("| `%s` | %d | %d | %d | %.2f%% |", bc.cat, bc.eng, bc.prep, tot, share)
+		if !mdLines[expectedCatLine] {
+			return summary, fmt.Errorf("%s A08 blocker taxonomy rollup row for %s does not match dataset JSON (expected %q)", certificationMatrixMarkdownPath, bc.cat, expectedCatLine)
+		}
+	}
+	expectedBlkTotalLine := fmt.Sprintf("| **TOTAL BLOCKED** | **%d** | **%d** | **%d** | **all blocked** |", es.Blocked, ps.Blocked, totBlk)
+	if !mdLines[expectedBlkTotalLine] {
+		return summary, fmt.Errorf("%s A08 blocker taxonomy total row does not match dataset JSON (expected %q)", certificationMatrixMarkdownPath, expectedBlkTotalLine)
+	}
+
+	// 4. All engaged capability dashboard rows
 	for _, s := range doc.CapabilityDashboard {
 		gapsTxt := "none"
 		if len(s.ResidualNonExternalGaps) > 0 {
@@ -796,7 +1976,7 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 			gapsTxt = strings.Join(formatted, ", ")
 		}
 		expectedCapLine := fmt.Sprintf("| `%s` | %s | %d | %d | %d | %d | %d | %d | %.2f%% | %d/%d | %.1f%% | `%s` | %s | `%s` | %s |",
-			s.Capability, s.Domain, s.TotalObligations, s.Complete, s.Partial, s.Absent, s.ExternalBlocked, s.Unverified,
+			s.Capability, s.Domain, s.TotalObligations, s.Complete, s.Partial, s.Absent, s.Blocked, s.Unverified,
 			s.StrictCompletenessPercent, s.Complete, s.ActionableObligations, s.MeasuredModuleCoveragePercent, s.IntegrationLevel, gapsTxt, s.Verdict, s.NextAction)
 		if !mdLines[expectedCapLine] {
 			return summary, fmt.Errorf("%s capability dashboard row for %s does not match dataset JSON", certificationMatrixMarkdownPath, s.Capability)
@@ -806,17 +1986,17 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	// 5. Both separate bounded preparation dashboard rows
 	for _, s := range doc.BoundedPreparationsDashboard {
 		expectedPrepRow := fmt.Sprintf("| `%s` | %s | %d | %d | %d | %d | %d | %d | %.2f%% | %s | `%s` | %s |",
-			s.Capability, s.Name, s.TotalObligations, s.Complete, s.Partial, s.Absent, s.ExternalBlocked, s.Unverified,
+			s.Capability, s.Name, s.TotalObligations, s.Complete, s.Partial, s.Absent, s.Blocked, s.Unverified,
 			s.StrictCompletenessPercent, s.Module, s.Verdict, s.NextAction)
 		if !mdLines[expectedPrepRow] {
 			return summary, fmt.Errorf("%s bounded preparation dashboard row for %s does not match dataset JSON", certificationMatrixMarkdownPath, s.Capability)
 		}
 	}
 
-	// 6. All 324 engaged + 17 bounded-prep atomic obligation rows (full fields verified)
+	// 6. All atomic obligation rows (full fields + A08 blocker category verified)
 	checkAtomicMarkdownRow := func(r CertificationObligationRow) error {
 		expectedRow := fmt.Sprintf("| `%s` | `%s` | `%s` | %s | `%s` | `%s` | `%s` | `%s` | %s |",
-			r.ID, r.Cap, r.SpecRef, r.Summary, r.Status, r.Code, r.Tests, r.Integration, r.Blocker)
+			r.ID, r.Cap, r.SpecRef, r.Summary, r.Status, r.Code, r.Tests, r.Integration, formatBlockerCategoryCell(r))
 		if !mdLines[expectedRow] {
 			return fmt.Errorf("%s atomic obligation row for %q does not match dataset JSON", certificationMatrixMarkdownPath, r.ID)
 		}
@@ -838,12 +2018,17 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	summary.EngagedComplete = es.Complete
 	summary.EngagedPartial = es.Partial
 	summary.EngagedAbsent = es.Absent
-	summary.EngagedExternalBlocked = es.ExternalBlocked
+	summary.EngagedBlocked = es.Blocked
 	summary.EngagedUnverified = es.Unverified
 	summary.StrictCompletenessPercent = es.StrictCompletenessPercent
+	summary.EngagedBlockerBreakdown = es.BlockerBreakdown
 	summary.BoundedPrepCapabilities = ps.Capabilities
 	summary.BoundedPrepObligations = ps.TotalObligations
+	summary.BoundedPrepBlockerBreakdown = ps.BlockerBreakdown
 	summary.VerifiedSpecPaths = len(verifiedSpecPaths)
+	summary.VerifiedCodeFiles = len(verifiedCodeFiles)
+	summary.VerifiedTestFiles = len(verifiedTestFiles)
+	summary.VerifiedTestSymbols = verifiedSymbolsTotal
 	summary.Status = "PASS"
 	return summary, nil
 }
