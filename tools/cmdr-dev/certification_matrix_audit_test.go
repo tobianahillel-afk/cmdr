@@ -260,7 +260,10 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		sb.WriteString("func TestBodyless(t *testing.T)\n")
 		sb.WriteString("func TestEmptyBodyFake(t *testing.T) {}\n")
 		sb.WriteString("func TestNoAssertFake(t *testing.T) { x := 1 + 1; _ = x }\n")
-		sb.WriteString("func TestUncondSkipFake(t *testing.T) { t.Skip(\"later\"); if 1 != 1 { t.Fatal(\"unreachable\") } }\n")
+		sb.WriteString("func TestDeadIfFalseFake(t *testing.T) { if false { t.Fatal(\"dead\") } }\n")
+		sb.WriteString("func TestUncalledClosureFake(t *testing.T) { _ = func() { t.Fatal(\"uncalled\") } }\n")
+		sb.WriteString("func TestUncondSkipFake(t *testing.T) { t.Skip(\"later\"); if t.Name() == \"\" { t.Fatal(\"unreachable\") } }\n")
+		sb.WriteString("func TestSubtestSkipFake(t *testing.T) { t.Run(\"sub\", func(t *testing.T) { t.Skip(\"later\"); if t.Name() == \"\" { t.Fatal(\"unreachable\") } }) }\n")
 		sb.WriteString("type fakeRunner struct{}\nfunc (fakeRunner) Run(name string, x int) {}\n\n")
 		names := make([]string, 0, len(funcs))
 		for fn := range funcs {
@@ -270,14 +273,14 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		for _, fn := range names {
 			sb.WriteString("func " + fn + "(t *testing.T) {\n")
 			sb.WriteString("\tvar svc fakeRunner\n\tsvc.Run(\"spoof-non-testing-run\", 1)\n")
-			sb.WriteString("\tif 1 != 1 {\n\t\tt.Fatal(\"fixture assertion\")\n\t}\n")
+			sb.WriteString("\tif t.Name() == \"\" {\n\t\tt.Fatal(\"fixture assertion\")\n\t}\n")
 			subs := make([]string, 0, len(funcs[fn]))
 			for sub := range funcs[fn] {
 				subs = append(subs, sub)
 			}
 			sort.Strings(subs)
 			for _, sub := range subs {
-				sb.WriteString(fmt.Sprintf("\tt.Run(%q, func(t *testing.T) { if 1 != 1 { t.Fatal(\"subtest assertion\") } })\n", sub))
+				sb.WriteString(fmt.Sprintf("\tt.Run(%q, func(t *testing.T) { if t.Name() == \"\" { t.Fatal(\"subtest assertion\") } })\n", sub))
 			}
 			sb.WriteString("}\n")
 		}
@@ -306,7 +309,11 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		sb.WriteString("new test(\"ctor-js-spoof\", () => { assert.ok(true); });\n")
 		sb.WriteString("test(\"empty-body-js-fake\", () => {});\n")
 		sb.WriteString("test(\"no-assert-js-fake\", () => { const a = 1 + 1; return a; });\n")
+		sb.WriteString("test(\"dead-if-false-js-fake\", () => { if (false) { assert.ok(true); } });\n")
+		sb.WriteString("test(\"uncalled-arrow-js-fake\", () => { const f = () => { assert.ok(true); }; });\n")
 		sb.WriteString("test(\"uncond-skip-js-fake\", (t) => { t.skip(\"later\"); assert.ok(true); });\n")
+		sb.WriteString("test(\"expr-arrow-skip-js-fake\", (t) => t.skip(\"later\"));\n")
+		sb.WriteString("test(\"subtest-skip-js-fake\", async (t) => { await t.test(\"child\", { skip: true }, () => { assert.ok(true); }); });\n")
 		names := make([]string, 0, len(syms))
 		for s := range syms {
 			names = append(names, s)
@@ -395,6 +402,45 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 			}
 		}
 	}
+	// Stage minimal go.mod files in each Go module directory referenced by staged Go tests so unconditional module/package binding is verified (L2 P2-1)!
+	goModsMap := make(map[string]bool)
+	nodeSuitesMap := make(map[string]bool)
+	for tp := range goTestSyms {
+		parts := strings.Split(filepath.ToSlash(tp), "/")
+		modDir := parts[0]
+		if len(parts) >= 2 {
+			modDir = parts[0] + "/" + parts[1]
+		}
+		if !goModsMap[modDir] {
+			goModsMap[modDir] = true
+			modPath := filepath.Join(tmp, filepath.FromSlash(modDir), "go.mod")
+			if err := os.MkdirAll(filepath.Dir(modPath), 0o750); err != nil {
+				t.Fatalf("mkdir go.mod dir: %v", err)
+			}
+			modContent := fmt.Sprintf("module github.com/tobianahillel-afk/cmdr/%s\n\ngo 1.26.12\n", modDir)
+			if err := os.WriteFile(modPath, []byte(modContent), 0o600); err != nil {
+				t.Fatalf("write go.mod %s: %v", modDir, err)
+			}
+		}
+	}
+	for tp := range jsTestSyms {
+		nodeSuitesMap[tp] = true
+	}
+	goModRuns := make([]CertificationGoModuleRun, 0, len(goModsMap))
+	for m := range goModsMap {
+		goModRuns = append(goModRuns, CertificationGoModuleRun{
+			ModuleDir: m, Command: fmt.Sprintf("go -C %s test -json -count=1 ./...", m), Passed: 10, Failed: 0, Skipped: 0,
+		})
+	}
+	sort.Slice(goModRuns, func(i, j int) bool { return goModRuns[i].ModuleDir < goModRuns[j].ModuleDir })
+	nodeRuns := make([]CertificationNodeSuiteRun, 0, len(nodeSuitesMap))
+	for s := range nodeSuitesMap {
+		nodeRuns = append(nodeRuns, CertificationNodeSuiteRun{
+			TestFile: s, Command: fmt.Sprintf("node --test --test-reporter=tap %s", s), Passed: 5, Failed: 0, Skipped: 0,
+		})
+	}
+	sort.Slice(nodeRuns, func(i, j int) bool { return nodeRuns[i].TestFile < nodeRuns[j].TestFile })
+
 	writeJSON(certificationTestEvidencePath, CertificationTestEvidence{
 		SchemaVersion:      1,
 		EvidenceKind:       "certification-test-execution-evidence",
@@ -402,13 +448,9 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		SourceCommit:       fixtureCommit,
 		CodeTestTreeDigest: computeCertificationCodeTestTreeDigest(fileDigests),
 		FileDigests:        fileDigests,
-		GoModulesExecuted: []CertificationGoModuleRun{
-			{ModuleDir: "product-runtime/fixture", Command: "go -C product-runtime/fixture test -json -count=1 ./...", Passed: 10, Failed: 0, Skipped: 0},
-		},
-		NodeSuitesExecuted: []CertificationNodeSuiteRun{
-			{TestFile: "product-runtime/event-search-frontend/shell.test.mjs", Command: "node --test --test-reporter=tap product-runtime/event-search-frontend/shell.test.mjs", Passed: 5, Failed: 0, Skipped: 0},
-		},
-		VerifiedSymbols: evSyms,
+		GoModulesExecuted:  goModRuns,
+		NodeSuitesExecuted: nodeRuns,
+		VerifiedSymbols:    evSyms,
 	})
 
 	return tmp
@@ -894,40 +936,48 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 	})
 
 	t.Run("f09_2_rejects_assertionless_go_and_js_test_bodies", func(t *testing.T) {
-		tmpGo := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			idx := findCompleteIdx(doc, "_test.go")
-			f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
-			doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::TestNoAssertFake"
-		})
-		if _, err := runCertificationMatrixAudit(tmpGo); err == nil || !strings.Contains(err.Error(), "no verifiable testing assertion") {
-			t.Fatalf("F09-2: expected assertion-less Go test rejection, got: %v", err)
+		for _, fakeGo := range []string{"TestNoAssertFake", "TestDeadIfFalseFake", "TestUncalledClosureFake"} {
+			tmpGo := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+				idx := findCompleteIdx(doc, "_test.go")
+				f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+				doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::" + fakeGo
+			})
+			if _, err := runCertificationMatrixAudit(tmpGo); err == nil || !strings.Contains(err.Error(), "no verifiable testing assertion") {
+				t.Fatalf("F09-2: expected assertion-less/dead Go test %s rejection, got: %v", fakeGo, err)
+			}
 		}
-		tmpJS := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			idx := findCompleteIdx(doc, ".test.mjs")
-			f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
-			doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::no-assert-js-fake"
-		})
-		if _, err := runCertificationMatrixAudit(tmpJS); err == nil || !strings.Contains(err.Error(), "no verifiable assertion") {
-			t.Fatalf("F09-2: expected assertion-less JS test rejection, got: %v", err)
+		for _, fakeJS := range []string{"no-assert-js-fake", "dead-if-false-js-fake", "uncalled-arrow-js-fake"} {
+			tmpJS := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+				idx := findCompleteIdx(doc, ".test.mjs")
+				f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+				doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::" + fakeJS
+			})
+			if _, err := runCertificationMatrixAudit(tmpJS); err == nil || !strings.Contains(err.Error(), "no verifiable assertion") {
+				t.Fatalf("F09-2: expected assertion-less/dead JS test %s rejection, got: %v", fakeJS, err)
+			}
 		}
 	})
 
 	t.Run("f09_3_rejects_unconditional_skip_in_go_and_js_tests", func(t *testing.T) {
-		tmpGo := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			idx := findCompleteIdx(doc, "_test.go")
-			f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
-			doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::TestUncondSkipFake"
-		})
-		if _, err := runCertificationMatrixAudit(tmpGo); err == nil || !strings.Contains(err.Error(), "unconditional skip") {
-			t.Fatalf("F09-3: expected unconditional Go skip rejection, got: %v", err)
+		for _, fakeGo := range []string{"TestUncondSkipFake", "TestSubtestSkipFake"} {
+			tmpGo := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+				idx := findCompleteIdx(doc, "_test.go")
+				f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+				doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::" + fakeGo
+			})
+			if _, err := runCertificationMatrixAudit(tmpGo); err == nil || !strings.Contains(err.Error(), "unconditional skip") {
+				t.Fatalf("F09-3: expected unconditional Go skip (%s) rejection, got: %v", fakeGo, err)
+			}
 		}
-		tmpJS := mutateJSON(t, func(doc *CertificationObligationsDataset) {
-			idx := findCompleteIdx(doc, ".test.mjs")
-			f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
-			doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::uncond-skip-js-fake"
-		})
-		if _, err := runCertificationMatrixAudit(tmpJS); err == nil || !strings.Contains(err.Error(), "unconditional skip") {
-			t.Fatalf("F09-3: expected unconditional JS skip rejection, got: %v", err)
+		for _, fakeJS := range []string{"uncond-skip-js-fake", "expr-arrow-skip-js-fake", "subtest-skip-js-fake"} {
+			tmpJS := mutateJSON(t, func(doc *CertificationObligationsDataset) {
+				idx := findCompleteIdx(doc, ".test.mjs")
+				f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
+				doc.EngagedObligations[idx].VerifiedTestSymbols[0] = f + "::" + fakeJS
+			})
+			if _, err := runCertificationMatrixAudit(tmpJS); err == nil || !strings.Contains(err.Error(), "unconditional skip") {
+				t.Fatalf("F09-3: expected unconditional JS skip (%s) rejection, got: %v", fakeJS, err)
+			}
 		}
 	})
 
@@ -938,7 +988,7 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 				break
 			}
 		})
-		if _, err := runCertificationMatrixAudit(tmpMissing); err == nil || !strings.Contains(err.Error(), "missing real execution record") {
+		if _, err := runCertificationMatrixAudit(tmpMissing); err == nil || !strings.Contains(err.Error(), "verified_symbols count") {
 			t.Fatalf("F09-4: expected missing execution record rejection, got: %v", err)
 		}
 		tmpSkipped := mutateEvidence(t, func(ev *CertificationTestEvidence, _ string) {
@@ -956,6 +1006,32 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 		})
 		if _, err := runCertificationMatrixAudit(tmpModSkip); err == nil || !strings.Contains(err.Error(), "invalid Go module run") {
 			t.Fatalf("F09-4: expected module skipped>0 rejection, got: %v", err)
+		}
+		tmpMissingMod := mutateEvidence(t, func(ev *CertificationTestEvidence, _ string) {
+			ev.GoModulesExecuted = ev.GoModulesExecuted[1:]
+		})
+		if _, err := runCertificationMatrixAudit(tmpMissingMod); err == nil || !strings.Contains(err.Error(), "missing go_modules_executed") {
+			t.Fatalf("F09-4 (P2-1): expected missing owning Go module rejection, got: %v", err)
+		}
+		tmpWrongPkg := mutateEvidence(t, func(ev *CertificationTestEvidence, _ string) {
+			for k, rec := range ev.VerifiedSymbols {
+				if rec.Runner == "go-test-json" {
+					rec.Package = "github.com/tobianahillel-afk/cmdr/fake/pkg"
+					ev.VerifiedSymbols[k] = rec
+					break
+				}
+			}
+		})
+		if _, err := runCertificationMatrixAudit(tmpWrongPkg); err == nil || !strings.Contains(err.Error(), "!= expected module package") {
+			t.Fatalf("F09-4 (P2-1): expected mismatched Go package rejection, got: %v", err)
+		}
+		tmpExtraSym := mutateEvidence(t, func(ev *CertificationTestEvidence, _ string) {
+			ev.VerifiedSymbols["fake/extra_test.go::TestExtra"] = CertificationSymbolExecution{
+				Runner: "go-test-json", Package: "fake", Outcome: "pass", FileSHA256: "sha256:" + strings.Repeat("a", 64),
+			}
+		})
+		if _, err := runCertificationMatrixAudit(tmpExtraSym); err == nil || !strings.Contains(err.Error(), "extraneous unreferenced symbol") {
+			t.Fatalf("F09-4 (P2-1): expected extraneous symbol rejection, got: %v", err)
 		}
 	})
 

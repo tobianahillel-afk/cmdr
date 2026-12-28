@@ -492,15 +492,76 @@ func extractGoTestingAliases(file *ast.File) (map[string]bool, bool) {
 	return testingAliases, dotImported
 }
 
+func evalConstBoolExpr(expr ast.Expr) (bool, bool) {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return evalConstBoolExpr(e.X)
+	case *ast.Ident:
+		if e.Name == "true" {
+			return true, true
+		}
+		if e.Name == "false" {
+			return false, true
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			if v, ok := evalConstBoolExpr(e.X); ok {
+				return !v, true
+			}
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND || e.Op == token.LOR {
+			lv, lok := evalConstBoolExpr(e.X)
+			rv, rok := evalConstBoolExpr(e.Y)
+			if lok && rok {
+				if e.Op == token.LAND {
+					return lv && rv, true
+				}
+				return lv || rv, true
+			}
+			if e.Op == token.LAND && ((lok && !lv) || (rok && !rv)) {
+				return false, true
+			}
+			if e.Op == token.LOR && ((lok && lv) || (rok && rv)) {
+				return true, true
+			}
+		}
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			lx, lok := e.X.(*ast.BasicLit)
+			rx, rok := e.Y.(*ast.BasicLit)
+			if lok && rok && lx.Kind == rx.Kind {
+				eq := lx.Value == rx.Value
+				if e.Op == token.EQL {
+					return eq, true
+				}
+				return !eq, true
+			}
+		}
+	}
+	return false, false
+}
+
+func isDirectGoSkipCall(call *ast.CallExpr, activeIdents map[string]bool) bool {
+	if call == nil {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || !goTestingSkipMethods[sel.Sel.Name] {
+		return false
+	}
+	recv, ok := sel.X.(*ast.Ident)
+	return ok && activeIdents[recv.Name]
+}
+
 func stmtHasUnconditionalGoSkip(stmt ast.Stmt, activeIdents map[string]bool) bool {
 	switch s := stmt.(type) {
 	case *ast.ExprStmt:
-		if call, ok := s.X.(*ast.CallExpr); ok {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && goTestingSkipMethods[sel.Sel.Name] {
-				if recv, ok := sel.X.(*ast.Ident); ok && activeIdents[recv.Name] {
-					return true
-				}
-			}
+		if call, ok := s.X.(*ast.CallExpr); ok && isDirectGoSkipCall(call, activeIdents) {
+			return true
+		}
+	case *ast.DeferStmt:
+		if isDirectGoSkipCall(s.Call, activeIdents) {
+			return true
 		}
 	case *ast.BlockStmt:
 		for _, inner := range s.List {
@@ -509,13 +570,15 @@ func stmtHasUnconditionalGoSkip(stmt ast.Stmt, activeIdents map[string]bool) boo
 			}
 		}
 	case *ast.IfStmt:
-		if s.Init == nil {
-			if id, ok := s.Cond.(*ast.Ident); ok && id.Name == "true" && s.Body != nil {
+		if val, isConst := evalConstBoolExpr(s.Cond); isConst {
+			if val && s.Body != nil {
 				for _, inner := range s.Body.List {
 					if stmtHasUnconditionalGoSkip(inner, activeIdents) {
 						return true
 					}
 				}
+			} else if !val && s.Else != nil {
+				return stmtHasUnconditionalGoSkip(s.Else, activeIdents)
 			}
 		}
 	}
@@ -550,84 +613,219 @@ func inspectGoTestBlock(
 		}
 	}
 
-	// Track local closure helpers declared inside the test function (e.g. `assertOK := func(...) { t.Fatalf(...) }`)
-	// and check direct assertions, subtest assertions, and verified package-level helper calls.
-	localIdents := make(map[string]bool, len(activeIdents))
-	for k, v := range activeIdents {
-		localIdents[k] = v
-	}
-	var walk func(node ast.Node, idents map[string]bool)
-	walk = func(node ast.Node, idents map[string]bool) {
-		if node == nil || q.hasAssertion {
+	// Pre-scan reachable statements to find local identifiers actually invoked as functions,
+	// so dead/uncalled closures (`_ = func() { t.Fatal(...) }` or unused `fn := func() { ... }`) are never credited (L2 P1-2).
+	calledLocalFuncs := make(map[string]bool)
+	var collectCalled func(n ast.Node)
+	collectCalled = func(n ast.Node) {
+		if n == nil {
 			return
 		}
-		ast.Inspect(node, func(n ast.Node) bool {
-			if n == nil || q.hasAssertion {
+		switch x := n.(type) {
+		case *ast.IfStmt:
+			if x.Init != nil {
+				collectCalled(x.Init)
+			}
+			if val, isConst := evalConstBoolExpr(x.Cond); isConst {
+				if val {
+					collectCalled(x.Body)
+				} else if x.Else != nil {
+					collectCalled(x.Else)
+				}
+				return
+			}
+			collectCalled(x.Cond)
+			collectCalled(x.Body)
+			if x.Else != nil {
+				collectCalled(x.Else)
+			}
+			return
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok {
+				calledLocalFuncs[id.Name] = true
+			}
+			collectCalled(x.Fun)
+			for _, arg := range x.Args {
+				collectCalled(arg)
+			}
+			return
+		case *ast.AssignStmt:
+			for _, rhs := range x.Rhs {
+				if _, isFL := rhs.(*ast.FuncLit); isFL {
+					continue
+				}
+				collectCalled(rhs)
+			}
+			return
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			switch child.(type) {
+			case *ast.IfStmt, *ast.CallExpr, *ast.AssignStmt:
+				collectCalled(child)
 				return false
-			}
-			// Nested func literal taking *testing.T/B/F/TB (e.g. t.Run("sub", func(subT *testing.T) { ... }))
-			if fl, ok := n.(*ast.FuncLit); ok && fl.Body != nil {
-				extra := extractTestingParamNames(fl.Type, testingAliases, dotImported)
-				if len(extra) > 0 {
-					next := make(map[string]bool, len(idents)+len(extra))
-					for k, v := range idents {
-						next[k] = v
-					}
-					for k := range extra {
-						next[k] = true
-					}
-					walk(fl.Body, next)
-					return false
-				}
-				return true
-			}
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			switch fn := call.Fun.(type) {
-			case *ast.SelectorExpr:
-				if fn.Sel == nil {
-					return true
-				}
-				// Direct t.Fatal/Fatalf/Error/Errorf/Fail/FailNow on active testing parameter
-				if recv, ok := fn.X.(*ast.Ident); ok && idents[recv.Name] && goTestingAssertMethods[fn.Sel.Name] {
-					q.hasAssertion = true
-					return false
-				}
-				// Direct selector like h.t.Fatalf(...) inside a method
-				if innerSel, ok := fn.X.(*ast.SelectorExpr); ok && innerSel.Sel != nil && goTestingAssertMethods[fn.Sel.Name] {
-					if pkgAssertMethods[innerSel.Sel.Name+"."+fn.Sel.Name] {
-						q.hasAssertion = true
-						return false
-					}
-				}
-				// Verified same-package test harness method (e.g. harness.mustVerify(...) or env.check(t, ...))
-				if pkgAssertMethods[fn.Sel.Name] {
-					q.hasAssertion = true
-					return false
-				}
-			case *ast.Ident:
-				// Verified same-package helper func taking *testing.T/TB
-				if pkgHelpers[fn.Name] && callPassesActiveIdent(call, idents) {
-					q.hasAssertion = true
-					return false
-				}
 			}
 			return true
 		})
 	}
-	walk(body, localIdents)
+	collectCalled(body)
+
+	localIdents := make(map[string]bool, len(activeIdents))
+	for k, v := range activeIdents {
+		localIdents[k] = v
+	}
+
+	var walkNode func(n ast.Node, idents map[string]bool)
+	walkFuncLit := func(fl *ast.FuncLit, idents map[string]bool, checkSubtestSkip bool) {
+		if fl == nil || fl.Body == nil {
+			return
+		}
+		extra := extractTestingParamNames(fl.Type, testingAliases, dotImported)
+		next := idents
+		if len(extra) > 0 {
+			next = make(map[string]bool, len(idents)+len(extra))
+			for k, v := range idents {
+				next[k] = v
+			}
+			for k := range extra {
+				next[k] = true
+			}
+		}
+		if checkSubtestSkip {
+			subQ := inspectGoTestBlock(fl.Body, testingAliases, dotImported, next, pkgHelpers, pkgAssertMethods)
+			if subQ.unconditionalSkip {
+				q.unconditionalSkip = true
+				return
+			}
+			if subQ.hasAssertion {
+				q.hasAssertion = true
+			}
+			return
+		}
+		walkNode(fl.Body, next)
+	}
+
+	walkNode = func(n ast.Node, idents map[string]bool) {
+		if n == nil {
+			return
+		}
+		switch x := n.(type) {
+		case *ast.IfStmt:
+			if x.Init != nil {
+				walkNode(x.Init, idents)
+			}
+			if val, isConst := evalConstBoolExpr(x.Cond); isConst {
+				if val {
+					walkNode(x.Body, idents)
+				} else if x.Else != nil {
+					walkNode(x.Else, idents)
+				}
+				return
+			}
+			walkNode(x.Cond, idents)
+			walkNode(x.Body, idents)
+			if x.Else != nil {
+				walkNode(x.Else, idents)
+			}
+			return
+		case *ast.AssignStmt:
+			// Only inspect FuncLit RHS when assigned to a non-blank local variable that is actually called!
+			for idx, rhs := range x.Rhs {
+				if fl, ok := rhs.(*ast.FuncLit); ok {
+					if idx < len(x.Lhs) {
+						if lhsID, okID := x.Lhs[idx].(*ast.Ident); okID && lhsID.Name != "_" && calledLocalFuncs[lhsID.Name] {
+							walkFuncLit(fl, idents, false)
+						}
+					}
+					continue
+				}
+				walkNode(rhs, idents)
+			}
+			return
+		case *ast.ValueSpec:
+			for idx, rhs := range x.Values {
+				if fl, ok := rhs.(*ast.FuncLit); ok {
+					if idx < len(x.Names) && x.Names[idx] != nil && x.Names[idx].Name != "_" && calledLocalFuncs[x.Names[idx].Name] {
+						walkFuncLit(fl, idents, false)
+					}
+					continue
+				}
+				walkNode(rhs, idents)
+			}
+			return
+		case *ast.FuncLit:
+			// Bare uncalled FuncLit (not invoked or passed as call arg): do NOT credit assertions!
+			return
+		case *ast.CallExpr:
+			// Check direct t.Run("sub", func(t *testing.T) { ... }) for subtest unconditional skips (L2 P1-1)!
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+				if recv, ok := sel.X.(*ast.Ident); ok && idents[recv.Name] {
+					if goTestingAssertMethods[sel.Sel.Name] {
+						q.hasAssertion = true
+					}
+					if sel.Sel.Name == "Run" && len(x.Args) == 2 {
+						if fl, ok := x.Args[1].(*ast.FuncLit); ok {
+							walkFuncLit(fl, idents, true)
+							return
+						}
+					}
+				}
+				if pkgAssertMethods[sel.Sel.Name] {
+					q.hasAssertion = true
+				}
+			} else if fnID, ok := x.Fun.(*ast.Ident); ok {
+				if pkgHelpers[fnID.Name] && callPassesActiveIdent(x, idents) {
+					q.hasAssertion = true
+				}
+			}
+			// Walk immediately-invoked FuncLit (`func() { ... }()`) and FuncLit call arguments!
+			if fl, ok := x.Fun.(*ast.FuncLit); ok {
+				walkFuncLit(fl, idents, false)
+			} else {
+				walkNode(x.Fun, idents)
+			}
+			for _, arg := range x.Args {
+				if fl, ok := arg.(*ast.FuncLit); ok {
+					walkFuncLit(fl, idents, false)
+				} else {
+					walkNode(arg, idents)
+				}
+			}
+			return
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			switch child.(type) {
+			case *ast.IfStmt, *ast.AssignStmt, *ast.ValueSpec, *ast.FuncLit, *ast.CallExpr:
+				walkNode(child, idents)
+				return false
+			}
+			return true
+		})
+	}
+	walkNode(body, localIdents)
 	return q
 }
 
 // buildDirGoAssertHelpers parses all *_test.go files in a package directory once and computes,
 // via bounded fixed-point propagation, which top-level helper functions (taking *testing.T/TB)
-// and test harness methods perform genuine testing assertions.
-func buildDirGoAssertHelpers(dirAbs string) (map[string]bool, map[string]bool) {
+// and test harness methods perform genuine testing assertions (rejecting symlinks via resolveRepoPath).
+func buildDirGoAssertHelpers(root, dirAbs string) (map[string]bool, map[string]bool) {
 	helpers := make(map[string]bool)
 	methods := make(map[string]bool)
-	entries, err := os.ReadDir(dirAbs)
+	relDir, rErr := filepath.Rel(root, dirAbs)
+	if rErr != nil {
+		return helpers, methods
+	}
+	cleanDirAbs, cErr := resolveRepoPath(root, filepath.ToSlash(relDir), false)
+	if cErr != nil {
+		return helpers, methods
+	}
+	entries, err := os.ReadDir(cleanDirAbs)
 	if err != nil {
 		return helpers, methods
 	}
@@ -647,10 +845,14 @@ func buildDirGoAssertHelpers(dirAbs string) (map[string]bool, map[string]bool) {
 	var fileDot []bool
 
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), "_test.go") {
 			continue
 		}
-		abs := filepath.Join(dirAbs, e.Name())
+		fileRel := filepath.ToSlash(filepath.Join(relDir, e.Name()))
+		abs, fErr := resolveRepoPath(root, fileRel, false)
+		if fErr != nil {
+			continue
+		}
 		f, pErr := parser.ParseFile(fset, abs, nil, 0)
 		if pErr != nil {
 			continue
@@ -1003,6 +1205,7 @@ const (
 type jsToken struct {
 	kind jsTokKind
 	val  string
+	line int
 }
 
 var jsRegexPrecedingKeywords = map[string]bool{
@@ -1042,23 +1245,30 @@ func tokenizeJS(src string) []jsToken {
 	// templateStack tracks open brace depths inside `${ ... }` template interpolations.
 	var templateStack []int
 	braceDepth := 0
+	lineNum := 1
 	i := 0
 	skipTemplateChunk := func() {
 		for i < n {
+			if src[i] == '\n' {
+				lineNum++
+			}
 			if src[i] == '\\' && i+1 < n {
+				if src[i+1] == '\n' {
+					lineNum++
+				}
 				i += 2
 				continue
 			}
 			if src[i] == '`' {
 				i++
-				toks = append(toks, jsToken{kind: jsTokOther, val: "`"})
+				toks = append(toks, jsToken{kind: jsTokOther, val: "`", line: lineNum})
 				return
 			}
 			if src[i] == '$' && i+1 < n && src[i+1] == '{' {
 				i += 2
 				braceDepth++
 				templateStack = append(templateStack, braceDepth)
-				toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "{", line: lineNum})
 				return
 			}
 			i++
@@ -1067,7 +1277,12 @@ func tokenizeJS(src string) []jsToken {
 
 	for i < n {
 		c := src[i]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+		if c == '\n' {
+			lineNum++
+			i++
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' {
 			i++
 			continue
 		}
@@ -1081,6 +1296,9 @@ func tokenizeJS(src string) []jsToken {
 		if c == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
 			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					lineNum++
+				}
 				i++
 			}
 			if i+1 < n {
@@ -1109,15 +1327,22 @@ func tokenizeJS(src string) []jsToken {
 				}
 				i++
 			}
-			toks = append(toks, jsToken{kind: jsTokOther, val: "/re/"})
+			toks = append(toks, jsToken{kind: jsTokOther, val: "/re/", line: lineNum})
 			continue
 		}
 		if c == '"' || c == '\'' {
 			quote := c
 			start := i
+			startLine := lineNum
 			i++
 			for i < n {
+				if src[i] == '\n' {
+					lineNum++
+				}
 				if src[i] == '\\' && i+1 < n {
+					if src[i+1] == '\n' {
+						lineNum++
+					}
 					i += 2
 					continue
 				}
@@ -1135,7 +1360,7 @@ func tokenizeJS(src string) []jsToken {
 						inner = strings.ReplaceAll(inner, `\\`, `\`)
 						val = inner
 					}
-					toks = append(toks, jsToken{kind: jsTokString, val: val})
+					toks = append(toks, jsToken{kind: jsTokString, val: val, line: startLine})
 					break
 				}
 				i++
@@ -1149,7 +1374,7 @@ func tokenizeJS(src string) []jsToken {
 		}
 		if c == '{' {
 			braceDepth++
-			toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "{", line: lineNum})
 			i++
 			continue
 		}
@@ -1157,7 +1382,7 @@ func tokenizeJS(src string) []jsToken {
 			if len(templateStack) > 0 && templateStack[len(templateStack)-1] == braceDepth {
 				templateStack = templateStack[:len(templateStack)-1]
 				braceDepth--
-				toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "}", line: lineNum})
 				i++
 				skipTemplateChunk()
 				continue
@@ -1165,7 +1390,7 @@ func tokenizeJS(src string) []jsToken {
 			if braceDepth > 0 {
 				braceDepth--
 			}
-			toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "}", line: lineNum})
 			i++
 			continue
 		}
@@ -1175,7 +1400,7 @@ func tokenizeJS(src string) []jsToken {
 			for i < n && isIdentPart(src[i]) {
 				i++
 			}
-			toks = append(toks, jsToken{kind: jsTokIdent, val: src[start:i]})
+			toks = append(toks, jsToken{kind: jsTokIdent, val: src[start:i], line: lineNum})
 			continue
 		}
 		if c >= '0' && c <= '9' {
@@ -1184,10 +1409,10 @@ func tokenizeJS(src string) []jsToken {
 			for i < n && (isIdentPart(src[i]) || src[i] == '.') {
 				i++
 			}
-			toks = append(toks, jsToken{kind: jsTokOther, val: src[start:i]})
+			toks = append(toks, jsToken{kind: jsTokOther, val: src[start:i], line: lineNum})
 			continue
 		}
-		toks = append(toks, jsToken{kind: jsTokPunct, val: string(c)})
+		toks = append(toks, jsToken{kind: jsTokPunct, val: string(c), line: lineNum})
 		i++
 	}
 	return toks
@@ -1498,8 +1723,165 @@ func extractNodeAssertBindings(toks []jsToken) (defaultBindings map[string]bool,
 	return defaultBindings, namedBindings
 }
 
+func evalJSConstBoolCond(toks []jsToken, start, end int) (bool, bool) {
+	for start < end && toks[start].kind == jsTokPunct && toks[start].val == "(" &&
+		findMatchingJSParen(toks, start, end) == end-1 {
+		start++
+		end--
+	}
+	if start >= end {
+		return false, false
+	}
+	if start+1 == end {
+		if toks[start].kind == jsTokIdent {
+			if toks[start].val == "true" {
+				return true, true
+			}
+			if toks[start].val == "false" {
+				return false, true
+			}
+		}
+		if toks[start].kind == jsTokOther && toks[start].val == "0" {
+			return false, true
+		}
+		if toks[start].kind == jsTokOther && toks[start].val == "1" {
+			return true, true
+		}
+	}
+	if toks[start].kind == jsTokPunct && toks[start].val == "!" {
+		if v, ok := evalJSConstBoolCond(toks, start+1, end); ok {
+			return !v, true
+		}
+	}
+	return false, false
+}
+
+func skipJSClosureBody(toks []jsToken, i, end int) int {
+	// Skip arrow `([params]) => { ... }` or `ident => { ... }` or `function [name](...) { ... }`
+	if i < end && toks[i].kind == jsTokIdent && toks[i].val == "async" {
+		i++
+	}
+	if i < end && toks[i].kind == jsTokIdent && toks[i].val == "function" {
+		i++
+		if i < end && toks[i].kind == jsTokIdent {
+			i++
+		}
+		if i < end && toks[i].kind == jsTokPunct && toks[i].val == "(" {
+			cp := findMatchingJSParen(toks, i, end)
+			if cp >= 0 && cp+1 < end && toks[cp+1].kind == jsTokPunct && toks[cp+1].val == "{" {
+				cb := findMatchingJSBrace(toks, cp+1, end)
+				if cb >= 0 {
+					return cb + 1
+				}
+			}
+		}
+		return -1
+	}
+	if i < end && toks[i].kind == jsTokPunct && toks[i].val == "(" {
+		cp := findMatchingJSParen(toks, i, end)
+		if cp >= 0 && cp+2 < end && toks[cp+1].kind == jsTokPunct && toks[cp+1].val == "=" &&
+			toks[cp+2].kind == jsTokPunct && toks[cp+2].val == ">" {
+			aa := cp + 3
+			if aa < end && toks[aa].kind == jsTokPunct && toks[aa].val == "{" {
+				cb := findMatchingJSBrace(toks, aa, end)
+				if cb >= 0 {
+					return cb + 1
+				}
+			} else if aa < end {
+				j := aa
+				for j < end && !(toks[j].kind == jsTokPunct && toks[j].val == ";") &&
+					(j == aa || toks[j].line == toks[aa].line) {
+					j++
+				}
+				return j
+			}
+		}
+		return -1
+	}
+	if i < end && toks[i].kind == jsTokIdent && i+2 < end &&
+		toks[i+1].kind == jsTokPunct && toks[i+1].val == "=" &&
+		toks[i+2].kind == jsTokPunct && toks[i+2].val == ">" {
+		aa := i + 3
+		if aa < end && toks[aa].kind == jsTokPunct && toks[aa].val == "{" {
+			cb := findMatchingJSBrace(toks, aa, end)
+			if cb >= 0 {
+				return cb + 1
+			}
+		} else if aa < end {
+			j := aa
+			for j < end && !(toks[j].kind == jsTokPunct && toks[j].val == ";") &&
+				(j == aa || toks[j].line == toks[aa].line) {
+				j++
+			}
+			return j
+		}
+	}
+	return -1
+}
+
+func jsIdentCalledInSlice(toks []jsToken, start, end int, name string) bool {
+	for i := start; i+1 < end; i++ {
+		if toks[i].kind == jsTokIdent && toks[i].val == name &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+			if i > start && toks[i-1].kind == jsTokPunct && toks[i-1].val == "." {
+				continue
+			}
+			if i > start && toks[i-1].kind == jsTokIdent && toks[i-1].val == "function" {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func jsTokenSliceHasAssertion(toks []jsToken, start, end int, ctxParam string, defaultAssert, namedAssert, helperFuncs map[string]bool) bool {
 	for i := start; i < end; i++ {
+		// Skip dead `if (false) { ... }` / `if (!true) { ... }` blocks (L2 P1-2).
+		if toks[i].kind == jsTokIdent && toks[i].val == "if" && i+1 < end &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+			cp := findMatchingJSParen(toks, i+1, end)
+			if cp > i+1 {
+				if val, isConst := evalJSConstBoolCond(toks, i+2, cp); isConst && !val {
+					after := cp + 1
+					if after < end && toks[after].kind == jsTokPunct && toks[after].val == "{" {
+						if cb := findMatchingJSBrace(toks, after, end); cb > after {
+							i = cb
+							continue
+						}
+					} else if after < end {
+						j := after
+						for j < end && !(toks[j].kind == jsTokPunct && toks[j].val == ";") &&
+							(j == after || toks[j].line == toks[after].line) {
+							j++
+						}
+						i = j - 1
+						continue
+					}
+				}
+			}
+		}
+		// Skip uncalled local function/arrow declarations (`const f = () => { assert.ok(true); }` where `f(` is never invoked, L2 P1-2).
+		if toks[i].kind == jsTokIdent && (toks[i].val == "const" || toks[i].val == "let" || toks[i].val == "var") &&
+			i+3 < end && toks[i+1].kind == jsTokIdent && toks[i+2].kind == jsTokPunct && toks[i+2].val == "=" {
+			varName := toks[i+1].val
+			if nextIdx := skipJSClosureBody(toks, i+3, end); nextIdx > i+3 {
+				if !jsIdentCalledInSlice(toks, nextIdx, end, varName) {
+					i = nextIdx - 1
+					continue
+				}
+			}
+		}
+		if toks[i].kind == jsTokIdent && toks[i].val == "function" && i+2 < end && toks[i+1].kind == jsTokIdent &&
+			toks[i+2].kind == jsTokPunct && toks[i+2].val == "(" {
+			fnName := toks[i+1].val
+			if nextIdx := skipJSClosureBody(toks, i, end); nextIdx > i {
+				if !jsIdentCalledInSlice(toks, start, i, fnName) && !jsIdentCalledInSlice(toks, nextIdx, end, fnName) {
+					i = nextIdx - 1
+					continue
+				}
+			}
+		}
 		if toks[i].kind != jsTokIdent {
 			continue
 		}
@@ -1614,16 +1996,36 @@ func extractNodeAssertHelperFuncs(toks []jsToken, defaultAssert, namedAssert map
 	return helpers
 }
 
-func jsBlockHasUnconditionalSkip(toks []jsToken, bodyStart, bodyEnd int, ctxParam string) bool {
-	if ctxParam == "" {
+func jsBlockHasUnconditionalSkip(toks []jsToken, bodyStart, bodyEnd int, ctxParam string, isBlock bool) bool {
+	if ctxParam == "" || bodyStart >= bodyEnd {
 		return false
 	}
-	// Walk top-level statements inside callback block (braceDepth == 0 relative to bodyStart).
+	// Expression-body arrow `(t) => t.skip()` / `t => t.todo()` (L2 P1-1).
+	if !isBlock {
+		i := bodyStart
+		if toks[i].kind == jsTokIdent && toks[i].val == "await" {
+			i++
+		}
+		if i+3 < bodyEnd && toks[i].kind == jsTokIdent && toks[i].val == ctxParam &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "." &&
+			toks[i+2].kind == jsTokIdent && (toks[i+2].val == "skip" || toks[i+2].val == "todo") &&
+			toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
+			return true
+		}
+	}
+	// Walk statements inside callback block; detect top-level t.skip()/t.todo(), `if (true) { t.skip(); }`,
+	// ASI newline-terminated single-statement `if (c) f()\n t.skip()`, and nested `t.test(..., { skip/todo })` / nested subtest skips!
 	braceDepth := 0
 	parenDepth := 0
 	inCondStmt := false
+	condLine := -1
 	for i := bodyStart; i < bodyEnd; i++ {
 		tk := toks[i]
+		if braceDepth == 0 && parenDepth == 0 && inCondStmt && condLine > 0 && tk.line > condLine {
+			// Single-statement `if (c) stmt` without `{` ended on previous line (ASI).
+			inCondStmt = false
+			condLine = -1
+		}
 		if tk.kind == jsTokPunct {
 			switch tk.val {
 			case "{":
@@ -1635,6 +2037,7 @@ func jsBlockHasUnconditionalSkip(toks []jsToken, bodyStart, bodyEnd int, ctxPara
 				}
 				if braceDepth == 0 {
 					inCondStmt = false
+					condLine = -1
 				}
 				continue
 			case "(":
@@ -1648,21 +2051,72 @@ func jsBlockHasUnconditionalSkip(toks []jsToken, bodyStart, bodyEnd int, ctxPara
 			case ";":
 				if braceDepth == 0 && parenDepth == 0 {
 					inCondStmt = false
+					condLine = -1
 				}
 				continue
 			}
 		}
 		if braceDepth == 0 && parenDepth == 0 && tk.kind == jsTokIdent {
+			if tk.val == "if" && i+1 < bodyEnd && toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+				cp := findMatchingJSParen(toks, i+1, bodyEnd)
+				if cp > i+1 {
+					if val, isConst := evalJSConstBoolCond(toks, i+2, cp); isConst && val {
+						after := cp + 1
+						if after < bodyEnd && toks[after].kind == jsTokPunct && toks[after].val == "{" {
+							if cb := findMatchingJSBrace(toks, after, bodyEnd); cb > after {
+								if jsBlockHasUnconditionalSkip(toks, after+1, cb, ctxParam, true) {
+									return true
+								}
+								i = cb
+								continue
+							}
+						} else if after < bodyEnd {
+							// `if (true) t.skip()` — evaluate single statement directly without setting inCondStmt!
+							i = cp
+							continue
+						}
+					}
+					inCondStmt = true
+					condLine = toks[cp].line
+					if cp+1 < bodyEnd && toks[cp+1].kind == jsTokPunct && toks[cp+1].val == "{" {
+						condLine = -1 // block-scoped `if (...) { ... }`: cleared on matching `}`
+					}
+					i = cp
+					continue
+				}
+			}
 			switch tk.val {
-			case "if", "for", "while", "switch", "catch":
+			case "for", "while", "switch", "catch":
 				inCondStmt = true
+				condLine = -1
 				continue
 			}
 			if !inCondStmt && tk.val == ctxParam && i+3 < bodyEnd &&
 				toks[i+1].kind == jsTokPunct && toks[i+1].val == "." &&
-				toks[i+2].kind == jsTokIdent && (toks[i+2].val == "skip" || toks[i+2].val == "todo") &&
-				toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
-				return true
+				toks[i+2].kind == jsTokIdent && toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
+				if toks[i+2].val == "skip" || toks[i+2].val == "todo" {
+					return true
+				}
+				// Nested subtest `t.test("child", { skip: true }, ...)` or `t.test("child", (st) => st.skip())` (L2 P1-1)!
+				if toks[i+2].val == "test" {
+					if args, okArgs := splitJSCallArgs(toks, i+3); okArgs {
+						if len(args) == 3 {
+							_, hasSkip, optOK := jsOptionsObjHasSkipOrTodo(toks, args[1][0])
+							if !optOK || hasSkip {
+								return true
+							}
+							subQ := inspectJSTestCallback(toks, args[2][0], args[2][1], nil, nil, nil)
+							if subQ.unconditionalSkip {
+								return true
+							}
+						} else if len(args) == 2 {
+							subQ := inspectJSTestCallback(toks, args[1][0], args[1][1], nil, nil, nil)
+							if subQ.unconditionalSkip {
+								return true
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1762,9 +2216,7 @@ func inspectJSTestCallback(toks []jsToken, cbStart, cbEnd int, defaultAssert, na
 		return testBlockQuality{nonEmpty: false}
 	}
 	q := testBlockQuality{nonEmpty: true}
-	if isBlock {
-		q.unconditionalSkip = jsBlockHasUnconditionalSkip(toks, bodyStart, bodyEnd, ctxParam)
-	}
+	q.unconditionalSkip = jsBlockHasUnconditionalSkip(toks, bodyStart, bodyEnd, ctxParam, isBlock)
 	q.hasAssertion = jsTokenSliceHasAssertion(toks, bodyStart, bodyEnd, ctxParam, defaultAssert, namedAssert, helperFuncs)
 	return q
 }
@@ -1866,7 +2318,7 @@ func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error 
 			helpers, loaded := idx.goDirHelpers[dirAbs]
 			methods := idx.goDirMethods[dirAbs]
 			if !loaded {
-				helpers, methods = buildDirGoAssertHelpers(dirAbs)
+				helpers, methods = buildDirGoAssertHelpers(idx.root, dirAbs)
 				idx.goDirHelpers[dirAbs] = helpers
 				idx.goDirMethods[dirAbs] = methods
 			}
@@ -2735,6 +3187,15 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	}
 	if !strings.Contains(mdText, fmt.Sprintf("- **Reconciled Runtime `main` Commit:** `%s`", doc.ReconciledMainCommit)) {
 		return summary, fmt.Errorf("%s reconciled_main_commit header does not match dataset %q", certificationMatrixMarkdownPath, doc.ReconciledMainCommit)
+	}
+	recCommit, recErr := validateFullCommitID(doc.ReconciledMainCommit)
+	if recErr != nil {
+		return summary, fmt.Errorf("reconciled_main_commit invalid: %w", recErr)
+	}
+	if opts.checkGitCommits {
+		if err := symIdx.verifyGitCommit(recCommit); err != nil {
+			return summary, fmt.Errorf("reconciled_main_commit %s not an ancestor of HEAD: %w", recCommit, err)
+		}
 	}
 
 	mdLines := make(map[string]bool)

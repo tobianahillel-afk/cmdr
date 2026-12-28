@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "evidence_kind": "certification-test-execution-evidence",
-  "generated_at": "2026-12-28T22:32:52Z",
+  "generated_at": "2026-12-28T23:03:08Z",
   "source_commit": "32e8acc66b629ee3f19748a71ce54392e6c0124e",
-  "code_test_tree_digest": "sha256:ca5e67d37ca062e41074b6a9377276830ea5bc55993e64c3871239fc0d2c16b0",
+  "code_test_tree_digest": "sha256:06f872beeb074f84695862ec752f353d428b70165ca2d756d23bece6410177be",
   "file_digests": {
     "product-runtime/case-queue/case_lifecycle.go": "sha256:5001a7c671f17b50f285a1436bea595a564faebcfb395f629e0a6fb327fc00c8",
     "product-runtime/case-queue/domain_extensions.go": "sha256:3bf13e239cb625da2898ce11aa0214b664c39780f1ed2df332bd8ba1829450e6",
@@ -46,8 +46,8 @@
     "product-runtime/command-investigate-host/interactive_http_test.go": "sha256:d4a96eba384ff434903b6a5978b83d9472b5a142bb257fb8c792fafeb02a534d",
     "product-runtime/command-investigate-host/lot6_command_e2e_test.go": "sha256:60d95f0bde785ad0b141e20671474c207a71b34955948012ae701a1a26d15f6c",
     "product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go": "sha256:87c853c68b0dc1028553558d505db8e475b7aa4d5a7756810d1167862f1adc47",
-    "product-runtime/command-investigate-host/unified_cmdr_app.go": "sha256:845a628f196d038b1ea5de2b3f8211a5670428171195a6ee2c80511613674bb8",
-    "product-runtime/command-investigate-host/unified_cmdr_app_test.go": "sha256:4a92521f69f533a1e1e307b9d33dd5e06e8ee66ea6773d2d01cc500f6c9ac373",
+    "product-runtime/command-investigate-host/unified_cmdr_app.go": "sha256:a713df140acb4eac409d8dbe6ec8a4183ea2389ca4e937c3465525f2254da6a0",
+    "product-runtime/command-investigate-host/unified_cmdr_app_test.go": "sha256:4ccbb450e131c4e0b8a3b9862570ec2be45b8818d6802963d8c8690212f15750",
     "product-runtime/context-envelope/envelope.go": "sha256:23aa8820596b25d414b70964e242bd35baf9a0c93744068cae6b0ec6d3cda4ec",
     "product-runtime/context-envelope/envelope_test.go": "sha256:40e57c761af47bdad241f8df185e68ac74deb5ee130a41aced20d4e147976141",
     "product-runtime/context-envelope/lot7_route_and_auth_test.go": "sha256:ae736bc1c331d012ba5e5d3c94b040ff7a605f840776af017d7ec18007d56b0b",
@@ -223,7 +223,7 @@
     "product-runtime/studio-catalog/tool_output_test.go": "sha256:a2a7d1b0bfd306f188287857c9b335643162ecbd687267ab20b3c3dd6b19a9a7",
     "product-runtime/studio-catalog/tool_test.go": "sha256:5bf8e718a776dfeb8011c6c727ba7b88135ff48fa8510bfbc39debce0e7fa0ac",
     "product-runtime/studio-catalog/unified_store.go": "sha256:7cda19eabeee2006c34c847cd841ca6250ed6f136cfeb834c15c0c797b04b463",
-    "product-runtime/work-queue/command_coordination.go": "sha256:d9a595ffde1e25bdade6325cb83230c4cd3f78057c9913b5ccbd13969f374258",
+    "product-runtime/work-queue/command_coordination.go": "sha256:bcd1e2e0f52f8e7fad7563473cd4f60424cbaecef1fe0b725f8f680c74b170bb",
     "product-runtime/work-queue/command_mutations_html.go": "sha256:de08e65539ba803d6686fc623be357593c1e7b696823bad59421d9f19105b8c9",
     "product-runtime/work-queue/command_mutations_http.go": "sha256:d375d4f34d8f6928e51923db2a12711c8ab69d9043fae21ca2e61997be68934c",
     "product-runtime/work-queue/command_mutations_http_test.go": "sha256:57900af4a72041378ebd1f114729d07788313c1dfdcd7ca6ca131a5370b82fb0",
@@ -685,7 +685,7 @@
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/command-investigate-host",
       "outcome": "pass",
-      "file_sha256": "sha256:4a92521f69f533a1e1e307b9d33dd5e06e8ee66ea6773d2d01cc500f6c9ac373"
+      "file_sha256": "sha256:4ccbb450e131c4e0b8a3b9862570ec2be45b8818d6802963d8c8690212f15750"
     },
     "product-runtime/context-envelope/envelope_test.go::TestProjectRejectsInvalidTenantReferences": {
       "runner": "go-test-json",

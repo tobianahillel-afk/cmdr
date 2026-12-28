@@ -6506,8 +6506,8 @@
   },
   {
     "pr_number": 279,
-    "title": "feat(studio,ux): Lot 3 (E13-FINAL-003A-SKILL) — recursive versioned Skill deps (F05), owner-backed return auth (F06), complete STD-SKL-001 UI (F07) & real UI states without synthetic ?ui_state= (F08)",
-    "head_branch": "feat/e13-lot3-f05-f08-skill-ux-states",
+    "title": "feat(skill,http,ux): Lot 3 (E13-FINAL-003A-SKILL) — F05 recursive deps, F06 owner-backed returns, F07 full STD-SKL-001 UI, F08 remove synthetic ?ui_state=",
+    "head_branch": "feat/e13-lot3-f05-f08-skill-complete-ui-states",
     "base_branch": "main",
     "status": "MERGED",
     "disposition": "INCORPORATED",

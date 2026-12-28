@@ -853,4 +853,21 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 	if err != nil || !decWithTL.Allowed {
 		t.Fatalf("F06 P3-1: standalone AuthorizeReturnRoute(/investigate/timeline) with both perms expected Allowed, got %+v err=%v", decWithTL, err)
 	}
+	// L2 P2-3: UnifiedCMDRReturnAuthorizer MUST enforce identical timeline-entry.read parity on /investigate/timeline!
+	const tokCaseOnlyUnified = "tok-case-only-no-tl-p23"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokCaseOnlyUnified, PrincipalID: "caseonlyp23", TenantID: "tenant-a", EnvironmentID: "prod",
+		CommandPermissions: []string{queue.PermCommandRead},
+		InvestigatePerms:   []string{queue.PermInvestigateCaseRead}, // NO perm.shared-capabilities.timeline-entry.read!
+	}); err != nil {
+		t.Fatalf("register caseonlyp23: %v", err)
+	}
+	rUnifiedNoTL := doGET("/command/tasks?return=/investigate/timeline", tokCaseOnlyUnified, "text/html")
+	if rUnifiedNoTL.Code != http.StatusOK || strings.Contains(rUnifiedNoTL.Body.String(), `href="/investigate/timeline"`) {
+		t.Fatalf("L2 P2-3: UnifiedCMDRHTTPHandler must scrub ?return=/investigate/timeline without timeline-entry.read: %d %s", rUnifiedNoTL.Code, rUnifiedNoTL.Body.String())
+	}
+	rUnifiedWithTL := doGET("/command/tasks?return=/investigate/timeline", tokAlice, "text/html")
+	if rUnifiedWithTL.Code != http.StatusOK || !strings.Contains(rUnifiedWithTL.Body.String(), `href="/investigate/timeline"`) {
+		t.Fatalf("L2 P2-3: UnifiedCMDRHTTPHandler expected ?return=/investigate/timeline with both perms: %d %s", rUnifiedWithTL.Code, rUnifiedWithTL.Body.String())
+	}
 }

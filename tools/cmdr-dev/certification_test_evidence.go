@@ -184,7 +184,10 @@ func executeGoModuleForCertificationEvidence(root, modDir string) (Certification
 	if err := validateCleanCertRepoPath(modDir); err != nil {
 		return CertificationGoModuleRun{}, nil, err
 	}
-	absModDir := filepath.Join(root, filepath.FromSlash(modDir))
+	absModDir, rErr := resolveRepoPath(root, modDir, false)
+	if rErr != nil {
+		return CertificationGoModuleRun{}, nil, fmt.Errorf("resolve Go module dir %s: %w", modDir, rErr)
+	}
 	cmd := exec.Command("go", "test", "-json", "-count=1", "./...") // #nosec G204,G702 -- fixed go test -json invocation in validated repository module directory
 	cmd.Dir = absModDir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
@@ -225,26 +228,50 @@ func executeGoModuleForCertificationEvidence(root, modDir string) (Certification
 	if sErr := scanner.Err(); sErr != nil {
 		return run, nil, fmt.Errorf("scan go test -json output for %s: %w", modDir, sErr)
 	}
+	// Propagate ANY subtest fail/skip up to its ancestor test(s) AND count ALL fails/skips (top-level + subtests).
 	for _, pkgMap := range outcomes {
+		ancestorOverrides := make(map[string]string)
 		for testName, act := range pkgMap {
-			if strings.Contains(testName, "/") {
-				continue
-			}
+			isSub := strings.Contains(testName, "/")
 			switch act {
 			case "pass":
-				run.Passed++
+				if !isSub {
+					run.Passed++
+				}
 			case "fail":
 				run.Failed++
+				if isSub {
+					parts := strings.Split(testName, "/")
+					for i := 1; i < len(parts); i++ {
+						anc := strings.Join(parts[:i], "/")
+						ancestorOverrides[anc] = "fail"
+					}
+				}
 			case "skip":
 				run.Skipped++
+				if isSub {
+					parts := strings.Split(testName, "/")
+					for i := 1; i < len(parts); i++ {
+						anc := strings.Join(parts[:i], "/")
+						if ancestorOverrides[anc] != "fail" {
+							ancestorOverrides[anc] = "skip"
+						}
+					}
+				}
 			}
+		}
+		for anc, badAct := range ancestorOverrides {
+			pkgMap[anc] = badAct
 		}
 	}
 	if runErr != nil {
 		return run, outcomes, fmt.Errorf("go test -json failed in %s: %w (%s)", modDir, runErr, strings.TrimSpace(stderr.String()))
 	}
 	if run.Failed > 0 {
-		return run, outcomes, fmt.Errorf("go test -json recorded %d failed test(s) in %s", run.Failed, modDir)
+		return run, outcomes, fmt.Errorf("go test -json recorded %d failed test(s)/subtest(s) in %s", run.Failed, modDir)
+	}
+	if run.Skipped > 0 {
+		return run, outcomes, fmt.Errorf("go test -json recorded %d skipped test(s)/subtest(s) in %s", run.Skipped, modDir)
 	}
 	if run.Passed == 0 {
 		return run, outcomes, fmt.Errorf("go test -json executed 0 passing tests in %s", modDir)
@@ -273,7 +300,10 @@ func executeNodeSuiteForCertificationEvidence(root, relTestFile string) (Certifi
 	if err := validateCleanCertRepoPath(relTestFile); err != nil {
 		return CertificationNodeSuiteRun{}, nil, err
 	}
-	absFile := filepath.Join(root, filepath.FromSlash(relTestFile))
+	absFile, rErr := resolveRepoPath(root, relTestFile, false)
+	if rErr != nil {
+		return CertificationNodeSuiteRun{}, nil, fmt.Errorf("resolve Node test file %s: %w", relTestFile, rErr)
+	}
 	cmd := exec.Command("node", "--test", "--test-reporter=tap", absFile) // #nosec G204,G702 -- fixed node --test TAP execution on validated repository test file
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GOWORK=off")
@@ -287,13 +317,13 @@ func executeNodeSuiteForCertificationEvidence(root, relTestFile string) (Certifi
 		TestFile: relTestFile,
 		Command:  fmt.Sprintf("node --test --test-reporter=tap %s", relTestFile),
 	}
+	subtestFailed := false
+	subtestSkipped := false
 	for _, rawLine := range strings.Split(stdout.String(), "\n") {
 		line := strings.TrimRight(rawLine, "\r")
-		// Only top-level unindented TAP result lines represent top-level node:test cases.
-		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
-			continue
-		}
-		m := tapResultLinePattern.FindStringSubmatch(line)
+		trimmed := strings.TrimLeft(line, " \t")
+		indented := len(trimmed) < len(line)
+		m := tapResultLinePattern.FindStringSubmatch(trimmed)
 		if m == nil {
 			continue
 		}
@@ -302,25 +332,42 @@ func executeNodeSuiteForCertificationEvidence(root, relTestFile string) (Certifi
 		if name == "" {
 			continue
 		}
-		if statusWord == "not ok" {
+		if indented {
+			// Inspect indented TAP subtests so skipped/todo/failed subtests NEVER hide under a passing parent!
+			if statusWord == "not ok" {
+				run.Failed++
+				subtestFailed = true
+			} else if strings.HasPrefix(dir, "SKIP") || strings.HasPrefix(dir, "TODO") {
+				run.Skipped++
+				subtestSkipped = true
+			}
+			continue
+		}
+		if statusWord == "not ok" || subtestFailed {
 			outcomes[name] = "fail"
-			run.Failed++
-		} else if strings.HasPrefix(dir, "SKIP") || strings.HasPrefix(dir, "TODO") {
+			if statusWord == "not ok" {
+				run.Failed++
+			}
+		} else if strings.HasPrefix(dir, "SKIP") || strings.HasPrefix(dir, "TODO") || subtestSkipped {
 			outcomes[name] = "skip"
-			run.Skipped++
+			if strings.HasPrefix(dir, "SKIP") || strings.HasPrefix(dir, "TODO") {
+				run.Skipped++
+			}
 		} else {
 			outcomes[name] = "pass"
 			run.Passed++
 		}
+		subtestFailed = false
+		subtestSkipped = false
 	}
 	if runErr != nil {
 		return run, outcomes, fmt.Errorf("node --test failed for %s: %w (%s)", relTestFile, runErr, strings.TrimSpace(stderr.String()))
 	}
 	if run.Failed > 0 {
-		return run, outcomes, fmt.Errorf("node --test recorded %d failed test(s) in %s", run.Failed, relTestFile)
+		return run, outcomes, fmt.Errorf("node --test recorded %d failed test(s)/subtest(s) in %s", run.Failed, relTestFile)
 	}
 	if run.Skipped > 0 {
-		return run, outcomes, fmt.Errorf("node --test recorded %d skipped/todo test(s) in %s", run.Skipped, relTestFile)
+		return run, outcomes, fmt.Errorf("node --test recorded %d skipped/todo test(s)/subtest(s) in %s", run.Skipped, relTestFile)
 	}
 	if run.Passed == 0 {
 		return run, outcomes, fmt.Errorf("node --test executed 0 passing tests in %s", relTestFile)
@@ -580,15 +627,25 @@ func validateCertificationTestEvidence(
 	if len(ev.GoModulesExecuted) == 0 && len(ev.NodeSuitesExecuted) == 0 {
 		return "", fmt.Errorf("%s must record at least one executed Go module or Node suite", certificationTestEvidencePath)
 	}
+	executedGoMods := make(map[string]bool, len(ev.GoModulesExecuted))
 	for _, r := range ev.GoModulesExecuted {
-		if strings.TrimSpace(r.ModuleDir) == "" || r.Passed <= 0 || r.Failed != 0 || r.Skipped != 0 {
-			return "", fmt.Errorf("%s invalid Go module run %+v (require passed>0, failed=0, skipped=0)", certificationTestEvidencePath, r)
+		if err := validateCleanCertRepoPath(r.ModuleDir); err != nil || r.Passed <= 0 || r.Failed != 0 || r.Skipped != 0 {
+			return "", fmt.Errorf("%s invalid Go module run %+v (require valid module_dir, passed>0, failed=0, skipped=0)", certificationTestEvidencePath, r)
 		}
+		if executedGoMods[r.ModuleDir] {
+			return "", fmt.Errorf("%s duplicate Go module run %q", certificationTestEvidencePath, r.ModuleDir)
+		}
+		executedGoMods[r.ModuleDir] = true
 	}
+	executedNodeSuites := make(map[string]bool, len(ev.NodeSuitesExecuted))
 	for _, r := range ev.NodeSuitesExecuted {
-		if strings.TrimSpace(r.TestFile) == "" || r.Passed <= 0 || r.Failed != 0 || r.Skipped != 0 {
-			return "", fmt.Errorf("%s invalid Node suite run %+v (require passed>0, failed=0, skipped=0)", certificationTestEvidencePath, r)
+		if err := validateCleanCertRepoPath(r.TestFile); err != nil || r.Passed <= 0 || r.Failed != 0 || r.Skipped != 0 {
+			return "", fmt.Errorf("%s invalid Node suite run %+v (require valid test_file, passed>0, failed=0, skipped=0)", certificationTestEvidencePath, r)
 		}
+		if executedNodeSuites[r.TestFile] {
+			return "", fmt.Errorf("%s duplicate Node suite run %q", certificationTestEvidencePath, r.TestFile)
+		}
+		executedNodeSuites[r.TestFile] = true
 	}
 
 	// Build exact required file set = citedCodeFiles U citedTestFiles.
@@ -627,6 +684,21 @@ func validateCertificationTestEvidence(
 		return "", fmt.Errorf("%s code_test_tree_digest mismatch: recorded %s != computed %s", certificationTestEvidencePath, ev.CodeTestTreeDigest, computedTreeDigest)
 	}
 
+	// Reject any non-pass or extraneous symbol records in ev.VerifiedSymbols (L2 P2-1).
+	for sym, execRec := range ev.VerifiedSymbols {
+		if execRec.Outcome != "pass" {
+			return "", fmt.Errorf("%s verified_symbols[%q] outcome=%q (must be \"pass\"; skipped/failed tests are forbidden)", certificationTestEvidencePath, sym, execRec.Outcome)
+		}
+		if !citedSymbols[sym] {
+			return "", fmt.Errorf("%s contains extraneous unreferenced symbol %q in verified_symbols", certificationTestEvidencePath, sym)
+		}
+	}
+	if len(ev.VerifiedSymbols) != len(citedSymbols) {
+		return "", fmt.Errorf("%s verified_symbols count (%d) != cited test symbols count (%d)", certificationTestEvidencePath, len(ev.VerifiedSymbols), len(citedSymbols))
+	}
+
+	goModCache := make(map[string]string)
+	goPkgCache := make(map[string]string)
 	for rawSym := range citedSymbols {
 		execRec, ok := ev.VerifiedSymbols[rawSym]
 		if !ok {
@@ -641,9 +713,33 @@ func validateCertificationTestEvidence(
 			if execRec.Runner != "go-test-json" || strings.TrimSpace(execRec.Package) == "" {
 				return "", fmt.Errorf("%s Go symbol %q must use runner=go-test-json with non-empty package", certificationTestEvidencePath, rawSym)
 			}
+			modDir, okMod := goModCache[symFile]
+			wantPkg := goPkgCache[symFile]
+			if !okMod {
+				var mErr, pErr error
+				modDir, mErr = findOwningGoModuleDir(root, symFile)
+				if mErr != nil {
+					return "", fmt.Errorf("%s resolve owning Go module for %q: %w", certificationTestEvidencePath, symFile, mErr)
+				}
+				wantPkg, pErr = expectedGoPackageForTestFile(root, modDir, symFile)
+				if pErr != nil {
+					return "", fmt.Errorf("%s resolve expected Go package for %q: %w", certificationTestEvidencePath, symFile, pErr)
+				}
+				goModCache[symFile] = modDir
+				goPkgCache[symFile] = wantPkg
+			}
+			if !executedGoMods[modDir] {
+				return "", fmt.Errorf("%s missing go_modules_executed entry for module %q owning %q", certificationTestEvidencePath, modDir, rawSym)
+			}
+			if execRec.Package != wantPkg {
+				return "", fmt.Errorf("%s Go symbol %q package %q != expected module package %q", certificationTestEvidencePath, rawSym, execRec.Package, wantPkg)
+			}
 		} else {
 			if execRec.Runner != "node-test-tap" {
 				return "", fmt.Errorf("%s Node symbol %q must use runner=node-test-tap", certificationTestEvidencePath, rawSym)
+			}
+			if !executedNodeSuites[symFile] {
+				return "", fmt.Errorf("%s missing node_suites_executed entry for suite %q owning %q", certificationTestEvidencePath, symFile, rawSym)
 			}
 		}
 		if execRec.FileSHA256 != liveDigests[symFile] {

@@ -769,6 +769,15 @@ func (a *UnifiedCMDRReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 	case "command":
 		return a.cmdAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "investigate":
+		if canonicalReq.Collection == "timeline" {
+			if a.u == nil || a.u.InvestigatePerms == nil {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
+			}
+			hasTLRead, tErr := a.u.InvestigatePerms.HasPermission(ctx, a.principal, canonicalReq.TenantRef, canonicalReq.EnvironmentRef, "perm.shared-capabilities.timeline-entry.read")
+			if tErr != nil || !hasTLRead {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
+			}
+		}
 		return a.invAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "studio":
 		return a.stdAuth.AuthorizeReturnRoute(ctx, canonicalReq)

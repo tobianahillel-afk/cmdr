@@ -3524,7 +3524,14 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 	if err != nil {
 		return EscalationRecord{}, err
 	}
-	defer unlock()
+	unlocked := false
+	releaseLock := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseLock()
 	now := s.now()
 	orig, ok := s.store.escalations[k]
 	if !ok {
@@ -3652,6 +3659,7 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 		}
 		return EscalationRecord{}, err
 	}
+	releaseLock()
 	return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, upd)
 }
 
@@ -3988,7 +3996,14 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 	if err != nil {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, err
 	}
-	defer unlock3()
+	unlocked3 := false
+	releaseLock3 := func() {
+		if !unlocked3 {
+			unlocked3 = true
+			unlock3()
+		}
+	}
+	defer releaseLock3()
 	now3 := s.now()
 	curEsc, ok := s.store.escalations[k]
 	curInc, iOK := s.store.incidents[incKey]
@@ -4050,6 +4065,7 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		restoreRelationsLocked(s.store, prevRels)
 		return EscalationRecord{}, CommandCaseHandoffResult{}, err
 	}
+	releaseLock3()
 	maskedEsc, mErr := maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, updEsc)
 	if mErr != nil {
 		return EscalationRecord{}, CommandCaseHandoffResult{}, mErr
@@ -4234,7 +4250,14 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 	if lErr != nil {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, lErr
 	}
-	defer unlock3()
+	unlocked3 := false
+	releaseLock3 := func() {
+		if !unlocked3 {
+			unlocked3 = true
+			unlock3()
+		}
+	}
+	defer releaseLock3()
 	now3 := s.now()
 	prevOB3 := s.store.outbox[obKey]
 	curOB := prevOB3
@@ -4274,6 +4297,7 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 		s.store.outbox[obKey] = prevOB3
 		return EscalationRecord{}, GovernActionRequestReceipt{}, err
 	}
+	releaseLock3()
 	maskedEsc, mErr := maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, upd)
 	if mErr != nil {
 		return EscalationRecord{}, GovernActionRequestReceipt{}, mErr
