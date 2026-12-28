@@ -77,6 +77,22 @@ type commandMutationsHTTPHandler struct {
 	csrfSecret []byte
 }
 
+func (h *commandMutationsHTTPHandler) effectiveCaseReadPort() InvestigateCaseReadPort {
+	if h == nil {
+		return nil
+	}
+	if h.cfg.Owner != nil && h.cfg.Owner.casePort != nil {
+		return h.cfg.Owner.casePort
+	}
+	if cp := h.cfg.IncidentSvc.effectiveCaseReadPort(); cp != nil {
+		return cp
+	}
+	if cp := h.cfg.EscalationSvc.effectiveCaseReadPort(); cp != nil {
+		return cp
+	}
+	return resolveCaseReadPort(nil, nil, h.cfg.Auth)
+}
+
 func cmdRequestCredentialDigest(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -910,7 +926,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Incident, inc.IncidentID); err != nil || !ok {
 				continue
 			}
-			masked, mErr := maskIncidentRecordLive(ctx, h.cfg.Auth, h.cfg.Store, caller, inc)
+			masked, mErr := maskIncidentRecordLiveWithCasePort(ctx, h.cfg.Auth, h.cfg.Store, h.effectiveCaseReadPort(), caller, inc)
 			if mErr != nil {
 				continue
 			}
@@ -939,7 +955,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
 		}
-		masked, mErr := maskIncidentRecordLive(ctx, h.cfg.Auth, h.cfg.Store, caller, inc)
+		masked, mErr := maskIncidentRecordLiveWithCasePort(ctx, h.cfg.Auth, h.cfg.Store, h.effectiveCaseReadPort(), caller, inc)
 		if mErr != nil {
 			writeCmdJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
@@ -1047,23 +1063,16 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			h.writePermissionDenied(w, wantsJSON, caller, "Command Escalations")
 			return
 		}
-		canReadCase := hasPerm(PermInvestigateCaseRead)
-		canReadGovern := hasPerm(PermGovernResultRead) || hasPerm(PermGovernActionRequestCreate)
 		rawEscs := h.cfg.Store.ListEscalations(caller.TenantRef, caller.EnvironmentRef)
 		visible := make([]EscalationRecord, 0, len(rawEscs))
+		casePort := h.effectiveCaseReadPort()
 		for _, esc := range rawEscs {
 			if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, esc.TargetKind, esc.TargetID); err != nil || !ok {
 				continue
 			}
-			cp := esc
-			if !canReadCase {
-				cp.LinkedCaseID = ""
-			}
-			if !canReadGovern {
-				cp.GovernActionReqID = ""
-			}
-			if !canReadCase || !canReadGovern {
-				cp.AuditTrail = nil
+			cp, mErr := maskEscalationRecordLive(ctx, h.cfg.Auth, casePort, caller, esc)
+			if mErr != nil {
+				continue
 			}
 			visible = append(visible, cp)
 		}

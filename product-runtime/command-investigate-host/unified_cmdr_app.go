@@ -623,6 +623,15 @@ func UnifiedCMDRRouteRegistry() *contextenvelope.RouteRegistry {
 		}
 	}
 	appendUnique(CommandInvestigateMountedRoutes())
+	appendUnique([]contextenvelope.RouteEntry{{
+		Path:                "/investigate/timeline/source-navigation",
+		OwnerModule:         "command-investigate-host",
+		Product:             "investigate",
+		SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+		Methods:             []string{"GET"},
+		AllowedQueryParams:  []string{"case_id", "entry_id", "kind", "q", "from", "to", "limit", "offset"},
+		RequiredPermissions: []string{queue.PermInvestigateCaseRead, "perm.shared-capabilities.timeline-entry.read"},
+	}})
 	appendUnique(workbench.InvestigateRouteRegistry().Entries())
 	appendUnique(studiocatalog.StudioMountedRoutes())
 	appendUnique(platformsettings.SettingsMountedRoutes())
@@ -959,6 +968,8 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 			u.serveUnifiedHome(w, r)
 		case p == "/case-timeline":
 			sharedTLHandlers.Timeline.ServeHTTP(w, r)
+		case p == "/case-source-navigation" || p == "/investigate/timeline/source-navigation":
+			sharedTLHandlers.Navigate.ServeHTTP(w, r)
 		case p == "/command" || strings.HasPrefix(p, "/command/"):
 			cmdHandler.ServeHTTP(w, r)
 		case p == "/investigate" || strings.HasPrefix(p, "/investigate/"):

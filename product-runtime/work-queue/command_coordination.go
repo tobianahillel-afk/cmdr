@@ -111,6 +111,7 @@ type IncidentService struct {
 	govResultOwner GovernResultOwner
 	policy         CommandClass2PolicyPort
 	caseHand       InvestigateCaseHandoffPort
+	caseRead       InvestigateCaseReadPort
 	governPort     GovernActionRequestPort
 	now            func() time.Time
 }
@@ -138,6 +139,18 @@ func (s *IncidentService) WithOwnerServiceAuthorizer(oa CommandOwnerServiceAutho
 func (s *IncidentService) WithGovernResultOwner(gro GovernResultOwner) *IncidentService {
 	s.govResultOwner = gro
 	return s
+}
+
+func (s *IncidentService) WithCaseReadPort(cp InvestigateCaseReadPort) *IncidentService {
+	s.caseRead = cp
+	return s
+}
+
+func (s *IncidentService) effectiveCaseReadPort() InvestigateCaseReadPort {
+	if s == nil {
+		return nil
+	}
+	return resolveCaseReadPort(s.caseRead, s.caseHand, s.auth)
 }
 
 type IngestAlertRequest struct {
@@ -388,7 +401,7 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 				return CreateIncidentResult{}, err
 			}
 			unlock()
-			masked, mErr := maskIncidentRecordLive(ctx, s.auth, s.store, caller, upd)
+			masked, mErr := maskIncidentRecordLiveWithCasePort(ctx, s.auth, s.store, s.effectiveCaseReadPort(), caller, upd)
 			if mErr != nil {
 				return CreateIncidentResult{}, mErr
 			}
@@ -455,7 +468,7 @@ func (s *IncidentService) CreateOrDeduplicateIncident(ctx context.Context, calle
 		return CreateIncidentResult{}, err
 	}
 	unlock()
-	masked, mErr := maskIncidentRecordLive(ctx, s.auth, s.store, caller, rec)
+	masked, mErr := maskIncidentRecordLiveWithCasePort(ctx, s.auth, s.store, s.effectiveCaseReadPort(), caller, rec)
 	if mErr != nil {
 		return CreateIncidentResult{}, mErr
 	}
@@ -581,7 +594,7 @@ func (s *IncidentService) TransitionIncident(ctx context.Context, caller Command
 		return CommandIncidentRecord{}, err
 	}
 	unlock()
-	return maskIncidentRecordLive(ctx, s.auth, s.store, caller, upd)
+	return maskIncidentRecordLiveWithCasePort(ctx, s.auth, s.store, s.effectiveCaseReadPort(), caller, upd)
 }
 
 // UpdateSourceFreshness publishes authoritative CAP-CMD-109 freshness metadata on an Incident or Task.
@@ -3104,6 +3117,7 @@ type EscalationService struct {
 	notifPort  NotificationDeliveryPort
 	policy     CommandClass2PolicyPort
 	caseHand   InvestigateCaseHandoffPort
+	caseRead   InvestigateCaseReadPort
 	governPort GovernActionRequestPort
 	now        func() time.Time
 }
@@ -3131,6 +3145,18 @@ func (s *EscalationService) WithIdentityResolver(idRes CommandIdentityResolverPo
 func (s *EscalationService) WithNotificationPort(np NotificationDeliveryPort) *EscalationService {
 	s.notifPort = np
 	return s
+}
+
+func (s *EscalationService) WithCaseReadPort(cp InvestigateCaseReadPort) *EscalationService {
+	s.caseRead = cp
+	return s
+}
+
+func (s *EscalationService) effectiveCaseReadPort() InvestigateCaseReadPort {
+	if s == nil {
+		return nil
+	}
+	return resolveCaseReadPort(s.caseRead, s.caseHand, s.auth)
 }
 
 // dispatchEscalationNotification delivers a persisted escalation notification via NotificationDeliveryPort
@@ -3352,9 +3378,13 @@ func (s *EscalationService) CreateEscalation(ctx context.Context, caller Command
 	}
 	unlock()
 	if !req.Draft && s.notifPort != nil {
-		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, id, notifID, outboxID, idemKey, req.TargetRecipientRef, notifMsg)
+		dispatched, dErr := dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, id, notifID, outboxID, idemKey, req.TargetRecipientRef, notifMsg)
+		if dErr != nil {
+			return EscalationRecord{}, dErr
+		}
+		return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, dispatched)
 	}
-	return cloneEscalationRecord(rec), nil
+	return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, rec)
 }
 
 // SendEscalation transitions an Escalation from "drafted" or "returned-for-information" to "sent",
@@ -3469,9 +3499,13 @@ func (s *EscalationService) SendEscalation(ctx context.Context, caller CommandCa
 	}
 	unlock()
 	if s.notifPort != nil {
-		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, orig.TargetRecipientRef, notifMsg)
+		dispatched, dErr := dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, orig.TargetRecipientRef, notifMsg)
+		if dErr != nil {
+			return EscalationRecord{}, dErr
+		}
+		return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, dispatched)
 	}
-	return cloneEscalationRecord(upd), nil
+	return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, upd)
 }
 
 // AcceptEscalation marks the escalation accepted (verifying LIVE target ACL & recipient authority FIRST,
@@ -3618,7 +3652,7 @@ func (s *EscalationService) AcceptEscalation(ctx context.Context, caller Command
 		}
 		return EscalationRecord{}, err
 	}
-	return cloneEscalationRecord(upd), nil
+	return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, upd)
 }
 
 // DeclineOrReturnEscalation enforces canonical transition authorities, mandatory optimistic revision
@@ -3758,9 +3792,13 @@ func (s *EscalationService) DeclineOrReturnEscalation(ctx context.Context, calle
 	}
 	unlock()
 	if s.notifPort != nil {
-		return dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, notifRecipient, notifMsg)
+		dispatched, dErr := dispatchEscalationNotification(ctx, s.store, s.notifPort, s.now, caller, escID, notifID, outboxID, idemKey, notifRecipient, notifMsg)
+		if dErr != nil {
+			return EscalationRecord{}, dErr
+		}
+		return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, dispatched)
 	}
-	return cloneEscalationRecord(upd), nil
+	return maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, upd)
 }
 
 // HandoffToInvestigate opens or links an Investigate Case from an EscalationInvestigate record
@@ -4012,7 +4050,11 @@ func (s *EscalationService) HandoffToInvestigate(ctx context.Context, caller Com
 		restoreRelationsLocked(s.store, prevRels)
 		return EscalationRecord{}, CommandCaseHandoffResult{}, err
 	}
-	return cloneEscalationRecord(updEsc), handoff, nil
+	maskedEsc, mErr := maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, updEsc)
+	if mErr != nil {
+		return EscalationRecord{}, CommandCaseHandoffResult{}, mErr
+	}
+	return maskedEsc, handoff, nil
 }
 
 // SubmitGovernActionRequest prepares and hands off an Action Request to Govern's authoritative boundary
@@ -4232,5 +4274,9 @@ func (s *EscalationService) SubmitGovernActionRequest(ctx context.Context, calle
 		s.store.outbox[obKey] = prevOB3
 		return EscalationRecord{}, GovernActionRequestReceipt{}, err
 	}
-	return cloneEscalationRecord(upd), receipt, nil
+	maskedEsc, mErr := maskEscalationRecordLive(ctx, s.auth, s.effectiveCaseReadPort(), caller, upd)
+	if mErr != nil {
+		return EscalationRecord{}, GovernActionRequestReceipt{}, mErr
+	}
+	return maskedEsc, receipt, nil
 }

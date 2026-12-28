@@ -439,7 +439,45 @@ func maskAuthorizedFactorsLive(ctx context.Context, auth CommandAccessAuthorizer
 	return out, nil
 }
 
+func resolveCaseReadPort(explicit InvestigateCaseReadPort, caseHand InvestigateCaseHandoffPort, auth CommandAccessAuthorizer) InvestigateCaseReadPort {
+	if explicit != nil {
+		return explicit
+	}
+	if rp, ok := caseHand.(InvestigateCaseReadPort); ok && rp != nil {
+		return rp
+	}
+	if owner, ok := auth.(*CanonicalCommandOwner); ok && owner != nil && owner.casePort != nil {
+		return owner.casePort
+	}
+	return nil
+}
+
+func maskStalenessAcksLive(ctx context.Context, auth CommandAccessAuthorizer, caller CommandCallerContext, acks []StalenessAck) ([]StalenessAck, error) {
+	if len(acks) == 0 {
+		return acks, nil
+	}
+	out := make([]StalenessAck, len(acks))
+	copy(out, acks)
+	for i := range out {
+		if out[i].ValidationTask == "" {
+			continue
+		}
+		ok, err := canReadTargetLive(ctx, auth, caller, Task, out[i].ValidationTask)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			out[i].ValidationTask = ""
+		}
+	}
+	return out, nil
+}
+
 func maskIncidentRecordLive(ctx context.Context, auth CommandAccessAuthorizer, store *FileCommandStore, caller CommandCallerContext, rec CommandIncidentRecord) (CommandIncidentRecord, error) {
+	return maskIncidentRecordLiveWithCasePort(ctx, auth, store, resolveCaseReadPort(nil, nil, auth), caller, rec)
+}
+
+func maskIncidentRecordLiveWithCasePort(ctx context.Context, auth CommandAccessAuthorizer, store *FileCommandStore, casePort InvestigateCaseReadPort, caller CommandCallerContext, rec CommandIncidentRecord) (CommandIncidentRecord, error) {
 	masked := cloneIncidentRecord(rec)
 	factors, err := maskAuthorizedFactorsLive(ctx, auth, store, caller, rec.Factors, rec.AlertIDs)
 	if err != nil {
@@ -498,8 +536,17 @@ func maskIncidentRecordLive(ctx context.Context, auth CommandAccessAuthorizer, s
 	if err != nil {
 		return CommandIncidentRecord{}, err
 	}
-	if !canCase {
+	if !canCase || casePort == nil {
 		masked.LinkedCaseIDs = nil
+	} else if len(rec.LinkedCaseIDs) > 0 {
+		filteredCases := make([]string, 0, len(rec.LinkedCaseIDs))
+		for _, cid := range rec.LinkedCaseIDs {
+			summary, cErr := casePort.ReadAuthorizedCaseSummary(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, cid)
+			if cErr == nil && summary != nil && summary.CaseID == cid {
+				filteredCases = append(filteredCases, cid)
+			}
+		}
+		masked.LinkedCaseIDs = filteredCases
 	}
 
 	canResult, err := liveHasPerm(ctx, auth, caller, PermGovernResultRead)
@@ -532,6 +579,49 @@ func maskIncidentRecordLive(ctx context.Context, auth CommandAccessAuthorizer, s
 			}
 		}
 		masked.LinkedTaskIDs = filteredTasks
+	}
+
+	maskedAcks, ackErr := maskStalenessAcksLive(ctx, auth, caller, masked.StalenessAcks)
+	if ackErr != nil {
+		return CommandIncidentRecord{}, ackErr
+	}
+	masked.StalenessAcks = maskedAcks
+	return masked, nil
+}
+
+func maskEscalationRecordLive(ctx context.Context, auth CommandAccessAuthorizer, casePort InvestigateCaseReadPort, caller CommandCallerContext, rec EscalationRecord) (EscalationRecord, error) {
+	masked := cloneEscalationRecord(rec)
+	canCase, err := liveHasPerm(ctx, auth, caller, PermInvestigateCaseRead)
+	if err != nil {
+		return EscalationRecord{}, err
+	}
+	canGovRead, err := liveHasPerm(ctx, auth, caller, PermGovernResultRead)
+	if err != nil {
+		return EscalationRecord{}, err
+	}
+	canGovReq, err := liveHasPerm(ctx, auth, caller, PermGovernActionRequestCreate)
+	if err != nil {
+		return EscalationRecord{}, err
+	}
+	canGovern := canGovRead || canGovReq
+	caseAuthorized := canCase
+	if masked.LinkedCaseID != "" {
+		if !canCase || casePort == nil {
+			masked.LinkedCaseID = ""
+			caseAuthorized = false
+		} else {
+			summary, cErr := casePort.ReadAuthorizedCaseSummary(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, masked.LinkedCaseID)
+			if cErr != nil || summary == nil || summary.CaseID != masked.LinkedCaseID {
+				masked.LinkedCaseID = ""
+				caseAuthorized = false
+			}
+		}
+	}
+	if !canGovern {
+		masked.GovernActionReqID = ""
+	}
+	if !caseAuthorized || !canGovern {
+		masked.AuditTrail = nil
 	}
 	return masked, nil
 }
@@ -669,6 +759,11 @@ func maskTaskRecordLive(ctx context.Context, auth CommandAccessAuthorizer, store
 		}
 		masked.DependsOnTaskIDs = filteredDeps
 	}
+	maskedAcks, ackErr := maskStalenessAcksLive(ctx, auth, caller, masked.StalenessAcks)
+	if ackErr != nil {
+		return CommandTaskRecord{}, ackErr
+	}
+	masked.StalenessAcks = maskedAcks
 	return masked, nil
 }
 

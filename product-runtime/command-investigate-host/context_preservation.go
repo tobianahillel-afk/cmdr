@@ -674,7 +674,7 @@ func CommandInvestigateMountedRoutes() []contextenvelope.RouteEntry {
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
 			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "return"},
-			RequiredPermissions: []string{queue.PermInvestigateCaseRead},
+			RequiredPermissions: []string{queue.PermInvestigateCaseRead, "perm.shared-capabilities.timeline-entry.read"},
 		},
 	}
 	cmdPosts := []struct {
@@ -924,6 +924,10 @@ func (a *CommandInvestigateReturnAuthorizer) AuthorizeReturnRoute(ctx context.Co
 		}
 		switch req.Collection {
 		case "timeline":
+			hasTLRead, err := a.auth.HasPermission(ctx, a.principal, req.TenantRef, req.EnvironmentRef, "perm.shared-capabilities.timeline-entry.read")
+			if err != nil || !hasTLRead {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
+			}
 			if len(req.EmbeddedObjectRefs) == 0 {
 				return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 			}
