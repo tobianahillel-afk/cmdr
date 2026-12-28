@@ -1,0 +1,126 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-010C-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-STD-010 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/studio-catalog modifications in Lot 3 (E13-FINAL-003A-SKILL: F05 recursive versioned transitive Skill dependency validation, F06 owner-authority-backed Skill & HTTP ?return= authorization, F07 complete STD-SKL-001 HTML UI/Inspector/forms, and F08 complete removal of synthetic ?ui_state=) without borrowing prior CI runs or mutating historical E10-STD-010A-SKILL/HANDOFF.json; settle post-merge in Lot 4 (E13-FINAL-004A-CERT).",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-010"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-OBJ-009",
+      "REQ-AI-002",
+      "REQ-SEC-001"
+    ],
+    "screens": [
+      "STD-SKL-001"
+    ],
+    "permissions": [
+      "perm.studio.skill.read",
+      "perm.studio.skill.manage",
+      "perm.cmdr-studio.skill.read",
+      "perm.cmdr-studio.skill.manage",
+      "perm.studio.library.read",
+      "perm.studio.artifact.manage"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/skill.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-010B-REVERIFY",
+    "E13-FINAL-002A-APP"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "work/lots/E10-STD-010C-REVERIFY/**",
+    "work/lots/E10-STD-010A-SKILL/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-STD-010A-SKILL/HANDOFF.json",
+    "work/lots/E10-STD-010B-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-STD-010A-SKILL/HANDOFF.json and settled E10-STD-010B-REVERIFY/HANDOFF.json",
+    "Lot 3 (E13-FINAL-003A-SKILL) F05-F08 updates on product-runtime/studio-catalog"
+  ],
+  "outputs": [
+    "work/lots/E10-STD-010C-REVERIFY/HANDOFF.json (in_flight during Lot 3 PR #279, settled post-merge in Lot 4)",
+    "work/lots/E10-STD-010A-SKILL/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only (0 bytes diff)",
+    "zero third-party runtime dependencies (Go standard library only)",
+    "strict tenant and environment isolation with uniform 404 anti-oracle protection",
+    "Skill != Tool != Workflow != Agent; Tool invoke permissions are never inherited by Skill read or reuse",
+    "deterministic AI-free contract, versioned dependency-cycle, and partial non-substitution validation",
+    "all 5 execution verbs permanently blocked with 400 execution-blocked (REQ-PROD-006)"
+  ],
+  "security_properties": [
+    "fail-closed tenant/environment scoping and anti-oracle 404 across Skill service and HTTP routes",
+    "server-side authorization, CSRF, same-origin, live session revocation, and secret-leak rejection",
+    "explicit ToolInvokePermissionsInherited=false invariant enforced in runtime and consumer projections"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev doctor passes with healthy=true",
+    "cmdr-dev validate-manifests passes",
+    "cmdr-dev implementation-ledger-audit --require-settled passes (11/11 settled, 0 in_flight)",
+    "go -C product-runtime/studio-catalog test -race -count=1 ./... passes with statement coverage >= 90%"
+  ],
+  "performance_budget": {
+    "applicable": true,
+    "rationale": "Skill contract validation, cycle detection, and inspection execute in-memory within Studio latency floors",
+    "metrics": [
+      "p95_inspect_skill_latency < 5ms",
+      "p95_validate_skill_contract_latency < 5ms"
+    ]
+  },
+  "migration": {
+    "required": false,
+    "rationale": "Durable atomic JSON FileSkillStore (0600); no external schema migration required",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert git commit",
+    "verification": [
+      "git diff clean",
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-ARCHITECTURE",
+    "CHK-COMPLEXITY"
+  ],
+  "definition_of_ready": [
+    "E10-STD-010B-REVERIFY and E13-FINAL-002A-APP are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E10-STD-010C-REVERIFY/HANDOFF.json matches exact Lot 3 product-runtime/studio-catalog runtime_tree_digest (in_flight) and is settled post-merge in Lot 4"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 4,
+    "estimated_net_loc": 350,
+    "production_files": 2,
+    "net_production_loc": 200,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}
