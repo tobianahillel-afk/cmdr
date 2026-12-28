@@ -1590,7 +1590,7 @@ func (h *fullInvestigateWorkbenchHandler) maskCaseForCaller(ctx context.Context,
 			if len(hl.SelectedReferences) > 0 {
 				keptRefs := make([]casequeue.PromotedHuntReference, 0, len(hl.SelectedReferences))
 				for _, ref := range hl.SelectedReferences {
-					if !h.isHuntRefAuthorized(ctx, caller, cc, ref.Kind, ref.ID, ref.QueryRef, "") {
+					if !h.isHuntRefAuthorized(ctx, caller, cc, ref.Kind, ref.ID, ref.QueryRef, ref.ProvenanceRef) {
 						maskedCase = true
 						continue
 					}
@@ -1751,7 +1751,28 @@ func (h *fullInvestigateWorkbenchHandler) isHuntRefAuthorized(ctx context.Contex
 		}
 		qc := toSavedQueryCaller(ctx, caller)
 		if provenanceRef != "" {
-			return h.isSavedQueryAssetAuthorized(ctx, caller, provenanceRef)
+			rec, pCode := h.ws.QueryAssets.Get(ctx, qc, caller.TenantRef, provenanceRef)
+			switch pCode {
+			case savedquery.ErrorNone:
+				if rec == nil || (rec.EnvironmentRef != "" && rec.EnvironmentRef != caller.EnvironmentRef) {
+					return false
+				}
+				return !h.isSavedQueryRefRevoked(caller, rec.AssetID) && !h.isSavedQueryRefRevoked(caller, rec.QueryRef)
+			case savedquery.ErrorAssetAccessDenied, savedquery.ErrorCrossTenant, savedquery.ErrorUnauthorizedEnvironment:
+				return false
+			case savedquery.ErrorAssetNotFound:
+				// Non-asset ProvenanceRef (e.g. LaunchSearch correlation ID or ad-hoc SearchJob ID):
+				// if it matches a persisted SearchJob, enforce live job authorization, then fall through to id checks (R2-P2-1).
+				if h.ws.JobStore != nil {
+					if _, jErr := h.ws.JobStore.Get(ctx, caller.TenantRef, provenanceRef); jErr == nil {
+						if !h.isSearchJobAuthorized(ctx, caller, provenanceRef) {
+							return false
+						}
+					}
+				}
+			default:
+				return false
+			}
 		}
 		latest, _, code := h.ws.QueryAssets.ResolveAuthorizedByQueryRef(ctx, qc, caller.TenantRef, caller.EnvironmentRef, id, "")
 		switch code {

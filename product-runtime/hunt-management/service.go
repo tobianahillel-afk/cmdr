@@ -1855,6 +1855,24 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 	if ttl <= 0 {
 		ttl = defaultPromotionTTL
 	}
+	// R2-P3-1: Exclude limitation markers referencing unauthorized/revoked SearchJobs before computing PayloadDigest.
+	promoLimitations := make([]string, 0, len(cur.Limitations))
+	for _, lim := range cur.Limitations {
+		if strings.HasPrefix(lim, "search-job:") {
+			jobID, _, _ := strings.Cut(strings.TrimPrefix(lim, "search-job:"), ":")
+			if jobID != "" && !isNilInterface(s.resolver) {
+				resolved, rErr := s.resolver.ResolveReference(ctx, ReferenceResolutionRequest{
+					Kind: ReferenceSearchJob, ID: jobID, TenantRef: req.TenantRef, EnvironmentRef: req.EnvironmentRef,
+					CorrelationID: corr, Caller: &caller,
+				})
+				if rErr != nil || !resolved.Exists || !resolved.Allowed || resolved.TenantRef != req.TenantRef ||
+					(resolved.EnvironmentRef != "" && resolved.EnvironmentRef != req.EnvironmentRef) {
+					continue
+				}
+			}
+		}
+		promoLimitations = append(promoLimitations, lim)
+	}
 	pkg := &CasePromotionPackage{
 		PromotionID:          s.nextID("promo-inv005"),
 		TenantRef:            cur.TenantRef,
@@ -1871,7 +1889,7 @@ func (s *HuntService) PrepareCasePromotion(ctx context.Context, caller CallerCon
 		SelectedEventRefs:    normalizedEventRefs,
 		SelectedEvents:       selectedEvents,
 		Summary:              strings.TrimSpace(req.Summary),
-		Limitations:          append([]string(nil), cur.Limitations...),
+		Limitations:          promoLimitations,
 		ReturnContext:        "/investigate/hunts/" + cur.HuntID,
 		InitiatedBy:          caller.PrincipalID,
 		CorrelationID:        corr,

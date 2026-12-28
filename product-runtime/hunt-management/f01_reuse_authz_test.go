@@ -37,7 +37,7 @@ func TestF01_ReuseFromArchive_ReauthorizesArchivedQueryReferences(t *testing.T) 
 		AuthorizedTenants:      []string{"tenant-a"},
 		ActiveEnvironmentRef:   "prod",
 		AuthorizedEnvironments: []string{"prod"},
-		Permissions:            []string{PermissionHypothesisRead, PermissionHypothesisManage, PermissionQueryRead, PermissionSearchJobRead, PermissionCaseRead},
+		Permissions:            []string{PermissionHypothesisRead, PermissionHypothesisManage, PermissionQueryRead, PermissionSearchJobRead, PermissionCaseRead, PermissionCaseCreate},
 	}
 
 	h, code := svc.CreateDraft(ctx, alice, CreateHuntRequest{
@@ -76,10 +76,23 @@ func TestF01_ReuseFromArchive_ReauthorizesArchivedQueryReferences(t *testing.T) 
 	}
 	h, code = svc.TransitionState(ctx, alice, TransitionHuntRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: h.HuntID, ExpectedRevision: h.Revision,
-		TargetState: HuntStateInconclusive, Conclusion: "inconclusive", Limitations: []string{"bounded archival test"}, Reason: "done", CorrelationID: "corr-comp",
+		TargetState: HuntStateInconclusive, Conclusion: "inconclusive",
+		Limitations: []string{"bounded archival test", "search-job:job-rev-lim:partial"},
+		Reason:      "done", CorrelationID: "corr-comp",
 	})
 	if code != ErrorNone {
 		t.Fatalf("Transition completed: %v", code)
+	}
+	// R2-P3-1: PrepareCasePromotion excludes unauthorized/revoked search-job Limitation markers before PayloadDigest.
+	promo, pCode := svc.PrepareCasePromotion(ctx, alice, PrepareCasePromotionRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: h.HuntID,
+		SelectedRefIDs: []string{"q-ok"}, Summary: "r2-p3-1 promo", CorrelationID: "corr-promo",
+	})
+	if pCode != ErrorNone || promo == nil {
+		t.Fatalf("PrepareCasePromotion: %v", pCode)
+	}
+	if len(promo.Limitations) != 1 || promo.Limitations[0] != "bounded archival test" {
+		t.Fatalf("R2-P3-1 regression: expected revoked search-job limitation stripped, got %+v", promo.Limitations)
 	}
 	h, code = svc.TransitionState(ctx, alice, TransitionHuntRequest{
 		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: h.HuntID, ExpectedRevision: h.Revision,

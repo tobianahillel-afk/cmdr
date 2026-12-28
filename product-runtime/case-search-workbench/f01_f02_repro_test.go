@@ -1219,4 +1219,113 @@ func TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations(t
 	if recFC.Code != http.StatusOK {
 		t.Fatalf("POST flag-conflict status=%d body=%s", recFC.Code, recFC.Body.String())
 	}
+
+	// 4. R2-P2-1 & R2-P3-1: Authorized POST /investigate/hunts/launch-search (Saved Query + ad-hoc) and GET /investigate/hunts/{id}
+	// MUST retain legitimate ReferenceQuery entries (despite correlation-ID ProvenanceRef) and non-empty AuditTrail,
+	// while revoking the Saved Query or ad-hoc SearchJob still scrubs them and CasePromotion excludes revoked-job Limitations!
+	_ = h.ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr",
+		Available: true, Status: search.FreshnessFresh, CheckedAt: h.now, ExpiresAt: h.now.Add(time.Hour),
+	})
+	qLaunch, qLCode := h.ws.QueryAssets.CreateDraft(ctx, qAlice, savedquery.CreateAssetRequest{
+		AssetID: "sq-r2-launch", TenantRef: "tenant-a", EnvironmentRef: "prod", AssetKind: savedquery.AssetSavedSearch,
+		Name: "R2 Launch Query", QueryText: `source.ip = "198.51.100.42"`, RequiredSourceIDs: []string{"edr"},
+		SharingScope: savedquery.SharePersonal, CorrelationID: "corr-r2-sq",
+	})
+	if qLCode != savedquery.ErrorNone {
+		t.Fatalf("CreateDraft sq-r2-launch: %v", qLCode)
+	}
+	qLaunch, _ = h.ws.QueryAssets.ValidateCompatibility(ctx, qAlice, "tenant-a", qLaunch.AssetID, "corr-r2-val")
+	hR2, hR2Code := h.ws.Hunts.CreateDraft(ctx, hCaller, hunt.CreateHuntRequest{
+		HuntID: "hunt-r2-launch", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		Question: "R2 Launch Retention", Scope: "prod", Objectives: []string{"o1"},
+		TimeStart: h.now.Add(-time.Hour).Format(time.RFC3339), TimeEnd: h.now.Format(time.RFC3339),
+		OwnerRef: "alice", CorrelationID: "corr-hr2",
+	})
+	if hR2Code != hunt.ErrorNone {
+		t.Fatalf("CreateDraft hunt-r2-launch: %v", hR2Code)
+	}
+	hR2, _ = h.ws.Hunts.TransitionState(ctx, hCaller, hunt.TransitionHuntRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", HuntID: hR2.HuntID, ExpectedRevision: hR2.Revision,
+		TargetState: hunt.HuntStateActive, Reason: "activate", CorrelationID: "corr-hr2-act",
+	})
+	// Launch Saved Query search via HTTP POST!
+	recLaunchSQ := h.doJSON(t, http.MethodPost, "/investigate/hunts/launch-search", map[string]any{
+		"hunt_id": hR2.HuntID, "expected_rev": hR2.Revision, "saved_asset_id": qLaunch.AssetID,
+		"sources": []string{"edr"}, "rationale": "run saved query",
+	})
+	if recLaunchSQ.Code != http.StatusCreated {
+		t.Fatalf("POST launch-search (saved query) status=%d body=%s", recLaunchSQ.Code, recLaunchSQ.Body.String())
+	}
+	var launchSQResp struct {
+		Hunt hunt.HuntRecord `json:"hunt"`
+	}
+	if err := json.Unmarshal(recLaunchSQ.Body.Bytes(), &launchSQResp); err != nil {
+		t.Fatalf("decode launchSQResp: %v", err)
+	}
+	hasQRef := false
+	for _, ref := range launchSQResp.Hunt.References {
+		if ref.Kind == hunt.ReferenceQuery && ref.ID == qLaunch.QueryRef {
+			hasQRef = true
+		}
+	}
+	if !hasQRef || len(launchSQResp.Hunt.AuditTrail) == 0 {
+		t.Fatalf("R2-P2-1 regression: authorized Saved Query LaunchSearch lost ReferenceQuery (%v) or wiped AuditTrail (%d): %s",
+			hasQRef, len(launchSQResp.Hunt.AuditTrail), recLaunchSQ.Body.String())
+	}
+	// Launch ad-hoc search via HTTP POST!
+	recLaunchAdHoc := h.doJSON(t, http.MethodPost, "/investigate/hunts/launch-search", map[string]any{
+		"hunt_id": hR2.HuntID, "expected_rev": launchSQResp.Hunt.Revision, "query_ref": "qry-adhoc-r2", "query_version": "v1",
+		"query_text": `source.ip = "198.51.100.42"`, "sources": []string{"edr"}, "rationale": "run ad-hoc query",
+	})
+	if recLaunchAdHoc.Code != http.StatusCreated {
+		t.Fatalf("POST launch-search (ad-hoc) status=%d body=%s", recLaunchAdHoc.Code, recLaunchAdHoc.Body.String())
+	}
+	// Subsequent GET /investigate/hunts/{id} MUST retain BOTH authorized ReferenceQuery entries and non-empty AuditTrail!
+	recGetR2 := h.doJSON(t, http.MethodGet, "/investigate/hunts/"+hR2.HuntID, nil)
+	if recGetR2.Code != http.StatusOK {
+		t.Fatalf("GET hunt-r2-launch status=%d body=%s", recGetR2.Code, recGetR2.Body.String())
+	}
+	var getR2Resp struct {
+		Hunt hunt.HuntRecord `json:"hunt"`
+	}
+	if err := json.Unmarshal(recGetR2.Body.Bytes(), &getR2Resp); err != nil {
+		t.Fatalf("decode getR2Resp: %v", err)
+	}
+	foundSQ, foundAdHoc := false, false
+	for _, ref := range getR2Resp.Hunt.References {
+		if ref.Kind == hunt.ReferenceQuery && ref.ID == qLaunch.QueryRef {
+			foundSQ = true
+		}
+		if ref.Kind == hunt.ReferenceQuery && ref.ID == "qry-adhoc-r2" {
+			foundAdHoc = true
+		}
+	}
+	if !foundSQ || !foundAdHoc || len(getR2Resp.Hunt.AuditTrail) == 0 {
+		t.Fatalf("R2-P2-1 regression: GET hunt lost authorized refs (sq=%v adhoc=%v) or wiped AuditTrail (%d)",
+			foundSQ, foundAdHoc, len(getR2Resp.Hunt.AuditTrail))
+	}
+	// R2-P3-1: Attach revoked-job Limitation -> PrepareCasePromotion MUST NOT leak revoked job ID in pkg.Limitations!
+	stHR2, _ := h.ws.HuntStore.Get(ctx, "tenant-a", hR2.HuntID)
+	expR2 := stHR2.Revision
+	stHR2.Limitations = append(stHR2.Limitations, "search-job:"+execRes.Job.ID+":partial", "normal-limitation")
+	stHR2.Revision++
+	if err := h.ws.HuntStore.CompareAndSwap(ctx, expR2, stHR2); err != nil {
+		t.Fatalf("HuntStore CAS stHR2: %v", err)
+	}
+	recPromo := h.doJSON(t, http.MethodPost, "/investigate/hunts/promote-case", map[string]any{
+		"hunt_id": hR2.HuntID, "selected_ref_ids": []string{qLaunch.QueryRef}, "summary": "r2 promo",
+	})
+	if recPromo.Code != http.StatusCreated {
+		t.Fatalf("POST promote-case status=%d body=%s", recPromo.Code, recPromo.Body.String())
+	}
+	if strings.Contains(recPromo.Body.String(), execRes.Job.ID) {
+		t.Fatalf("R2-P3-1 regression: CasePromotionPackage leaked revoked search-job Limitation %s: %s", execRes.Job.ID, recPromo.Body.String())
+	}
+	// Revoking qLaunch by AssetID still scrubs it from GET hunt!
+	h.ws.SourceAuthority.RevokeObject("tenant-a", "prod", "saved-query", qLaunch.AssetID)
+	recGetAfterRev := h.doJSON(t, http.MethodGet, "/investigate/hunts/"+hR2.HuntID, nil)
+	if strings.Contains(recGetAfterRev.Body.String(), qLaunch.QueryRef) {
+		t.Fatalf("R2-P2-1 regression: revoked Saved Query %s leaked after AssetID revocation: %s", qLaunch.QueryRef, recGetAfterRev.Body.String())
+	}
 }
