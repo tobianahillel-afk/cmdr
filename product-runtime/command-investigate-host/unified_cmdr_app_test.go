@@ -862,12 +862,14 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 	}); err != nil {
 		t.Fatalf("register caseonlyp23: %v", err)
 	}
-	rUnifiedNoTL := doGET("/command/tasks?return=/investigate/timeline", tokCaseOnlyUnified, "text/html")
-	if rUnifiedNoTL.Code != http.StatusOK || strings.Contains(rUnifiedNoTL.Body.String(), `href="/investigate/timeline"`) {
-		t.Fatalf("L2 P2-3: UnifiedCMDRHTTPHandler must scrub ?return=/investigate/timeline without timeline-entry.read: %d %s", rUnifiedNoTL.Code, rUnifiedNoTL.Body.String())
-	}
-	rUnifiedWithTL := doGET("/command/tasks?return=/investigate/timeline", tokAlice, "text/html")
-	if rUnifiedWithTL.Code != http.StatusOK || !strings.Contains(rUnifiedWithTL.Body.String(), `href="/investigate/timeline"`) {
-		t.Fatalf("L2 P2-3: UnifiedCMDRHTTPHandler expected ?return=/investigate/timeline with both perms: %d %s", rUnifiedWithTL.Code, rUnifiedWithTL.Body.String())
+	for _, tlRet := range []string{"/investigate/timeline", "/case-timeline"} {
+		rUnifiedNoTL := doGET("/command/tasks?return="+url.QueryEscape(tlRet), tokCaseOnlyUnified, "text/html")
+		if rUnifiedNoTL.Code != http.StatusOK || strings.Contains(rUnifiedNoTL.Body.String(), `href="`+tlRet+`"`) {
+			t.Fatalf("L2 P2-3/P2-1: UnifiedCMDRHTTPHandler must scrub ?return=%s without timeline-entry.read: %d %s", tlRet, rUnifiedNoTL.Code, rUnifiedNoTL.Body.String())
+		}
+		rUnifiedWithTL := doGET("/command/tasks?return="+url.QueryEscape(tlRet), tokAlice, "text/html")
+		if rUnifiedWithTL.Code != http.StatusOK || !strings.Contains(rUnifiedWithTL.Body.String(), `href="`+tlRet+`"`) {
+			t.Fatalf("L2 P2-3/P2-1: UnifiedCMDRHTTPHandler expected ?return=%s with both perms: %d %s", tlRet, rUnifiedWithTL.Code, rUnifiedWithTL.Body.String())
+		}
 	}
 }

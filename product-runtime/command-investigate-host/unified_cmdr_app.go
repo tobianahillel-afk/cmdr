@@ -769,7 +769,7 @@ func (a *UnifiedCMDRReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 	case "command":
 		return a.cmdAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "investigate":
-		if canonicalReq.Collection == "timeline" {
+		if canonicalReq.Collection == "timeline" || canonicalReq.ProductRoot == "case-timeline" {
 			if a.u == nil || a.u.InvestigatePerms == nil {
 				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
 			}
