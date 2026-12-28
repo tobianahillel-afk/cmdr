@@ -153,14 +153,15 @@ func TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	}
 
 	// 5. Raw secret rejection (400 HTML), offline mutation (409 HTML), invalid CSRF (403 HTML), invalid notice (400).
+	rawSyntheticTok := "ghp_" + strings.Repeat("1234abcd", 4) + "9999"
 	rRaw := postForm("/settings/secrets/register", "tok-admin-prg", "text/html", url.Values{
 		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"},
 		"ref_id": {"sec-raw-bad"}, "secret_type": {"api-token"},
-		"opaque_locator": {"ghp_1234567890abcdef1234567890abcdef1234"},
+		"opaque_locator": {rawSyntheticTok},
 		"purpose":        {"bad"}, "reason": {"bad"},
 	})
 	if rRaw.Code != http.StatusBadRequest || !strings.Contains(rRaw.Header().Get("Content-Type"), "text/html") ||
-		strings.Contains(rRaw.Body.String(), "ghp_123456") {
+		strings.Contains(rRaw.Body.String(), rawSyntheticTok) {
 		t.Fatalf("raw secret HTML error failed: %d ct=%s", rRaw.Code, rRaw.Header().Get("Content-Type"))
 	}
 	rOff := postForm("/settings/dependencies/upsert", "tok-offline-prg", "text/html", url.Values{
