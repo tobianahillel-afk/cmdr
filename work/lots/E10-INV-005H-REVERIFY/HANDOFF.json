@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:6050d3ff56d08b6187546a7784a28631c9b3bb1bafb5146d774e8f7d221fbfa4",
+  "runtime_tree_digest": "sha256:20ade730530224f77373e8ed8d6b97facff2bec14dd5794acb57b907efe74213",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -29,7 +29,7 @@
       "passed": 27,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 90.98,
+      "runtime_global_coverage_percent": 90.96,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },
@@ -40,7 +40,7 @@
   },
   "invariants": [
     "historical E10-INV-005D/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:6050d3ff56d08b6187546a7784a28631c9b3bb1bafb5146d774e8f7d221fbfa4 matches current product-runtime/hunt-management tree",
+    "in-flight runtime_tree_digest sha256:20ade730530224f77373e8ed8d6b97facff2bec14dd5794acb57b907efe74213 matches current product-runtime/hunt-management tree",
     "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge Lot 1 main SHA in Lot 2"
   ],
   "product_spec_mutated": false,

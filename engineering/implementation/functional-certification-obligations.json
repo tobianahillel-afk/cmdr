@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 9,
     "capabilities_ledgered_in_flight": 2,
     "ledgered_percent_of_catalog": 2.21,
-    "global_runtime_coverage_percent": 90.98,
+    "global_runtime_coverage_percent": 90.96,
     "work_graph_total_units": 271,
     "work_graph_accepted_units": 255
   },
@@ -3759,7 +3759,8 @@
         "product-runtime/hunt-management/service_test.go::TestPhase3HuntManagementNegativeAndStoreCoverage",
         "product-runtime/hunt-management/lot5_hunt_remediation_test.go::TestLot5HuntRemediationC01C02C03C05",
         "product-runtime/hunt-management/f01_reuse_authz_test.go::TestF01_ReuseFromArchive_ReauthorizesArchivedQueryReferences",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_TimelineHuntSavedQueryAndEntityIndirectRevocation"
+        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_TimelineHuntSavedQueryAndEntityIndirectRevocation",
+        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations"
       ],
       "expected_behavior": "Investigate CAP-INV-005 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3949,7 +3950,8 @@
         "product-runtime/saved-query-assets/service_test.go::TestPhase3SavedQueryAssetsNegativeAndStoreCoverage",
         "product-runtime/saved-query-assets/service_test.go::TestPhase3SavedQueryAssetsLifecycleVersioningAndEventSearchExecution",
         "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go::TestLot5SavedQueryRemediationINVS04C01C02C06C08",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_SavedQueryHuntTimelineAndObjectAuthzBranchCoverage"
+        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_SavedQueryHuntTimelineAndObjectAuthzBranchCoverage",
+        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations"
       ],
       "expected_behavior": "Investigate CAP-INV-006 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestPhase3SavedQueryAssetsNegativeAndStoreCoverage).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
