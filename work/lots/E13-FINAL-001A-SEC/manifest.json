@@ -1,0 +1,136 @@
+{
+  "schema_version": 2,
+  "id": "E13-FINAL-001A-SEC",
+  "title": "Lot 1 (P1 Security) — Remediate F01 Indirect Revocation Scrubbing & F02 Transitive Export Authorization",
+  "type": "task",
+  "parent": "E13-FINAL-000",
+  "goal": "Remediate P1 security findings F01 (purge indirectly revoked Evidence/Artifacts/Hypotheses/Findings/Entities/Relations/Hunts/SavedQueries/Timeline references, recalculate Hypothesis comparison scores/tensions solely from authorized Evidence without mutating canonical records, eliminate direct-service bypass via ObjectAuthorizerPort) and F02 (enforce full transitive ancestor/source/derivative lineage authorization and silent provenance scrubbing prior to IntegrityHash/ManifestDigest computation on Artifact and Evidence exports), settle E12-PROD-006B-SETTLE and reconcile PR #276.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-INV-005",
+      "CAP-INV-006",
+      "CAP-INV-101",
+      "CAP-INV-103",
+      "CAP-INV-104",
+      "CAP-INV-105",
+      "CAP-INV-107",
+      "CAP-INV-109",
+      "CAP-INV-110"
+    ],
+    "requirements": [
+      "REQ-PROD-014",
+      "REQ-PROD-020",
+      "REQ-SEC-001"
+    ],
+    "screens": [
+      "INV-CAS-001"
+    ],
+    "permissions": [
+      "perm.investigate.case.read",
+      "perm.investigate.artifact.read",
+      "perm.investigate.evidence.read",
+      "perm.investigate.evidence.export",
+      "perm.investigate.hypothesis.read",
+      "perm.investigate.finding.read",
+      "perm.shared-capabilities.telemetry-event.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/object-reference-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/case.md",
+      "cmdr-product-spec/05-domain-model/objects/finding.md"
+    ]
+  },
+  "depends_on": [
+    "E12-PROD-006B-SETTLE"
+  ],
+  "allowed_paths": [
+    "product-runtime/case-queue/**",
+    "product-runtime/case-search-workbench/**",
+    "product-runtime/hunt-management/**",
+    "product-runtime/investigation-timeline/**",
+    "engineering/implementation/**",
+    "engineering/state/**",
+    "engineering/testing/**",
+    "work/lots/E10-INV-005D/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-INV-005H-REVERIFY/**",
+    "work/lots/E10-INV-101F/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/lots/E10-INV-101K-REVERIFY/**",
+    "work/lots/E12-PROD-006B-SETTLE/**",
+    "work/lots/E13-FINAL-000/**",
+    "work/lots/E13-FINAL-001A-SEC/**",
+    "work/lots/E13-FINAL-002A-APP/**",
+    "work/lots/E13-FINAL-003A-SKILL/**",
+    "work/lots/E13-FINAL-004A-CERT/**",
+    "work/reconciliation/**",
+    "work/graph.json"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Independent audit findings F01 and F02 on main 76d6abc2",
+    "Canonical Product Spec (82e630fc)"
+  ],
+  "outputs": [
+    "Deadlock-free ObjectAuthorizerPort and WorkspaceObjectAuthorizer across case-queue & case-search-workbench",
+    "Transitive Artifact & Evidence export lineage authorization and pre-hash provenance scrubbing",
+    "Live F01/F02 adversarial regression suites across all 4 modules"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "No canonical store mutation during read/comparison/export sanitization"
+  ],
+  "security_properties": [
+    "Zero revoked indirect object IDs in responses, HTML projections, custody chains, audit trails, or export manifests",
+    "Zero oracle redactions when pruning revoked derivative subtrees"
+  ],
+  "acceptance_tests": [
+    "Pre-fix F01 & F02 reproduction tests fail before fix and pass after fix",
+    "go test -race -count=1 -cover ./... passes across all 4 modules; security-test-audit --measure exit 0; mainline-health-gate MAIN_HEALTHY"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "governed by registered performance targets",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "backward-compatible security hardening",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert Lot 1 PR commit cleanly",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E12-PROD-006B-SETTLE merged on main (76d6abc2)"
+  ],
+  "definition_of_done": [
+    "F01 and F02 fixed, tested with >=90% security coverage, L2-reviewed, and merged without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

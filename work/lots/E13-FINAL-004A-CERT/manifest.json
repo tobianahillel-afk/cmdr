@@ -1,0 +1,90 @@
+{
+  "schema_version": 2,
+  "id": "E13-FINAL-004A-CERT",
+  "title": "Lot 4 (P2 Certification Proofs) — Real Execution-Backed Verifier (F09), Horizontal Verification & Honest Final Recertification",
+  "type": "task",
+  "parent": "E13-FINAL-000",
+  "goal": "Remediate F09 (upgrade certification-matrix-audit with Go AST & Node non-empty assertion/no-skip checks, real go test -json / node --test execution evidence artifact bound to exact per-file SHA-256 digests, and schema_version=3 independent normative review metadata plus 6 falsification tests), perform horizontal security/wiring check, and settle all ledgered capabilities.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-010"
+    ],
+    "requirements": [
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md"
+    ],
+    "canonical_objects": []
+  },
+  "depends_on": [
+    "E13-FINAL-003A-SKILL"
+  ],
+  "allowed_paths": [
+    "tools/cmdr-dev/**",
+    "engineering/**",
+    "work/**",
+    "tests/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Audit finding F09 and completed Lots 1-3 on main"
+  ],
+  "outputs": [
+    "Upgraded certification-matrix-audit verifier, certification-test-evidence.json, and settled recertification registers"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "No unexecuted or skipped test passes certification-matrix-audit"
+  ],
+  "security_properties": [
+    "Cryptographic binding of real test execution PASS records to exact SHA-256 of cited code and test files"
+  ],
+  "acceptance_tests": [
+    "All 6 F09 falsification tests pass; certification-matrix-audit and mainline-health-gate pass"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "engineering verification tool only",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "schema_version 2 -> 3 matrix upgrade",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert Lot 4 PR commit cleanly",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E13-FINAL-003A-SKILL merged on main"
+  ],
+  "definition_of_done": [
+    "F09 verified, 0 in_flight ledger entries, L2-reviewed, and merged without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

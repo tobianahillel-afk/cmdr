@@ -32,6 +32,7 @@ type CaseService struct {
 	policy          Class2PolicyPort
 	incidents       IncidentReadPort
 	handoffVerifier CaseHandoffVerifierPort
+	objAuth         ObjectAuthorizerPort
 	now             func() time.Time
 }
 
@@ -52,6 +53,14 @@ func NewCaseService(store *InvestigateCaseStore, policy Class2PolicyPort, incide
 func (s *CaseService) WithHandoffVerifier(v CaseHandoffVerifierPort) *CaseService {
 	if s != nil {
 		s.handoffVerifier = v
+	}
+	return s
+}
+
+// WithObjectAuthorizer attaches the live object-level revocation/authorization port (F01/F02).
+func (s *CaseService) WithObjectAuthorizer(auth ObjectAuthorizerPort) *CaseService {
+	if s != nil {
+		s.objAuth = auth
 	}
 	return s
 }
@@ -248,6 +257,9 @@ func (s *CaseService) LinkIncident(ctx context.Context, caller CallerContext, ca
 	ri, err := s.incidents.ResolveIncidentReadOnly(ctx, caller.TenantRef, caller.EnvironmentRef, incidentID)
 	if err != nil || !ri.Exists || !ri.Allowed || ri.TenantRef != caller.TenantRef || (ri.EnvironmentRef != "" && ri.EnvironmentRef != caller.EnvironmentRef) {
 		return LinkIncidentResult{}, ErrUnauthorized
+	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "incident", incidentID) {
+		return LinkIncidentResult{}, ErrNotFound
 	}
 	updated, err := s.mutateCase(ctx, caller, caseID, expectedRev, false, "case.link-incident", "CAP-INV-102", rationale, func(c *CaseRecord) error {
 		for _, id := range c.LinkedIncidentIDs {
@@ -617,7 +629,7 @@ func (s *CaseService) mutateCaseWithHandoff(ctx context.Context, caller CallerCo
 		}
 	}
 	orig, ok := s.store.cases[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef || !isObjectAuthorized(ctx, s.objAuth, caller, "case", caseID) {
 		return CaseRecord{}, ErrNotFound
 	}
 	if !allowClosed && orig.State == CaseClosed {
@@ -837,6 +849,7 @@ func (s *SavedViewService) RevokeView(ctx context.Context, caller CallerContext,
 type CanonicalCaseQueueResolver struct {
 	Store     *InvestigateCaseStore
 	Incidents IncidentReadPort
+	ObjAuth   ObjectAuthorizerPort
 	Caller    CallerContext
 }
 
@@ -869,8 +882,8 @@ func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenan
 	if !ok || latest.EnvironmentRef != r.Caller.EnvironmentRef {
 		return ResolvedSavedView{Exists: false, Allowed: false}, nil
 	}
-	// Live revocation and ACL always govern both latest and immutable historical versions (R-12).
-	if latest.Revoked {
+	// Live revocation and ACL always govern both latest and immutable historical versions (R-12 / P2-3).
+	if latest.Revoked || !isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "saved-view", viewID) {
 		return ResolvedSavedView{Exists: true, Allowed: false}, nil
 	}
 	v := latest
@@ -940,6 +953,15 @@ func (r *CanonicalCaseQueueResolver) ResolveCase(ctx context.Context, tenantRef,
 	if !ok || c.EnvironmentRef != r.Caller.EnvironmentRef {
 		return ResolvedCase{Exists: false, Allowed: false}, nil
 	}
+	if !isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "case", caseID) {
+		return ResolvedCase{Exists: true, Allowed: false}, nil
+	}
+	linkedInc := make([]string, 0, len(c.LinkedIncidentIDs))
+	for _, iid := range c.LinkedIncidentIDs {
+		if isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "incident", iid) {
+			linkedInc = append(linkedInc, iid)
+		}
+	}
 	return ResolvedCase{
 		Exists:            true,
 		Allowed:           true,
@@ -953,7 +975,7 @@ func (r *CanonicalCaseQueueResolver) ResolveCase(ctx context.Context, tenantRef,
 		UpdatedAt:         c.UpdatedAt.UTC().Format(time.RFC3339),
 		Freshness:         c.Freshness,
 		ActivityState:     c.ActivityState,
-		LinkedIncidentIDs: append([]string(nil), c.LinkedIncidentIDs...),
+		LinkedIncidentIDs: linkedInc,
 	}, nil
 }
 
@@ -963,6 +985,9 @@ func (r *CanonicalCaseQueueResolver) ResolveIncident(ctx context.Context, tenant
 	}
 	if tenantRef != r.Caller.TenantRef || !hasPermission(r.Caller.Permissions, PermIncidentRead) || isNilInterface(r.Incidents) {
 		return ResolvedIncident{Exists: false, Allowed: false}, nil
+	}
+	if !isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "incident", incidentID) {
+		return ResolvedIncident{Exists: true, Allowed: false}, nil
 	}
 	return r.Incidents.ResolveIncidentReadOnly(ctx, tenantRef, r.Caller.EnvironmentRef, incidentID)
 }
@@ -977,6 +1002,10 @@ func (r *CanonicalCaseQueueResolver) ResolveFinding(ctx context.Context, tenantR
 	f, ok := r.Store.GetFinding(tenantRef, findingID)
 	if !ok || f.EnvironmentRef != r.Caller.EnvironmentRef || f.CaseID != caseID {
 		return ResolvedFinding{Exists: false, Allowed: false}, nil
+	}
+	if !isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "case", caseID) ||
+		!isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "finding", findingID) {
+		return ResolvedFinding{Exists: true, Allowed: false}, nil
 	}
 	return ResolvedFinding{
 		Exists:         true,
@@ -995,9 +1024,11 @@ func (r *CanonicalCaseQueueResolver) ResolveFinding(ctx context.Context, tenantR
 // -------------------------------------------------------------------------
 
 type HypothesisService struct {
-	store  *InvestigateCaseStore
-	policy Class2PolicyPort
-	now    func() time.Time
+	store          *InvestigateCaseStore
+	policy         Class2PolicyPort
+	sourceResolver EvidenceSourceResolverPort
+	objAuth        ObjectAuthorizerPort
+	now            func() time.Time
 }
 
 func NewHypothesisService(store *InvestigateCaseStore, policy Class2PolicyPort) (*HypothesisService, error) {
@@ -1005,6 +1036,22 @@ func NewHypothesisService(store *InvestigateCaseStore, policy Class2PolicyPort) 
 		return nil, ErrStoreInvalid
 	}
 	return &HypothesisService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+// WithObjectAuthorizer attaches the live object-level revocation/authorization port (F01/F02).
+func (s *HypothesisService) WithObjectAuthorizer(auth ObjectAuthorizerPort) *HypothesisService {
+	if s != nil {
+		s.objAuth = auth
+	}
+	return s
+}
+
+// WithSourceResolver attaches the authoritative non-artifact source resolver for indirect Evidence checks (F01).
+func (s *HypothesisService) WithSourceResolver(resolver EvidenceSourceResolverPort) *HypothesisService {
+	if s != nil {
+		s.sourceResolver = resolver
+	}
+	return s
 }
 
 type ProposeHypothesisRequest struct {
@@ -1039,6 +1086,9 @@ func (s *HypothesisService) ProposeHypothesis(ctx context.Context, caller Caller
 		return HypothesisRecord{}, err
 	}
 	defer unlock()
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", req.CaseID) {
+		return HypothesisRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return HypothesisRecord{}, err
 	}
@@ -1103,7 +1153,9 @@ func (s *HypothesisService) LinkEvidence(ctx context.Context, caller CallerConte
 	}
 	defer unlock()
 	orig, ok := s.store.hypotheses[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "hypothesis", hypID) {
 		return HypothesisRecord{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -1113,7 +1165,8 @@ func (s *HypothesisService) LinkEvidence(ctx context.Context, caller CallerConte
 		return HypothesisRecord{}, ErrForbiddenInvariant
 	}
 	ev, ok := s.store.evidence[scopedKey{caller.TenantRef, evidenceID}]
-	if !ok || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID {
+	if !ok || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID ||
+		!s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, ev) {
 		return HypothesisRecord{}, ErrNotFound
 	}
 	if relation == "support" && (ev.State == EvidenceWithdrawn || ev.State == EvidenceUnavailable || ev.State == EvidenceSuperseded) {
@@ -1148,6 +1201,29 @@ func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerCo
 	if err := authorizeMutation(ctx, s.policy, caller, PermHypothesisManage, "CAP-INV-103", "hypothesis.transition", hypID); err != nil {
 		return HypothesisRecord{}, err
 	}
+	// Pre-verify non-artifact supporting evidence sources outside store lock when transitioning to supported (F01).
+	nonArtifactAllowed := make(map[string]bool)
+	nonArtifactRevs := make(map[string]uint64)
+	if target == HypothesisSupported && !isNilInterface(s.sourceResolver) {
+		if hSnap, exists := s.store.GetHypothesis(caller.TenantRef, hypID); exists && hSnap.EnvironmentRef == caller.EnvironmentRef {
+			for _, lnk := range hSnap.EvidenceLinks {
+				if lnk.Relation != "support" {
+					continue
+				}
+				if _, seen := nonArtifactRevs[lnk.EvidenceID]; seen {
+					continue
+				}
+				evSnap, eOK := s.store.GetEvidence(caller.TenantRef, lnk.EvidenceID)
+				if !eOK || evSnap.EnvironmentRef != caller.EnvironmentRef || evSnap.CaseID != hSnap.CaseID || evSnap.SourceKind == "artifact" {
+					continue
+				}
+				nonArtifactRevs[lnk.EvidenceID] = evSnap.Revision
+				if avail, vErr := verifyNonArtifactSource(ctx, s.sourceResolver, caller, hSnap.CaseID, evSnap.SourceKind, evSnap.SourceID, evSnap.Origin); vErr == nil && avail {
+					nonArtifactAllowed[lnk.EvidenceID] = true
+				}
+			}
+		}
+	}
 	k := scopedKey{caller.TenantRef, hypID}
 	unlock, err := s.store.lockAndReload(ctx)
 	if err != nil {
@@ -1155,7 +1231,9 @@ func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerCo
 	}
 	defer unlock()
 	orig, ok := s.store.hypotheses[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "hypothesis", hypID) {
 		return HypothesisRecord{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -1171,8 +1249,18 @@ func (s *HypothesisService) TransitionState(ctx context.Context, caller CallerCo
 				continue
 			}
 			ev, exists := s.store.evidence[scopedKey{caller.TenantRef, lnk.EvidenceID}]
-			if exists && ev.EnvironmentRef == caller.EnvironmentRef && ev.CaseID == orig.CaseID &&
-				ev.State == EvidenceQualified && (ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
+			if !exists || ev.EnvironmentRef != caller.EnvironmentRef || ev.CaseID != orig.CaseID {
+				continue
+			}
+			if !s.store.isEvidenceAuthorizedLocked(ctx, s.objAuth, caller, orig.CaseID, ev) {
+				continue
+			}
+			if ev.SourceKind != "artifact" && !isNilInterface(s.sourceResolver) {
+				if rev, seen := nonArtifactRevs[ev.EvidenceID]; !seen || rev != ev.Revision || !nonArtifactAllowed[ev.EvidenceID] {
+					continue
+				}
+			}
+			if ev.State == EvidenceQualified && (ev.QualificationState == QualQualified || ev.QualificationState == QualReviewComplete) {
 				hasLiveQualifiedSupport = true
 				break
 			}
@@ -1216,7 +1304,9 @@ func (s *HypothesisService) SupersedeHypothesis(ctx context.Context, caller Call
 	}
 	defer unlock()
 	orig, ok := s.store.hypotheses[oldKey]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "hypothesis", olderID) {
 		return HypothesisRecord{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -1276,9 +1366,10 @@ func (s *HypothesisService) SupersedeHypothesis(ctx context.Context, caller Call
 // -------------------------------------------------------------------------
 
 type ObjectLinkService struct {
-	store  *InvestigateCaseStore
-	policy Class2PolicyPort
-	now    func() time.Time
+	store   *InvestigateCaseStore
+	policy  Class2PolicyPort
+	objAuth ObjectAuthorizerPort
+	now     func() time.Time
 }
 
 func NewObjectLinkService(store *InvestigateCaseStore, policy Class2PolicyPort) (*ObjectLinkService, error) {
@@ -1286,6 +1377,14 @@ func NewObjectLinkService(store *InvestigateCaseStore, policy Class2PolicyPort) 
 		return nil, ErrStoreInvalid
 	}
 	return &ObjectLinkService{store: store, policy: policy, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+// WithObjectAuthorizer attaches the live object-level revocation/authorization port (F01/F02).
+func (s *ObjectLinkService) WithObjectAuthorizer(auth ObjectAuthorizerPort) *ObjectLinkService {
+	if s != nil {
+		s.objAuth = auth
+	}
+	return s
 }
 
 func (s *ObjectLinkService) RegisterEntity(ctx context.Context, caller CallerContext, caseID, entityType, value string, state EntityState) (EntityRefRecord, error) {
@@ -1304,6 +1403,9 @@ func (s *ObjectLinkService) RegisterEntity(ctx context.Context, caller CallerCon
 		return EntityRefRecord{}, err
 	}
 	defer unlock()
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", caseID) {
+		return EntityRefRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, caseID); err != nil {
 		return EntityRefRecord{}, err
 	}
@@ -1433,6 +1535,12 @@ func (s *ObjectLinkService) LinkObjects(ctx context.Context, caller CallerContex
 		return ObjectLinkRecord{}, err
 	}
 	defer unlock()
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", req.CaseID) ||
+		!s.store.isCaseObjectEndpointAuthorizedLocked(ctx, s.objAuth, caller, req.CaseID, req.FromKind, req.FromID) ||
+		!s.store.isCaseObjectEndpointAuthorizedLocked(ctx, s.objAuth, caller, req.CaseID, req.ToKind, req.ToID) ||
+		(req.SourceRef != "" && !isObjectAuthorized(ctx, s.objAuth, caller, "object-link-source", req.SourceRef)) {
+		return ObjectLinkRecord{}, ErrNotFound
+	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, req.CaseID); err != nil {
 		return ObjectLinkRecord{}, err
 	}
@@ -1473,7 +1581,9 @@ func (s *ObjectLinkService) FlagConflict(ctx context.Context, caller CallerConte
 	}
 	defer unlock()
 	orig, ok := s.store.entities[k]
-	if !ok || orig.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || orig.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", orig.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "entity", entityID) {
 		return EntityRefRecord{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, orig.CaseID); err != nil {
@@ -1518,7 +1628,10 @@ func (s *ObjectLinkService) ProposeMerge(ctx context.Context, caller CallerConte
 	defer unlock()
 	src, ok1 := s.store.entities[sk]
 	tgt, ok2 := s.store.entities[tk]
-	if !ok1 || !ok2 || src.EnvironmentRef != caller.EnvironmentRef || tgt.EnvironmentRef != caller.EnvironmentRef || src.CaseID != tgt.CaseID {
+	if !ok1 || !ok2 || src.EnvironmentRef != caller.EnvironmentRef || tgt.EnvironmentRef != caller.EnvironmentRef || src.CaseID != tgt.CaseID ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", src.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "entity", sourceID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "entity", targetID) {
 		return EntityMergeProposal{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, src.CaseID); err != nil {
@@ -1576,7 +1689,10 @@ func (s *ObjectLinkService) ApproveMergeBySharedOwner(ctx context.Context, calle
 	}
 	defer unlock()
 	origProp, ok := s.store.mergeProps[pk]
-	if !ok || origProp.EnvironmentRef != caller.EnvironmentRef {
+	if !ok || origProp.EnvironmentRef != caller.EnvironmentRef ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "case", origProp.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "entity", origProp.SourceEntityID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "entity", origProp.TargetEntityID) {
 		return EntityMergeProposal{}, ErrNotFound
 	}
 	if _, err := s.store.requireOpenCaseLocked(caller.TenantRef, caller.EnvironmentRef, origProp.CaseID); err != nil {

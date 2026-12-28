@@ -391,12 +391,18 @@ func (a *StoreSourceAuthority) AuthorizeSourceRead(ctx context.Context, principa
 		if !ok || art.EnvironmentRef != ident.Environment || art.CaseID != ident.CaseID {
 			return "deny", nil
 		}
+		if !a.isArtifactLineageTimelineAllowed(ctx, principal, art) {
+			return "deny", nil
+		}
 		if art.State == casequeue.ArtifactRetired {
 			return "missing", nil
 		}
 	case "evidence":
 		ev, ok := a.cases.GetEvidence(ident.Tenant, ident.ObjectID)
 		if !ok || ev.EnvironmentRef != ident.Environment || ev.CaseID != ident.CaseID {
+			return "deny", nil
+		}
+		if !a.isEvidenceBackingTimelineAllowed(ctx, principal, ev) {
 			return "deny", nil
 		}
 		if ev.State == casequeue.EvidenceUnavailable {
@@ -414,6 +420,101 @@ func (a *StoreSourceAuthority) AuthorizeSourceRead(ctx context.Context, principa
 		}
 	}
 	return "allow", nil
+}
+
+func (a *StoreSourceAuthority) isArtifactLineageTimelineAllowed(ctx context.Context, principal timeline.PrincipalIdentity, art casequeue.ArtifactRecord) bool {
+	seen := make(map[string]bool)
+	cur := art
+	for {
+		if cur.ArtifactID == "" || seen[cur.ArtifactID] {
+			return true
+		}
+		seen[cur.ArtifactID] = true
+		if a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "artifact", cur.ArtifactID) {
+			return false
+		}
+		if strings.HasPrefix(cur.Origin, "event:") {
+			src, evRef, sep := strings.Cut(strings.TrimPrefix(cur.Origin, "event:"), "@")
+			if sep && src != "" && evRef != "" {
+				if !principalHasPerm(principal.Permissions, search.PermissionTelemetryRead) ||
+					a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "telemetry-source", src) ||
+					a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "telemetry-event", evRef) ||
+					a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "telemetry-event", src+"@"+evRef) {
+					return false
+				}
+				if a.sourceAuth != nil && !a.sourceAuth.AuthorizeSource(ctx, principal.ActorRef, principal.TenantRef, principal.EnvironmentRef, src) {
+					return false
+				}
+				if a.events != nil {
+					if fr, ok, fErr := a.events.GetSourceFreshness(ctx, principal.TenantRef, principal.EnvironmentRef, src); fErr == nil && ok && fr.Status == search.FreshnessUnauthorized {
+						return false
+					}
+				}
+			}
+		}
+		if cur.SourceRef != "" && a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "artifact-source", cur.SourceRef) {
+			return false
+		}
+		if cur.PromotedAttachment != "" && a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "attachment", cur.PromotedAttachment) {
+			return false
+		}
+		if cur.OriginNoteRef != "" && a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "note", cur.OriginNoteRef) {
+			return false
+		}
+		if cur.ParentArtifactID == "" {
+			return true
+		}
+		parent, ok := a.cases.GetArtifact(principal.TenantRef, cur.ParentArtifactID)
+		if !ok || parent.EnvironmentRef != principal.EnvironmentRef || parent.CaseID != cur.CaseID {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func (a *StoreSourceAuthority) isEvidenceBackingTimelineAllowed(ctx context.Context, principal timeline.PrincipalIdentity, ev casequeue.EvidenceRecord) bool {
+	switch ev.SourceKind {
+	case "artifact":
+		if !principalHasPerm(principal.Permissions, casequeue.PermArtifactRead) {
+			return false
+		}
+		art, ok := a.cases.GetArtifact(principal.TenantRef, ev.SourceID)
+		if !ok || art.EnvironmentRef != principal.EnvironmentRef || art.CaseID != ev.CaseID {
+			return false
+		}
+		return a.isArtifactLineageTimelineAllowed(ctx, principal, art)
+	case "telemetry-event":
+		if !principalHasPerm(principal.Permissions, search.PermissionTelemetryRead) ||
+			a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "telemetry-event", ev.SourceID) {
+			return false
+		}
+		if strings.HasPrefix(ev.Origin, "event:") {
+			src, evRef, sep := strings.Cut(strings.TrimPrefix(ev.Origin, "event:"), "@")
+			if sep && src != "" && evRef != "" {
+				if a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "telemetry-source", src) ||
+					a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "telemetry-event", evRef) ||
+					a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "telemetry-event", src+"@"+evRef) {
+					return false
+				}
+				if a.sourceAuth != nil && !a.sourceAuth.AuthorizeSource(ctx, principal.ActorRef, principal.TenantRef, principal.EnvironmentRef, src) {
+					return false
+				}
+				if a.events != nil {
+					if fr, ok, fErr := a.events.GetSourceFreshness(ctx, principal.TenantRef, principal.EnvironmentRef, src); fErr == nil && ok && fr.Status == search.FreshnessUnauthorized {
+						return false
+					}
+				}
+			}
+		}
+		return true
+	case "result":
+		return principalHasPerm(principal.Permissions, "perm.govern.result.read") &&
+			!a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "result", ev.SourceID)
+	case "document":
+		return !a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "document", ev.SourceID)
+	default:
+		return false
+	}
 }
 
 func (a *StoreSourceAuthority) isRevoked(tenantRef, envRef, kind, id string) bool {
@@ -563,6 +664,8 @@ type WorkspaceReferenceResolver struct {
 	assets      savedquery.SavedQueryAssetStore
 	queryAssets *savedquery.SavedQueryAssetService
 	cases       *casequeue.InvestigateCaseStore
+	caseAuth    *StoreCaseAuthority
+	srcAuth     *StoreSourceAuthority
 	incidents   casequeue.IncidentReadPort
 	sourceAuth  hunt.SourceReadAuthorizer
 	now         func() time.Time
@@ -615,10 +718,49 @@ func (r *WorkspaceReferenceResolver) WithClock(fn func() time.Time) *WorkspaceRe
 	return r
 }
 
+func (r *WorkspaceReferenceResolver) WithCaseAuthority(auth *StoreCaseAuthority) *WorkspaceReferenceResolver {
+	if r != nil {
+		r.caseAuth = auth
+	}
+	return r
+}
+
+func (r *WorkspaceReferenceResolver) WithSourceAuthority(auth *StoreSourceAuthority) *WorkspaceReferenceResolver {
+	if r != nil {
+		r.srcAuth = auth
+	}
+	return r
+}
+
+func (r *WorkspaceReferenceResolver) IsReferenceRevoked(tenantRef, envRef, kind, id string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	rev := r.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: kind, id: id}]
+	r.mu.RUnlock()
+	return rev
+}
+
 func (r *WorkspaceReferenceResolver) RevokeReference(tenantRef, envRef string, kind hunt.ReferenceKind, id string) {
 	r.mu.Lock()
 	r.revoked[scopedRevocationKey{tenant: tenantRef, env: envRef, kind: string(kind), id: id}] = true
 	r.mu.Unlock()
+}
+
+func (r *WorkspaceReferenceResolver) isSavedQueryRevoked(tenantRef, envRef, idOrQueryRef string) bool {
+	if r == nil || idOrQueryRef == "" {
+		return false
+	}
+	if r.IsReferenceRevoked(tenantRef, envRef, string(hunt.ReferenceQuery), idOrQueryRef) ||
+		r.IsReferenceRevoked(tenantRef, envRef, "saved-query", idOrQueryRef) {
+		return true
+	}
+	if r.srcAuth != nil && (r.srcAuth.IsObjectRevoked(tenantRef, envRef, "saved-query", idOrQueryRef) ||
+		r.srcAuth.IsObjectRevoked(tenantRef, envRef, "query", idOrQueryRef)) {
+		return true
+	}
+	return false
 }
 
 func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req hunt.ReferenceResolutionRequest) (hunt.ResolvedReference, error) {
@@ -629,6 +771,17 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 	revoked := r.revoked[scopedRevocationKey{tenant: req.TenantRef, env: req.EnvironmentRef, kind: string(req.Kind), id: req.ID}]
 	r.mu.RUnlock()
 	if revoked {
+		return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+	}
+	if r.srcAuth != nil {
+		if r.srcAuth.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, string(req.Kind), req.ID) {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+		}
+		if req.Kind == hunt.ReferenceQuery && r.srcAuth.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "saved-query", req.ID) {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+		}
+	}
+	if req.Kind == hunt.ReferenceCase && r.caseAuth != nil && r.caseAuth.IsRevoked(req.TenantRef, req.EnvironmentRef, req.ID) {
 		return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 	}
 	// INV-C02: Authenticated caller context is mandatory and must match the requested tenant/env scope.
@@ -674,11 +827,26 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 				Permissions:            caller.Permissions,
 			}
 			if job.Provenance.SavedAssetID != "" {
-				if _, aCode := r.queryAssets.Get(ctx, sqaCaller, req.TenantRef, job.Provenance.SavedAssetID); aCode != savedquery.ErrorNone {
+				if r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.SavedAssetID) {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+				rec, aCode := r.queryAssets.Get(ctx, sqaCaller, req.TenantRef, job.Provenance.SavedAssetID)
+				if aCode != savedquery.ErrorNone || rec == nil ||
+					r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, rec.AssetID) ||
+					r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, rec.QueryRef) {
 					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 				}
 			} else if job.Provenance.QueryRef != "" {
-				if _, _, qCode := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.QueryRef, job.Provenance.QueryVersion); qCode != savedquery.ErrorNone && qCode != savedquery.ErrorAssetNotFound {
+				if r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.QueryRef) {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+				latest, _, qCode := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.QueryRef, job.Provenance.QueryVersion)
+				if qCode != savedquery.ErrorNone && qCode != savedquery.ErrorAssetNotFound {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+				if qCode == savedquery.ErrorNone && latest != nil &&
+					(r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, latest.AssetID) ||
+						r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, latest.QueryRef)) {
 					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 				}
 			}
@@ -740,6 +908,11 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 			latest, verRec, code := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, req.EnvironmentRef, req.ID, req.Version)
 			switch code {
 			case savedquery.ErrorNone:
+				// P1-2: Enforce live revocation on BOTH canonical AssetID and QueryRef!
+				if r.isSavedQueryRevoked(req.TenantRef, req.EnvironmentRef, latest.AssetID) ||
+					r.isSavedQueryRevoked(req.TenantRef, req.EnvironmentRef, latest.QueryRef) {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
 				state := hunt.ReferenceAvailable
 				switch latest.LifecycleState {
 				case savedquery.LifecycleIncompatible, savedquery.LifecycleArchived:
@@ -816,6 +989,9 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 		h, ok := r.cases.GetHypothesis(req.TenantRef, req.ID)
 		if !ok {
 			return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
+		}
+		if r.caseAuth != nil && r.caseAuth.IsRevoked(req.TenantRef, req.EnvironmentRef, h.CaseID) {
+			return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 		}
 		return hunt.ResolvedReference{
 			Exists: true, Allowed: true, TenantRef: h.TenantRef,
@@ -901,6 +1077,9 @@ func (v *WorkspaceHandoffVerifier) VerifyHuntPromotion(ctx context.Context, call
 	if hErr != nil || hRec.EnvironmentRef != caller.EnvironmentRef {
 		return nil, casequeue.ErrUnauthorized
 	}
+	if v.ws.SourceAuthority != nil && v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "hunt", stored.SourceHuntID) {
+		return nil, casequeue.ErrUnauthorized
+	}
 	// P1-03: Enforce exact Hunt revision & active/non-archived state so stale/archived Hunt promotions fail closed!
 	if stored.SourceHuntRevision == 0 || hRec.Revision != stored.SourceHuntRevision || hRec.State == hunt.HuntStateArchived {
 		return nil, casequeue.ErrConflict
@@ -947,6 +1126,11 @@ func (v *WorkspaceHandoffVerifier) VerifyHuntPromotion(ctx context.Context, call
 			return nil, casequeue.ErrUnauthorized
 		}
 		if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, ev.SourceRef) {
+			return nil, casequeue.ErrUnauthorized
+		}
+		if v.ws.SourceAuthority != nil && (v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", ev.SourceRef) ||
+			v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", ev.EventRef) ||
+			v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", ev.SourceRef+"@"+ev.EventRef)) {
 			return nil, casequeue.ErrUnauthorized
 		}
 		if ev.JobID != "" {
@@ -1018,6 +1202,11 @@ func (v *WorkspaceHandoffVerifier) VerifyEventSearchLink(ctx context.Context, ca
 		if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, rr.Source) {
 			return nil, casequeue.ErrUnauthorized
 		}
+		if v.ws.SourceAuthority != nil && (v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", rr.Source) ||
+			v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", rr.Ref) ||
+			v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", rr.Source+"@"+rr.Ref)) {
+			return nil, casequeue.ErrUnauthorized
+		}
 		found := false
 		for _, jrr := range job.ResultRefs {
 			if jrr.Source == rr.Source && jrr.Ref == rr.Ref {
@@ -1046,6 +1235,11 @@ func (v *WorkspaceHandoffVerifier) verifyInspectionOrigin(ctx context.Context, c
 		return casequeue.ErrConflict
 	}
 	if v.ws.SourceAuth != nil && !v.ws.SourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, sourceRef) {
+		return casequeue.ErrUnauthorized
+	}
+	if v.ws.SourceAuthority != nil && (v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", sourceRef) ||
+		v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", eventRef) ||
+		v.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", sourceRef+"@"+eventRef)) {
 		return casequeue.ErrUnauthorized
 	}
 	if jobID != "" {
@@ -1137,11 +1331,108 @@ func (v *WorkspaceHandoffVerifier) VerifyEvidenceCandidate(ctx context.Context, 
 	return &cp, nil
 }
 
+// WorkspaceObjectAuthorizer implements casequeue.ObjectAuthorizerPort unifying CaseAuthority,
+// SourceAuthority, SourceAuth, RefResolver, and IncidentReadPort without re-entering CaseStore locks (F01/F02).
+type WorkspaceObjectAuthorizer struct {
+	caseAuth   *StoreCaseAuthority
+	srcAuth    *StoreSourceAuthority
+	sourceAuth hunt.SourceReadAuthorizer
+	refRes     *WorkspaceReferenceResolver
+	incidents  casequeue.IncidentReadPort
+}
+
+func NewWorkspaceObjectAuthorizer(
+	caseAuth *StoreCaseAuthority,
+	srcAuth *StoreSourceAuthority,
+	sourceAuth hunt.SourceReadAuthorizer,
+	refRes *WorkspaceReferenceResolver,
+	incidents casequeue.IncidentReadPort,
+) *WorkspaceObjectAuthorizer {
+	return &WorkspaceObjectAuthorizer{
+		caseAuth:   caseAuth,
+		srcAuth:    srcAuth,
+		sourceAuth: sourceAuth,
+		refRes:     refRes,
+		incidents:  incidents,
+	}
+}
+
+func (a *WorkspaceObjectAuthorizer) AuthorizeObjectRead(ctx context.Context, caller casequeue.CallerContext, kind, objectID string) (bool, error) {
+	if a == nil || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	k := strings.ToLower(strings.TrimSpace(kind))
+	id := strings.TrimSpace(objectID)
+	if k == "" || id == "" {
+		return false, nil
+	}
+	if k == "case" && a.caseAuth != nil && a.caseAuth.IsRevoked(caller.TenantRef, caller.EnvironmentRef, id) {
+		return false, nil
+	}
+	if a.srcAuth != nil {
+		if a.srcAuth.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, k, id) {
+			return false, nil
+		}
+		if k == "query" && a.srcAuth.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "saved-query", id) {
+			return false, nil
+		}
+		if k == "saved-query" && a.srcAuth.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "query", id) {
+			return false, nil
+		}
+	}
+	if a.refRes != nil {
+		if a.refRes.IsReferenceRevoked(caller.TenantRef, caller.EnvironmentRef, k, id) {
+			return false, nil
+		}
+		if k == "saved-query" && a.refRes.IsReferenceRevoked(caller.TenantRef, caller.EnvironmentRef, string(hunt.ReferenceQuery), id) {
+			return false, nil
+		}
+		if k == "query" && a.refRes.IsReferenceRevoked(caller.TenantRef, caller.EnvironmentRef, "saved-query", id) {
+			return false, nil
+		}
+		if k == "search-job" && a.refRes.IsReferenceRevoked(caller.TenantRef, caller.EnvironmentRef, string(hunt.ReferenceSearchJob), id) {
+			return false, nil
+		}
+	}
+	switch k {
+	case "object-link-source":
+		if a.srcAuth != nil && (a.srcAuth.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", id) ||
+			a.srcAuth.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "object-link-source", id)) {
+			return false, nil
+		}
+	case "telemetry-source":
+		if a.sourceAuth != nil && !a.sourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, id) {
+			return false, nil
+		}
+	case "telemetry-event":
+		if src, evRef, sep := strings.Cut(id, "@"); sep && src != "" && evRef != "" {
+			if a.srcAuth != nil && (a.srcAuth.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", src) ||
+				a.srcAuth.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-event", evRef)) {
+				return false, nil
+			}
+			if a.sourceAuth != nil && !a.sourceAuth.AuthorizeSource(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, src) {
+				return false, nil
+			}
+		}
+	case "incident":
+		if a.incidents != nil {
+			incCtx := WithCommandIncidentPrincipal(ctx, caller.ActorRef)
+			ri, err := a.incidents.ResolveIncidentReadOnly(incCtx, caller.TenantRef, caller.EnvironmentRef, id)
+			if err != nil || !ri.Exists || !ri.Allowed || ri.TenantRef != caller.TenantRef ||
+				(ri.EnvironmentRef != "" && ri.EnvironmentRef != caller.EnvironmentRef) {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 // InvestigateWorkspace composes all seven Investigate runtime modules over durable disk storage.
 type InvestigateWorkspace struct {
 	Dir                    string
 	Policy                 *UnifiedClass2Policy
 	SourceAuth             hunt.SourceReadAuthorizer
+	ObjectAuthorizer       *WorkspaceObjectAuthorizer
 	TelemetryStore         *search.FileTelemetryEventStore
 	ExecutionStore         *search.FileQueryExecutionStore
 	JobStore               *search.FileSearchJobStore
@@ -1243,13 +1534,19 @@ func NewInvestigateWorkspace(
 	capture(err)
 	caseAuth := NewStoreCaseAuthority(caseStore)
 	srcAuth := NewStoreSourceAuthority(telStore, caseStore).WithSourceAuthorizer(sourceAuth)
+	refResolver.WithCaseAuthority(caseAuth).WithSourceAuthority(srcAuth)
+	objAuth := NewWorkspaceObjectAuthorizer(caseAuth, srcAuth, sourceAuth, refResolver, incidents)
 	evSrcResolver := NewWorkspaceEvidenceSourceResolver(telStore, caseStore, srcAuth).WithSourceAuthorizer(sourceAuth)
+	caseSvc.WithObjectAuthorizer(objAuth)
+	hypSvc.WithObjectAuthorizer(objAuth).WithSourceResolver(evSrcResolver)
+	linkSvc.WithObjectAuthorizer(objAuth)
+	artSvc.WithObjectAuthorizer(objAuth)
 	evSvc, err := casequeue.NewEvidenceService(caseStore, cPol)
 	capture(err)
-	evSvc.WithSourceResolver(evSrcResolver)
+	evSvc.WithSourceResolver(evSrcResolver).WithObjectAuthorizer(objAuth)
 	fndSvc, err := casequeue.NewFindingService(caseStore, cPol)
 	capture(err)
-	fndSvc.WithSourceResolver(evSrcResolver)
+	fndSvc.WithSourceResolver(evSrcResolver).WithObjectAuthorizer(objAuth)
 	tlSvc, err := timeline.NewTimelineMutationService(tlStore, timelinePolicyAdapter{base: policy}, caseAuth, srcAuth)
 	capture(err)
 	if firstErr != nil {
@@ -1260,6 +1557,7 @@ func NewInvestigateWorkspace(
 		Dir:                    dir,
 		Policy:                 policy,
 		SourceAuth:             sourceAuth,
+		ObjectAuthorizer:       objAuth,
 		TelemetryStore:         telStore,
 		ExecutionStore:         execStore,
 		JobStore:               jobStore,

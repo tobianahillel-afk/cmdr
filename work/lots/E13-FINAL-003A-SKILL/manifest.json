@@ -1,0 +1,108 @@
+{
+  "schema_version": 2,
+  "id": "E13-FINAL-003A-SKILL",
+  "title": "Lot 3 (P2 CAP-STD-010 & UX) — Transitive Skill Validation (F05), Return-Route Auth (F06), Full Skill UI (F07) & Remove Synthetic ui_state (F08)",
+  "type": "task",
+  "parent": "E13-FINAL-000",
+  "goal": "Remediate F05 (recursive versioned transitive Skill dependency validation with explicit partial/cycle/revocation handling), F06 (owner-authority-backed Skill return/destination route authorization and server-authorized ?return= across HTTP hosts), F07 (complete CAP-STD-010 / STD-SKL-001 HTML UI forms, readouts & Inspector), and F08 (remove synthetic ?ui_state= from all 6 HTTP hosts and 4 RouteRegistry definitions so UI states derive strictly from real server state).",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-010",
+      "CAP-SET-004"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-AI-002",
+      "REQ-SEC-001"
+    ],
+    "screens": [
+      "STD-SKL-001"
+    ],
+    "permissions": [
+      "perm.studio.skill.read",
+      "perm.studio.skill.manage"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/cross-product-context-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/frontend-state-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/skill.md"
+    ]
+  },
+  "depends_on": [
+    "E13-FINAL-002A-APP"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "product-runtime/case-search-workbench/**",
+    "product-runtime/command-investigate-host/**",
+    "product-runtime/work-queue/**",
+    "product-runtime/platform-settings/**",
+    "product-runtime/event-inspection-host/**",
+    "product-runtime/investigation-timeline/**",
+    "engineering/**",
+    "work/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "Audit findings F05, F06, F07, and F08 on main 76d6abc2"
+  ],
+  "outputs": [
+    "Recursive transitive Skill validation, owner-authorized return routes, full STD-SKL-001 HTML UI, zero synthetic ?ui_state="
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "Zero third-party dependencies in product-runtime/",
+    "Zero ?ui_state= query parameters accepted across all HTTP hosts"
+  ],
+  "security_properties": [
+    "Transitive Skill dependency revocation detection, fail-closed return-route authorization, real server-derived UI states"
+  ],
+  "acceptance_tests": [
+    "Transitive dependency, return-route auth, Skill UI, and real server-state UI tests pass with -race"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "governed by registered performance targets",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "in-place Skill validation and HTTP host hardening",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert Lot 3 PR commit cleanly",
+    "verification": [
+      "cmdr-dev mainline-health-gate passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E13-FINAL-002A-APP merged on main"
+  ],
+  "definition_of_done": [
+    "F05-F08 verified, L2-reviewed, and merged without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 8,
+    "estimated_net_loc": 400,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}
