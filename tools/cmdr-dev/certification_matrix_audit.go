@@ -1907,7 +1907,14 @@ func jsTokenSliceHasAssertion(toks []jsToken, start, end int, ctxParam string, d
 		if ctxParam != "" && toks[i].val == ctxParam && i+3 < end &&
 			toks[i+1].kind == jsTokPunct && toks[i+1].val == "." &&
 			toks[i+2].kind == jsTokIdent && toks[i+2].val == "assert" {
-			return true
+			// Require an actual invocation `t.assert(...)` or `t.assert.<method>(...)`, never bare property access (Codex P2).
+			if toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
+				return true
+			}
+			if i+5 < end && toks[i+3].kind == jsTokPunct && toks[i+3].val == "." &&
+				toks[i+4].kind == jsTokIdent && toks[i+5].kind == jsTokPunct && toks[i+5].val == "(" {
+				return true
+			}
 		}
 		if helperFuncs[toks[i].val] && i+1 < end && toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
 			return true

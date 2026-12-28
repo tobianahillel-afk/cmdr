@@ -311,6 +311,8 @@ func stageCertificationMatrixFixture(t *testing.T) string {
 		sb.WriteString("test(\"no-assert-js-fake\", () => { const a = 1 + 1; return a; });\n")
 		sb.WriteString("test(\"dead-if-false-js-fake\", () => { if (false) { assert.ok(true); } });\n")
 		sb.WriteString("test(\"uncalled-arrow-js-fake\", () => { const f = () => { assert.ok(true); }; });\n")
+		sb.WriteString("test(\"unused-t-assert-js-fake\", (t) => { const unused = t.assert; });\n")
+		sb.WriteString("test(\"unused-t-assert-prop-js-fake\", (t) => { const fn = t.assert.ok; });\n")
 		sb.WriteString("test(\"uncond-skip-js-fake\", (t) => { t.skip(\"later\"); assert.ok(true); });\n")
 		sb.WriteString("test(\"expr-arrow-skip-js-fake\", (t) => t.skip(\"later\"));\n")
 		sb.WriteString("test(\"subtest-skip-js-fake\", async (t) => { await t.test(\"child\", { skip: true }, () => { assert.ok(true); }); });\n")
@@ -946,7 +948,7 @@ func TestCertificationMatrixAudit_TamperRejection(t *testing.T) {
 				t.Fatalf("F09-2: expected assertion-less/dead Go test %s rejection, got: %v", fakeGo, err)
 			}
 		}
-		for _, fakeJS := range []string{"no-assert-js-fake", "dead-if-false-js-fake", "uncalled-arrow-js-fake"} {
+		for _, fakeJS := range []string{"no-assert-js-fake", "dead-if-false-js-fake", "uncalled-arrow-js-fake", "unused-t-assert-js-fake", "unused-t-assert-prop-js-fake"} {
 			tmpJS := mutateJSON(t, func(doc *CertificationObligationsDataset) {
 				idx := findCompleteIdx(doc, ".test.mjs")
 				f := strings.SplitN(doc.EngagedObligations[idx].VerifiedTestSymbols[0], "::", 2)[0]
