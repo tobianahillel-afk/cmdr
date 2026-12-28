@@ -824,27 +824,36 @@ func isStudioBlockedExecutionVerb(v string) (string, bool) {
 
 // decodeStudioPostBody parses JSON or form-urlencoded POST bodies strictly, returning
 // (csrfToken, blockedVerbIfAny, httpStatus).
-func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (string, string, int) {
+type studioFormMeta struct {
+	uiFlow  string
+	retPath string
+	kind    string
+	version string
+	state   string
+	refID   string
+}
+
+func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (string, studioFormMeta, string, int) {
 	if r.URL.RawQuery != "" || r.Body == nil {
-		return "", "", http.StatusBadRequest
+		return "", studioFormMeta{}, "", http.StatusBadRequest
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || (media != "application/json" && media != "application/x-www-form-urlencoded") {
-		return "", "", http.StatusUnsupportedMediaType
+		return "", studioFormMeta{}, "", http.StatusUnsupportedMediaType
 	}
 	if media == "application/json" {
 		raw, rErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStudioHTTPBodyBytes))
 		if rErr != nil || len(raw) == 0 {
-			return "", "", http.StatusBadRequest
+			return "", studioFormMeta{}, "", http.StatusBadRequest
 		}
 		var top map[string]json.RawMessage
 		decTop := json.NewDecoder(strings.NewReader(string(raw)))
 		if err := decTop.Decode(&top); err != nil || top == nil {
-			return "", "", http.StatusBadRequest
+			return "", studioFormMeta{}, "", http.StatusBadRequest
 		}
 		var trailing any
 		if err := decTop.Decode(&trailing); err != io.EOF {
-			return "", "", http.StatusBadRequest
+			return "", studioFormMeta{}, "", http.StatusBadRequest
 		}
 		// Permanent REQ-PROD-006 guard: reject execution verb attempts in top-level action/verb fields (case-insensitive)!
 		for key, rawVal := range top {
@@ -852,7 +861,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				var s string
 				if json.Unmarshal(rawVal, &s) == nil {
 					if verb, blocked := isStudioBlockedExecutionVerb(s); blocked {
-						return "", verb, http.StatusBadRequest
+						return "", studioFormMeta{}, verb, http.StatusBadRequest
 					}
 				}
 			}
@@ -860,32 +869,70 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		var csrfField string
 		if rawCSRF, ok := top["_csrf"]; ok {
 			if err := json.Unmarshal(rawCSRF, &csrfField); err != nil {
-				return "", "", http.StatusBadRequest
+				return "", studioFormMeta{}, "", http.StatusBadRequest
 			}
 			delete(top, "_csrf")
 		}
 		cleaned, mErr := json.Marshal(top)
 		if mErr != nil {
-			return "", "", http.StatusBadRequest
+			return "", studioFormMeta{}, "", http.StatusBadRequest
 		}
 		dec := json.NewDecoder(strings.NewReader(string(cleaned)))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(dst); err != nil {
-			return "", "", http.StatusBadRequest
+			return "", studioFormMeta{}, "", http.StatusBadRequest
 		}
-		return strings.TrimSpace(csrfField), "", http.StatusOK
+		return strings.TrimSpace(csrfField), studioFormMeta{}, "", http.StatusOK
 	}
 
 	raw, rErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStudioHTTPBodyBytes))
 	if rErr != nil {
-		return "", "", http.StatusBadRequest
+		return "", studioFormMeta{}, "", http.StatusBadRequest
 	}
 	vals, pErr := url.ParseQuery(string(raw))
 	if pErr != nil {
-		return "", "", http.StatusBadRequest
+		return "", studioFormMeta{}, "", http.StatusBadRequest
 	}
 	flat := make(map[string]any, len(vals))
 	var csrfField string
+	var meta studioFormMeta
+	// Pre-extract and strictly validate HTML PRG metadata in deterministic priority order
+	// before iterating vals map so parse failures never depend on Go map randomization (L2 P2-6).
+	if vs := vals["_ui_flow"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v == "" || v == "prg" {
+			meta.uiFlow = v
+		}
+	}
+	if vs := vals["_return"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		meta.retPath = safeStudioReturnPath(vs[0])
+	}
+	if vs := vals["_kind"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && IsValidAssetKind(AssetKind(v)) {
+			meta.kind = v
+		}
+	}
+	if vs := vals["_version"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && isValidStudioRedirectVersion(v) {
+			meta.version = v
+		}
+	}
+	if vs := vals["_state"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && SkillFunctionalState(v).IsValid() {
+			meta.state = v
+		}
+	}
+	for _, idKey := range []string{"skill_id", "tool_id", "call_id", "asset_id", "id"} {
+		if vs := vals[idKey]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+			if cand := strings.TrimSpace(vs[0]); cand != "" {
+				meta.refID = cand
+				break
+			}
+		}
+	}
 	type formBindingSlot struct {
 		name         string
 		sourceType   string
@@ -900,26 +947,53 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 	bindingSlots := make(map[int]*formBindingSlot)
 	for k, vs := range vals {
 		if len(vs) != 1 || len(vs[0]) > 4096 || strings.ContainsAny(vs[0], "\x00\r\n") {
-			return "", "", http.StatusBadRequest
+			return "", meta, "", http.StatusBadRequest
 		}
 		if strings.EqualFold(k, "action") || strings.EqualFold(k, "verb") {
 			if verb, blocked := isStudioBlockedExecutionVerb(vs[0]); blocked {
-				return "", verb, http.StatusBadRequest
+				return "", meta, verb, http.StatusBadRequest
 			}
 		}
-		if k == "_csrf" {
+		switch k {
+		case "_csrf":
 			csrfField = strings.TrimSpace(vs[0])
+			continue
+		case "_ui_flow":
+			v := strings.TrimSpace(vs[0])
+			if v != "" && v != "prg" {
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		case "_return":
+			continue
+		case "_kind":
+			v := strings.TrimSpace(vs[0])
+			if v != "" && !IsValidAssetKind(AssetKind(v)) {
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		case "_version":
+			v := strings.TrimSpace(vs[0])
+			if v != "" && !isValidStudioRedirectVersion(v) {
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		case "_state":
+			v := strings.TrimSpace(vs[0])
+			if v != "" && !SkillFunctionalState(v).IsValid() {
+				return "", meta, "", http.StatusBadRequest
+			}
 			continue
 		}
 		if strings.HasPrefix(k, "binding_") {
 			rest := strings.TrimPrefix(k, "binding_")
 			sep := strings.IndexByte(rest, '_')
 			if sep <= 0 || sep >= len(rest)-1 {
-				return "", "", http.StatusBadRequest
+				return "", meta, "", http.StatusBadRequest
 			}
 			idx, idxErr := strconv.Atoi(rest[:sep])
 			if idxErr != nil || idx < 0 || idx >= 64 {
-				return "", "", http.StatusBadRequest
+				return "", meta, "", http.StatusBadRequest
 			}
 			slot := bindingSlots[idx]
 			if slot == nil {
@@ -947,7 +1021,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			case "query_asset_id":
 				slot.queryAssetID = strings.TrimSpace(vs[0])
 			default:
-				return "", "", http.StatusBadRequest
+				return "", meta, "", http.StatusBadRequest
 			}
 			continue
 		}
@@ -955,7 +1029,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		case "expected_revision", "expected_version":
 			num, sErr := strconv.ParseUint(strings.TrimSpace(vs[0]), 10, 64)
 			if sErr != nil {
-				return "", "", http.StatusBadRequest
+				return "", meta, "", http.StatusBadRequest
 			}
 			flat[k] = num
 		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions":
@@ -974,7 +1048,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			case strings.EqualFold(tr, "false"):
 				flat[k] = false
 			default:
-				return "", "", http.StatusBadRequest
+				return "", meta, "", http.StatusBadRequest
 			}
 		default:
 			flat[k] = vs[0]
@@ -994,7 +1068,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				continue
 			}
 			if sl.name == "" && hasPayload {
-				return "", "", http.StatusBadRequest
+				return "", meta, "", http.StatusBadRequest
 			}
 			if !hasPayload {
 				// Optional parameter left blank in typed Tool Detail form.
@@ -1020,7 +1094,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			switch srcType {
 			case BindingSourceSecretRef:
 				if strings.TrimSpace(sl.value) != "" || sl.secretRefID == "" || sl.entityRefID != "" || sl.queryAssetID != "" {
-					return "", "", http.StatusBadRequest
+					return "", meta, "", http.StatusBadRequest
 				}
 				b.SecretRef = &SecretReference{
 					RefID:       sl.secretRefID,
@@ -1032,7 +1106,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				b.IsSensitive = true
 			case BindingSourceEntityRef:
 				if sl.entityRefID == "" || strings.TrimSpace(sl.value) != "" || sl.secretRefID != "" || sl.queryAssetID != "" {
-					return "", "", http.StatusBadRequest
+					return "", meta, "", http.StatusBadRequest
 				}
 				b.EntityRef = &EntityReference{
 					RefID: sl.entityRefID,
@@ -1040,22 +1114,22 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				}
 			case BindingSourceAssetRef:
 				if sl.queryAssetID == "" || strings.TrimSpace(sl.value) != "" || sl.secretRefID != "" || sl.entityRefID != "" {
-					return "", "", http.StatusBadRequest
+					return "", meta, "", http.StatusBadRequest
 				}
 				b.QueryAssetRef = &QueryAssetReference{
 					AssetID: sl.queryAssetID,
 				}
 			case BindingSourceLiteral:
 				if strings.TrimSpace(sl.value) == "" || sl.secretRefID != "" || sl.entityRefID != "" || sl.queryAssetID != "" {
-					return "", "", http.StatusBadRequest
+					return "", meta, "", http.StatusBadRequest
 				}
 				coerced, cOK := coerceFormLiteralBindingValue(sl.funcType, sl.value)
 				if !cOK {
-					return "", "", http.StatusBadRequest
+					return "", meta, "", http.StatusBadRequest
 				}
 				b.Value = coerced
 			default:
-				return "", "", http.StatusBadRequest
+				return "", meta, "", http.StatusBadRequest
 			}
 			assembled = append(assembled, b)
 		}
@@ -1063,14 +1137,14 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 	}
 	encoded, mErr := json.Marshal(flat)
 	if mErr != nil {
-		return "", "", http.StatusBadRequest
+		return "", meta, "", http.StatusBadRequest
 	}
 	dec := json.NewDecoder(strings.NewReader(string(encoded)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return "", "", http.StatusBadRequest
+		return "", meta, "", http.StatusBadRequest
 	}
-	return csrfField, "", http.StatusOK
+	return csrfField, meta, "", http.StatusOK
 }
 
 func coerceFormLiteralBindingValue(funcType, raw string) (any, bool) {

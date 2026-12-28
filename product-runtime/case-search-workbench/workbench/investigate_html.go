@@ -1,7 +1,8 @@
-package main
+package workbench
 
 import (
 	"html"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -9,6 +10,81 @@ import (
 	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
 	savedquery "github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets"
 )
+
+var investigateNoticeMessages = map[string]string{
+	"hunt-created":         "Hunt draft created and persisted.",
+	"hunt-transitioned":    "Hunt lifecycle state updated.",
+	"hunt-updated":         "Hunt updated.",
+	"hunt-search-launched": "Hunt search job executed and linked.",
+	"hunt-promoted":        "Hunt promotion package prepared for Case creation.",
+	"query-created":        "Saved query asset created and persisted.",
+	"query-validated":      "Saved query compatibility validated.",
+	"query-executed":       "Saved query executed via Event Search.",
+	"query-updated":        "Saved query asset updated.",
+	"case-created":         "Investigation Case created and persisted.",
+	"case-transitioned":    "Case lifecycle state updated.",
+	"case-updated":         "Case updated.",
+	"hypothesis-proposed":  "Hypothesis proposed and recorded.",
+	"hypothesis-updated":   "Hypothesis updated.",
+	"entity-updated":       "Case entity or relationship updated.",
+	"artifact-updated":     "Case artifact updated.",
+	"evidence-updated":     "Case evidence updated.",
+	"finding-updated":      "Case finding updated.",
+}
+
+func renderInvestigateNoticeBanner(noticeCode string) string {
+	msg, ok := investigateNoticeMessages[noticeCode]
+	if !ok {
+		return ""
+	}
+	return `<section data-ui-notice="` + html.EscapeString(noticeCode) + `" role="status">` + html.EscapeString(msg) + `</section>`
+}
+
+func renderInvestigateFormHiddenContext(csrfTok, retPath, tab, caseID string) string {
+	var sb strings.Builder
+	sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+	sb.WriteString(`<input type="hidden" name="_ui_flow" value="prg">`)
+	if retPath != "" {
+		sb.WriteString(`<input type="hidden" name="_return" value="` + html.EscapeString(retPath) + `">`)
+	}
+	if tab != "" {
+		sb.WriteString(`<input type="hidden" name="_tab" value="` + html.EscapeString(tab) + `">`)
+	}
+	if caseID != "" {
+		sb.WriteString(`<input type="hidden" name="_case_id" value="` + html.EscapeString(caseID) + `">`)
+	}
+	return sb.String()
+}
+
+func investigateErrorMessageForCode(status int, code string) string {
+	switch status {
+	case http.StatusConflict:
+		return "Conflict or duplicate submission: Investigate object revision has changed; reload the latest revision before retrying."
+	case http.StatusForbidden:
+		if code == "csrf-invalid" || code == "origin-rejected" {
+			return "Request rejected by same-origin or CSRF protection; reload the page and retry."
+		}
+		return "Permission denied for this Investigate operation."
+	case http.StatusNotFound:
+		return "Requested Investigate object is unavailable in your authorized scope."
+	case http.StatusUnprocessableEntity:
+		return "Investigate domain invariant prevented this transition."
+	case http.StatusBadRequest:
+		return "Invalid Investigate form input: verify required fields and formats before retrying."
+	default:
+		return "Investigate service temporarily unavailable."
+	}
+}
+
+func renderInvestigatePostErrorHTML(caller InvestigateCallerScope, status int, code, backURL, retPath string) string {
+	var sb strings.Builder
+	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Action Error</title></head><body>`)
+	sb.WriteString(renderInvestigateContextBar(caller, "error", retPath))
+	sb.WriteString(`<main><h1>Investigate Workspace</h1>`)
+	sb.WriteString(`<section data-ui-state="error" data-error-code="` + html.EscapeString(code) + `" role="alert">` + html.EscapeString(investigateErrorMessageForCode(status, code)) + `</section>`)
+	sb.WriteString(`<p><a data-action="back-to-surface" href="` + html.EscapeString(backURL) + `">Back to Investigate Workspace</a></p></main></body></html>`)
+	return sb.String()
+}
 
 func renderInvestigateContextBar(caller InvestigateCallerScope, activeLabel, retPath string) string {
 	var sb strings.Builder
@@ -87,7 +163,7 @@ func maskSensitiveEntityValue(entityType, value string) string {
 	return v
 }
 
-func renderHuntsListHTML(caller InvestigateCallerScope, hunts []*hunt.HuntRecord, uiState string, canManage bool, csrfTok, retPath string) string {
+func renderHuntsListHTML(caller InvestigateCallerScope, hunts []*hunt.HuntRecord, uiState string, canManage bool, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" {
 		dis = " disabled"
@@ -96,6 +172,7 @@ func renderHuntsListHTML(caller InvestigateCallerScope, hunts []*hunt.HuntRecord
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Hunts</title></head><body>`)
 	sb.WriteString(renderInvestigateContextBar(caller, "hunts", retPath))
 	sb.WriteString(`<main><h1>Hunt Management</h1>`)
+	sb.WriteString(renderInvestigateNoticeBanner(noticeCode))
 	sb.WriteString(renderInvestigateStateBanner(uiState, "inv-http-"+caller.PrincipalID))
 	if len(hunts) > 0 {
 		sb.WriteString(`<table><thead><tr><th>Hunt ID</th><th>Question</th><th>State</th><th>Owner</th><th>Rev</th></tr></thead><tbody>`)
@@ -110,7 +187,7 @@ func renderHuntsListHTML(caller InvestigateCallerScope, hunts []*hunt.HuntRecord
 	}
 	if canManage {
 		sb.WriteString(`<form method="POST" action="/investigate/hunts/create" data-form="hunt-create">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input name="question" placeholder="Hunt question"` + dis + `>`)
 		sb.WriteString(`<input name="scope" placeholder="Scope"` + dis + `>`)
 		sb.WriteString(`<input name="time_start" placeholder="RFC3339 start"` + dis + `>`)
@@ -121,7 +198,7 @@ func renderHuntsListHTML(caller InvestigateCallerScope, hunts []*hunt.HuntRecord
 	return sb.String()
 }
 
-func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, uiState string, canManage, canSearch, canCreateCase bool, csrfTok, retPath string) string {
+func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, uiState string, canManage, canSearch, canCreateCase bool, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" {
 		dis = " disabled"
@@ -131,6 +208,7 @@ func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, u
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Hunt ` + html.EscapeString(rec.HuntID) + `</title></head><body>`)
 	sb.WriteString(renderInvestigateContextBar(caller, rec.HuntID, retPath))
 	sb.WriteString(`<main><h1>Hunt ` + html.EscapeString(rec.HuntID) + `</h1>`)
+	sb.WriteString(renderInvestigateNoticeBanner(noticeCode))
 	sb.WriteString(renderInvestigateStateBanner(uiState, "inv-http-"+caller.PrincipalID))
 	sb.WriteString(`<dl data-object-id="` + html.EscapeString(rec.HuntID) + `" data-rev="` + revStr + `">`)
 	sb.WriteString(`<dt>Question</dt><dd>` + html.EscapeString(rec.Question) + `</dd>`)
@@ -139,7 +217,7 @@ func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, u
 	sb.WriteString(`<dt>Owner</dt><dd>` + html.EscapeString(rec.OwnerRef) + `</dd></dl>`)
 	if canManage {
 		sb.WriteString(`<form method="POST" action="/investigate/hunts/transition" data-form="hunt-transition">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input type="hidden" name="hunt_id" value="` + html.EscapeString(rec.HuntID) + `">`)
 		sb.WriteString(`<input type="hidden" name="expected_rev" value="` + revStr + `">`)
 		sb.WriteString(`<input name="target_state" value="active"` + dis + `><input name="reason" placeholder="Reason"` + dis + `>`)
@@ -147,7 +225,7 @@ func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, u
 	}
 	if canSearch {
 		sb.WriteString(`<form method="POST" action="/investigate/hunts/launch-search" data-form="hunt-search">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input type="hidden" name="hunt_id" value="` + html.EscapeString(rec.HuntID) + `">`)
 		sb.WriteString(`<input type="hidden" name="expected_rev" value="` + revStr + `">`)
 		sb.WriteString(`<input name="query_ref" placeholder="Query ref"` + dis + `>`)
@@ -159,7 +237,7 @@ func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, u
 	}
 	if canCreateCase {
 		sb.WriteString(`<form method="POST" action="/investigate/hunts/promote-case" data-form="hunt-promote">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input type="hidden" name="hunt_id" value="` + html.EscapeString(rec.HuntID) + `">`)
 		sb.WriteString(`<input name="selected_ref_ids" placeholder="Selected reference IDs"` + dis + `>`)
 		sb.WriteString(`<input name="summary" placeholder="Promotion summary"` + dis + `><button type="submit"` + dis + `>Promote to Case</button></form>`)
@@ -168,7 +246,7 @@ func renderHuntDetailHTML(caller InvestigateCallerScope, rec *hunt.HuntRecord, u
 	return sb.String()
 }
 
-func renderSavedQueriesListHTML(caller InvestigateCallerScope, assets []*savedquery.SavedQueryAssetRecord, uiState string, canManage bool, csrfTok, retPath string) string {
+func renderSavedQueriesListHTML(caller InvestigateCallerScope, assets []*savedquery.SavedQueryAssetRecord, uiState string, canManage bool, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" {
 		dis = " disabled"
@@ -177,6 +255,7 @@ func renderSavedQueriesListHTML(caller InvestigateCallerScope, assets []*savedqu
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Saved Queries</title></head><body>`)
 	sb.WriteString(renderInvestigateContextBar(caller, "saved-queries", retPath))
 	sb.WriteString(`<main><h1>Saved Queries and Query Assets</h1>`)
+	sb.WriteString(renderInvestigateNoticeBanner(noticeCode))
 	sb.WriteString(renderInvestigateStateBanner(uiState, "inv-http-"+caller.PrincipalID))
 	if len(assets) > 0 {
 		sb.WriteString(`<table><thead><tr><th>Asset ID</th><th>Name</th><th>Version</th><th>Sharing</th><th>State</th><th>Compatibility</th></tr></thead><tbody>`)
@@ -192,7 +271,7 @@ func renderSavedQueriesListHTML(caller InvestigateCallerScope, assets []*savedqu
 	}
 	if canManage {
 		sb.WriteString(`<form method="POST" action="/investigate/saved-queries/create" data-form="query-create">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input name="name" placeholder="Query name"` + dis + `><input name="query_text" placeholder="Query text"` + dis + `>`)
 		sb.WriteString(`<button type="submit"` + dis + `>Create Saved Query</button></form>`)
 	}
@@ -200,7 +279,7 @@ func renderSavedQueriesListHTML(caller InvestigateCallerScope, assets []*savedqu
 	return sb.String()
 }
 
-func renderSavedQueryDetailHTML(caller InvestigateCallerScope, rec *savedquery.SavedQueryAssetRecord, versions []*savedquery.SavedQueryAssetRecord, runs []savedquery.ExecutionRunLink, uiState string, canManage, canExec bool, csrfTok, retPath string) string {
+func renderSavedQueryDetailHTML(caller InvestigateCallerScope, rec *savedquery.SavedQueryAssetRecord, versions []*savedquery.SavedQueryAssetRecord, runs []savedquery.ExecutionRunLink, uiState string, canManage, canExec bool, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" {
 		dis = " disabled"
@@ -210,6 +289,7 @@ func renderSavedQueryDetailHTML(caller InvestigateCallerScope, rec *savedquery.S
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Query ` + html.EscapeString(rec.AssetID) + `</title></head><body>`)
 	sb.WriteString(renderInvestigateContextBar(caller, rec.AssetID, retPath))
 	sb.WriteString(`<main><h1>` + html.EscapeString(rec.Name) + `</h1>`)
+	sb.WriteString(renderInvestigateNoticeBanner(noticeCode))
 	sb.WriteString(renderInvestigateStateBanner(uiState, "inv-http-"+caller.PrincipalID))
 	sb.WriteString(`<dl data-object-id="` + html.EscapeString(rec.AssetID) + `" data-rev="` + revStr + `">`)
 	sb.WriteString(`<dt>Version</dt><dd>` + html.EscapeString(rec.QueryVersion) + `</dd>`)
@@ -220,13 +300,13 @@ func renderSavedQueryDetailHTML(caller InvestigateCallerScope, rec *savedquery.S
 	sb.WriteString(`<dt>Executions Count</dt><dd>` + strconv.Itoa(len(runs)) + `</dd></dl>`)
 	if canManage {
 		sb.WriteString(`<form method="POST" action="/investigate/saved-queries/validate" data-form="query-validate">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input type="hidden" name="asset_id" value="` + html.EscapeString(rec.AssetID) + `">`)
 		sb.WriteString(`<button type="submit"` + dis + `>Validate Compatibility</button></form>`)
 	}
 	if canExec {
 		sb.WriteString(`<form method="POST" action="/investigate/saved-queries/execute" data-form="query-execute">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input type="hidden" name="asset_id" value="` + html.EscapeString(rec.AssetID) + `">`)
 		sb.WriteString(`<input name="time_start" placeholder="RFC3339 start"` + dis + `><input name="time_end" placeholder="RFC3339 end"` + dis + `>`)
 		sb.WriteString(`<button type="submit"` + dis + `>Execute via Event Search</button></form>`)
@@ -235,7 +315,7 @@ func renderSavedQueryDetailHTML(caller InvestigateCallerScope, rec *savedquery.S
 	return sb.String()
 }
 
-func renderCasesQueueHTML(caller InvestigateCallerScope, cases []casequeue.CaseRecord, views []casequeue.SavedViewRecord, selectedID, scrollPos, retToken, uiState string, canCreate bool, csrfTok, retPath string) string {
+func renderCasesQueueHTML(caller InvestigateCallerScope, cases []casequeue.CaseRecord, views []casequeue.SavedViewRecord, selectedID, scrollPos, retToken, uiState string, canCreate bool, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" {
 		dis = " disabled"
@@ -244,6 +324,7 @@ func renderCasesQueueHTML(caller InvestigateCallerScope, cases []casequeue.CaseR
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Case Queue</title></head><body>`)
 	sb.WriteString(renderInvestigateContextBar(caller, "cases", retPath))
 	sb.WriteString(`<main data-scroll="` + html.EscapeString(scrollPos) + `" data-return-token="` + html.EscapeString(retToken) + `"><h1>Case Queue</h1>`)
+	sb.WriteString(renderInvestigateNoticeBanner(noticeCode))
 	sb.WriteString(renderInvestigateStateBanner(uiState, "inv-http-"+caller.PrincipalID))
 	if len(views) > 0 {
 		sb.WriteString(`<section aria-label="Saved views"><ul>`)
@@ -269,7 +350,7 @@ func renderCasesQueueHTML(caller InvestigateCallerScope, cases []casequeue.CaseR
 	}
 	if canCreate {
 		sb.WriteString(`<form method="POST" action="/investigate/cases/create" data-form="case-create">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderInvestigateFormHiddenContext(csrfTok, retPath, "", ""))
 		sb.WriteString(`<input name="title" placeholder="Case title"` + dis + `><input name="objective" placeholder="Objective"` + dis + `>`)
 		sb.WriteString(`<input name="scope" placeholder="Scope"` + dis + `><input name="rationale" placeholder="Rationale"` + dis + `>`)
 		sb.WriteString(`<button type="submit"` + dis + `>Create Case</button></form>`)
@@ -297,6 +378,7 @@ type caseWorkspaceRenderData struct {
 	CanFind       bool
 	CSRFTok       string
 	RetPath       string
+	NoticeCode    string
 }
 
 func renderCaseWorkspaceHTML(caller InvestigateCallerScope, d caseWorkspaceRenderData) string {
@@ -310,6 +392,7 @@ func renderCaseWorkspaceHTML(caller InvestigateCallerScope, d caseWorkspaceRende
 	sb.WriteString(renderInvestigateContextBar(caller, d.Case.CaseID, d.RetPath))
 	sb.WriteString(`<main data-case-id="` + html.EscapeString(d.Case.CaseID) + `" data-rev="` + revStr + `" data-tab="` + html.EscapeString(d.Tab) + `">`)
 	sb.WriteString(`<h1>` + html.EscapeString(d.Case.Title) + `</h1>`)
+	sb.WriteString(renderInvestigateNoticeBanner(d.NoticeCode))
 	sb.WriteString(renderInvestigateStateBanner(d.UIState, "inv-http-"+caller.PrincipalID))
 	sb.WriteString(`<nav aria-label="Case workspace tabs">`)
 	for _, tab := range []string{"overview", "hypotheses", "entities", "artifacts", "evidence", "review", "findings", "timeline"} {
@@ -330,7 +413,8 @@ func renderCaseWorkspaceHTML(caller InvestigateCallerScope, d caseWorkspaceRende
 		}
 		if d.CanHyp {
 			sb.WriteString(`<form method="POST" action="/investigate/cases/hypotheses/propose" data-form="hypothesis-propose">`)
-			sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(d.CSRFTok) + `"><input type="hidden" name="case_id" value="` + html.EscapeString(d.Case.CaseID) + `">`)
+			sb.WriteString(renderInvestigateFormHiddenContext(d.CSRFTok, d.RetPath, "hypotheses", d.Case.CaseID))
+			sb.WriteString(`<input type="hidden" name="case_id" value="` + html.EscapeString(d.Case.CaseID) + `">`)
 			sb.WriteString(`<input name="statement" placeholder="Hypothesis statement"` + dis + `>`)
 			sb.WriteString(`<input name="confirmation_criteria" placeholder="Confirmation criteria"` + dis + `>`)
 			sb.WriteString(`<input name="refutation_criteria" placeholder="Refutation criteria"` + dis + `>`)
@@ -378,7 +462,8 @@ func renderCaseWorkspaceHTML(caller InvestigateCallerScope, d caseWorkspaceRende
 		sb.WriteString(`<dt>Owner</dt><dd>` + html.EscapeString(d.Case.OwnerRef) + `</dd></dl>`)
 		if d.CanManage {
 			sb.WriteString(`<form method="POST" action="/investigate/cases/transition" data-form="case-transition">`)
-			sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(d.CSRFTok) + `"><input type="hidden" name="case_id" value="` + html.EscapeString(d.Case.CaseID) + `">`)
+			sb.WriteString(renderInvestigateFormHiddenContext(d.CSRFTok, d.RetPath, "overview", d.Case.CaseID))
+			sb.WriteString(`<input type="hidden" name="case_id" value="` + html.EscapeString(d.Case.CaseID) + `">`)
 			sb.WriteString(`<input type="hidden" name="expected_rev" value="` + revStr + `"><input name="target_state" value="active"` + dis + `><input name="rationale" placeholder="Rationale"` + dis + `>`)
 			sb.WriteString(`<button type="submit"` + dis + `>Transition Case</button></form>`)
 		}

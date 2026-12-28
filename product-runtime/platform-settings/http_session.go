@@ -874,69 +874,108 @@ func writeSettingsHTML(w http.ResponseWriter, status int, body string) {
 	_, _ = w.Write([]byte(body)) // #nosec G705 -- every dynamic interpolation is escaped with html.EscapeString under CSP default-src 'none'
 }
 
-func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (string, int) {
+type settingsFormMeta struct {
+	uiFlow  string
+	retPath string
+	kind    string
+}
+
+func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (string, settingsFormMeta, int) {
 	if r.URL.RawQuery != "" || r.Body == nil {
-		return "", http.StatusBadRequest
+		return "", settingsFormMeta{}, http.StatusBadRequest
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || (media != "application/json" && media != "application/x-www-form-urlencoded") {
-		return "", http.StatusUnsupportedMediaType
+		return "", settingsFormMeta{}, http.StatusUnsupportedMediaType
 	}
 	if media == "application/json" {
 		raw, rErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSettingsHTTPBodyBytes))
 		if rErr != nil || len(raw) == 0 {
-			return "", http.StatusBadRequest
+			return "", settingsFormMeta{}, http.StatusBadRequest
 		}
 		var top map[string]json.RawMessage
 		decTop := json.NewDecoder(strings.NewReader(string(raw)))
 		if err := decTop.Decode(&top); err != nil || top == nil {
-			return "", http.StatusBadRequest
+			return "", settingsFormMeta{}, http.StatusBadRequest
 		}
 		var trailing any
 		if err := decTop.Decode(&trailing); err != io.EOF {
-			return "", http.StatusBadRequest
+			return "", settingsFormMeta{}, http.StatusBadRequest
 		}
 		var csrfField string
 		if rawCSRF, ok := top["_csrf"]; ok {
 			if err := json.Unmarshal(rawCSRF, &csrfField); err != nil {
-				return "", http.StatusBadRequest
+				return "", settingsFormMeta{}, http.StatusBadRequest
 			}
 			delete(top, "_csrf")
 		}
 		cleaned, mErr := json.Marshal(top)
 		if mErr != nil {
-			return "", http.StatusBadRequest
+			return "", settingsFormMeta{}, http.StatusBadRequest
 		}
 		dec := json.NewDecoder(strings.NewReader(string(cleaned)))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(dst); err != nil {
-			return "", http.StatusBadRequest
+			return "", settingsFormMeta{}, http.StatusBadRequest
 		}
-		return strings.TrimSpace(csrfField), http.StatusOK
+		return strings.TrimSpace(csrfField), settingsFormMeta{}, http.StatusOK
 	}
 	raw, rErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSettingsHTTPBodyBytes))
 	if rErr != nil {
-		return "", http.StatusBadRequest
+		return "", settingsFormMeta{}, http.StatusBadRequest
 	}
 	vals, pErr := url.ParseQuery(string(raw))
 	if pErr != nil {
-		return "", http.StatusBadRequest
+		return "", settingsFormMeta{}, http.StatusBadRequest
 	}
 	flat := make(map[string]any, len(vals))
 	var csrfField string
+	var meta settingsFormMeta
+	// Pre-extract HTML PRG metadata deterministically before parsing payload fields so
+	// Go map iteration order never alters HTML error negotiation or return context (L2 P2-6).
+	if vs := vals["_ui_flow"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v == "" || v == "prg" {
+			meta.uiFlow = v
+		}
+	}
+	if vs := vals["_return"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		meta.retPath = safeSettingsReturnPath(vs[0])
+	}
+	if vs := vals["_kind"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && DependencyKind(v).IsValid() {
+			meta.kind = v
+		}
+	}
 	for k, vs := range vals {
 		if len(vs) != 1 || len(vs[0]) > 2048 || strings.ContainsAny(vs[0], "\x00\r\n") {
-			return "", http.StatusBadRequest
+			return "", meta, http.StatusBadRequest
 		}
-		if k == "_csrf" {
+		switch k {
+		case "_csrf":
 			csrfField = strings.TrimSpace(vs[0])
+			continue
+		case "_ui_flow":
+			v := strings.TrimSpace(vs[0])
+			if v != "" && v != "prg" {
+				return "", meta, http.StatusBadRequest
+			}
+			continue
+		case "_return":
+			continue
+		case "_kind":
+			v := strings.TrimSpace(vs[0])
+			if v != "" && !DependencyKind(v).IsValid() {
+				return "", meta, http.StatusBadRequest
+			}
 			continue
 		}
 		switch k {
 		case "expected_version":
 			num, sErr := strconv.ParseUint(strings.TrimSpace(vs[0]), 10, 64)
 			if sErr != nil {
-				return "", http.StatusBadRequest
+				return "", meta, http.StatusBadRequest
 			}
 			flat[k] = num
 		case "revoked":
@@ -947,7 +986,7 @@ func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (st
 			case strings.EqualFold(tr, "false"):
 				flat[k] = false
 			default:
-				return "", http.StatusBadRequest
+				return "", meta, http.StatusBadRequest
 			}
 		case "allowed_consumers", "allowed_scopes", "compatible_asset_kinds", "constraints":
 			parts := make([]string, 0)
@@ -963,12 +1002,12 @@ func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (st
 	}
 	encoded, mErr := json.Marshal(flat)
 	if mErr != nil {
-		return "", http.StatusBadRequest
+		return "", meta, http.StatusBadRequest
 	}
 	dec := json.NewDecoder(strings.NewReader(string(encoded)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return "", http.StatusBadRequest
+		return "", meta, http.StatusBadRequest
 	}
-	return csrfField, http.StatusOK
+	return csrfField, meta, http.StatusOK
 }

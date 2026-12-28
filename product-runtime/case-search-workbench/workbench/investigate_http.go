@@ -1,4 +1,4 @@
-package main
+package workbench
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -629,9 +630,11 @@ func safeInvReturnPath(raw string) string {
 		return ""
 	}
 	for _, allowed := range []string{
-		"/investigate/event-search", "/investigate/hunts", "/investigate/saved-queries",
+		"/cmdr", "/investigate/event-search", "/investigate/hunts", "/investigate/saved-queries",
 		"/investigate/cases", "/investigate/timeline", "/investigate/jobs",
-		"/command/work-queue", "/command/incidents", "/command/tasks", "/case-timeline",
+		"/command/work-queue", "/command/incidents", "/command/tasks", "/command/bulk", "/command/escalations", "/case-timeline",
+		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
+		"/settings/context", "/settings/secrets", "/settings/dependencies",
 	} {
 		if raw == allowed {
 			return raw
@@ -700,54 +703,283 @@ func toCaseCaller(ctx context.Context, caller InvestigateCallerScope) casequeue.
 	}
 }
 
-func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst any) (string, bool) {
+type invFormMeta struct {
+	uiFlow  string
+	retPath string
+	tab     string
+	caseID  string
+	huntID  string
+	assetID string
+}
+
+func wantsInvHTMLPost(r *http.Request, uiFlow string) bool {
+	if r == nil {
+		return false
+	}
+	acc := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html") {
+		return false
+	}
+	if strings.Contains(acc, "text/html") {
+		return true
+	}
+	return uiFlow == "prg"
+}
+
+func validInvTab(tab string) bool {
+	switch tab {
+	case "overview", "hypotheses", "entities", "artifacts", "evidence", "review", "findings", "timeline":
+		return true
+	default:
+		return false
+	}
+}
+
+func buildInvRedirectURL(basePath, tab string, meta invFormMeta, notice string) string {
+	q := url.Values{}
+	if strings.HasPrefix(basePath, "/investigate/cases/") && validInvTab(tab) {
+		q.Set("tab", tab)
+	}
+	if safeRet := safeInvReturnPath(meta.retPath); safeRet != "" {
+		q.Set("return", safeRet)
+	}
+	if _, ok := investigateNoticeMessages[notice]; ok {
+		q.Set("notice", notice)
+	}
+	if enc := q.Encode(); enc != "" {
+		return basePath + "?" + enc
+	}
+	return basePath
+}
+
+func resolveInvPostRedirect(path string, meta invFormMeta, res any) (string, string, string) {
+	resMap, _ := res.(map[string]any)
+	extractCaseID := func() string {
+		if resMap != nil {
+			if c, ok := resMap["case"].(casequeue.CaseRecord); ok && validWorkbenchRef(c.CaseID) {
+				return c.CaseID
+			}
+			if c, ok := resMap["case"].(*casequeue.CaseRecord); ok && c != nil && validWorkbenchRef(c.CaseID) {
+				return c.CaseID
+			}
+			if h, ok := resMap["hypothesis"].(casequeue.HypothesisRecord); ok && validWorkbenchRef(h.CaseID) {
+				return h.CaseID
+			}
+			if e, ok := resMap["entity"].(casequeue.EntityRefRecord); ok && validWorkbenchRef(e.CaseID) {
+				return e.CaseID
+			}
+			if a, ok := resMap["artifact"].(casequeue.ArtifactRecord); ok && validWorkbenchRef(a.CaseID) {
+				return a.CaseID
+			}
+			if ev, ok := resMap["evidence"].(casequeue.EvidenceRecord); ok && validWorkbenchRef(ev.CaseID) {
+				return ev.CaseID
+			}
+			if f, ok := resMap["finding"].(casequeue.FindingRecord); ok && validWorkbenchRef(f.CaseID) {
+				return f.CaseID
+			}
+		}
+		if validWorkbenchRef(meta.caseID) {
+			return meta.caseID
+		}
+		return ""
+	}
+	extractHuntID := func() string {
+		if resMap != nil {
+			if hr, ok := resMap["hunt"].(*hunt.HuntRecord); ok && hr != nil && validWorkbenchRef(hr.HuntID) {
+				return hr.HuntID
+			}
+			if hr, ok := resMap["hunt"].(hunt.HuntRecord); ok && validWorkbenchRef(hr.HuntID) {
+				return hr.HuntID
+			}
+		}
+		if validWorkbenchRef(meta.huntID) {
+			return meta.huntID
+		}
+		return ""
+	}
+	extractAssetID := func() string {
+		if resMap != nil {
+			if a, ok := resMap["asset"].(*savedquery.SavedQueryAssetRecord); ok && a != nil && validWorkbenchRef(a.AssetID) {
+				return a.AssetID
+			}
+			if a, ok := resMap["asset"].(savedquery.SavedQueryAssetRecord); ok && validWorkbenchRef(a.AssetID) {
+				return a.AssetID
+			}
+		}
+		if validWorkbenchRef(meta.assetID) {
+			return meta.assetID
+		}
+		return ""
+	}
+
+	switch {
+	case strings.HasPrefix(path, "/investigate/hunts/"):
+		notice := "hunt-updated"
+		switch path {
+		case "/investigate/hunts/create":
+			notice = "hunt-created"
+		case "/investigate/hunts/transition":
+			notice = "hunt-transitioned"
+		case "/investigate/hunts/launch-search":
+			notice = "hunt-search-launched"
+		case "/investigate/hunts/promote-case":
+			notice = "hunt-promoted"
+		}
+		if hid := extractHuntID(); hid != "" {
+			return "/investigate/hunts/" + hid, "", notice
+		}
+		return "/investigate/hunts", "", notice
+
+	case strings.HasPrefix(path, "/investigate/saved-queries/"):
+		notice := "query-updated"
+		switch path {
+		case "/investigate/saved-queries/create":
+			notice = "query-created"
+		case "/investigate/saved-queries/validate":
+			notice = "query-validated"
+		case "/investigate/saved-queries/execute":
+			notice = "query-executed"
+		}
+		if aid := extractAssetID(); aid != "" {
+			return "/investigate/saved-queries/" + aid, "", notice
+		}
+		return "/investigate/saved-queries", "", notice
+
+	case strings.HasPrefix(path, "/investigate/cases/hypotheses/"):
+		notice := "hypothesis-updated"
+		if path == "/investigate/cases/hypotheses/propose" {
+			notice = "hypothesis-proposed"
+		}
+		if cid := extractCaseID(); cid != "" {
+			return "/investigate/cases/" + cid, "hypotheses", notice
+		}
+		return "/investigate/cases", "", notice
+
+	case strings.HasPrefix(path, "/investigate/cases/entities/"):
+		if cid := extractCaseID(); cid != "" {
+			return "/investigate/cases/" + cid, "entities", "entity-updated"
+		}
+		return "/investigate/cases", "", "entity-updated"
+
+	case strings.HasPrefix(path, "/investigate/cases/artifacts/"):
+		if cid := extractCaseID(); cid != "" {
+			return "/investigate/cases/" + cid, "artifacts", "artifact-updated"
+		}
+		return "/investigate/cases", "", "artifact-updated"
+
+	case strings.HasPrefix(path, "/investigate/cases/evidence/"):
+		tab := "evidence"
+		if meta.tab == "review" {
+			tab = "review"
+		}
+		if cid := extractCaseID(); cid != "" {
+			return "/investigate/cases/" + cid, tab, "evidence-updated"
+		}
+		return "/investigate/cases", "", "evidence-updated"
+
+	case strings.HasPrefix(path, "/investigate/cases/findings/"):
+		if cid := extractCaseID(); cid != "" {
+			return "/investigate/cases/" + cid, "findings", "finding-updated"
+		}
+		return "/investigate/cases", "", "finding-updated"
+
+	default:
+		notice := "case-updated"
+		if path == "/investigate/cases/create" {
+			notice = "case-created"
+		} else if path == "/investigate/cases/transition" {
+			notice = "case-transitioned"
+		}
+		tab := meta.tab
+		if !validInvTab(tab) {
+			tab = "overview"
+		}
+		if cid := extractCaseID(); cid != "" {
+			return "/investigate/cases/" + cid, tab, notice
+		}
+		return "/investigate/cases", "", notice
+	}
+}
+
+func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, caller InvestigateCallerScope, ct string, dst any) (string, invFormMeta, bool) {
+	writeErr := func(meta invFormMeta, code string) {
+		if wantsInvHTMLPost(r, meta.uiFlow) {
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, meta, nil)
+			writeInvHTML(w, http.StatusBadRequest, renderInvestigatePostErrorHTML(caller, http.StatusBadRequest, code, buildInvRedirectURL(base, tab, meta, ""), meta.retPath))
+			return
+		}
+		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": code})
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxInvestigateBodyBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-body"})
-		return "", false
+		writeErr(invFormMeta{}, "invalid-body")
+		return "", invFormMeta{}, false
 	}
 	var csrfFromBody string
+	var meta invFormMeta
 	var jsonBytes []byte
 	if ct == "application/json" {
 		var probe map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &probe); err != nil || probe == nil {
-			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-json"})
-			return "", false
+			writeErr(meta, "invalid-json")
+			return "", meta, false
 		}
 		if rawCSRF, has := probe["_csrf"]; has {
 			if err := json.Unmarshal(rawCSRF, &csrfFromBody); err != nil {
-				writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-csrf-field"})
-				return "", false
+				writeErr(meta, "invalid-csrf-field")
+				return "", meta, false
 			}
 			delete(probe, "_csrf")
 		}
 		decProbe := json.NewDecoder(bytes.NewReader(raw))
 		var first any
 		if err := decProbe.Decode(&first); err != nil {
-			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-json"})
-			return "", false
+			writeErr(meta, "invalid-json")
+			return "", meta, false
 		}
 		var trailing any
 		if err := decProbe.Decode(&trailing); err != io.EOF {
-			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "trailing-json"})
-			return "", false
+			writeErr(meta, "trailing-json")
+			return "", meta, false
 		}
 		jsonBytes, _ = json.Marshal(probe)
 	} else {
 		vals, pErr := url.ParseQuery(string(raw))
 		if pErr != nil {
-			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-form"})
-			return "", false
+			writeErr(meta, "invalid-form")
+			return "", meta, false
 		}
+		if uf := strings.TrimSpace(vals.Get("_ui_flow")); uf != "" {
+			if uf != "prg" {
+				writeErr(meta, "invalid-ui-flow")
+				return "", meta, false
+			}
+			meta.uiFlow = uf
+		}
+		meta.retPath = safeInvReturnPath(vals.Get("_return"))
+		meta.tab = strings.TrimSpace(vals.Get("_tab"))
+		meta.caseID = strings.TrimSpace(vals.Get("_case_id"))
+		if meta.caseID == "" {
+			meta.caseID = strings.TrimSpace(vals.Get("case_id"))
+		}
+		meta.huntID = strings.TrimSpace(vals.Get("hunt_id"))
+		meta.assetID = strings.TrimSpace(vals.Get("asset_id"))
 		m := make(map[string]any, len(vals))
 		for k, entries := range vals {
 			if len(entries) != 1 {
-				writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "duplicate-form-field"})
-				return "", false
+				writeErr(meta, "duplicate-form-field")
+				return "", meta, false
 			}
 			if k == "_csrf" {
 				csrfFromBody = entries[0]
+				continue
+			}
+			if k == "_ui_flow" || k == "_return" || k == "_tab" || k == "_case_id" {
+				if len(entries[0]) > 256 || strings.ContainsAny(entries[0], "\x00\r\n") {
+					writeErr(meta, "invalid-form")
+					return "", meta, false
+				}
 				continue
 			}
 			v := entries[0]
@@ -755,15 +987,15 @@ func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst
 			case "expected_rev":
 				u, uErr := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
 				if uErr != nil {
-					writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-expected-rev"})
-					return "", false
+					writeErr(meta, "invalid-expected-rev")
+					return "", meta, false
 				}
 				m[k] = u
 			case "restricted", "ai_proposed", "from_case_queue", "include_aliases", "include_derivatives", "allow_restricted", "acknowledged_contradictions":
 				b, bErr := strconv.ParseBool(strings.TrimSpace(v))
 				if bErr != nil {
-					writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-bool"})
-					return "", false
+					writeErr(meta, "invalid-bool")
+					return "", meta, false
 				}
 				m[k] = b
 			case "objectives", "contributor_refs", "limitations", "add", "remove", "sources", "required_source_ids", "allowed_teams", "allowed_principals", "shared_with", "aliases", "transformations", "evidence_ids", "supporting_evidence_ids", "contradicting_ids", "hypothesis_ids", "tool_call_refs", "new_support_ids", "selected_ref_ids", "selected_event_refs":
@@ -785,10 +1017,10 @@ func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst
 	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-payload"})
-		return "", false
+		writeErr(meta, "invalid-payload")
+		return "", meta, false
 	}
-	return csrfFromBody, true
+	return csrfFromBody, meta, true
 }
 
 func handleInvPost[T any](
@@ -804,6 +1036,10 @@ func handleInvPost[T any](
 		return
 	}
 	if !checkInvSameOrigin(r) {
+		if wantsInvHTMLPost(r, "") {
+			writeInvHTML(w, http.StatusForbidden, renderInvestigatePostErrorHTML(InvestigateCallerScope{}, http.StatusForbidden, "origin-rejected", "/investigate/cases", ""))
+			return
+		}
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "origin-rejected"})
 		return
 	}
@@ -818,15 +1054,23 @@ func handleInvPost[T any](
 		return
 	}
 	if caller.LiveAuthorizer == nil {
+		if wantsInvHTMLPost(r, "") {
+			writeInvHTML(w, http.StatusForbidden, renderInvestigatePostErrorHTML(caller, http.StatusForbidden, "forbidden", "/investigate/cases", ""))
+			return
+		}
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
 	if scopeOK, err := caller.LiveAuthorizer.AuthorizeScope(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef); err != nil || !scopeOK {
+		if wantsInvHTMLPost(r, "") {
+			writeInvHTML(w, http.StatusForbidden, renderInvestigatePostErrorHTML(caller, http.StatusForbidden, "forbidden", "/investigate/cases", ""))
+			return
+		}
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
 	var payload T
-	csrfBody, ok := decodeInvRequestBody(w, r, mt, &payload)
+	csrfBody, meta, ok := decodeInvRequestBody(w, r, caller, mt, &payload)
 	if !ok {
 		return
 	}
@@ -835,12 +1079,34 @@ func handleInvPost[T any](
 		csrfTok = strings.TrimSpace(csrfBody)
 	}
 	if !VerifyInvestigateCSRFTokenForRequest(h.csrfSecret, caller, r, csrfTok) {
+		if wantsInvHTMLPost(r, meta.uiFlow) {
+			scrubbed := invFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, scrubbed, nil)
+			writeInvHTML(w, http.StatusForbidden, renderInvestigatePostErrorHTML(caller, http.StatusForbidden, "csrf-invalid", buildInvRedirectURL(base, tab, scrubbed, ""), scrubbed.retPath))
+			return
+		}
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
 		return
 	}
 	res, errStatus, errMsg := exec(ctx, caller, payload)
 	if errStatus != 0 {
+		if wantsInvHTMLPost(r, meta.uiFlow) {
+			errMeta := meta
+			if errStatus == http.StatusForbidden || errStatus == http.StatusNotFound {
+				errMeta = invFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			}
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, errMeta, nil)
+			writeInvHTML(w, errStatus, renderInvestigatePostErrorHTML(caller, errStatus, errMsg, buildInvRedirectURL(base, tab, errMeta, ""), errMeta.retPath))
+			return
+		}
 		writeInvJSON(w, errStatus, map[string]string{"error": errMsg})
+		return
+	}
+	if wantsInvHTMLPost(r, meta.uiFlow) {
+		base, tab, notice := resolveInvPostRedirect(r.URL.Path, meta, res)
+		loc := buildInvRedirectURL(base, tab, meta, notice)
+		w.Header().Set("Location", loc)
+		writeInvHTML(w, http.StatusSeeOther, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Updated</title></head><body><main><section data-ui-redirect="true" role="status"><a href="`+html.EscapeString(loc)+`">Continue to Investigate Workspace</a></section></main></body></html>`)
 		return
 	}
 	writeInvJSON(w, successStatus, res)
@@ -1161,20 +1427,27 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 	case "/investigate/cases":
 		allowedParams = map[string]bool{
 			"ui_state": true, "return": true, "view": true, "status": true,
-			"selected": true, "scroll": true, "return_token": true,
+			"selected": true, "scroll": true, "return_token": true, "notice": true,
 		}
 	case "/investigate/cases/{id}":
 		allowedParams = map[string]bool{
-			"ui_state": true, "return": true, "tab": true,
+			"ui_state": true, "return": true, "tab": true, "notice": true,
 		}
 	default:
 		allowedParams = map[string]bool{
-			"ui_state": true, "return": true,
+			"ui_state": true, "return": true, "notice": true,
 		}
 	}
 	for k, vals := range q {
 		if !allowedParams[k] || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
 			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-query-param"})
+			return
+		}
+	}
+	noticeCode := strings.TrimSpace(q.Get("notice"))
+	if noticeCode != "" {
+		if _, ok := investigateNoticeMessages[noticeCode]; !ok {
+			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-notice"})
 			return
 		}
 	}
@@ -1242,7 +1515,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusOK, map[string]any{"hunts": visible, "ui_state": eff, "csrf_token": csrfTok})
 			return
 		}
-		writeInvHTML(w, http.StatusOK, renderHuntsListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage), csrfTok, retPath))
+		writeInvHTML(w, http.StatusOK, renderHuntsListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage), csrfTok, retPath, noticeCode))
 
 	case "/investigate/hunts/{id}":
 		if h.isSubObjectRevoked(caller, "hunt", objectID) {
@@ -1266,7 +1539,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage),
 			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
 			invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate),
-			csrfTok, retPath,
+			csrfTok, retPath, noticeCode,
 		))
 
 	case "/investigate/saved-queries":
@@ -1295,7 +1568,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusOK, map[string]any{"assets": visible, "ui_state": eff, "csrf_token": csrfTok})
 			return
 		}
-		writeInvHTML(w, http.StatusOK, renderSavedQueriesListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage), csrfTok, retPath))
+		writeInvHTML(w, http.StatusOK, renderSavedQueriesListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage), csrfTok, retPath, noticeCode))
 
 	case "/investigate/saved-queries/{id}":
 		if h.isSavedQueryRefRevoked(caller, objectID) {
@@ -1336,7 +1609,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			caller, sanRec, vers, runs, uiState,
 			invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage),
 			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
-			csrfTok, retPath,
+			csrfTok, retPath, noticeCode,
 		))
 
 	case "/investigate/cases":
@@ -1395,7 +1668,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		}
 		writeInvHTML(w, http.StatusOK, renderCasesQueueHTML(
 			caller, visible, views, selectedID, q.Get("scroll"), q.Get("return_token"),
-			eff, invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate), csrfTok, retPath,
+			eff, invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate), csrfTok, retPath, noticeCode,
 		))
 
 	case "/investigate/cases/{id}":
@@ -1541,7 +1814,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			CanArt:    invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactManage),
 			CanEv:     invCallerHasLivePerm(ctx, caller, casequeue.PermEvidenceManage),
 			CanFind:   invCallerHasLivePerm(ctx, caller, casequeue.PermFindingManage),
-			CSRFTok:   csrfTok, RetPath: retPath,
+			CSRFTok:   csrfTok, RetPath: retPath, NoticeCode: noticeCode,
 		}))
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -166,22 +167,181 @@ func writeCmdJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeCmdError(w http.ResponseWriter, err error) {
+func mapCmdErrorStatus(err error) (int, string) {
 	switch {
 	case errors.Is(err, ErrCommandInvalidInput):
-		writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-input"})
+		return http.StatusBadRequest, "invalid-input"
 	case errors.Is(err, ErrCommandUnauthorized), errors.Is(err, ErrCommandPolicyRequired):
-		writeCmdJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return http.StatusForbidden, "forbidden"
 	case errors.Is(err, ErrCommandNotFound):
-		writeCmdJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
+		return http.StatusNotFound, "not-found"
 	case errors.Is(err, ErrCommandConflict):
-		writeCmdJSON(w, http.StatusConflict, map[string]string{"error": "conflict"})
+		return http.StatusConflict, "conflict"
 	case errors.Is(err, ErrCommandInvariant), errors.Is(err, ErrCommandGovernBoundary), errors.Is(err, ErrCommandStaleMutation), errors.Is(err, ErrCommandPreviewRequired), errors.Is(err, ErrCommandMSSPReadOnly):
-		writeCmdJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "invariant-or-boundary-violation"})
+		return http.StatusUnprocessableEntity, "invariant-or-boundary-violation"
 	case errors.Is(err, ErrCommandExternalUnavailable):
-		writeCmdJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "external-owner-unavailable"})
+		return http.StatusServiceUnavailable, "external-owner-unavailable"
 	default:
-		writeCmdJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
+		return http.StatusServiceUnavailable, "unavailable"
+	}
+}
+
+func writeCmdError(w http.ResponseWriter, err error) {
+	st, code := mapCmdErrorStatus(err)
+	writeCmdJSON(w, st, map[string]string{"error": code})
+}
+
+type cmdFormMeta struct {
+	uiFlow   string
+	retPath  string
+	targetID string
+	kind     string
+}
+
+func wantsCmdHTMLPost(r *http.Request, uiFlow string) bool {
+	if r == nil {
+		return false
+	}
+	acc := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html") {
+		return false
+	}
+	if strings.Contains(acc, "text/html") {
+		return true
+	}
+	return uiFlow == "prg"
+}
+
+func buildCmdRedirectURL(basePath string, meta cmdFormMeta, notice string) string {
+	q := url.Values{}
+	if safeRet := safeCmdReturnPath(meta.retPath); safeRet != "" {
+		q.Set("return", safeRet)
+	}
+	if _, ok := commandNoticeMessages[notice]; ok {
+		q.Set("notice", notice)
+	}
+	if enc := q.Encode(); enc != "" {
+		return basePath + "?" + enc
+	}
+	return basePath
+}
+
+func resolveCmdPostRedirect(path string, meta cmdFormMeta, res any) (string, string) {
+	targetFromMeta := func() string {
+		if cmdValidStrictID(meta.targetID) {
+			switch strings.ToLower(meta.kind) {
+			case "task":
+				return "/command/tasks/" + meta.targetID
+			case "incident":
+				return "/command/incidents/" + meta.targetID
+			}
+		}
+		return ""
+	}
+	extractIncidentID := func(m map[string]any) string {
+		if m != nil {
+			if inc, ok := m["incident"].(CommandIncidentRecord); ok && cmdValidStrictID(inc.IncidentID) {
+				return inc.IncidentID
+			}
+			if inc, ok := m["incident"].(*CommandIncidentRecord); ok && inc != nil && cmdValidStrictID(inc.IncidentID) {
+				return inc.IncidentID
+			}
+			if id, ok := m["incident_id"].(string); ok && cmdValidStrictID(id) {
+				return id
+			}
+		}
+		if cmdValidStrictID(meta.targetID) {
+			return meta.targetID
+		}
+		return ""
+	}
+	extractTaskID := func(m map[string]any) string {
+		if m != nil {
+			if tsk, ok := m["task"].(CommandTaskRecord); ok && cmdValidStrictID(tsk.TaskID) {
+				return tsk.TaskID
+			}
+			if tsk, ok := m["task"].(*CommandTaskRecord); ok && tsk != nil && cmdValidStrictID(tsk.TaskID) {
+				return tsk.TaskID
+			}
+			if id, ok := m["task_id"].(string); ok && cmdValidStrictID(id) {
+				return id
+			}
+		}
+		if cmdValidStrictID(meta.targetID) {
+			return meta.targetID
+		}
+		return ""
+	}
+	resMap, _ := res.(map[string]any)
+	switch {
+	case path == "/command/incidents/ingest-alert":
+		return "/command/incidents", "alert-ingested"
+	case path == "/command/incidents/create":
+		if id := extractIncidentID(resMap); id != "" {
+			return "/command/incidents/" + id, "incident-created"
+		}
+		return "/command/incidents", "incident-created"
+	case path == "/command/incidents/transition":
+		if id := extractIncidentID(resMap); id != "" {
+			return "/command/incidents/" + id, "incident-transitioned"
+		}
+		return "/command/incidents", "incident-transitioned"
+	case strings.HasPrefix(path, "/command/incidents/"):
+		if id := extractIncidentID(resMap); id != "" {
+			return "/command/incidents/" + id, "incident-updated"
+		}
+		return "/command/incidents", "incident-updated"
+	case path == "/command/tasks/create":
+		if id := extractTaskID(resMap); id != "" {
+			return "/command/tasks/" + id, "task-created"
+		}
+		return "/command/tasks", "task-created"
+	case path == "/command/tasks/transition":
+		if id := extractTaskID(resMap); id != "" {
+			return "/command/tasks/" + id, "task-transitioned"
+		}
+		return "/command/tasks", "task-transitioned"
+	case path == "/command/tasks/close":
+		if id := extractTaskID(resMap); id != "" {
+			return "/command/tasks/" + id, "task-closed"
+		}
+		return "/command/tasks", "task-closed"
+	case strings.HasPrefix(path, "/command/tasks/"):
+		if id := extractTaskID(resMap); id != "" {
+			return "/command/tasks/" + id, "task-updated"
+		}
+		return "/command/tasks", "task-updated"
+	case strings.HasPrefix(path, "/command/assignment/"):
+		if t := targetFromMeta(); t != "" {
+			return t, "assignment-updated"
+		}
+		return "/command/incidents", "assignment-updated"
+	case strings.HasPrefix(path, "/command/ownership/"):
+		if t := targetFromMeta(); t != "" {
+			return t, "ownership-updated"
+		}
+		return "/command/incidents", "ownership-updated"
+	case strings.HasPrefix(path, "/command/priority/"):
+		if t := targetFromMeta(); t != "" {
+			return t, "priority-updated"
+		}
+		return "/command/incidents", "priority-updated"
+	case strings.HasPrefix(path, "/command/sla/"):
+		if t := targetFromMeta(); t != "" {
+			return t, "sla-updated"
+		}
+		return "/command/tasks", "sla-updated"
+	case strings.HasPrefix(path, "/command/freshness/"):
+		if t := targetFromMeta(); t != "" {
+			return t, "freshness-updated"
+		}
+		return "/command/incidents", "freshness-updated"
+	case strings.HasPrefix(path, "/command/bulk/"):
+		return "/command/bulk", "bulk-updated"
+	case strings.HasPrefix(path, "/command/escalations/"):
+		return "/command/escalations", "escalation-updated"
+	default:
+		return "/command/incidents", "view-updated"
 	}
 }
 
@@ -237,9 +397,11 @@ func safeCmdReturnPath(raw string) string {
 		return ""
 	}
 	for _, allowed := range []string{
-		"/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
+		"/cmdr", "/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
 		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
-		"/investigate/cases", "/investigate/event-search",
+		"/investigate/cases", "/investigate/hunts", "/investigate/saved-queries", "/investigate/event-search",
+		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
+		"/settings/context", "/settings/secrets", "/settings/dependencies",
 	} {
 		if raw == allowed {
 			return raw
@@ -249,26 +411,35 @@ func safeCmdReturnPath(raw string) string {
 }
 
 // decodeCmdRequestBody decodes application/json OR application/x-www-form-urlencoded strictly
-// with DisallowUnknownFields() + trailing EOF check, extracting optional _csrf from the body.
-func decodeCmdRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst any) (string, bool) {
+// with DisallowUnknownFields() + trailing EOF check, extracting optional _csrf and HTML PRG context fields.
+func decodeCmdRequestBody(w http.ResponseWriter, r *http.Request, caller CommandCallerContext, ct string, dst any) (string, cmdFormMeta, bool) {
+	writeDecodeErr := func(meta cmdFormMeta, code string) {
+		if wantsCmdHTMLPost(r, meta.uiFlow) {
+			base, _ := resolveCmdPostRedirect(r.URL.Path, meta, nil)
+			writeCmdHTML(w, http.StatusBadRequest, renderCommandPostErrorHTML(caller, http.StatusBadRequest, code, buildCmdRedirectURL(base, meta, ""), meta.retPath))
+			return
+		}
+		writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": code})
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxCommandMutationBodyBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-body"})
-		return "", false
+		writeDecodeErr(cmdFormMeta{}, "invalid-body")
+		return "", cmdFormMeta{}, false
 	}
 	var csrfFromBody string
+	var meta cmdFormMeta
 	var jsonBytes []byte
 	if ct == "application/json" {
 		var probe map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &probe); err != nil || probe == nil {
-			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-json"})
-			return "", false
+			writeDecodeErr(meta, "invalid-json")
+			return "", meta, false
 		}
 		if rawCSRF, has := probe["_csrf"]; has {
 			if err := json.Unmarshal(rawCSRF, &csrfFromBody); err != nil {
-				writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-csrf-field"})
-				return "", false
+				writeDecodeErr(meta, "invalid-csrf-field")
+				return "", meta, false
 			}
 			delete(probe, "_csrf")
 		}
@@ -276,29 +447,51 @@ func decodeCmdRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst
 		decProbe := json.NewDecoder(bytes.NewReader(raw))
 		var first any
 		if err := decProbe.Decode(&first); err != nil {
-			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-json"})
-			return "", false
+			writeDecodeErr(meta, "invalid-json")
+			return "", meta, false
 		}
 		var trailing any
 		if err := decProbe.Decode(&trailing); err != io.EOF {
-			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "trailing-json"})
-			return "", false
+			writeDecodeErr(meta, "trailing-json")
+			return "", meta, false
 		}
 		jsonBytes, _ = json.Marshal(probe)
 	} else {
 		vals, pErr := url.ParseQuery(string(raw))
 		if pErr != nil {
-			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-form"})
-			return "", false
+			writeDecodeErr(meta, "invalid-form")
+			return "", meta, false
+		}
+		if uf := strings.TrimSpace(vals.Get("_ui_flow")); uf != "" {
+			if uf != "prg" {
+				writeDecodeErr(meta, "invalid-ui-flow")
+				return "", meta, false
+			}
+			meta.uiFlow = uf
+		}
+		meta.retPath = safeCmdReturnPath(vals.Get("_return"))
+		meta.kind = strings.TrimSpace(vals.Get("kind"))
+		for _, idKey := range []string{"incident_id", "task_id", "target_id", "object_id", "id"} {
+			if v := strings.TrimSpace(vals.Get(idKey)); v != "" {
+				meta.targetID = v
+				break
+			}
 		}
 		m := make(map[string]any, len(vals))
 		for k, entries := range vals {
 			if len(entries) != 1 {
-				writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "duplicate-form-field"})
-				return "", false
+				writeDecodeErr(meta, "duplicate-form-field")
+				return "", meta, false
 			}
 			if k == "_csrf" {
 				csrfFromBody = entries[0]
+				continue
+			}
+			if k == "_ui_flow" || k == "_return" {
+				if len(entries[0]) > 256 || strings.ContainsAny(entries[0], "\x00\r\n") {
+					writeDecodeErr(meta, "invalid-form")
+					return "", meta, false
+				}
 				continue
 			}
 			v := entries[0]
@@ -306,22 +499,22 @@ func decodeCmdRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst
 			case "expected_rev":
 				u, uErr := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
 				if uErr != nil {
-					writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-expected-rev"})
-					return "", false
+					writeDecodeErr(meta, "invalid-expected-rev")
+					return "", meta, false
 				}
 				m[k] = u
 			case "take_ownership", "draft", "create_validation_task", "ai_proposed", "improvement_action", "pause_allowed", "applicable":
 				b, bErr := strconv.ParseBool(strings.TrimSpace(v))
 				if bErr != nil {
-					writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-bool"})
-					return "", false
+					writeDecodeErr(meta, "invalid-bool")
+					return "", meta, false
 				}
 				m[k] = b
 			case "target_seconds", "at_risk_threshold_seconds", "approaching_seconds":
 				iv, iErr := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 				if iErr != nil {
-					writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-int"})
-					return "", false
+					writeDecodeErr(meta, "invalid-int")
+					return "", meta, false
 				}
 				m[k] = iv
 			case "contributors", "watchers", "dimensions", "alert_ids", "shared_with":
@@ -346,10 +539,10 @@ func decodeCmdRequestBody(w http.ResponseWriter, r *http.Request, ct string, dst
 	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-payload-schema"})
-		return "", false
+		writeDecodeErr(meta, "invalid-payload-schema")
+		return "", meta, false
 	}
-	return csrfFromBody, true
+	return csrfFromBody, meta, true
 }
 
 func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter, r *http.Request, okStatus int, fn func(context.Context, CommandCallerContext, T) (any, error)) {
@@ -359,6 +552,10 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 		return
 	}
 	if !checkCmdSameOrigin(r) {
+		if wantsCmdHTMLPost(r, "") {
+			writeCmdHTML(w, http.StatusForbidden, renderCommandPostErrorHTML(CommandCallerContext{}, http.StatusForbidden, "cross-origin-forbidden", "/command/incidents", ""))
+			return
+		}
 		writeCmdJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin-forbidden"})
 		return
 	}
@@ -377,7 +574,7 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 		return
 	}
 	var payload T
-	bodyCSRF, ok := decodeCmdRequestBody(w, r, ct, &payload)
+	bodyCSRF, meta, ok := decodeCmdRequestBody(w, r, caller, ct, &payload)
 	if !ok {
 		return
 	}
@@ -386,12 +583,35 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 		csrfTok = strings.TrimSpace(bodyCSRF)
 	}
 	if !VerifyCommandCSRFTokenForRequest(h.csrfSecret, caller, r, csrfTok) {
+		if wantsCmdHTMLPost(r, meta.uiFlow) {
+			scrubbed := cmdFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			base, _ := resolveCmdPostRedirect(r.URL.Path, scrubbed, nil)
+			writeCmdHTML(w, http.StatusForbidden, renderCommandPostErrorHTML(caller, http.StatusForbidden, "csrf-invalid", buildCmdRedirectURL(base, scrubbed, ""), scrubbed.retPath))
+			return
+		}
 		writeCmdJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
 		return
 	}
 	res, err := fn(ctx, caller, payload)
 	if err != nil {
+		if wantsCmdHTMLPost(r, meta.uiFlow) {
+			st, code := mapCmdErrorStatus(err)
+			errMeta := meta
+			if st == http.StatusForbidden || st == http.StatusNotFound {
+				errMeta = cmdFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			}
+			base, _ := resolveCmdPostRedirect(r.URL.Path, errMeta, nil)
+			writeCmdHTML(w, st, renderCommandPostErrorHTML(caller, st, code, buildCmdRedirectURL(base, errMeta, ""), errMeta.retPath))
+			return
+		}
 		writeCmdError(w, err)
+		return
+	}
+	if wantsCmdHTMLPost(r, meta.uiFlow) {
+		base, notice := resolveCmdPostRedirect(r.URL.Path, meta, res)
+		loc := buildCmdRedirectURL(base, meta, notice)
+		w.Header().Set("Location", loc)
+		writeCmdHTML(w, http.StatusSeeOther, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Command — Updated</title></head><body><main><section data-ui-redirect="true" role="status"><a href="`+html.EscapeString(loc)+`">Continue to Command Workspace</a></section></main></body></html>`)
 		return
 	}
 	writeCmdJSON(w, okStatus, res)
@@ -562,8 +782,15 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 		return
 	}
 	for k, vals := range q {
-		if (k != "ui_state" && k != "return") || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
+		if (k != "ui_state" && k != "return" && k != "notice") || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
 			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-query-param"})
+			return
+		}
+	}
+	noticeCode := strings.TrimSpace(q.Get("notice"))
+	if noticeCode != "" {
+		if _, ok := commandNoticeMessages[noticeCode]; !ok {
+			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-notice"})
 			return
 		}
 	}
@@ -639,7 +866,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incidents": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		writeCmdHTML(w, http.StatusOK, renderCommandIncidentsListHTML(caller, visible, effState, hasPerm(PermIncidentManage), csrfTok, retPath))
+		writeCmdHTML(w, http.StatusOK, renderCommandIncidentsListHTML(caller, visible, effState, hasPerm(PermIncidentManage), csrfTok, retPath, noticeCode))
 
 	case "/command/incidents/{id}":
 		if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Incident, objectID); err != nil || !ok {
@@ -662,7 +889,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incident": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		writeCmdHTML(w, http.StatusOK, renderCommandIncidentDetailInteractiveHTML(caller, masked, effState, hasPerm(PermIncidentManage), hasPerm(PermCommandCoordinate), csrfTok, retPath))
+		writeCmdHTML(w, http.StatusOK, renderCommandIncidentDetailInteractiveHTML(caller, masked, effState, hasPerm(PermIncidentManage), hasPerm(PermCommandCoordinate), csrfTok, retPath, noticeCode))
 
 	case "/command/tasks":
 		if !hasPerm(PermCommandRead) {
@@ -694,7 +921,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"tasks": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		writeCmdHTML(w, http.StatusOK, renderCommandTasksListHTML(caller, visible, effState, hasPerm(PermTaskManage), csrfTok, retPath))
+		writeCmdHTML(w, http.StatusOK, renderCommandTasksListHTML(caller, visible, effState, hasPerm(PermTaskManage), csrfTok, retPath, noticeCode))
 
 	case "/command/tasks/{id}":
 		if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Task, objectID); err != nil || !ok {
@@ -717,7 +944,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"task": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		writeCmdHTML(w, http.StatusOK, renderCommandTaskDetailInteractiveHTML(caller, masked, effState, hasPerm(PermTaskManage), hasPerm(PermCommandCoordinate), csrfTok, retPath))
+		writeCmdHTML(w, http.StatusOK, renderCommandTaskDetailInteractiveHTML(caller, masked, effState, hasPerm(PermTaskManage), hasPerm(PermCommandCoordinate), csrfTok, retPath, noticeCode))
 
 	case "/command/bulk":
 		if !hasPerm(PermCommandRead) {
@@ -752,7 +979,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"bulk_jobs": jobs, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		writeCmdHTML(w, http.StatusOK, renderCommandBulkHTML(caller, jobs, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath))
+		writeCmdHTML(w, http.StatusOK, renderCommandBulkHTML(caller, jobs, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath, noticeCode))
 
 	case "/command/escalations":
 		if !hasPerm(PermCommandRead) {
@@ -784,7 +1011,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusOK, map[string]any{"escalations": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
 		}
-		writeCmdHTML(w, http.StatusOK, renderCommandEscalationsHTML(caller, visible, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath))
+		writeCmdHTML(w, http.StatusOK, renderCommandEscalationsHTML(caller, visible, effState, hasPerm(PermCommandCoordinate), csrfTok, retPath, noticeCode))
 	}
 }
 

@@ -836,9 +836,16 @@ func runGoRuntimeMandatoryTests(root string, adapter runtimeSecurityAdapter, req
 	return nil
 }
 
+func packageWithinModule(pkg, moduleIdentity string) bool {
+	if pkg == "" || moduleIdentity == "" {
+		return false
+	}
+	return pkg == moduleIdentity || strings.HasPrefix(pkg, moduleIdentity+"/")
+}
+
 // verifyGoExactMandatoryTests verifies that every exact required Go test name
 // (top-level or parent/subtest) actually started ("run") and passed ("pass")
-// without failing or skipping in the adapter's exact module package.
+// without failing or skipping inside the adapter's exact Go module.
 func verifyGoExactMandatoryTests(output []byte, requiredTests []string, expectedPackage string) error {
 	if strings.TrimSpace(expectedPackage) == "" {
 		return fmt.Errorf("missing expected Go module identity for mandatory test evidence")
@@ -866,7 +873,7 @@ func verifyGoExactMandatoryTests(output []byte, requiredTests []string, expected
 			}
 			return fmt.Errorf("invalid Go test JSON event: %w", err)
 		}
-		if event.Package != expectedPackage || event.Test == "" {
+		if !packageWithinModule(event.Package, expectedPackage) || event.Test == "" {
 			continue
 		}
 		switch event.Action {
@@ -976,7 +983,7 @@ func verifyGoNegativeTestSelection(output []byte, pattern, expectedPackage strin
 			}
 			return fmt.Errorf("invalid Go test JSON event: %w", err)
 		}
-		if event.Package != expectedPackage || event.Test == "" ||
+		if !packageWithinModule(event.Package, expectedPackage) || event.Test == "" ||
 			(event.Action != "run" && event.Action != "pass") {
 			continue
 		}

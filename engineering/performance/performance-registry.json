@@ -502,8 +502,17 @@
       "trigger_paths": [
         "product-runtime/command-investigate-host/**",
         "engineering/performance/performance-registry.json",
+        "product-runtime/case-queue/**",
+        "product-runtime/case-search-workbench/**",
         "product-runtime/context-envelope/**",
+        "product-runtime/event-inspection-host/**",
+        "product-runtime/event-inspection/**",
+        "product-runtime/event-search/**",
+        "product-runtime/hunt-management/**",
         "product-runtime/investigation-timeline/**",
+        "product-runtime/platform-settings/**",
+        "product-runtime/saved-query-assets/**",
+        "product-runtime/studio-catalog/**",
         "product-runtime/work-queue/**"
       ],
       "metrics": [

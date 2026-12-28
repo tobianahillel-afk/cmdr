@@ -149,9 +149,18 @@
       ],
       "mutable_by_implementation": true,
       "may_depend_on": [
+        "case-queue-runtime",
+        "case-search-workbench-runtime",
         "command-work-queue-runtime",
+        "event-inspection-http-host-runtime",
+        "event-inspection-runtime",
+        "event-search-runtime",
+        "hunt-management-runtime",
         "investigation-timeline-runtime",
-        "pilot-context-envelope-runtime"
+        "pilot-context-envelope-runtime",
+        "platform-settings-runtime",
+        "saved-query-assets-runtime",
+        "studio-catalog-runtime"
       ]
     },
     {

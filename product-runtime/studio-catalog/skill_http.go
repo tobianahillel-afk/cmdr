@@ -15,7 +15,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 	auth AuthContext,
 	p string,
 	q url.Values,
-	uiState, corrID, csrfTok, retPath string,
+	uiState, corrID, csrfTok, retPath, noticeCode string,
 	offline, wantsJSON bool,
 ) {
 	if h.cfg.SkillSvc == nil {
@@ -68,7 +68,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioSkillsListHTML(auth, skills, string(stateFilter), eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioSkillsListHTML(auth, skills, string(stateFilter), eff, corrID, csrfTok, retPath, noticeCode, offline))
 		return
 	}
 
@@ -132,7 +132,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 		})
 		return
 	}
-	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, eff, corrID, csrfTok, retPath, offline))
+	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, eff, corrID, csrfTok, retPath, noticeCode, offline))
 }
 
 func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Request, p string) {
@@ -170,7 +170,7 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID            string                   `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -198,7 +198,7 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 		}
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, "/studio/skills")
 			return
 		}
 		sk, errEnv := h.cfg.SkillSvc.CreateDraftSkill(ctx, auth, CreateDraftSkillRequest{
@@ -223,14 +223,19 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID:     in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, "/studio/skills")
 			return
 		}
-		writeStudioJSON(w, http.StatusCreated, map[string]any{
+		target := "/studio/skills"
+		if sk != nil && validateStoreIdentifier(sk.ID, "skill_id") == nil {
+			target = "/studio/skills/" + sk.ID
+			meta.version = sk.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, map[string]any{
 			"skill":                             sk,
 			"is_executable":                     false,
 			"tool_invoke_permissions_inherited": false,
-		})
+		}, target, "skill-created")
 
 	case "/studio/skills/update":
 		type reqT struct {
@@ -253,10 +258,11 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID     string                   `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		sk, errEnv := h.cfg.SkillSvc.UpdateDraftSkill(ctx, auth, UpdateDraftSkillRequest{
 			TenantRef:         auth.TenantID,
 			SkillID:           in.SkillID,
@@ -278,14 +284,19 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID:     in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{
+		target := fallback
+		if sk != nil && validateStoreIdentifier(sk.ID, "skill_id") == nil {
+			target = "/studio/skills/" + sk.ID
+			meta.version = sk.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{
 			"skill":                             sk,
 			"is_executable":                     false,
 			"tool_invoke_permissions_inherited": false,
-		})
+		}, target, "skill-updated")
 
 	case "/studio/skills/version":
 		type reqT struct {
@@ -296,10 +307,11 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID    string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		sk, errEnv := h.cfg.SkillSvc.CreateSkillVersion(ctx, auth, CreateSkillVersionRequest{
 			TenantRef:        auth.TenantID,
 			SkillID:          in.SkillID,
@@ -309,13 +321,18 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID:    in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusCreated, map[string]any{
+		target := fallback
+		if sk != nil && validateStoreIdentifier(sk.ID, "skill_id") == nil {
+			target = "/studio/skills/" + sk.ID
+			meta.version = sk.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, map[string]any{
 			"skill":         sk,
 			"is_executable": false,
-		})
+		}, target, "skill-version-created")
 
 	case "/studio/skills/validate":
 		type reqT struct {
@@ -325,10 +342,11 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		res, errEnv := h.cfg.SkillSvc.ValidateSkillContract(ctx, auth, ValidateSkillContractRequest{
 			TenantRef:     auth.TenantID,
 			SkillID:       in.SkillID,
@@ -337,10 +355,13 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, res)
+		if in.Version != "" {
+			meta.version = in.Version
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "skill-validated")
 
 	case "/studio/skills/lifecycle":
 		type reqT struct {
@@ -352,10 +373,11 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID       string               `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		sk, valRes, errEnv := h.cfg.SkillSvc.TransitionSkillState(ctx, auth, TransitionSkillStateRequest{
 			TenantRef:           auth.TenantID,
 			SkillID:             in.SkillID,
@@ -369,15 +391,20 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			if valRes != nil {
 				errEnv.PartialResult = valRes
 			}
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{
+		target := fallback
+		if sk != nil && validateStoreIdentifier(sk.ID, "skill_id") == nil {
+			target = "/studio/skills/" + sk.ID
+			meta.version = sk.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{
 			"skill":                    sk,
 			"validation":               valRes,
 			"is_executable":            false,
 			"deployment_deferred_std4": true,
-		})
+		}, target, "skill-transitioned")
 
 	case "/studio/skills/consumer-ref":
 		type reqT struct {
@@ -391,13 +418,14 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID     string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
 		ref, errEnv := h.cfg.SkillSvc.ProjectSkillForConsumer(ctx, auth, SkillConsumerProjectionRequest{
@@ -412,23 +440,27 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			CorrelationID:     in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, ref)
+		if in.Version != "" {
+			meta.version = in.Version
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, ref, fallback, "skill-consumer-projected")
 	}
 }
 
 func renderStudioSkillsListHTML(
 	auth AuthContext,
 	skills []*SkillDefinition,
-	stateFilter, uiState, corrID, csrfToken, returnPath string,
+	stateFilter, uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Skills (CAP-STD-010)", "", returnPath))
 	b.WriteString(`<main><h1>CMDR Studio Skills</h1>`)
 	b.WriteString(`<p data-executable="false" data-tool-invoke-inherited="false">Skill != Tool != Workflow != Agent. Skill discovery and reuse never inherit Tool invocation permissions and never imply execution authority (REQ-PROD-006 / CAP-STD-010).</p>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	b.WriteString(`<form method="GET" action="/studio/skills">`)
 	b.WriteString(`<label>State <input name="state" value="` + escStudio(stateFilter) + `"></label>`)
@@ -463,7 +495,7 @@ func renderStudioSkillsListHTML(
 
 	dis := studioDisabledAttr(offline)
 	b.WriteString(`<h2>Create Draft Skill</h2><form method="POST" action="/studio/skills/create">`)
-	b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+	b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", "", stateFilter))
 	b.WriteString(`<label>Skill ID <input name="id" required></label>`)
 	b.WriteString(`<label>Name <input name="name" required></label>`)
 	b.WriteString(`<label>Purpose <input name="purpose" required></label>`)
@@ -483,7 +515,7 @@ func renderStudioSkillDetailHTML(
 	skill *SkillDefinition,
 	versions []*SkillDefinition,
 	valRes *SkillValidationResult,
-	uiState, corrID, csrfToken, returnPath string,
+	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
@@ -496,6 +528,7 @@ func renderStudioSkillDetailHTML(
 	b.WriteString(renderStudioContextBarHTML(auth, "Skill Detail (STD-SKL-001)", activeObj, returnPath))
 	b.WriteString(`<main><h1>` + escStudio(title) + `</h1>`)
 	b.WriteString(`<p data-executable="false" data-tool-invoke-inherited="false" data-deployment-deferred="STD-4">Reusable capability contract only: Tool invocation permissions are NOT inherited; publishing/deployment remains deferred to STD-4 (CAP-STD-010).</p>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 
 	if skill != nil {
@@ -540,14 +573,14 @@ func renderStudioSkillDetailHTML(
 
 		dis := studioDisabledAttr(offline)
 		b.WriteString(`<h2>Validate Contract (Class 1)</h2><form method="POST" action="/studio/skills/validate">`)
-		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 		b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
 		b.WriteString(`<button type="submit">Validate Deterministic</button></form>`)
 
 		if skill.FunctionalState.IsMutable() && !skill.Version.IsImmutable {
 			b.WriteString(`<h2>Update Draft Skill (Class 2)</h2><form method="POST" action="/studio/skills/update">`)
-			b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 			b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
 			b.WriteString(`<label>Purpose <input name="purpose" value="` + escStudio(skill.Purpose) + `"></label>`)
@@ -557,7 +590,7 @@ func renderStudioSkillDetailHTML(
 		}
 
 		b.WriteString(`<h2>Create Version (STD-SKL-001)</h2><form method="POST" action="/studio/skills/version">`)
-		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
 		b.WriteString(`<label>New SemVer <input name="new_semver" placeholder="2.0.0" required></label>`)
@@ -565,7 +598,7 @@ func renderStudioSkillDetailHTML(
 		b.WriteString(`<button type="submit"` + dis + `>Create Version</button></form>`)
 
 		b.WriteString(`<h2>Transition Lifecycle State</h2><form method="POST" action="/studio/skills/lifecycle">`)
-		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
 		b.WriteString(`<label>Target State <input name="target_state" placeholder="review-ready" required></label>`)
@@ -574,7 +607,7 @@ func renderStudioSkillDetailHTML(
 		b.WriteString(`<button type="submit"` + dis + `>Transition State</button></form>`)
 
 		b.WriteString(`<h2>Project Read-Only Consumer Reference (Command / Investigate)</h2><form method="POST" action="/studio/skills/consumer-ref">`)
-		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 		b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
 		b.WriteString(`<label>Consumer Product <input name="consumer_product" value="investigate" required></label>`)
