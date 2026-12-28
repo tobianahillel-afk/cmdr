@@ -940,3 +940,283 @@ func TestF01_SavedQueryHuntTimelineAndObjectAuthzBranchCoverage(t *testing.T) {
 		t.Fatal("expected search-job job-rev-1 denied via RefResolver revocation")
 	}
 }
+
+// TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations covers all L2 Round 1
+// P1-2, P1-3, P1-4, P2-1, and P2-3 adversarial regressions end-to-end on real Investigate HTTP & wiring.
+func TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations(t *testing.T) {
+	ctx := context.Background()
+	h := newF01F02TestHarness(t)
+
+	// Helper to send authenticated requests as Bob (peer in tenant-a/prod).
+	doBobJSON := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			var buf bytes.Buffer
+			_ = json.NewEncoder(&buf).Encode(body)
+			rdr = &buf
+		}
+		req := httptest.NewRequest(method, "http://investigate.cmdr.local"+path, rdr)
+		req.Header.Set("Authorization", "Bearer tok-bob")
+		req.Header.Set("Accept", "application/json")
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://investigate.cmdr.local")
+		}
+		rec := httptest.NewRecorder()
+		h.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. P1-2: Saved Query AssetID vs QueryRef revocation + Private ACL isolation + SearchJob executions & Limitations!
+	qAlice := savedquery.CallerContext{
+		PrincipalID: "alice", ActiveTenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		ActiveEnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"}, Permissions: h.alice.Permissions,
+	}
+	qPriv, code := h.ws.QueryAssets.CreateDraft(ctx, qAlice, savedquery.CreateAssetRequest{
+		AssetID: "sq-l2-priv", TenantRef: "tenant-a", EnvironmentRef: "prod", AssetKind: savedquery.AssetSavedSearch,
+		Name: "Alice Private Query", QueryText: `source.ip = "198.51.100.42"`, RequiredSourceIDs: []string{"edr"},
+		SharingScope: savedquery.SharePersonal, CorrelationID: "corr-l2-priv",
+	})
+	if code != savedquery.ErrorNone {
+		t.Fatalf("CreateDraft sq-l2-priv: %v", code)
+	}
+	qShared, code := h.ws.QueryAssets.Duplicate(ctx, qAlice, "tenant-a", qPriv.AssetID, "sq-l2-shared", "Shared From Private", "corr-l2-sh")
+	if code != savedquery.ErrorNone {
+		t.Fatalf("Duplicate sq-l2-shared: %v", code)
+	}
+	qShared, code = h.ws.QueryAssets.Share(ctx, qAlice, savedquery.ShareAssetRequest{
+		TenantRef: "tenant-a", AssetID: qShared.AssetID, ExpectedRevision: qShared.Revision,
+		SharingScope: savedquery.ShareTenant, CorrelationID: "corr-l2-share",
+	})
+	if code != savedquery.ErrorNone {
+		t.Fatalf("Share sq-l2-shared: %v", code)
+	}
+	// Peer Bob can read qShared, but MUST NOT see Alice's private LineageRef sq-l2-priv!
+	recBobSQ := doBobJSON(http.MethodGet, "/investigate/saved-queries/"+qShared.AssetID, nil)
+	if recBobSQ.Code != http.StatusOK {
+		t.Fatalf("Bob GET shared query status=%d body=%s", recBobSQ.Code, recBobSQ.Body.String())
+	}
+	if strings.Contains(recBobSQ.Body.String(), qPriv.AssetID) {
+		t.Fatalf("P1-2 regression: private LineageRef %s leaked to peer Bob: %s", qPriv.AssetID, recBobSQ.Body.String())
+	}
+
+	// Execute qShared via Event Search so it records a real execution run, then revoke edr for Bob -> Bob MUST NOT see execution!
+	qShared, _ = h.ws.QueryAssets.ValidateCompatibility(ctx, qAlice, "tenant-a", qShared.AssetID, "corr-l2-val")
+	execRes, eCode := h.ws.QueryAssets.ExecuteViaEventSearch(ctx, qAlice, savedquery.ExecuteAssetRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", AssetID: qShared.AssetID,
+		TimeStart: h.now.Add(-time.Hour).Format(time.RFC3339), TimeEnd: h.now.Format(time.RFC3339),
+		AuthorizedSources: []string{"edr"}, Rationale: "exec l2", CorrelationID: "corr-l2-exec",
+	})
+	if eCode != savedquery.ErrorNone {
+		t.Fatalf("ExecuteViaEventSearch: %v", eCode)
+	}
+	h.opAuth.RevokeSource("bob", "tenant-a", "prod", "edr")
+	recBobExec := doBobJSON(http.MethodGet, "/investigate/saved-queries/"+qShared.AssetID, nil)
+	if recBobExec.Code != http.StatusOK {
+		t.Fatalf("Bob GET shared query after source revoke status=%d", recBobExec.Code)
+	}
+	if strings.Contains(recBobExec.Body.String(), execRes.Job.ID) {
+		t.Fatalf("P1-2 regression: execution run for unauthorized telemetry source leaked job %s to Bob: %s", execRes.Job.ID, recBobExec.Body.String())
+	}
+
+	// Revoke qShared by QueryRef -> GET /investigate/saved-queries/{AssetID} MUST return 404!
+	h.ws.SourceAuthority.RevokeObject("tenant-a", "prod", "query", qShared.QueryRef)
+	if recRevByQRef := h.doJSON(t, http.MethodGet, "/investigate/saved-queries/"+qShared.AssetID, nil); recRevByQRef.Code != http.StatusNotFound {
+		t.Fatalf("P1-2 regression: revoking by QueryRef %s did not block GET by AssetID %s (status=%d)", qShared.QueryRef, qShared.AssetID, recRevByQRef.Code)
+	}
+
+	// Create qByAsset, link to Hunt by real QueryRef, revoke by AssetID -> WorkspaceReferenceResolver MUST deny!
+	qByAsset, _ := h.ws.QueryAssets.CreateDraft(ctx, qAlice, savedquery.CreateAssetRequest{
+		AssetID: "sq-l2-byasset", TenantRef: "tenant-a", EnvironmentRef: "prod", AssetKind: savedquery.AssetSavedSearch,
+		Name: "Revoke By AssetID", QueryText: `source.ip = "198.51.100.42"`, RequiredSourceIDs: []string{"edr"},
+		SharingScope: savedquery.SharePersonal, CorrelationID: "corr-l2-ba",
+	})
+	hCaller := hunt.CallerContext{
+		PrincipalID: "alice", ActiveTenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		ActiveEnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"}, Permissions: h.alice.Permissions,
+	}
+	hL2, hCode := h.ws.Hunts.CreateDraft(ctx, hCaller, hunt.CreateHuntRequest{
+		HuntID: "hunt-l2-1", TenantRef: "tenant-a", EnvironmentRef: "prod",
+		Question: "L2 Hunt", Scope: "prod", Objectives: []string{"o1"},
+		TimeStart: h.now.Add(-time.Hour).Format(time.RFC3339), TimeEnd: h.now.Format(time.RFC3339),
+		OwnerRef: "alice", CorrelationID: "corr-hl2",
+	})
+	if hCode != hunt.ErrorNone {
+		t.Fatalf("CreateDraft hunt-l2-1: %v", hCode)
+	}
+	hL2, hCode = h.ws.Hunts.LinkReference(ctx, hCaller, "tenant-a", "prod", hL2.HuntID, hL2.Revision, hunt.Reference{
+		Kind: hunt.ReferenceQuery, ID: qByAsset.QueryRef, Version: qByAsset.QueryVersion, ProvenanceRef: qByAsset.AssetID,
+	}, "corr-hl2-link")
+	if hCode != hunt.ErrorNone {
+		t.Fatalf("LinkReference qByAsset: %v", hCode)
+	}
+	// Attach Limitations referencing revoked search-job execRes.Job.ID and revoke qByAsset by AssetID + execRes.Job.ID!
+	stH, _ := h.ws.HuntStore.Get(ctx, "tenant-a", hL2.HuntID)
+	stRev := stH.Revision
+	stH.Limitations = append(stH.Limitations, "search-job:"+execRes.Job.ID+":partial")
+	stH.Revision++
+	if err := h.ws.HuntStore.CompareAndSwap(ctx, stRev, stH); err != nil {
+		t.Fatalf("HuntStore CAS: %v", err)
+	}
+	h.ws.SourceAuthority.RevokeObject("tenant-a", "prod", "saved-query", qByAsset.AssetID)
+	h.ws.SourceAuthority.RevokeObject("tenant-a", "prod", "search-job", execRes.Job.ID)
+
+	// WorkspaceReferenceResolver MUST deny ReferenceQuery by QueryRef when revoked by AssetID!
+	resQ, _ := h.ws.RefResolver.ResolveReference(ctx, hunt.ReferenceResolutionRequest{
+		Kind: hunt.ReferenceQuery, ID: qByAsset.QueryRef, Version: qByAsset.QueryVersion,
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Caller: &hCaller,
+	})
+	if resQ.Allowed {
+		t.Fatalf("P1-2 regression: WorkspaceReferenceResolver allowed QueryRef %s after AssetID %s revocation", qByAsset.QueryRef, qByAsset.AssetID)
+	}
+	// GET /investigate/hunts/{id} MUST scrub BOTH qByAsset (AssetID & QueryRef) AND Limitations search-job:<revoked>!
+	recHL2 := h.doJSON(t, http.MethodGet, "/investigate/hunts/"+hL2.HuntID, nil)
+	if recHL2.Code != http.StatusOK {
+		t.Fatalf("GET hunt-l2-1 status=%d body=%s", recHL2.Code, recHL2.Body.String())
+	}
+	for _, forb := range []string{qByAsset.AssetID, qByAsset.QueryRef, execRes.Job.ID} {
+		if strings.Contains(recHL2.Body.String(), forb) {
+			t.Fatalf("P1-2 regression: Hunt GET leaked %q: %s", forb, recHL2.Body.String())
+		}
+	}
+
+	// 2. P1-3: Revoked Hunt & Saved Query POST routes MUST return 404 fail-closed (no mutation/leak)!
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/investigate/saved-queries/version", map[string]any{"asset_id": qByAsset.AssetID, "expected_rev": 1, "new_query_version": "v2", "query_text": `source.ip = "198.51.100.42"`, "required_source_ids": []string{"edr"}}},
+		{"/investigate/saved-queries/validate", map[string]any{"asset_id": qByAsset.AssetID}},
+		{"/investigate/saved-queries/share", map[string]any{"asset_id": qByAsset.AssetID, "expected_rev": 1, "sharing_scope": "tenant"}},
+		{"/investigate/saved-queries/duplicate", map[string]any{"source_asset_id": qByAsset.AssetID, "new_name": "dup"}},
+		{"/investigate/saved-queries/deprecate", map[string]any{"asset_id": qByAsset.AssetID, "expected_rev": 1, "reason": "old"}},
+		{"/investigate/saved-queries/supersede", map[string]any{"older_id": qByAsset.AssetID, "newer_id": qPriv.AssetID, "reason": "sup"}},
+		{"/investigate/saved-queries/archive", map[string]any{"asset_id": qByAsset.AssetID, "expected_rev": 1, "reason": "arch"}},
+		{"/investigate/saved-queries/execute", map[string]any{"asset_id": qByAsset.AssetID, "time_start": h.now.Add(-time.Hour).Format(time.RFC3339), "time_end": h.now.Format(time.RFC3339)}},
+	} {
+		if rec := h.doJSON(t, http.MethodPost, tc.path, tc.body); rec.Code != http.StatusNotFound {
+			t.Fatalf("P1-3 regression: POST %s on revoked Saved Query expected 404, got %d body=%s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	// Non-revoked Hunt POST contributors sanitizes revoked refs from returned hunt!
+	recContrib := h.doJSON(t, http.MethodPost, "/investigate/hunts/contributors", map[string]any{
+		"hunt_id": hL2.HuntID, "expected_rev": stH.Revision, "add": []string{"bob"},
+	})
+	if recContrib.Code != http.StatusOK {
+		t.Fatalf("POST contributors status=%d body=%s", recContrib.Code, recContrib.Body.String())
+	}
+	for _, forb := range []string{qByAsset.AssetID, qByAsset.QueryRef, execRes.Job.ID} {
+		if strings.Contains(recContrib.Body.String(), forb) {
+			t.Fatalf("P1-3 regression: POST contributors leaked %q: %s", forb, recContrib.Body.String())
+		}
+	}
+	// Revoke hL2 -> ALL 4 Hunt POST routes return 404!
+	h.ws.SourceAuthority.RevokeObject("tenant-a", "prod", "hunt", hL2.HuntID)
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/investigate/hunts/contributors", map[string]any{"hunt_id": hL2.HuntID, "expected_rev": 1, "add": []string{"carol"}}},
+		{"/investigate/hunts/link-reference", map[string]any{"hunt_id": hL2.HuntID, "expected_rev": 1, "reference": map[string]any{"kind": "case", "id": "c1"}}},
+		{"/investigate/hunts/launch-search", map[string]any{"hunt_id": hL2.HuntID, "expected_rev": 1, "query_text": `source.ip = "198.51.100.42"`, "sources": []string{"edr"}}},
+		{"/investigate/hunts/promote-case", map[string]any{"hunt_id": hL2.HuntID, "summary": "promote"}},
+	} {
+		if rec := h.doJSON(t, http.MethodPost, tc.path, tc.body); rec.Code != http.StatusNotFound {
+			t.Fatalf("P1-3 regression: POST %s on revoked Hunt expected 404, got %d body=%s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. P1-4 & P2-1 & P2-3: Transitive ObjectLinks, resolver-denied non-artifact Evidence across Case GET,
+	// StoreSourceAuthority artifact-source & FreshnessUnauthorized, and routeEntityFlagConflict sanitization!
+	cL2, err := h.ws.Cases.CreateCase(ctx, h.alice, casequeue.CreateCaseRequest{
+		HumanID: "CASE-L2-P14", Title: "L2 P1-4 Case", Objective: "Verify transitive links", Scope: "prod", OwnerRef: "alice",
+	})
+	if err != nil {
+		t.Fatalf("CreateCase cL2: %v", err)
+	}
+	artRoot, _ := h.ws.Artifacts.RegisterArtifact(ctx, h.alice, casequeue.RegisterArtifactRequest{
+		CaseID: cL2.CaseID, ArtifactType: "log", Origin: "host-l2", AcquisitionMethod: "manual",
+		SourceRef: "art-src-l2", DigestRef: "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+	})
+	artDer, _ := h.ws.Artifacts.CreateDerivative(ctx, h.alice, artRoot.ArtifactID, "parsed", "host-l2-der", "sha256:7777777777777777777777777777777777777777777777777777777777777777", "parse")
+	evDer, _ := h.ws.Evidence.CreateEvidence(ctx, h.alice, casequeue.CreateEvidenceRequest{
+		CaseID: cL2.CaseID, SourceKind: "artifact", SourceID: artDer.ArtifactID,
+		Origin: "artifact:" + artDer.ArtifactID, AcquisitionMethod: "manual", QualificationNote: "der ev",
+	})
+	// Link real telemetry event edr@ev-f02-1 via Search handoff -> create telemetry-event Evidence ->
+	// then mark edr FreshnessUnauthorized (WITHOUT SourceAuthority revocation!) to prove P2-1
+	// resolver-denied non-artifact Evidence is scrubbed from Hypotheses, Findings, ObjectLinks, Evidence & Timeline!
+	linkPol := search.NewCanonicalTelemetryReadPolicy()
+	linkPol.GrantScope("alice", "tenant-a", "prod", true, true, false, true, true)
+	linkPol.GrantSource("alice", "tenant-a", "prod", "edr")
+	linkDraft, lErr := search.PrepareCaseResultLink(ctx, h.ws.JobStore, h.ws.Policy, search.CaseResultLinkRequest{
+		Policy: linkPol, ExecutionStore: h.ws.ExecutionStore,
+		TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"}, EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		AuthorizedSources: []string{"edr"}, Permissions: h.alice.Permissions,
+		ActorRef: "alice", JobID: execRes.Job.ID, CaseRef: cL2.CaseID,
+		SelectedEventRefs: []string{"ev-f02-1"}, Rationale: "link edr event for l2 p2-1", CorrelationID: "corr-l2-link",
+		HandoffStore: h.ws.SearchHandoffStore,
+	})
+	if lErr != nil {
+		t.Fatalf("PrepareCaseResultLink: %v", lErr)
+	}
+	if _, aErr := h.ws.Cases.AcceptEventSearchLink(ctx, h.alice, cL2.Revision, &linkDraft); aErr != nil {
+		t.Fatalf("AcceptEventSearchLink: %v", aErr)
+	}
+	evTelL2, err := h.ws.Evidence.CreateEvidence(ctx, h.alice, casequeue.CreateEvidenceRequest{
+		CaseID: cL2.CaseID, SourceKind: "telemetry-event", SourceID: "ev-f02-1",
+		Origin: "event:edr@ev-f02-1", AcquisitionMethod: "api", QualificationNote: "tel ev",
+	})
+	if err != nil {
+		t.Fatalf("CreateEvidence evTelL2: %v", err)
+	}
+	hypL2, _ := h.ws.Hypotheses.ProposeHypothesis(ctx, h.alice, casequeue.ProposeHypothesisRequest{
+		CaseID: cL2.CaseID, Statement: "L2 Hyp", ConfirmationCriteria: "c", RefutationCriteria: "r",
+	})
+	_, _ = h.ws.Hypotheses.LinkEvidence(ctx, h.alice, hypL2.HypothesisID, evTelL2.EvidenceID, "support", "tel support")
+	entL2, _ := h.ws.ObjectLinks.RegisterEntity(ctx, h.alice, cL2.CaseID, "ip", "198.51.100.99", casequeue.EntityResolved)
+	_, _ = h.ws.ObjectLinks.LinkObjects(ctx, h.alice, casequeue.LinkObjectsRequest{
+		CaseID: cL2.CaseID, FromKind: "entity", FromID: entL2.EntityID, ToKind: "evidence", ToID: evDer.EvidenceID,
+		RelationType: "evidenced-by", SourceRef: "analyst-triage", ObservedAt: h.now,
+	})
+	_, _ = h.ws.ObjectLinks.LinkObjects(ctx, h.alice, casequeue.LinkObjectsRequest{
+		CaseID: cL2.CaseID, FromKind: "entity", FromID: entL2.EntityID, ToKind: "artifact", ToID: artDer.ArtifactID,
+		RelationType: "backed-by", SourceRef: "analyst-triage", ObservedAt: h.now,
+	})
+	// Revoke ONLY artifact-source art-src-l2 AND mark edr FreshnessUnauthorized (no explicit SourceAuthority revocation on evTelL2)!
+	h.ws.SourceAuthority.RevokeObject("tenant-a", "prod", "artifact-source", "art-src-l2")
+	if fErr := h.ws.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr",
+		Available: false, Status: search.FreshnessUnauthorized, FailureCode: "source-unauthorized", CheckedAt: h.now, ExpiresAt: h.now.Add(time.Hour),
+	}); fErr != nil {
+		t.Fatalf("SetSourceFreshness unauthorized: %v", fErr)
+	}
+	recCaseL2 := h.doJSON(t, http.MethodGet, "/investigate/cases/"+cL2.CaseID, nil)
+	if recCaseL2.Code != http.StatusOK {
+		t.Fatalf("GET case cL2 status=%d body=%s", recCaseL2.Code, recCaseL2.Body.String())
+	}
+	for _, forb := range []string{artRoot.ArtifactID, artDer.ArtifactID, evDer.EvidenceID, evTelL2.EvidenceID} {
+		if strings.Contains(recCaseL2.Body.String(), forb) {
+			t.Fatalf("P1-4/P2-1 regression: GET case leaked transitively revoked/denied %q: %s", forb, recCaseL2.Body.String())
+		}
+	}
+	// P2-1: StoreSourceAuthority denies artDer on artifact-source revocation AND denies evTelL2 on FreshnessUnauthorized!
+	tlPrin := timeline.PrincipalIdentity{ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod", Permissions: h.alice.Permissions}
+	if ident, iErr := h.ws.SourceAuthority.ResolveSourceIdentity(ctx, "tenant-a", "prod", cL2.CaseID, "artifact:"+artDer.ArtifactID); iErr == nil {
+		if dec, _ := h.ws.SourceAuthority.AuthorizeSourceRead(ctx, tlPrin, ident, casequeue.PermArtifactRead); dec != "deny" {
+			t.Fatalf("P2-1 regression: expected StoreSourceAuthority deny on revoked artifact-source, got %q", dec)
+		}
+	}
+	if ident, iErr := h.ws.SourceAuthority.ResolveSourceIdentity(ctx, "tenant-a", "prod", cL2.CaseID, "evidence:"+evTelL2.EvidenceID); iErr == nil {
+		if dec, _ := h.ws.SourceAuthority.AuthorizeSourceRead(ctx, tlPrin, ident, casequeue.PermEvidenceRead); dec != "deny" {
+			t.Fatalf("P2-1 regression: expected StoreSourceAuthority deny on FreshnessUnauthorized telemetry evidence, got %q", dec)
+		}
+	}
+	// P2-3: POST /investigate/cases/entities/flag-conflict succeeds cleanly with sanitized entity!
+	recFC := h.doJSON(t, http.MethodPost, "/investigate/cases/entities/flag-conflict", map[string]any{
+		"entity_id": entL2.EntityID, "note": "ambiguous nat ip",
+	})
+	if recFC.Code != http.StatusOK {
+		t.Fatalf("POST flag-conflict status=%d body=%s", recFC.Code, recFC.Body.String())
+	}
+}

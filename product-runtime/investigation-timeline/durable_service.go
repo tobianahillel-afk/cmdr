@@ -643,12 +643,13 @@ func (s *TimelineMutationService) disputeEntry(ctx context.Context, principal Pr
 	if err != nil {
 		return StoredTimelineEntry{}, err
 	}
-	defer unlock()
 	orig, ok := s.store.entries[k]
 	if !ok || orig.EnvironmentRef != principal.EnvironmentRef {
+		unlock()
 		return StoredTimelineEntry{}, ErrTimelineNotFound
 	}
 	if orig.Revision != snap.Revision || (expectedRev > 0 && orig.Revision != expectedRev) {
+		unlock()
 		return StoredTimelineEntry{}, ErrTimelineConflict
 	}
 	now := s.now()
@@ -667,18 +668,38 @@ func (s *TimelineMutationService) disputeEntry(ctx context.Context, principal Pr
 	s.store.entries[k] = cloneStoredEntry(updated)
 	if err := s.store.persistLocked(); err != nil {
 		s.store.entries[k] = orig
+		unlock()
 		return StoredTimelineEntry{}, err
 	}
 	res := cloneStoredEntry(updated)
-	// F01: Scrub SupersededByID from the returned projection if the successor's backing source is unauthorized/revoked.
+	// P1-5: Copy successor & predecessor source metadata under lock, then release the Timeline
+	// store/file lock BEFORE calling external authorizeLinkedSource (avoiding nested file locks).
+	var succMeta, predMeta *StoredTimelineEntry
 	if res.SupersededByID != "" {
-		if succ, ok := s.store.entries[timelineStoreKey{principal.TenantRef, res.SupersededByID}]; ok {
-			if succ.EnvironmentRef != principal.EnvironmentRef ||
-				s.authorizeLinkedSource(ctx, principal, succ.CaseID, succ.Entry.SourceRef) != nil {
-				res.SupersededByID = ""
-			}
-		} else {
+		if succ, exists := s.store.entries[timelineStoreKey{principal.TenantRef, res.SupersededByID}]; exists {
+			cp := cloneStoredEntry(succ)
+			succMeta = &cp
+		}
+	}
+	if res.Entry.Supersedes != "" {
+		if pred, exists := s.store.entries[timelineStoreKey{principal.TenantRef, res.Entry.Supersedes}]; exists {
+			cp := cloneStoredEntry(pred)
+			predMeta = &cp
+		}
+	}
+	unlock()
+
+	// F01 / P1-5: Scrub BOTH SupersededByID and Entry.Supersedes outside lock if backing sources are unauthorized/revoked.
+	if res.SupersededByID != "" {
+		if succMeta == nil || succMeta.EnvironmentRef != principal.EnvironmentRef ||
+			s.authorizeLinkedSource(ctx, principal, succMeta.CaseID, succMeta.Entry.SourceRef) != nil {
 			res.SupersededByID = ""
+		}
+	}
+	if res.Entry.Supersedes != "" {
+		if predMeta == nil || predMeta.EnvironmentRef != principal.EnvironmentRef ||
+			s.authorizeLinkedSource(ctx, principal, predMeta.CaseID, predMeta.Entry.SourceRef) != nil {
+			res.Entry.Supersedes = ""
 		}
 	}
 	return res, nil

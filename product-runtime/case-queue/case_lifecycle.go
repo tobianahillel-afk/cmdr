@@ -882,8 +882,8 @@ func (r *CanonicalCaseQueueResolver) ResolveSavedView(ctx context.Context, tenan
 	if !ok || latest.EnvironmentRef != r.Caller.EnvironmentRef {
 		return ResolvedSavedView{Exists: false, Allowed: false}, nil
 	}
-	// Live revocation and ACL always govern both latest and immutable historical versions (R-12).
-	if latest.Revoked {
+	// Live revocation and ACL always govern both latest and immutable historical versions (R-12 / P2-3).
+	if latest.Revoked || !isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "saved-view", viewID) {
 		return ResolvedSavedView{Exists: true, Allowed: false}, nil
 	}
 	v := latest
@@ -985,6 +985,9 @@ func (r *CanonicalCaseQueueResolver) ResolveIncident(ctx context.Context, tenant
 	}
 	if tenantRef != r.Caller.TenantRef || !hasPermission(r.Caller.Permissions, PermIncidentRead) || isNilInterface(r.Incidents) {
 		return ResolvedIncident{Exists: false, Allowed: false}, nil
+	}
+	if !isObjectAuthorized(ctx, r.ObjAuth, r.Caller, "incident", incidentID) {
+		return ResolvedIncident{Exists: true, Allowed: false}, nil
 	}
 	return r.Incidents.ResolveIncidentReadOnly(ctx, tenantRef, r.Caller.EnvironmentRef, incidentID)
 }
@@ -1533,8 +1536,8 @@ func (s *ObjectLinkService) LinkObjects(ctx context.Context, caller CallerContex
 	}
 	defer unlock()
 	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", req.CaseID) ||
-		!isObjectAuthorized(ctx, s.objAuth, caller, req.FromKind, req.FromID) ||
-		!isObjectAuthorized(ctx, s.objAuth, caller, req.ToKind, req.ToID) ||
+		!s.store.isCaseObjectEndpointAuthorizedLocked(ctx, s.objAuth, caller, req.CaseID, req.FromKind, req.FromID) ||
+		!s.store.isCaseObjectEndpointAuthorizedLocked(ctx, s.objAuth, caller, req.CaseID, req.ToKind, req.ToID) ||
 		(req.SourceRef != "" && !isObjectAuthorized(ctx, s.objAuth, caller, "object-link-source", req.SourceRef)) {
 		return ObjectLinkRecord{}, ErrNotFound
 	}

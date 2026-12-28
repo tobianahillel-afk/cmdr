@@ -445,7 +445,15 @@ func (a *StoreSourceAuthority) isArtifactLineageTimelineAllowed(ctx context.Cont
 				if a.sourceAuth != nil && !a.sourceAuth.AuthorizeSource(ctx, principal.ActorRef, principal.TenantRef, principal.EnvironmentRef, src) {
 					return false
 				}
+				if a.events != nil {
+					if fr, ok, fErr := a.events.GetSourceFreshness(ctx, principal.TenantRef, principal.EnvironmentRef, src); fErr == nil && ok && fr.Status == search.FreshnessUnauthorized {
+						return false
+					}
+				}
 			}
+		}
+		if cur.SourceRef != "" && a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "artifact-source", cur.SourceRef) {
+			return false
 		}
 		if cur.PromotedAttachment != "" && a.isRevoked(principal.TenantRef, principal.EnvironmentRef, "attachment", cur.PromotedAttachment) {
 			return false
@@ -490,6 +498,11 @@ func (a *StoreSourceAuthority) isEvidenceBackingTimelineAllowed(ctx context.Cont
 				}
 				if a.sourceAuth != nil && !a.sourceAuth.AuthorizeSource(ctx, principal.ActorRef, principal.TenantRef, principal.EnvironmentRef, src) {
 					return false
+				}
+				if a.events != nil {
+					if fr, ok, fErr := a.events.GetSourceFreshness(ctx, principal.TenantRef, principal.EnvironmentRef, src); fErr == nil && ok && fr.Status == search.FreshnessUnauthorized {
+						return false
+					}
 				}
 			}
 		}
@@ -735,6 +748,21 @@ func (r *WorkspaceReferenceResolver) RevokeReference(tenantRef, envRef string, k
 	r.mu.Unlock()
 }
 
+func (r *WorkspaceReferenceResolver) isSavedQueryRevoked(tenantRef, envRef, idOrQueryRef string) bool {
+	if r == nil || idOrQueryRef == "" {
+		return false
+	}
+	if r.IsReferenceRevoked(tenantRef, envRef, string(hunt.ReferenceQuery), idOrQueryRef) ||
+		r.IsReferenceRevoked(tenantRef, envRef, "saved-query", idOrQueryRef) {
+		return true
+	}
+	if r.srcAuth != nil && (r.srcAuth.IsObjectRevoked(tenantRef, envRef, "saved-query", idOrQueryRef) ||
+		r.srcAuth.IsObjectRevoked(tenantRef, envRef, "query", idOrQueryRef)) {
+		return true
+	}
+	return false
+}
+
 func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req hunt.ReferenceResolutionRequest) (hunt.ResolvedReference, error) {
 	if r == nil || ctx == nil || ctx.Err() != nil {
 		return hunt.ResolvedReference{Exists: false, Allowed: false}, nil
@@ -799,11 +827,26 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 				Permissions:            caller.Permissions,
 			}
 			if job.Provenance.SavedAssetID != "" {
-				if _, aCode := r.queryAssets.Get(ctx, sqaCaller, req.TenantRef, job.Provenance.SavedAssetID); aCode != savedquery.ErrorNone {
+				if r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.SavedAssetID) {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+				rec, aCode := r.queryAssets.Get(ctx, sqaCaller, req.TenantRef, job.Provenance.SavedAssetID)
+				if aCode != savedquery.ErrorNone || rec == nil ||
+					r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, rec.AssetID) ||
+					r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, rec.QueryRef) {
 					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 				}
 			} else if job.Provenance.QueryRef != "" {
-				if _, _, qCode := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.QueryRef, job.Provenance.QueryVersion); qCode != savedquery.ErrorNone && qCode != savedquery.ErrorAssetNotFound {
+				if r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.QueryRef) {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+				latest, _, qCode := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, job.Provenance.EnvironmentRef, job.Provenance.QueryRef, job.Provenance.QueryVersion)
+				if qCode != savedquery.ErrorNone && qCode != savedquery.ErrorAssetNotFound {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
+				if qCode == savedquery.ErrorNone && latest != nil &&
+					(r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, latest.AssetID) ||
+						r.isSavedQueryRevoked(req.TenantRef, job.Provenance.EnvironmentRef, latest.QueryRef)) {
 					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
 				}
 			}
@@ -865,6 +908,11 @@ func (r *WorkspaceReferenceResolver) ResolveReference(ctx context.Context, req h
 			latest, verRec, code := r.queryAssets.ResolveAuthorizedByQueryRef(ctx, sqaCaller, req.TenantRef, req.EnvironmentRef, req.ID, req.Version)
 			switch code {
 			case savedquery.ErrorNone:
+				// P1-2: Enforce live revocation on BOTH canonical AssetID and QueryRef!
+				if r.isSavedQueryRevoked(req.TenantRef, req.EnvironmentRef, latest.AssetID) ||
+					r.isSavedQueryRevoked(req.TenantRef, req.EnvironmentRef, latest.QueryRef) {
+					return hunt.ResolvedReference{Exists: true, Allowed: false}, nil
+				}
 				state := hunt.ReferenceAvailable
 				switch latest.LifecycleState {
 				case savedquery.LifecycleIncompatible, savedquery.LifecycleArchived:

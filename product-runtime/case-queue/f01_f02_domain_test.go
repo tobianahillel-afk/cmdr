@@ -2,6 +2,7 @@ package casequeue
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -208,7 +209,7 @@ func TestF01_F02_CaseQueueDirectObjectAuthzAndSanitizers(t *testing.T) {
 // Finding & Entity sanitizers, auditEntryReferencesRevoked, and PrepareEvidenceExportPackage non-artifact revocation.
 func TestF01_F02_CaseQueueBranchAndLineageCoverage(t *testing.T) {
 	ctx := context.Background()
-	store, caseSvc, hypSvc, objSvc, artSvc, evSvc, findSvc, _, srcRes, c, art1, ev1, ev2 := inc2SeedCaseAndEvidence(t, t.TempDir())
+	store, caseSvc, hypSvc, objSvc, artSvc, evSvc, findSvc, _, srcRes, c, _, ev1, ev2 := inc2SeedCaseAndEvidence(t, t.TempDir())
 	auth := newStubMapObjectAuthorizer()
 	caseSvc.WithObjectAuthorizer(auth)
 	hypSvc.WithObjectAuthorizer(auth).WithSourceResolver(srcRes)
@@ -379,12 +380,36 @@ func TestF01_F02_CaseQueueBranchAndLineageCoverage(t *testing.T) {
 		t.Fatalf("expected EvidenceLinks scrubbed without PermEvidenceRead, got %+v", san.EvidenceLinks)
 	}
 
+	// P1-1: Real domain lifecycle triggers finding.needs-re-review with Rationale embedding evidenceID & reason!
+	// Author Finding on ev2 + evMid -> supersede evMid -> retire backing artifact of ev2 -> revoke revoked IDs ->
+	// verify SanitizeFindingForCaller scrubs real audit entries referencing revoked Evidence/Artifact IDs.
+	artReal, _ := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{
+		CaseID: c.CaseID, ArtifactType: "log", Origin: "host-real", AcquisitionMethod: "manual",
+		SourceRef: "src-real", DigestRef: "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+	})
+	evReal, _ := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c.CaseID, SourceKind: "artifact", SourceID: artReal.ArtifactID,
+		Origin: "artifact:" + artReal.ArtifactID, AcquisitionMethod: "manual", QualificationNote: "evReal",
+	})
+	_, _ = evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: evReal.EvidenceID, TargetQualification: QualQualified,
+		Integrity: DimensionAssessment{Rating: "high", Rationale: "ok"}, Relevance: DimensionAssessment{Rating: "high", Rationale: "ok"},
+		Reliability: DimensionAssessment{Rating: "high", Rationale: "ok"}, Confidence: DimensionAssessment{Rating: "high", Rationale: "ok"},
+	})
 	fnd1, err := findSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
 		CaseID: c.CaseID, Title: "F1", Summary: "S1",
-		SupportingEvidenceIDs: []string{ev2.EvidenceID}, ContradictingIDs: []string{evMid.EvidenceID}, HypothesisIDs: []string{h1.HypothesisID},
+		SupportingEvidenceIDs: []string{ev2.EvidenceID, evReal.EvidenceID}, ContradictingIDs: []string{evMid.EvidenceID}, HypothesisIDs: []string{h1.HypothesisID},
 	})
 	if err != nil {
 		t.Fatalf("AuthorFinding fnd1: %v", err)
+	}
+	// Real domain invalidations: withdraw evReal (adds finding.needs-re-review with Rationale "... evidence <evReal> ...")
+	// and retire artReal (adds backing-artifact-retired:<artReal> on evidence/finding).
+	if _, _, wErr := evSvc.WithdrawEvidence(ctx, alice, evReal.EvidenceID, "withdrawn for audit test"); wErr != nil {
+		t.Fatalf("WithdrawEvidence evReal: %v", wErr)
+	}
+	if _, rErr := artSvc.RetireArtifact(ctx, alice, artReal.ArtifactID, "retire backing artifact"); rErr != nil {
+		t.Fatalf("RetireArtifact artReal: %v", rErr)
 	}
 	fnd2, err := findSvc.SupersedeFinding(ctx, alice, fnd1.FindingID, "F2", "S2", "sup fnd", []string{ev2.EvidenceID})
 	if err != nil {
@@ -392,18 +417,16 @@ func TestF01_F02_CaseQueueBranchAndLineageCoverage(t *testing.T) {
 	}
 	auth.Revoke("finding", fnd2.FindingID)
 	auth.Revoke("hypothesis", h1.HypothesisID)
+	auth.Revoke("artifact", artReal.ArtifactID)
 	fnd1Cur, _ := store.GetFinding("tenant-a", fnd1.FindingID)
-	fnd1Cur.AuditTrail = append(fnd1Cur.AuditTrail,
-		AuditEntry{Action: "finding.invalidate:backing-artifact-retired:" + art1.ArtifactID, TargetKind: "finding", TargetID: fnd1.FindingID},
-		AuditEntry{Action: "finding.invalidate:evidence-superseded:" + ev1.EvidenceID, TargetKind: "finding", TargetID: fnd1.FindingID},
-	)
 	sanF1 := store.SanitizeFindingForCaller(ctx, auth, alice, fnd1Cur)
 	if sanF1.SupersededByID != "" || len(sanF1.HypothesisIDs) != 0 {
 		t.Fatalf("expected revoked SupersededByID and HypothesisIDs scrubbed on fnd1, got %+v", sanF1)
 	}
-	if len(sanF1.AuditTrail) != len(fnd1Cur.AuditTrail)-1 {
-		// ev1 is revoked while art1 is still authorized -> exactly 1 audit entry filtered!
-		t.Fatalf("expected revoked ev1 audit entry filtered out, got %d vs %d", len(sanF1.AuditTrail), len(fnd1Cur.AuditTrail))
+	for _, ae := range sanF1.AuditTrail {
+		if strings.Contains(ae.Action, artReal.ArtifactID) || strings.Contains(ae.Rationale, evReal.EvidenceID) || strings.Contains(ae.Rationale, artReal.ArtifactID) {
+			t.Fatalf("P1-1 regression: Finding.AuditTrail leaked revoked artReal/evReal via real lifecycle entry: %+v", ae)
+		}
 	}
 
 	entA, _ := objSvc.RegisterEntity(ctx, alice, c.CaseID, "ip", "198.51.100.88", EntityResolved)
@@ -431,7 +454,7 @@ func TestF01_F02_CaseQueueBranchAndLineageCoverage(t *testing.T) {
 // and fail-closed mutation guards on revoked Case/Artifact/Evidence/Hypothesis/Finding objects.
 func TestF01_F02_ObjectAuthzSanitizersAndMutationRevocationCoverage(t *testing.T) {
 	ctx := context.Background()
-	store, caseSvc, hypSvc, objSvc, artSvc, evSvc, findSvc, _, _, c, _, _, _ := inc2SeedCaseAndEvidence(t, t.TempDir())
+	store, caseSvc, hypSvc, objSvc, artSvc, evSvc, findSvc, pol, _, c, _, _, _ := inc2SeedCaseAndEvidence(t, t.TempDir())
 	auth := newStubMapObjectAuthorizer()
 	caseSvc.WithObjectAuthorizer(auth)
 	artSvc.WithObjectAuthorizer(auth)
@@ -549,7 +572,127 @@ func TestF01_F02_ObjectAuthzSanitizersAndMutationRevocationCoverage(t *testing.T
 		t.Fatalf("expected SupersedesID/Evidence/Hypothesis stripped for minimal caller, got %+v", sanF2)
 	}
 
-	// Fail-closed mutation guards on revoked objects across Artifact, Evidence, Hypothesis, Finding, Entity, Case.
+	// P2-2: Anti-oracle ErrNotFound on eligible-state (FindingUnderReview / FindingConfirmed) revoked Findings
+	// and revoked Evidence BEFORE state/SoD/source checks!
+	fReview, err := findSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
+		CaseID: c.CaseID, Title: "Eligible Review Finding", Summary: "S-rev",
+		SupportingEvidenceIDs: []string{evC.EvidenceID},
+	})
+	if err != nil {
+		t.Fatalf("AuthorFinding fReview: %v", err)
+	}
+	fReview, err = findSvc.SubmitForReview(ctx, alice, fReview.FindingID, "ready for review")
+	if err != nil {
+		t.Fatalf("SubmitForReview fReview: %v", err)
+	}
+	fConf, err := findSvc.AuthorFinding(ctx, alice, AuthorFindingRequest{
+		CaseID: c.CaseID, Title: "Eligible Confirmed Finding", Summary: "S-conf",
+		SupportingEvidenceIDs: []string{evC.EvidenceID},
+	})
+	if err != nil {
+		t.Fatalf("AuthorFinding fConf: %v", err)
+	}
+	fConf, _ = findSvc.SubmitForReview(ctx, alice, fConf.FindingID, "submit")
+	fConf, err = findSvc.ConfirmFinding(ctx, bob, ConfirmFindingRequest{
+		FindingID: fConf.FindingID, ReviewMethod: "peer", Rationale: "confirm",
+	})
+	if err != nil {
+		t.Fatalf("ConfirmFinding fConf: %v", err)
+	}
+	auth.Revoke("finding", fReview.FindingID)
+	auth.Revoke("finding", fConf.FindingID)
+	// ConfirmFinding by author alice (would otherwise hit SoD ErrUnauthorized!) MUST collapse to ErrNotFound on revoked fReview!
+	if _, err := findSvc.ConfirmFinding(ctx, alice, ConfirmFindingRequest{FindingID: fReview.FindingID, ReviewMethod: "peer", Rationale: "revoked"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P2-2 regression: expected ErrNotFound on revoked ConfirmFinding, got %v", err)
+	}
+	if _, err := findSvc.PrepareActionRequestInput(ctx, alice, fConf.FindingID, "isolate", "revoked"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P2-2 regression: expected ErrNotFound on revoked PrepareActionRequestInput, got %v", err)
+	}
+	if _, err := evSvc.ReviewAndQualify(ctx, bob, QualifyEvidenceRequest{
+		EvidenceID: evA.EvidenceID, TargetQualification: QualQualified,
+		Integrity: DimensionAssessment{Rating: "high", Rationale: "ok"}, Relevance: DimensionAssessment{Rating: "high", Rationale: "ok"},
+		Reliability: DimensionAssessment{Rating: "high", Rationale: "ok"}, Confidence: DimensionAssessment{Rating: "high", Rationale: "ok"},
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P2-2 regression: expected ErrNotFound on revoked ReviewAndQualify, got %v", err)
+	}
+	if _, err := evSvc.SupersedeEvidence(ctx, alice, SupersedeEvidenceRequest{
+		OlderEvidenceID: evA.EvidenceID, ExpectedRevision: evA.Revision, SourceKind: "artifact", SourceID: artC.ArtifactID,
+		Origin: "artifact:" + artC.ArtifactID, AcquisitionMethod: "manual", QualificationNote: "n", Rationale: "r",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P2-2 regression: expected ErrNotFound on revoked SupersedeEvidence, got %v", err)
+	}
+	if _, err := evSvc.PrepareEvidenceExportPackage(ctx, alice, PrepareEvidenceExportRequest{
+		CaseID: c.CaseID, EvidenceIDs: []string{evA.EvidenceID}, Format: "manifest",
+		Classification: "internal", RecipientRef: "soc", Rationale: "revoked",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P2-2 regression: expected ErrNotFound on revoked PrepareEvidenceExportPackage, got %v", err)
+	}
+
+	// P1-4: ObjectLinks enforce transitive Artifact lineage & Evidence backing-source revocation in LinkObjects & PrepareEntityPivot!
+	entP14, err := objSvc.RegisterEntity(ctx, alice, c.CaseID, "ip", "198.51.100.14", EntityResolved)
+	if err != nil {
+		t.Fatalf("RegisterEntity entP14: %v", err)
+	}
+	artP14Root, _ := artSvc.RegisterArtifact(ctx, alice, RegisterArtifactRequest{
+		CaseID: c.CaseID, ArtifactType: "log", Origin: "host-p14", AcquisitionMethod: "manual",
+		SourceRef: "src-p14", DigestRef: "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+	})
+	artP14Child, _ := artSvc.CreateDerivative(ctx, alice, artP14Root.ArtifactID, "parsed", "host-p14-child", "sha256:5555555555555555555555555555555555555555555555555555555555555555", "derive")
+	evP14, _ := evSvc.CreateEvidence(ctx, alice, CreateEvidenceRequest{
+		CaseID: c.CaseID, SourceKind: "artifact", SourceID: artP14Child.ArtifactID,
+		Origin: "artifact:" + artP14Child.ArtifactID, AcquisitionMethod: "manual", QualificationNote: "evP14",
+	})
+	tLink := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	if _, err := objSvc.LinkObjects(ctx, alice, LinkObjectsRequest{
+		CaseID: c.CaseID, FromKind: "entity", FromID: entP14.EntityID, ToKind: "evidence", ToID: evP14.EvidenceID,
+		RelationType: "evidenced-by", SourceRef: "analyst-triage", ObservedAt: tLink,
+	}); err != nil {
+		t.Fatalf("LinkObjects valid evP14: %v", err)
+	}
+	// Revoke ONLY root artifact artP14Root -> transitively revokes artP14Child AND evP14!
+	auth.Revoke("artifact", artP14Root.ArtifactID)
+	if _, err := objSvc.LinkObjects(ctx, alice, LinkObjectsRequest{
+		CaseID: c.CaseID, FromKind: "entity", FromID: entP14.EntityID, ToKind: "artifact", ToID: artP14Child.ArtifactID,
+		RelationType: "derived-from", SourceRef: "analyst-triage", ObservedAt: tLink,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P1-4 regression: LinkObjects accepted transitively revoked derivative artifact: %v", err)
+	}
+	if _, err := objSvc.LinkObjects(ctx, alice, LinkObjectsRequest{
+		CaseID: c.CaseID, FromKind: "entity", FromID: entP14.EntityID, ToKind: "evidence", ToID: evP14.EvidenceID,
+		RelationType: "evidenced-by-2", SourceRef: "analyst-triage", ObservedAt: tLink,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P1-4 regression: LinkObjects accepted transitively revoked evidence: %v", err)
+	}
+	piv, err := objSvc.PrepareEntityPivot(ctx, alice, PrepareEntityPivotRequest{EntityID: entP14.EntityID, Target: PivotTargetEventSearch})
+	if err != nil {
+		t.Fatalf("PrepareEntityPivot: %v", err)
+	}
+	if piv.TimeStart != "" || piv.TimeEnd != "" {
+		t.Fatalf("P1-4 regression: PrepareEntityPivot included transitively revoked evidence link timestamp: %+v", piv)
+	}
+
+	// P2-3: CanonicalCaseQueueResolver enforces ObjAuth on SavedView & Incident too!
+	svSvc, _ := NewSavedViewService(store, pol)
+	sv, err := svSvc.SaveView(ctx, alice, SaveViewRequest{
+		Name: "Revocable View", Version: "v1",
+		Fields: []SavedViewField{{Name: "title", AccessDecision: "allow"}},
+	})
+	if err != nil {
+		t.Fatalf("SaveView: %v", err)
+	}
+	auth.Revoke("saved-view", sv.ViewID)
+	auth.Revoke("incident", "inc-1")
+	resPreCaseRev := &CanonicalCaseQueueResolver{Store: store, ObjAuth: auth, Caller: alice, Incidents: &stubIncidentPort{
+		incidents: map[string]ResolvedIncident{"inc-1": {Exists: true, Allowed: true, TenantRef: "tenant-a", EnvironmentRef: "prod"}},
+	}}
+	if rsv, _ := resPreCaseRev.ResolveSavedView(ctx, "tenant-a", sv.ViewID, "v1"); rsv.Allowed {
+		t.Fatalf("P2-3 regression: expected ResolveSavedView denied for revoked view, got %+v", rsv)
+	}
+	if rinc, _ := resPreCaseRev.ResolveIncident(ctx, "tenant-a", "inc-1"); rinc.Allowed {
+		t.Fatalf("P2-3 regression: expected ResolveIncident denied for revoked incident, got %+v", rinc)
+	}
+
+	// Remaining fail-closed mutation guards on revoked objects.
 	if _, err := artSvc.MarkCandidateEvidence(ctx, alice, artB.ArtifactID, "revoked"); err == nil {
 		t.Fatal("expected MarkCandidateEvidence denied on revoked artifact")
 	}
@@ -578,20 +721,44 @@ func TestF01_F02_ObjectAuthzSanitizersAndMutationRevocationCoverage(t *testing.T
 	if _, err := findSvc.SubmitForReview(ctx, alice, f1.FindingID, "revoked"); err == nil {
 		t.Fatal("expected SubmitForReview denied on revoked finding")
 	}
-	if _, err := findSvc.ConfirmFinding(ctx, alice, ConfirmFindingRequest{FindingID: f1.FindingID, ReviewMethod: "peer", Rationale: "revoked"}); err == nil {
-		t.Fatal("expected ConfirmFinding denied on revoked finding")
-	}
 	if _, err := findSvc.DisputeFinding(ctx, alice, f1.FindingID, "revoked"); err == nil {
 		t.Fatal("expected DisputeFinding denied on revoked finding")
 	}
-	if _, err := findSvc.PrepareActionRequestInput(ctx, alice, f1.FindingID, "isolate", "revoked"); err == nil {
-		t.Fatal("expected PrepareActionRequestInput denied on revoked finding")
-	}
-	auth.Revoke("incident", "inc-1")
 	cCur, _ := store.GetCase("tenant-a", c.CaseID)
 	if _, err := caseSvc.LinkIncident(ctx, alice, c.CaseID, cCur.Revision, "inc-1", "revoked"); err == nil {
 		t.Fatal("expected LinkIncident denied on revoked incident")
 	}
+	// P2-1 & P1-4: Direct coverage of IsCaseObjectEndpointAuthorized (all kinds + nil store) & *WithDenied sanitizers!
+	if (*InvestigateCaseStore)(nil).IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "artifact", artC.ArtifactID) {
+		t.Fatal("expected nil store IsCaseObjectEndpointAuthorized false")
+	}
+	if store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "", "") {
+		t.Fatal("expected empty kind/id IsCaseObjectEndpointAuthorized false")
+	}
+	if !store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "artifact", artC.ArtifactID) ||
+		!store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "evidence", evC.EvidenceID) ||
+		!store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "hypothesis", h2.HypothesisID) ||
+		!store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "finding", f2.FindingID) ||
+		!store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "entity", entP14.EntityID) {
+		t.Fatal("expected IsCaseObjectEndpointAuthorized true for live authorized endpoints")
+	}
+	if store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "artifact", artP14Child.ArtifactID) ||
+		store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "evidence", evP14.EvidenceID) ||
+		store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "hypothesis", h1.HypothesisID) ||
+		store.IsCaseObjectEndpointAuthorized(ctx, auth, alice, c.CaseID, "finding", f1.FindingID) {
+		t.Fatal("expected IsCaseObjectEndpointAuthorized false for revoked/transitively-revoked endpoints")
+	}
+	deniedSet := map[string]bool{evC.EvidenceID: true}
+	if sanH := store.SanitizeHypothesisForCallerWithDenied(ctx, auth, alice, h2Cur, deniedSet); len(sanH.EvidenceLinks) != 0 {
+		t.Fatalf("expected deniedSet evidence stripped from Hypothesis, got %+v", sanH.EvidenceLinks)
+	}
+	if sanF := store.SanitizeFindingForCallerWithDenied(ctx, auth, alice, f2Cur, deniedSet); len(sanF.SupportingEvidenceIDs) != 0 {
+		t.Fatalf("expected deniedSet evidence stripped from Finding, got %+v", sanF.SupportingEvidenceIDs)
+	}
+	if _, ok := store.SanitizeEvidenceForCallerWithDenied(ctx, auth, alice, evC, deniedSet); ok {
+		t.Fatal("expected deniedSet evidence hidden by SanitizeEvidenceForCallerWithDenied")
+	}
+
 	// Revoke entire Case -> RegisterEntity / ProposeHypothesis / CreateDerivative fail closed!
 	auth.Revoke("case", c.CaseID)
 	if _, err := objSvc.RegisterEntity(ctx, alice, c.CaseID, "ip", "198.51.100.77", EntityResolved); err == nil {

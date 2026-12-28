@@ -1279,8 +1279,8 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		visible := make([]*savedquery.SavedQueryAssetRecord, 0, len(allAssets))
 		for _, a := range allAssets {
 			if (a.EnvironmentRef != "" && a.EnvironmentRef != caller.EnvironmentRef) ||
-				h.isSubObjectRevoked(caller, "saved-query", a.AssetID) ||
-				h.isSubObjectRevoked(caller, "query", a.AssetID) {
+				h.isSavedQueryRefRevoked(caller, a.AssetID) ||
+				h.isSavedQueryRefRevoked(caller, a.QueryRef) {
 				continue
 			}
 			if got, code := h.ws.QueryAssets.Get(ctx, qc, caller.TenantRef, a.AssetID); code == savedquery.ErrorNone && got != nil {
@@ -1298,13 +1298,14 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		writeInvHTML(w, http.StatusOK, renderSavedQueriesListHTML(caller, visible, eff, invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage), csrfTok, retPath))
 
 	case "/investigate/saved-queries/{id}":
-		if h.isSubObjectRevoked(caller, "saved-query", objectID) || h.isSubObjectRevoked(caller, "query", objectID) {
+		if h.isSavedQueryRefRevoked(caller, objectID) {
 			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
 		}
 		qc := toSavedQueryCaller(ctx, caller)
 		rec, code := h.ws.QueryAssets.Get(ctx, qc, caller.TenantRef, objectID)
-		if code != savedquery.ErrorNone || rec == nil || (rec.EnvironmentRef != "" && rec.EnvironmentRef != caller.EnvironmentRef) {
+		if code != savedquery.ErrorNone || rec == nil || (rec.EnvironmentRef != "" && rec.EnvironmentRef != caller.EnvironmentRef) ||
+			h.isSavedQueryRefRevoked(caller, rec.AssetID) || h.isSavedQueryRefRevoked(caller, rec.QueryRef) {
 			writeInvJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
 			return
 		}
@@ -1317,12 +1318,11 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		rawRuns, _ := h.ws.QueryAssets.ListExecutionHistoryFiltered(ctx, qc, caller.TenantRef, objectID, savedquery.ExecutionHistoryFilter{
 			EnvironmentRef: caller.EnvironmentRef,
 		})
-		cc := toCaseCaller(ctx, caller)
 		var runs []savedquery.ExecutionRunLink
 		if invCallerHasLivePerm(ctx, caller, search.PermissionSearchJobRead) {
 			runs = make([]savedquery.ExecutionRunLink, 0, len(rawRuns))
 			for _, run := range rawRuns {
-				if run.JobID != "" && !h.isLinkedEndpointAuthorized(ctx, cc, "search-job", run.JobID) {
+				if run.JobID != "" && !h.isSearchJobAuthorized(ctx, caller, run.JobID) {
 					continue
 				}
 				runs = append(runs, run)
@@ -1424,6 +1424,19 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			return
 		}
 		cc := toCaseCaller(ctx, caller)
+		// P2-1: Pre-compute non-artifact Evidence IDs denied by live EvidenceSourceResolver once per case read
+		// so Hypotheses, Findings, ObjectLinks, and Evidence enforce identical live authorization!
+		rawEvsAll := h.ws.CaseStore.ListEvidenceForCase(caller.TenantRef, objectID)
+		deniedNonArtEv := make(map[string]bool)
+		if h.ws.EvidenceSources != nil {
+			for _, ev := range rawEvsAll {
+				if ev.SourceKind != "artifact" {
+					if res, err := h.ws.EvidenceSources.ResolveEvidenceSource(ctx, cc, objectID, ev.SourceKind, ev.SourceID, ev.Origin); err != nil || !res.Exists || !res.Allowed {
+						deniedNonArtEv[ev.EvidenceID] = true
+					}
+				}
+			}
+		}
 		var hyps []casequeue.HypothesisRecord
 		var comp *casequeue.HypothesisComparison
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisRead) {
@@ -1431,7 +1444,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			hyps = make([]casequeue.HypothesisRecord, 0, len(rawHyps))
 			for _, hyp := range rawHyps {
 				if !h.isSubObjectRevoked(caller, "hypothesis", hyp.HypothesisID) {
-					hyps = append(hyps, h.ws.CaseStore.SanitizeHypothesisForCaller(ctx, h.ws.ObjectAuthorizer, cc, hyp))
+					hyps = append(hyps, h.ws.CaseStore.SanitizeHypothesisForCallerWithDenied(ctx, h.ws.ObjectAuthorizer, cc, hyp, deniedNonArtEv))
 				}
 			}
 			if tab == "hypotheses" && len(hyps) >= 2 {
@@ -1469,8 +1482,12 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			if h.isSubObjectRevoked(caller, lnk.FromKind, lnk.FromID) || h.isSubObjectRevoked(caller, lnk.ToKind, lnk.ToID) {
 				continue
 			}
-			if !h.isLinkedEndpointAuthorized(ctx, cc, lnk.FromKind, lnk.FromID) ||
-				!h.isLinkedEndpointAuthorized(ctx, cc, lnk.ToKind, lnk.ToID) ||
+			if (lnk.FromKind == "evidence" && deniedNonArtEv[lnk.FromID]) ||
+				(lnk.ToKind == "evidence" && deniedNonArtEv[lnk.ToID]) {
+				continue
+			}
+			if !h.ws.CaseStore.IsCaseObjectEndpointAuthorized(ctx, h.ws.ObjectAuthorizer, cc, objectID, lnk.FromKind, lnk.FromID) ||
+				!h.ws.CaseStore.IsCaseObjectEndpointAuthorized(ctx, h.ws.ObjectAuthorizer, cc, objectID, lnk.ToKind, lnk.ToID) ||
 				(lnk.SourceRef != "" && !h.isLinkedEndpointAuthorized(ctx, cc, "object-link-source", lnk.SourceRef)) {
 				continue
 			}
@@ -1488,17 +1505,11 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		}
 		var evs []casequeue.EvidenceRecord
 		if invCallerHasLivePerm(ctx, caller, casequeue.PermEvidenceRead) {
-			rawEvs := h.ws.CaseStore.ListEvidenceForCase(caller.TenantRef, objectID)
-			evs = make([]casequeue.EvidenceRecord, 0, len(rawEvs))
-			for _, ev := range rawEvs {
-				sanEv, ok := h.ws.CaseStore.SanitizeEvidenceForCaller(ctx, h.ws.ObjectAuthorizer, cc, ev)
+			evs = make([]casequeue.EvidenceRecord, 0, len(rawEvsAll))
+			for _, ev := range rawEvsAll {
+				sanEv, ok := h.ws.CaseStore.SanitizeEvidenceForCallerWithDenied(ctx, h.ws.ObjectAuthorizer, cc, ev, deniedNonArtEv)
 				if !ok {
 					continue
-				}
-				if ev.SourceKind != "artifact" && h.ws.EvidenceSources != nil {
-					if res, err := h.ws.EvidenceSources.ResolveEvidenceSource(ctx, cc, objectID, ev.SourceKind, ev.SourceID, ev.Origin); err != nil || !res.Exists || !res.Allowed {
-						continue
-					}
 				}
 				evs = append(evs, sanEv)
 			}
@@ -1509,7 +1520,7 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			fnds = make([]casequeue.FindingRecord, 0, len(rawFnds))
 			for _, f := range rawFnds {
 				if !h.isSubObjectRevoked(caller, "finding", f.FindingID) {
-					fnds = append(fnds, h.ws.CaseStore.SanitizeFindingForCaller(ctx, h.ws.ObjectAuthorizer, cc, f))
+					fnds = append(fnds, h.ws.CaseStore.SanitizeFindingForCallerWithDenied(ctx, h.ws.ObjectAuthorizer, cc, f, deniedNonArtEv))
 				}
 			}
 		}
@@ -1579,14 +1590,20 @@ func (h *fullInvestigateWorkbenchHandler) maskCaseForCaller(ctx context.Context,
 			if len(hl.SelectedReferences) > 0 {
 				keptRefs := make([]casequeue.PromotedHuntReference, 0, len(hl.SelectedReferences))
 				for _, ref := range hl.SelectedReferences {
-					if !h.isHuntRefKindPermitted(ctx, caller, ref.Kind) ||
-						!h.isLinkedEndpointAuthorized(ctx, cc, ref.Kind, ref.ID) {
+					if !h.isHuntRefAuthorized(ctx, caller, cc, ref.Kind, ref.ID, ref.QueryRef, "") {
 						maskedCase = true
 						continue
 					}
 					keptRefs = append(keptRefs, ref)
 				}
 				hlCp.SelectedReferences = keptRefs
+			}
+			if len(hl.Limitations) > 0 {
+				keptLims, dropped := h.filterHuntLimitations(ctx, caller, hl.Limitations)
+				if dropped {
+					maskedCase = true
+				}
+				hlCp.Limitations = keptLims
 			}
 			keptHunts = append(keptHunts, hlCp)
 		}
@@ -1637,6 +1654,169 @@ func (h *fullInvestigateWorkbenchHandler) isHuntRefKindPermitted(ctx context.Con
 	}
 }
 
+func (h *fullInvestigateWorkbenchHandler) isSavedQueryRefRevoked(caller InvestigateCallerScope, idOrQueryRef string) bool {
+	if idOrQueryRef == "" {
+		return false
+	}
+	if h.isSubObjectRevoked(caller, "saved-query", idOrQueryRef) || h.isSubObjectRevoked(caller, "query", idOrQueryRef) {
+		return true
+	}
+	if h.ws.RefResolver != nil && (h.ws.RefResolver.IsReferenceRevoked(caller.TenantRef, caller.EnvironmentRef, string(hunt.ReferenceQuery), idOrQueryRef) ||
+		h.ws.RefResolver.IsReferenceRevoked(caller.TenantRef, caller.EnvironmentRef, "saved-query", idOrQueryRef)) {
+		return true
+	}
+	return false
+}
+
+func (h *fullInvestigateWorkbenchHandler) ensureSavedQueryNotRevoked(ctx context.Context, caller InvestigateCallerScope, assetID string) (int, string) {
+	if assetID == "" {
+		return 0, ""
+	}
+	if h.isSavedQueryRefRevoked(caller, assetID) {
+		return http.StatusNotFound, "not-found"
+	}
+	if rec, err := h.ws.AssetStore.Get(ctx, caller.TenantRef, assetID); err == nil && rec != nil {
+		if h.isSavedQueryRefRevoked(caller, rec.AssetID) || h.isSavedQueryRefRevoked(caller, rec.QueryRef) {
+			return http.StatusNotFound, "not-found"
+		}
+	}
+	return 0, ""
+}
+
+func (h *fullInvestigateWorkbenchHandler) isSavedQueryAssetAuthorized(ctx context.Context, caller InvestigateCallerScope, assetID string) bool {
+	if assetID == "" || !invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryRead) {
+		return false
+	}
+	if h.isSavedQueryRefRevoked(caller, assetID) {
+		return false
+	}
+	qc := toSavedQueryCaller(ctx, caller)
+	rec, code := h.ws.QueryAssets.Get(ctx, qc, caller.TenantRef, assetID)
+	if code != savedquery.ErrorNone || rec == nil {
+		return false
+	}
+	if rec.EnvironmentRef != "" && rec.EnvironmentRef != caller.EnvironmentRef {
+		return false
+	}
+	if h.isSavedQueryRefRevoked(caller, rec.AssetID) || h.isSavedQueryRefRevoked(caller, rec.QueryRef) {
+		return false
+	}
+	return true
+}
+
+func (h *fullInvestigateWorkbenchHandler) isSearchJobAuthorized(ctx context.Context, caller InvestigateCallerScope, jobID string) bool {
+	if jobID == "" || !invCallerHasLivePerm(ctx, caller, search.PermissionSearchJobRead) {
+		return false
+	}
+	cc := toCaseCaller(ctx, caller)
+	if !h.isLinkedEndpointAuthorized(ctx, cc, "search-job", jobID) {
+		return false
+	}
+	if h.ws.JobStore != nil {
+		job, err := h.ws.JobStore.Get(ctx, caller.TenantRef, jobID)
+		if err == nil {
+			if job.Provenance.EnvironmentRef != "" && job.Provenance.EnvironmentRef != caller.EnvironmentRef {
+				return false
+			}
+			for _, src := range job.Provenance.Sources {
+				if caller.SourceAuthorizer != nil && !caller.SourceAuthorizer.AuthorizeSource(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, src) {
+					return false
+				}
+				if h.ws.SourceAuth != nil && !h.ws.SourceAuth.AuthorizeSource(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, src) {
+					return false
+				}
+				if h.ws.SourceAuthority != nil && h.ws.SourceAuthority.IsObjectRevoked(caller.TenantRef, caller.EnvironmentRef, "telemetry-source", src) {
+					return false
+				}
+			}
+			if job.Provenance.SavedAssetID != "" && !h.isSavedQueryAssetAuthorized(ctx, caller, job.Provenance.SavedAssetID) {
+				return false
+			}
+			if job.Provenance.QueryRef != "" && h.isSavedQueryRefRevoked(caller, job.Provenance.QueryRef) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (h *fullInvestigateWorkbenchHandler) isHuntRefAuthorized(ctx context.Context, caller InvestigateCallerScope, cc casequeue.CallerContext, kind, id, queryRef, provenanceRef string) bool {
+	if !h.isHuntRefKindPermitted(ctx, caller, kind) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case string(hunt.ReferenceQuery), "saved-query":
+		if h.isSavedQueryRefRevoked(caller, id) || (provenanceRef != "" && h.isSavedQueryRefRevoked(caller, provenanceRef)) {
+			return false
+		}
+		qc := toSavedQueryCaller(ctx, caller)
+		if provenanceRef != "" {
+			return h.isSavedQueryAssetAuthorized(ctx, caller, provenanceRef)
+		}
+		latest, _, code := h.ws.QueryAssets.ResolveAuthorizedByQueryRef(ctx, qc, caller.TenantRef, caller.EnvironmentRef, id, "")
+		switch code {
+		case savedquery.ErrorNone:
+			return !h.isSavedQueryRefRevoked(caller, latest.AssetID) && !h.isSavedQueryRefRevoked(caller, latest.QueryRef)
+		case savedquery.ErrorAssetAccessDenied, savedquery.ErrorCrossTenant, savedquery.ErrorUnauthorizedEnvironment:
+			return false
+		case savedquery.ErrorAssetNotFound:
+			if rec, gCode := h.ws.QueryAssets.Get(ctx, qc, caller.TenantRef, id); gCode == savedquery.ErrorNone && rec != nil {
+				return (rec.EnvironmentRef == "" || rec.EnvironmentRef == caller.EnvironmentRef) &&
+					!h.isSavedQueryRefRevoked(caller, rec.AssetID) && !h.isSavedQueryRefRevoked(caller, rec.QueryRef)
+			} else if gCode == savedquery.ErrorAssetAccessDenied || gCode == savedquery.ErrorCrossTenant {
+				return false
+			}
+			// Ad-hoc query reference: already checked revocation above.
+			return h.isLinkedEndpointAuthorized(ctx, cc, "query", id)
+		default:
+			return false
+		}
+	case string(hunt.ReferenceSearchJob):
+		if !h.isSearchJobAuthorized(ctx, caller, id) {
+			return false
+		}
+		if queryRef != "" {
+			if h.isSavedQueryRefRevoked(caller, queryRef) {
+				return false
+			}
+			qc := toSavedQueryCaller(ctx, caller)
+			latest, _, code := h.ws.QueryAssets.ResolveAuthorizedByQueryRef(ctx, qc, caller.TenantRef, caller.EnvironmentRef, queryRef, "")
+			if code == savedquery.ErrorAssetAccessDenied || code == savedquery.ErrorCrossTenant || code == savedquery.ErrorUnauthorizedEnvironment {
+				return false
+			}
+			if code == savedquery.ErrorNone && latest != nil &&
+				(h.isSavedQueryRefRevoked(caller, latest.AssetID) || h.isSavedQueryRefRevoked(caller, latest.QueryRef)) {
+				return false
+			}
+		}
+		return true
+	case string(hunt.ReferenceHypothesis):
+		return h.ws.CaseStore.IsCaseObjectEndpointAuthorized(ctx, h.ws.ObjectAuthorizer, cc, "", "hypothesis", id)
+	default:
+		return h.isLinkedEndpointAuthorized(ctx, cc, kind, id)
+	}
+}
+
+func (h *fullInvestigateWorkbenchHandler) filterHuntLimitations(ctx context.Context, caller InvestigateCallerScope, lims []string) ([]string, bool) {
+	if len(lims) == 0 {
+		return lims, false
+	}
+	kept := make([]string, 0, len(lims))
+	dropped := false
+	for _, lim := range lims {
+		if strings.HasPrefix(lim, "search-job:") {
+			rest := strings.TrimPrefix(lim, "search-job:")
+			jobID, _, _ := strings.Cut(rest, ":")
+			if jobID != "" && !h.isSearchJobAuthorized(ctx, caller, jobID) {
+				dropped = true
+				continue
+			}
+		}
+		kept = append(kept, lim)
+	}
+	return kept, dropped
+}
+
 func (h *fullInvestigateWorkbenchHandler) sanitizeHuntForCaller(ctx context.Context, caller InvestigateCallerScope, rec *hunt.HuntRecord) *hunt.HuntRecord {
 	if rec == nil {
 		return nil
@@ -1667,14 +1847,20 @@ func (h *fullInvestigateWorkbenchHandler) sanitizeHuntForCaller(ctx context.Cont
 	if len(cp.References) > 0 {
 		kept := make([]hunt.Reference, 0, len(cp.References))
 		for _, ref := range cp.References {
-			if !h.isHuntRefKindPermitted(ctx, caller, string(ref.Kind)) ||
-				!h.isLinkedEndpointAuthorized(ctx, cc, string(ref.Kind), ref.ID) {
+			if !h.isHuntRefAuthorized(ctx, caller, cc, string(ref.Kind), ref.ID, ref.QueryRef, ref.ProvenanceRef) {
 				scrubbed = true
 				continue
 			}
 			kept = append(kept, ref)
 		}
 		cp.References = kept
+	}
+	if len(cp.Limitations) > 0 {
+		keptLims, dropped := h.filterHuntLimitations(ctx, caller, cp.Limitations)
+		if dropped {
+			scrubbed = true
+		}
+		cp.Limitations = keptLims
 	}
 	if scrubbed {
 		cp.AuditTrail = nil
@@ -1690,8 +1876,7 @@ func (h *fullInvestigateWorkbenchHandler) sanitizeSavedQueryForCaller(ctx contex
 	cp := rec.Clone()
 	scrubbed := false
 	checkAsset := func(id string) bool {
-		return h.isLinkedEndpointAuthorized(ctx, cc, "saved-query", id) &&
-			h.isLinkedEndpointAuthorized(ctx, cc, "query", id)
+		return h.isSavedQueryAssetAuthorized(ctx, caller, id)
 	}
 	if cp.LineageRef != "" && !checkAsset(cp.LineageRef) {
 		cp.LineageRef = ""
@@ -1863,8 +2048,14 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntContributors(w http.ResponseW
 		Remove           []string `json:"remove,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if h.isSubObjectRevoked(caller, "hunt", in.HuntID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		rec, code := h.ws.Hunts.ManageContributors(ctx, toHuntCaller(ctx, caller), caller.TenantRef, caller.EnvironmentRef, in.HuntID, in.ExpectedRevision, in.Add, in.Remove, "inv-hunt-"+caller.PrincipalID)
 		st, msg := mapHuntErr(code)
+		if code == hunt.ErrorNone {
+			rec = h.sanitizeHuntForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"hunt": rec}, st, msg
 	})
 }
@@ -1883,6 +2074,9 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntLinkReference(w http.Response
 		Reference        linkRefDTO `json:"reference"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if h.isSubObjectRevoked(caller, "hunt", in.HuntID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		ref := hunt.Reference{
 			Kind:           in.Reference.Kind,
 			ID:             in.Reference.ID,
@@ -1896,6 +2090,9 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntLinkReference(w http.Response
 		}
 		rec, code := h.ws.Hunts.LinkReference(ctx, toHuntCaller(ctx, caller), caller.TenantRef, caller.EnvironmentRef, in.HuntID, in.ExpectedRevision, ref, "inv-hunt-"+caller.PrincipalID)
 		st, msg := mapHuntErr(code)
+		if code == hunt.ErrorNone {
+			rec = h.sanitizeHuntForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"hunt": rec}, st, msg
 	})
 }
@@ -1913,6 +2110,15 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntLaunchSearch(w http.ResponseW
 		Rationale        string                      `json:"rationale,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if h.isSubObjectRevoked(caller, "hunt", in.HuntID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.SavedAssetID); st != 0 {
+			return nil, st, msg
+		}
+		if in.QueryRef != "" && h.isSavedQueryRefRevoked(caller, in.QueryRef) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		rec, job, code := h.ws.Hunts.LaunchSearch(ctx, toHuntCaller(ctx, caller), hunt.LaunchHuntSearchRequest{
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 			HuntID: in.HuntID, ExpectedRevision: in.ExpectedRevision, SavedAssetID: in.SavedAssetID,
@@ -1922,6 +2128,9 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntLaunchSearch(w http.ResponseW
 			CorrelationID: "inv-hunt-" + caller.PrincipalID,
 		})
 		st, msg := mapHuntErr(code)
+		if code == hunt.ErrorNone {
+			rec = h.sanitizeHuntForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"hunt": rec, "job": job}, st, msg
 	})
 }
@@ -1936,6 +2145,9 @@ func (h *fullInvestigateWorkbenchHandler) routeHuntPromoteCase(w http.ResponseWr
 		Summary           string                       `json:"summary"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if h.isSubObjectRevoked(caller, "hunt", in.HuntID) {
+			return nil, http.StatusNotFound, "not-found"
+		}
 		pkg, code := h.ws.Hunts.PrepareCasePromotion(ctx, toHuntCaller(ctx, caller), hunt.PrepareCasePromotionRequest{
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 			HuntID: in.HuntID, SelectedRefIDs: in.SelectedRefIDs, SelectedRefs: in.SelectedRefs,
@@ -2020,6 +2232,9 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryVersion(w http.ResponseWrite
 		Reason                 string                     `json:"reason,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.AssetID); st != 0 {
+			return nil, st, msg
+		}
 		rec, code := h.ws.QueryAssets.SaveNewVersion(ctx, toSavedQueryCaller(ctx, caller), savedquery.SaveNewVersionRequest{
 			TenantRef: caller.TenantRef, AssetID: in.AssetID, ExpectedRevision: in.ExpectedRevision,
 			NewQueryVersion: in.NewQueryVersion, QueryText: in.QueryText, Parameters: in.Parameters,
@@ -2027,6 +2242,9 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryVersion(w http.ResponseWrite
 			Reason: in.Reason, CorrelationID: "inv-sqa-" + caller.PrincipalID,
 		})
 		st, msg := mapQueryErr(code)
+		if code == savedquery.ErrorNone {
+			rec = h.sanitizeSavedQueryForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"asset": rec}, st, msg
 	})
 }
@@ -2036,8 +2254,14 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryValidate(w http.ResponseWrit
 		AssetID string `json:"asset_id"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.AssetID); st != 0 {
+			return nil, st, msg
+		}
 		rec, code := h.ws.QueryAssets.ValidateCompatibility(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.AssetID, "inv-sqa-"+caller.PrincipalID)
 		st, msg := mapQueryErr(code)
+		if code == savedquery.ErrorNone {
+			rec = h.sanitizeSavedQueryForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"asset": rec}, st, msg
 	})
 }
@@ -2051,12 +2275,18 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryShare(w http.ResponseWriter,
 		AllowedPrincipals []string                `json:"allowed_principals,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.AssetID); st != 0 {
+			return nil, st, msg
+		}
 		rec, code := h.ws.QueryAssets.Share(ctx, toSavedQueryCaller(ctx, caller), savedquery.ShareAssetRequest{
 			TenantRef: caller.TenantRef, AssetID: in.AssetID, ExpectedRevision: in.ExpectedRevision,
 			SharingScope: in.SharingScope, AllowedTeams: in.AllowedTeams, AllowedPrincipals: in.AllowedPrincipals,
 			CorrelationID: "inv-sqa-" + caller.PrincipalID,
 		})
 		st, msg := mapQueryErr(code)
+		if code == savedquery.ErrorNone {
+			rec = h.sanitizeSavedQueryForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"asset": rec}, st, msg
 	})
 }
@@ -2068,8 +2298,14 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryDuplicate(w http.ResponseWri
 		NewName       string `json:"new_name"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.SourceAssetID); st != 0 {
+			return nil, st, msg
+		}
 		rec, code := h.ws.QueryAssets.Duplicate(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.SourceAssetID, in.NewAssetID, in.NewName, "inv-sqa-"+caller.PrincipalID)
 		st, msg := mapQueryErr(code)
+		if code == savedquery.ErrorNone {
+			rec = h.sanitizeSavedQueryForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"asset": rec}, st, msg
 	})
 }
@@ -2082,8 +2318,17 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryDeprecate(w http.ResponseWri
 		ReplacementAssetRef string `json:"replacement_asset_ref,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.AssetID); st != 0 {
+			return nil, st, msg
+		}
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.ReplacementAssetRef); st != 0 {
+			return nil, st, msg
+		}
 		rec, code := h.ws.QueryAssets.Deprecate(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.AssetID, in.ExpectedRevision, in.Reason, in.ReplacementAssetRef, "inv-sqa-"+caller.PrincipalID)
 		st, msg := mapQueryErr(code)
+		if code == savedquery.ErrorNone {
+			rec = h.sanitizeSavedQueryForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"asset": rec}, st, msg
 	})
 }
@@ -2095,8 +2340,18 @@ func (h *fullInvestigateWorkbenchHandler) routeQuerySupersede(w http.ResponseWri
 		Reason  string `json:"reason"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.OlderID); st != 0 {
+			return nil, st, msg
+		}
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.NewerID); st != 0 {
+			return nil, st, msg
+		}
 		oldRec, newRec, code := h.ws.QueryAssets.Supersede(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.OlderID, in.NewerID, in.Reason, "inv-sqa-"+caller.PrincipalID)
 		st, msg := mapQueryErr(code)
+		if code == savedquery.ErrorNone {
+			oldRec = h.sanitizeSavedQueryForCaller(ctx, caller, oldRec)
+			newRec = h.sanitizeSavedQueryForCaller(ctx, caller, newRec)
+		}
 		return map[string]any{"older": oldRec, "newer": newRec}, st, msg
 	})
 }
@@ -2108,8 +2363,14 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryArchive(w http.ResponseWrite
 		Reason           string `json:"reason"`
 	}
 	handleInvPost(h, w, r, http.StatusOK, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.AssetID); st != 0 {
+			return nil, st, msg
+		}
 		rec, code := h.ws.QueryAssets.Archive(ctx, toSavedQueryCaller(ctx, caller), caller.TenantRef, in.AssetID, in.ExpectedRevision, in.Reason, "inv-sqa-"+caller.PrincipalID)
 		st, msg := mapQueryErr(code)
+		if code == savedquery.ErrorNone {
+			rec = h.sanitizeSavedQueryForCaller(ctx, caller, rec)
+		}
 		return map[string]any{"asset": rec}, st, msg
 	})
 }
@@ -2124,6 +2385,9 @@ func (h *fullInvestigateWorkbenchHandler) routeQueryExecute(w http.ResponseWrite
 		Rationale       string                      `json:"rationale,omitempty"`
 	}
 	handleInvPost(h, w, r, http.StatusCreated, func(ctx context.Context, caller InvestigateCallerScope, in reqT) (any, int, string) {
+		if st, msg := h.ensureSavedQueryNotRevoked(ctx, caller, in.AssetID); st != 0 {
+			return nil, st, msg
+		}
 		resp, code := h.ws.QueryAssets.ExecuteViaEventSearch(ctx, toSavedQueryCaller(ctx, caller), savedquery.ExecuteAssetRequest{
 			TenantRef: caller.TenantRef, EnvironmentRef: caller.EnvironmentRef,
 			AssetID: in.AssetID, QueryVersion: in.QueryVersion, TimeStart: in.TimeStart, TimeEnd: in.TimeEnd,
@@ -2544,8 +2808,12 @@ func (h *fullInvestigateWorkbenchHandler) routeEntityFlagConflict(w http.Respons
 		if st, msg := h.ensureEntityNotRevoked(caller, in.EntityID); st != 0 {
 			return nil, st, msg
 		}
-		rec, err := h.ws.ObjectLinks.FlagConflict(ctx, toCaseCaller(ctx, caller), in.EntityID, in.Note)
+		cc := toCaseCaller(ctx, caller)
+		rec, err := h.ws.ObjectLinks.FlagConflict(ctx, cc, in.EntityID, in.Note)
 		st, msg := mapCaseErr(err)
+		if err == nil {
+			rec = h.ws.CaseStore.SanitizeEntityForCaller(ctx, h.ws.ObjectAuthorizer, cc, rec)
+		}
 		return map[string]any{"entity": maskEntityRecord(rec)}, st, msg
 	})
 }

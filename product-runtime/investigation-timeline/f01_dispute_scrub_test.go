@@ -88,4 +88,19 @@ func TestF01_TimelineDisputeEntryScrubsUnauthorizedSuccessor(t *testing.T) {
 	if disputed.SupersededByID != "" {
 		t.Fatalf("F01 regression: DisputeEntry leaked revoked successor ID %q", disputed.SupersededByID)
 	}
+	// Restore art-2 and revoke predecessor's source artifact:art-1 -> disputing succ MUST scrub Entry.Supersedes (P1-5)!
+	srcAuth.revoked["artifact:art-2"] = false
+	srcAuth.revoked["artifact:art-1"] = true
+	disputedSucc, err := svc.DisputeEntry(ctx, prin, succ.Entry.ID, "contesting corrected entry")
+	if err != nil {
+		t.Fatalf("DisputeEntry succ: %v", err)
+	}
+	if disputedSucc.Entry.Supersedes != "" {
+		t.Fatalf("F01 P1-5 regression: DisputeEntry leaked revoked predecessor Entry.Supersedes %q", disputedSucc.Entry.Supersedes)
+	}
+	// Canonical store record keeps immutable lineage untouched.
+	storedSucc, ok := store.Get("tenant-a", succ.Entry.ID)
+	if !ok || storedSucc.Entry.Supersedes != e1.Entry.ID {
+		t.Fatalf("expected canonical store Entry.Supersedes=%s untouched, got %q", e1.Entry.ID, storedSucc.Entry.Supersedes)
+	}
 }

@@ -696,6 +696,10 @@ func (s *EvidenceService) ReviewAndQualify(ctx context.Context, caller CallerCon
 	if !ok || snap.EnvironmentRef != caller.EnvironmentRef {
 		return QualifyEvidenceResult{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", snap.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "evidence", snap.EvidenceID) {
+		return QualifyEvidenceResult{}, ErrNotFound
+	}
 	qualifyingTarget := req.TargetQualification == QualQualified || req.TargetQualification == QualReviewComplete
 	if qualifyingTarget {
 		if snap.SourceKind == "artifact" {
@@ -1225,6 +1229,10 @@ func (s *FindingService) ConfirmFinding(ctx context.Context, caller CallerContex
 	if !ok || snap.EnvironmentRef != caller.EnvironmentRef {
 		return FindingRecord{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", snap.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", snap.FindingID) {
+		return FindingRecord{}, ErrNotFound
+	}
 	if snap.State != FindingUnderReview {
 		return FindingRecord{}, fmt.Errorf("%w: finding must be under-review before confirmation", ErrForbiddenInvariant)
 	}
@@ -1486,6 +1494,10 @@ func (s *FindingService) PrepareActionRequestInput(ctx context.Context, caller C
 	}
 	snap, ok := s.store.GetFinding(caller.TenantRef, findingID)
 	if !ok || snap.EnvironmentRef != caller.EnvironmentRef {
+		return ActionRequestInputDraft{}, ErrNotFound
+	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", snap.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "finding", snap.FindingID) {
 		return ActionRequestInputDraft{}, ErrNotFound
 	}
 	if snap.State != FindingConfirmed || snap.NeedsReReview {

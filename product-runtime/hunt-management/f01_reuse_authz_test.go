@@ -104,6 +104,17 @@ func TestF01_ReuseFromArchive_ReauthorizesArchivedQueryReferences(t *testing.T) 
 		t.Fatalf("expected DerivedFromHuntID=%s, got %s", h.HuntID, reused.DerivedFromHuntID)
 	}
 
+	// P2-3: ReuseFromArchive with nil or typed-nil ReferenceOwnerResolver MUST fail closed (0 queries copied, no panic).
+	var typedNilRes *stubHuntRefResolver
+	nilResSvc := NewHuntService(store, stubHuntPolicy{allow: true}, typedNilRes, nil, nil, nil).WithClock(func() time.Time { return now })
+	reusedNoRes, nrCode := nilResSvc.ReuseFromArchive(ctx, alice, "tenant-a", "prod", h.HuntID, "hunt-reuse-nilres", "", "", "corr-nilres")
+	if nrCode != ErrorNone || reusedNoRes == nil {
+		t.Fatalf("ReuseFromArchive typed-nil resolver: %v", nrCode)
+	}
+	if len(reusedNoRes.References) != 0 {
+		t.Fatalf("P2-3 regression: expected 0 copied queries when resolver is typed-nil, got %+v", reusedNoRes.References)
+	}
+
 	// Error & defensive branches in ReuseFromArchive + GetPromotion + store guards.
 	if _, c := svc.ReuseFromArchive(ctx, alice, "tenant-a", "prod", "missing-hunt", "h-x", "", "", "corr"); c != ErrorHuntNotFound {
 		t.Fatalf("expected ErrorHuntNotFound, got %v", c)

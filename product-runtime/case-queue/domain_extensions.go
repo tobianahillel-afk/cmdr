@@ -606,9 +606,9 @@ func (s *ObjectLinkService) PrepareEntityPivot(ctx context.Context, caller Calle
 			if lnk.TenantRef == caller.TenantRef && lnk.EnvironmentRef == caller.EnvironmentRef && lnk.CaseID == ent.CaseID &&
 				((lnk.FromKind == "entity" && lnk.FromID == ent.EntityID) || (lnk.ToKind == "entity" && lnk.ToID == ent.EntityID)) &&
 				!lnk.ObservedAt.IsZero() {
-				// F01: Exclude links referencing unauthorized/revoked objects or revoked sources from pivot time window.
-				if !isObjectAuthorized(ctx, s.objAuth, caller, lnk.FromKind, lnk.FromID) ||
-					!isObjectAuthorized(ctx, s.objAuth, caller, lnk.ToKind, lnk.ToID) ||
+				// F01 / P1-4: Exclude links referencing transitively unauthorized/revoked objects or revoked sources from pivot time window.
+				if !s.store.isCaseObjectEndpointAuthorizedLocked(ctx, s.objAuth, caller, ent.CaseID, lnk.FromKind, lnk.FromID) ||
+					!s.store.isCaseObjectEndpointAuthorizedLocked(ctx, s.objAuth, caller, ent.CaseID, lnk.ToKind, lnk.ToID) ||
 					(lnk.SourceRef != "" && !isObjectAuthorized(ctx, s.objAuth, caller, "object-link-source", lnk.SourceRef)) {
 					continue
 				}
@@ -1031,6 +1031,10 @@ func (s *EvidenceService) SupersedeEvidence(ctx context.Context, caller CallerCo
 	if !ok || snap.EnvironmentRef != caller.EnvironmentRef {
 		return SupersedeEvidenceResult{}, ErrNotFound
 	}
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", snap.CaseID) ||
+		!isObjectAuthorized(ctx, s.objAuth, caller, "evidence", snap.EvidenceID) {
+		return SupersedeEvidenceResult{}, ErrNotFound
+	}
 	effKind := req.SourceKind
 	if effKind == "" {
 		effKind = snap.SourceKind
@@ -1288,11 +1292,35 @@ func (s *EvidenceService) PrepareEvidenceExportPackage(ctx context.Context, call
 		return EvidenceExportPackage{}, err
 	}
 	sort.Strings(dedupIDs)
-	// F02: Pre-verify every non-artifact Evidence source live outside the store lock to avoid lock re-entry.
+	// P2-2: Check Case and requested Evidence object authorization BEFORE non-artifact source probes
+	// so revoked objects always collapse uniformly to ErrNotFound.
+	if !isObjectAuthorized(ctx, s.objAuth, caller, "case", req.CaseID) {
+		return EvidenceExportPackage{}, ErrNotFound
+	}
+	// F02 / P2-1: Pre-verify every non-artifact Evidence source (and transitive predecessors/successors)
+	// live outside the store lock to avoid lock re-entry.
 	nonArtifactRevs := make(map[string]uint64)
+	deniedAncEv := make(map[string]bool)
+	checkedRel := make(map[string]bool)
+	checkRelatedNonArt := func(relID string) {
+		for cur := relID; cur != "" && !checkedRel[cur]; {
+			checkedRel[cur] = true
+			relSnap, rOK := s.store.GetEvidence(caller.TenantRef, cur)
+			if !rOK || relSnap.EnvironmentRef != caller.EnvironmentRef || relSnap.CaseID != req.CaseID {
+				break
+			}
+			if relSnap.SourceKind != "artifact" {
+				if avail, vErr := verifyNonArtifactSource(ctx, s.sourceResolver, caller, req.CaseID, relSnap.SourceKind, relSnap.SourceID, relSnap.Origin); vErr != nil || !avail {
+					deniedAncEv[cur] = true
+				}
+			}
+			cur = relSnap.SupersedesID
+		}
+	}
 	for _, evID := range dedupIDs {
 		evSnap, exists := s.store.GetEvidence(caller.TenantRef, evID)
-		if !exists || evSnap.EnvironmentRef != caller.EnvironmentRef || evSnap.CaseID != req.CaseID {
+		if !exists || evSnap.EnvironmentRef != caller.EnvironmentRef || evSnap.CaseID != req.CaseID ||
+			!isObjectAuthorized(ctx, s.objAuth, caller, "evidence", evID) {
 			return EvidenceExportPackage{}, ErrNotFound
 		}
 		if evSnap.SourceKind != "artifact" {
@@ -1304,6 +1332,18 @@ func (s *EvidenceService) PrepareEvidenceExportPackage(ctx context.Context, call
 				return EvidenceExportPackage{}, fmt.Errorf("%w: backing source for evidence %s is unavailable", ErrForbiddenInvariant, evID)
 			}
 			nonArtifactRevs[evID] = evSnap.Revision
+		}
+		if evSnap.SupersedesID != "" {
+			checkRelatedNonArt(evSnap.SupersedesID)
+		}
+		if evSnap.SupersededByID != "" && !checkedRel[evSnap.SupersededByID] {
+			checkedRel[evSnap.SupersededByID] = true
+			if succSnap, sOK := s.store.GetEvidence(caller.TenantRef, evSnap.SupersededByID); sOK &&
+				succSnap.EnvironmentRef == caller.EnvironmentRef && succSnap.CaseID == req.CaseID && succSnap.SourceKind != "artifact" {
+				if avail, vErr := verifyNonArtifactSource(ctx, s.sourceResolver, caller, req.CaseID, succSnap.SourceKind, succSnap.SourceID, succSnap.Origin); vErr != nil || !avail {
+					deniedAncEv[evSnap.SupersededByID] = true
+				}
+			}
 		}
 	}
 	unlock, err := s.store.lockAndReload(ctx)
@@ -1366,9 +1406,9 @@ func (s *EvidenceService) PrepareEvidenceExportPackage(ctx context.Context, call
 			}
 			redactions = append(redactions, "restricted-evidence-reference-only:"+evID)
 		}
-		// F02: Sanitize transitive predecessor/successor provenance, custody chain, and inherited transformations
-		// BEFORE computing IntegrityHash and ManifestDigest so zero revoked references leak!
-		supersedesID, supersededByID, transforms, chain := s.store.sanitizeEvidenceForExportLocked(ctx, s.objAuth, caller, req.CaseID, ev)
+		// F02 / P2-1: Sanitize transitive predecessor/successor provenance, custody chain, and inherited transformations
+		// (including resolver-denied non-artifact predecessors/successors) BEFORE computing IntegrityHash and ManifestDigest!
+		supersedesID, supersededByID, transforms, chain := s.store.sanitizeEvidenceForExportWithDeniedLocked(ctx, s.objAuth, caller, req.CaseID, ev, deniedAncEv)
 		entry := EvidenceCustodyManifestEntry{
 			EvidenceID:         ev.EvidenceID,
 			Version:            ev.Version,
