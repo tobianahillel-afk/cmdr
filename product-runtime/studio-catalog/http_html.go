@@ -3,8 +3,101 @@ package studiocatalog
 import (
 	"fmt"
 	"html"
+	"net/http"
 	"strings"
 )
+
+var studioNoticeMessages = map[string]string{
+	"metadata-validated":         "Asset metadata validated (Class 1 read-only check).",
+	"metadata-updated":           "Draft asset metadata saved.",
+	"owner-assigned":             "Asset owner updated.",
+	"asset-superseded":           "Asset supersession recorded.",
+	"clone-prepared":             "Draft clone preparation created.",
+	"tool-created":               "Draft tool definition created and persisted.",
+	"tool-updated":               "Draft tool definition saved.",
+	"tool-validated":             "Tool contract validated (Class 1 read-only check).",
+	"tool-availability-updated":  "Tool runtime availability updated.",
+	"tool-inputs-validated":      "Tool input bindings validated.",
+	"tool-inputs-prepared":       "Corrected tool input bindings prepared.",
+	"tool-output-registered":     "Tool output contract registered.",
+	"tool-output-evaluated":      "Tool technical outcome evaluated (AutoPromoted=false).",
+	"tool-error-explained":       "Tool technical error explanation generated.",
+	"tool-consumer-linked":       "Consumer output link prepared (AutoPromoted=false).",
+	"tool-eligibility-evaluated": "Tool execution eligibility evaluated.",
+	"dependency-validated":       "Platform Settings dependency availability validated.",
+	"dependency-bound":           "Platform Settings dependency reference bound.",
+	"dependency-refreshed":       "Dependency health projection refreshed.",
+	"call-prepared":              "Tool call request prepared (no execution performed).",
+	"call-submitted":             "Tool call marked as submitted to external runtime.",
+	"call-cancel-requested":      "Tool call cancellation requested.",
+	"call-handoff-prepared":      "Cross-product Tool Call handoff package prepared.",
+	"control-room-reconciled":    "Runtime status event reconciled (AutoPromoted=false).",
+	"skill-created":              "Draft Skill contract created and persisted.",
+	"skill-updated":              "Draft Skill contract saved.",
+	"skill-version-created":      "New Skill version created.",
+	"skill-validated":            "Skill contract validated deterministically.",
+	"skill-transitioned":         "Skill lifecycle state updated.",
+	"skill-consumer-projected":   "Read-only Skill consumer reference projected.",
+}
+
+func renderStudioNoticeBannerHTML(noticeCode string) string {
+	msg, ok := studioNoticeMessages[noticeCode]
+	if !ok {
+		return ""
+	}
+	return `<section data-ui-notice="` + escStudio(noticeCode) + `" role="status"><p>` + escStudio(msg) + `</p></section>`
+}
+
+func renderStudioFormHiddenContext(csrfToken, returnPath, kind, version, state string) string {
+	var b strings.Builder
+	b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+	b.WriteString(`<input type="hidden" name="_ui_flow" value="prg">`)
+	if returnPath != "" {
+		b.WriteString(`<input type="hidden" name="_return" value="` + escStudio(returnPath) + `">`)
+	}
+	if kind != "" {
+		b.WriteString(`<input type="hidden" name="_kind" value="` + escStudio(kind) + `">`)
+	}
+	if version != "" {
+		b.WriteString(`<input type="hidden" name="_version" value="` + escStudio(version) + `">`)
+	}
+	if state != "" {
+		b.WriteString(`<input type="hidden" name="_state" value="` + escStudio(state) + `">`)
+	}
+	return b.String()
+}
+
+func renderStudioPostErrorHTML(auth AuthContext, env *ErrorEnvelope, backURL, returnPath string) string {
+	code := "error"
+	msg := "CMDR Studio action could not be completed."
+	corrID := ""
+	status := http.StatusBadRequest
+	if env != nil {
+		if env.Code != "" {
+			code = string(env.Code)
+		}
+		if env.Message != "" {
+			msg = env.Message
+		}
+		corrID = env.CorrelationID
+		if env.HTTPStatus != 0 {
+			status = env.HTTPStatus
+		}
+	}
+	if status == http.StatusConflict && !strings.Contains(strings.ToLower(msg), "reload") {
+		msg += " Reload the latest revision before retrying."
+	}
+	var b strings.Builder
+	b.WriteString(renderStudioContextBarHTML(auth, "Action Error", "", returnPath))
+	b.WriteString(`<main><h1>CMDR Studio</h1>`)
+	b.WriteString(`<section data-ui-state="error" data-error-code="` + escStudio(code) + `" role="alert"><p>` + escStudio(msg))
+	if corrID != "" {
+		b.WriteString(` (correlation_id: ` + escStudio(corrID) + `)`)
+	}
+	b.WriteString(`</p></section>`)
+	b.WriteString(`<p><a data-action="back-to-surface" href="` + escStudio(backURL) + `">Back to CMDR Studio</a></p></main>`)
+	return wrapStudioHTMLDoc("CMDR Studio — Action Error", b.String())
+}
 
 func escStudio(s string) string {
 	return html.EscapeString(s)
@@ -120,13 +213,14 @@ func renderStudioExecutionBlockedHTML(auth AuthContext, verb, corrID string) str
 func renderStudioLibraryListHTML(
 	auth AuthContext,
 	view *LibraryCatalogView,
-	query, kindFilter, uiState, corrID, csrfToken, returnPath string,
+	query, kindFilter, uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Library (STD-LIB-001)", "", returnPath))
 	b.WriteString(`<main><h1>CMDR Studio Library</h1>`)
 	b.WriteString(`<p data-executable="false">Discovery is Class 0 read-only. Library visibility never implies execution authority (REQ-PROD-006).</p>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	b.WriteString(`<form method="GET" action="/studio/library">`)
 	b.WriteString(`<label>Search <input name="q" value="` + escStudio(query) + `"></label>`)
@@ -153,7 +247,7 @@ func renderStudioLibraryListHTML(
 	b.WriteString(`</tbody></table>`)
 	// Validate metadata form (Class 1)
 	b.WriteString(`<h2>Validate Metadata</h2><form method="POST" action="/studio/library/validate-metadata">`)
-	b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+	b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, kindFilter, "", ""))
 	b.WriteString(`<label>Asset ID <input name="asset_id" required></label>`)
 	b.WriteString(`<button type="submit"` + studioDisabledAttr(offline) + `>Validate</button></form>`)
 	b.WriteString(`</main>`)
@@ -165,7 +259,7 @@ func renderStudioLibraryDetailHTML(
 	asset *Asset,
 	restricted bool,
 	history *SupersessionHistoryResponse,
-	uiState, corrID, csrfToken, returnPath string,
+	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
@@ -177,6 +271,7 @@ func renderStudioLibraryDetailHTML(
 	}
 	b.WriteString(renderStudioContextBarHTML(auth, "Library Asset Detail", activeObj, returnPath))
 	b.WriteString(`<main><h1>` + escStudio(title) + `</h1>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	if asset != nil {
 		ownerDisp := asset.Owner.DisplayName
@@ -204,7 +299,7 @@ func renderStudioLibraryDetailHTML(
 		if !restricted && asset.LifecycleState == LifecycleStateDraft {
 			dis := studioDisabledAttr(offline)
 			b.WriteString(`<h2>Update Draft Metadata</h2><form method="POST" action="/studio/library/metadata">`)
-			b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, string(asset.Type), "", ""))
 			b.WriteString(`<input type="hidden" name="asset_id" value="` + escStudio(asset.ID) + `">`)
 			b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", asset.Revision) + `">`)
 			b.WriteString(`<label>Display Name <input name="display_name" value="` + escStudio(asset.DisplayName) + `"></label>`)
@@ -220,12 +315,13 @@ func renderStudioLibraryDetailHTML(
 func renderStudioToolsListHTML(
 	auth AuthContext,
 	tools []*ToolDefinition,
-	uiState, corrID, csrfToken, returnPath string,
+	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Tools", "", returnPath))
 	b.WriteString(`<main><h1>CMDR Studio Tools</h1>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	b.WriteString(`<table><thead><tr><th>Tool</th><th>Nature</th><th>Contract State</th><th>Runtime Available</th><th>Version</th></tr></thead><tbody>`)
 	for _, tl := range tools {
@@ -249,7 +345,7 @@ func renderStudioToolsListHTML(
 	b.WriteString(`</tbody></table>`)
 	dis := studioDisabledAttr(offline)
 	b.WriteString(`<h2>Create Draft Tool</h2><form method="POST" action="/studio/tools/create">`)
-	b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+	b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", "", ""))
 	b.WriteString(`<label>ID <input name="id" required></label>`)
 	b.WriteString(`<label>Name <input name="name" required></label>`)
 	b.WriteString(`<label>Purpose <input name="purpose" required></label>`)
@@ -266,7 +362,7 @@ func renderStudioToolDetailHTML(
 	inputContract *ToolInputContract,
 	outputContract *ToolOutputContract,
 	bindings []*StudioDependencyBinding,
-	uiState, corrID, csrfToken, returnPath string,
+	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
@@ -278,10 +374,12 @@ func renderStudioToolDetailHTML(
 	}
 	b.WriteString(renderStudioContextBarHTML(auth, "Tool Detail", activeObj, returnPath))
 	b.WriteString(`<main><h1>` + escStudio(title) + `</h1>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	if tool != nil {
 		b.WriteString(`<dl>`)
 		b.WriteString(`<dt>ID</dt><dd>` + escStudio(tool.ID) + `</dd>`)
+		b.WriteString(`<dt>Name</dt><dd>` + escStudio(tool.Name) + `</dd>`)
 		b.WriteString(`<dt>Version</dt><dd>` + escStudio(tool.Version.SemVer) + `</dd>`)
 		b.WriteString(`<dt>Contract State</dt><dd>` + escStudio(string(tool.FunctionalState)) + `</dd>`)
 		b.WriteString(`<dt>Runtime Availability (Decoupled)</dt><dd>` + escStudio(tool.RuntimeAvailability.HealthStatus) + `</dd>`)
@@ -313,7 +411,7 @@ func renderStudioToolDetailHTML(
 		}
 		dis := studioDisabledAttr(offline)
 		b.WriteString(`<h2>Validate Tool Contract</h2><form method="POST" action="/studio/tools/validate">`)
-		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
 		b.WriteString(`<button type="submit"` + dis + `>Validate Contract</button></form>`)
 		runtimeSrc := ""
@@ -323,7 +421,7 @@ func renderStudioToolDetailHTML(
 		b.WriteString(`<h2>Prepare Tool Call (Manual Input Bindings)</h2>`)
 		b.WriteString(renderStudioPrepareCallFormHTML(
 			tool.ID, tool.Version.SemVer, "Investigate", "", runtimeSrc,
-			"/studio/tools/"+tool.ID, "", inputContract, csrfToken, offline, "Prepare Tool Call",
+			"/studio/tools/"+tool.ID, "", inputContract, csrfToken, returnPath, offline, "Prepare Tool Call",
 		))
 	}
 	b.WriteString(`</main>`)
@@ -414,7 +512,7 @@ func renderStudioTypedBindingFieldsHTML(inputContract *ToolInputContract) string
 func renderStudioPrepareCallFormHTML(
 	toolID, toolVersion, callerProduct, callerObjectRef, runtimeSource, returnOrigin, reason string,
 	inputContract *ToolInputContract,
-	csrfToken string,
+	csrfToken, returnPath string,
 	offline bool,
 	submitLabel string,
 ) string {
@@ -427,7 +525,7 @@ func renderStudioPrepareCallFormHTML(
 		returnOrigin = "/studio/tool-calls"
 	}
 	b.WriteString(`<form method="POST" action="/studio/tool-calls/prepare">`)
-	b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+	b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", toolVersion, ""))
 	b.WriteString(`<label>Tool ID <input name="tool_id" value="` + escStudio(toolID) + `" required></label>`)
 	b.WriteString(`<label>Tool Version <input name="tool_version" value="` + escStudio(toolVersion) + `" required></label>`)
 	b.WriteString(`<label>Caller Product <input name="caller_product" value="` + escStudio(callerProduct) + `" required></label>`)
@@ -443,13 +541,14 @@ func renderStudioPrepareCallFormHTML(
 func renderStudioToolCallsListHTML(
 	auth AuthContext,
 	calls []*ToolCallRecord,
-	uiState, corrID, csrfToken, returnPath string,
+	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Tool Calls", "", returnPath))
 	b.WriteString(`<main><h1>CMDR Studio Tool Calls</h1>`)
 	b.WriteString(`<p data-auto-promoted="false">Tool Calls record governed technical preparation and status projections only; raw secrets are never rendered (***).</p>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	b.WriteString(`<table><thead><tr><th>Call ID</th><th>Tool</th><th>Request State</th><th>Lifecycle</th><th>Secret Refs</th></tr></thead><tbody>`)
 	for _, c := range calls {
@@ -473,7 +572,7 @@ func renderStudioToolCallsListHTML(
 	b.WriteString(`<p>For schema-driven per-parameter controls, open any <a href="/studio/tools">Tool Detail</a> page, or supply manual typed bindings below.</p>`)
 	b.WriteString(renderStudioPrepareCallFormHTML(
 		"", "", "Investigate", "", "", "/studio/tool-calls", "",
-		nil, csrfToken, offline, "Prepare Call",
+		nil, csrfToken, returnPath, offline, "Prepare Call",
 	))
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Tool Calls", b.String())
@@ -483,7 +582,7 @@ func renderStudioToolCallDetailHTML(
 	auth AuthContext,
 	view *ToolCallInspectionView,
 	inputContract *ToolInputContract,
-	uiState, corrID, csrfToken, returnPath string,
+	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
@@ -495,6 +594,7 @@ func renderStudioToolCallDetailHTML(
 	}
 	b.WriteString(renderStudioContextBarHTML(auth, "Tool Call Detail", activeObj, returnPath))
 	b.WriteString(`<main><h1>` + escStudio(title) + `</h1>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	if view != nil && view.Call != nil {
 		c := view.Call
@@ -519,16 +619,16 @@ func renderStudioToolCallDetailHTML(
 			b.WriteString(`<h2>Correct Input Bindings and Re-Prepare Call</h2>`)
 			b.WriteString(renderStudioPrepareCallFormHTML(
 				c.ToolID, c.ToolVersion, c.CallerProduct, c.CallerObjectRef, c.RuntimeSource,
-				c.ReturnOrigin, c.Reason, inputContract, csrfToken, offline, "Re-Prepare with Corrected Bindings",
+				c.ReturnOrigin, c.Reason, inputContract, csrfToken, returnPath, offline, "Re-Prepare with Corrected Bindings",
 			))
 		}
 		dis := studioDisabledAttr(offline)
 		b.WriteString(`<form method="POST" action="/studio/tool-calls/submit">`)
-		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", "", ""))
 		b.WriteString(`<input type="hidden" name="call_id" value="` + escStudio(c.CallID) + `">`)
 		b.WriteString(`<button type="submit"` + dis + `>Mark Submitted</button></form>`)
 		b.WriteString(`<form method="POST" action="/studio/tool-calls/cancel">`)
-		b.WriteString(`<input type="hidden" name="_csrf" value="` + escStudio(csrfToken) + `">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", "", ""))
 		b.WriteString(`<input type="hidden" name="call_id" value="` + escStudio(c.CallID) + `">`)
 		b.WriteString(`<label>Reason <input name="reason" required></label>`)
 		b.WriteString(`<button type="submit"` + dis + `>Request Cancel</button></form>`)
@@ -540,13 +640,14 @@ func renderStudioToolCallDetailHTML(
 func renderStudioControlRoomHTML(
 	auth AuthContext,
 	views []*ToolCallInspectionView,
-	uiState, corrID, csrfToken, returnPath string,
+	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Control Room (STD-CTL-001)", "", returnPath))
 	b.WriteString(`<main><h1>CMDR Studio Control Room</h1>`)
 	b.WriteString(`<p data-auto-promoted="false">Technical Tool Call observation only (AutoPromoted=false; OPEN-015 automation/response bridges deferred).</p>`)
+	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	b.WriteString(`<table><thead><tr><th>Call ID</th><th>Run ID</th><th>State</th><th>Stale</th><th>Correlation</th><th>Output Digest</th><th>Warnings/Errors</th></tr></thead><tbody>`)
 	for _, v := range views {

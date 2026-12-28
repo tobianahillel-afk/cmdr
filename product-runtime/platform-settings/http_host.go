@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -105,6 +106,67 @@ func settingsWantsJSON(r *http.Request) bool {
 	return strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html")
 }
 
+func settingsWantsHTMLPost(r *http.Request, uiFlow string) bool {
+	if r == nil {
+		return false
+	}
+	acc := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html") {
+		return false
+	}
+	if strings.Contains(acc, "text/html") {
+		return true
+	}
+	return uiFlow == "prg"
+}
+
+func buildSettingsRedirectURL(basePath string, meta settingsFormMeta, notice string) string {
+	q := url.Values{}
+	if safeRet := safeSettingsReturnPath(meta.retPath); safeRet != "" {
+		q.Set("return", safeRet)
+	}
+	if basePath == "/settings/dependencies" && meta.kind != "" && DependencyKind(meta.kind).IsValid() {
+		q.Set("kind", meta.kind)
+	}
+	if _, ok := settingsNoticeMessages[notice]; ok {
+		q.Set("notice", notice)
+	}
+	if enc := q.Encode(); enc != "" {
+		return basePath + "?" + enc
+	}
+	return basePath
+}
+
+func writeSettingsPostSuccess(w http.ResponseWriter, r *http.Request, meta settingsFormMeta, jsonStatus int, jsonPayload any, targetPath, notice string) {
+	if settingsWantsHTMLPost(r, meta.uiFlow) {
+		loc := buildSettingsRedirectURL(targetPath, meta, notice)
+		w.Header().Set("Location", loc)
+		writeSettingsHTML(w, http.StatusSeeOther, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Platform Settings — Updated</title></head><body><main><section data-ui-redirect="true" role="status"><a href="`+html.EscapeString(loc)+`">Continue to Platform Settings</a></section></main></body></html>`)
+		return
+	}
+	writeSettingsJSON(w, jsonStatus, jsonPayload)
+}
+
+func writeSettingsPostError(w http.ResponseWriter, r *http.Request, auth AuthContext, meta settingsFormMeta, status int, code, fallbackPath string) {
+	if settingsWantsHTMLPost(r, meta.uiFlow) {
+		backURL := buildSettingsRedirectURL(fallbackPath, meta, "")
+		writeSettingsHTML(w, status, renderSettingsPostErrorHTML(auth, status, code, backURL, meta.retPath))
+		return
+	}
+	writeSettingsJSON(w, status, map[string]string{"error": code})
+}
+
+func settingsFallbackPathForRoute(p string) string {
+	switch {
+	case strings.HasPrefix(p, "/settings/secrets"):
+		return "/settings/secrets"
+	case strings.HasPrefix(p, "/settings/dependencies"):
+		return "/settings/dependencies"
+	default:
+		return "/settings/context"
+	}
+}
+
 func mapSettingsErrStatus(err error) (int, string) {
 	switch {
 	case err == nil:
@@ -175,7 +237,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 	}
 	for k, vs := range q {
 		switch k {
-		case "ui_state", "return", "kind":
+		case "ui_state", "return", "kind", "notice":
 			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
 				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-query"})
 				return
@@ -187,6 +249,13 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 		default:
 			// Reject client-supplied tenant, principal, permission, step_up, or unknown parameters.
 			writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-query"})
+			return
+		}
+	}
+	noticeCode := strings.TrimSpace(q.Get("notice"))
+	if noticeCode != "" {
+		if _, ok := settingsNoticeMessages[noticeCode]; !ok {
+			writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-notice"})
 			return
 		}
 	}
@@ -232,7 +301,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			})
 			return
 		}
-		writeSettingsHTML(w, http.StatusOK, renderSettingsContextPageHTML(auth, records, eff, csrfTok, retPath))
+		writeSettingsHTML(w, http.StatusOK, renderSettingsContextPageHTML(auth, records, eff, csrfTok, retPath, noticeCode))
 
 	case p == "/settings/secrets":
 		refs, lErr := h.cfg.SecretsSvc.ListSecretReferences(ctx, auth, auth.TenantID)
@@ -272,7 +341,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			})
 			return
 		}
-		writeSettingsHTML(w, http.StatusOK, renderSettingsSecretsListHTML(auth, refs, eff, csrfTok, retPath))
+		writeSettingsHTML(w, http.StatusOK, renderSettingsSecretsListHTML(auth, refs, eff, csrfTok, retPath, noticeCode))
 
 	case strings.HasPrefix(p, "/settings/secrets/"):
 		refID := strings.TrimPrefix(p, "/settings/secrets/")
@@ -313,7 +382,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			})
 			return
 		}
-		writeSettingsHTML(w, http.StatusOK, renderSettingsSecretDetailHTML(auth, proj, handoffs, audit, eff, csrfTok, retPath))
+		writeSettingsHTML(w, http.StatusOK, renderSettingsSecretDetailHTML(auth, proj, handoffs, audit, eff, csrfTok, retPath, noticeCode))
 
 	case p == "/settings/dependencies":
 		kindFilter := DependencyKind(strings.TrimSpace(q.Get("kind")))
@@ -363,7 +432,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			})
 			return
 		}
-		writeSettingsHTML(w, http.StatusOK, renderSettingsDependenciesListHTML(auth, deps, eff, csrfTok, retPath))
+		writeSettingsHTML(w, http.StatusOK, renderSettingsDependenciesListHTML(auth, deps, eff, csrfTok, retPath, string(kindFilter), noticeCode))
 
 	case strings.HasPrefix(p, "/settings/dependencies/"):
 		refID := strings.TrimPrefix(p, "/settings/dependencies/")
@@ -401,47 +470,48 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			})
 			return
 		}
-		writeSettingsHTML(w, http.StatusOK, renderSettingsDependencyDetailHTML(auth, dep, eff, csrfTok, retPath))
+		writeSettingsHTML(w, http.StatusOK, renderSettingsDependencyDetailHTML(auth, dep, eff, csrfTok, retPath, noticeCode))
 	}
 }
 
-func (h *settingsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request, dst any, allowOffline bool) (context.Context, AuthContext, bool) {
+func (h *settingsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request, dst any, allowOffline bool) (context.Context, AuthContext, settingsFormMeta, bool) {
+	fallback := settingsFallbackPathForRoute(r.URL.Path)
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeSettingsJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method-not-allowed"})
-		return nil, AuthContext{}, false
+		return nil, AuthContext{}, settingsFormMeta{}, false
 	}
 	if !checkSettingsSameOrigin(r) {
-		writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin-forbidden"})
-		return nil, AuthContext{}, false
+		writeSettingsPostError(w, r, AuthContext{}, settingsFormMeta{}, http.StatusForbidden, "cross-origin-forbidden", fallback)
+		return nil, AuthContext{}, settingsFormMeta{}, false
 	}
 	ctx, auth, sErr := h.cfg.Sessions.ResolveSettingsSession(r)
 	if sErr != nil || ctx == nil || ctx.Err() != nil {
 		writeSettingsJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-		return nil, AuthContext{}, false
+		return nil, AuthContext{}, settingsFormMeta{}, false
 	}
-	csrfField, st := decodeSettingsPostBody(w, r, dst)
+	csrfField, meta, st := decodeSettingsPostBody(w, r, dst)
 	if st != http.StatusOK {
-		writeSettingsJSON(w, st, map[string]string{"error": "invalid-request"})
-		return nil, AuthContext{}, false
+		writeSettingsPostError(w, r, auth, meta, st, "invalid-request", fallback)
+		return nil, AuthContext{}, meta, false
 	}
 	csrfHdr := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
 	csrfCand := csrfField
 	if csrfCand == "" {
 		csrfCand = csrfHdr
 	} else if csrfHdr != "" && subtle.ConstantTimeCompare([]byte(csrfCand), []byte(csrfHdr)) != 1 {
-		writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-mismatch"})
-		return nil, AuthContext{}, false
+		writeSettingsPostError(w, r, auth, meta, http.StatusForbidden, "csrf-mismatch", fallback)
+		return nil, AuthContext{}, meta, false
 	}
 	if !VerifySettingsCSRFTokenForRequest(h.csrfSecret, auth, r, csrfCand) {
-		writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
-		return nil, AuthContext{}, false
+		writeSettingsPostError(w, r, auth, meta, http.StatusForbidden, "csrf-invalid", fallback)
+		return nil, AuthContext{}, meta, false
 	}
 	if !allowOffline && auth.Offline {
-		writeSettingsJSON(w, http.StatusConflict, map[string]string{"error": ErrOfflineMutationForbidden.Error()})
-		return nil, AuthContext{}, false
+		writeSettingsPostError(w, r, auth, meta, http.StatusConflict, ErrOfflineMutationForbidden.Error(), fallback)
+		return nil, AuthContext{}, meta, false
 	}
-	return ctx, auth, true
+	return ctx, auth, meta, true
 }
 
 func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p string) {
@@ -455,7 +525,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID      string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -475,13 +545,23 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			EnvironmentTenantRef: auth.TenantID,
 			ReturnOrigin:         in.ReturnOrigin,
 		}, nil)
-		status := http.StatusOK
 		if res.Error != "" {
-			status = http.StatusBadRequest
-		} else if res.State == contextenvelope.StatePermissionDenied || !res.ServerAuthorized {
-			status = http.StatusForbidden
+			if settingsWantsHTMLPost(r, meta.uiFlow) {
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-request", "/settings/context")
+				return
+			}
+			writeSettingsJSON(w, http.StatusBadRequest, map[string]any{"envelope": res})
+			return
 		}
-		writeSettingsJSON(w, status, map[string]any{"envelope": res})
+		if res.State == contextenvelope.StatePermissionDenied || !res.ServerAuthorized {
+			if settingsWantsHTMLPost(r, meta.uiFlow) {
+				writeSettingsPostError(w, r, auth, meta, http.StatusForbidden, "permission-denied", "/settings/context")
+				return
+			}
+			writeSettingsJSON(w, http.StatusForbidden, map[string]any{"envelope": res})
+			return
+		}
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"envelope": res}, "/settings/context", "context-projected")
 
 	case "/settings/context/evaluate-return":
 		type reqT struct {
@@ -489,7 +569,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID string                 `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
@@ -497,7 +577,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			ctx = WithContextCorrelationID(ctx, in.CorrelationID)
 		}
 		eval := h.cfg.ContextSvc.EvaluateCrossProductReturn(ctx, auth, in.Envelope, nil)
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"evaluation": eval})
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"evaluation": eval}, "/settings/context", "return-evaluated")
 
 	case "/settings/secrets/register":
 		type reqT struct {
@@ -515,7 +595,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID    string               `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -523,7 +603,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		if strings.TrimSpace(in.ExpiresAt) != "" {
 			parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.ExpiresAt))
 			if pErr != nil {
-				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", "/settings/secrets")
 				return
 			}
 			exp = parsed.UTC()
@@ -541,10 +621,14 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, "/settings/secrets")
 			return
 		}
-		writeSettingsJSON(w, http.StatusCreated, map[string]any{"reference": ref, "value_exposed": false, "masked_value": MaskedSecretMarker})
+		target := "/settings/secrets"
+		if ref != nil && validIdentifier(ref.RefID) {
+			target = "/settings/secrets/" + ref.RefID
+		}
+		writeSettingsPostSuccess(w, r, meta, http.StatusCreated, map[string]any{"reference": ref, "value_exposed": false, "masked_value": MaskedSecretMarker}, target, "secret-registered")
 
 	case "/settings/secrets/validate":
 		type reqT struct {
@@ -553,7 +637,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
@@ -561,15 +645,19 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		if envID == "" {
 			envID = auth.EnvironmentID
 		}
+		fallback := "/settings/secrets"
+		if validIdentifier(in.RefID) {
+			fallback = "/settings/secrets/" + in.RefID
+		}
 		res, err := h.cfg.SecretsSvc.ValidateSecretReference(ctx, auth, InspectSecretReferenceRequest{
 			TenantID: auth.TenantID, EnvironmentID: envID, RefID: in.RefID, CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"validation": res})
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"validation": res}, fallback, "secret-validated")
 
 	case "/settings/secrets/transition":
 		type reqT struct {
@@ -583,15 +671,19 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID    string               `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
+		}
+		fallback := "/settings/secrets"
+		if validIdentifier(in.RefID) {
+			fallback = "/settings/secrets/" + in.RefID
 		}
 		var newExp time.Time
 		if strings.TrimSpace(in.NewExpiresAt) != "" {
 			parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.NewExpiresAt))
 			if pErr != nil {
-				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", fallback)
 				return
 			}
 			newExp = parsed.UTC()
@@ -608,10 +700,14 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"reference": ref, "value_exposed": false, "masked_value": MaskedSecretMarker})
+		target := fallback
+		if ref != nil && validIdentifier(ref.RefID) {
+			target = "/settings/secrets/" + ref.RefID
+		}
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"reference": ref, "value_exposed": false, "masked_value": MaskedSecretMarker}, target, "secret-transitioned")
 
 	case "/settings/secrets/handoff":
 		type reqT struct {
@@ -626,15 +722,19 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID        string   `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
+		}
+		fallback := "/settings/secrets"
+		if validIdentifier(in.RefID) {
+			fallback = "/settings/secrets/" + in.RefID
 		}
 		var exp time.Time
 		if strings.TrimSpace(in.ExpiresAt) != "" {
 			parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.ExpiresAt))
 			if pErr != nil {
-				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", fallback)
 				return
 			}
 			exp = parsed.UTC()
@@ -651,14 +751,14 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			if errors.Is(err, ErrExternalOwnerUnassigned) && handoff != nil {
+			if errors.Is(err, ErrExternalOwnerUnassigned) && handoff != nil && !settingsWantsHTMLPost(r, meta.uiFlow) {
 				writeSettingsJSON(w, st, map[string]any{"error": code, "handoff": handoff})
 				return
 			}
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
-		writeSettingsJSON(w, http.StatusCreated, map[string]any{"handoff": handoff})
+		writeSettingsPostSuccess(w, r, meta, http.StatusCreated, map[string]any{"handoff": handoff}, fallback, "secret-handoff-prepared")
 
 	case "/settings/secrets/external-outcome":
 		type reqT struct {
@@ -676,22 +776,26 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			CorrelationID   string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := "/settings/secrets"
+		if validIdentifier(in.RefID) {
+			fallback = "/settings/secrets/" + in.RefID
+		}
 		if h.cfg.TechnicalOwnerResolver == nil {
-			writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "unauthorized-technical-owner"})
+			writeSettingsPostError(w, r, auth, meta, http.StatusForbidden, "unauthorized-technical-owner", fallback)
 			return
 		}
 		owner, ownerOK := h.cfg.TechnicalOwnerResolver(r, auth)
 		if !ownerOK {
-			writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "unauthorized-technical-owner"})
+			writeSettingsPostError(w, r, auth, meta, http.StatusForbidden, "unauthorized-technical-owner", fallback)
 			return
 		}
 		obsAt, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.ObservedAt))
 		if pErr != nil {
-			writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+			writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", fallback)
 			return
 		}
 		envID := strings.TrimSpace(in.EnvironmentID)
@@ -708,10 +812,10 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"reference": ref, "value_exposed": false, "masked_value": MaskedSecretMarker})
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"reference": ref, "value_exposed": false, "masked_value": MaskedSecretMarker}, fallback, "secret-outcome-recorded")
 
 	case "/settings/dependencies/upsert":
 		type reqT struct {
@@ -730,7 +834,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Message              string                `json:"message,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -739,7 +843,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		if strings.TrimSpace(in.CheckedAt) != "" {
 			parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.CheckedAt))
 			if pErr != nil {
-				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", "/settings/dependencies")
 				return
 			}
 			checkedAt = parsed.UTC()
@@ -748,7 +852,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		if strings.TrimSpace(in.ExpiresAt) != "" {
 			parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.ExpiresAt))
 			if pErr != nil {
-				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", "/settings/dependencies")
 				return
 			}
 			expiresAt = parsed.UTC()
@@ -767,10 +871,14 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, "/settings/dependencies")
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"dependency": dep})
+		target := "/settings/dependencies"
+		if dep != nil && validIdentifier(dep.RefID) {
+			target = "/settings/dependencies/" + dep.RefID
+		}
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"dependency": dep}, target, "dependency-upserted")
 
 	case "/settings/dependencies/health":
 		type reqT struct {
@@ -785,9 +893,13 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Message             string                `json:"message,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
+		}
+		fallback := "/settings/dependencies"
+		if validIdentifier(in.RefID) {
+			fallback = "/settings/dependencies/" + in.RefID
 		}
 		envID := strings.TrimSpace(in.EnvironmentID)
 		if envID == "" {
@@ -795,16 +907,16 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		}
 		if err := validateCallerScope(auth, auth.TenantID, envID); err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
 		if h.cfg.HealthProducerResolver == nil {
-			writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "unauthorized-health-report"})
+			writeSettingsPostError(w, r, auth, meta, http.StatusForbidden, "unauthorized-health-report", fallback)
 			return
 		}
 		producer, prodOK := h.cfg.HealthProducerResolver(r, auth)
 		if !prodOK {
-			writeSettingsJSON(w, http.StatusForbidden, map[string]string{"error": "unauthorized-health-report"})
+			writeSettingsPostError(w, r, auth, meta, http.StatusForbidden, "unauthorized-health-report", fallback)
 			return
 		}
 		now := h.now().UTC()
@@ -812,7 +924,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		if strings.TrimSpace(in.CheckedAt) != "" {
 			parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.CheckedAt))
 			if pErr != nil {
-				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", fallback)
 				return
 			}
 			checkedAt = parsed.UTC()
@@ -821,7 +933,7 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		if strings.TrimSpace(in.ExpiresAt) != "" {
 			parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.ExpiresAt))
 			if pErr != nil {
-				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-timestamp"})
+				writeSettingsPostError(w, r, auth, meta, http.StatusBadRequest, "invalid-timestamp", fallback)
 				return
 			}
 			expiresAt = parsed.UTC()
@@ -835,10 +947,10 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"dependency": dep})
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"dependency": dep}, fallback, "dependency-health-reported")
 
 	case "/settings/dependencies/consumers":
 		type reqT struct {
@@ -849,9 +961,13 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Reason           string   `json:"reason"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
+		}
+		fallback := "/settings/dependencies"
+		if validIdentifier(in.RefID) {
+			fallback = "/settings/dependencies/" + in.RefID
 		}
 		envID := strings.TrimSpace(in.EnvironmentID)
 		if envID == "" {
@@ -863,10 +979,10 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"dependency": dep})
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"dependency": dep}, fallback, "dependency-consumers-updated")
 
 	case "/settings/dependencies/revoke":
 		type reqT struct {
@@ -877,9 +993,13 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 			Reason          string `json:"reason"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
+		}
+		fallback := "/settings/dependencies"
+		if validIdentifier(in.RefID) {
+			fallback = "/settings/dependencies/" + in.RefID
 		}
 		envID := strings.TrimSpace(in.EnvironmentID)
 		if envID == "" {
@@ -891,9 +1011,9 @@ func (h *settingsHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, 
 		})
 		if err != nil {
 			st, code := mapSettingsErrStatus(err)
-			writeSettingsJSON(w, st, map[string]string{"error": code})
+			writeSettingsPostError(w, r, auth, meta, st, code, fallback)
 			return
 		}
-		writeSettingsJSON(w, http.StatusOK, map[string]any{"dependency": dep})
+		writeSettingsPostSuccess(w, r, meta, http.StatusOK, map[string]any{"dependency": dep}, fallback, "dependency-revocation-updated")
 	}
 }

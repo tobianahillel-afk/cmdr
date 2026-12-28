@@ -219,6 +219,126 @@ func safeTimelineReturnPath(raw string) string {
 	return ""
 }
 
+var timelineNoticeMessages = map[string]string{
+	"entry-created":   "Timeline entry created and persisted.",
+	"entry-corrected": "Timeline entry correction recorded as a new version.",
+	"entry-disputed":  "Timeline entry marked as disputed.",
+}
+
+type timelineFormMeta struct {
+	uiFlow  string
+	retPath string
+	caseID  string
+}
+
+func wantsTimelineHTMLPost(r *http.Request, uiFlow string) bool {
+	if r == nil {
+		return false
+	}
+	acc := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html") {
+		return false
+	}
+	if strings.Contains(acc, "text/html") {
+		return true
+	}
+	return uiFlow == "prg"
+}
+
+func buildTimelineRedirectURL(caseID, retPath, notice string) string {
+	q := url.Values{}
+	if tlValidStrictID(caseID) {
+		q.Set("case_id", caseID)
+	}
+	if safeRet := safeTimelineReturnPath(retPath); safeRet != "" {
+		q.Set("return", safeRet)
+	}
+	if _, ok := timelineNoticeMessages[notice]; ok {
+		q.Set("notice", notice)
+	}
+	if enc := q.Encode(); enc != "" {
+		return timelineInteractiveRoute + "?" + enc
+	}
+	return timelineInteractiveRoute
+}
+
+func writeTimelinePRGRedirect(w http.ResponseWriter, location, label string) {
+	w.Header().Set("Location", location)
+	writeTimelineHTML(w, http.StatusSeeOther, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Timeline — Updated</title></head><body><main><section data-ui-redirect="true" role="status"><a href="`+html.EscapeString(location)+`">`+html.EscapeString(label)+`</a></section></main></body></html>`)
+}
+
+func timelineErrorMessageForCode(status int, code string) string {
+	switch status {
+	case http.StatusConflict:
+		return "Conflict or duplicate submission: timeline entry revision has changed; reload the latest revision before retrying."
+	case http.StatusForbidden:
+		if code == "csrf-invalid" || code == "cross-origin-forbidden" {
+			return "Request rejected by same-origin or CSRF protection; reload the page and retry."
+		}
+		return "Permission denied for this Investigation Timeline action."
+	case http.StatusNotFound:
+		return "Requested case or timeline entry is unavailable in your authorized scope."
+	case http.StatusUnprocessableEntity:
+		return "Timeline domain invariant violation: action cannot be applied to the current entry state."
+	case http.StatusBadRequest:
+		return "Invalid timeline form input: verify required fields and formats before retrying."
+	default:
+		return "Investigation Timeline service temporarily unavailable."
+	}
+}
+
+func writeTimelineHTMLError(w http.ResponseWriter, p PrincipalIdentity, status int, code, caseID, retPath string) {
+	backURL := buildTimelineRedirectURL(caseID, retPath, "")
+	safeRet := safeTimelineReturnPath(retPath)
+	var sb strings.Builder
+	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Timeline Action Error</title></head><body>`)
+	sb.WriteString(`<header role="region" aria-label="Context bar"><span data-context="product">Investigate</span> `)
+	if p.TenantRef != "" {
+		sb.WriteString(`<span data-context="tenant">` + html.EscapeString(p.TenantRef) + `</span> `)
+	}
+	if p.EnvironmentRef != "" {
+		sb.WriteString(`<span data-context="environment">` + html.EscapeString(p.EnvironmentRef) + `</span> `)
+	}
+	if tlValidStrictID(caseID) {
+		sb.WriteString(`<span data-context="active-object">` + html.EscapeString(caseID) + `</span> `)
+	}
+	if safeRet != "" {
+		sb.WriteString(`<a data-context="return-link" href="` + html.EscapeString(safeRet) + `">Return</a> `)
+	}
+	sb.WriteString(`</header><main><h1>Investigation Timeline</h1>`)
+	sb.WriteString(`<section data-ui-state="error" data-error-code="` + html.EscapeString(code) + `" role="alert">` + html.EscapeString(timelineErrorMessageForCode(status, code)) + `</section>`)
+	sb.WriteString(`<p><a data-action="back-to-surface" href="` + html.EscapeString(backURL) + `">Back to Investigation Timeline</a></p></main></body></html>`)
+	writeTimelineHTML(w, status, sb.String())
+}
+
+func mapTimelineMutationErr(err error, callerHasManagePerm bool) (int, string) {
+	if callerHasManagePerm && errors.Is(err, ErrTimelineUnauthorized) {
+		return http.StatusNotFound, "not-found"
+	}
+	switch {
+	case errors.Is(err, ErrTimelineInvalidInput):
+		return http.StatusBadRequest, "invalid-input"
+	case errors.Is(err, ErrTimelineUnauthorized), errors.Is(err, ErrTimelinePolicyReq):
+		return http.StatusForbidden, "forbidden"
+	case errors.Is(err, ErrTimelineNotFound):
+		return http.StatusNotFound, "not-found"
+	case errors.Is(err, ErrTimelineConflict):
+		return http.StatusConflict, "conflict"
+	case errors.Is(err, ErrTimelineInvariant):
+		return http.StatusUnprocessableEntity, "invariant-violation"
+	default:
+		return http.StatusServiceUnavailable, "unavailable"
+	}
+}
+
+func (h *timelineMutationsHTTPHandler) writePostErr(w http.ResponseWriter, r *http.Request, p PrincipalIdentity, meta timelineFormMeta, status int, code string) {
+	if wantsTimelineHTMLPost(r, meta.uiFlow) {
+		writeTimelineHTMLError(w, p, status, code, meta.caseID, meta.retPath)
+		return
+	}
+	writeTimelineJSON(w, status, map[string]string{"error": code})
+}
+
 func (h *timelineMutationsHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL == nil {
 		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-request"})
@@ -254,9 +374,16 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		return
 	}
 	for k, vals := range query {
-		if (k != "case_id" && k != "kind" && k != "q" && k != "from" && k != "to" && k != "limit" && k != "offset" && k != "return" && k != "ui_state") ||
+		if (k != "case_id" && k != "kind" && k != "q" && k != "from" && k != "to" && k != "limit" && k != "offset" && k != "return" && k != "ui_state" && k != "notice") ||
 			len(vals) != 1 || len(vals[0]) > 1024 || strings.ContainsAny(vals[0], "\x00\r\n") {
 			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-query-param"})
+			return
+		}
+	}
+	noticeCode := strings.TrimSpace(query.Get("notice"))
+	if noticeCode != "" {
+		if _, ok := timelineNoticeMessages[noticeCode]; !ok {
+			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-notice"})
 			return
 		}
 	}
@@ -356,7 +483,7 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		writeTimelineJSON(w, http.StatusOK, out)
 		return
 	}
-	writeTimelineHTML(w, http.StatusOK, renderInteractiveTimelineHTML(principal, caseID, result, revByID, effState, canManage, csrfTok, retPath))
+	writeTimelineHTML(w, http.StatusOK, renderInteractiveTimelineHTML(principal, caseID, result, revByID, effState, canManage, csrfTok, retPath, noticeCode))
 }
 
 func (h *timelineMutationsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request) (context.Context, PrincipalIdentity, string, bool) {
@@ -366,6 +493,10 @@ func (h *timelineMutationsHTTPHandler) authenticatePost(w http.ResponseWriter, r
 		return nil, PrincipalIdentity{}, "", false
 	}
 	if !checkTimelineSameOrigin(r) {
+		if wantsTimelineHTMLPost(r, "") {
+			writeTimelineHTMLError(w, PrincipalIdentity{}, http.StatusForbidden, "cross-origin-forbidden", "", "")
+			return nil, PrincipalIdentity{}, "", false
+		}
 		writeTimelineJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin-forbidden"})
 		return nil, PrincipalIdentity{}, "", false
 	}
@@ -399,34 +530,73 @@ func decodeStrictTimelineJSON(w http.ResponseWriter, r *http.Request, dst any) b
 	return true
 }
 
-func parseStrictTimelineForm(w http.ResponseWriter, r *http.Request, allowed map[string]bool) (url.Values, bool) {
+func parseStrictTimelineForm(w http.ResponseWriter, r *http.Request, p PrincipalIdentity, allowed map[string]bool) (url.Values, timelineFormMeta, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxTimelineMutationBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-form-body"})
-		return nil, false
+		if wantsTimelineHTMLPost(r, "") {
+			writeTimelineHTMLError(w, p, http.StatusBadRequest, "invalid-form-body", "", "")
+		} else {
+			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-form-body"})
+		}
+		return nil, timelineFormMeta{}, false
 	}
 	vals, err := url.ParseQuery(string(raw))
 	if err != nil {
-		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-form"})
-		return nil, false
+		if wantsTimelineHTMLPost(r, "") {
+			writeTimelineHTMLError(w, p, http.StatusBadRequest, "invalid-form", "", "")
+		} else {
+			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-form"})
+		}
+		return nil, timelineFormMeta{}, false
+	}
+	meta := timelineFormMeta{
+		uiFlow:  strings.TrimSpace(vals.Get("_ui_flow")),
+		retPath: safeTimelineReturnPath(vals.Get("_return")),
+		caseID:  strings.TrimSpace(vals.Get("_case_id")),
+	}
+	if meta.caseID == "" {
+		meta.caseID = strings.TrimSpace(vals.Get("case_id"))
+	}
+	if meta.uiFlow != "" && meta.uiFlow != "prg" {
+		if wantsTimelineHTMLPost(r, "") {
+			writeTimelineHTMLError(w, p, http.StatusBadRequest, "invalid-ui-flow", meta.caseID, meta.retPath)
+		} else {
+			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-ui-flow"})
+		}
+		return nil, timelineFormMeta{}, false
 	}
 	for k, v := range vals {
+		if k == "_ui_flow" || k == "_return" || k == "_case_id" {
+			if len(v) != 1 || len(v[0]) > 256 || strings.ContainsAny(v[0], "\x00\r\n") {
+				if wantsTimelineHTMLPost(r, meta.uiFlow) {
+					writeTimelineHTMLError(w, p, http.StatusBadRequest, "unsupported-form-field", meta.caseID, meta.retPath)
+				} else {
+					writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-form-field"})
+				}
+				return nil, timelineFormMeta{}, false
+			}
+			continue
+		}
 		if !allowed[k] || len(v) != 1 {
-			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-form-field"})
-			return nil, false
+			if wantsTimelineHTMLPost(r, meta.uiFlow) {
+				writeTimelineHTMLError(w, p, http.StatusBadRequest, "unsupported-form-field", meta.caseID, meta.retPath)
+			} else {
+				writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-form-field"})
+			}
+			return nil, timelineFormMeta{}, false
 		}
 	}
-	return vals, true
+	return vals, meta, true
 }
 
-func (h *timelineMutationsHTTPHandler) verifyPostCSRF(w http.ResponseWriter, r *http.Request, p PrincipalIdentity, bodyCSRF string) bool {
+func (h *timelineMutationsHTTPHandler) verifyPostCSRF(w http.ResponseWriter, r *http.Request, p PrincipalIdentity, meta timelineFormMeta, bodyCSRF string) bool {
 	tok := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
 	if tok == "" {
 		tok = strings.TrimSpace(bodyCSRF)
 	}
 	if !VerifyTimelineCSRFTokenForRequest(h.csrfSecret, p, r, tok) {
-		writeTimelineJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
+		h.writePostErr(w, r, p, meta, http.StatusForbidden, "csrf-invalid")
 		return false
 	}
 	return true
@@ -482,12 +652,14 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 		return
 	}
 	var payload createTimelineEntryHTTPReq
+	var meta timelineFormMeta
 	if ct == "application/json" {
 		if !decodeStrictTimelineJSON(w, r, &payload) {
 			return
 		}
+		meta.caseID = payload.CaseID
 	} else {
-		vals, ok := parseStrictTimelineForm(w, r, map[string]bool{
+		vals, parsedMeta, ok := parseStrictTimelineForm(w, r, principal, map[string]bool{
 			"_csrf": true, "entry_id": true, "case_id": true, "kind": true, "source_time": true,
 			"timezone": true, "source_ref": true, "provenance": true, "clock_uncertainty_ms": true,
 			"description": true, "rationale": true,
@@ -495,11 +667,12 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 		if !ok {
 			return
 		}
+		meta = parsedMeta
 		var unc int64
 		if rawUnc := strings.TrimSpace(vals.Get("clock_uncertainty_ms")); rawUnc != "" {
 			v, pErr := strconv.ParseInt(rawUnc, 10, 64)
 			if pErr != nil {
-				writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-clock-uncertainty"})
+				h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-clock-uncertainty")
 				return
 			}
 			unc = v
@@ -511,15 +684,17 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 			ClockUncertaintyMS: unc, Description: vals.Get("description"), Rationale: vals.Get("rationale"),
 		}
 	}
-	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
+	if !h.verifyPostCSRF(w, r, principal, meta, payload.CSRF) {
 		return
 	}
 	if !tlValidStrictID(payload.CaseID) {
-		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-input"})
+		h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-input")
 		return
 	}
+	meta.caseID = payload.CaseID
 	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.create", payload.CaseID); err != nil {
-		writeTimelineServiceError(w, err)
+		st, code := mapTimelineMutationErr(err, false)
+		h.writePostErr(w, r, principal, meta, st, code)
 		return
 	}
 	rec, err := h.cfg.Mutations.CreateEntry(ctx, principal, CreateTimelineEntryRequest{
@@ -529,7 +704,12 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 		Description: payload.Description, Rationale: payload.Rationale,
 	})
 	if err != nil {
-		writeTimelineMutationError(w, err, true)
+		st, code := mapTimelineMutationErr(err, true)
+		h.writePostErr(w, r, principal, meta, st, code)
+		return
+	}
+	if wantsTimelineHTMLPost(r, meta.uiFlow) {
+		writeTimelinePRGRedirect(w, buildTimelineRedirectURL(rec.CaseID, meta.retPath, "entry-created"), "View updated Investigation Timeline")
 		return
 	}
 	writeTimelineJSON(w, http.StatusCreated, map[string]any{"entry": rec})
@@ -556,12 +736,13 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 		return
 	}
 	var payload correctTimelineEntryHTTPReq
+	var meta timelineFormMeta
 	if ct == "application/json" {
 		if !decodeStrictTimelineJSON(w, r, &payload) {
 			return
 		}
 	} else {
-		vals, ok := parseStrictTimelineForm(w, r, map[string]bool{
+		vals, parsedMeta, ok := parseStrictTimelineForm(w, r, principal, map[string]bool{
 			"_csrf": true, "entry_id": true, "predecessor_id": true, "expected_rev": true, "kind": true,
 			"source_time": true, "timezone": true, "source_ref": true, "provenance": true,
 			"clock_uncertainty_ms": true, "description": true, "reason": true,
@@ -569,16 +750,17 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 		if !ok {
 			return
 		}
+		meta = parsedMeta
 		rev, rErr := strconv.ParseUint(strings.TrimSpace(vals.Get("expected_rev")), 10, 64)
 		if rErr != nil {
-			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-expected-rev"})
+			h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-expected-rev")
 			return
 		}
 		var unc int64
 		if rawUnc := strings.TrimSpace(vals.Get("clock_uncertainty_ms")); rawUnc != "" {
 			v, pErr := strconv.ParseInt(rawUnc, 10, 64)
 			if pErr != nil {
-				writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-clock-uncertainty"})
+				h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-clock-uncertainty")
 				return
 			}
 			unc = v
@@ -590,15 +772,16 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 			ClockUncertaintyMS: unc, Description: vals.Get("description"), Reason: vals.Get("reason"),
 		}
 	}
-	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
+	if !h.verifyPostCSRF(w, r, principal, meta, payload.CSRF) {
 		return
 	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.PredecessorID) {
-		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "expected-rev-required"})
+		h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "expected-rev-required")
 		return
 	}
 	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.correct", payload.PredecessorID); err != nil {
-		writeTimelineServiceError(w, err)
+		st, code := mapTimelineMutationErr(err, false)
+		h.writePostErr(w, r, principal, meta, st, code)
 		return
 	}
 	rec, err := h.cfg.Mutations.CorrectEntry(ctx, principal, CorrectTimelineEntryRequest{
@@ -608,7 +791,12 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 		Description: payload.Description, Reason: payload.Reason,
 	})
 	if err != nil {
-		writeTimelineMutationError(w, err, true)
+		st, code := mapTimelineMutationErr(err, true)
+		h.writePostErr(w, r, principal, meta, st, code)
+		return
+	}
+	if wantsTimelineHTMLPost(r, meta.uiFlow) {
+		writeTimelinePRGRedirect(w, buildTimelineRedirectURL(rec.CaseID, meta.retPath, "entry-corrected"), "View corrected Investigation Timeline")
 		return
 	}
 	writeTimelineJSON(w, http.StatusOK, map[string]any{"entry": rec})
@@ -627,20 +815,22 @@ func (h *timelineMutationsHTTPHandler) handleDisputeEntry(w http.ResponseWriter,
 		return
 	}
 	var payload disputeTimelineEntryHTTPReq
+	var meta timelineFormMeta
 	if ct == "application/json" {
 		if !decodeStrictTimelineJSON(w, r, &payload) {
 			return
 		}
 	} else {
-		vals, ok := parseStrictTimelineForm(w, r, map[string]bool{
+		vals, parsedMeta, ok := parseStrictTimelineForm(w, r, principal, map[string]bool{
 			"_csrf": true, "entry_id": true, "expected_rev": true, "reason": true,
 		})
 		if !ok {
 			return
 		}
+		meta = parsedMeta
 		rev, rErr := strconv.ParseUint(strings.TrimSpace(vals.Get("expected_rev")), 10, 64)
 		if rErr != nil {
-			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-expected-rev"})
+			h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-expected-rev")
 			return
 		}
 		payload = disputeTimelineEntryHTTPReq{
@@ -648,20 +838,26 @@ func (h *timelineMutationsHTTPHandler) handleDisputeEntry(w http.ResponseWriter,
 			ExpectedRevision: rev, Reason: vals.Get("reason"),
 		}
 	}
-	if !h.verifyPostCSRF(w, r, principal, payload.CSRF) {
+	if !h.verifyPostCSRF(w, r, principal, meta, payload.CSRF) {
 		return
 	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.EntryID) {
-		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "expected-rev-required"})
+		h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "expected-rev-required")
 		return
 	}
 	if err := authorizeTimelineMutation(ctx, h.cfg.Mutations.policy, principal, PermTimelineManage, "CAP-INV-110", "timeline-entry.dispute", payload.EntryID); err != nil {
-		writeTimelineServiceError(w, err)
+		st, code := mapTimelineMutationErr(err, false)
+		h.writePostErr(w, r, principal, meta, st, code)
 		return
 	}
 	rec, err := h.cfg.Mutations.DisputeEntryWithRevision(ctx, principal, payload.EntryID, payload.ExpectedRevision, payload.Reason)
 	if err != nil {
-		writeTimelineMutationError(w, err, true)
+		st, code := mapTimelineMutationErr(err, true)
+		h.writePostErr(w, r, principal, meta, st, code)
+		return
+	}
+	if wantsTimelineHTMLPost(r, meta.uiFlow) {
+		writeTimelinePRGRedirect(w, buildTimelineRedirectURL(rec.CaseID, meta.retPath, "entry-disputed"), "View disputed Investigation Timeline")
 		return
 	}
 	writeTimelineJSON(w, http.StatusOK, map[string]any{"entry": rec})
@@ -676,6 +872,7 @@ func renderInteractiveTimelineHTML(
 	canManage bool,
 	csrfTok string,
 	retPath string,
+	noticeCode string,
 ) string {
 	var sb strings.Builder
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Investigation Timeline</title></head><body>`)
@@ -690,6 +887,9 @@ func renderInteractiveTimelineHTML(
 		sb.WriteString(`<a data-context="return-link" href="` + html.EscapeString(retPath) + `">Return</a> `)
 	}
 	sb.WriteString(`</header><main><h1>Investigation Timeline</h1>`)
+	if msg, ok := timelineNoticeMessages[noticeCode]; ok {
+		sb.WriteString(`<section data-ui-notice="` + html.EscapeString(noticeCode) + `" role="status">` + html.EscapeString(msg) + `</section>`)
+	}
 	switch uiState {
 	case "loading":
 		sb.WriteString(`<section data-ui-state="loading" aria-busy="true" role="status">Loading timeline entries...</section>`)
@@ -726,6 +926,10 @@ func renderInteractiveTimelineHTML(
 		// Create Entry Form (strictly observed/inferred/user-action — never decision/response).
 		sb.WriteString(`<form method="POST" action="/investigate/timeline/entries" data-form="timeline-create">`)
 		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(`<input type="hidden" name="_ui_flow" value="prg">`)
+		if retPath != "" {
+			sb.WriteString(`<input type="hidden" name="_return" value="` + html.EscapeString(retPath) + `">`)
+		}
 		sb.WriteString(`<input type="hidden" name="case_id" value="` + html.EscapeString(caseID) + `">`)
 		sb.WriteString(`<select name="kind"` + disabled + `><option value="observed">observed</option><option value="inferred">inferred</option><option value="user-action">user-action</option></select>`)
 		sb.WriteString(`<input name="source_ref" placeholder="Source Ref"` + disabled + `>`)
@@ -742,6 +946,11 @@ func renderInteractiveTimelineHTML(
 			rev := revByID[e.ID]
 			sb.WriteString(`<form method="POST" action="/investigate/timeline/entries/correct" data-form="timeline-correct">`)
 			sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+			sb.WriteString(`<input type="hidden" name="_ui_flow" value="prg">`)
+			sb.WriteString(`<input type="hidden" name="_case_id" value="` + html.EscapeString(caseID) + `">`)
+			if retPath != "" {
+				sb.WriteString(`<input type="hidden" name="_return" value="` + html.EscapeString(retPath) + `">`)
+			}
 			sb.WriteString(`<input type="hidden" name="predecessor_id" value="` + html.EscapeString(e.ID) + `">`)
 			sb.WriteString(`<input type="hidden" name="expected_rev" value="` + strconv.FormatUint(rev, 10) + `">`)
 			sb.WriteString(`<input name="source_time" value="` + html.EscapeString(e.SourceTime) + `"` + disabled + `>`)
@@ -752,6 +961,11 @@ func renderInteractiveTimelineHTML(
 
 			sb.WriteString(`<form method="POST" action="/investigate/timeline/entries/dispute" data-form="timeline-dispute">`)
 			sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+			sb.WriteString(`<input type="hidden" name="_ui_flow" value="prg">`)
+			sb.WriteString(`<input type="hidden" name="_case_id" value="` + html.EscapeString(caseID) + `">`)
+			if retPath != "" {
+				sb.WriteString(`<input type="hidden" name="_return" value="` + html.EscapeString(retPath) + `">`)
+			}
 			sb.WriteString(`<input type="hidden" name="entry_id" value="` + html.EscapeString(e.ID) + `">`)
 			sb.WriteString(`<input type="hidden" name="expected_rev" value="` + strconv.FormatUint(rev, 10) + `">`)
 			sb.WriteString(`<input name="reason" placeholder="Dispute reason"` + disabled + `>`)

@@ -1,0 +1,189 @@
+package platformsettings
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T) {
+	h, sessions, _, _, _, csrfSecret, nowPtr := newTestSettingsHTTPStack(t)
+	now := *nowPtr
+
+	adminAuth := testAdminAuth("admin-prg", "tenant-a", "env-prod")
+	adminAuth.StepUpVerified = true
+	adminAuth.StepUpVerifiedAt = now.Add(-2 * time.Minute)
+	approverAuth := testAdminAuth("approver-prg", "tenant-a", "env-prod")
+	approverAuth.StepUpVerified = true
+	approverAuth.StepUpVerifiedAt = now.Add(-2 * time.Minute)
+	offlineAuth := testAdminAuth("offline-prg", "tenant-a", "env-prod")
+	offlineAuth.Offline = true
+
+	if err := sessions.RegisterSession("tok-admin-prg", adminAuth, now.Add(time.Hour)); err != nil {
+		t.Fatalf("RegisterSession admin: %v", err)
+	}
+	if err := sessions.RegisterSession("tok-approver-prg", approverAuth, now.Add(time.Hour)); err != nil {
+		t.Fatalf("RegisterSession approver: %v", err)
+	}
+	if err := sessions.RegisterSession("tok-offline-prg", offlineAuth, now.Add(time.Hour)); err != nil {
+		t.Fatalf("RegisterSession offline: %v", err)
+	}
+	sessions.SetStepUp("admin-prg", "tenant-a", true, now, "mfa-admin-prg")
+	sessions.SetStepUp("approver-prg", "tenant-a", true, now, "mfa-approver-prg")
+
+	csrfFor := func(tok string, a AuthContext) string {
+		r := httptest.NewRequest(http.MethodGet, "https://cmdr.local/settings/secrets", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		return ComputeSettingsCSRFTokenForRequest(csrfSecret, a, r)
+	}
+	csrfAdmin := csrfFor("tok-admin-prg", adminAuth)
+	csrfApprover := csrfFor("tok-approver-prg", approverAuth)
+	csrfOffline := csrfFor("tok-offline-prg", offlineAuth)
+
+	postForm := func(path, tok, accept string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	getPage := func(path, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Rendered secrets page embeds _ui_flow=prg and _return on forms.
+	listRec := getPage("/settings/secrets?return=/studio/tools", "tok-admin-prg")
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `name="_ui_flow" value="prg"`) ||
+		!strings.Contains(listRec.Body.String(), `name="_return" value="/studio/tools"`) {
+		t.Fatalf("expected rendered form with _ui_flow=prg and _return, got %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	// 2. Context project HTML form -> 303 See Other to /settings/context?notice=context-projected&return=/studio/tools.
+	rCtx := postForm("/settings/context/project", "tok-admin-prg", "text/html", url.Values{
+		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"}, "_return": {"/studio/tools"},
+		"source_product": {"Platform Settings"}, "destination_product": {"Platform Settings"}, "return_origin": {"/settings/context"},
+	})
+	if rCtx.Code != http.StatusSeeOther || !strings.Contains(rCtx.Header().Get("Location"), "notice=context-projected") ||
+		!strings.Contains(rCtx.Header().Get("Location"), "return=%2Fstudio%2Ftools") {
+		t.Fatalf("context project PRG failed: %d loc=%q body=%s", rCtx.Code, rCtx.Header().Get("Location"), rCtx.Body.String())
+	}
+	if fCtx := getPage(rCtx.Header().Get("Location"), "tok-admin-prg"); fCtx.Code != http.StatusOK || !strings.Contains(fCtx.Body.String(), `data-ui-notice="context-projected"`) {
+		t.Fatalf("followed context PRG missing confirmation banner: %d", fCtx.Code)
+	}
+
+	// 3. Secret register -> 303 to detail, validate -> 303, transition (by approver SoD) -> 303, double-submit transition -> 409 HTML!
+	rReg := postForm("/settings/secrets/register", "tok-admin-prg", "text/html", url.Values{
+		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"}, "_return": {"/studio/tools"},
+		"ref_id": {"sec-prg-1"}, "secret_type": {"api-token"}, "opaque_locator": {"vault://prod/sec-prg-1"},
+		"purpose": {"edr-connector"}, "reason": {"register via browser"},
+	})
+	if rReg.Code != http.StatusSeeOther || !strings.HasPrefix(rReg.Header().Get("Location"), "/settings/secrets/sec-prg-1?") ||
+		!strings.Contains(rReg.Header().Get("Location"), "notice=secret-registered") {
+		t.Fatalf("secret register PRG failed: %d loc=%q body=%s", rReg.Code, rReg.Header().Get("Location"), rReg.Body.String())
+	}
+	if fSec := getPage(rReg.Header().Get("Location"), "tok-admin-prg"); fSec.Code != http.StatusOK ||
+		!strings.Contains(fSec.Body.String(), `data-ui-notice="secret-registered"`) ||
+		!strings.Contains(fSec.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("followed secret detail missing notice/return: %d", fSec.Code)
+	}
+
+	rVal := postForm("/settings/secrets/validate", "tok-admin-prg", "text/html", url.Values{
+		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"}, "ref_id": {"sec-prg-1"},
+	})
+	if rVal.Code != http.StatusSeeOther || !strings.Contains(rVal.Header().Get("Location"), "notice=secret-validated") {
+		t.Fatalf("secret validate PRG failed: %d loc=%q", rVal.Code, rVal.Header().Get("Location"))
+	}
+
+	transVals := url.Values{
+		"_csrf": {csrfApprover}, "_ui_flow": {"prg"}, "_return": {"/studio/tools"},
+		"ref_id": {"sec-prg-1"}, "expected_version": {"1"}, "target_state": {"active"}, "reason": {"activate ref"},
+	}
+	rTrans := postForm("/settings/secrets/transition", "tok-approver-prg", "text/html", transVals)
+	if rTrans.Code != http.StatusSeeOther || !strings.Contains(rTrans.Header().Get("Location"), "notice=secret-transitioned") {
+		t.Fatalf("secret transition PRG failed: %d loc=%q body=%s", rTrans.Code, rTrans.Header().Get("Location"), rTrans.Body.String())
+	}
+	// Double-submit stale version -> 409 HTML conflict banner (NEVER raw JSON)!
+	rDouble := postForm("/settings/secrets/transition", "tok-approver-prg", "text/html", transVals)
+	if rDouble.Code != http.StatusConflict || !strings.Contains(rDouble.Header().Get("Content-Type"), "text/html") ||
+		!strings.Contains(rDouble.Body.String(), `data-ui-state="error"`) || !strings.Contains(rDouble.Body.String(), `data-action="back-to-surface"`) {
+		t.Fatalf("double-submit expected 409 HTML, got %d ct=%s body=%s", rDouble.Code, rDouble.Header().Get("Content-Type"), rDouble.Body.String())
+	}
+
+	// Secret handoff PRG -> 303.
+	rHandoff := postForm("/settings/secrets/handoff", "tok-approver-prg", "text/html", url.Values{
+		"_csrf": {csrfApprover}, "_ui_flow": {"prg"},
+		"ref_id": {"sec-prg-1"}, "operation": {"rotate-underlying-secret"},
+		"target_technical_owner": {"vault-owner-1"}, "reason": {"scheduled rotation"},
+	})
+	if rHandoff.Code != http.StatusSeeOther || !strings.Contains(rHandoff.Header().Get("Location"), "notice=secret-handoff-prepared") {
+		t.Fatalf("secret handoff PRG failed: %d loc=%q body=%s", rHandoff.Code, rHandoff.Header().Get("Location"), rHandoff.Body.String())
+	}
+
+	// 4. Dependency upsert + revoke PRG preserving _kind and _return!
+	rDep := postForm("/settings/dependencies/upsert", "tok-admin-prg", "text/html", url.Values{
+		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"}, "_return": {"/studio/tools"}, "_kind": {"provider"},
+		"ref_id": {"dep-prg-1"}, "kind": {"provider"}, "display_name": {"SIEM Provider"},
+		"health_state": {"available"}, "authoritative_source": {"health-svc"}, "evidence_ref": {"ev-h1"},
+	})
+	if rDep.Code != http.StatusSeeOther || !strings.Contains(rDep.Header().Get("Location"), "/settings/dependencies/dep-prg-1") ||
+		!strings.Contains(rDep.Header().Get("Location"), "notice=dependency-upserted") {
+		t.Fatalf("dep upsert PRG failed: %d loc=%q body=%s", rDep.Code, rDep.Header().Get("Location"), rDep.Body.String())
+	}
+	rRev := postForm("/settings/dependencies/revoke", "tok-admin-prg", "text/html", url.Values{
+		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"}, "ref_id": {"dep-prg-1"},
+		"expected_version": {"1"}, "revoked": {"true"}, "reason": {"decommissioned"},
+	})
+	if rRev.Code != http.StatusSeeOther || !strings.Contains(rRev.Header().Get("Location"), "notice=dependency-revocation-updated") {
+		t.Fatalf("dep revoke PRG failed: %d loc=%q body=%s", rRev.Code, rRev.Header().Get("Location"), rRev.Body.String())
+	}
+
+	// 5. Raw secret rejection (400 HTML), offline mutation (409 HTML), invalid CSRF (403 HTML), invalid notice (400).
+	rRaw := postForm("/settings/secrets/register", "tok-admin-prg", "text/html", url.Values{
+		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"},
+		"ref_id": {"sec-raw-bad"}, "secret_type": {"api-token"},
+		"opaque_locator": {"ghp_1234567890abcdef1234567890abcdef1234"},
+		"purpose":        {"bad"}, "reason": {"bad"},
+	})
+	if rRaw.Code != http.StatusBadRequest || !strings.Contains(rRaw.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rRaw.Body.String(), "ghp_123456") {
+		t.Fatalf("raw secret HTML error failed: %d ct=%s", rRaw.Code, rRaw.Header().Get("Content-Type"))
+	}
+	rOff := postForm("/settings/dependencies/upsert", "tok-offline-prg", "text/html", url.Values{
+		"_csrf": {csrfOffline}, "_ui_flow": {"prg"}, "ref_id": {"dep-off"}, "kind": {"provider"},
+		"display_name": {"Off"}, "health_state": {"available"}, "authoritative_source": {"s"}, "evidence_ref": {"e"},
+	})
+	if rOff.Code != http.StatusConflict || !strings.Contains(rOff.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("offline HTML error expected 409 HTML, got %d", rOff.Code)
+	}
+	if rBadNotice := getPage("/settings/secrets?notice=evil", "tok-admin-prg"); rBadNotice.Code != http.StatusBadRequest {
+		t.Fatalf("invalid notice expected 400, got %d", rBadNotice.Code)
+	}
+
+	// 6. Explicit Accept: application/json keeps 100% JSON API contract!
+	rJSON := postForm("/settings/dependencies/upsert", "tok-admin-prg", "application/json", url.Values{
+		"_csrf": {csrfAdmin}, "ref_id": {"dep-json-1"}, "kind": {"provider"}, "display_name": {"JSON Dep"},
+		"health_state": {"available"}, "authoritative_source": {"health-svc"}, "evidence_ref": {"ev-h2"},
+	})
+	if rJSON.Code != http.StatusOK || !strings.Contains(rJSON.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("JSON API upsert expected 200 JSON, got %d ct=%s", rJSON.Code, rJSON.Header().Get("Content-Type"))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rJSON.Body.Bytes(), &out); err != nil || out["dependency"] == nil {
+		t.Fatalf("expected valid JSON dependency, got %v %s", err, rJSON.Body.String())
+	}
+}

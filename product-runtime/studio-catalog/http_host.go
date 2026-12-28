@@ -196,6 +196,98 @@ func studioWantsJSON(r *http.Request) bool {
 	return strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html")
 }
 
+func studioWantsHTMLPost(r *http.Request, uiFlow string) bool {
+	if r == nil {
+		return false
+	}
+	acc := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(acc, "application/json") && !strings.Contains(acc, "text/html") {
+		return false
+	}
+	if strings.Contains(acc, "text/html") {
+		return true
+	}
+	return uiFlow == "prg"
+}
+
+func buildStudioRedirectURL(basePath string, meta studioFormMeta, notice string) string {
+	q := url.Values{}
+	if safeRet := safeStudioReturnPath(meta.retPath); safeRet != "" {
+		q.Set("return", safeRet)
+	}
+	if basePath == "/studio/library" && meta.kind != "" && IsValidAssetKind(AssetKind(meta.kind)) {
+		q.Set("kind", meta.kind)
+	}
+	if basePath == "/studio/skills" && meta.state != "" {
+		q.Set("state", meta.state)
+	}
+	if (strings.HasPrefix(basePath, "/studio/tools/") || strings.HasPrefix(basePath, "/studio/skills/")) && meta.version != "" {
+		q.Set("version", meta.version)
+	}
+	if _, ok := studioNoticeMessages[notice]; ok {
+		q.Set("notice", notice)
+	}
+	if enc := q.Encode(); enc != "" {
+		return basePath + "?" + enc
+	}
+	return basePath
+}
+
+func studioFallbackPathForRoute(p string, meta studioFormMeta) string {
+	switch {
+	case strings.HasPrefix(p, "/studio/library"):
+		if meta.refID != "" && validateStoreIdentifier(meta.refID, "asset_id") == nil {
+			if meta.kind != "" && IsValidAssetKind(AssetKind(meta.kind)) {
+				return "/studio/library/" + meta.kind + "/" + meta.refID
+			}
+			return "/studio/library/" + meta.refID
+		}
+		return "/studio/library"
+	case strings.HasPrefix(p, "/studio/tools"):
+		if meta.refID != "" && validateStoreIdentifier(meta.refID, "tool_id") == nil {
+			return "/studio/tools/" + meta.refID
+		}
+		return "/studio/tools"
+	case strings.HasPrefix(p, "/studio/tool-calls"):
+		if meta.refID != "" && validateStoreIdentifier(meta.refID, "call_id") == nil {
+			return "/studio/tool-calls/" + meta.refID
+		}
+		return "/studio/tool-calls"
+	case strings.HasPrefix(p, "/studio/skills"):
+		if meta.refID != "" && validateStoreIdentifier(meta.refID, "skill_id") == nil {
+			return "/studio/skills/" + meta.refID
+		}
+		return "/studio/skills"
+	case strings.HasPrefix(p, "/studio/control-room"):
+		return "/studio/control-room"
+	default:
+		return "/studio/library"
+	}
+}
+
+func writeStudioPostSuccess(w http.ResponseWriter, r *http.Request, meta studioFormMeta, jsonStatus int, jsonPayload any, targetPath, notice string) {
+	if studioWantsHTMLPost(r, meta.uiFlow) {
+		loc := buildStudioRedirectURL(targetPath, meta, notice)
+		w.Header().Set("Location", loc)
+		writeStudioHTML(w, http.StatusSeeOther, wrapStudioHTMLDoc("CMDR Studio — Updated", `<main><section data-ui-redirect="true" role="status"><a href="`+escStudio(loc)+`">Continue to CMDR Studio</a></section></main>`))
+		return
+	}
+	writeStudioJSON(w, jsonStatus, jsonPayload)
+}
+
+func writeStudioPostError(w http.ResponseWriter, r *http.Request, auth AuthContext, meta studioFormMeta, env *ErrorEnvelope, fallbackPath string) {
+	if studioWantsHTMLPost(r, meta.uiFlow) {
+		st := http.StatusBadRequest
+		if env != nil && env.HTTPStatus != 0 {
+			st = env.HTTPStatus
+		}
+		backURL := buildStudioRedirectURL(fallbackPath, meta, "")
+		writeStudioHTML(w, st, renderStudioPostErrorHTML(auth, env, backURL, meta.retPath))
+		return
+	}
+	writeStudioErrorEnvelope(w, env)
+}
+
 func studioPathBlockedExecutionVerb(p string) (string, bool) {
 	if !strings.HasPrefix(p, "/studio/") {
 		return "", false
@@ -278,7 +370,7 @@ func (h *studioHTTPHandler) rejectExecutionBlocked(w http.ResponseWriter, r *htt
 		env = NewExecutionBlockedError(verb, GenerateCorrelationID())
 	}
 	env.HTTPStatus = http.StatusBadRequest
-	if studioWantsJSON(r) || r.Method == http.MethodPost {
+	if studioWantsJSON(r) || (r.Method == http.MethodPost && !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")) {
 		writeStudioErrorEnvelope(w, env)
 		return
 	}
@@ -370,7 +462,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	}
 	for k, vs := range q {
 		switch k {
-		case "ui_state", "return", "q", "kind", "version", "state":
+		case "ui_state", "return", "q", "kind", "version", "state", "notice":
 			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
@@ -393,6 +485,13 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			return
 		}
 	}
+	noticeCode := strings.TrimSpace(q.Get("notice"))
+	if noticeCode != "" {
+		if _, ok := studioNoticeMessages[noticeCode]; !ok {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid notice", GenerateCorrelationID(), http.StatusBadRequest, false))
+			return
+		}
+	}
 	uiState := q.Get("ui_state")
 	if !validStudioUIState(uiState) {
 		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid ui_state", GenerateCorrelationID(), http.StatusBadRequest, false))
@@ -412,7 +511,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 
 	switch {
 	case p == "/studio/skills" || strings.HasPrefix(p, "/studio/skills/"):
-		h.serveSkillGet(w, r, ctx, auth, p, q, uiState, corrID, csrfTok, retPath, offline, wantsJSON)
+		h.serveSkillGet(w, r, ctx, auth, p, q, uiState, corrID, csrfTok, retPath, noticeCode, offline, wantsJSON)
 		return
 
 	case p == "/studio/library":
@@ -464,7 +563,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioLibraryListHTML(auth, view, queryStr, kindStr, eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioLibraryListHTML(auth, view, queryStr, kindStr, eff, corrID, csrfTok, retPath, noticeCode, offline))
 
 	case strings.HasPrefix(p, "/studio/library/"):
 		tail := strings.TrimPrefix(p, "/studio/library/")
@@ -534,7 +633,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioLibraryDetailHTML(auth, safeAsset, restricted, hist, eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioLibraryDetailHTML(auth, safeAsset, restricted, hist, eff, corrID, csrfTok, retPath, noticeCode, offline))
 
 	case p == "/studio/tools":
 		if !auth.HasPermission(PermStudioLibraryRead) {
@@ -592,7 +691,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioToolsListHTML(auth, visible, eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioToolsListHTML(auth, visible, eff, corrID, csrfTok, retPath, noticeCode, offline))
 
 	case strings.HasPrefix(p, "/studio/tools/"):
 		toolID := strings.TrimPrefix(p, "/studio/tools/")
@@ -681,7 +780,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioToolDetailHTML(auth, safeResp.Tool, versions, inContract, outContract, bindings, eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioToolDetailHTML(auth, safeResp.Tool, versions, inContract, outContract, bindings, eff, corrID, csrfTok, retPath, noticeCode, offline))
 
 	case p == "/studio/tool-calls":
 		calls, errEnv := h.cfg.ToolCallSvc.ListToolCalls(ctx, auth, auth.TenantID)
@@ -712,7 +811,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioToolCallsListHTML(auth, calls, eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioToolCallsListHTML(auth, calls, eff, corrID, csrfTok, retPath, noticeCode, offline))
 
 	case strings.HasPrefix(p, "/studio/tool-calls/"):
 		callID := strings.TrimPrefix(p, "/studio/tool-calls/")
@@ -757,7 +856,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				}
 			}
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioToolCallDetailHTML(auth, view, callInputContract, eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioToolCallDetailHTML(auth, view, callInputContract, eff, corrID, csrfTok, retPath, noticeCode, offline))
 
 	case p == "/studio/control-room":
 		calls, errEnv := h.cfg.ToolCallSvc.ListToolCalls(ctx, auth, auth.TenantID)
@@ -813,51 +912,52 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioControlRoomHTML(auth, views, eff, corrID, csrfTok, retPath, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioControlRoomHTML(auth, views, eff, corrID, csrfTok, retPath, noticeCode, offline))
 	}
 }
 
-func (h *studioHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request, dst any, allowOffline bool) (context.Context, AuthContext, bool) {
+func (h *studioHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Request, dst any, allowOffline bool) (context.Context, AuthContext, studioFormMeta, bool) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "method not allowed", GenerateCorrelationID(), http.StatusMethodNotAllowed, false))
-		return nil, AuthContext{}, false
+		return nil, AuthContext{}, studioFormMeta{}, false
 	}
 	if !checkStudioSameOrigin(r) {
-		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "cross-origin request forbidden", GenerateCorrelationID(), http.StatusForbidden, false))
-		return nil, AuthContext{}, false
+		writeStudioPostError(w, r, AuthContext{}, studioFormMeta{}, NewError(ErrorCodePermissionDenied, "cross-origin request forbidden", GenerateCorrelationID(), http.StatusForbidden, false), studioFallbackPathForRoute(r.URL.Path, studioFormMeta{}))
+		return nil, AuthContext{}, studioFormMeta{}, false
 	}
 	ctx, auth, sErr := h.cfg.Sessions.ResolveStudioSession(r)
 	if sErr != nil || ctx == nil || ctx.Err() != nil {
 		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "unauthorized", GenerateCorrelationID(), http.StatusUnauthorized, false))
-		return nil, AuthContext{}, false
+		return nil, AuthContext{}, studioFormMeta{}, false
 	}
-	csrfField, blockedVerb, st := decodeStudioPostBody(w, r, dst)
+	csrfField, meta, blockedVerb, st := decodeStudioPostBody(w, r, dst)
+	fallback := studioFallbackPathForRoute(r.URL.Path, meta)
 	if blockedVerb != "" {
 		h.rejectExecutionBlocked(w, r, ctx, auth, blockedVerb)
-		return nil, AuthContext{}, false
+		return nil, AuthContext{}, meta, false
 	}
 	if st != http.StatusOK {
-		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid request body", GenerateCorrelationID(), st, false))
-		return nil, AuthContext{}, false
+		writeStudioPostError(w, r, auth, meta, NewError(ErrorCodeInvalidInput, "invalid request body", GenerateCorrelationID(), st, false), fallback)
+		return nil, AuthContext{}, meta, false
 	}
 	csrfHdr := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
 	csrfCand := csrfField
 	if csrfCand == "" {
 		csrfCand = csrfHdr
 	} else if csrfHdr != "" && subtle.ConstantTimeCompare([]byte(csrfCand), []byte(csrfHdr)) != 1 {
-		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "csrf token mismatch", GenerateCorrelationID(), http.StatusForbidden, false))
-		return nil, AuthContext{}, false
+		writeStudioPostError(w, r, auth, meta, NewError(ErrorCodePermissionDenied, "csrf token mismatch", GenerateCorrelationID(), http.StatusForbidden, false), fallback)
+		return nil, AuthContext{}, meta, false
 	}
 	if !VerifyStudioCSRFTokenForRequest(h.csrfSecret, auth, r, csrfCand) {
-		writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "invalid csrf token", GenerateCorrelationID(), http.StatusForbidden, false))
-		return nil, AuthContext{}, false
+		writeStudioPostError(w, r, auth, meta, NewError(ErrorCodePermissionDenied, "invalid csrf token", GenerateCorrelationID(), http.StatusForbidden, false), fallback)
+		return nil, AuthContext{}, meta, false
 	}
 	if !allowOffline && IsStudioOffline(ctx) {
-		writeStudioErrorEnvelope(w, NewError(ErrorCodeConcurrencyConflict, "offline read-only mode forbids mutations", GenerateCorrelationID(), http.StatusConflict, true))
-		return nil, AuthContext{}, false
+		writeStudioPostError(w, r, auth, meta, NewError(ErrorCodeConcurrencyConflict, "offline read-only mode forbids mutations", GenerateCorrelationID(), http.StatusConflict, true), fallback)
+		return nil, AuthContext{}, meta, false
 	}
-	return ctx, auth, true
+	return ctx, auth, meta, true
 }
 
 func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p string) {
@@ -868,18 +968,23 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		resp, err := h.cfg.CatalogSvc.ValidateMetadata(ctx, auth, ValidateMetadataRequest{
 			TenantRef: auth.TenantID, AssetID: in.AssetID, CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, resp)
+		target := "/studio/library"
+		if validateStoreIdentifier(in.AssetID, "asset_id") == nil {
+			target = "/studio/library/" + in.AssetID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, resp, target, "metadata-validated")
 
 	case "/studio/library/metadata":
 		type reqT struct {
@@ -897,12 +1002,13 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID      string             `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		if in.ExpectedRevision == 0 {
-			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "expected_revision > 0 is required for optimistic concurrency (A07)", GenerateCorrelationID(), http.StatusBadRequest, false))
+			writeStudioPostError(w, r, auth, meta, NewError(ErrorCodeInvalidInput, "expected_revision > 0 is required for optimistic concurrency (A07)", GenerateCorrelationID(), http.StatusBadRequest, false), fallback)
 			return
 		}
 		resp, err := h.cfg.CatalogSvc.UpdateDraftMetadata(ctx, auth, UpdateDraftMetadataRequest{
@@ -914,13 +1020,17 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Reason: in.Reason, CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
 		if resp != nil {
 			resp.Asset = sanitizeAssetForHTTP(resp.Asset)
 		}
-		writeStudioJSON(w, http.StatusOK, resp)
+		target := fallback
+		if resp != nil && resp.Asset != nil && validateStoreIdentifier(resp.Asset.ID, "asset_id") == nil {
+			target = "/studio/library/" + string(resp.Asset.Type) + "/" + resp.Asset.ID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, resp, target, "metadata-updated")
 
 	case "/studio/library/assign-owner":
 		type reqT struct {
@@ -931,12 +1041,13 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID    string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		if in.ExpectedRevision == 0 {
-			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "expected_revision > 0 is required for optimistic concurrency (A07)", GenerateCorrelationID(), http.StatusBadRequest, false))
+			writeStudioPostError(w, r, auth, meta, NewError(ErrorCodeInvalidInput, "expected_revision > 0 is required for optimistic concurrency (A07)", GenerateCorrelationID(), http.StatusBadRequest, false), fallback)
 			return
 		}
 		resp, err := h.cfg.CatalogSvc.AssignOwner(ctx, auth, AssignOwnerRequest{
@@ -944,13 +1055,13 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			NewOwner: in.NewOwner, Actor: auth.PrincipalID, Reason: in.Reason, CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
 		if resp != nil {
 			resp.Asset = sanitizeAssetForHTTP(resp.Asset)
 		}
-		writeStudioJSON(w, http.StatusOK, resp)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, resp, fallback, "owner-assigned")
 
 	case "/studio/library/supersede":
 		type reqT struct {
@@ -960,7 +1071,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -969,10 +1080,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Actor: auth.PrincipalID, Reason: in.Reason, CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), "/studio/library")
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, resp)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, resp, "/studio/library", "asset-superseded")
 
 	case "/studio/library/clone-prep":
 		type reqT struct {
@@ -981,7 +1092,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID   string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -991,13 +1102,13 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			ClonedBy: auth.PrincipalID, CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), "/studio/library")
 			return
 		}
 		if resp != nil {
 			resp.DraftClone.PrefilledMetadata = sanitizeAssetForHTTP(resp.DraftClone.PrefilledMetadata)
 		}
-		writeStudioJSON(w, http.StatusOK, resp)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, resp, "/studio/library", "clone-prepared")
 
 	case "/studio/tools/create":
 		type reqT struct {
@@ -1024,7 +1135,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Reason              string               `json:"reason,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -1043,10 +1154,15 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			SideEffects: in.SideEffects, Limitations: in.Limitations, Reason: in.Reason,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), "/studio/tools")
 			return
 		}
-		writeStudioJSON(w, http.StatusCreated, map[string]any{"tool": sanitizeToolForHTTP(tl), "is_executable": false})
+		safeTL := sanitizeToolForHTTP(tl)
+		target := "/studio/tools"
+		if safeTL != nil && validateStoreIdentifier(safeTL.ID, "tool_id") == nil {
+			target = "/studio/tools/" + safeTL.ID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, map[string]any{"tool": safeTL, "is_executable": false}, target, "tool-created")
 
 	case "/studio/tools/update":
 		type reqT struct {
@@ -1073,10 +1189,11 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Reason              string                `json:"reason,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		tl, err := h.cfg.ToolSvc.UpdateDraftTool(ctx, &auth, &UpdateDraftToolRequest{
 			TenantRef: TenantRef(auth.TenantID), ToolID: in.ToolID,
 			Name: in.Name, DisplayName: in.DisplayName, Description: in.Description,
@@ -1089,10 +1206,15 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			SideEffects: in.SideEffects, Limitations: in.Limitations, Reason: in.Reason,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{"tool": sanitizeToolForHTTP(tl), "is_executable": false})
+		safeTL := sanitizeToolForHTTP(tl)
+		target := fallback
+		if safeTL != nil && validateStoreIdentifier(safeTL.ID, "tool_id") == nil {
+			target = "/studio/tools/" + safeTL.ID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"tool": safeTL, "is_executable": false}, target, "tool-updated")
 
 	case "/studio/tools/validate":
 		type reqT struct {
@@ -1100,18 +1222,19 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Tool   *ToolDefinition `json:"tool,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		res, err := h.cfg.ToolSvc.ValidateToolContract(ctx, &auth, &ValidateToolContractRequest{
 			TenantRef: TenantRef(auth.TenantID), ToolID: in.ToolID, Tool: in.Tool,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, res)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "tool-validated")
 
 	case "/studio/tools/runtime-availability":
 		type reqT struct {
@@ -1120,25 +1243,26 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Status      RuntimeAvailabilityStatus `json:"status"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		if h.cfg.RuntimeHealthReporterResolver == nil {
-			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "server runtime health reporter resolver is not configured", GenerateCorrelationID(), http.StatusForbidden, false))
+			writeStudioPostError(w, r, auth, meta, NewError(ErrorCodePermissionDenied, "server runtime health reporter resolver is not configured", GenerateCorrelationID(), http.StatusForbidden, false), fallback)
 			return
 		}
 		reporter, repOK := h.cfg.RuntimeHealthReporterResolver(r, auth)
 		if !repOK {
-			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "caller is not an authenticated runtime health reporter", GenerateCorrelationID(), http.StatusForbidden, false))
+			writeStudioPostError(w, r, auth, meta, NewError(ErrorCodePermissionDenied, "caller is not an authenticated runtime health reporter", GenerateCorrelationID(), http.StatusForbidden, false), fallback)
 			return
 		}
 		ctx = WithAuthenticatedRuntimeHealthReporter(ctx, reporter)
 		if err := h.cfg.ToolSvc.SetVersionRuntimeAvailability(ctx, &auth, TenantRef(auth.TenantID), in.ToolID, in.ToolVersion, in.Status); err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{"updated": true, "tool_id": in.ToolID, "tool_version": in.ToolVersion})
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"updated": true, "tool_id": in.ToolID, "tool_version": in.ToolVersion}, fallback, "tool-availability-updated")
 
 	case "/studio/tools/inputs/validate":
 		type reqT struct {
@@ -1151,16 +1275,16 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID        string             `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
-		// SET-06: Attach server-verified Platform Settings consumer context derived strictly from auth!
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
 		out, err := h.cfg.ToolInputSvc.ValidateInputBindings(ctx, &auth, &ValidateInputBindingsRequest{
 			TenantRef: TenantRef(auth.TenantID), EnvironmentID: envID, ToolID: in.ToolID,
@@ -1169,10 +1293,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, out)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, out, fallback, "tool-inputs-validated")
 
 	case "/studio/tools/inputs/prepare":
 		type reqT struct {
@@ -1185,13 +1309,14 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID string             `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
@@ -1201,10 +1326,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			BaseBindings: in.BaseBindings, Corrections: in.Corrections, CorrelationID: in.CorrelationID,
 		})
 		if err != nil {
-			writeStudioErrorEnvelope(w, mapStudioErrToEnvelope(err))
+			writeStudioPostError(w, r, auth, meta, mapStudioErrToEnvelope(err), fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, out)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, out, fallback, "tool-inputs-prepared")
 
 	case "/studio/tools/outputs/register":
 		type reqT struct {
@@ -1212,7 +1337,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID string             `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
@@ -1222,10 +1347,14 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		reg, errEnv := h.cfg.ToolOutputSvc.RegisterOutputContract(ctx, &auth, in.Contract, in.CorrelationID)
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, "/studio/tools")
 			return
 		}
-		writeStudioJSON(w, http.StatusCreated, map[string]any{"contract": reg})
+		target := "/studio/tools"
+		if reg != nil && validateStoreIdentifier(reg.ToolID, "tool_id") == nil {
+			target = "/studio/tools/" + reg.ToolID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, map[string]any{"contract": reg}, target, "tool-output-registered")
 
 	case "/studio/tools/outputs/evaluate":
 		type reqT struct {
@@ -1234,16 +1363,17 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			InlineContract *ToolOutputContract     `json:"inline_contract,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		out, errEnv := h.cfg.ToolOutputSvc.EvaluateTechnicalOutcome(ctx, &auth, TenantRef(auth.TenantID), in.ToolID, in.Raw, in.InlineContract)
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{"outcome": out, "auto_promoted": false})
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"outcome": out, "auto_promoted": false}, fallback, "tool-output-evaluated")
 
 	case "/studio/tools/outputs/explain-error":
 		type reqT struct {
@@ -1251,16 +1381,16 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Contract *ToolOutputContract   `json:"contract,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
 		expl, errEnv := h.cfg.ToolOutputSvc.ExplainToolError(ctx, &auth, TenantRef(auth.TenantID), in.Outcome, in.Contract)
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, "/studio/tools")
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, expl)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, expl, "/studio/tools", "tool-error-explained")
 
 	case "/studio/tools/outputs/consumer-link":
 		type reqT struct {
@@ -1274,19 +1404,18 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID    string                  `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		envRef := strings.TrimSpace(in.EnvironmentRef)
 		if envRef == "" {
 			envRef = auth.EnvironmentID
 		}
-		// Re-evaluate strictly server-side against canonical output contract + ToolCall provenance verifier
-		// so clients can NEVER forge or bypass the unexported evaluatedStamp seal (CAP-STD-005 §20).
 		sealedOutcome, evalErr := h.cfg.ToolOutputSvc.EvaluateTechnicalOutcome(ctx, &auth, TenantRef(auth.TenantID), in.ToolID, in.Raw, nil)
 		if evalErr != nil {
-			writeStudioErrorEnvelope(w, evalErr)
+			writeStudioPostError(w, r, auth, meta, evalErr, fallback)
 			return
 		}
 		link, errEnv := h.cfg.ToolOutputSvc.PrepareConsumerOutputLink(ctx, &auth, ConsumerOutputLinkRequest{
@@ -1296,10 +1425,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			AutoCreateObject: in.AutoCreateObject, CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, link)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, link, fallback, "tool-consumer-linked")
 
 	case "/studio/tools/eligibility":
 		type reqT struct {
@@ -1312,13 +1441,14 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID             string         `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
 		stampStudioBindingScopes(in.Bindings, auth.TenantID, envID)
@@ -1330,10 +1460,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, res)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "tool-eligibility-evaluated")
 
 	case "/studio/tools/dependencies/validate":
 		type reqT struct {
@@ -1346,13 +1476,13 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID      string               `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, true)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
 		if !ok {
 			return
 		}
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, "/studio/tools")
 			return
 		}
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
@@ -1363,10 +1493,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, "/studio/tools")
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, res)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, "/studio/tools", "dependency-validated")
 
 	case "/studio/tools/dependencies/bind":
 		type reqT struct {
@@ -1382,13 +1512,17 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID      string               `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := "/studio/tools"
+		if validateStoreIdentifier(in.AssetID, "tool_id") == nil {
+			fallback = "/studio/tools/" + in.AssetID
+		}
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
@@ -1399,10 +1533,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			RequiredScope: in.RequiredScope, CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusCreated, binding)
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, binding, fallback, "dependency-bound")
 
 	case "/studio/tools/dependencies/refresh":
 		type reqT struct {
@@ -1411,13 +1545,13 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, "/studio/tools")
 			return
 		}
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
@@ -1425,10 +1559,14 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			TenantRef: auth.TenantID, EnvironmentID: envID, BindingID: in.BindingID, CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, "/studio/tools")
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, binding)
+		target := "/studio/tools"
+		if binding != nil && validateStoreIdentifier(binding.AssetID, "tool_id") == nil {
+			target = "/studio/tools/" + binding.AssetID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, binding, target, "dependency-refreshed")
 
 	case "/studio/tool-calls/prepare":
 		type reqT struct {
@@ -1449,13 +1587,17 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			RequireAvailableReference bool           `json:"require_available_reference,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := "/studio/tool-calls"
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + in.ToolID
+		}
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
 		stampStudioBindingScopes(in.Bindings, auth.TenantID, envID)
@@ -1470,10 +1612,14 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			RequireAvailableReference: in.RequireAvailableReference,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusCreated, map[string]any{"tool_call": rec})
+		target := "/studio/tool-calls"
+		if rec != nil && validateStoreIdentifier(rec.CallID, "call_id") == nil {
+			target = "/studio/tool-calls/" + rec.CallID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, map[string]any{"tool_call": rec}, target, "call-prepared")
 
 	case "/studio/tool-calls/submit":
 		type reqT struct {
@@ -1482,22 +1628,27 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
-			writeStudioErrorEnvelope(w, envErr)
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
 		rec, errEnv := h.cfg.ToolCallSvc.MarkCallSubmitted(ctx, auth, auth.TenantID, envID, in.CallID, in.CorrelationID)
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{"tool_call": rec})
+		target := fallback
+		if rec != nil && validateStoreIdentifier(rec.CallID, "call_id") == nil {
+			target = "/studio/tool-calls/" + rec.CallID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"tool_call": rec}, target, "call-submitted")
 
 	case "/studio/tool-calls/cancel":
 		type reqT struct {
@@ -1507,10 +1658,11 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID string `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		envID := strings.TrimSpace(in.EnvironmentID)
 		if envID == "" {
 			envID = auth.EnvironmentID
@@ -1520,10 +1672,14 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			Reason: in.Reason, CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{"tool_call": rec})
+		target := fallback
+		if rec != nil && validateStoreIdentifier(rec.CallID, "call_id") == nil {
+			target = "/studio/tool-calls/" + rec.CallID
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"tool_call": rec}, target, "call-cancel-requested")
 
 	case "/studio/tool-calls/handoff":
 		type reqT struct {
@@ -1531,16 +1687,17 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			DestinationProduct string `json:"destination_product"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
+		fallback := studioFallbackPathForRoute(p, meta)
 		pkg, errEnv := h.cfg.ToolCallSvc.PrepareCrossProductHandoff(ctx, auth, auth.TenantID, in.CallID, in.DestinationProduct)
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, pkg)
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, pkg, fallback, "call-handoff-prepared")
 
 	case "/studio/control-room/reconcile":
 		type reqT struct {
@@ -1566,23 +1723,22 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			CorrelationID    string                    `json:"correlation_id,omitempty"`
 		}
 		var in reqT
-		ctx, auth, ok := h.authenticatePost(w, r, &in, false)
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
 		if !ok {
 			return
 		}
-		// STD-07: Runtime reconciler identity MUST be derived strictly server-side, NEVER self-declared!
 		if h.cfg.RuntimeReconcilerResolver == nil {
-			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "server runtime reconciler resolver is not configured", GenerateCorrelationID(), http.StatusForbidden, false))
+			writeStudioPostError(w, r, auth, meta, NewError(ErrorCodePermissionDenied, "server runtime reconciler resolver is not configured", GenerateCorrelationID(), http.StatusForbidden, false), "/studio/control-room")
 			return
 		}
 		reconciler, recOK := h.cfg.RuntimeReconcilerResolver(r, auth)
 		if !recOK {
-			writeStudioErrorEnvelope(w, NewError(ErrorCodePermissionDenied, "caller is not an authenticated runtime reconciler", GenerateCorrelationID(), http.StatusForbidden, false))
+			writeStudioPostError(w, r, auth, meta, NewError(ErrorCodePermissionDenied, "caller is not an authenticated runtime reconciler", GenerateCorrelationID(), http.StatusForbidden, false), "/studio/control-room")
 			return
 		}
 		evTime, pErr := time.Parse(time.RFC3339, strings.TrimSpace(in.EventTime))
 		if pErr != nil {
-			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid event_time RFC3339 timestamp", GenerateCorrelationID(), http.StatusBadRequest, false))
+			writeStudioPostError(w, r, auth, meta, NewError(ErrorCodeInvalidInput, "invalid event_time RFC3339 timestamp", GenerateCorrelationID(), http.StatusBadRequest, false), "/studio/control-room")
 			return
 		}
 		envID := strings.TrimSpace(in.EnvironmentID)
@@ -1605,10 +1761,10 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			FreshnessTTL: ttl, CorrelationID: in.CorrelationID,
 		})
 		if errEnv != nil {
-			writeStudioErrorEnvelope(w, errEnv)
+			writeStudioPostError(w, r, auth, meta, errEnv, "/studio/control-room")
 			return
 		}
-		writeStudioJSON(w, http.StatusOK, map[string]any{"tool_call": rec.Call, "duplicate_ignored": rec.DuplicateIgnored, "auto_promoted": false})
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"tool_call": rec.Call, "duplicate_ignored": rec.DuplicateIgnored, "auto_promoted": false}, "/studio/control-room", "control-room-reconciled")
 	}
 }
 

@@ -2,6 +2,7 @@ package platformsettings
 
 import (
 	"html"
+	"net/http"
 	"strconv"
 	"strings"
 )
@@ -49,13 +50,85 @@ func renderSettingsStateBanner(uiState, corrID string) string {
 	}
 }
 
+var settingsNoticeMessages = map[string]string{
+	"context-projected":             "Cross-product context projection evaluated and recorded.",
+	"return-evaluated":              "Cross-product return transition evaluated.",
+	"secret-registered":             "Secret reference registered (reference-only; zero raw secret stored).",
+	"secret-validated":              "Secret reference validated against current scope.",
+	"secret-transitioned":           "Secret reference lifecycle state updated.",
+	"secret-handoff-prepared":       "External secret operation handoff prepared.",
+	"secret-outcome-recorded":       "Observed external secret operation outcome recorded.",
+	"dependency-upserted":           "Dependency projection saved.",
+	"dependency-health-reported":    "Authoritative dependency health report recorded.",
+	"dependency-consumers-updated":  "Dependency allowed consumers updated.",
+	"dependency-revocation-updated": "Dependency revocation status updated.",
+}
+
+func renderSettingsNoticeBanner(noticeCode string) string {
+	msg, ok := settingsNoticeMessages[noticeCode]
+	if !ok {
+		return ""
+	}
+	return `<section data-ui-notice="` + html.EscapeString(noticeCode) + `" role="status">` + html.EscapeString(msg) + `</section>`
+}
+
+func renderSettingsFormHiddenContext(csrfTok, retPath, kind string) string {
+	var sb strings.Builder
+	sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+	sb.WriteString(`<input type="hidden" name="_ui_flow" value="prg">`)
+	if retPath != "" {
+		sb.WriteString(`<input type="hidden" name="_return" value="` + html.EscapeString(retPath) + `">`)
+	}
+	if kind != "" {
+		sb.WriteString(`<input type="hidden" name="_kind" value="` + html.EscapeString(kind) + `">`)
+	}
+	return sb.String()
+}
+
+func settingsErrorMessageForCode(status int, code string) string {
+	switch status {
+	case http.StatusConflict:
+		if code == ErrOfflineMutationForbidden.Error() {
+			return "Offline read-only mode: administrative mutations are blocked until reconnected."
+		}
+		if code == ErrExternalOwnerUnassigned.Error() {
+			return "External technical owner unassigned: assign an external technical owner before requesting handoff."
+		}
+		return "Conflict or duplicate submission: version changed or record already exists; reload the latest version before retrying."
+	case http.StatusForbidden:
+		if code == "csrf-invalid" || code == "csrf-mismatch" || code == "cross-origin-forbidden" {
+			return "Request rejected by same-origin or CSRF protection; reload the page and retry."
+		}
+		return "Permission denied for this Platform Settings operation."
+	case http.StatusNotFound:
+		return "Requested Settings resource was not found in your authorized scope."
+	case http.StatusBadRequest:
+		if code == ErrRawSecretRejected.Error() {
+			return "Rejected: raw secret values are never accepted; provide only an opaque reference locator."
+		}
+		return "Invalid Settings form input: check required fields and retry."
+	default:
+		return "Platform Settings service temporarily unavailable."
+	}
+}
+
+func renderSettingsPostErrorHTML(auth AuthContext, status int, code, backURL, retPath string) string {
+	var sb strings.Builder
+	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Platform Settings — Action Error</title></head><body>`)
+	sb.WriteString(renderSettingsContextBar(auth, "error", retPath))
+	sb.WriteString(`<main><h1>Platform Settings</h1>`)
+	sb.WriteString(`<section data-ui-state="error" data-error-code="` + html.EscapeString(code) + `" role="alert">` + html.EscapeString(settingsErrorMessageForCode(status, code)) + `</section>`)
+	sb.WriteString(`<p><a data-action="back-to-surface" href="` + html.EscapeString(backURL) + `">Back to Platform Settings</a></p></main></body></html>`)
+	return sb.String()
+}
+
 func renderSettingsDeniedHTML(auth AuthContext, title, message string) string {
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Platform Settings — ` + html.EscapeString(title) + `</title></head><body>` +
 		renderSettingsContextBar(auth, "", "") +
 		`<main><section data-ui-state="permission-denied" role="alert">` + html.EscapeString(message) + `</section></main></body></html>`
 }
 
-func renderSettingsContextPageHTML(auth AuthContext, records []ContextAuditRecord, uiState, csrfTok, retPath string) string {
+func renderSettingsContextPageHTML(auth AuthContext, records []ContextAuditRecord, uiState, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" || auth.Offline {
 		dis = " disabled"
@@ -64,6 +137,7 @@ func renderSettingsContextPageHTML(auth AuthContext, records []ContextAuditRecor
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="` + html.EscapeString(csrfTok) + `"><title>CMDR Platform Settings — Context Preservation</title></head><body>`)
 	sb.WriteString(renderSettingsContextBar(auth, "context", retPath))
 	sb.WriteString(`<main><h1>Cross-Product Context Preservation (CAP-SET-004)</h1>`)
+	sb.WriteString(renderSettingsNoticeBanner(noticeCode))
 	sb.WriteString(renderSettingsStateBanner(uiState, "set-ctx-"+auth.PrincipalID))
 	if len(records) > 0 {
 		sb.WriteString(`<table><thead><tr><th>Operation</th><th>Source</th><th>Destination</th><th>State</th><th>Scrubbed</th></tr></thead><tbody>`)
@@ -77,7 +151,7 @@ func renderSettingsContextPageHTML(auth AuthContext, records []ContextAuditRecor
 		sb.WriteString(`</tbody></table>`)
 	}
 	sb.WriteString(`<form method="POST" action="/settings/context/project" data-form="context-project">`)
-	sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+	sb.WriteString(renderSettingsFormHiddenContext(csrfTok, retPath, ""))
 	sb.WriteString(`<input name="source_product" value="Platform Settings"` + dis + `>`)
 	sb.WriteString(`<input name="destination_product" value="Platform Settings"` + dis + `>`)
 	sb.WriteString(`<input name="return_origin" value="/settings/context"` + dis + `>`)
@@ -86,7 +160,7 @@ func renderSettingsContextPageHTML(auth AuthContext, records []ContextAuditRecor
 	return sb.String()
 }
 
-func renderSettingsSecretsListHTML(auth AuthContext, refs []*SecretReferenceProjection, uiState, csrfTok, retPath string) string {
+func renderSettingsSecretsListHTML(auth AuthContext, refs []*SecretReferenceProjection, uiState, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" || auth.Offline {
 		dis = " disabled"
@@ -96,6 +170,7 @@ func renderSettingsSecretsListHTML(auth AuthContext, refs []*SecretReferenceProj
 	sb.WriteString(renderSettingsContextBar(auth, "secrets", retPath))
 	sb.WriteString(`<main><h1>Secrets &amp; Connections (CAP-SET-009 / SET-SEC-001)</h1>`)
 	sb.WriteString(`<p data-invariant="zero-readback">Reference-only administration: raw secret material is never stored, displayed, or returned (masked=***).</p>`)
+	sb.WriteString(renderSettingsNoticeBanner(noticeCode))
 	sb.WriteString(renderSettingsStateBanner(uiState, "set-sec-"+auth.PrincipalID))
 	if len(refs) > 0 {
 		sb.WriteString(`<table><thead><tr><th>Ref ID</th><th>Purpose</th><th>Type</th><th>Value</th><th>Ref State</th><th>External Rotation</th><th>External Revocation</th><th>Version</th></tr></thead><tbody>`)
@@ -117,7 +192,7 @@ func renderSettingsSecretsListHTML(auth AuthContext, refs []*SecretReferenceProj
 	}
 	if auth.CanManageSecretReference() {
 		sb.WriteString(`<form method="POST" action="/settings/secrets/register" data-form="secret-register">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderSettingsFormHiddenContext(csrfTok, retPath, ""))
 		sb.WriteString(`<input name="ref_id" placeholder="Secret ref ID"` + dis + `>`)
 		sb.WriteString(`<input name="secret_type" placeholder="Secret type"` + dis + `>`)
 		sb.WriteString(`<input name="opaque_locator" placeholder="Opaque locator"` + dis + `>`)
@@ -129,7 +204,7 @@ func renderSettingsSecretsListHTML(auth AuthContext, refs []*SecretReferenceProj
 	return sb.String()
 }
 
-func renderSettingsSecretDetailHTML(auth AuthContext, proj *SecretReferenceProjection, handoffs []*ExternalOperationHandoff, audit []AdministrativeAuditEvent, uiState, csrfTok, retPath string) string {
+func renderSettingsSecretDetailHTML(auth AuthContext, proj *SecretReferenceProjection, handoffs []*ExternalOperationHandoff, audit []AdministrativeAuditEvent, uiState, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" || auth.Offline {
 		dis = " disabled"
@@ -140,6 +215,7 @@ func renderSettingsSecretDetailHTML(auth AuthContext, proj *SecretReferenceProje
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="` + html.EscapeString(csrfTok) + `"><title>CMDR Platform Settings — Secret ` + html.EscapeString(r.RefID) + `</title></head><body>`)
 	sb.WriteString(renderSettingsContextBar(auth, r.RefID, retPath))
 	sb.WriteString(`<main data-ref-id="` + html.EscapeString(r.RefID) + `" data-version="` + verStr + `"><h1>Secret Reference ` + html.EscapeString(r.RefID) + `</h1>`)
+	sb.WriteString(renderSettingsNoticeBanner(noticeCode))
 	sb.WriteString(renderSettingsStateBanner(uiState, proj.CorrelationID))
 	sb.WriteString(`<dl>`)
 	sb.WriteString(`<dt>Owner</dt><dd>` + html.EscapeString(proj.Owner) + `</dd>`)
@@ -160,19 +236,19 @@ func renderSettingsSecretDetailHTML(auth AuthContext, proj *SecretReferenceProje
 	}
 	sb.WriteString(`</ul></section>`)
 	sb.WriteString(`<form method="POST" action="/settings/secrets/validate" data-form="secret-validate">`)
-	sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+	sb.WriteString(renderSettingsFormHiddenContext(csrfTok, retPath, ""))
 	sb.WriteString(`<input type="hidden" name="ref_id" value="` + html.EscapeString(r.RefID) + `">`)
 	sb.WriteString(`<button type="submit"` + dis + `>Validate Reference</button></form>`)
 	if auth.CanManageSecretReference() {
 		sb.WriteString(`<form method="POST" action="/settings/secrets/transition" data-form="secret-transition">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderSettingsFormHiddenContext(csrfTok, retPath, ""))
 		sb.WriteString(`<input type="hidden" name="ref_id" value="` + html.EscapeString(r.RefID) + `">`)
 		sb.WriteString(`<input type="hidden" name="expected_version" value="` + verStr + `">`)
 		sb.WriteString(`<input name="target_state" value="active"` + dis + `>`)
 		sb.WriteString(`<input name="reason" placeholder="Transition reason"` + dis + `>`)
 		sb.WriteString(`<button type="submit"` + dis + `>Transition Reference</button></form>`)
 		sb.WriteString(`<form method="POST" action="/settings/secrets/handoff" data-form="secret-handoff">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderSettingsFormHiddenContext(csrfTok, retPath, ""))
 		sb.WriteString(`<input type="hidden" name="ref_id" value="` + html.EscapeString(r.RefID) + `">`)
 		sb.WriteString(`<input name="operation" value="rotate-underlying-secret"` + dis + `>`)
 		sb.WriteString(`<input name="target_technical_owner" placeholder="External technical owner"` + dis + `>`)
@@ -183,7 +259,7 @@ func renderSettingsSecretDetailHTML(auth AuthContext, proj *SecretReferenceProje
 	return sb.String()
 }
 
-func renderSettingsDependenciesListHTML(auth AuthContext, deps []*DependencyProjection, uiState, csrfTok, retPath string) string {
+func renderSettingsDependenciesListHTML(auth AuthContext, deps []*DependencyProjection, uiState, csrfTok, retPath, kindFilter, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" || auth.Offline {
 		dis = " disabled"
@@ -192,6 +268,7 @@ func renderSettingsDependenciesListHTML(auth AuthContext, deps []*DependencyProj
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="` + html.EscapeString(csrfTok) + `"><title>CMDR Platform Settings — Dependencies &amp; Health</title></head><body>`)
 	sb.WriteString(renderSettingsContextBar(auth, "dependencies", retPath))
 	sb.WriteString(`<main><h1>Provider, Runtime &amp; Integration Dependencies (CAP-STD-015)</h1>`)
+	sb.WriteString(renderSettingsNoticeBanner(noticeCode))
 	sb.WriteString(renderSettingsStateBanner(uiState, "set-dep-"+auth.PrincipalID))
 	if len(deps) > 0 {
 		sb.WriteString(`<table><thead><tr><th>Ref ID</th><th>Kind</th><th>Display Name</th><th>Health</th><th>Revoked</th><th>Version</th></tr></thead><tbody>`)
@@ -207,7 +284,7 @@ func renderSettingsDependenciesListHTML(auth AuthContext, deps []*DependencyProj
 	}
 	if auth.CanManageAnyDependency() {
 		sb.WriteString(`<form method="POST" action="/settings/dependencies/upsert" data-form="dependency-upsert">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderSettingsFormHiddenContext(csrfTok, retPath, kindFilter))
 		sb.WriteString(`<input name="ref_id" placeholder="Dependency ref ID"` + dis + `>`)
 		sb.WriteString(`<input name="kind" value="provider"` + dis + `>`)
 		sb.WriteString(`<input name="display_name" placeholder="Display name"` + dis + `>`)
@@ -220,7 +297,7 @@ func renderSettingsDependenciesListHTML(auth AuthContext, deps []*DependencyProj
 	return sb.String()
 }
 
-func renderSettingsDependencyDetailHTML(auth AuthContext, dep *DependencyProjection, uiState, csrfTok, retPath string) string {
+func renderSettingsDependencyDetailHTML(auth AuthContext, dep *DependencyProjection, uiState, csrfTok, retPath, noticeCode string) string {
 	dis := ""
 	if uiState == "offline" || auth.Offline {
 		dis = " disabled"
@@ -230,6 +307,7 @@ func renderSettingsDependencyDetailHTML(auth AuthContext, dep *DependencyProject
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="csrf-token" content="` + html.EscapeString(csrfTok) + `"><title>CMDR Platform Settings — Dependency ` + html.EscapeString(dep.RefID) + `</title></head><body>`)
 	sb.WriteString(renderSettingsContextBar(auth, dep.RefID, retPath))
 	sb.WriteString(`<main data-ref-id="` + html.EscapeString(dep.RefID) + `" data-version="` + verStr + `"><h1>` + html.EscapeString(dep.DisplayName) + `</h1>`)
+	sb.WriteString(renderSettingsNoticeBanner(noticeCode))
 	sb.WriteString(renderSettingsStateBanner(uiState, "set-dep-"+dep.RefID))
 	sb.WriteString(`<dl>`)
 	sb.WriteString(`<dt>Ref ID</dt><dd>` + html.EscapeString(dep.RefID) + `</dd>`)
@@ -241,7 +319,7 @@ func renderSettingsDependencyDetailHTML(auth AuthContext, dep *DependencyProject
 	sb.WriteString(`<dt>Version</dt><dd>` + verStr + `</dd></dl>`)
 	if auth.CanManageDependencyKind(dep.Kind) {
 		sb.WriteString(`<form method="POST" action="/settings/dependencies/revoke" data-form="dependency-revoke">`)
-		sb.WriteString(`<input type="hidden" name="_csrf" value="` + html.EscapeString(csrfTok) + `">`)
+		sb.WriteString(renderSettingsFormHiddenContext(csrfTok, retPath, string(dep.Kind)))
 		sb.WriteString(`<input type="hidden" name="ref_id" value="` + html.EscapeString(dep.RefID) + `">`)
 		sb.WriteString(`<input type="hidden" name="expected_version" value="` + verStr + `">`)
 		sb.WriteString(`<input name="revoked" value="true"` + dis + `>`)

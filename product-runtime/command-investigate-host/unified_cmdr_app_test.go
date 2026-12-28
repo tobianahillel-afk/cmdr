@@ -1,0 +1,524 @@
+package commandinvestigatehost
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	casequeue "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
+	"github.com/tobianahillel-afk/cmdr/product-runtime/case-search-workbench/workbench"
+	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
+	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
+	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
+	timeline "github.com/tobianahillel-afk/cmdr/product-runtime/investigation-timeline"
+	platformsettings "github.com/tobianahillel-afk/cmdr/product-runtime/platform-settings"
+	savedquery "github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets"
+	studiocatalog "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog"
+	queue "github.com/tobianahillel-afk/cmdr/product-runtime/work-queue"
+)
+
+func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	stepUp := now.Add(-time.Minute)
+
+	// Invalid relative dir must fail closed.
+	if _, err := NewUnifiedCMDRWorkspace("relative-dir"); err == nil {
+		t.Fatal("expected error for relative workspace dir")
+	}
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+
+	// Configure Platform Settings governance + consumer access for Studio.
+	for _, act := range []string{
+		platformsettings.ActionSecretRegister, platformsettings.ActionSecretActivate,
+		platformsettings.ActionSecretStartRotation, platformsettings.ActionSecretCompleteRotation,
+		platformsettings.ActionSecretRevoke, platformsettings.ActionSecretExpire,
+		platformsettings.ActionSecretExternalRotate, platformsettings.ActionSecretExternalRevoke,
+		platformsettings.ActionSecretRecordExternalOutcome,
+	} {
+		u.SettingsGovGate.AllowScope("tenant-a", "prod", act)
+	}
+	u.SettingsConsumerPolicy.Allow("tenant-a", "prod", "cmdr-studio", "", "edr:read", "validate-dependency")
+	u.SettingsConsumerPolicy.Allow("tenant-a", "prod", "cmdr-studio", "", "edr:read", "validate-binding")
+	u.StudioSensitivePolicy.AllowOperator("tenant-a", "alice")
+
+	// Register Command identities + Investigate schema & event.
+	for _, p := range []string{"alice", "cmdonly"} {
+		if err := u.Command.IdentityDir.RegisterPrincipal(queue.ResolvedCommandPrincipal{
+			PrincipalRef: p, TenantRef: "tenant-a", EnvironmentRef: "prod",
+			Active: true, EligibleForAssignment: true, EligibleForOwnership: true, Availability: "available",
+		}); err != nil {
+			t.Fatalf("RegisterPrincipal: %v", err)
+		}
+	}
+	ctx := context.Background()
+	if err := u.InvestigateSchema.RegisterSource(ctx, workbench.SourceSchemaEntry{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", SourceID: "edr",
+		Allowed: true, State: savedquery.SourceAvailable,
+		Fields: []workbench.SourceFieldSpec{{Name: "source.ip", Allowed: true, State: savedquery.FieldAvailable}},
+	}); err != nil {
+		t.Fatalf("RegisterSource: %v", err)
+	}
+	if err := u.Investigate.TelemetryStore.PutEvent(ctx, search.TelemetryRecord{
+		EventRef: "ev-u1", TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr",
+		DataSourceRef: "edr-prod", SourceKind: "edr", OccurredAt: now.Add(-time.Minute), IngestedAt: now,
+		ParserRef: "p1", ParserVersion: "1.0", ParserStatus: "ok",
+		SourceFields: map[string]string{"source.ip": "198.51.100.42"},
+	}); err != nil {
+		t.Fatalf("PutEvent: %v", err)
+	}
+	_ = u.Investigate.TelemetryStore.SetSourceFreshness(ctx, search.SourceFreshness{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", Source: "edr",
+		Available: true, Status: search.FreshnessFresh, CheckedAt: now, ExpiresAt: now.Add(time.Hour),
+	})
+
+	cmdPerms := []string{
+		queue.PermCommandRead, queue.PermCommandCoordinate,
+		queue.PermIncidentRead, queue.PermIncidentManage, queue.PermTaskManage,
+		queue.PermAlertRead, queue.PermAlertManage,
+	}
+	invPerms := []string{
+		search.PermissionSearchExecute, search.PermissionSearchJobRead, search.PermissionSearchManage,
+		search.PermissionTelemetryRead, search.PermissionQueryRead,
+		savedquery.PermissionQueryRead, savedquery.PermissionQueryManage,
+		hunt.PermissionHypothesisRead, hunt.PermissionHypothesisManage,
+		casequeue.PermCaseRead, casequeue.PermCaseCreate, casequeue.PermCaseManage,
+		casequeue.PermIncidentRead,
+		casequeue.PermArtifactRead, casequeue.PermArtifactManage,
+		casequeue.PermHypothesisRead, casequeue.PermHypothesisManage,
+		timeline.PermTimelineManage, casequeue.PermTimelineEntryRead,
+	}
+	stdPerms := []string{
+		studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioArtifactManage,
+		studiocatalog.PermStudioControlRoomRead, studiocatalog.PermStudioBuilderRead,
+		studiocatalog.PermStudioSkillRead, studiocatalog.PermStudioSkillManage,
+	}
+	setPerms := []string{
+		platformsettings.PermPlatformSettingsTenantRead, platformsettings.PermPlatformSettingsEnvironmentRead,
+		platformsettings.PermPlatformSettingsSecretRefRead, platformsettings.PermPlatformSettingsSecretRefManage,
+		platformsettings.PermPlatformSettingsSandboxRead, platformsettings.PermPlatformSettingsSandboxManage,
+		platformsettings.PermPlatformSettingsIntegrationRead, platformsettings.PermPlatformSettingsIntegrationManage,
+		platformsettings.PermSettingsHealthRead,
+	}
+
+	const tokAlice = "tok-unified-alice-00000001"
+	const tokCmdOnly = "tok-unified-cmdonly-000001"
+	const tokTenantB = "tok-unified-tenantb-000001"
+
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token:                 tokAlice,
+		PrincipalID:           "alice",
+		TenantID:              "tenant-a",
+		EnvironmentID:         "prod",
+		ExpiresAt:             now.Add(2 * time.Hour),
+		CommandPermissions:    cmdPerms,
+		CommandOwnerDomains:   []string{queue.OwnerDomainAlertProducer, queue.OwnerDomainFreshnessPublisher},
+		InvestigatePerms:      invPerms,
+		InvestigateSources:    []string{"edr"},
+		InvestigateTeams:      []string{"team-a"},
+		InvestigateSearchOps:  []search.Operation{search.OpJobCreate, search.OpJobStart, search.OpJobExecute, search.OpJobRead},
+		StudioPermissions:     stdPerms,
+		SettingsPermissions:   setPerms,
+		SettingsStepUpAt:      &stepUp,
+		SettingsStepUpProofID: "su-alice-u1",
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession alice: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token:              tokCmdOnly,
+		PrincipalID:        "cmdonly",
+		TenantID:           "tenant-a",
+		EnvironmentID:      "prod",
+		ExpiresAt:          now.Add(2 * time.Hour),
+		CommandPermissions: []string{queue.PermCommandRead, queue.PermIncidentRead, queue.PermIncidentManage},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession cmdonly: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token:               tokTenantB,
+		PrincipalID:         "bob",
+		TenantID:            "tenant-b",
+		EnvironmentID:       "prod",
+		ExpiresAt:           now.Add(2 * time.Hour),
+		CommandPermissions:  cmdPerms,
+		InvestigatePerms:    invPerms,
+		StudioPermissions:   stdPerms,
+		SettingsPermissions: setPerms,
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession bob: %v", err)
+	}
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-unified-cmdr-f03")
+	if _, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: []byte("short")}); err == nil {
+		t.Fatal("short CSRF secret must fail")
+	}
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+
+	doGET := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	doPostForm := func(path, tok, accept string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(vals.Encode()))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", accept)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Unified Home `/` (401 unauth, 405 POST, 404 unknown, HTML & JSON with strict product gating).
+	if rec := doGET("/", "", "text/html"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth / expected 401, got %d", rec.Code)
+	}
+	if rec := doPostForm("/", tokAlice, "text/html", url.Values{}); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST / expected 405, got %d", rec.Code)
+	}
+	if rec := doGET("/unregistered/surface", tokAlice, "text/html"); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown route expected 404, got %d", rec.Code)
+	}
+	rHomeHTML := doGET("/", tokAlice, "text/html")
+	if rHomeHTML.Code != http.StatusOK ||
+		!strings.Contains(rHomeHTML.Body.String(), "/command/incidents") ||
+		!strings.Contains(rHomeHTML.Body.String(), "/investigate/cases") ||
+		!strings.Contains(rHomeHTML.Body.String(), "/studio/skills") ||
+		!strings.Contains(rHomeHTML.Body.String(), "/settings/secrets") ||
+		rHomeHTML.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("unified HTML home missing products/headers: %d %s", rHomeHTML.Code, rHomeHTML.Body.String())
+	}
+	rHomeJSON := doGET("/", tokAlice, "application/json")
+	if rHomeJSON.Code != http.StatusOK || !strings.Contains(rHomeJSON.Body.String(), `"application":"CMDR"`) {
+		t.Fatalf("unified JSON home failed: %d %s", rHomeJSON.Code, rHomeJSON.Body.String())
+	}
+
+	// 2. Platform Settings PRG on unified handler: register secret + upsert runtime dependency!
+	setJSON := doGET("/settings/secrets", tokAlice, "application/json")
+	var setMeta map[string]any
+	_ = json.Unmarshal(setJSON.Body.Bytes(), &setMeta)
+	csrfSet, _ := setMeta["csrf_token"].(string)
+	rSec := doPostForm("/settings/secrets/register", tokAlice, "text/html", url.Values{
+		"_csrf": {csrfSet}, "_ui_flow": {"prg"},
+		"ref_id": {"sec-edr-u1"}, "purpose": {"EDR lookup credential"}, "secret_type": {"api-token"},
+		"opaque_locator": {"opaque:edr-u1"}, "allowed_consumers": {"cmdr-studio"}, "allowed_scopes": {"edr:read"},
+		"initial_state": {"active"}, "expires_at": {now.Add(2 * time.Hour).Format(time.RFC3339)},
+	})
+	if rSec.Code != http.StatusSeeOther || !strings.Contains(rSec.Header().Get("Location"), "/settings/secrets/sec-edr-u1") {
+		t.Fatalf("unified settings secret register PRG failed: %d loc=%q body=%s", rSec.Code, rSec.Header().Get("Location"), rSec.Body.String())
+	}
+	rDep := doPostForm("/settings/dependencies/upsert", tokAlice, "text/html", url.Values{
+		"_csrf": {csrfSet}, "_ui_flow": {"prg"},
+		"ref_id": {"rt-det-u1"}, "kind": {"runtime"}, "display_name": {"Unified Runtime"},
+		"health_state": {"available"}, "compatible_asset_kinds": {"tool"}, "allowed_consumers": {"cmdr-studio"},
+		"checked_at": {now.Add(-10 * time.Second).Format(time.RFC3339)}, "expires_at": {now.Add(time.Hour).Format(time.RFC3339)},
+		"authoritative_source": {"settings-ctrl"}, "evidence_ref": {"ev-rt-u1"}, "message": {"ok"},
+	})
+	if rDep.Code != http.StatusSeeOther || !strings.Contains(rDep.Header().Get("Location"), "/settings/dependencies/rt-det-u1") {
+		t.Fatalf("unified settings dep upsert PRG failed: %d loc=%q body=%s", rDep.Code, rDep.Header().Get("Location"), rDep.Body.String())
+	}
+
+	// 3. CMDR Studio PRG on unified handler: create Tool + Skill, then bind LIVE Platform Settings dependency!
+	stdJSON := doGET("/studio/library", tokAlice, "application/json")
+	var stdMeta map[string]any
+	_ = json.Unmarshal(stdJSON.Body.Bytes(), &stdMeta)
+	csrfStd, _ := stdMeta["csrf_token"].(string)
+	rTool := doPostForm("/studio/tools/create", tokAlice, "text/html", url.Values{
+		"_csrf": {csrfStd}, "_ui_flow": {"prg"}, "_return": {"/settings/dependencies"},
+		"id": {"tool-u1"}, "name": {"Unified Lookup Tool"}, "purpose": {"Host lookup"},
+		"execution_nature": {"deterministic"}, "reason": {"unified test"},
+	})
+	if rTool.Code != http.StatusSeeOther || !strings.Contains(rTool.Header().Get("Location"), "/studio/tools/tool-u1") {
+		t.Fatalf("unified studio tool create PRG failed: %d loc=%q body=%s", rTool.Code, rTool.Header().Get("Location"), rTool.Body.String())
+	}
+	rSkill := doPostForm("/studio/skills/create", tokAlice, "text/html", url.Values{
+		"_csrf": {csrfStd}, "_ui_flow": {"prg"},
+		"id": {"skl-u1"}, "name": {"Unified Triage Skill"}, "purpose": {"Triage"},
+		"behavior_summary": {"Deterministic summary"}, "owner_id": {"team-a"}, "owner_name": {"Team A"},
+		"intended_consumers": {"studio-library,investigate"}, "permission_limits": {studiocatalog.PermStudioSkillRead},
+		"reason": {"unified test"},
+	})
+	if rSkill.Code != http.StatusSeeOther || !strings.Contains(rSkill.Header().Get("Location"), "/studio/skills/skl-u1") {
+		t.Fatalf("unified studio skill create PRG failed: %d loc=%q body=%s", rSkill.Code, rSkill.Header().Get("Location"), rSkill.Body.String())
+	}
+	// Prove Studio -> Platform Settings live dependency bridge on the SAME workspace!
+	stdAuthCtx := studiocatalog.NewAuthContext("alice", "tenant-a", []string{"tenant-a"}, stdPerms...).WithEnvironment("prod", "prod")
+	if depRes, errEnv := u.StudioDependencySvc.ValidateDependencyAvailability(ctx, stdAuthCtx, studiocatalog.ValidateDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", RefID: "rt-det-u1",
+		Kind: studiocatalog.StudioDepKindRuntime, TargetAssetKind: studiocatalog.AssetKindTool,
+	}); errEnv != nil || depRes == nil || depRes.State != studiocatalog.StudioDepStateAvailable {
+		t.Fatalf("live Studio->Settings dependency validation failed: res=%+v err=%+v", depRes, errEnv)
+	}
+
+	// 4. Command PRG -> Investigate PRG -> Shared Timeline live cross-product bridge!
+	cmdReq := httptest.NewRequest(http.MethodGet, "https://cmdr.local/command/incidents", nil)
+	cmdReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	csrfCmd := queue.ComputeCommandCSRFTokenForRequest(csrfSecret, queue.CommandCallerContext{
+		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}, cmdReq)
+	rInc := doPostForm("/command/incidents/create", tokAlice, "text/html", url.Values{
+		"_csrf": {csrfCmd}, "_ui_flow": {"prg"}, "_return": {"/investigate/cases"},
+		"incident_id": {"inc-u1"}, "title": {"Unified Incident"}, "priority": {"p1"},
+		"source_ref": {"siem"}, "source_version": {"v1"}, "rationale": {"opened in unified app"},
+	})
+	if rInc.Code != http.StatusSeeOther || !strings.Contains(rInc.Header().Get("Location"), "/command/incidents/inc-u1") {
+		t.Fatalf("unified command incident create PRG failed: %d loc=%q body=%s", rInc.Code, rInc.Header().Get("Location"), rInc.Body.String())
+	}
+
+	invReq := httptest.NewRequest(http.MethodGet, "https://cmdr.local/investigate/cases", nil)
+	invReq.Header.Set("Authorization", "Bearer "+tokAlice)
+	csrfInv := workbench.ComputeInvestigateCSRFTokenForRequest(csrfSecret, workbench.InvestigateCallerScope{
+		PrincipalID: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}, invReq)
+	rCase := doPostForm("/investigate/cases/create", tokAlice, "text/html", url.Values{
+		"_csrf": {csrfInv}, "_ui_flow": {"prg"}, "_return": {"/command/incidents"},
+		"human_id": {"CASE-U1"}, "title": {"Unified Case"}, "objective": {"Investigate inc-u1"},
+		"scope": {"prod"}, "rationale": {"created in unified app"},
+	})
+	if rCase.Code != http.StatusSeeOther || !strings.HasPrefix(rCase.Header().Get("Location"), "/investigate/cases/") {
+		t.Fatalf("unified investigate case create PRG failed: %d loc=%q body=%s", rCase.Code, rCase.Header().Get("Location"), rCase.Body.String())
+	}
+	parsedCaseLoc, _ := url.Parse(rCase.Header().Get("Location"))
+	caseID := strings.TrimPrefix(parsedCaseLoc.Path, "/investigate/cases/")
+
+	// Prove LIVE Investigate -> Command Incident link & Command -> Investigate Case summary bridge!
+	rLinkInc := doPostForm("/investigate/cases/link-incident", tokAlice, "text/html", url.Values{
+		"_csrf": {csrfInv}, "_ui_flow": {"prg"}, "_case_id": {caseID},
+		"case_id": {caseID}, "expected_rev": {"1"}, "incident_id": {"inc-u1"}, "rationale": {"correlate"},
+	})
+	if rLinkInc.Code != http.StatusSeeOther {
+		t.Fatalf("live Investigate->Command link-incident failed: %d body=%s", rLinkInc.Code, rLinkInc.Body.String())
+	}
+	sum, err := u.LiveCaseBridge.ReadAuthorizedCaseSummary(ctx, "alice", "tenant-a", "prod", caseID)
+	if err != nil || sum == nil || sum.CaseID != caseID {
+		t.Fatalf("live Command->Investigate case summary failed: sum=%+v err=%v", sum, err)
+	}
+	handoffRes, err := u.LiveCaseBridge.OpenOrLinkCaseFromCommand(ctx, queue.CommandCallerContext{
+		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod", CorrelationID: "corr-ho",
+	}, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-u1", ExistingCaseID: caseID,
+	})
+	if err != nil || handoffRes.CaseID != caseID || handoffRes.CreatedNew {
+		t.Fatalf("live Command->Investigate link existing case failed: res=%+v err=%v", handoffRes, err)
+	}
+	createdHandoff, err := u.LiveCaseBridge.OpenOrLinkCaseFromCommand(ctx, queue.CommandCallerContext{
+		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod", CorrelationID: "corr-ho-new",
+	}, queue.CommandCaseHandoffRequest{
+		TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-u1", Title: "Command Opened Case",
+	})
+	if err != nil || !createdHandoff.CreatedNew || createdHandoff.CaseID == "" {
+		t.Fatalf("live Command->Investigate create case failed: res=%+v err=%v", createdHandoff, err)
+	}
+
+	// Shared Timeline: register an artifact in Case, write entry via /investigate/timeline/entries -> visible immediately on /case-timeline!
+	artRec, artErr := u.Investigate.Artifacts.RegisterArtifact(ctx, casequeue.CallerContext{
+		ActorRef: "alice", TenantRef: "tenant-a", AuthorizedTenants: []string{"tenant-a"},
+		EnvironmentRef: "prod", AuthorizedEnvironments: []string{"prod"},
+		Permissions: invPerms, CorrelationID: "corr-art-u1",
+	}, casequeue.RegisterArtifactRequest{
+		CaseID: caseID, ArtifactType: "log", Origin: "manual-upload",
+		AcquisitionMethod: "edr-collector", SourceRef: "edr", DigestRef: "sha256:0123456789abcdef",
+	})
+	if artErr != nil {
+		t.Fatalf("RegisterArtifact: %v", artErr)
+	}
+	tlCSRF := timeline.ComputeTimelineCSRFTokenForRequest(csrfSecret, timeline.PrincipalIdentity{
+		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}, invReq)
+	rTL := doPostForm("/investigate/timeline/entries", tokAlice, "text/html", url.Values{
+		"_csrf": {tlCSRF}, "_ui_flow": {"prg"}, "_case_id": {caseID},
+		"entry_id": {"ent-unified-1"}, "case_id": {caseID}, "kind": {"observed"},
+		"source_time": {now.Format(time.RFC3339)}, "timezone": {"UTC"},
+		"source_ref": {"artifact:" + artRec.ArtifactID},
+		"provenance": {"edr"}, "rationale": {"verify shared timeline"},
+	})
+	if rTL.Code != http.StatusSeeOther {
+		t.Fatalf("unified timeline entry PRG failed: %d body=%s", rTL.Code, rTL.Body.String())
+	}
+	rCaseTL := doGET("/case-timeline?case_id="+url.QueryEscape(caseID), tokAlice, "text/html")
+	if rCaseTL.Code != http.StatusOK || !strings.Contains(rCaseTL.Body.String(), "ent-unified-1") {
+		t.Fatalf("shared /case-timeline missing newly posted entry: %d body=%s", rCaseTL.Code, rCaseTL.Body.String())
+	}
+
+	// 5. Strict cross-product permission isolation (cmdonly CANNOT access Investigate, Studio, Settings) + cross-tenant isolation!
+	if rCmdHome := doGET("/", tokCmdOnly, "text/html"); rCmdHome.Code != http.StatusOK ||
+		!strings.Contains(rCmdHome.Body.String(), "/command/incidents") ||
+		strings.Contains(rCmdHome.Body.String(), "/investigate/cases") ||
+		strings.Contains(rCmdHome.Body.String(), "/studio/library") ||
+		strings.Contains(rCmdHome.Body.String(), "/settings/secrets") {
+		t.Fatalf("cmdonly home leaked unauthorized product links: %d", rCmdHome.Code)
+	}
+	for _, forbiddenPath := range []string{"/investigate/cases", "/studio/library", "/settings/secrets"} {
+		if r := doGET(forbiddenPath, tokCmdOnly, "text/html"); r.Code != http.StatusForbidden {
+			t.Fatalf("cmdonly GET %s expected 403, got %d", forbiddenPath, r.Code)
+		}
+	}
+	// Command-only cannot open/read Investigate Cases via LiveCaseBridge either!
+	if sumDenied, _ := u.LiveCaseBridge.ReadAuthorizedCaseSummary(ctx, "cmdonly", "tenant-a", "prod", caseID); sumDenied != nil {
+		t.Fatalf("cmdonly must not read Investigate case summary: %+v", sumDenied)
+	}
+	if _, err := u.LiveCaseBridge.OpenOrLinkCaseFromCommand(ctx, queue.CommandCallerContext{
+		ActorRef: "cmdonly", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}, queue.CommandCaseHandoffRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-u1"}); err == nil {
+		t.Fatal("cmdonly must not create Investigate case via handoff")
+	}
+	// Cross-tenant isolation: tenant-b cannot view tenant-a's incident, case, tool, or secret!
+	if r := doGET("/command/incidents/inc-u1", tokTenantB, "text/html"); r.Code != http.StatusNotFound {
+		t.Fatalf("tenant-b reading tenant-a incident expected 404, got %d", r.Code)
+	}
+	if r := doGET("/investigate/cases/"+caseID, tokTenantB, "text/html"); r.Code != http.StatusNotFound {
+		t.Fatalf("tenant-b reading tenant-a case expected 404, got %d", r.Code)
+	}
+	if r := doGET("/studio/tools/tool-u1", tokTenantB, "text/html"); r.Code != http.StatusNotFound {
+		t.Fatalf("tenant-b reading tenant-a tool expected 404, got %d", r.Code)
+	}
+	if r := doGET("/settings/secrets/sec-edr-u1", tokTenantB, "text/html"); r.Code != http.StatusNotFound {
+		t.Fatalf("tenant-b reading tenant-a secret expected 404, got %d", r.Code)
+	}
+
+	// 6. UnifiedCMDRRouteRegistry & UnifiedCMDRReturnAuthorizer cross-product authorization!
+	reg := UnifiedCMDRRouteRegistry()
+	for _, mounted := range []string{"/command/incidents", "/investigate/cases", "/studio/skills", "/settings/secrets"} {
+		if !reg.IsMountedHTTP(mounted) {
+			t.Fatalf("UnifiedCMDRRouteRegistry missing mounted route %s", mounted)
+		}
+	}
+	setAuthCtx := platformsettings.NewAuthContext("alice", "tenant-a", setPerms...).WithEnvironment("prod", "prod")
+	retAuth := u.NewUnifiedCMDRReturnAuthorizer("alice", "tenant-a", "prod", stdAuthCtx, setAuthCtx)
+	if retAuth.RouteRegistry() == nil {
+		t.Fatal("RouteRegistry must be non-nil")
+	}
+	for _, prod := range []string{"command", "investigate", "studio", "settings"} {
+		dec, err := retAuth.AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{
+			DestinationProduct: prod, DestinationTenantRef: "tenant-a", EnvironmentRef: "prod", EnvironmentTenantRef: "tenant-a",
+		})
+		if err != nil || !dec.Allowed {
+			t.Fatalf("expected allowed destination %s, got %+v err=%v", prod, dec, err)
+		}
+	}
+	if dec, _ := retAuth.AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{
+		DestinationProduct: "unknown-product", DestinationTenantRef: "tenant-a", EnvironmentRef: "prod",
+	}); dec.Allowed {
+		t.Fatal("unknown destination product must be denied")
+	}
+	for _, validRet := range []string{"/command/work-queue", "/investigate/cases", "/studio/library", "/settings/context"} {
+		dec, err := retAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+			ReturnOrigin: validRet, TenantRef: "tenant-a", EnvironmentRef: "prod",
+		})
+		if err != nil || !dec.Allowed {
+			t.Fatalf("expected allowed return route %s, got %+v err=%v", validRet, dec, err)
+		}
+	}
+	if dec, _ := retAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin: "/unregistered/evil", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}); dec.Allowed {
+		t.Fatal("unregistered return route must be denied")
+	}
+
+	// 7. Revocation across ALL 4 products + Restart Persistence!
+	if err := u.RevokeUnifiedSession(tokCmdOnly); err != nil {
+		t.Fatalf("RevokeUnifiedSession: %v", err)
+	}
+	for _, p := range []string{"/", "/command/incidents", "/studio/library", "/settings/secrets"} {
+		if r := doGET(p, tokCmdOnly, "text/html"); r.Code != http.StatusUnauthorized {
+			t.Fatalf("revoked token on %s expected 401, got %d", p, r.Code)
+		}
+	}
+
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("reload UnifiedCMDRWorkspace: %v", err)
+	}
+	if _, ok := u2.Command.CommandStore.GetIncident("tenant-a", "prod", "inc-u1"); !ok {
+		t.Fatal("command incident did not persist across restart")
+	}
+	if _, ok := u2.Investigate.CaseStore.GetCase("tenant-a", caseID); !ok {
+		t.Fatal("investigate case did not persist across restart")
+	}
+	if _, err := u2.StudioStore.ToolStore().Get(ctx, "tenant-a", "tool-u1"); err != nil {
+		t.Fatalf("studio tool did not persist across restart: %v", err)
+	}
+	if _, errEnv := u2.StudioSkillSvc.InspectSkill(ctx, stdAuthCtx, "tenant-a", "skl-u1", ""); errEnv != nil {
+		t.Fatalf("studio skill did not persist across restart: %+v", errEnv)
+	}
+	if _, err := u2.SettingsSecretsSvc.InspectSecretReference(ctx, setAuthCtx, platformsettings.InspectSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "prod", RefID: "sec-edr-u1",
+	}); err != nil {
+		t.Fatalf("settings secret did not persist across restart: %v", err)
+	}
+
+	// 8. Exercise Event Search (ResolveInspectionSession) and defensive nil/cancelled fail-closed branches.
+	if rES := doGET("/investigate/event-search", tokAlice, "text/html"); rES.Code != http.StatusOK {
+		t.Fatalf("GET /investigate/event-search expected 200, got %d body=%s", rES.Code, rES.Body.String())
+	}
+	if rESUnauth := doGET("/investigate/event-search", "", "text/html"); rESUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /investigate/event-search expected 401, got %d", rESUnauth.Code)
+	}
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := u.LiveCaseBridge.ReadAuthorizedCaseSummary(cancelledCtx, "alice", "tenant-a", "prod", caseID); err == nil {
+		t.Fatal("cancelled context must fail closed on ReadAuthorizedCaseSummary")
+	}
+	if sumBad, _ := u.LiveCaseBridge.ReadAuthorizedCaseSummary(ctx, "alice", "tenant-a", "prod", "missing-case"); sumBad != nil {
+		t.Fatal("missing case must return nil")
+	}
+	if _, err := u.LiveCaseBridge.OpenOrLinkCaseFromCommand(cancelledCtx, queue.CommandCallerContext{}, queue.CommandCaseHandoffRequest{}); err == nil {
+		t.Fatal("cancelled context must fail closed on OpenOrLinkCaseFromCommand")
+	}
+	if _, err := u.LiveCaseBridge.OpenOrLinkCaseFromCommand(ctx, queue.CommandCallerContext{
+		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}, queue.CommandCaseHandoffRequest{TenantRef: "tenant-b", EnvironmentRef: "prod", IncidentID: "inc-u1"}); err == nil {
+		t.Fatal("cross-tenant handoff must fail closed")
+	}
+	if _, err := u.LiveCaseBridge.OpenOrLinkCaseFromCommand(ctx, queue.CommandCallerContext{
+		ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}, queue.CommandCaseHandoffRequest{TenantRef: "tenant-a", EnvironmentRef: "prod", IncidentID: "inc-u1", ExistingCaseID: "missing-case"}); err == nil {
+		t.Fatal("missing existing case handoff must fail closed")
+	}
+	if err := (*UnifiedCMDRWorkspace)(nil).RegisterUnifiedSession(UnifiedSessionRegistration{}); err == nil {
+		t.Fatal("nil workspace RegisterUnifiedSession must fail")
+	}
+	if err := (*UnifiedCMDRWorkspace)(nil).RevokeUnifiedSession("tok"); err == nil {
+		t.Fatal("nil workspace RevokeUnifiedSession must fail")
+	}
+	if _, err := (*UnifiedCMDRWorkspace)(nil).NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret}); err == nil {
+		t.Fatal("nil workspace NewUnifiedCMDRHTTPHandler must fail")
+	}
+	if dec, _ := (*UnifiedCMDRReturnAuthorizer)(nil).AuthorizeDestinationContext(ctx, contextenvelope.DestinationContextAuthRequest{}); dec.Allowed {
+		t.Fatal("nil return authorizer destination check must fail closed")
+	}
+	if dec, _ := (*UnifiedCMDRReturnAuthorizer)(nil).AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{}); dec.Allowed {
+		t.Fatal("nil return authorizer route check must fail closed")
+	}
+	// Zero-permission principal on unified Home renders honest empty state.
+	const tokEmpty = "tok-unified-empty-00000001"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokEmpty, PrincipalID: "emptyuser", TenantID: "tenant-a", EnvironmentID: "prod",
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession empty: %v", err)
+	}
+	if rEmpty := doGET("/cmdr", tokEmpty, "text/html"); rEmpty.Code != http.StatusOK || !strings.Contains(rEmpty.Body.String(), `data-ui-state="empty"`) {
+		t.Fatalf("empty principal /cmdr expected empty banner, got %d %s", rEmpty.Code, rEmpty.Body.String())
+	}
+}

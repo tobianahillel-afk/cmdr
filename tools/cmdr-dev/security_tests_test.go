@@ -414,6 +414,8 @@ func TestVerifyGoNegativeTestSelectionRequiresActualCases(t *testing.T) {
 		wantError bool
 	}{
 		{"all-selected", complete, false},
+		{"subpackage-within-module", event("run", pkg+"/workbench", "TestSecurity/case-denied") + event("pass", pkg+"/workbench", "TestSecurity/case-denied") + event("run", pkg+"/workbench", "TestSecurity/cross-tenant") + event("pass", pkg+"/workbench", "TestSecurity/cross-tenant"), false},
+		{"prefix-colliding-external-module", event("run", pkg+"2", "TestSecurity/case-denied") + event("pass", pkg+"2", "TestSecurity/case-denied") + event("run", pkg+"2", "TestSecurity/cross-tenant") + event("pass", pkg+"2", "TestSecurity/cross-tenant"), true},
 		{"complete-but-in-wrong-package", event("run", "example.invalid/unrelated", "TestSecurity/case-denied") + event("pass", "example.invalid/unrelated", "TestSecurity/case-denied") + event("run", "example.invalid/unrelated", "TestSecurity/cross-tenant") + event("pass", "example.invalid/unrelated", "TestSecurity/cross-tenant"), true},
 		{"first-required-only-in-wrong-package", run("TestSecurity/cross-tenant") + pass("TestSecurity/cross-tenant") + event("run", "example.invalid/unrelated", "TestSecurity/case-denied") + event("pass", "example.invalid/unrelated", "TestSecurity/case-denied"), true},
 		{"parent-only", run("TestSecurity") + pass("TestSecurity"), true},
