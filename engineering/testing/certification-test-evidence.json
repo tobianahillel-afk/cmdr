@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "evidence_kind": "certification-test-execution-evidence",
-  "generated_at": "2026-12-28T23:03:08Z",
+  "generated_at": "2026-12-28T23:13:33Z",
   "source_commit": "32e8acc66b629ee3f19748a71ce54392e6c0124e",
-  "code_test_tree_digest": "sha256:06f872beeb074f84695862ec752f353d428b70165ca2d756d23bece6410177be",
+  "code_test_tree_digest": "sha256:f34f2d9b7f54bffc118dbeb9a2cb19d580206d70887c68d401d44f866224a4bb",
   "file_digests": {
     "product-runtime/case-queue/case_lifecycle.go": "sha256:5001a7c671f17b50f285a1436bea595a564faebcfb395f629e0a6fb327fc00c8",
     "product-runtime/case-queue/domain_extensions.go": "sha256:3bf13e239cb625da2898ce11aa0214b664c39780f1ed2df332bd8ba1829450e6",
@@ -46,8 +46,8 @@
     "product-runtime/command-investigate-host/interactive_http_test.go": "sha256:d4a96eba384ff434903b6a5978b83d9472b5a142bb257fb8c792fafeb02a534d",
     "product-runtime/command-investigate-host/lot6_command_e2e_test.go": "sha256:60d95f0bde785ad0b141e20671474c207a71b34955948012ae701a1a26d15f6c",
     "product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go": "sha256:87c853c68b0dc1028553558d505db8e475b7aa4d5a7756810d1167862f1adc47",
-    "product-runtime/command-investigate-host/unified_cmdr_app.go": "sha256:a713df140acb4eac409d8dbe6ec8a4183ea2389ca4e937c3465525f2254da6a0",
-    "product-runtime/command-investigate-host/unified_cmdr_app_test.go": "sha256:4ccbb450e131c4e0b8a3b9862570ec2be45b8818d6802963d8c8690212f15750",
+    "product-runtime/command-investigate-host/unified_cmdr_app.go": "sha256:3c54dacda33ccb88c62b2396bdd0d5691ea76b9defea777f8e451bc2c65bf45f",
+    "product-runtime/command-investigate-host/unified_cmdr_app_test.go": "sha256:4868c654e7dcb717eb47fd2a0bcf345b47ec12eb854166e99e8d4ff2c4b3a34d",
     "product-runtime/context-envelope/envelope.go": "sha256:23aa8820596b25d414b70964e242bd35baf9a0c93744068cae6b0ec6d3cda4ec",
     "product-runtime/context-envelope/envelope_test.go": "sha256:40e57c761af47bdad241f8df185e68ac74deb5ee130a41aced20d4e147976141",
     "product-runtime/context-envelope/lot7_route_and_auth_test.go": "sha256:ae736bc1c331d012ba5e5d3c94b040ff7a605f840776af017d7ec18007d56b0b",
@@ -685,7 +685,7 @@
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/command-investigate-host",
       "outcome": "pass",
-      "file_sha256": "sha256:4ccbb450e131c4e0b8a3b9862570ec2be45b8818d6802963d8c8690212f15750"
+      "file_sha256": "sha256:4868c654e7dcb717eb47fd2a0bcf345b47ec12eb854166e99e8d4ff2c4b3a34d"
     },
     "product-runtime/context-envelope/envelope_test.go::TestProjectRejectsInvalidTenantReferences": {
       "runner": "go-test-json",
