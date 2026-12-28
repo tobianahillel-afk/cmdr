@@ -905,7 +905,9 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		}
 	}
 	if vs := vals["_return"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
-		meta.retPath = safeStudioReturnPath(vs[0])
+		if isSyntacticallySafeStudioReturnPath(vs[0]) {
+			meta.retPath = strings.TrimSpace(vs[0])
+		}
 	}
 	if vs := vals["_kind"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
 		v := strings.TrimSpace(vs[0])
@@ -944,7 +946,52 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		entityKind   string
 		queryAssetID string
 	}
+	type formParamSlot struct {
+		name         string
+		paramType    string
+		required     bool
+		description  string
+		defaultValue string
+	}
+	type formToolDepSlot struct {
+		toolID        string
+		pinnedVersion string
+		required      bool
+		purpose       string
+	}
+	type formSkillDepSlot struct {
+		skillID       string
+		pinnedVersion string
+		required      bool
+		purpose       string
+	}
 	bindingSlots := make(map[int]*formBindingSlot)
+	inputParamSlots := make(map[int]*formParamSlot)
+	outputParamSlots := make(map[int]*formParamSlot)
+	toolDepSlots := make(map[int]*formToolDepSlot)
+	skillDepSlots := make(map[int]*formSkillDepSlot)
+	parseIndexedSlot := func(key, prefix string) (int, string, bool) {
+		rest := strings.TrimPrefix(key, prefix)
+		sep := strings.IndexByte(rest, '_')
+		if sep <= 0 || sep >= len(rest)-1 {
+			return 0, "", false
+		}
+		idx, err := strconv.Atoi(rest[:sep])
+		if err != nil || idx < 0 || idx >= 64 {
+			return 0, "", false
+		}
+		return idx, rest[sep+1:], true
+	}
+	parseSlotBool := func(raw string) (bool, bool) {
+		tr := strings.TrimSpace(raw)
+		if tr == "" || strings.EqualFold(tr, "false") || tr == "0" {
+			return false, true
+		}
+		if strings.EqualFold(tr, "true") || tr == "1" || strings.EqualFold(tr, "on") {
+			return true, true
+		}
+		return false, false
+	}
 	for k, vs := range vals {
 		if len(vs) != 1 || len(vs[0]) > 4096 || strings.ContainsAny(vs[0], "\x00\r\n") {
 			return "", meta, "", http.StatusBadRequest
@@ -1025,6 +1072,98 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			}
 			continue
 		}
+		if strings.HasPrefix(k, "input_") || strings.HasPrefix(k, "output_") {
+			prefix := "input_"
+			targetSlots := inputParamSlots
+			if strings.HasPrefix(k, "output_") {
+				prefix = "output_"
+				targetSlots = outputParamSlots
+			}
+			idx, field, ok := parseIndexedSlot(k, prefix)
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := targetSlots[idx]
+			if slot == nil {
+				slot = &formParamSlot{}
+				targetSlots[idx] = slot
+			}
+			switch field {
+			case "name":
+				slot.name = strings.TrimSpace(vs[0])
+			case "type":
+				slot.paramType = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "description":
+				slot.description = strings.TrimSpace(vs[0])
+			case "default_value":
+				slot.defaultValue = vs[0]
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
+		if strings.HasPrefix(k, "tool_dep_") {
+			idx, field, ok := parseIndexedSlot(k, "tool_dep_")
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := toolDepSlots[idx]
+			if slot == nil {
+				slot = &formToolDepSlot{}
+				toolDepSlots[idx] = slot
+			}
+			switch field {
+			case "tool_id":
+				slot.toolID = strings.TrimSpace(vs[0])
+			case "pinned_version":
+				slot.pinnedVersion = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "purpose":
+				slot.purpose = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
+		if strings.HasPrefix(k, "skill_dep_") {
+			idx, field, ok := parseIndexedSlot(k, "skill_dep_")
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := skillDepSlots[idx]
+			if slot == nil {
+				slot = &formSkillDepSlot{}
+				skillDepSlots[idx] = slot
+			}
+			switch field {
+			case "skill_id":
+				slot.skillID = strings.TrimSpace(vs[0])
+			case "pinned_version":
+				slot.pinnedVersion = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "purpose":
+				slot.purpose = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
 		switch k {
 		case "expected_revision", "expected_version":
 			num, sErr := strconv.ParseUint(strings.TrimSpace(vs[0]), 10, 64)
@@ -1032,7 +1171,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				return "", meta, "", http.StatusBadRequest
 			}
 			flat[k] = num
-		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions":
+		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions", "ai_limits", "explicit_limitations":
 			parts := make([]string, 0)
 			for _, p := range strings.Split(vs[0], ",") {
 				if tr := strings.TrimSpace(p); tr != "" {
@@ -1134,6 +1273,71 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			assembled = append(assembled, b)
 		}
 		flat["bindings"] = assembled
+	}
+	assembleParams := func(slots map[int]*formParamSlot) []Parameter {
+		if len(slots) == 0 {
+			return nil
+		}
+		idxs := make([]int, 0, len(slots))
+		for i := range slots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]Parameter, 0, len(idxs))
+		for _, i := range idxs {
+			sl := slots[i]
+			if sl.name == "" && sl.paramType == "" && sl.description == "" && sl.defaultValue == "" {
+				continue
+			}
+			p := Parameter{Name: sl.name, Type: sl.paramType, Required: sl.required, Description: sl.description}
+			if sl.defaultValue != "" {
+				p.DefaultValue = sl.defaultValue
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+	if inParams := assembleParams(inputParamSlots); len(inParams) > 0 {
+		flat["input_schema"] = inParams
+	}
+	if outParams := assembleParams(outputParamSlots); len(outParams) > 0 {
+		flat["output_schema"] = outParams
+	}
+	if len(toolDepSlots) > 0 {
+		idxs := make([]int, 0, len(toolDepSlots))
+		for i := range toolDepSlots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SkillToolDependencyRef, 0, len(idxs))
+		for _, i := range idxs {
+			sl := toolDepSlots[i]
+			if sl.toolID == "" && sl.pinnedVersion == "" && sl.purpose == "" {
+				continue
+			}
+			out = append(out, SkillToolDependencyRef{ToolID: sl.toolID, PinnedVersion: sl.pinnedVersion, Required: sl.required, Purpose: sl.purpose})
+		}
+		if len(out) > 0 {
+			flat["tool_dependencies"] = out
+		}
+	}
+	if len(skillDepSlots) > 0 {
+		idxs := make([]int, 0, len(skillDepSlots))
+		for i := range skillDepSlots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SkillDependencyRef, 0, len(idxs))
+		for _, i := range idxs {
+			sl := skillDepSlots[i]
+			if sl.skillID == "" && sl.pinnedVersion == "" && sl.purpose == "" {
+				continue
+			}
+			out = append(out, SkillDependencyRef{SkillID: sl.skillID, PinnedVersion: sl.pinnedVersion, Required: sl.required, Purpose: sl.purpose})
+		}
+		if len(out) > 0 {
+			flat["skill_dependencies"] = out
+		}
 	}
 	encoded, mErr := json.Marshal(flat)
 	if mErr != nil {

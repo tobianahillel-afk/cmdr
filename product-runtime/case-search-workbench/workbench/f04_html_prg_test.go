@@ -12,11 +12,18 @@ import (
 	"time"
 
 	casequeue "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
+	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
 	inspectionhost "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host"
 	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
 	hunt "github.com/tobianahillel-afk/cmdr/product-runtime/hunt-management"
 	savedquery "github.com/tobianahillel-afk/cmdr/product-runtime/saved-query-assets"
 )
+
+type stubInvForeignRetAuth struct{}
+
+func (stubInvForeignRetAuth) AuthorizeReturnRoute(_ context.Context, _ contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+	return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+}
 
 func TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T) {
 	ctx := context.Background()
@@ -64,6 +71,7 @@ func TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testin
 		casequeue.PermArtifactRead, casequeue.PermArtifactManage,
 		casequeue.PermEvidenceRead, casequeue.PermEvidenceManage, casequeue.PermEvidenceVerify, casequeue.PermEvidenceExport,
 		casequeue.PermFindingRead, casequeue.PermFindingAuthor, casequeue.PermFindingManage, casequeue.PermFindingApprove,
+		casequeue.PermTimelineEntryRead,
 	}
 	pol := inspectionhost.NewCanonicalInspectionAccessPolicy()
 	pol.Grant("alice", "tenant-a", "prod", allInvPerms...)
@@ -94,7 +102,7 @@ func TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testin
 		LiveAuthorizer: viewerLive,
 	}
 
-	sessRes := inspectionhost.NewVerifiedSessionResolver()
+	sessRes := inspectionhost.NewVerifiedSessionResolver().WithClock(func() time.Time { return now })
 	_ = sessRes.RegisterSession("tok-alice-prg", inspectionhost.Session{
 		Principal: "alice", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"},
 	}, now.Add(time.Hour))
@@ -102,8 +110,14 @@ func TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testin
 		"tok-alice-prg": alice, "tok-viewer-prg": viewer,
 	}}
 	csrfSecret := []byte("0123456789abcdef0123456789abcdef-inv-prg-test")
+	cmdReg, _ := contextenvelope.NewRouteRegistry(append(InvestigateRouteRegistry().Entries(),
+		contextenvelope.RouteEntry{Path: "/command/work-queue", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+	)...)
 	h, err := ws.NewFullInvestigateHTTPHandler(FullInvestigateHTTPConfig{
 		Sessions: sessRes, InvestigateAuth: invSessions, AccessPolicy: pol, ReadPolicy: pol,
+		ReturnRouteAuthorizerResolver: func(_ context.Context, _ InvestigateCallerScope) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+			return stubInvForeignRetAuth{}, cmdReg
+		},
 		CSRFSecret: csrfSecret, Now: func() time.Time { return now },
 	})
 	if err != nil {
@@ -340,5 +354,63 @@ func TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testin
 	}
 	if renderInvestigateNoticeBanner("nonexistent") != "" {
 		t.Fatal("unknown notice must render empty string")
+	}
+
+	// 10. F06 & F08: verify server-authorized return paths across event-search, timeline, cases, /cmdr,
+	// unwired/denied foreign routes, and WithInvestigateOffline HTML 409 block!
+	if IsInvestigateOffline(nil) || !IsInvestigateOffline(WithInvestigateOffline(nil, true)) {
+		t.Fatal("WithInvestigateOffline/IsInvestigateOffline nil handling failed")
+	}
+	if rESRet := getPage("/investigate/event-search?return=/investigate/cases", "tok-alice-prg"); rESRet.Code != http.StatusOK || !strings.Contains(rESRet.Body.String(), `href="/investigate/cases"`) {
+		t.Fatalf("event-search authorized ?return=/investigate/cases failed: %d", rESRet.Code)
+	}
+	if rESBadRet := getPage("/investigate/event-search?return=/studio/unknown", "tok-alice-prg"); rESBadRet.Code != http.StatusOK || strings.Contains(rESBadRet.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("event-search unauthorized ?return=/studio/unknown must be scrubbed: %d", rESBadRet.Code)
+	}
+	if rTLRet := getPage("/investigate/timeline?case_id="+caseID+"&return=/investigate/cases", "tok-alice-prg"); rTLRet.Code != http.StatusOK || !strings.Contains(rTLRet.Body.String(), `href="/investigate/cases"`) {
+		t.Fatalf("timeline authorized ?return=/investigate/cases failed: %d", rTLRet.Code)
+	}
+	if rTLBadRet := getPage("/investigate/timeline?case_id="+caseID+"&return=/studio/unknown", "tok-alice-prg"); rTLBadRet.Code != http.StatusOK || strings.Contains(rTLBadRet.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("timeline unauthorized ?return=/studio/unknown must be scrubbed: %d", rTLBadRet.Code)
+	}
+	if rCmdrRet := getPage("/investigate/cases?return=/cmdr", "tok-alice-prg"); rCmdrRet.Code != http.StatusOK || !strings.Contains(rCmdrRet.Body.String(), `href="/cmdr"`) {
+		t.Fatalf("cases authorized ?return=/cmdr failed: %d", rCmdrRet.Code)
+	}
+	if rLocalRet := getPage("/investigate/cases?return=/investigate/cases/"+caseID, "tok-alice-prg"); rLocalRet.Code != http.StatusOK || !strings.Contains(rLocalRet.Body.String(), `href="/investigate/cases/`+caseID+`"`) {
+		t.Fatalf("cases authorized local object return failed: %d", rLocalRet.Code)
+	}
+	if rDeniedLocal := getPage("/investigate/cases?return=/investigate/cases/missing-99", "tok-alice-prg"); rDeniedLocal.Code != http.StatusOK || strings.Contains(rDeniedLocal.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("missing local case return must be scrubbed: %d", rDeniedLocal.Code)
+	}
+	if rUnauthForeign := getPage("/investigate/cases?return=/settings/secrets", "tok-alice-prg"); rUnauthForeign.Code != http.StatusOK || strings.Contains(rUnauthForeign.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("unregistered foreign return must be scrubbed: %d", rUnauthForeign.Code)
+	}
+	// HTML offline POST returns 409 HTML cleanly!
+	reqOffHTML := httptest.NewRequest(http.MethodPost, "https://cmdr.local/investigate/cases/create",
+		strings.NewReader(url.Values{"_csrf": {csrfAlice}, "_ui_flow": {"prg"}, "title": {"Off"}, "objective": {"o"}, "scope": {"prod"}, "rationale": {"r"}}.Encode())).
+		WithContext(WithInvestigateOffline(ctx, true))
+	reqOffHTML.Header.Set("Authorization", "Bearer tok-alice-prg")
+	reqOffHTML.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqOffHTML.Header.Set("Accept", "text/html")
+	reqOffHTML.Header.Set("Origin", "https://cmdr.local")
+	reqOffHTML.Header.Set("Sec-Fetch-Site", "same-origin")
+	recOffHTML := httptest.NewRecorder()
+	h.ServeHTTP(recOffHTML, reqOffHTML)
+	if recOffHTML.Code != http.StatusConflict || !strings.Contains(recOffHTML.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("offline investigate HTML POST expected 409 HTML, got %d", recOffHTML.Code)
+	}
+	// Cover unwired/nil resolver and denied foreign branches directly on workbench handler.
+	wbNoRes := &fullInvestigateWorkbenchHandler{ws: ws}
+	if wbNoRes.authorizeReturnPath(ctx, alice, "/command/work-queue") != "" || wbNoRes.authorizeReturnPath(ctx, alice, "//evil") != "" {
+		t.Fatal("unwired/unsafe authorizeReturnPath must fail closed")
+	}
+	wbNilReg := &fullInvestigateWorkbenchHandler{
+		ws: ws,
+		returnAuthResolver: func(_ context.Context, _ InvestigateCallerScope) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+			return stubInvForeignRetAuth{}, nil
+		},
+	}
+	if wbNilReg.authorizeReturnPath(ctx, alice, "/command/work-queue") != "" || wbNilReg.authorizeReturnPath(ctx, InvestigateCallerScope{}, "/cmdr") != "" {
+		t.Fatal("nil registry or empty caller /cmdr must fail closed")
 	}
 }

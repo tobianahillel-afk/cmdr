@@ -345,13 +345,13 @@ func TestSettingsHTTPFullEndToEndLifecycleAndHTMLViews(t *testing.T) {
 	csrfApprover := fetchSettingsCSRF(t, h, tokApprover)
 
 	// 1. GET /settings/context HTML renders Context Bar, empty state, and escaped XSS-safe output.
-	rr := doSettingsReq(t, h, http.MethodGet, "/settings/context?return=/studio/tools", tokCreator, "", nil, nil)
+	rr := doSettingsReq(t, h, http.MethodGet, "/settings/context?return=/settings/secrets", tokCreator, "", nil, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /settings/context HTML expected 200, got %d", rr.Code)
 	}
 	htmlBody := rr.Body.String()
 	for _, want := range []string{
-		`aria-label="Context bar"`, `tenant-a`, `env-prod`, `href="/studio/tools"`,
+		`aria-label="Context bar"`, `tenant-a`, `env-prod`, `data-context="return-link" href="/settings/secrets"`,
 		`data-ui-state="empty"`, `name="_csrf"`,
 	} {
 		if !strings.Contains(htmlBody, want) {
@@ -361,23 +361,25 @@ func TestSettingsHTTPFullEndToEndLifecycleAndHTMLViews(t *testing.T) {
 	if csp := rr.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
 		t.Fatalf("unexpected CSP header: %q", csp)
 	}
+	// F06: Unwired foreign ?return=/studio/tools is scrubbed fail-closed from return-link.
+	rrForbRet := doSettingsReq(t, h, http.MethodGet, "/settings/context?return=/studio/tools", tokCreator, "", nil, nil)
+	if rrForbRet.Code != http.StatusOK || strings.Contains(rrForbRet.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("F06 unwired foreign ?return= must be scrubbed fail-closed, got %d", rrForbRet.Code)
+	}
 
-	// Verify all 7 canonical UI states + partial-stale render properly on /settings/context.
+	// F08: Synthetic ?ui_state= must be rejected with 400 Bad Request across all values; offline comes from real server state!
 	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
 		rSt := doSettingsReq(t, h, http.MethodGet, "/settings/context?ui_state="+st, tokCreator, "", nil, nil)
-		if rSt.Code != http.StatusOK || !strings.Contains(rSt.Body.String(), `data-ui-state="`+st+`"`) {
-			t.Fatalf("ui_state %q failed: status=%d", st, rSt.Code)
-		}
-		if st == "loading" && !strings.Contains(rSt.Body.String(), `aria-busy="true"`) {
-			t.Fatal("loading state missing aria-busy=true")
-		}
-		if st == "error" && !strings.Contains(rSt.Body.String(), `role="alert"`) {
-			t.Fatal("error state missing role=alert")
-		}
-		if st == "offline" && !strings.Contains(rSt.Body.String(), `disabled`) {
-			t.Fatal("offline state must disable mutation submit controls")
+		if rSt.Code != http.StatusBadRequest {
+			t.Fatalf("F08 synthetic ui_state %q expected 400, got %d", st, rSt.Code)
 		}
 	}
+	sessions.SetOffline("admin-creator", "tenant-a", true)
+	rOff := doSettingsReq(t, h, http.MethodGet, "/settings/context", tokCreator, "", nil, nil)
+	if rOff.Code != http.StatusOK || !strings.Contains(rOff.Body.String(), `data-ui-state="offline"`) || !strings.Contains(rOff.Body.String(), `disabled`) {
+		t.Fatalf("real offline state on /settings/context failed: status=%d", rOff.Code)
+	}
+	sessions.SetOffline("admin-creator", "tenant-a", false)
 
 	// 2. POST /settings/context/project (JSON) and POST /settings/context/evaluate-return.
 	projBody, _ := json.Marshal(map[string]any{
@@ -1013,12 +1015,14 @@ func TestSettingsHTTPEdgeCasesCoverageAndAutoDegradedStates(t *testing.T) {
 		t.Fatalf("expected auto-detected stale on dep-stale, got %d: %s", rrStaleDetail.Code, rrStaleDetail.Body.String())
 	}
 
-	// Safe return path rejects unsafe URLs and accepts mounted routes.
-	if safeSettingsReturnPath("//evil.example") != "" || safeSettingsReturnPath("/settings/general") != "" {
+	// Server-authorized return path rejects unsafe URLs, unmounted routes, and unwired foreign routes (F06).
+	sh := h.(*settingsHTTPHandler)
+	testCtx := httptest.NewRequest(http.MethodGet, "/", http.NoBody).Context()
+	if isSyntacticallySafeSettingsReturnPath("//evil.example") || sh.authorizeReturnPath(testCtx, admin, "/settings/general") != "" {
 		t.Fatal("unsafe or unmounted return path must be rejected")
 	}
-	if safeSettingsReturnPath("/studio/control-room") != "/studio/control-room" {
-		t.Fatal("mounted /studio/control-room should be accepted")
+	if sh.authorizeReturnPath(testCtx, admin, "/studio/control-room") != "" || sh.authorizeReturnPath(testCtx, admin, "/settings/secrets") != "/settings/secrets" {
+		t.Fatal("unwired foreign return must fail closed while authorized Settings route succeeds")
 	}
 
 	// Nil TechnicalOwnerResolver / HealthProducerResolver handler fails closed 403.
@@ -1151,10 +1155,12 @@ func TestSettingsHTTPL2Round2SecurityRegressions(t *testing.T) {
 	}
 	sessions.SetOffline("admin-l2", "tenant-a", false)
 
-	// P2-2: safeSettingsReturnPath rejects POST-only action routes.
+	// P2-2: authorizeReturnPath rejects POST-only action routes.
+	shP2 := h.(*settingsHTTPHandler)
+	p2Ctx := httptest.NewRequest(http.MethodGet, "/", http.NoBody).Context()
 	for _, postOnly := range []string{"/settings/secrets/register", "/settings/dependencies/upsert", "/settings/context/project"} {
-		if got := safeSettingsReturnPath(postOnly); got != "" {
-			t.Fatalf("P2-2: safeSettingsReturnPath must reject POST-only %s, got %q", postOnly, got)
+		if got := shP2.authorizeReturnPath(p2Ctx, admin, postOnly); got != "" {
+			t.Fatalf("P2-2: authorizeReturnPath must reject POST-only %s, got %q", postOnly, got)
 		}
 	}
 

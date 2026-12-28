@@ -1,6 +1,7 @@
 package platformsettings
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,7 +9,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
 )
+
+type stubSettingsForeignReturnAuth struct {
+	allow bool
+}
+
+func (s *stubSettingsForeignReturnAuth) AuthorizeReturnRoute(_ context.Context, _ contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
+	return contextenvelope.ReturnRouteAuthDecision{Allowed: s.allow}, nil
+}
 
 func TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T) {
 	h, sessions, _, _, _, csrfSecret, nowPtr := newTestSettingsHTTPStack(t)
@@ -64,6 +75,15 @@ func TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
+	}
+
+	// Wire a server-side foreign return authorizer to verify F06 cross-product return authorization in PRG flows.
+	foreignReg, _ := contextenvelope.NewRouteRegistry(append(SettingsMountedRoutes(),
+		contextenvelope.RouteEntry{Path: "/studio/tools", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/studio/skills", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+	)...)
+	h.(*settingsHTTPHandler).cfg.ReturnRouteAuthorizerResolver = func(_ context.Context, _ AuthContext, _ string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+		return &stubSettingsForeignReturnAuth{allow: true}, foreignReg
 	}
 
 	// 1. Rendered secrets page embeds _ui_flow=prg and _return on forms.
@@ -207,6 +227,40 @@ func TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	if err := json.Unmarshal(rJSON.Body.Bytes(), &out); err != nil || out["dependency"] == nil {
 		t.Fatalf("expected valid JSON dependency, got %v %s", err, rJSON.Body.String())
 	}
+
+	// 7. F06: authorizeReturnPath covers /cmdr, denied foreign, nil reg, POST-only foreign, and unauthorized Settings return!
+	sh := h.(*settingsHTTPHandler)
+	ctx := context.Background()
+	if sh.authorizeReturnPath(ctx, adminAuth, "/cmdr") != "/cmdr" {
+		t.Fatal("expected /cmdr authorized with wired resolver")
+	}
+	if sh.authorizeReturnPath(ctx, AuthContext{}, "/cmdr") != "" {
+		t.Fatal("empty auth /cmdr must fail closed")
+	}
+	if sh.authorizeReturnPath(ctx, adminAuth, "/studio/unknown") != "" {
+		t.Fatal("unregistered foreign route must fail closed")
+	}
+	if sh.authorizeReturnPath(ctx, AuthContext{PrincipalID: "noperm", TenantID: "tenant-a", EnvironmentID: "env-prod"}, "/settings/secrets") != "" {
+		t.Fatal("unauthorized /settings/secrets return must fail closed")
+	}
+	sh.cfg.ReturnRouteAuthorizerResolver = func(_ context.Context, _ AuthContext, _ string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+		return &stubSettingsForeignReturnAuth{allow: false}, foreignReg
+	}
+	if sh.authorizeReturnPath(ctx, adminAuth, "/studio/tools") != "" {
+		t.Fatal("denied foreign route must fail closed")
+	}
+	sh.cfg.ReturnRouteAuthorizerResolver = func(_ context.Context, _ AuthContext, _ string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+		return &stubSettingsForeignReturnAuth{allow: true}, nil
+	}
+	if sh.authorizeReturnPath(ctx, adminAuth, "/studio/tools") != "" {
+		t.Fatal("nil foreign registry must fail closed")
+	}
+	sh.cfg.ReturnRouteAuthorizerResolver = func(_ context.Context, _ AuthContext, _ string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+		return nil, foreignReg
+	}
+	if sh.authorizeReturnPath(ctx, adminAuth, "/studio/tools") != "" {
+		t.Fatal("nil foreign authorizer must fail closed")
+	}
 }
 
 func TestF04_SettingsPRGHelperAndErrorContracts(t *testing.T) {
@@ -254,6 +308,14 @@ func TestF04_SettingsPRGHelperAndErrorContracts(t *testing.T) {
 	}
 	if NewVerifiedSettingsSessionResolver() == nil {
 		t.Fatal("NewVerifiedSettingsSessionResolver returned nil")
+	}
+	// F08: SettingsMountedRoutes must NOT register ui_state anywhere!
+	for _, entry := range SettingsMountedRoutes() {
+		for _, qp := range entry.AllowedQueryParams {
+			if qp == "ui_state" {
+				t.Fatalf("F08 violation: SettingsMountedRoutes(%s) still registers ui_state", entry.Path)
+			}
+		}
 	}
 }
 

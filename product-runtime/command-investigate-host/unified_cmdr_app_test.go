@@ -593,4 +593,95 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 	if rTLUnauth := doGET("/case-timeline?case_id="+url.QueryEscape(caseID), "", "text/html"); rTLUnauth.Code != http.StatusUnauthorized {
 		t.Fatalf("unauth /case-timeline expected 401, got %d", rTLUnauth.Code)
 	}
+
+	// F08: UnifiedCMDRRouteRegistry must NOT register ui_state anywhere, and every surface rejects ?ui_state= with 400!
+	for _, entry := range UnifiedCMDRRouteRegistry().Entries() {
+		for _, qp := range entry.AllowedQueryParams {
+			if qp == "ui_state" {
+				t.Fatalf("F08 violation: UnifiedCMDRRouteRegistry(%s) still registers ui_state", entry.Path)
+			}
+		}
+	}
+	for _, badUI := range []string{
+		"/command/incidents?ui_state=offline",
+		"/investigate/cases?ui_state=loading",
+		"/investigate/event-search?ui_state=empty",
+		"/investigate/timeline?ui_state=error",
+		"/studio/skills?ui_state=partial",
+		"/settings/secrets?ui_state=stale",
+	} {
+		if rBad := doGET(badUI, tokAlice, "text/html"); rBad.Code != http.StatusBadRequest {
+			t.Fatalf("F08 %s expected 400, got %d", badUI, rBad.Code)
+		}
+	}
+
+	// F06: Server-authorized cross-product ?return= works for authorized operator across ALL 4 products + /cmdr,
+	// while a Studio-only principal gets foreign Command/Investigate/Settings ?return= scrubbed fail-closed!
+	for _, tc := range []struct {
+		url      string
+		wantHref string
+	}{
+		{"/studio/skills?return=/command/work-queue", `href="/command/work-queue"`},
+		{"/studio/skills?return=/cmdr", `href="/cmdr"`},
+		{"/command/incidents?return=/investigate/cases", `href="/investigate/cases"`},
+		{"/investigate/cases?return=/studio/skills", `href="/studio/skills"`},
+		{"/settings/secrets?return=/studio/tools", `href="/studio/tools"`},
+	} {
+		r := doGET(tc.url, tokAlice, "text/html")
+		if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), tc.wantHref) {
+			t.Fatalf("F06 authorized unified cross-product return %s failed: %d", tc.url, r.Code)
+		}
+	}
+	const tokStdOnly = "tok-unified-studio-only-f06"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStdOnly, PrincipalID: "stdonly", TenantID: "tenant-a", EnvironmentID: "prod",
+		StudioPermissions: []string{studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioSkillRead},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession stdonly: %v", err)
+	}
+	rStdNoCmd := doGET("/studio/skills?return=/command/work-queue", tokStdOnly, "text/html")
+	if rStdNoCmd.Code != http.StatusOK || strings.Contains(rStdNoCmd.Body.String(), `data-return-origin="true"`) {
+		t.Fatalf("F06 Studio-only principal must NOT get authorized return link to /command/work-queue: %d %s", rStdNoCmd.Code, rStdNoCmd.Body.String())
+	}
+	// F06: StudioSkillSvc.ProjectSkillForConsumer enforces live owner authority for Command/Investigate returns!
+	skF06, errEnv := u.StudioSkillSvc.CreateDraftSkill(ctx, stdAuthCtx, studiocatalog.CreateDraftSkillRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ID: "sk-unified-f06", Name: "unified-f06",
+		Purpose: "F06 cross-product projection", BehaviorSummary: "Deterministic summary",
+		Owner:             studiocatalog.Owner{OwnerID: "owner-1", OwnerName: "SecOps", OwnerType: "team"},
+		IntendedConsumers: []string{"command", "investigate", "studio-library"},
+		Constraints:       studiocatalog.SkillConstraints{PermissionLimits: []string{studiocatalog.PermStudioSkillRead}},
+		Reason:            "f06 test",
+	})
+	if errEnv != nil {
+		t.Fatalf("create unified skill: %v", errEnv)
+	}
+	refOpOK, errEnv := u.StudioSkillSvc.ProjectSkillForConsumer(ctx, stdAuthCtx, studiocatalog.SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", SkillID: skF06.ID,
+		ConsumerProduct: "command", ReturnOrigin: "/command/work-queue",
+	})
+	if errEnv != nil || refOpOK.ReturnOrigin != "/command/work-queue" {
+		t.Fatalf("F06 authorized operator skill consumer projection failed: %v %+v", errEnv, refOpOK)
+	}
+	stdOnlyAuth := studiocatalog.NewAuthContext("stdonly", "tenant-a", []string{"tenant-a"},
+		studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioSkillRead).WithEnvironment("prod", "prod")
+	refStdDenied, errEnv := u.StudioSkillSvc.ProjectSkillForConsumer(ctx, stdOnlyAuth, studiocatalog.SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", SkillID: skF06.ID,
+		ConsumerProduct: "command", ReturnOrigin: "/command/work-queue",
+	})
+	if errEnv != nil || refStdDenied.ReturnOrigin != "" || refStdDenied.ContextEnvelope.ReturnOrigin != "" {
+		t.Fatalf("F06 Studio-only principal skill consumer projection must scrub unauthorized /command/work-queue: %v %+v", errEnv, refStdDenied)
+	}
+	// Exercise authorizeUnifiedReturnPath edge cases directly for >= 90% changed-file coverage.
+	if _, ok := u.authorizeUnifiedReturnPath(ctx, "op1", "tenant-a", "prod", "//evil", nil, nil); ok {
+		t.Fatal("unsafe return path must fail")
+	}
+	if _, ok := u.authorizeUnifiedReturnPath(ctx, "", "tenant-a", "prod", "/cmdr", nil, nil); ok {
+		t.Fatal("empty principal /cmdr must fail")
+	}
+	if _, ok := u.authorizeUnifiedReturnPath(ctx, "op1", "tenant-a", "prod", "/command/incidents/create", nil, nil); ok {
+		t.Fatal("POST-only command route must fail")
+	}
+	if _, ok := u.authorizeUnifiedReturnPath(ctx, "stdonly", "tenant-a", "prod", "/command/incidents", nil, nil); ok {
+		t.Fatal("unauthorized command route must fail")
+	}
 }

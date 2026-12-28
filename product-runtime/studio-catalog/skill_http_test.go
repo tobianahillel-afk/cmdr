@@ -82,7 +82,7 @@ func TestStudioHTTP_CAPSTD010_SkillsCRUDVersioningValidationLifecycleAndConsumer
 	if recListJSON.Code != http.StatusOK || !strings.Contains(recListJSON.Body.String(), `"sk-http-dep"`) {
 		t.Fatalf("GET /studio/skills JSON failed: %d %s", recListJSON.Code, recListJSON.Body.String())
 	}
-	recDetailHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/skills/sk-http-dep?return=/investigate/event-search", tok, "", nil, nil)
+	recDetailHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/skills/sk-http-dep?return=/studio/library", tok, "", nil, nil)
 	if recDetailHTML.Code != http.StatusOK || !strings.Contains(recDetailHTML.Body.String(), `STD-SKL-001`) ||
 		!strings.Contains(recDetailHTML.Body.String(), `data-return-origin="true"`) ||
 		!strings.Contains(recDetailHTML.Body.String(), `data-deployment-deferred="STD-4"`) {
@@ -201,12 +201,16 @@ func TestStudioHTTP_STDSKL001_SixMandatoryUIStatesDeepLinksXSSAndAuthRevocation(
 		t.Fatalf("expected escaped XSS and partial UI state, got %d: %s", recPart.Code, recPart.Body.String())
 	}
 
-	// Verify explicit UI states loading, empty, error on STD-SKL-001.
-	for _, st := range []string{"loading", "empty", "error"} {
+	// F08: Synthetic ?ui_state= must be rejected with 400 Bad Request; real empty list state comes from server query.
+	for _, st := range []string{"loading", "empty", "error", "offline", "partial"} {
 		rec := doStudioReq(t, env.handler, http.MethodGet, "/studio/skills/sk-xss-partial?ui_state="+st, tok, "", nil, nil)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `data-ui-state="`+st+`"`) {
-			t.Fatalf("expected ui_state=%s, got %d", st, rec.Code)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("F08 expected 400 for synthetic ui_state=%s, got %d", st, rec.Code)
 		}
+	}
+	recRealEmpty := doStudioReq(t, env.handler, http.MethodGet, "/studio/skills?state=superseded", tok, "", nil, nil)
+	if recRealEmpty.Code != http.StatusOK || !strings.Contains(recRealEmpty.Body.String(), `data-ui-state="empty"`) {
+		t.Fatalf("expected real server-derived empty state on /studio/skills?state=superseded, got %d", recRealEmpty.Code)
 	}
 
 	// Verify offline read-only state disables HTML forms and blocks Class 2 POST with 409, while Class 1 validate still works!

@@ -1,6 +1,7 @@
 package investigationtimeline
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,12 @@ func TestF04_TimelineHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	csrfSecret := []byte("0123456789abcdef0123456789abcdef-timeline-prg")
 	h, err := NewTimelineMutationsHTTPHandler(TimelineMutationsHTTPConfig{
 		Sessions: prov, Checker: prov, Catalog: prov, Entries: prov, Sources: prov, Mutations: mutSvc, CSRFSecret: csrfSecret,
+		ReturnRouteAuthorizer: func(_ context.Context, _ PrincipalIdentity, raw string) (string, bool) {
+			if raw == "/investigate/cases" {
+				return raw, true
+			}
+			return "", false
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewTimelineMutationsHTTPHandler: %v", err)

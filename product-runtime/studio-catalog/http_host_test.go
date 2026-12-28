@@ -118,7 +118,10 @@ func newTestStudioHTTPStack(t *testing.T) *studioHTTPTestEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	skillSvc := NewSkillService(skillStore, unified.ToolStore()).WithClock(clock)
+	skillSvc := NewSkillService(skillStore, unified.ToolStore()).
+		WithCatalogStore(unified.CatalogStore()).
+		WithToolCallStore(callStore).
+		WithClock(clock)
 
 	catalogSvc := NewCatalogService(unified.CatalogStore())
 	libraryFacade := NewLibraryCatalogFacade(catalogSvc, nil).WithClock(clock)
@@ -447,25 +450,38 @@ func TestStudioHTTPFullEndToEndJourneyHTMLAndSecurityGuards(t *testing.T) {
 		t.Fatalf("seed skill-enrich-2: %v", err)
 	}
 
-	// 2. GET /studio/library HTML & JSON (XSS escape, owner unknown, Context Bar, 7 UI states).
-	rrLibHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/library?return=/settings/secrets", tokOp, "", nil, nil)
+	// 2. GET /studio/library HTML & JSON (XSS escape, owner unknown, Context Bar, real server states & F08 ?ui_state= rejection).
+	rrLibHTML := doStudioReq(t, env.handler, http.MethodGet, "/studio/library?return=/studio/tools", tokOp, "", nil, nil)
 	if rrLibHTML.Code != http.StatusOK {
 		t.Fatalf("GET /studio/library HTML expected 200, got %d", rrLibHTML.Code)
 	}
 	if strings.Contains(rrLibHTML.Body.String(), "<script>alert(1)</script>") {
 		t.Fatal("XSS payload was not escaped in /studio/library HTML")
 	}
-	for _, want := range []string{`aria-label="Context bar"`, `owner unknown`, `data-executable="false"`, `href="/settings/secrets"`} {
+	for _, want := range []string{`aria-label="Context bar"`, `owner unknown`, `data-executable="false"`, `href="/studio/tools"`} {
 		if !strings.Contains(rrLibHTML.Body.String(), want) {
 			t.Fatalf("/studio/library HTML missing %q", want)
 		}
 	}
+	// F06: Unwired foreign ?return=/settings/secrets fails closed (scrubbed from return-origin link).
+	rrForeignScrub := doStudioReq(t, env.handler, http.MethodGet, "/studio/library?return=/settings/secrets", tokOp, "", nil, nil)
+	if rrForeignScrub.Code != http.StatusOK || strings.Contains(rrForeignScrub.Body.String(), `data-return-origin="true"`) {
+		t.Fatalf("F06 unwired foreign ?return= must be scrubbed fail-closed, got %d", rrForeignScrub.Code)
+	}
+	// F08: Synthetic ?ui_state= must be rejected with 400 Bad Request across all values.
 	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
 		rrSt := doStudioReq(t, env.handler, http.MethodGet, "/studio/library?ui_state="+st, tokOp, "", nil, nil)
-		if rrSt.Code != http.StatusOK || !strings.Contains(rrSt.Body.String(), `data-ui-state="`+st+`"`) {
-			t.Fatalf("/studio/library ui_state=%s failed: %d", st, rrSt.Code)
+		if rrSt.Code != http.StatusBadRequest {
+			t.Fatalf("F08 /studio/library?ui_state=%s expected 400, got %d", st, rrSt.Code)
 		}
 	}
+	// Real server-derived offline state via VerifiedStudioSessionResolver.SetOffline.
+	env.sessions.SetOffline("studio-op-1", "tenant-a", true)
+	rrOffLib := doStudioReq(t, env.handler, http.MethodGet, "/studio/library", tokOp, "", nil, nil)
+	if rrOffLib.Code != http.StatusOK || !strings.Contains(rrOffLib.Body.String(), `data-ui-state="offline"`) {
+		t.Fatalf("real offline /studio/library expected 200+offline, got %d", rrOffLib.Code)
+	}
+	env.sessions.SetOffline("studio-op-1", "tenant-a", false)
 
 	// Restricted asset stub masking: lib-reader lacks PermStudioSkillRead -> gets 200 sanitized stub (zero leaked Description)!
 	rrStub := doStudioReq(t, env.handler, http.MethodGet, "/studio/library/skill/skill-enrich-1", tokLib, "", nil, nil)
@@ -1057,8 +1073,12 @@ func TestStudioHTTPOutputsEdgeCasesAndCoverage(t *testing.T) {
 			t.Fatalf("expected non-nil envelope for %v", errIn)
 		}
 	}
-	if safeStudioReturnPath("//evil.example") != "" || safeStudioReturnPath("/studio/builder") != "" || safeStudioReturnPath("/settings/secrets") != "/settings/secrets" {
-		t.Fatal("safeStudioReturnPath failed mounted/unmounted checks")
+	if isSyntacticallySafeStudioReturnPath("//evil.example") || isSyntacticallySafeStudioReturnPath("/studio/tools/invoke") {
+		t.Fatal("isSyntacticallySafeStudioReturnPath failed unsafe/blocked checks")
+	}
+	sh := env.handler.(*studioHTTPHandler)
+	if sh.authorizeReturnPath(context.Background(), op, "/studio/builder") != "" || sh.authorizeReturnPath(context.Background(), op, "/settings/secrets") != "" || sh.authorizeReturnPath(context.Background(), op, "/studio/library") != "/studio/library" {
+		t.Fatal("authorizeReturnPath failed mounted/unmounted/foreign checks")
 	}
 
 	// Nil RuntimeHealthReporterResolver & RuntimeReconcilerResolver fail closed 403.
@@ -1315,10 +1335,11 @@ func TestStudioHTTPL2Round2SecurityAndParityRegressions(t *testing.T) {
 	}
 	*env.now = env.now.Add(-30 * time.Minute)
 
-	// P2-2: safeStudioReturnPath rejects blocked execution verbs, POST-only routes, and invalid 2-seg library kinds.
+	// P2-2: authorizeReturnPath rejects blocked execution verbs, POST-only routes, and invalid 2-seg library kinds.
+	shP2 := env.handler.(*studioHTTPHandler)
 	for _, badRet := range []string{"/studio/tools/invoke", "/studio/tools/create", "/studio/library/bogus/asset-1", "/studio/library/metadata"} {
-		if got := safeStudioReturnPath(badRet); got != "" {
-			t.Fatalf("P2-2: safeStudioReturnPath must reject %s, got %q", badRet, got)
+		if got := shP2.authorizeReturnPath(context.Background(), op, badRet); got != "" {
+			t.Fatalf("P2-2: authorizeReturnPath must reject %s, got %q", badRet, got)
 		}
 	}
 

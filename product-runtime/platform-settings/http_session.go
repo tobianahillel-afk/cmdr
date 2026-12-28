@@ -940,7 +940,9 @@ func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (st
 		}
 	}
 	if vs := vals["_return"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
-		meta.retPath = safeSettingsReturnPath(vs[0])
+		if isSyntacticallySafeSettingsReturnPath(vs[0]) {
+			meta.retPath = strings.TrimSpace(vs[0])
+		}
 	}
 	if vs := vals["_kind"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
 		v := strings.TrimSpace(vs[0])

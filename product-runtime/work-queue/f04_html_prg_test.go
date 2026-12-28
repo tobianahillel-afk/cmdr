@@ -1,6 +1,7 @@
 package workqueue
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -78,6 +79,12 @@ func TestF04_CommandHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T)
 		Sessions: sessions, Store: store, Owner: owner, Auth: auth,
 		QueueSvc: qSvc, AssignmentSvc: asgnSvc, OwnershipSvc: ownSvc, PrioritySvc: prioSvc,
 		SLASvc: slaSvc, IncidentSvc: incSvc, TaskSvc: tskSvc, BulkSvc: bulkSvc, EscalationSvc: escSvc,
+		ReturnRouteAuthorizer: func(_ context.Context, _ CommandCallerContext, raw string) (string, bool) {
+			if raw == "/investigate/cases" || raw == "/cmdr" {
+				return raw, true
+			}
+			return "", false
+		},
 		CSRFSecret: csrfSecret, Now: nowFn,
 	})
 	if err != nil {
@@ -283,6 +290,46 @@ func TestF04_CommandHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T)
 		!strings.Contains(recCross.Body.String(), `data-error-code="cross-origin-forbidden"`) {
 		t.Fatalf("cross-origin HTML POST expected 403 HTML, got %d ct=%s", recCross.Code, recCross.Header().Get("Content-Type"))
 	}
+
+	// 9. F06 & F08: authorizeReturnPath local/foreign + WithCommandOffline HTML 409 block!
+	ch := h.(*commandMutationsHTTPHandler)
+	ctx := context.Background()
+	nobody := CommandCallerContext{ActorRef: "nobody", TenantRef: "tenant-a", EnvironmentRef: "prod"}
+	for _, tc := range []struct {
+		caller CommandCallerContext
+		in     string
+		want   string
+	}{
+		{alice, "/command/work-queue", "/command/work-queue"},
+		{alice, "/command/incidents", "/command/incidents"},
+		{alice, "/command/incidents/inc-prg-1", "/command/incidents/inc-prg-1"},
+		{alice, "/command/tasks/tsk-prg-1", "/command/tasks/tsk-prg-1"},
+		{alice, "/command/incidents/missing-99", ""},
+		{alice, "/command/tasks/missing-99", ""},
+		{nobody, "/command/work-queue", ""},
+		{nobody, "/command/incidents", ""},
+		{alice, "/unknown/surface", ""},
+	} {
+		if got := ch.authorizeReturnPath(ctx, tc.caller, tc.in); got != tc.want {
+			t.Fatalf("F06 command authorizeReturnPath(%q,%q)=%q, want %q", tc.caller.ActorRef, tc.in, got, tc.want)
+		}
+	}
+	if IsCommandOffline(nil) || !IsCommandOffline(WithCommandOffline(nil, true)) {
+		t.Fatal("WithCommandOffline/IsCommandOffline nil handling failed")
+	}
+	reqOffHTML := httptest.NewRequest(http.MethodPost, "https://cmdr.local/command/incidents/create",
+		strings.NewReader(url.Values{"_csrf": {csrfAlice}, "_ui_flow": {"prg"}, "title": {"Off"}, "priority": {"p2"}, "source_ref": {"siem"}, "source_version": {"v1"}, "rationale": {"r"}}.Encode())).
+		WithContext(WithCommandOffline(ctx, true))
+	reqOffHTML.Header.Set("Authorization", "Bearer tok-alice")
+	reqOffHTML.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqOffHTML.Header.Set("Accept", "text/html")
+	reqOffHTML.Header.Set("Origin", "https://cmdr.local")
+	reqOffHTML.Header.Set("Sec-Fetch-Site", "same-origin")
+	recOffHTML := httptest.NewRecorder()
+	h.ServeHTTP(recOffHTML, reqOffHTML)
+	if recOffHTML.Code != http.StatusConflict || !strings.Contains(recOffHTML.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("offline HTML POST expected 409 HTML, got %d", recOffHTML.Code)
+	}
 }
 
 func TestF04_CommandPRGRedirectAndHelperContracts(t *testing.T) {
@@ -299,13 +346,13 @@ func TestF04_CommandPRGRedirectAndHelperContracts(t *testing.T) {
 		t.Fatal("_ui_flow=prg fallback failed")
 	}
 
-	// safeCmdReturnPath allow-list and injection rejections.
-	if got := safeCmdReturnPath("/cmdr"); got != "/cmdr" {
-		t.Fatalf("expected /cmdr allowed, got %q", got)
+	// isSyntacticallySafeCmdReturnPath rejections + server-side authorizeReturnPath checks (F06).
+	if !isSyntacticallySafeCmdReturnPath("/cmdr") {
+		t.Fatal("expected /cmdr syntactically safe")
 	}
-	for _, bad := range []string{"", "https://evil.example", "//evil.example", "/command/../etc", "/command/incidents?x=1", "/unknown/surface"} {
-		if got := safeCmdReturnPath(bad); got != "" {
-			t.Fatalf("expected %q rejected, got %q", bad, got)
+	for _, bad := range []string{"", "https://evil.example", "//evil.example", "/command/../etc", "/command/incidents?x=1"} {
+		if isSyntacticallySafeCmdReturnPath(bad) {
+			t.Fatalf("expected %q rejected", bad)
 		}
 	}
 

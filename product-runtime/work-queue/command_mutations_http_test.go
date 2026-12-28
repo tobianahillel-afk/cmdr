@@ -516,10 +516,11 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 			t.Fatalf("GET %s JSON failed: %d", path, rJSON.Code)
 		}
 	}
+	// F08: Synthetic ?ui_state= must be rejected with 400 Bad Request across all values!
 	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
 		r := getReq("/command/incidents/inc-h1?ui_state="+st, "tok-alice", "text/html")
-		if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-ui-state="`+st+`"`) {
-			t.Fatalf("ui_state=%s failed: %d", st, r.Code)
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("F08 synthetic ui_state=%s expected 400, got %d", st, r.Code)
 		}
 	}
 	// Cross-tenant anti-oracle -> uniform 404!
@@ -637,14 +638,34 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	if r := getReq("/command/tasks", "tok-eve", "text/html"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-ui-state="empty"`) {
 		t.Fatalf("empty tenant tasks expected 200 empty, got %d", r.Code)
 	}
-	if r := getReq("/command/bulk?ui_state=offline", "tok-alice", "text/html"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), " disabled") {
-		t.Fatalf("offline bulk page expected disabled forms, got %d", r.Code)
+	// F08: Real server offline context disables forms across bulk, escalations, and task detail, and blocks POST with 409!
+	getOffline := func(path, tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(WithCommandOffline(context.Background(), true))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
 	}
-	if r := getReq("/command/escalations?ui_state=offline", "tok-alice", "text/html"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), " disabled") {
-		t.Fatalf("offline escalations page expected disabled forms, got %d", r.Code)
+	if r := getOffline("/command/bulk", "tok-alice"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-ui-state="offline"`) || !strings.Contains(r.Body.String(), " disabled") {
+		t.Fatalf("real offline bulk page expected disabled forms, got %d", r.Code)
 	}
-	if r := getReq("/command/tasks/tsk-h1?ui_state=offline", "tok-alice", "text/html"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), " disabled") {
-		t.Fatalf("offline task detail expected disabled forms, got %d", r.Code)
+	if r := getOffline("/command/escalations", "tok-alice"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-ui-state="offline"`) || !strings.Contains(r.Body.String(), " disabled") {
+		t.Fatalf("real offline escalations page expected disabled forms, got %d", r.Code)
+	}
+	if r := getOffline("/command/tasks/tsk-h1", "tok-alice"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-ui-state="offline"`) || !strings.Contains(r.Body.String(), " disabled") {
+		t.Fatalf("real offline task detail expected disabled forms, got %d", r.Code)
+	}
+	reqOffPost := httptest.NewRequest(http.MethodPost, "https://cmdr.local/command/incidents/create", strings.NewReader(`{"title":"blocked"}`)).WithContext(WithCommandOffline(context.Background(), true))
+	reqOffPost.Header.Set("Authorization", "Bearer tok-alice")
+	reqOffPost.Header.Set("Content-Type", "application/json")
+	reqOffPost.Header.Set("X-CSRF-Token", aliceCSRF)
+	reqOffPost.Header.Set("Origin", "https://cmdr.local")
+	reqOffPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	recOffPost := httptest.NewRecorder()
+	h.ServeHTTP(recOffPost, reqOffPost)
+	if recOffPost.Code != http.StatusConflict {
+		t.Fatalf("offline command POST expected 409, got %d", recOffPost.Code)
 	}
 	// Method not allowed on GET collection route
 	reqPostCol := httptest.NewRequest(http.MethodPost, "/command/incidents", nil)

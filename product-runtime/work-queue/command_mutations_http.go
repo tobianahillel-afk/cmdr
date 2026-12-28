@@ -28,25 +28,48 @@ type CommandCallerSessionResolver interface {
 	ResolveCommandCaller(r *http.Request) (context.Context, CommandCallerContext, error)
 }
 
+// CommandReturnAuthorizerFunc enforces server-side owner authorization for non-local ?return= / _return paths (F06).
+type CommandReturnAuthorizerFunc func(ctx context.Context, caller CommandCallerContext, raw string) (string, bool)
+
+type commandOfflineCtxKey struct{}
+
+// WithCommandOffline attaches real server-side offline read-only state to the request context (F08).
+func WithCommandOffline(ctx context.Context, offline bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, commandOfflineCtxKey{}, offline)
+}
+
+// IsCommandOffline reports whether the verified server session context is in offline read-only mode (F08).
+func IsCommandOffline(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(commandOfflineCtxKey{}).(bool)
+	return v
+}
+
 // CommandMutationsHTTPConfig wires interactive Command HTML/JSON pages and all same-origin
 // CSRF-protected POST mutation routes directly to the durable Command services while leaving
 // legacy read-only GET /command/work-queue and GET /command/incident-detail untouched.
 type CommandMutationsHTTPConfig struct {
-	Sessions      CommandCallerSessionResolver
-	Store         *FileCommandStore
-	Owner         *CanonicalCommandOwner
-	Auth          CommandAccessAuthorizer
-	QueueSvc      *CommandQueueService
-	AssignmentSvc *AssignmentService
-	OwnershipSvc  *OwnershipService
-	PrioritySvc   *PriorityService
-	SLASvc        *SLAService
-	IncidentSvc   *IncidentService
-	TaskSvc       *TaskService
-	BulkSvc       *BulkService
-	EscalationSvc *EscalationService
-	CSRFSecret    []byte
-	Now           func() time.Time
+	Sessions              CommandCallerSessionResolver
+	Store                 *FileCommandStore
+	Owner                 *CanonicalCommandOwner
+	Auth                  CommandAccessAuthorizer
+	QueueSvc              *CommandQueueService
+	AssignmentSvc         *AssignmentService
+	OwnershipSvc          *OwnershipService
+	PrioritySvc           *PriorityService
+	SLASvc                *SLAService
+	IncidentSvc           *IncidentService
+	TaskSvc               *TaskService
+	BulkSvc               *BulkService
+	EscalationSvc         *EscalationService
+	ReturnRouteAuthorizer CommandReturnAuthorizerFunc
+	CSRFSecret            []byte
+	Now                   func() time.Time
 }
 
 type commandMutationsHTTPHandler struct {
@@ -214,8 +237,8 @@ func wantsCmdHTMLPost(r *http.Request, uiFlow string) bool {
 
 func buildCmdRedirectURL(basePath string, meta cmdFormMeta, notice string) string {
 	q := url.Values{}
-	if safeRet := safeCmdReturnPath(meta.retPath); safeRet != "" {
-		q.Set("return", safeRet)
+	if isSyntacticallySafeCmdReturnPath(meta.retPath) {
+		q.Set("return", strings.TrimSpace(meta.retPath))
 	}
 	if _, ok := commandNoticeMessages[notice]; ok {
 		q.Set("notice", notice)
@@ -381,31 +404,59 @@ func hasDegradedCmdFreshness(f *SourceFreshness) bool {
 	return f != nil && (f.Health == "partial" || f.Health == "unavailable")
 }
 
-func validCmdUIState(v string) bool {
-	switch v {
-	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
-		return true
-	default:
-		return false
-	}
+func isSyntacticallySafeCmdReturnPath(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return raw != "" && strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") &&
+		!strings.Contains(raw, "..") && !strings.ContainsAny(raw, "\r\n\x00\\?") && len(raw) <= 256
 }
 
-func safeCmdReturnPath(raw string) string {
+// authorizeReturnPath enforces server-side GET-route and owner-authority verification for ?return= and _return (F06).
+func (h *commandMutationsHTTPHandler) authorizeReturnPath(ctx context.Context, caller CommandCallerContext, raw string) string {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
-		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+	if !isSyntacticallySafeCmdReturnPath(raw) {
 		return ""
 	}
-	for _, allowed := range []string{
-		"/cmdr", "/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
-		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
-		"/investigate/cases", "/investigate/hunts", "/investigate/saved-queries", "/investigate/event-search",
-		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
-		"/settings/context", "/settings/secrets", "/settings/dependencies",
-	} {
-		if raw == allowed {
+	hasPerm := func(perm string) bool {
+		ok, err := h.cfg.Auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, perm)
+		return err == nil && ok
+	}
+	switch {
+	case raw == "/command/work-queue" || raw == "/command/tasks" || raw == "/command/bulk" || raw == "/command/escalations":
+		if hasPerm(PermCommandRead) {
 			return raw
 		}
+		return ""
+	case raw == "/command/incident-detail" || raw == "/command/incidents":
+		if hasPerm(PermIncidentRead) {
+			return raw
+		}
+		return ""
+	case strings.HasPrefix(raw, "/command/incidents/"):
+		id := strings.TrimPrefix(raw, "/command/incidents/")
+		if !strings.Contains(id, "/") && cmdValidStrictID(id) {
+			if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Incident, id); err == nil && ok {
+				if _, exists := h.cfg.Store.GetIncident(caller.TenantRef, caller.EnvironmentRef, id); exists {
+					return raw
+				}
+			}
+		}
+		return ""
+	case strings.HasPrefix(raw, "/command/tasks/"):
+		id := strings.TrimPrefix(raw, "/command/tasks/")
+		if !strings.Contains(id, "/") && cmdValidStrictID(id) {
+			if ok, err := h.cfg.Owner.CanRead(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, Task, id); err == nil && ok {
+				if _, exists := h.cfg.Store.GetTask(caller.TenantRef, caller.EnvironmentRef, id); exists {
+					return raw
+				}
+			}
+		}
+		return ""
+	}
+	if h.cfg.ReturnRouteAuthorizer == nil {
+		return ""
+	}
+	if allowed, ok := h.cfg.ReturnRouteAuthorizer(ctx, caller, raw); ok && isSyntacticallySafeCmdReturnPath(allowed) {
+		return strings.TrimSpace(allowed)
 	}
 	return ""
 }
@@ -469,7 +520,9 @@ func decodeCmdRequestBody(w http.ResponseWriter, r *http.Request, caller Command
 			}
 			meta.uiFlow = uf
 		}
-		meta.retPath = safeCmdReturnPath(vals.Get("_return"))
+		if rawRet := strings.TrimSpace(vals.Get("_return")); isSyntacticallySafeCmdReturnPath(rawRet) {
+			meta.retPath = rawRet
+		}
 		meta.kind = strings.TrimSpace(vals.Get("kind"))
 		for _, idKey := range []string{"incident_id", "task_id", "target_id", "object_id", "id"} {
 			if v := strings.TrimSpace(vals.Get(idKey)); v != "" {
@@ -578,6 +631,7 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 	if !ok {
 		return
 	}
+	meta.retPath = h.authorizeReturnPath(ctx, caller, meta.retPath)
 	csrfTok := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
 	if csrfTok == "" {
 		csrfTok = strings.TrimSpace(bodyCSRF)
@@ -590,6 +644,15 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 			return
 		}
 		writeCmdJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
+		return
+	}
+	if IsCommandOffline(ctx) {
+		if wantsCmdHTMLPost(r, meta.uiFlow) {
+			base, _ := resolveCmdPostRedirect(r.URL.Path, meta, nil)
+			writeCmdHTML(w, http.StatusConflict, renderCommandPostErrorHTML(caller, http.StatusConflict, "offline-read-only", buildCmdRedirectURL(base, meta, ""), meta.retPath))
+			return
+		}
+		writeCmdJSON(w, http.StatusConflict, map[string]string{"error": "offline-read-only"})
 		return
 	}
 	res, err := fn(ctx, caller, payload)
@@ -782,7 +845,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 		return
 	}
 	for k, vals := range q {
-		if (k != "ui_state" && k != "return" && k != "notice") || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
+		if (k != "return" && k != "notice") || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
 			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-query-param"})
 			return
 		}
@@ -793,11 +856,6 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-notice"})
 			return
 		}
-	}
-	uiState := q.Get("ui_state")
-	if !validCmdUIState(uiState) {
-		writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-ui-state"})
-		return
 	}
 	if objectID != "" && !cmdValidStrictID(objectID) {
 		writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-object-id"})
@@ -827,7 +885,8 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 		}
 	}
 	csrfTok := ComputeCommandCSRFTokenForRequest(h.csrfSecret, caller, r)
-	retPath := safeCmdReturnPath(q.Get("return"))
+	retPath := h.authorizeReturnPath(ctx, caller, q.Get("return"))
+	offline := IsCommandOffline(ctx)
 	now := h.cfg.Now().UTC()
 
 	hasPerm := func(perm string) bool {
@@ -861,7 +920,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			}
 			visible = append(visible, masked)
 		}
-		effState := resolveCmdPageUIState(uiState, len(visible), hasPartial, hasStale)
+		effState := resolveCmdPageUIState(offline, len(visible), hasPartial, hasStale)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incidents": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -884,7 +943,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			return
 		}
 		_, fErr := checkFreshnessForMutation(masked.SourceFreshness, now)
-		effState := resolveCmdPageUIState(uiState, 1, hasDegradedCmdFreshness(masked.SourceFreshness), fErr != nil)
+		effState := resolveCmdPageUIState(offline, 1, hasDegradedCmdFreshness(masked.SourceFreshness), fErr != nil)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"incident": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -916,7 +975,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			}
 			visible = append(visible, masked)
 		}
-		effState := resolveCmdPageUIState(uiState, len(visible), hasPartial, hasStale)
+		effState := resolveCmdPageUIState(offline, len(visible), hasPartial, hasStale)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"tasks": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -939,7 +998,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			return
 		}
 		_, fErr := checkFreshnessForMutation(masked.SourceFreshness, now)
-		effState := resolveCmdPageUIState(uiState, 1, hasDegradedCmdFreshness(masked.SourceFreshness), fErr != nil)
+		effState := resolveCmdPageUIState(offline, 1, hasDegradedCmdFreshness(masked.SourceFreshness), fErr != nil)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"task": masked, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -974,7 +1033,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			}
 			jobs = append(jobs, cp)
 		}
-		effState := resolveCmdPageUIState(uiState, len(jobs), false, false)
+		effState := resolveCmdPageUIState(offline, len(jobs), false, false)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"bulk_jobs": jobs, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -1006,7 +1065,7 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 			}
 			visible = append(visible, cp)
 		}
-		effState := resolveCmdPageUIState(uiState, len(visible), false, false)
+		effState := resolveCmdPageUIState(offline, len(visible), false, false)
 		if wantsJSON {
 			writeCmdJSON(w, http.StatusOK, map[string]any{"escalations": visible, "ui_state": effState, "csrf_token": csrfTok})
 			return
@@ -1015,9 +1074,9 @@ func (h *commandMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWriter
 	}
 }
 
-func resolveCmdPageUIState(override string, visibleCount int, partial, stale bool) string {
-	if override != "" {
-		return override
+func resolveCmdPageUIState(offline bool, visibleCount int, partial, stale bool) string {
+	if offline {
+		return "offline"
 	}
 	if partial && stale {
 		return "partial-stale"

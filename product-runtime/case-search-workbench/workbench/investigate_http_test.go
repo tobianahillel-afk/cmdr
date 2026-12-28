@@ -714,9 +714,10 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 	if r := getReq("/investigate/cases/"+caseID+"?tab=hypotheses", "tok-alice-verified-0001", "application/json"); r.Code != http.StatusOK {
 		t.Fatalf("case workspace JSON failed: %d", r.Code)
 	}
+	// F08: Synthetic ?ui_state= must be rejected with 400 Bad Request across all values!
 	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
-		if r := getReq("/investigate/cases/"+caseID+"?ui_state="+st, "tok-alice-verified-0001", "text/html"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-ui-state="`+st+`"`) {
-			t.Fatalf("ui_state=%s failed: %d", st, r.Code)
+		if r := getReq("/investigate/cases/"+caseID+"?ui_state="+st, "tok-alice-verified-0001", "text/html"); r.Code != http.StatusBadRequest {
+			t.Fatalf("F08 synthetic ui_state=%s expected 400, got %d", st, r.Code)
 		}
 	}
 
@@ -844,9 +845,34 @@ func TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence(t
 			t.Fatalf("empty %s expected 200 empty, got %d", emptyCol, r.Code)
 		}
 	}
-	for _, offPath := range []string{"/investigate/hunts?ui_state=offline", "/investigate/hunts/hnt-h2?ui_state=offline", "/investigate/saved-queries?ui_state=offline", "/investigate/saved-queries/sqa-h2?ui_state=offline", "/investigate/cases?ui_state=offline"} {
-		if r := getReq(offPath, "tok-alice-verified-0001", "text/html"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), " disabled") {
-			t.Fatalf("offline %s expected disabled forms, got %d", offPath, r.Code)
+	// F08: Real server offline context disables forms across hunts, saved-queries, and cases, and blocks POST with 409!
+	for _, offPath := range []string{"/investigate/hunts", "/investigate/hunts/hnt-h2", "/investigate/saved-queries", "/investigate/saved-queries/sqa-h2", "/investigate/cases"} {
+		reqOff := httptest.NewRequest(http.MethodGet, offPath, nil).WithContext(WithInvestigateOffline(context.Background(), true))
+		reqOff.Header.Set("Authorization", "Bearer tok-alice-verified-0001")
+		reqOff.Header.Set("Accept", "text/html")
+		recOff := httptest.NewRecorder()
+		h.ServeHTTP(recOff, reqOff)
+		if recOff.Code != http.StatusOK || !strings.Contains(recOff.Body.String(), `data-ui-state="offline"`) || !strings.Contains(recOff.Body.String(), " disabled") {
+			t.Fatalf("real offline %s expected offline+disabled forms, got %d", offPath, recOff.Code)
+		}
+	}
+	reqOffPost := httptest.NewRequest(http.MethodPost, "https://cmdr.local/investigate/cases/create", strings.NewReader(`{"title":"blocked"}`)).WithContext(WithInvestigateOffline(context.Background(), true))
+	reqOffPost.Header.Set("Authorization", "Bearer tok-alice-verified-0001")
+	reqOffPost.Header.Set("Content-Type", "application/json")
+	reqOffPost.Header.Set("X-CSRF-Token", aliceCSRF)
+	reqOffPost.Header.Set("Origin", "https://cmdr.local")
+	reqOffPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	recOffPost := httptest.NewRecorder()
+	h.ServeHTTP(recOffPost, reqOffPost)
+	if recOffPost.Code != http.StatusConflict {
+		t.Fatalf("offline investigate POST expected 409, got %d", recOffPost.Code)
+	}
+	// F08: InvestigateRouteRegistry must NOT register ui_state anywhere!
+	for _, entry := range InvestigateRouteRegistry().Entries() {
+		for _, qp := range entry.AllowedQueryParams {
+			if qp == "ui_state" {
+				t.Fatalf("F08 violation: InvestigateRouteRegistry(%s) still registers ui_state", entry.Path)
+			}
 		}
 	}
 	reqPostCol := httptest.NewRequest(http.MethodPost, "/investigate/cases", nil)

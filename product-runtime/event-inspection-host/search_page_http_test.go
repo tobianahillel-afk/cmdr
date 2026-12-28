@@ -125,16 +125,23 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 	}
 
 	// 1. Authorized HTML render of /investigate/event-search with active job_id, Context Bar, CSRF meta, POST form, and results!
-	rOK := doReq(http.MethodGet, "/investigate/event-search?q=host%3D%22srv-1%22&job_id=job-page-1&return=%2Finvestigate%2Fcases", "tok-alice-1234", "text/html")
+	rOK := doReq(http.MethodGet, "/investigate/event-search?q=host%3D%22srv-1%22&job_id=job-page-1&return=%2Finvestigate%2Fjobs", "tok-alice-1234", "text/html")
 	if rOK.Code != http.StatusOK ||
 		!strings.Contains(rOK.Body.String(), `aria-label="Context bar"`) ||
 		!strings.Contains(rOK.Body.String(), "ev-page-1") ||
 		!strings.Contains(rOK.Body.String(), `name="csrf-token"`) ||
 		!strings.Contains(rOK.Body.String(), `<form method="POST" action="/investigate/event-search/submit"`) ||
 		!strings.Contains(rOK.Body.String(), `<input type="hidden" name="_csrf"`) ||
-		!strings.Contains(rOK.Body.String(), `href="/investigate/cases"`) ||
+		!strings.Contains(rOK.Body.String(), `href="/investigate/jobs"`) ||
 		!strings.Contains(rOK.Header().Get("Content-Security-Policy"), "form-action 'self'") {
 		t.Fatalf("unexpected authorized HTML response: code=%d csp=%q body=%s", rOK.Code, rOK.Header().Get("Content-Security-Policy"), rOK.Body.String())
+	}
+	// F06: Unwired foreign ?return=/investigate/cases and POST-only ?return=/investigate/event-search/submit are scrubbed fail-closed!
+	for _, scrubPath := range []string{"/investigate/cases", "/investigate/event-search/submit"} {
+		rScrub := doReq(http.MethodGet, "/investigate/event-search?job_id=job-page-1&return="+url.QueryEscape(scrubPath), "tok-alice-1234", "text/html")
+		if rScrub.Code != http.StatusOK || strings.Contains(rScrub.Body.String(), `data-context="return-link"`) {
+			t.Fatalf("F06 unauthorized/POST-only return %q must be scrubbed fail-closed", scrubPath)
+		}
 	}
 
 	// Verify CSRF token helper round-trip & negative rejection (both legacy & request-bound).
@@ -152,17 +159,53 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 		t.Fatal("P3-1: rotated session cookie must invalidate prior CSRF token")
 	}
 
-	// 2. All 7 canonical UI states + partial-stale render cleanly!
+	// 2. F08: Synthetic ?ui_state= must be rejected with 400 Bad Request; real server states (loading, offline, empty) derive strictly from server!
 	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
 		rec := doReq(http.MethodGet, "/investigate/event-search?ui_state="+st, "tok-alice-1234", "text/html")
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `data-ui-state="`+st+`"`) {
-			t.Fatalf("ui_state=%s failed: code=%d body=%s", st, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("F08 synthetic ui_state=%s expected 400, got %d", st, rec.Code)
 		}
-		if st == "loading" && !strings.Contains(rec.Body.String(), `aria-busy="true"`) {
-			t.Fatalf("loading state missing aria-busy")
-		}
-		if st == "offline" && !strings.Contains(rec.Body.String(), " disabled>") {
-			t.Fatalf("offline state must disable submit button")
+	}
+	if recJobsBad := doReq(http.MethodGet, "/investigate/jobs?ui_state=empty", "tok-alice-1234", "text/html"); recJobsBad.Code != http.StatusBadRequest {
+		t.Fatalf("F08 /investigate/jobs?ui_state=empty expected 400, got %d", recJobsBad.Code)
+	}
+	// Real server-derived "loading" state from a genuine running SearchJob!
+	runningJob := eventsearch.SearchJob{
+		ID: "job-running-1", RunID: "run-running-1", State: eventsearch.JobQueued, Version: 1,
+		Provenance: eventsearch.JobProvenance{
+			TenantRef: "tenant-a", EnvironmentRef: "prod", Sources: []string{"edr"},
+			QueryRef: "q-run", QueryVersion: "v1", QueryText: `host = "srv-1"`,
+			CorrelationID: "corr-run", TimeStart: now.Add(-time.Hour), TimeEnd: now,
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := jobStore.Create(ctx, runningJob); err != nil {
+		t.Fatalf("create runningJob: %v", err)
+	}
+	runningJob.State = eventsearch.JobRunning
+	runningJob.Version = 2
+	if _, err := jobStore.CompareAndSwap(ctx, 1, runningJob); err != nil {
+		t.Fatalf("transition runningJob: %v", err)
+	}
+	rLoad := doReq(http.MethodGet, "/investigate/event-search?job_id=job-running-1", "tok-alice-1234", "text/html")
+	if rLoad.Code != http.StatusOK || !strings.Contains(rLoad.Body.String(), `data-ui-state="loading"`) || !strings.Contains(rLoad.Body.String(), `aria-busy="true"`) {
+		t.Fatalf("real running job expected loading+aria-busy, got %d %s", rLoad.Code, rLoad.Body.String())
+	}
+	// Real server-derived "offline" state via WithInspectionOffline disables submit!
+	reqOff := httptest.NewRequest(http.MethodGet, "/investigate/event-search", nil).WithContext(WithInspectionOffline(ctx, true))
+	reqOff.Header.Set("Authorization", "Bearer tok-alice-1234")
+	reqOff.Header.Set("Accept", "text/html")
+	recOff := httptest.NewRecorder()
+	unified.ServeHTTP(recOff, reqOff)
+	if recOff.Code != http.StatusOK || !strings.Contains(recOff.Body.String(), `data-ui-state="offline"`) || !strings.Contains(recOff.Body.String(), " disabled>") {
+		t.Fatalf("real offline event-search expected offline+disabled, got %d", recOff.Code)
+	}
+	// F08: Inspection MountedRoutes must NOT register ui_state anywhere!
+	for _, entry := range MountedRoutes() {
+		for _, qp := range entry.AllowedQueryParams {
+			if qp == "ui_state" {
+				t.Fatalf("F08 violation: MountedRoutes(%s) still registers ui_state", entry.Path)
+			}
 		}
 	}
 
@@ -352,8 +395,9 @@ func TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity(t *testing.T) 
 	if r := doReq(http.MethodGet, "/investigate/jobs", "tok-tenantb-1234", "text/html"); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-ui-state="empty"`) {
 		t.Fatalf("empty tenant jobs expected 200 empty, got %d", r.Code)
 	}
-	if safeInvestigateReturnPath("/unknown/route") != "" {
-		t.Fatal("unknown return path must return empty string")
+	sh := pageH.(*searchPageHandler)
+	if sh.authorizeReturnPath(ctx, sessAlice, "/unknown/route") != "" || sh.authorizeReturnPath(ctx, sessAlice, "/investigate/event-search/submit") != "" {
+		t.Fatal("unknown or POST-only return path must return empty string")
 	}
 
 	// 7. L2 Round 1 Regression Tests (P1-6 ReadPolicy + RenderedAccess intersection, P2-2 GET form + live cookie CSRF, P3-1/P3-2):
@@ -642,13 +686,13 @@ func TestSearchPageHTTP_FormSubmitExecutesSearchAndSecurity(t *testing.T) {
 		"from":   {now.Add(-time.Hour).Format(time.RFC3339)},
 		"to":     {now.Format(time.RFC3339)},
 		"source": {"edr"},
-		"return": {"/investigate/cases"},
+		"return": {"/investigate/jobs"},
 	})
 	if rSubmit.Code != http.StatusSeeOther {
 		t.Fatalf("Codex P2: expected 303 See Other from Search form submit, got %d body=%s", rSubmit.Code, rSubmit.Body.String())
 	}
 	loc := rSubmit.Header().Get("Location")
-	if !strings.HasPrefix(loc, "/investigate/event-search?") || !strings.Contains(loc, "job_id=") || !strings.Contains(loc, "return=%2Finvestigate%2Fcases") {
+	if !strings.HasPrefix(loc, "/investigate/event-search?") || !strings.Contains(loc, "job_id=") || !strings.Contains(loc, "return=%2Finvestigate%2Fjobs") {
 		t.Fatalf("Codex P2: unexpected redirect Location %q", loc)
 	}
 	// Follow the 303 Location -> renders real results from the newly executed Search Job!

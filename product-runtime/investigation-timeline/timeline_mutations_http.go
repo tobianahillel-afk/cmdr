@@ -33,18 +33,41 @@ type TimelinePrincipalSessionResolver interface {
 	ResolveTimelinePrincipal(r *http.Request) (context.Context, PrincipalIdentity, error)
 }
 
+// TimelineReturnAuthorizerFunc enforces server-side owner authorization for non-local ?return= / _return paths (F06).
+type TimelineReturnAuthorizerFunc func(ctx context.Context, p PrincipalIdentity, raw string) (string, bool)
+
+type timelineOfflineCtxKey struct{}
+
+// WithTimelineOffline attaches real server-side offline read-only state to the request context (F08).
+func WithTimelineOffline(ctx context.Context, offline bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, timelineOfflineCtxKey{}, offline)
+}
+
+// IsTimelineOffline reports whether the verified server session context is in offline read-only mode (F08).
+func IsTimelineOffline(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(timelineOfflineCtxKey{}).(bool)
+	return v
+}
+
 // TimelineMutationsHTTPConfig configures the interactive HTML/JSON Investigation Timeline
 // surface (/investigate/timeline) and same-origin CSRF-protected POST mutation endpoints
 // (/investigate/timeline/entries{,/correct,/dispute}), keeping legacy GET /case-timeline
 // strictly read-only and backward-compatible.
 type TimelineMutationsHTTPConfig struct {
-	Sessions   TimelinePrincipalSessionResolver
-	Checker    AccessChecker
-	Catalog    CaseTimelineCatalog
-	Entries    EntryResolver
-	Sources    SourceOwnerResolver
-	Mutations  *TimelineMutationService
-	CSRFSecret []byte
+	Sessions              TimelinePrincipalSessionResolver
+	Checker               AccessChecker
+	Catalog               CaseTimelineCatalog
+	Entries               EntryResolver
+	Sources               SourceOwnerResolver
+	Mutations             *TimelineMutationService
+	ReturnRouteAuthorizer TimelineReturnAuthorizerFunc
+	CSRFSecret            []byte
 }
 
 type timelineMutationsHTTPHandler struct {
@@ -192,32 +215,29 @@ func checkTimelineSameOrigin(r *http.Request) bool {
 	return true
 }
 
-func validTimelineUIState(v string) bool {
-	switch v {
-	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
-		return true
-	default:
-		return false
-	}
+func isSyntacticallySafeTimelineReturnPath(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return raw != "" && strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") &&
+		!strings.Contains(raw, "..") && !strings.ContainsAny(raw, "\r\n\x00\\?") && len(raw) <= 256
 }
 
-func safeTimelineReturnPath(raw string) string {
+// authorizeReturnPath enforces server-side permission and owner-authority verification for ?return= and _return (F06).
+func (h *timelineMutationsHTTPHandler) authorizeReturnPath(ctx context.Context, p PrincipalIdentity, raw string) string {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
-		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+	if !isSyntacticallySafeTimelineReturnPath(raw) {
 		return ""
 	}
-	for _, allowed := range []string{
-		"/cmdr", "/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
-		"/command/bulk", "/command/escalations",
-		"/investigate/event-search", "/investigate/cases", "/investigate/hunts", "/investigate/saved-queries",
-		"/case-timeline", "/investigate/timeline",
-		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
-		"/settings/context", "/settings/secrets", "/settings/dependencies",
-	} {
-		if raw == allowed {
+	if raw == "/investigate/timeline" || raw == "/case-timeline" {
+		if tlHasPerm(p.Permissions, caseReadPermission) && tlHasPerm(p.Permissions, timelineReadPermission) {
 			return raw
 		}
+		return ""
+	}
+	if h.cfg.ReturnRouteAuthorizer == nil {
+		return ""
+	}
+	if allowed, ok := h.cfg.ReturnRouteAuthorizer(ctx, p, raw); ok && isSyntacticallySafeTimelineReturnPath(allowed) {
+		return strings.TrimSpace(allowed)
 	}
 	return ""
 }
@@ -253,8 +273,8 @@ func buildTimelineRedirectURL(caseID, retPath, notice string) string {
 	if tlValidStrictID(caseID) {
 		q.Set("case_id", caseID)
 	}
-	if safeRet := safeTimelineReturnPath(retPath); safeRet != "" {
-		q.Set("return", safeRet)
+	if isSyntacticallySafeTimelineReturnPath(retPath) {
+		q.Set("return", strings.TrimSpace(retPath))
 	}
 	if _, ok := timelineNoticeMessages[notice]; ok {
 		q.Set("notice", notice)
@@ -292,7 +312,10 @@ func timelineErrorMessageForCode(status int, code string) string {
 
 func writeTimelineHTMLError(w http.ResponseWriter, p PrincipalIdentity, status int, code, caseID, retPath string) {
 	backURL := buildTimelineRedirectURL(caseID, retPath, "")
-	safeRet := safeTimelineReturnPath(retPath)
+	safeRet := ""
+	if isSyntacticallySafeTimelineReturnPath(retPath) {
+		safeRet = strings.TrimSpace(retPath)
+	}
 	var sb strings.Builder
 	sb.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Timeline Action Error</title></head><body>`)
 	sb.WriteString(`<header role="region" aria-label="Context bar"><span data-context="product">Investigate</span> `)
@@ -381,7 +404,7 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		return
 	}
 	for k, vals := range query {
-		if (k != "case_id" && k != "kind" && k != "q" && k != "from" && k != "to" && k != "limit" && k != "offset" && k != "return" && k != "ui_state" && k != "notice") ||
+		if (k != "case_id" && k != "kind" && k != "q" && k != "from" && k != "to" && k != "limit" && k != "offset" && k != "return" && k != "notice") ||
 			len(vals) != 1 || len(vals[0]) > 1024 || strings.ContainsAny(vals[0], "\x00\r\n") {
 			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-query-param"})
 			return
@@ -393,11 +416,6 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-notice"})
 			return
 		}
-	}
-	uiState := query.Get("ui_state")
-	if !validTimelineUIState(uiState) {
-		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-ui-state"})
-		return
 	}
 	caseID := strings.TrimSpace(query.Get("case_id"))
 	if caseID != "" && (!tlValidStrictID(caseID) || !utf8.ValidString(caseID)) {
@@ -427,7 +445,7 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 		return
 	}
 	csrfTok := ComputeTimelineCSRFTokenForRequest(h.csrfSecret, principal, r)
-	retPath := safeTimelineReturnPath(query.Get("return"))
+	retPath := h.authorizeReturnPath(ctx, principal, query.Get("return"))
 	canRead := tlHasPerm(principal.Permissions, caseReadPermission) && tlHasPerm(principal.Permissions, timelineReadPermission)
 	canManage := tlHasPerm(principal.Permissions, PermTimelineManage)
 
@@ -457,13 +475,14 @@ func (h *timelineMutationsHTTPHandler) handleInteractiveGet(w http.ResponseWrite
 			pageMeta = &pm
 		}
 	}
-	effState := uiState
-	if effState == "" {
-		if caseID == "" || len(result.Entries) == 0 {
-			effState = "empty"
-		} else if result.Status == "partial" || result.Status == "uncertain" {
-			effState = "partial"
-		}
+	effState := ""
+	switch {
+	case IsTimelineOffline(ctx):
+		effState = "offline"
+	case caseID == "" || len(result.Entries) == 0:
+		effState = "empty"
+	case result.Status == "partial" || result.Status == "uncertain":
+		effState = "partial"
 	}
 	// Attach stored revisions for visible entries only (never leaking hidden/unauthorized entries).
 	revByID := make(map[string]uint64, len(result.Entries))
@@ -558,9 +577,11 @@ func parseStrictTimelineForm(w http.ResponseWriter, r *http.Request, p Principal
 		return nil, timelineFormMeta{}, false
 	}
 	meta := timelineFormMeta{
-		uiFlow:  strings.TrimSpace(vals.Get("_ui_flow")),
-		retPath: safeTimelineReturnPath(vals.Get("_return")),
-		caseID:  strings.TrimSpace(vals.Get("_case_id")),
+		uiFlow: strings.TrimSpace(vals.Get("_ui_flow")),
+		caseID: strings.TrimSpace(vals.Get("_case_id")),
+	}
+	if rawRet := strings.TrimSpace(vals.Get("_return")); isSyntacticallySafeTimelineReturnPath(rawRet) {
+		meta.retPath = rawRet
 	}
 	if meta.caseID == "" {
 		meta.caseID = strings.TrimSpace(vals.Get("case_id"))
@@ -645,6 +666,7 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 			return
 		}
 		meta = parsedMeta
+		meta.retPath = h.authorizeReturnPath(ctx, principal, meta.retPath)
 		var unc int64
 		if rawUnc := strings.TrimSpace(vals.Get("clock_uncertainty_ms")); rawUnc != "" {
 			v, pErr := strconv.ParseInt(rawUnc, 10, 64)
@@ -662,6 +684,10 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 		}
 	}
 	if !h.verifyPostCSRF(w, r, principal, meta, payload.CSRF) {
+		return
+	}
+	if IsTimelineOffline(ctx) {
+		h.writePostErr(w, r, principal, meta, http.StatusConflict, "offline-read-only")
 		return
 	}
 	if !tlValidStrictID(payload.CaseID) {
@@ -728,6 +754,7 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 			return
 		}
 		meta = parsedMeta
+		meta.retPath = h.authorizeReturnPath(ctx, principal, meta.retPath)
 		rev, rErr := strconv.ParseUint(strings.TrimSpace(vals.Get("expected_rev")), 10, 64)
 		if rErr != nil {
 			h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-expected-rev")
@@ -750,6 +777,10 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 		}
 	}
 	if !h.verifyPostCSRF(w, r, principal, meta, payload.CSRF) {
+		return
+	}
+	if IsTimelineOffline(ctx) {
+		h.writePostErr(w, r, principal, meta, http.StatusConflict, "offline-read-only")
 		return
 	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.PredecessorID) {
@@ -805,6 +836,7 @@ func (h *timelineMutationsHTTPHandler) handleDisputeEntry(w http.ResponseWriter,
 			return
 		}
 		meta = parsedMeta
+		meta.retPath = h.authorizeReturnPath(ctx, principal, meta.retPath)
 		rev, rErr := strconv.ParseUint(strings.TrimSpace(vals.Get("expected_rev")), 10, 64)
 		if rErr != nil {
 			h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-expected-rev")
@@ -816,6 +848,10 @@ func (h *timelineMutationsHTTPHandler) handleDisputeEntry(w http.ResponseWriter,
 		}
 	}
 	if !h.verifyPostCSRF(w, r, principal, meta, payload.CSRF) {
+		return
+	}
+	if IsTimelineOffline(ctx) {
+		h.writePostErr(w, r, principal, meta, http.StatusConflict, "offline-read-only")
 		return
 	}
 	if payload.ExpectedRevision == 0 || !tlValidStrictID(payload.EntryID) {

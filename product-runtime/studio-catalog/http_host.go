@@ -45,6 +45,7 @@ type StudioHTTPConfig struct {
 	DependencySvc                 *DependencyBoundaryService
 	ToolCallSvc                   *ToolCallService
 	SkillSvc                      *SkillService
+	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
 	CSRFSecret                    []byte
@@ -79,15 +80,6 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 	}, nil
 }
 
-func validStudioUIState(v string) bool {
-	switch v {
-	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
-		return true
-	default:
-		return false
-	}
-}
-
 func studioEntryAllowsGET(entry contextenvelope.RouteEntry) bool {
 	for _, m := range entry.Methods {
 		if strings.EqualFold(m, http.MethodGet) {
@@ -97,32 +89,84 @@ func studioEntryAllowsGET(entry contextenvelope.RouteEntry) bool {
 	return false
 }
 
-func safeStudioReturnPath(raw string) string {
+func isSyntacticallySafeStudioReturnPath(raw string) bool {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
 		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+		return false
+	}
+	_, blocked := studioPathBlockedExecutionVerb(raw)
+	return !blocked
+}
+
+// authorizeReturnPath enforces server-side GET-route and owner-authority verification for ?return= and _return (F06).
+func (h *studioHTTPHandler) authorizeReturnPath(ctx context.Context, auth AuthContext, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !isSyntacticallySafeStudioReturnPath(raw) {
 		return ""
 	}
-	if _, blocked := studioPathBlockedExecutionVerb(raw); blocked {
-		return ""
+	var skillStore SkillStore
+	if h.cfg.SkillSvc != nil {
+		skillStore = h.cfg.SkillSvc.store
 	}
 	if entry, rest, ok := studioRegistry.Lookup(raw); ok && entry.SurfaceKind == contextenvelope.SurfaceMountedHTTP && studioEntryAllowsGET(entry) {
 		if entry.Path == "/studio/library" && len(rest) == 2 && !IsValidAssetKind(AssetKind(rest[0])) {
 			return ""
 		}
+		prodRoot, col, refs, refOK := contextenvelope.ExtractReturnRouteRefs(raw)
+		if !refOK {
+			return ""
+		}
+		studioAuth := NewStudioReturnRouteAuthorizer(auth, h.cfg.CatalogSvc.store, h.cfg.ToolStore, h.cfg.ToolCallSvc.store).WithSkillStore(skillStore)
+		dec, err := studioAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+			ReturnOrigin:       raw,
+			ProductRoot:        prodRoot,
+			Collection:         col,
+			EmbeddedObjectRefs: refs,
+			TenantRef:          auth.TenantID,
+			EnvironmentRef:     auth.EnvironmentID,
+		})
+		if err != nil || !dec.Allowed {
+			return ""
+		}
 		return raw
 	}
-	for _, mounted := range []string{
-		"/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
-		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
-		"/investigate/event-search", "/investigate/jobs", "/investigate/hunts", "/investigate/saved-queries",
-		"/investigate/cases", "/settings/context", "/settings/secrets", "/settings/dependencies",
-	} {
-		if raw == mounted {
-			return raw
-		}
+	if h.cfg.ReturnRouteAuthorizerResolver == nil {
+		return ""
 	}
-	return ""
+	foreignAuth, reg := h.cfg.ReturnRouteAuthorizerResolver(ctx, auth, auth.EnvironmentID)
+	if foreignAuth == nil {
+		return ""
+	}
+	if raw == "/cmdr" {
+		if authorizeStudioCallerScope(auth, auth.TenantID, auth.EnvironmentID) {
+			return "/cmdr"
+		}
+		return ""
+	}
+	if reg == nil {
+		return ""
+	}
+	entry, _, ok := reg.Lookup(raw)
+	if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || !studioEntryAllowsGET(entry) {
+		return ""
+	}
+	prodRoot, col, refs, refOK := contextenvelope.ExtractReturnRouteRefs(raw)
+	if !refOK {
+		return ""
+	}
+	dec, err := foreignAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin:       raw,
+		ProductRoot:        prodRoot,
+		Collection:         col,
+		EmbeddedObjectRefs: refs,
+		TenantRef:          auth.TenantID,
+		EnvironmentRef:     auth.EnvironmentID,
+	})
+	if err != nil || !dec.Allowed {
+		return ""
+	}
+	return raw
 }
 
 func maskSensitiveParameters(params []Parameter) {
@@ -219,8 +263,8 @@ func isValidStudioRedirectVersion(v string) bool {
 
 func buildStudioRedirectURL(basePath string, meta studioFormMeta, notice string) string {
 	q := url.Values{}
-	if safeRet := safeStudioReturnPath(meta.retPath); safeRet != "" {
-		q.Set("return", safeRet)
+	if isSyntacticallySafeStudioReturnPath(meta.retPath) {
+		q.Set("return", strings.TrimSpace(meta.retPath))
 	}
 	if basePath == "/studio/library" && meta.kind != "" && IsValidAssetKind(AssetKind(meta.kind)) {
 		q.Set("kind", meta.kind)
@@ -488,7 +532,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	}
 	for k, vs := range q {
 		switch k {
-		case "ui_state", "return", "q", "kind", "version", "state", "notice":
+		case "return", "q", "kind", "version", "state", "notice":
 			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
@@ -506,7 +550,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				return
 			}
 		default:
-			// Reject client-supplied tenant, principal, permission, or unknown scope query params.
+			// Reject client-supplied tenant, principal, permission, synthetic ui_state, or unknown scope query params (F08).
 			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query parameter", GenerateCorrelationID(), http.StatusBadRequest, false))
 			return
 		}
@@ -518,11 +562,6 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			return
 		}
 	}
-	uiState := q.Get("ui_state")
-	if !validStudioUIState(uiState) {
-		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid ui_state", GenerateCorrelationID(), http.StatusBadRequest, false))
-		return
-	}
 
 	ctx, auth, sErr := h.cfg.Sessions.ResolveStudioSession(r)
 	if sErr != nil || ctx == nil || ctx.Err() != nil {
@@ -532,12 +571,12 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	offline := IsStudioOffline(ctx)
 	wantsJSON := studioWantsJSON(r)
 	csrfTok := ComputeStudioCSRFTokenForRequest(h.csrfSecret, auth, r)
-	retPath := safeStudioReturnPath(q.Get("return"))
+	retPath := h.authorizeReturnPath(ctx, auth, q.Get("return"))
 	corrID := GenerateCorrelationID()
 
 	switch {
 	case p == "/studio/skills" || strings.HasPrefix(p, "/studio/skills/"):
-		h.serveSkillGet(w, r, ctx, auth, p, q, uiState, corrID, csrfTok, retPath, noticeCode, offline, wantsJSON)
+		h.serveSkillGet(w, r, ctx, auth, p, q, corrID, csrfTok, retPath, noticeCode, offline, wantsJSON)
 		return
 
 	case p == "/studio/library":
@@ -570,17 +609,15 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			writeStudioErrorEnvelope(w, errEnv)
 			return
 		}
-		eff := uiState
-		if eff == "" {
-			if offline {
-				eff = "offline"
-			} else if len(view.Items) == 0 {
-				eff = "empty"
-			} else if view.State == FunctionalStatePartial || view.PermissionFiltered {
-				eff = "partial"
-			} else if view.State == FunctionalStateStale {
-				eff = "stale"
-			}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if len(view.Items) == 0 {
+			eff = "empty"
+		} else if view.State == FunctionalStatePartial || view.PermissionFiltered {
+			eff = "partial"
+		} else if view.State == FunctionalStateStale {
+			eff = "stale"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -644,13 +681,11 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				TenantRef: auth.TenantID, AssetID: assetID, CorrelationID: corrID,
 			})
 		}
-		eff := uiState
-		if eff == "" {
-			if offline {
-				eff = "offline"
-			} else if restricted {
-				eff = "partial"
-			}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if restricted {
+			eff = "partial"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -696,19 +731,17 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			visible = append(visible, cp)
 		}
 		sort.Slice(visible, func(i, j int) bool { return visible[i].ID < visible[j].ID })
-		eff := uiState
-		if eff == "" {
-			if offline {
-				eff = "offline"
-			} else if len(visible) == 0 {
-				eff = "empty"
-			} else if hasStale && hasDegraded {
-				eff = "partial-stale"
-			} else if hasStale {
-				eff = "stale"
-			} else if hasDegraded {
-				eff = "partial"
-			}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if len(visible) == 0 {
+			eff = "empty"
+		} else if hasStale && hasDegraded {
+			eff = "partial-stale"
+		} else if hasStale {
+			eff = "stale"
+		} else if hasDegraded {
+			eff = "partial"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -788,15 +821,13 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			}
 			bindings = append(bindings, bd)
 		}
-		eff := uiState
-		if eff == "" {
-			if offline {
-				eff = "offline"
-			} else if safeResp.RuntimeAvailability.HealthStatus == "stale" {
-				eff = "stale"
-			} else if !safeResp.RuntimeAvailability.IsAvailable {
-				eff = "partial"
-			}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if safeResp.RuntimeAvailability.HealthStatus == "stale" {
+			eff = "stale"
+		} else if !safeResp.RuntimeAvailability.IsAvailable {
+			eff = "partial"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -822,13 +853,11 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			writeStudioErrorEnvelope(w, errEnv)
 			return
 		}
-		eff := uiState
-		if eff == "" {
-			if offline {
-				eff = "offline"
-			} else if len(calls) == 0 {
-				eff = "empty"
-			}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if len(calls) == 0 {
+			eff = "empty"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -858,13 +887,11 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			writeStudioErrorEnvelope(w, errEnv)
 			return
 		}
-		eff := uiState
-		if eff == "" {
-			if offline {
-				eff = "offline"
-			} else if view.IsStale {
-				eff = "stale"
-			}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if view.IsStale {
+			eff = "stale"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -917,19 +944,17 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 			}
 			views = append(views, v)
 		}
-		eff := uiState
-		if eff == "" {
-			if offline {
-				eff = "offline"
-			} else if len(views) == 0 {
-				eff = "empty"
-			} else if hasStale && hasDegraded {
-				eff = "partial-stale"
-			} else if hasStale {
-				eff = "stale"
-			} else if hasDegraded {
-				eff = "partial"
-			}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if len(views) == 0 {
+			eff = "empty"
+		} else if hasStale && hasDegraded {
+			eff = "partial-stale"
+		} else if hasStale {
+			eff = "stale"
+		} else if hasDegraded {
+			eff = "partial"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -958,6 +983,7 @@ func (h *studioHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Requ
 		return nil, AuthContext{}, studioFormMeta{}, false
 	}
 	csrfField, meta, blockedVerb, st := decodeStudioPostBody(w, r, dst)
+	meta.retPath = h.authorizeReturnPath(ctx, auth, meta.retPath)
 	fallback := studioFallbackPathForRoute(r.URL.Path, meta)
 	if blockedVerb != "" {
 		h.rejectExecutionBlocked(w, r, ctx, auth, blockedVerb)
