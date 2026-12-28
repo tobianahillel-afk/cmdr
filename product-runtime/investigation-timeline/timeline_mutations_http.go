@@ -556,7 +556,7 @@ func decodeStrictTimelineJSON(w http.ResponseWriter, r *http.Request, dst any) b
 	return true
 }
 
-func parseStrictTimelineForm(w http.ResponseWriter, r *http.Request, p PrincipalIdentity, allowed map[string]bool) (url.Values, timelineFormMeta, bool) {
+func (h *timelineMutationsHTTPHandler) parseStrictTimelineForm(ctx context.Context, w http.ResponseWriter, r *http.Request, p PrincipalIdentity, allowed map[string]bool) (url.Values, timelineFormMeta, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxTimelineMutationBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -581,14 +581,14 @@ func parseStrictTimelineForm(w http.ResponseWriter, r *http.Request, p Principal
 		caseID: strings.TrimSpace(vals.Get("_case_id")),
 	}
 	if rawRet := strings.TrimSpace(vals.Get("_return")); isSyntacticallySafeTimelineReturnPath(rawRet) {
-		meta.retPath = rawRet
+		meta.retPath = h.authorizeReturnPath(ctx, p, rawRet)
 	}
 	if meta.caseID == "" {
 		meta.caseID = strings.TrimSpace(vals.Get("case_id"))
 	}
 	if meta.uiFlow != "" && meta.uiFlow != "prg" {
 		if wantsTimelineHTMLPost(r, "") {
-			writeTimelineHTMLError(w, p, http.StatusBadRequest, "invalid-ui-flow", meta.caseID, meta.retPath)
+			writeTimelineHTMLError(w, p, http.StatusBadRequest, "invalid-ui-flow", "", meta.retPath)
 		} else {
 			writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-ui-flow"})
 		}
@@ -598,7 +598,7 @@ func parseStrictTimelineForm(w http.ResponseWriter, r *http.Request, p Principal
 		if k == "_ui_flow" || k == "_return" || k == "_case_id" {
 			if len(v) != 1 || len(v[0]) > 256 || strings.ContainsAny(v[0], "\x00\r\n") {
 				if wantsTimelineHTMLPost(r, meta.uiFlow) {
-					writeTimelineHTMLError(w, p, http.StatusBadRequest, "unsupported-form-field", meta.caseID, meta.retPath)
+					writeTimelineHTMLError(w, p, http.StatusBadRequest, "unsupported-form-field", "", meta.retPath)
 				} else {
 					writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-form-field"})
 				}
@@ -608,7 +608,7 @@ func parseStrictTimelineForm(w http.ResponseWriter, r *http.Request, p Principal
 		}
 		if !allowed[k] || len(v) != 1 {
 			if wantsTimelineHTMLPost(r, meta.uiFlow) {
-				writeTimelineHTMLError(w, p, http.StatusBadRequest, "unsupported-form-field", meta.caseID, meta.retPath)
+				writeTimelineHTMLError(w, p, http.StatusBadRequest, "unsupported-form-field", "", meta.retPath)
 			} else {
 				writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported-form-field"})
 			}
@@ -657,7 +657,7 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 		}
 		meta.caseID = payload.CaseID
 	} else {
-		vals, parsedMeta, ok := parseStrictTimelineForm(w, r, principal, map[string]bool{
+		vals, parsedMeta, ok := h.parseStrictTimelineForm(ctx, w, r, principal, map[string]bool{
 			"_csrf": true, "entry_id": true, "case_id": true, "kind": true, "source_time": true,
 			"timezone": true, "source_ref": true, "provenance": true, "clock_uncertainty_ms": true,
 			"description": true, "rationale": true,
@@ -666,12 +666,11 @@ func (h *timelineMutationsHTTPHandler) handleCreateEntry(w http.ResponseWriter, 
 			return
 		}
 		meta = parsedMeta
-		meta.retPath = h.authorizeReturnPath(ctx, principal, meta.retPath)
 		var unc int64
 		if rawUnc := strings.TrimSpace(vals.Get("clock_uncertainty_ms")); rawUnc != "" {
 			v, pErr := strconv.ParseInt(rawUnc, 10, 64)
 			if pErr != nil {
-				h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-clock-uncertainty")
+				h.writePostErr(w, r, principal, timelineFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}, http.StatusBadRequest, "invalid-clock-uncertainty")
 				return
 			}
 			unc = v
@@ -745,7 +744,7 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 			return
 		}
 	} else {
-		vals, parsedMeta, ok := parseStrictTimelineForm(w, r, principal, map[string]bool{
+		vals, parsedMeta, ok := h.parseStrictTimelineForm(ctx, w, r, principal, map[string]bool{
 			"_csrf": true, "entry_id": true, "predecessor_id": true, "expected_rev": true, "kind": true,
 			"source_time": true, "timezone": true, "source_ref": true, "provenance": true,
 			"clock_uncertainty_ms": true, "description": true, "reason": true,
@@ -754,17 +753,16 @@ func (h *timelineMutationsHTTPHandler) handleCorrectEntry(w http.ResponseWriter,
 			return
 		}
 		meta = parsedMeta
-		meta.retPath = h.authorizeReturnPath(ctx, principal, meta.retPath)
 		rev, rErr := strconv.ParseUint(strings.TrimSpace(vals.Get("expected_rev")), 10, 64)
 		if rErr != nil {
-			h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-expected-rev")
+			h.writePostErr(w, r, principal, timelineFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}, http.StatusBadRequest, "invalid-expected-rev")
 			return
 		}
 		var unc int64
 		if rawUnc := strings.TrimSpace(vals.Get("clock_uncertainty_ms")); rawUnc != "" {
 			v, pErr := strconv.ParseInt(rawUnc, 10, 64)
 			if pErr != nil {
-				h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-clock-uncertainty")
+				h.writePostErr(w, r, principal, timelineFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}, http.StatusBadRequest, "invalid-clock-uncertainty")
 				return
 			}
 			unc = v
@@ -829,17 +827,16 @@ func (h *timelineMutationsHTTPHandler) handleDisputeEntry(w http.ResponseWriter,
 			return
 		}
 	} else {
-		vals, parsedMeta, ok := parseStrictTimelineForm(w, r, principal, map[string]bool{
+		vals, parsedMeta, ok := h.parseStrictTimelineForm(ctx, w, r, principal, map[string]bool{
 			"_csrf": true, "entry_id": true, "expected_rev": true, "reason": true,
 		})
 		if !ok {
 			return
 		}
 		meta = parsedMeta
-		meta.retPath = h.authorizeReturnPath(ctx, principal, meta.retPath)
 		rev, rErr := strconv.ParseUint(strings.TrimSpace(vals.Get("expected_rev")), 10, 64)
 		if rErr != nil {
-			h.writePostErr(w, r, principal, meta, http.StatusBadRequest, "invalid-expected-rev")
+			h.writePostErr(w, r, principal, timelineFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}, http.StatusBadRequest, "invalid-expected-rev")
 			return
 		}
 		payload = disputeTimelineEntryHTTPReq{

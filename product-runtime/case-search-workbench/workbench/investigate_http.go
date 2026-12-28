@@ -1030,11 +1030,13 @@ func resolveInvPostRedirect(path string, meta invFormMeta, res any) (string, str
 	}
 }
 
-func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, caller InvestigateCallerScope, ct string, dst any) (string, invFormMeta, bool) {
+func (h *fullInvestigateWorkbenchHandler) decodeInvRequestBody(ctx context.Context, w http.ResponseWriter, r *http.Request, caller InvestigateCallerScope, ct string, dst any) (string, invFormMeta, bool) {
 	writeErr := func(meta invFormMeta, code string) {
 		if wantsInvHTMLPost(r, meta.uiFlow) {
-			base, tab, _ := resolveInvPostRedirect(r.URL.Path, meta, nil)
-			writeInvHTML(w, http.StatusBadRequest, renderInvestigatePostErrorHTML(caller, http.StatusBadRequest, code, buildInvRedirectURL(base, tab, meta, ""), meta.retPath))
+			authRet := h.authorizeReturnPath(ctx, caller, meta.retPath)
+			scrubbed := invFormMeta{uiFlow: meta.uiFlow, retPath: authRet}
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, scrubbed, nil)
+			writeInvHTML(w, http.StatusBadRequest, renderInvestigatePostErrorHTML(caller, http.StatusBadRequest, code, buildInvRedirectURL(base, tab, scrubbed, ""), authRet))
 			return
 		}
 		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": code})
@@ -1201,7 +1203,7 @@ func handleInvPost[T any](
 		return
 	}
 	var payload T
-	csrfBody, meta, ok := decodeInvRequestBody(w, r, caller, mt, &payload)
+	csrfBody, meta, ok := h.decodeInvRequestBody(ctx, w, r, caller, mt, &payload)
 	if !ok {
 		return
 	}

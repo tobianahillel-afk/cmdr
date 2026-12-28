@@ -156,8 +156,15 @@ func (w *CommandInvestigateWorkspace) NewSameOriginInteractiveHTTPHandlerWithRet
 	}
 	if cmdRetAuth == nil {
 		cmdRetAuth = func(ctx context.Context, caller queue.CommandCallerContext, raw string) (string, bool) {
-			if raw == "/case-timeline" || raw == "/investigate/timeline" {
+			switch raw {
+			case "/case-timeline":
 				if ok, err := w.Auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, queue.PermInvestigateCaseRead); err == nil && ok {
+					return raw, true
+				}
+			case "/investigate/timeline":
+				okCase, err1 := w.Auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, queue.PermInvestigateCaseRead)
+				okTL, err2 := w.Auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, "perm.shared-capabilities.timeline-entry.read")
+				if err1 == nil && err2 == nil && okCase && okTL {
 					return raw, true
 				}
 			}
@@ -166,8 +173,13 @@ func (w *CommandInvestigateWorkspace) NewSameOriginInteractiveHTTPHandlerWithRet
 	}
 	if tlRetAuth == nil {
 		tlRetAuth = func(ctx context.Context, p timeline.PrincipalIdentity, raw string) (string, bool) {
-			if raw == "/command/work-queue" || raw == "/command/incidents" || raw == "/command/tasks" {
+			switch raw {
+			case "/command/work-queue", "/command/tasks":
 				if ok, err := w.Auth.HasPermission(ctx, p.ActorRef, p.TenantRef, p.EnvironmentRef, queue.PermCommandRead); err == nil && ok {
+					return raw, true
+				}
+			case "/command/incidents":
+				if ok, err := w.Auth.HasPermission(ctx, p.ActorRef, p.TenantRef, p.EnvironmentRef, queue.PermIncidentRead); err == nil && ok {
 					return raw, true
 				}
 			}

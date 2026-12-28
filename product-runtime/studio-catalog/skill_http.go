@@ -270,7 +270,7 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			ExplicitLimitations      []string                 `json:"explicit_limitations,omitempty"`
 			IsAIPowered              *bool                    `json:"is_ai_powered,omitempty"`
 			HasNonAIFallback         *bool                    `json:"has_non_ai_fallback,omitempty"`
-			NonAIFallbackDescription string                   `json:"non_ai_fallback_description,omitempty"`
+			NonAIFallbackDescription *string                  `json:"non_ai_fallback_description,omitempty"`
 			Boundary                 *SkillContractBoundary   `json:"boundary,omitempty"`
 			Reason                   string                   `json:"reason"`
 			CorrelationID            string                   `json:"correlation_id,omitempty"`
@@ -295,21 +295,50 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			}
 			ownerPtr = &o
 		}
+		var curSkill *SkillDefinition
+		if cur, cErr := h.cfg.SkillSvc.InspectSkill(ctx, auth, auth.TenantID, in.SkillID, in.CorrelationID); cErr == nil && cur != nil {
+			curSkill = cur
+		}
+		// Preserve server-side sensitive/secret_ref default values intentionally omitted from HTML update hidden fields (P2-1 / F07).
+		preserveSensitiveDefaults := func(existing, submitted []Parameter) []Parameter {
+			if len(existing) == 0 || len(submitted) == 0 {
+				return submitted
+			}
+			byName := make(map[string]Parameter, len(existing))
+			for _, ep := range existing {
+				byName[ep.Name] = ep
+			}
+			out := make([]Parameter, len(submitted))
+			copy(out, submitted)
+			for i := range out {
+				if out[i].DefaultValue == nil {
+					if ep, ok := byName[out[i].Name]; ok && ep.DefaultValue != nil &&
+						(NormalizeFunctionalType(ep.Type) == FunctionalTypeSecretRef || looksLikeSensitiveParamName(ep.Name)) {
+						out[i].DefaultValue = ep.DefaultValue
+					}
+				}
+			}
+			return out
+		}
+		if curSkill != nil {
+			in.InputSchema = preserveSensitiveDefaults(curSkill.InputSchema, in.InputSchema)
+			in.OutputSchema = preserveSensitiveDefaults(curSkill.OutputSchema, in.OutputSchema)
+		}
 		constraintsPtr := in.Constraints
-		hasFlatConstraints := len(in.PermissionLimits) > 0 || len(in.AILimits) > 0 || len(in.ExplicitLimitations) > 0 ||
-			in.IsAIPowered != nil || in.HasNonAIFallback != nil || strings.TrimSpace(in.NonAIFallbackDescription) != ""
+		hasFlatConstraints := in.PermissionLimits != nil || in.AILimits != nil || in.ExplicitLimitations != nil ||
+			in.IsAIPowered != nil || in.HasNonAIFallback != nil || in.NonAIFallbackDescription != nil
 		if constraintsPtr == nil && hasFlatConstraints {
 			var base SkillConstraints
-			if cur, cErr := h.cfg.SkillSvc.InspectSkill(ctx, auth, auth.TenantID, in.SkillID, in.CorrelationID); cErr == nil && cur != nil {
-				base = cur.Constraints
+			if curSkill != nil {
+				base = curSkill.Constraints
 			}
-			if len(in.PermissionLimits) > 0 {
+			if in.PermissionLimits != nil {
 				base.PermissionLimits = in.PermissionLimits
 			}
-			if len(in.AILimits) > 0 {
+			if in.AILimits != nil {
 				base.AILimits = in.AILimits
 			}
-			if len(in.ExplicitLimitations) > 0 {
+			if in.ExplicitLimitations != nil {
 				base.ExplicitLimitations = in.ExplicitLimitations
 			}
 			if in.IsAIPowered != nil {
@@ -318,8 +347,8 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			if in.HasNonAIFallback != nil {
 				base.HasNonAIFallback = *in.HasNonAIFallback
 			}
-			if strings.TrimSpace(in.NonAIFallbackDescription) != "" {
-				base.NonAIFallbackDescription = strings.TrimSpace(in.NonAIFallbackDescription)
+			if in.NonAIFallbackDescription != nil {
+				base.NonAIFallbackDescription = strings.TrimSpace(*in.NonAIFallbackDescription)
 			}
 			constraintsPtr = &base
 		}
@@ -826,15 +855,39 @@ func renderStudioSkillDetailHTML(
 				b.WriteString(`<label>Permission Limits (CSV) <input name="permission_limits" value="` + escStudio(strings.Join(skill.Constraints.PermissionLimits, ",")) + `"></label>`)
 				b.WriteString(`<label>AI Limits (CSV) <input name="ai_limits" value="` + escStudio(strings.Join(skill.Constraints.AILimits, ",")) + `"></label>`)
 				b.WriteString(`<label>Explicit Limitations (CSV) <input name="explicit_limitations" value="` + escStudio(strings.Join(skill.Constraints.ExplicitLimitations, ",")) + `"></label>`)
+				aiFalseSel, aiTrueSel := ` selected`, ``
+				if skill.Constraints.IsAIPowered {
+					aiFalseSel, aiTrueSel = ``, ` selected`
+				}
+				fbFalseSel, fbTrueSel := ` selected`, ``
+				if skill.Constraints.HasNonAIFallback {
+					fbFalseSel, fbTrueSel = ``, ` selected`
+				}
+				b.WriteString(`<label>AI Powered <select name="is_ai_powered"><option value="false"` + aiFalseSel + `>false</option><option value="true"` + aiTrueSel + `>true</option></select></label>`)
+				b.WriteString(`<label>Has Non-AI Fallback <select name="has_non_ai_fallback"><option value="true"` + fbTrueSel + `>true</option><option value="false"` + fbFalseSel + `>false</option></select></label>`)
 				b.WriteString(`<label>Non-AI Fallback Description <input name="non_ai_fallback_description" value="` + escStudio(skill.Constraints.NonAIFallbackDescription) + `"></label>`)
 				for i, p := range skill.InputSchema {
 					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_name" value="` + escStudio(p.Name) + `">`)
 					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_type" value="` + escStudio(p.Type) + `">`)
 					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", p.Required) + `">`)
 					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_description" value="` + escStudio(p.Description) + `">`)
+					if p.DefaultValue != nil && NormalizeFunctionalType(p.Type) != FunctionalTypeSecretRef && !looksLikeSensitiveParamName(p.Name) {
+						b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_default_value" value="` + escStudio(fmt.Sprintf("%v", p.DefaultValue)) + `">`)
+					}
 				}
 				nextIn := len(skill.InputSchema)
-				b.WriteString(`<label>Add Input Name <input name="input_` + fmt.Sprintf("%d", nextIn) + `_name"></label><label>Type <input name="input_` + fmt.Sprintf("%d", nextIn) + `_type"></label>`)
+				b.WriteString(`<label>Add Input Name <input name="input_` + fmt.Sprintf("%d", nextIn) + `_name"></label><label>Type <input name="input_` + fmt.Sprintf("%d", nextIn) + `_type"></label><label>Required <select name="input_` + fmt.Sprintf("%d", nextIn) + `_required"><option value="false">false</option><option value="true">true</option></select></label><label>Description <input name="input_` + fmt.Sprintf("%d", nextIn) + `_description"></label>`)
+				for i, p := range skill.OutputSchema {
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_name" value="` + escStudio(p.Name) + `">`)
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_type" value="` + escStudio(p.Type) + `">`)
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", p.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_description" value="` + escStudio(p.Description) + `">`)
+					if p.DefaultValue != nil && NormalizeFunctionalType(p.Type) != FunctionalTypeSecretRef && !looksLikeSensitiveParamName(p.Name) {
+						b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_default_value" value="` + escStudio(fmt.Sprintf("%v", p.DefaultValue)) + `">`)
+					}
+				}
+				nextOut := len(skill.OutputSchema)
+				b.WriteString(`<label>Add Output Name <input name="output_` + fmt.Sprintf("%d", nextOut) + `_name"></label><label>Type <input name="output_` + fmt.Sprintf("%d", nextOut) + `_type"></label><label>Required <select name="output_` + fmt.Sprintf("%d", nextOut) + `_required"><option value="false">false</option><option value="true">true</option></select></label><label>Description <input name="output_` + fmt.Sprintf("%d", nextOut) + `_description"></label>`)
 				for i, td := range skill.ToolDependencies {
 					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_tool_id" value="` + escStudio(td.ToolID) + `">`)
 					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(td.PinnedVersion) + `">`)
@@ -842,7 +895,7 @@ func renderStudioSkillDetailHTML(
 					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(td.Purpose) + `">`)
 				}
 				nextTD := len(skill.ToolDependencies)
-				b.WriteString(`<label>Add Tool Dep ID <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_tool_id"></label><label>Version <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_pinned_version"></label>`)
+				b.WriteString(`<label>Add Tool Dep ID <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_tool_id"></label><label>Version <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_pinned_version"></label><label>Required <select name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_purpose"></label>`)
 				for i, sd := range skill.SkillDependencies {
 					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_skill_id" value="` + escStudio(sd.SkillID) + `">`)
 					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(sd.PinnedVersion) + `">`)
@@ -850,7 +903,7 @@ func renderStudioSkillDetailHTML(
 					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(sd.Purpose) + `">`)
 				}
 				nextSD := len(skill.SkillDependencies)
-				b.WriteString(`<label>Add Skill Dep ID <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_skill_id"></label><label>Version <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_pinned_version"></label>`)
+				b.WriteString(`<label>Add Skill Dep ID <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_skill_id"></label><label>Version <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_pinned_version"></label><label>Required <select name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_purpose"></label>`)
 				b.WriteString(`<label>Reason <input name="reason" required></label>`)
 				b.WriteString(`<button type="submit"` + dis + `>Save Draft</button></form>`)
 			}

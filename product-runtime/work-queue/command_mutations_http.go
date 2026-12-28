@@ -463,11 +463,13 @@ func (h *commandMutationsHTTPHandler) authorizeReturnPath(ctx context.Context, c
 
 // decodeCmdRequestBody decodes application/json OR application/x-www-form-urlencoded strictly
 // with DisallowUnknownFields() + trailing EOF check, extracting optional _csrf and HTML PRG context fields.
-func decodeCmdRequestBody(w http.ResponseWriter, r *http.Request, caller CommandCallerContext, ct string, dst any) (string, cmdFormMeta, bool) {
+func (h *commandMutationsHTTPHandler) decodeCmdRequestBody(ctx context.Context, w http.ResponseWriter, r *http.Request, caller CommandCallerContext, ct string, dst any) (string, cmdFormMeta, bool) {
 	writeDecodeErr := func(meta cmdFormMeta, code string) {
 		if wantsCmdHTMLPost(r, meta.uiFlow) {
-			base, _ := resolveCmdPostRedirect(r.URL.Path, meta, nil)
-			writeCmdHTML(w, http.StatusBadRequest, renderCommandPostErrorHTML(caller, http.StatusBadRequest, code, buildCmdRedirectURL(base, meta, ""), meta.retPath))
+			authRet := h.authorizeReturnPath(ctx, caller, meta.retPath)
+			scrubbed := cmdFormMeta{uiFlow: meta.uiFlow, retPath: authRet}
+			base, _ := resolveCmdPostRedirect(r.URL.Path, scrubbed, nil)
+			writeCmdHTML(w, http.StatusBadRequest, renderCommandPostErrorHTML(caller, http.StatusBadRequest, code, buildCmdRedirectURL(base, scrubbed, ""), authRet))
 			return
 		}
 		writeCmdJSON(w, http.StatusBadRequest, map[string]string{"error": code})
@@ -627,7 +629,7 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 		return
 	}
 	var payload T
-	bodyCSRF, meta, ok := decodeCmdRequestBody(w, r, caller, ct, &payload)
+	bodyCSRF, meta, ok := h.decodeCmdRequestBody(ctx, w, r, caller, ct, &payload)
 	if !ok {
 		return
 	}

@@ -210,6 +210,7 @@ func (h *searchPageHandler) authorizeReturnPath(ctx context.Context, session Ses
 	}
 	canExec := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchExecute)
 	canJobRead := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchJobRead)
+	canTelRead := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionTelemetryRead)
 	switch {
 	case raw == searchPageRoute:
 		if canExec || canJobRead {
@@ -223,13 +224,29 @@ func (h *searchPageHandler) authorizeReturnPath(ctx context.Context, session Ses
 		return ""
 	case strings.HasPrefix(raw, jobsPageRoute+"/"):
 		id := strings.TrimPrefix(raw, jobsPageRoute+"/")
-		if !canJobRead || !validRef(id) || strings.Contains(id, "/") {
+		if !canJobRead || !canTelRead || !validRef(id) || strings.Contains(id, "/") {
 			return ""
 		}
 		job, jErr := h.cfg.JobStore.Get(ctx, session.Tenant, id)
 		if jErr != nil || job.Provenance.TenantRef != session.Tenant || job.Provenance.EnvironmentRef != session.Environment ||
-			!h.allJobSourcesAllowed(ctx, session, job, false) {
+			!h.allJobSourcesAllowed(ctx, session, job, true) {
 			return ""
+		}
+		if job.State != eventsearch.JobQueued && job.State != eventsearch.JobRunning {
+			if h.cfg.ExecStore == nil {
+				return ""
+			}
+			execRec, eErr := h.cfg.ExecStore.GetExecution(ctx, session.Tenant, job.RunID)
+			if eErr != nil || eventsearch.ValidateExecutionBinding(job, execRec) != nil {
+				return ""
+			}
+			now := time.Now().UTC()
+			if h.cfg.Now != nil {
+				now = h.cfg.Now().UTC()
+			}
+			if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+				return ""
+			}
 		}
 		return raw
 	}

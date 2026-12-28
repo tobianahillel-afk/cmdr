@@ -330,6 +330,18 @@ func TestF04_CommandHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T)
 	if recOffHTML.Code != http.StatusConflict || !strings.Contains(recOffHTML.Header().Get("Content-Type"), "text/html") {
 		t.Fatalf("offline HTML POST expected 409 HTML, got %d", recOffHTML.Code)
 	}
+	// L2 P1-1: Pre-CSRF form-decode 400 HTML error MUST authorize _return and scrub unverified target IDs!
+	rBadDecode := postForm("/command/incidents/create", "tok-alice", "text/html", url.Values{
+		"_ui_flow":    {"prg"},
+		"_return":     {"/settings/secrets/sec-1"},
+		"incident_id": {"inc-precsrf-leak-77"},
+		"bogus":       {"1"},
+	})
+	if rBadDecode.Code != http.StatusBadRequest || !strings.Contains(rBadDecode.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rBadDecode.Body.String(), "/settings/secrets/sec-1") ||
+		strings.Contains(rBadDecode.Body.String(), "inc-precsrf-leak-77") {
+		t.Fatalf("L2 P1-1: command decode 400 HTML leaked unverified _return or incident_id: %d body=%s", rBadDecode.Code, rBadDecode.Body.String())
+	}
 }
 
 func TestF04_CommandPRGRedirectAndHelperContracts(t *testing.T) {

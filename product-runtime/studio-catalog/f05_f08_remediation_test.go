@@ -3,6 +3,7 @@ package studiocatalog
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -250,7 +251,7 @@ func TestF05_RecursiveVersionedSkillDependencyGraph(t *testing.T) {
 		t.Fatalf("deep cycle X->Y->Z->Y not caught accurately: %+v", vCyc)
 	}
 
-	// 6. Transitive AI-only Skill without non-AI fallback: AIEnabled=false -> partial + CorePathFunctionalWithAIOff=false; AIEnabled=true -> warning!
+	// 6. Transitive AI-only Skill without non-AI fallback: AIEnabled=false -> partial (CorePathFunctionalWithAIOff stays true since deterministic validation stays functional); AIEnabled=true -> warning!
 	_ = makeAvailSkill("sk-ai-only-child", "1.0.0", nil, nil, true)
 	reqParentAI := baseSkillDraftReq("sk-ai-parent")
 	reqParentAI.SkillDependencies = []SkillDependencyRef{{SkillID: "sk-ai-only-child", PinnedVersion: "1.0.0", Required: true}}
@@ -531,5 +532,155 @@ func TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState(t *tes
 	}
 	if (&skillConsumerReturnAuthorizer{}).RouteRegistry() == nil {
 		t.Fatal("fallback RouteRegistry must be non-nil")
+	}
+
+	// L2 P2-1: Lossless Update Draft Skill HTML PRG round-trip — preserves non-secret defaults,
+	// omits sensitive defaults from HTML while preserving them server-side, renders output_N_*,
+	// is_ai_powered/has_non_ai_fallback, and _required selects, and allows clearing optional constraint fields!
+	skP21, errEnvP21 := env.skillSvc.CreateDraftSkill(context.Background(), designer, CreateDraftSkillRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ID: "sk-p21-roundtrip", Name: "p21-roundtrip",
+		Purpose: "Initial purpose", BehaviorSummary: "Initial behavior",
+		Owner:             Owner{OwnerID: "o1", OwnerName: "SecOps", OwnerType: "team"},
+		IntendedConsumers: []string{"investigate"},
+		InputSchema: []Parameter{
+			{Name: "limit", Type: "integer", Required: false, Description: "Max rows", DefaultValue: "42"},
+			{Name: "api_token", Type: "secret-ref", Required: false, Description: "Opaque ref", DefaultValue: "***"},
+		},
+		OutputSchema: []Parameter{
+			{Name: "summary", Type: "string", Required: true, Description: "Summary out", DefaultValue: "none"},
+		},
+		Constraints: SkillConstraints{
+			PermissionLimits:         []string{PermStudioSkillRead},
+			AILimits:                 []string{"no-autonomy"},
+			ExplicitLimitations:      []string{"read-only"},
+			IsAIPowered:              true,
+			HasNonAIFallback:         true,
+			NonAIFallbackDescription: "deterministic baseline",
+		},
+		Reason: "create p21 draft",
+	})
+	if errEnvP21 != nil {
+		t.Fatalf("create sk-p21-roundtrip: %v", errEnvP21)
+	}
+	rrP21Get := doStudioReq(t, env.handler, http.MethodGet, "/studio/skills/"+skP21.ID, tokDes, "", nil, map[string]string{"Accept": "text/html"})
+	if rrP21Get.Code != http.StatusOK {
+		t.Fatalf("GET p21 detail failed: %d", rrP21Get.Code)
+	}
+	p21HTML := rrP21Get.Body.String()
+	for _, must := range []string{
+		`name="input_0_default_value" value="42"`,
+		`name="output_0_name" value="summary"`,
+		`name="output_0_default_value" value="none"`,
+		`name="output_1_name"`,
+		`name="is_ai_powered"`,
+		`name="has_non_ai_fallback"`,
+		`name="tool_dep_0_required"`,
+		`name="skill_dep_0_required"`,
+	} {
+		if !strings.Contains(p21HTML, must) {
+			t.Fatalf("L2 P2-1: Update Draft Skill HTML missing %q", must)
+		}
+	}
+	if strings.Contains(p21HTML, `name="input_1_default_value"`) {
+		t.Fatal("L2 P2-1: sensitive secret_ref default_value must NEVER be emitted into HTML hidden input")
+	}
+	updP21Vals := url.Values{
+		"_csrf": {csrfDes}, "_ui_flow": {"prg"},
+		"skill_id": {skP21.ID}, "expected_revision": {fmt.Sprintf("%d", skP21.Revision)},
+		"purpose": {"Updated purpose"}, "behavior_summary": {"Initial behavior"},
+		"permission_limits":           {"perm.studio.skill.read"},
+		"ai_limits":                   {""}, // explicitly cleared!
+		"explicit_limitations":        {""}, // explicitly cleared!
+		"is_ai_powered":               {"false"},
+		"has_non_ai_fallback":         {"false"},
+		"non_ai_fallback_description": {""}, // explicitly cleared!
+		"input_0_name":                {"limit"}, "input_0_type": {"integer"}, "input_0_required": {"false"}, "input_0_description": {"Max rows"}, "input_0_default_value": {"42"},
+		"input_1_name": {"api_token"}, "input_1_type": {"secret-ref"}, "input_1_required": {"false"}, "input_1_description": {"Opaque ref"},
+		"output_0_name": {"summary"}, "output_0_type": {"string"}, "output_0_required": {"true"}, "output_0_description": {"Summary out"}, "output_0_default_value": {"none"},
+		"output_1_name": {"score"}, "output_1_type": {"number"}, "output_1_required": {"false"}, "output_1_description": {"Confidence"},
+		"tool_dep_0_tool_id": {"tool-dep-p21"}, "tool_dep_0_pinned_version": {"1.0.0"}, "tool_dep_0_required": {"true"}, "tool_dep_0_purpose": {"required lookup"},
+		"reason": {"roundtrip update"},
+	}
+	rrP21Upd := doStudioReq(t, env.handler, http.MethodPost, "/studio/skills/update", tokDes,
+		"application/x-www-form-urlencoded", []byte(updP21Vals.Encode()), map[string]string{
+			"Accept": "text/html", "Origin": "https://studio.cmdr.local", "Sec-Fetch-Site": "same-origin",
+		})
+	if rrP21Upd.Code != http.StatusSeeOther {
+		t.Fatalf("L2 P2-1 HTML PRG update failed: %d %s", rrP21Upd.Code, rrP21Upd.Body.String())
+	}
+	gotP21, errEnvUpd := env.skillSvc.InspectSkill(context.Background(), designer, "tenant-a", skP21.ID, "")
+	if errEnvUpd != nil {
+		t.Fatalf("inspect updated p21: %v", errEnvUpd)
+	}
+	if len(gotP21.InputSchema) != 2 || gotP21.InputSchema[0].DefaultValue != "42" || gotP21.InputSchema[1].DefaultValue != "***" {
+		t.Fatalf("L2 P2-1: expected non-secret default '42' and server-preserved sensitive default '***', got %+v", gotP21.InputSchema)
+	}
+	if len(gotP21.OutputSchema) != 2 || gotP21.OutputSchema[0].DefaultValue != "none" || gotP21.OutputSchema[1].Name != "score" {
+		t.Fatalf("L2 P2-1: expected output schema preserved + extended, got %+v", gotP21.OutputSchema)
+	}
+	if len(gotP21.ToolDependencies) != 1 || !gotP21.ToolDependencies[0].Required {
+		t.Fatalf("L2 P2-1: expected required tool dependency persisted, got %+v", gotP21.ToolDependencies)
+	}
+	if len(gotP21.Constraints.AILimits) != 0 || len(gotP21.Constraints.ExplicitLimitations) != 0 ||
+		gotP21.Constraints.IsAIPowered || gotP21.Constraints.HasNonAIFallback || gotP21.Constraints.NonAIFallbackDescription != "" {
+		t.Fatalf("L2 P2-1: expected optional constraint fields cleanly cleared, got %+v", gotP21.Constraints)
+	}
+
+	// L2 P3-2: Duplicate tool/skill deps OR Required strength, and transitive AI-only child propagates to SkillConsumerReference!
+	tdNorm, tdErr := normalizeSkillToolDeps([]SkillToolDependencyRef{
+		{ToolID: "t-dup", PinnedVersion: "1.0.0", Required: false},
+		{ToolID: "t-dup", PinnedVersion: "1.0.0", Required: true, Purpose: "req wins"},
+	})
+	if tdErr != nil || len(tdNorm) != 1 || !tdNorm[0].Required || tdNorm[0].Purpose != "req wins" {
+		t.Fatalf("L2 P3-2: duplicate tool dep must OR Required: %v %+v", tdErr, tdNorm)
+	}
+	sdNorm, sdErr := normalizeSkillSkillDeps([]SkillDependencyRef{
+		{SkillID: "s-dup", PinnedVersion: "1.0.0", Required: false},
+		{SkillID: "s-dup", PinnedVersion: "1.0.0", Required: true, Purpose: "req wins"},
+	})
+	if sdErr != nil || len(sdNorm) != 1 || !sdNorm[0].Required || sdNorm[0].Purpose != "req wins" {
+		t.Fatalf("L2 P3-2: duplicate skill dep must OR Required: %v %+v", sdErr, sdNorm)
+	}
+	aiChild, _ := env.skillSvc.CreateDraftSkill(context.Background(), designer, CreateDraftSkillRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ID: "sk-p32-aichild", Name: "p32-aichild",
+		Purpose: "AI child", BehaviorSummary: "AI only",
+		Owner: Owner{OwnerID: "o1", OwnerName: "O", OwnerType: "team"}, IntendedConsumers: []string{"investigate"},
+		Constraints: SkillConstraints{PermissionLimits: []string{PermStudioSkillRead}, IsAIPowered: true, HasNonAIFallback: false},
+		Reason:      "ai child",
+	})
+	// Transition AI child to available in store to verify consumer projection from a deterministic parent.
+	aiChild.FunctionalState = SkillStateAvailable
+	aiChild.Version.IsImmutable = true
+	prevAIRev := aiChild.Revision
+	aiChild.Revision++
+	_ = env.skillStore.Update(context.Background(), aiChild, prevAIRev)
+	aiParent, _ := env.skillSvc.CreateDraftSkill(context.Background(), designer, CreateDraftSkillRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ID: "sk-p32-aiparent", Name: "p32-aiparent",
+		Purpose: "Parent", BehaviorSummary: "Calls AI child",
+		Owner: Owner{OwnerID: "o1", OwnerName: "O", OwnerType: "team"}, IntendedConsumers: []string{"investigate"},
+		SkillDependencies: []SkillDependencyRef{{SkillID: "sk-p32-aichild", PinnedVersion: "1.0.0", Required: true}},
+		Constraints:       SkillConstraints{PermissionLimits: []string{PermStudioSkillRead}},
+		Reason:            "ai parent",
+	})
+	refAI, refErr := env.skillSvc.ProjectSkillForConsumer(context.Background(), designer, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: aiParent.ID, ConsumerProduct: "investigate",
+	})
+	if refErr != nil || !refAI.AIRequired || refAI.NonAIFallbackAvailable {
+		t.Fatalf("L2 P3-2: transitive AI-only child must reflect AIRequired=true / NonAIFallbackAvailable=false: %v %+v", refErr, refAI)
+	}
+
+	// L2 P1-2: VerifiedStudioSessionResolver.ApplyLiveOverrides reflects live Grant/Revoke and fails closed on nil/invalid auth!
+	if _, err := env.sessions.ApplyLiveOverrides(context.Background(), AuthContext{}); err == nil {
+		t.Fatal("ApplyLiveOverrides with empty auth must fail closed")
+	}
+	env.sessions.RevokePermission(designer.PrincipalID, "tenant-a", PermStudioSkillManage)
+	liveDes, err := env.sessions.ApplyLiveOverrides(nil, designer)
+	if err != nil || liveDes.HasPermission(PermStudioSkillManage) {
+		t.Fatalf("ApplyLiveOverrides must strip revoked perm: %v %+v", err, liveDes)
+	}
+	env.sessions.GrantPermission(designer.PrincipalID, "tenant-a", PermStudioSkillManage)
+	liveDes2, err := env.sessions.ApplyLiveOverrides(context.Background(), designer)
+	if err != nil || !liveDes2.HasPermission(PermStudioSkillManage) {
+		t.Fatalf("ApplyLiveOverrides must apply granted perm: %v %+v", err, liveDes2)
 	}
 }

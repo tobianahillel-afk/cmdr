@@ -948,4 +948,37 @@ func TestSearchPageHTTP_FormSubmitExecutesSearchAndSecurity(t *testing.T) {
 	if rAuthJSON.Code != http.StatusOK || !strings.Contains(rAuthJSON.Body.String(), "ev-submit-1") || strings.Contains(rAuthJSON.Body.String(), "audit_trail") {
 		t.Fatalf("L2 P1-1: authorized JSON submit expected sanitized browserSearchJobResponse with ev-submit-1 and zero audit_trail, got %d %s", rAuthJSON.Code, rAuthJSON.Body.String())
 	}
+
+	// L2 P1-3: searchPageHandler.authorizeReturnPath for /investigate/jobs/{id} MUST require PermissionTelemetryRead,
+	// ReadPolicy source authorization, and valid non-expired ExecutionStore binding!
+	var subOut struct {
+		JobID string `json:"job_id"`
+	}
+	_ = json.Unmarshal(rAuthJSON.Body.Bytes(), &subOut)
+	if subOut.JobID == "" {
+		t.Fatalf("expected job ID from submit response: %s", rAuthJSON.Body.String())
+	}
+	aliceSess := Session{Principal: "alice", Tenant: "tenant-a", Environment: "prod", AuthorizedEnvironments: []string{"prod"}}
+	sh := pageH.(*searchPageHandler)
+	jobRet := "/investigate/jobs/" + subOut.JobID
+	if got := sh.authorizeReturnPath(ctx, aliceSess, jobRet); got != jobRet {
+		t.Fatalf("expected active authorized job return %q, got %q", jobRet, got)
+	}
+	pol.RevokePermission("alice", "tenant-a", "prod", eventsearch.PermissionTelemetryRead)
+	if got := sh.authorizeReturnPath(ctx, aliceSess, jobRet); got != "" {
+		t.Fatalf("L2 P1-3: job return without PermissionTelemetryRead must be denied, got %q", got)
+	}
+	pol.Grant("alice", "tenant-a", "prod", eventsearch.PermissionTelemetryRead)
+	// Expired job return must be denied!
+	expiredPageH, err := NewSearchPageHandler(SearchPageConfig{
+		Sessions: sessions, Coordinator: coord, JobStore: jobStore, ExecStore: execStore,
+		Events: evStore, ReadPolicy: sh.cfg.ReadPolicy, Policy: pol, CSRFSecret: csrfSecret,
+		Now: func() time.Time { return now.Add(2 * time.Hour) },
+	})
+	if err != nil {
+		t.Fatalf("expiredPageH: %v", err)
+	}
+	if got := expiredPageH.(*searchPageHandler).authorizeReturnPath(ctx, aliceSess, jobRet); got != "" {
+		t.Fatalf("L2 P1-3: expired job return must be denied, got %q", got)
+	}
 }

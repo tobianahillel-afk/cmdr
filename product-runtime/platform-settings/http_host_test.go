@@ -1286,4 +1286,24 @@ func TestSettingsDurableSessionPermissionRevocationPersistsAcrossResolvers(t *te
 			t.Fatalf("expected corrupt permission_overrides %s to fail closed", name)
 		}
 	}
+
+	// L2 P1-2: ApplyLiveOverrides applies live grant/revoke/step-up/offline overrides and fails closed on nil/invalid auth!
+	if _, err := (*VerifiedSettingsSessionResolver)(nil).ApplyLiveOverrides(nil, admin); err == nil {
+		t.Fatal("nil Settings ApplyLiveOverrides must fail closed")
+	}
+	if _, err := rReopened.ApplyLiveOverrides(nil, AuthContext{}); err == nil {
+		t.Fatal("invalid auth ApplyLiveOverrides must fail closed")
+	}
+	rReopened.RevokePermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+	rReopened.SetStepUp("admin-persist", "tenant-a", true, now, "ev-su-1")
+	rReopened.SetOffline("admin-persist", "tenant-a", true)
+	liveAdmin, aErr := rReopened.ApplyLiveOverrides(nil, admin)
+	if aErr != nil || liveAdmin.HasPermission(PermSettingsSecretManage) || !liveAdmin.StepUpVerified || !liveAdmin.Offline {
+		t.Fatalf("ApplyLiveOverrides did not apply revoke/step-up/offline: %v %+v", aErr, liveAdmin)
+	}
+	rReopened.GrantPermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+	liveAdmin2, aErr := rReopened.ApplyLiveOverrides(nil, admin)
+	if aErr != nil || !liveAdmin2.HasPermission(PermSettingsSecretManage) {
+		t.Fatalf("ApplyLiveOverrides did not apply grant: %v %+v", aErr, liveAdmin2)
+	}
 }

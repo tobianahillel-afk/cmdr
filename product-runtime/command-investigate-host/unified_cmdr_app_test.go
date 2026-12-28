@@ -684,4 +684,98 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 	if _, ok := u.authorizeUnifiedReturnPath(ctx, "stdonly", "tenant-a", "prod", "/command/incidents", nil, nil); ok {
 		t.Fatal("unauthorized command route must fail")
 	}
+
+	// L2 P3-1: Unified Home GET / and GET /cmdr MUST reject ?ui_state=offline (any non-empty query) with 400!
+	for _, badHome := range []string{"/?ui_state=offline", "/cmdr?ui_state=offline"} {
+		if rBad := doGET(badHome, tokAlice, "text/html"); rBad.Code != http.StatusBadRequest {
+			t.Fatalf("L2 P3-1: %s expected 400, got %d", badHome, rBad.Code)
+		}
+	}
+
+	// L2 P1-2: Live revocation via SettingsSessions.RevokePermission & StudioSessions.RevokePermission MUST
+	// immediately scrub cross-product ?return= links (no stale studioAuths/settingsAuths snapshot bypass)!
+	rBeforeRev := doGET("/command/incidents?return=/settings/secrets/sec-edr-u1", tokAlice, "text/html")
+	if rBeforeRev.Code != http.StatusOK || !strings.Contains(rBeforeRev.Body.String(), `href="/settings/secrets/sec-edr-u1"`) {
+		t.Fatalf("L2 P1-2 pre-revocation Settings return expected allowed, got %d", rBeforeRev.Code)
+	}
+	rBeforeStdRev := doGET("/command/incidents?return=/studio/skills/skl-u1", tokAlice, "text/html")
+	if rBeforeStdRev.Code != http.StatusOK || !strings.Contains(rBeforeStdRev.Body.String(), `href="/studio/skills/skl-u1"`) {
+		t.Fatalf("L2 P1-2 pre-revocation Studio return expected allowed, got %d", rBeforeStdRev.Code)
+	}
+	u.SettingsSessions.RevokePermission("alice", "tenant-a", platformsettings.PermPlatformSettingsSecretRefRead)
+	u.SettingsSessions.RevokePermission("alice", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage)
+	u.StudioSessions.RevokePermission("alice", "tenant-a", studiocatalog.PermStudioSkillRead)
+	u.StudioSessions.RevokePermission("alice", "tenant-a", studiocatalog.PermStudioSkillManage)
+	if rDirectSet := doGET("/settings/secrets/sec-edr-u1", tokAlice, "text/html"); rDirectSet.Code != http.StatusForbidden {
+		t.Fatalf("L2 P1-2: direct Settings detail expected 403 after live revocation, got %d", rDirectSet.Code)
+	}
+	if rDirectStd := doGET("/studio/skills/skl-u1", tokAlice, "text/html"); rDirectStd.Code != http.StatusForbidden {
+		t.Fatalf("L2 P1-2: direct Studio skill detail expected 403 after live revocation, got %d", rDirectStd.Code)
+	}
+	rAfterSetRev := doGET("/command/incidents?return=/settings/secrets/sec-edr-u1", tokAlice, "text/html")
+	if rAfterSetRev.Code != http.StatusOK || strings.Contains(rAfterSetRev.Body.String(), `data-context="return-link"`) ||
+		strings.Contains(rAfterSetRev.Body.String(), "/settings/secrets/sec-edr-u1") {
+		t.Fatalf("L2 P1-2: live Settings revocation MUST scrub cross-product ?return=/settings/secrets/sec-edr-u1: %d %s", rAfterSetRev.Code, rAfterSetRev.Body.String())
+	}
+	rAfterStdRev := doGET("/command/incidents?return=/studio/skills/skl-u1", tokAlice, "text/html")
+	if rAfterStdRev.Code != http.StatusOK || strings.Contains(rAfterStdRev.Body.String(), `data-context="return-link"`) ||
+		strings.Contains(rAfterStdRev.Body.String(), "/studio/skills/skl-u1") {
+		t.Fatalf("L2 P1-2: live Studio revocation MUST scrub cross-product ?return=/studio/skills/skl-u1: %d %s", rAfterStdRev.Code, rAfterStdRev.Body.String())
+	}
+	u.SettingsSessions.GrantPermission("alice", "tenant-a", platformsettings.PermPlatformSettingsSecretRefRead)
+	u.SettingsSessions.GrantPermission("alice", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage)
+	u.StudioSessions.GrantPermission("alice", "tenant-a", studiocatalog.PermStudioSkillRead)
+	u.StudioSessions.GrantPermission("alice", "tenant-a", studiocatalog.PermStudioSkillManage)
+	// Also cover nil/invalid ApplyLiveOverrides fail-closed paths.
+	if _, err := (*studiocatalog.VerifiedStudioSessionResolver)(nil).ApplyLiveOverrides(ctx, stdAuthCtx); err == nil {
+		t.Fatal("nil Studio ApplyLiveOverrides must fail")
+	}
+	if _, err := (*platformsettings.VerifiedSettingsSessionResolver)(nil).ApplyLiveOverrides(ctx, setAuthCtx); err == nil {
+		t.Fatal("nil Settings ApplyLiveOverrides must fail")
+	}
+
+	// L2 P1-3: Standalone CommandInvestigateWorkspace fallback return authorizers enforce PermIncidentRead on /command/incidents
+	// and timeline-entry.read + PermInvestigateCaseRead on /investigate/timeline!
+	cmdOnlyAuth := u.Command.Auth
+	const tokCmdReadOnly = "tok-cmd-read-only-p13"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokCmdReadOnly, PrincipalID: "cmdreadonly", TenantID: "tenant-a", EnvironmentID: "prod",
+		CommandPermissions: []string{queue.PermCommandRead, queue.PermInvestigateCaseRead}, // NO PermIncidentRead, NO timeline-entry.read!
+	}); err != nil {
+		t.Fatalf("register cmdreadonly: %v", err)
+	}
+	_ = cmdOnlyAuth
+	standaloneH, err := u.Command.NewSameOriginInteractiveHTTPHandlerWithReturnAuthorizers(
+		u.Sessions,
+		func(r *http.Request) (timeline.PrincipalIdentity, error) {
+			sc, sErr := u.Sessions.ResolveSession(r.Context(), r)
+			if sErr != nil {
+				return timeline.PrincipalIdentity{}, sErr
+			}
+			return timeline.PrincipalIdentity{
+				ActorRef: sc.Principal, TenantRef: sc.Tenant, AuthorizedTenants: []string{sc.Tenant},
+				EnvironmentRef: sc.Environment, AuthorizedEnvironments: []string{sc.Environment},
+				Permissions: u.Command.Auth.GrantedPermissions(sc.Principal, sc.Tenant, sc.Environment),
+			}, nil
+		},
+		csrfSecret,
+		nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("standalone interactive handler: %v", err)
+	}
+	reqCmdNoTL := httptest.NewRequest(http.MethodGet, "https://cmdr.local/command/work-queue?return=/investigate/timeline", nil)
+	reqCmdNoTL.Header.Set("Authorization", "Bearer "+tokCmdReadOnly)
+	recCmdNoTL := httptest.NewRecorder()
+	standaloneH.ServeHTTP(recCmdNoTL, reqCmdNoTL)
+	if strings.Contains(recCmdNoTL.Body.String(), `href="/investigate/timeline"`) {
+		t.Fatalf("L2 P1-3: standalone fallback cmdRetAuth must require timeline-entry.read for /investigate/timeline: %d %s", recCmdNoTL.Code, recCmdNoTL.Body.String())
+	}
+	reqTLNoInc := httptest.NewRequest(http.MethodGet, "https://cmdr.local/investigate/timeline?case_id="+url.QueryEscape(caseID)+"&return=/command/incidents", nil)
+	reqTLNoInc.Header.Set("Authorization", "Bearer "+tokCmdReadOnly)
+	recTLNoInc := httptest.NewRecorder()
+	standaloneH.ServeHTTP(recTLNoInc, reqTLNoInc)
+	if strings.Contains(recTLNoInc.Body.String(), `href="/command/incidents"`) {
+		t.Fatalf("L2 P1-3: standalone fallback tlRetAuth must require PermIncidentRead for /command/incidents: %d %s", recTLNoInc.Code, recTLNoInc.Body.String())
+	}
 }

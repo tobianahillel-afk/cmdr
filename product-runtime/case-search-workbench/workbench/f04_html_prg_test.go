@@ -413,4 +413,46 @@ func TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testin
 	if wbNilReg.authorizeReturnPath(ctx, alice, "/command/work-queue") != "" || wbNilReg.authorizeReturnPath(ctx, InvestigateCallerScope{}, "/cmdr") != "" {
 		t.Fatal("nil registry or empty caller /cmdr must fail closed")
 	}
+
+	// L2 P1-1: Pre-CSRF form-decode 400 HTML error MUST authorize _return and scrub unverified object IDs!
+	rBadDecode := postForm("/investigate/cases/create", "tok-alice-prg", "text/html", url.Values{
+		"_ui_flow": {"prg"},
+		"_return":  {"/settings/secrets/sec-1"},
+		"_case_id": {"case-precsrf-leak-77"},
+		"bogus":    {"1"},
+	})
+	if rBadDecode.Code != http.StatusBadRequest || !strings.Contains(rBadDecode.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rBadDecode.Body.String(), "/settings/secrets/sec-1") ||
+		strings.Contains(rBadDecode.Body.String(), "case-precsrf-leak-77") {
+		t.Fatalf("L2 P1-1: decode 400 HTML leaked unverified _return or case_id: %d body=%s", rBadDecode.Code, rBadDecode.Body.String())
+	}
+
+	// L2 P1-3: InvestigateReturnRouteAuthorizer MUST reject revoked hunts and revoked saved queries (by AssetID or QueryRef)!
+	invRetAuth := NewInvestigateReturnRouteAuthorizer(alice, ws)
+	if dec, _ := invRetAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin: "/investigate/hunts/hnt-prg-1", ProductRoot: "investigate", Collection: "hunts",
+		EmbeddedObjectRefs: []string{"hnt-prg-1"}, TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}); !dec.Allowed {
+		t.Fatalf("active hunt return should be allowed before revocation: %+v", dec)
+	}
+	if dec, _ := invRetAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin: "/investigate/saved-queries/sq-prg-1", ProductRoot: "investigate", Collection: "saved-queries",
+		EmbeddedObjectRefs: []string{"sq-prg-1"}, TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}); !dec.Allowed {
+		t.Fatalf("active saved query return should be allowed before revocation: %+v", dec)
+	}
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "hunt", "hnt-prg-1")
+	ws.SourceAuthority.RevokeObject("tenant-a", "prod", "saved-query", "sq-prg-1")
+	if dec, _ := invRetAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin: "/investigate/hunts/hnt-prg-1", ProductRoot: "investigate", Collection: "hunts",
+		EmbeddedObjectRefs: []string{"hnt-prg-1"}, TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}); dec.Allowed {
+		t.Fatalf("L2 P1-3: revoked hunt return MUST be denied: %+v", dec)
+	}
+	if dec, _ := invRetAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin: "/investigate/saved-queries/sq-prg-1", ProductRoot: "investigate", Collection: "saved-queries",
+		EmbeddedObjectRefs: []string{"sq-prg-1"}, TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}); dec.Allowed {
+		t.Fatalf("L2 P1-3: revoked saved query return MUST be denied: %+v", dec)
+	}
 }

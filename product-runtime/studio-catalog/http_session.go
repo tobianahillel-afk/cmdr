@@ -720,6 +720,45 @@ func (r *VerifiedStudioSessionResolver) ResolveStudioSession(req *http.Request) 
 	return ctx, auth, nil
 }
 
+// ApplyLiveOverrides reloads durable permission overrides and applies them to a base Studio AuthContext (fail-closed on error).
+func (r *VerifiedStudioSessionResolver) ApplyLiveOverrides(ctx context.Context, base AuthContext) (AuthContext, error) {
+	if r == nil {
+		return AuthContext{}, ErrStudioSessionUnauthorized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlock, err := r.lockAndReload(ctx)
+	if err != nil {
+		return AuthContext{}, ErrStudioSessionUnauthorized
+	}
+	defer unlock()
+	auth := cloneStudioAuthContext(base)
+	if auth.Permissions == nil {
+		auth.Permissions = make(map[string]bool)
+	}
+	k := studioPrincipalScopeKey{principalID: auth.PrincipalID, tenantID: auth.TenantID}
+	for p := range r.grantedPerms[k] {
+		for _, a := range studioPermissionAliases(p) {
+			auth.Permissions[a] = true
+		}
+	}
+	for p := range r.revokedPerms[k] {
+		for _, a := range studioPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	for p := range r.failedLocalRevokedPrm[k] {
+		for _, a := range studioPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	if err := validateStudioSessionAuth(auth); err != nil {
+		return AuthContext{}, ErrStudioSessionUnauthorized
+	}
+	return auth, nil
+}
+
 // ComputeStudioCSRFTokenForRequest derives a session- and credential-digest-bound HMAC-SHA256 CSRF token.
 func ComputeStudioCSRFTokenForRequest(secret []byte, auth AuthContext, r *http.Request) string {
 	mac := hmac.New(sha256.New, secret)

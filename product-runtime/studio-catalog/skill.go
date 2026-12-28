@@ -1259,7 +1259,7 @@ func normalizeSkillToolDeps(in []SkillToolDependencyRef) ([]SkillToolDependencyR
 		return nil, nil
 	}
 	out := make([]SkillToolDependencyRef, 0, len(in))
-	seen := make(map[string]bool, len(in))
+	seenIdx := make(map[string]int, len(in))
 	for _, dep := range in {
 		if validateStoreIdentifier(dep.ToolID, "tool_id") != nil || isWildcardScopeSelector(dep.ToolID) {
 			return nil, ErrInvalidIdentifier
@@ -1272,10 +1272,14 @@ func normalizeSkillToolDeps(in []SkillToolDependencyRef) ([]SkillToolDependencyR
 			return nil, ErrInvalidInput
 		}
 		key := dep.ToolID + "@" + ver
-		if seen[key] {
+		if idx, exists := seenIdx[key]; exists {
+			out[idx].Required = out[idx].Required || dep.Required
+			if out[idx].Purpose == "" && strings.TrimSpace(dep.Purpose) != "" {
+				out[idx].Purpose = strings.TrimSpace(dep.Purpose)
+			}
 			continue
 		}
-		seen[key] = true
+		seenIdx[key] = len(out)
 		out = append(out, SkillToolDependencyRef{
 			ToolID:               strings.TrimSpace(dep.ToolID),
 			PinnedVersion:        ver,
@@ -1292,7 +1296,7 @@ func normalizeSkillSkillDeps(in []SkillDependencyRef) ([]SkillDependencyRef, err
 		return nil, nil
 	}
 	out := make([]SkillDependencyRef, 0, len(in))
-	seen := make(map[string]bool, len(in))
+	seenIdx := make(map[string]int, len(in))
 	for _, dep := range in {
 		if validateStoreIdentifier(dep.SkillID, "skill_id") != nil || isWildcardScopeSelector(dep.SkillID) {
 			return nil, ErrInvalidIdentifier
@@ -1305,10 +1309,14 @@ func normalizeSkillSkillDeps(in []SkillDependencyRef) ([]SkillDependencyRef, err
 			return nil, ErrInvalidInput
 		}
 		key := dep.SkillID + "@" + ver
-		if seen[key] {
+		if idx, exists := seenIdx[key]; exists {
+			out[idx].Required = out[idx].Required || dep.Required
+			if out[idx].Purpose == "" && strings.TrimSpace(dep.Purpose) != "" {
+				out[idx].Purpose = strings.TrimSpace(dep.Purpose)
+			}
 			continue
 		}
-		seen[key] = true
+		seenIdx[key] = len(out)
 		out = append(out, SkillDependencyRef{
 			SkillID:       strings.TrimSpace(dep.SkillID),
 			PinnedVersion: ver,
@@ -2304,12 +2312,14 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 	var cycle []string
 	visited := make(map[string]int) // 0=unvisited, 1=visiting, 2=done keyed by (skillID@version)
 	stack := make([]string, 0, 8)
+	nodes := 0
 
-	var dfs func(cur *SkillDefinition) bool
-	dfs = func(cur *SkillDefinition) bool {
-		if cur == nil {
+	var dfs func(cur *SkillDefinition, depth int) bool
+	dfs = func(cur *SkillDefinition, depth int) bool {
+		if cur == nil || depth > maxSkillDepGraphDepth || nodes >= maxSkillDepGraphNodes {
 			return false
 		}
+		nodes++
 		curKey := skillVersionNodeKey(cur.ID, cur.Version.SemVer)
 		visited[curKey] = 1
 		stack = append(stack, curKey)
@@ -2333,7 +2343,7 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 				!dependencyEnvCompatible(root.EnvironmentID, next.EnvironmentID) {
 				continue
 			}
-			if dfs(next) {
+			if dfs(next, depth+1) {
 				return true
 			}
 		}
@@ -2342,7 +2352,7 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 		return false
 	}
 
-	dfs(root)
+	dfs(root, 0)
 	return cycle
 }
 
@@ -2665,6 +2675,16 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		depWarn = fmt.Sprintf("Skill is superseded by %q; pinned version preserved without silent upgrade", skill.SupersededBy)
 	}
 
+	aiRequired := skill.Constraints.IsAIPowered && !skill.Constraints.HasNonAIFallback
+	if !aiRequired && val != nil {
+		for _, iss := range val.Issues {
+			if iss.Code == "missing-non-ai-fallback" && strings.HasPrefix(iss.Message, "referenced AI-powered skill ") {
+				aiRequired = true
+				break
+			}
+		}
+	}
+
 	ref := &SkillConsumerReference{
 		SkillID:                        skill.ID,
 		TenantID:                       skill.TenantID,
@@ -2679,8 +2699,8 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		InheritedToolInvokePermissions: []string{},
 		IsExecutable:                   false,
 		DeploymentDeferredSTD4:         true,
-		AIRequired:                     skill.Constraints.IsAIPowered && !skill.Constraints.HasNonAIFallback,
-		NonAIFallbackAvailable:         !skill.Constraints.IsAIPowered || skill.Constraints.HasNonAIFallback,
+		AIRequired:                     aiRequired,
+		NonAIFallbackAvailable:         !aiRequired,
 		ConsumerProduct:                consumerProd,
 		ConsumerObjectRef:              strings.TrimSpace(req.ConsumerObjectRef),
 		ReturnOrigin:                   ctxProj.ReturnOrigin,
