@@ -241,9 +241,17 @@ func TestF04_CommandHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T)
 		t.Fatalf("bad _ui_flow expected 400 HTML, got %d", rBad.Code)
 	}
 	if rCSRF := postForm("/command/incidents/create", "tok-alice", "text/html", url.Values{
-		"_csrf": {"bad"}, "_ui_flow": {"prg"}, "title": {"Bad"},
-	}); rCSRF.Code != http.StatusForbidden || !strings.Contains(rCSRF.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("bad CSRF expected 403 HTML, got %d", rCSRF.Code)
+		"_csrf": {"bad"}, "_ui_flow": {"prg"}, "incident_id": {"inc-csrf-hidden-77"}, "title": {"Bad"},
+	}); rCSRF.Code != http.StatusForbidden || !strings.Contains(rCSRF.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rCSRF.Body.String(), "inc-csrf-hidden-77") {
+		t.Fatalf("bad CSRF expected 403 HTML without leaking object ID, got %d body=%s", rCSRF.Code, rCSRF.Body.String())
+	}
+	if rNotFound := postForm("/command/incidents/transition", "tok-alice", "text/html", url.Values{
+		"_csrf": {csrfAlice}, "_ui_flow": {"prg"}, "incident_id": {"inc-denied-99"}, "expected_rev": {"1"},
+		"target_state": {"triaged"}, "rationale": {"probe"},
+	}); rNotFound.Code != http.StatusNotFound || !strings.Contains(rNotFound.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rNotFound.Body.String(), "inc-denied-99") {
+		t.Fatalf("404 HTML error must scrub object ID from back-to-surface link: %d body=%s", rNotFound.Code, rNotFound.Body.String())
 	}
 	if rBadN := getPage("/command/incidents?notice=evil", "tok-alice"); rBadN.Code != http.StatusBadRequest {
 		t.Fatalf("invalid notice expected 400, got %d", rBadN.Code)

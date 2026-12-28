@@ -238,9 +238,18 @@ func TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testin
 		t.Fatalf("bad _ui_flow expected 400 HTML, got %d", rBad.Code)
 	}
 	if rCSRF := postForm("/investigate/cases/create", "tok-alice-prg", "text/html", url.Values{
-		"_csrf": {"wrong"}, "_ui_flow": {"prg"}, "title": {"x"},
-	}); rCSRF.Code != http.StatusForbidden || !strings.Contains(rCSRF.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("bad CSRF expected 403 HTML, got %d", rCSRF.Code)
+		"_csrf": {"wrong"}, "_ui_flow": {"prg"}, "_case_id": {"case-csrf-hidden-77"}, "title": {"x"},
+	}); rCSRF.Code != http.StatusForbidden || !strings.Contains(rCSRF.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rCSRF.Body.String(), "case-csrf-hidden-77") {
+		t.Fatalf("bad CSRF expected 403 HTML without leaking case_id, got %d body=%s", rCSRF.Code, rCSRF.Body.String())
+	}
+	if rNotFound := postForm("/investigate/cases/transition", "tok-alice-prg", "text/html", url.Values{
+		"_csrf": {csrfAlice}, "_ui_flow": {"prg"}, "_case_id": {"case-denied-99"},
+		"case_id": {"case-denied-99"}, "expected_rev": {"1"}, "target_state": {"active"}, "rationale": {"probe"},
+	}); (rNotFound.Code != http.StatusNotFound && rNotFound.Code != http.StatusForbidden) ||
+		!strings.Contains(rNotFound.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rNotFound.Body.String(), "case-denied-99") {
+		t.Fatalf("denied/missing case HTML error must scrub case_id: %d body=%s", rNotFound.Code, rNotFound.Body.String())
 	}
 	if rBadN := getPage("/investigate/cases?notice=evil", "tok-alice-prg"); rBadN.Code != http.StatusBadRequest {
 		t.Fatalf("invalid notice expected 400, got %d", rBadN.Code)

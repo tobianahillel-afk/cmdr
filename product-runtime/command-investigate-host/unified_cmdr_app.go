@@ -293,25 +293,61 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 	if err != nil {
 		return nil, err
 	}
+	var initErr error
+	captureInit := func(err error) {
+		if initErr == nil && err != nil {
+			initErr = err
+		}
+	}
 	cmdWS.CommandOwner = liveCmdOwner
-	cmdWS.QueueSvc, _ = queue.NewCommandQueueService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy)
-	cmdWS.QueueSvc.WithAuthorizer(liveCmdOwner)
-	cmdWS.AssignmentSvc, _ = queue.NewAssignmentService(cmdWS.CommandStore, cmdWS.Policy)
-	cmdWS.AssignmentSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
-	cmdWS.OwnershipSvc, _ = queue.NewOwnershipService(cmdWS.CommandStore, cmdWS.Policy)
-	cmdWS.OwnershipSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
-	cmdWS.PrioritySvc, _ = queue.NewPriorityService(cmdWS.CommandStore, cmdWS.Policy)
-	cmdWS.PrioritySvc.WithAuthorizer(liveCmdOwner)
-	cmdWS.SLASvc, _ = queue.NewSLAService(cmdWS.CommandStore, cmdWS.Policy)
-	cmdWS.SLASvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
-	cmdWS.IncidentSvc, _ = queue.NewIncidentService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
-	cmdWS.IncidentSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithGovernResultOwner(cmdWS.Govern)
-	cmdWS.TaskSvc, _ = queue.NewTaskService(cmdWS.CommandStore, cmdWS.Policy)
-	cmdWS.TaskSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir).WithGovernResultOwner(cmdWS.Govern)
-	cmdWS.BulkSvc, _ = queue.NewBulkService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy, cmdWS.Export)
-	cmdWS.BulkSvc.WithIdentityResolver(cmdWS.IdentityDir)
-	cmdWS.EscalationSvc, _ = queue.NewEscalationService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
-	cmdWS.EscalationSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
+	cmdWS.QueueSvc, err = queue.NewCommandQueueService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy)
+	captureInit(err)
+	if cmdWS.QueueSvc != nil {
+		cmdWS.QueueSvc.WithAuthorizer(liveCmdOwner)
+	}
+	cmdWS.AssignmentSvc, err = queue.NewAssignmentService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	if cmdWS.AssignmentSvc != nil {
+		cmdWS.AssignmentSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
+	}
+	cmdWS.OwnershipSvc, err = queue.NewOwnershipService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	if cmdWS.OwnershipSvc != nil {
+		cmdWS.OwnershipSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
+	}
+	cmdWS.PrioritySvc, err = queue.NewPriorityService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	if cmdWS.PrioritySvc != nil {
+		cmdWS.PrioritySvc.WithAuthorizer(liveCmdOwner)
+	}
+	cmdWS.SLASvc, err = queue.NewSLAService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	if cmdWS.SLASvc != nil {
+		cmdWS.SLASvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
+	}
+	cmdWS.IncidentSvc, err = queue.NewIncidentService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
+	captureInit(err)
+	if cmdWS.IncidentSvc != nil {
+		cmdWS.IncidentSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithGovernResultOwner(cmdWS.Govern)
+	}
+	cmdWS.TaskSvc, err = queue.NewTaskService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	if cmdWS.TaskSvc != nil {
+		cmdWS.TaskSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir).WithGovernResultOwner(cmdWS.Govern)
+	}
+	cmdWS.BulkSvc, err = queue.NewBulkService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy, cmdWS.Export)
+	captureInit(err)
+	if cmdWS.BulkSvc != nil {
+		cmdWS.BulkSvc.WithIdentityResolver(cmdWS.IdentityDir)
+	}
+	cmdWS.EscalationSvc, err = queue.NewEscalationService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
+	captureInit(err)
+	if cmdWS.EscalationSvc != nil {
+		cmdWS.EscalationSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
+	}
+	if initErr != nil {
+		return nil, initErr
+	}
 
 	incPort, err := workbench.NewCommandStoreIncidentReadAdapter(cmdWS.CommandStore, liveCmdOwner)
 	if err != nil {
@@ -451,9 +487,30 @@ func (u *UnifiedCMDRWorkspace) RegisterUnifiedSession(reg UnifiedSessionRegistra
 	if len(authTenants) == 0 {
 		authTenants = []string{reg.TenantID}
 	}
+	for _, t := range authTenants {
+		if !validScopeRef(t) {
+			return errors.New("invalid authorized tenant ref")
+		}
+	}
 	authEnvs := reg.AuthorizedEnvs
 	if len(authEnvs) == 0 {
 		authEnvs = []string{reg.EnvironmentID}
+	}
+	for _, e := range authEnvs {
+		if !validScopeRef(e) {
+			return errors.New("invalid authorized environment ref")
+		}
+	}
+
+	// Build product auth contexts & register all three durable session stores BEFORE mutating
+	// in-memory permission registries; on any partial failure, atomically roll back (revoke)
+	// every already-committed session store so half-registered live tokens never survive (L2 P1-2).
+	stdAuth := studiocatalog.NewAuthContext(reg.PrincipalID, reg.TenantID, authTenants, reg.StudioPermissions...).
+		WithEnvironment(reg.EnvironmentID, authEnvs...)
+	setAuth := platformsettings.NewAuthContext(reg.PrincipalID, reg.TenantID, reg.SettingsPermissions...).
+		WithEnvironment(reg.EnvironmentID, authEnvs...)
+	if reg.SettingsStepUpAt != nil && reg.SettingsStepUpProofID != "" {
+		setAuth = setAuth.WithStepUp(*reg.SettingsStepUpAt, reg.SettingsStepUpProofID)
 	}
 
 	if err := u.Sessions.RegisterSession(reg.Token, queue.SessionScope{
@@ -463,8 +520,17 @@ func (u *UnifiedCMDRWorkspace) RegisterUnifiedSession(reg UnifiedSessionRegistra
 	}, reg.ExpiresAt); err != nil {
 		return err
 	}
+	if err := u.StudioSessions.RegisterSession(reg.Token, stdAuth, reg.ExpiresAt); err != nil {
+		_ = u.Sessions.RevokeSessionErr(reg.Token)
+		return err
+	}
+	if err := u.SettingsSessions.RegisterSession(reg.Token, setAuth, reg.ExpiresAt); err != nil {
+		_ = u.StudioSessions.RevokeSession(reg.Token)
+		_ = u.Sessions.RevokeSessionErr(reg.Token)
+		return err
+	}
 
-	// Command permissions & owner-service grants (strictly isolated to Command.Auth).
+	// All 3 durable session stores committed cleanly — now bind isolated per-product permissions.
 	if len(reg.CommandPermissions) > 0 {
 		u.Command.Auth.Grant(reg.PrincipalID, reg.TenantID, reg.EnvironmentID, reg.CommandPermissions...)
 	}
@@ -472,7 +538,6 @@ func (u *UnifiedCMDRWorkspace) RegisterUnifiedSession(reg UnifiedSessionRegistra
 		u.Command.Auth.GrantOwnerService(reg.PrincipalID, reg.TenantID, reg.EnvironmentID, reg.CommandOwnerDomains...)
 	}
 
-	// Investigate permissions, sources, and search ops (strictly isolated to InvestigatePerms/OpAuth/Access).
 	k := wsPrincipalScopeKey{principal: reg.PrincipalID, tenant: reg.TenantID, env: reg.EnvironmentID}
 	u.invMetaMu.Lock()
 	u.invTeams[k] = append([]string(nil), reg.InvestigateTeams...)
@@ -504,29 +569,14 @@ func (u *UnifiedCMDRWorkspace) RegisterUnifiedSession(reg UnifiedSessionRegistra
 		u.InvestigateReadPolicy.GrantSource(reg.PrincipalID, reg.TenantID, reg.EnvironmentID, src)
 	}
 
-	// CMDR Studio session (strictly isolated to StudioPermissions).
-	stdAuth := studiocatalog.NewAuthContext(reg.PrincipalID, reg.TenantID, authTenants, reg.StudioPermissions...).
-		WithEnvironment(reg.EnvironmentID, authEnvs...)
-	if err := u.StudioSessions.RegisterSession(reg.Token, stdAuth, reg.ExpiresAt); err != nil {
-		return err
-	}
-
-	// Platform Settings session (strictly isolated to SettingsPermissions).
-	setAuth := platformsettings.NewAuthContext(reg.PrincipalID, reg.TenantID, reg.SettingsPermissions...).
-		WithEnvironment(reg.EnvironmentID, authEnvs...)
-	if reg.SettingsStepUpAt != nil && reg.SettingsStepUpProofID != "" {
-		setAuth = setAuth.WithStepUp(*reg.SettingsStepUpAt, reg.SettingsStepUpProofID)
-	}
-	if err := u.SettingsSessions.RegisterSession(reg.Token, setAuth, reg.ExpiresAt); err != nil {
-		return err
-	}
 	if reg.SettingsStepUpAt != nil && reg.SettingsStepUpProofID != "" {
 		u.SettingsSessions.SetStepUp(reg.PrincipalID, reg.TenantID, true, *reg.SettingsStepUpAt, reg.SettingsStepUpProofID)
 	}
 	return nil
 }
 
-// RevokeUnifiedSession permanently revokes a session token across ALL product session stores.
+// RevokeUnifiedSession permanently revokes a session token across ALL product session stores
+// and propagates any persistence failure from the core, Studio, or Settings session stores (L2 P1-2).
 func (u *UnifiedCMDRWorkspace) RevokeUnifiedSession(token string) error {
 	if u == nil {
 		return errors.New("workspace unavailable")
@@ -537,7 +587,7 @@ func (u *UnifiedCMDRWorkspace) RevokeUnifiedSession(token string) error {
 			firstErr = err
 		}
 	}
-	u.Sessions.RevokeSession(token)
+	capture(u.Sessions.RevokeSessionErr(token))
 	capture(u.StudioSessions.RevokeSession(token))
 	capture(u.SettingsSessions.RevokeSession(token))
 	return firstErr
@@ -668,7 +718,7 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRReturnAuthorizer(
 		env:       env,
 		cmdAuth:   NewCommandInvestigateReturnAuthorizer(principal, tenant, env, u.Command.Auth, u.Command.CommandStore, u.Command.CommandOwner, u.Command.CaseBridge),
 		invAuth:   workbench.NewInvestigateReturnRouteAuthorizer(invCaller, u.Investigate),
-		stdAuth:   studiocatalog.NewStudioReturnRouteAuthorizer(studioAuth, u.StudioStore.CatalogStore(), u.StudioStore.ToolStore(), u.StudioToolCallStore),
+		stdAuth:   studiocatalog.NewStudioReturnRouteAuthorizer(studioAuth, u.StudioStore.CatalogStore(), u.StudioStore.ToolStore(), u.StudioToolCallStore).WithSkillStore(u.StudioSkillStore),
 		setAuth:   platformsettings.NewSettingsReturnRouteAuthorizer(settingsAuth, u.SettingsSecretStore, u.SettingsDepStore),
 	}
 }
@@ -698,35 +748,60 @@ func (a *UnifiedCMDRReturnAuthorizer) AuthorizeDestinationContext(ctx context.Co
 	}
 }
 
+func unifiedRouteAllowsGET(entry contextenvelope.RouteEntry) bool {
+	for _, m := range entry.Methods {
+		if strings.EqualFold(m, http.MethodGet) {
+			return true
+		}
+	}
+	return false
+}
+
 // AuthorizeReturnRoute delegates return-route authorization strictly to the product
-// owning the registered destination path (fail-closed on unregistered or denied routes).
+// owning the registered GET-navigable destination path, enforcing canonical parsing of
+// ProductRoot, Collection, and EmbeddedObjectRefs without accepting caller contradictions (L2 P1-1).
 func (a *UnifiedCMDRReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
 	if a == nil || ctx == nil || ctx.Err() != nil {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	entry, rest, ok := unifiedCMDRRegistry.Lookup(req.ReturnOrigin)
-	if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP {
+	entry, _, ok := unifiedCMDRRegistry.Lookup(req.ReturnOrigin)
+	if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || !unifiedRouteAllowsGET(entry) {
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	segs := strings.Split(strings.TrimPrefix(req.ReturnOrigin, "/"), "/")
-	if req.ProductRoot == "" && len(segs) >= 1 {
-		req.ProductRoot = segs[0]
+	root, collection, refs, parsedOK := contextenvelope.ExtractReturnRouteRefs(req.ReturnOrigin)
+	if !parsedOK {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	if req.Collection == "" && len(segs) >= 2 {
-		req.Collection = segs[1]
+	if req.ProductRoot != "" && req.ProductRoot != root {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	if len(req.EmbeddedObjectRefs) == 0 && len(rest) > 0 {
-		req.EmbeddedObjectRefs = append([]string(nil), rest...)
+	if req.Collection != "" && req.Collection != collection {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
+	if len(req.EmbeddedObjectRefs) > 0 {
+		if len(req.EmbeddedObjectRefs) != len(refs) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+		}
+		for i := range refs {
+			if req.EmbeddedObjectRefs[i] != refs[i] {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+			}
+		}
+	}
+	canonicalReq := req
+	canonicalReq.ProductRoot = root
+	canonicalReq.Collection = collection
+	canonicalReq.EmbeddedObjectRefs = append([]string(nil), refs...)
+
 	switch entry.Product {
 	case "command":
-		return a.cmdAuth.AuthorizeReturnRoute(ctx, req)
+		return a.cmdAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "investigate":
-		return a.invAuth.AuthorizeReturnRoute(ctx, req)
+		return a.invAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "studio":
-		return a.stdAuth.AuthorizeReturnRoute(ctx, req)
+		return a.stdAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "settings":
-		return a.setAuth.AuthorizeReturnRoute(ctx, req)
+		return a.setAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	default:
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
@@ -896,10 +971,19 @@ func (u *UnifiedCMDRWorkspace) serveUnifiedHome(w http.ResponseWriter, r *http.R
 		stdLinks := []string{"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room"}
 		products = append(products, unifiedHomeProductSummary{Product: "CMDR Studio", Links: stdLinks})
 	}
-	// Platform Settings navigation links (strictly gated on SettingsSessions).
-	if _, setAuth, sErr := u.SettingsSessions.ResolveSettingsSession(r); sErr == nil && len(setAuth.Permissions) > 0 {
-		setLinks := []string{"/settings/context", "/settings/secrets", "/settings/dependencies"}
-		products = append(products, unifiedHomeProductSummary{Product: "Platform Settings", Links: setLinks})
+	// Platform Settings navigation links (strictly gated on SettingsSessions with >= 1 active true perm).
+	if _, setAuth, sErr := u.SettingsSessions.ResolveSettingsSession(r); sErr == nil {
+		hasSetPerm := false
+		for _, allowed := range setAuth.Permissions {
+			if allowed {
+				hasSetPerm = true
+				break
+			}
+		}
+		if hasSetPerm {
+			setLinks := []string{"/settings/context", "/settings/secrets", "/settings/dependencies"}
+			products = append(products, unifiedHomeProductSummary{Product: "Platform Settings", Links: setLinks})
+		}
 	}
 
 	sort.Slice(products, func(i, j int) bool { return products[i].Product < products[j].Product })
@@ -941,6 +1025,7 @@ func (u *UnifiedCMDRWorkspace) serveUnifiedHome(w http.ResponseWriter, r *http.R
 		sb.WriteString(`</nav>`)
 	}
 	sb.WriteString(`</main></body></html>`)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(sb.String()))

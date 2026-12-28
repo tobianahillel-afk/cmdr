@@ -206,8 +206,9 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 		!strings.Contains(rHomeHTML.Body.String(), "/investigate/cases") ||
 		!strings.Contains(rHomeHTML.Body.String(), "/studio/skills") ||
 		!strings.Contains(rHomeHTML.Body.String(), "/settings/secrets") ||
-		rHomeHTML.Header().Get("X-Frame-Options") != "DENY" {
-		t.Fatalf("unified HTML home missing products/headers: %d %s", rHomeHTML.Code, rHomeHTML.Body.String())
+		rHomeHTML.Header().Get("X-Frame-Options") != "DENY" ||
+		rHomeHTML.Header().Get("Content-Security-Policy") != "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" {
+		t.Fatalf("unified HTML home missing products/headers/CSP: %d csp=%q %s", rHomeHTML.Code, rHomeHTML.Header().Get("Content-Security-Policy"), rHomeHTML.Body.String())
 	}
 	rHomeJSON := doGET("/", tokAlice, "application/json")
 	if rHomeJSON.Code != http.StatusOK || !strings.Contains(rHomeJSON.Body.String(), `"application":"CMDR"`) {
@@ -422,7 +423,7 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 	}); dec.Allowed {
 		t.Fatal("unknown destination product must be denied")
 	}
-	for _, validRet := range []string{"/command/work-queue", "/investigate/cases", "/studio/library", "/settings/context"} {
+	for _, validRet := range []string{"/command/work-queue", "/investigate/cases", "/studio/library", "/studio/skills/skl-u1", "/settings/context"} {
 		dec, err := retAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
 			ReturnOrigin: validRet, TenantRef: "tenant-a", EnvironmentRef: "prod",
 		})
@@ -430,10 +431,72 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 			t.Fatalf("expected allowed return route %s, got %+v err=%v", validRet, dec, err)
 		}
 	}
+	// L2 P2-5: missing/denied Studio Skill object return route must be denied.
+	if dec, _ := retAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin: "/studio/skills/skl-nonexistent", TenantRef: "tenant-a", EnvironmentRef: "prod",
+	}); dec.Allowed {
+		t.Fatal("nonexistent studio skill return route must be denied")
+	}
+	// L2 P1-1: POST-only mutation routes across all 4 products MUST be denied as return routes.
+	for _, postOnly := range []string{
+		"/command/incidents/create", "/command/bulk/execute",
+		"/investigate/cases/create", "/studio/tools/create",
+		"/studio/skills/create", "/settings/secrets/register",
+	} {
+		if dec, _ := retAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+			ReturnOrigin: postOnly, TenantRef: "tenant-a", EnvironmentRef: "prod",
+		}); dec.Allowed {
+			t.Fatalf("POST-only mutation route %s must NEVER be authorized as a return route", postOnly)
+		}
+	}
+	// L2 P1-1: Contradictory ProductRoot / Collection / EmbeddedObjectRefs MUST fail closed.
+	for _, mismatch := range []contextenvelope.ReturnRouteAuthRequest{
+		{ReturnOrigin: "/command/incidents/inc-u1", TenantRef: "tenant-a", EnvironmentRef: "prod", ProductRoot: "investigate"},
+		{ReturnOrigin: "/command/incidents/inc-u1", TenantRef: "tenant-a", EnvironmentRef: "prod", Collection: "work-queue"},
+		{ReturnOrigin: "/command/incidents/inc-u1", TenantRef: "tenant-a", EnvironmentRef: "prod", EmbeddedObjectRefs: []string{"inc-other"}},
+		{ReturnOrigin: "/command/incidents/inc-u1", TenantRef: "tenant-a", EnvironmentRef: "prod", EmbeddedObjectRefs: []string{"inc-u1", "extra"}},
+	} {
+		if dec, _ := retAuth.AuthorizeReturnRoute(ctx, mismatch); dec.Allowed {
+			t.Fatalf("mismatched ReturnRouteAuthRequest must fail closed: %+v", mismatch)
+		}
+	}
 	if dec, _ := retAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
 		ReturnOrigin: "/unregistered/evil", TenantRef: "tenant-a", EnvironmentRef: "prod",
 	}); dec.Allowed {
 		t.Fatal("unregistered return route must be denied")
+	}
+
+	// L2 P1-2: Partial session registration failure MUST roll back core session (zero half-registered live tokens).
+	const tokPartialFail = "tok-unified-partial-fail-01"
+	// Pre-register tokPartialFail in SettingsSessions under a DIFFERENT principal so Settings registration rejects rebind!
+	conflictSettings := platformsettings.NewAuthContext("other-user", "tenant-a", setPerms...).WithEnvironment("prod", "prod")
+	if err := u.SettingsSessions.RegisterSession(tokPartialFail, conflictSettings, now.Add(time.Hour)); err != nil {
+		t.Fatalf("seed conflicting settings session: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokPartialFail, PrincipalID: "alice", TenantID: "tenant-a", EnvironmentID: "prod",
+		CommandPermissions: cmdPerms, StudioPermissions: stdPerms, SettingsPermissions: setPerms,
+	}); err == nil {
+		t.Fatal("expected partial registration failure when SettingsSessions rejects identity rebind")
+	}
+	// Core & Studio sessions MUST have been rolled back (revoked), never left live!
+	if r := doGET("/command/incidents", tokPartialFail, "text/html"); r.Code != http.StatusUnauthorized {
+		t.Fatalf("rolled-back core session must return 401 on /command/incidents, got %d", r.Code)
+	}
+	if r := doGET("/studio/library", tokPartialFail, "text/html"); r.Code != http.StatusUnauthorized {
+		t.Fatalf("rolled-back studio session must return 401 on /studio/library, got %d", r.Code)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: "tok-bad-scope-00000001", PrincipalID: "alice", TenantID: "tenant-a", EnvironmentID: "prod",
+		AuthorizedTenants: []string{"bad/tenant"},
+	}); err == nil {
+		t.Fatal("invalid authorized tenant ref must fail")
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: "tok-bad-env-0000000001", PrincipalID: "alice", TenantID: "tenant-a", EnvironmentID: "prod",
+		AuthorizedEnvs: []string{"bad/env"},
+	}); err == nil {
+		t.Fatal("invalid authorized environment ref must fail")
 	}
 
 	// 7. Revocation across ALL 4 products + Restart Persistence!

@@ -185,9 +185,19 @@ func TestF04_TimelineHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	if rForb := postForm(timelineCreateEntryRoute, "tok-viewer", "text/html", viewerVals); rForb.Code != http.StatusForbidden || !strings.Contains(rForb.Header().Get("Content-Type"), "text/html") || !strings.Contains(rForb.Body.String(), `data-ui-state="error"`) {
 		t.Fatalf("HTML permission denied expected 403 HTML, got %d %s", rForb.Code, rForb.Body.String())
 	}
-	badCSRFVals := url.Values{"_csrf": {"wrong"}, "_ui_flow": {"prg"}, "case_id": {"case-1"}}
-	if rCSRF := postForm(timelineCreateEntryRoute, "tok-alice", "text/html", badCSRFVals); rCSRF.Code != http.StatusForbidden || !strings.Contains(rCSRF.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("HTML CSRF failure expected 403 HTML, got %d", rCSRF.Code)
+	badCSRFVals := url.Values{"_csrf": {"wrong"}, "_ui_flow": {"prg"}, "_case_id": {"case-csrf-hidden-77"}, "case_id": {"case-csrf-hidden-77"}}
+	if rCSRF := postForm(timelineCreateEntryRoute, "tok-alice", "text/html", badCSRFVals); rCSRF.Code != http.StatusForbidden ||
+		!strings.Contains(rCSRF.Header().Get("Content-Type"), "text/html") || strings.Contains(rCSRF.Body.String(), "case-csrf-hidden-77") {
+		t.Fatalf("HTML CSRF failure expected 403 HTML without leaking case_id, got %d body=%s", rCSRF.Code, rCSRF.Body.String())
+	}
+	deniedCaseVals := url.Values{
+		"_csrf": {csrfAlice}, "_ui_flow": {"prg"}, "_case_id": {"case-denied-99"}, "case_id": {"case-denied-99"},
+		"kind": {"observed"}, "source_time": {"2026-12-28T12:00:00Z"}, "timezone": {"UTC"},
+		"source_ref": {"ev-src-1"}, "provenance": {"p"}, "rationale": {"r"},
+	}
+	if rDen := postForm(timelineCreateEntryRoute, "tok-alice", "text/html", deniedCaseVals); (rDen.Code != http.StatusForbidden && rDen.Code != http.StatusNotFound) ||
+		!strings.Contains(rDen.Header().Get("Content-Type"), "text/html") || strings.Contains(rDen.Body.String(), "case-denied-99") {
+		t.Fatalf("denied/missing timeline case HTML error leaked case_id: %d body=%s", rDen.Code, rDen.Body.String())
 	}
 	xOrigReq := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+timelineCreateEntryRoute, strings.NewReader("case_id=case-1"))
 	xOrigReq.Header.Set("Authorization", "Bearer tok-alice")

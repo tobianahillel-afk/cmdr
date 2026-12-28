@@ -89,10 +89,10 @@ func safeSettingsReturnPath(raw string) string {
 		return raw
 	}
 	for _, mounted := range []string{
-		"/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
+		"/cmdr", "/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
 		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
 		"/investigate/event-search", "/investigate/jobs", "/investigate/hunts", "/investigate/saved-queries",
-		"/investigate/cases", "/studio/library", "/studio/tools", "/studio/tool-calls", "/studio/control-room",
+		"/investigate/cases", "/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
 	} {
 		if raw == mounted {
 			return raw
@@ -149,7 +149,11 @@ func writeSettingsPostSuccess(w http.ResponseWriter, r *http.Request, meta setti
 
 func writeSettingsPostError(w http.ResponseWriter, r *http.Request, auth AuthContext, meta settingsFormMeta, status int, code, fallbackPath string) {
 	if settingsWantsHTMLPost(r, meta.uiFlow) {
-		backURL := buildSettingsRedirectURL(fallbackPath, meta, "")
+		safeFallback := fallbackPath
+		if status == http.StatusForbidden || status == http.StatusNotFound {
+			safeFallback = settingsFallbackPathForRoute(fallbackPath)
+		}
+		backURL := buildSettingsRedirectURL(safeFallback, meta, "")
 		writeSettingsHTML(w, status, renderSettingsPostErrorHTML(auth, status, code, backURL, meta.retPath))
 		return
 	}

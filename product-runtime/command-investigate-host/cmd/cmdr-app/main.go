@@ -107,7 +107,7 @@ func validateLoopbackAddr(addr string) error {
 	if err != nil {
 		return fmt.Errorf("invalid listen address %q: %w", addr, err)
 	}
-	if h == "localhost" {
+	if strings.EqualFold(h, "localhost") {
 		return nil
 	}
 	ip := net.ParseIP(h)
@@ -115,6 +115,24 @@ func validateLoopbackAddr(addr string) error {
 		return fmt.Errorf("refusing non-loopback listen host %q (loopback only)", h)
 	}
 	return nil
+}
+
+func isLoopbackHostHeader(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	if strings.Contains(h, ":") {
+		if splitH, _, err := net.SplitHostPort(h); err == nil {
+			h = splitH
+		}
+	}
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 func fullCommandPermissions() []string {
@@ -385,7 +403,34 @@ func newUnifiedCMDRFrontDoor(ws *host.UnifiedCMDRWorkspace, creds appCredentials
 		return nil, err
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if r == nil || r.URL == nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if !isLoopbackHostHeader(r.Host) {
+			http.Error(w, "loopback host required", http.StatusForbidden)
+			return
+		}
+		authVals := r.Header.Values("Authorization")
+		if len(authVals) > 1 {
+			http.Error(w, "duplicate authorization headers rejected", http.StatusUnauthorized)
+			return
+		}
+		var hasSessionCookie bool
+		for _, c := range r.Cookies() {
+			if c != nil && c.Name == "cmdr_session" {
+				hasSessionCookie = true
+				break
+			}
+		}
+		authHdr := ""
+		if len(authVals) == 1 {
+			authHdr = strings.TrimSpace(authVals[0])
+		}
+		if authHdr != "" && hasSessionCookie {
+			http.Error(w, "simultaneous authorization header and session cookie rejected", http.StatusUnauthorized)
+			return
+		}
 		if strings.HasPrefix(strings.ToLower(authHdr), "basic ") {
 			tok, ok := creds.tokenForBasicAuth(r)
 			if !ok {
@@ -400,8 +445,7 @@ func newUnifiedCMDRFrontDoor(ws *host.UnifiedCMDRWorkspace, creds appCredentials
 			return
 		}
 		// Prompt interactive browsers with Basic Auth when neither Bearer nor cookie is sent.
-		_, cookieErr := r.Cookie("cmdr_session")
-		if authHdr == "" && cookieErr != nil && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		if authHdr == "" && !hasSessionCookie && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
 			w.Header().Set("WWW-Authenticate", `Basic realm="CMDR Local Application"`)
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
@@ -458,13 +502,13 @@ func runWithContext(ctx context.Context, args []string, stdout io.Writer) error 
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
-	fmt.Fprintf(stdout, "CMDR Unified Local Application listening on http://%s/\n", ln.Addr().String())
-	fmt.Fprintf(stdout, "Workspace directory: %s\n", ws.Dir)
-	fmt.Fprintf(stdout, "Personas (ephemeral per-run credentials):\n")
-	fmt.Fprintf(stdout, "  operator     password=%s\n", creds.operatorPassword)
-	fmt.Fprintf(stdout, "  command-only password=%s\n", creds.commandOnlyPassword)
-	fmt.Fprintf(stdout, "Surfaces: /  /command/incidents  /investigate/cases  /studio/library  /settings/context\n")
+	if _, err := fmt.Fprintf(stdout, "CMDR Unified Local Application listening on http://%s/\nWorkspace directory: %s\nPersonas (ephemeral per-run credentials):\n  operator     password=%s\n  command-only password=%s\nSurfaces: /  /command/incidents  /investigate/cases  /studio/library  /settings/context\n",
+		ln.Addr().String(), ws.Dir, creds.operatorPassword, creds.commandOnlyPassword); err != nil {
+		_ = ln.Close()
+		return err
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

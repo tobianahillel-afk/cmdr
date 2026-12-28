@@ -213,10 +213,36 @@ func TestF04_StudioHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T) 
 	}); c != http.StatusBadRequest || !strings.Contains(ctype, "text/html") {
 		t.Fatalf("bad _ui_flow expected 400 HTML, got %d %s", c, ctype)
 	}
-	if c, ctype, _, _ := postFormRec("/studio/tools/create", tokOp, "text/html", url.Values{
-		"_csrf": {"wrong"}, "_ui_flow": {"prg"}, "id": {"tool-bad"},
-	}); c != http.StatusForbidden || !strings.Contains(ctype, "text/html") {
-		t.Fatalf("bad CSRF expected 403 HTML, got %d %s", c, ctype)
+	if c, ctype, _, bodyErr := postFormRec("/studio/tools/create", tokOp, "text/html", url.Values{
+		"_csrf": {"wrong"}, "_ui_flow": {"prg"}, "id": {"tool-csrf-hidden-77"},
+	}); c != http.StatusForbidden || !strings.Contains(ctype, "text/html") || strings.Contains(bodyErr, "tool-csrf-hidden-77") {
+		t.Fatalf("bad CSRF expected 403 HTML without leaking tool ID, got %d %s body=%s", c, ctype, bodyErr)
+	}
+	// L2 P2-4: 404/403 HTML error must scrub denied object ID from back-to-surface link.
+	if c, ctype, _, bodyErr := postFormRec("/studio/skills/validate", tokOp, "text/html", url.Values{
+		"_csrf": {csrfOp}, "_ui_flow": {"prg"}, "skill_id": {"skl-denied-99"},
+	}); (c != http.StatusNotFound && c != http.StatusForbidden) || !strings.Contains(ctype, "text/html") || strings.Contains(bodyErr, "skl-denied-99") {
+		t.Fatalf("404/403 studio HTML error leaked skill_id: %d %s body=%s", c, ctype, bodyErr)
+	}
+	// L2 P2-6: Deterministic pre-extraction of _ui_flow=prg & strict validation of _state/_version on malformed inputs.
+	for i := 0; i < 10; i++ {
+		c, ctype, _, _ := postFormRec("/studio/library/metadata", tokOp, "", url.Values{
+			"_csrf": {csrfOp}, "_ui_flow": {"prg"}, "_return": {"/studio/library"},
+			"asset_id": {"asset-lib-prg-1"}, "expected_revision": {"not-a-uint"},
+		})
+		if c != http.StatusBadRequest || !strings.Contains(ctype, "text/html") {
+			t.Fatalf("iter %d: deterministic Studio PRG parse error expected 400 HTML, got %d %s", i, c, ctype)
+		}
+	}
+	if c, ctype, _, _ := postFormRec("/studio/skills/validate", tokOp, "text/html", url.Values{
+		"_csrf": {csrfOp}, "_ui_flow": {"prg"}, "_state": {"bogus-state"}, "skill_id": {"skl-prg-1"},
+	}); c != http.StatusBadRequest || !strings.Contains(ctype, "text/html") {
+		t.Fatalf("invalid _state expected 400 HTML, got %d %s", c, ctype)
+	}
+	if c, ctype, _, _ := postFormRec("/studio/skills/validate", tokOp, "text/html", url.Values{
+		"_csrf": {csrfOp}, "_ui_flow": {"prg"}, "_version": {"not-semver"}, "skill_id": {"skl-prg-1"},
+	}); c != http.StatusBadRequest || !strings.Contains(ctype, "text/html") {
+		t.Fatalf("invalid _version expected 400 HTML, got %d %s", c, ctype)
 	}
 	if c, _ := getHTML("/studio/tools?notice=evil", tokOp); c != http.StatusBadRequest {
 		t.Fatalf("invalid notice expected 400, got %d", c)

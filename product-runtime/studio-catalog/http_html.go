@@ -84,8 +84,15 @@ func renderStudioPostErrorHTML(auth AuthContext, env *ErrorEnvelope, backURL, re
 			status = env.HTTPStatus
 		}
 	}
-	if status == http.StatusConflict && !strings.Contains(strings.ToLower(msg), "reload") {
-		msg += " Reload the latest revision before retrying."
+	switch status {
+	case http.StatusForbidden:
+		msg = "Permission denied or request rejected by same-origin/CSRF protection."
+	case http.StatusNotFound:
+		msg = "Requested CMDR Studio resource is unavailable in your authorized scope."
+	case http.StatusConflict:
+		if !strings.Contains(strings.ToLower(msg), "reload") {
+			msg += " Reload the latest revision before retrying."
+		}
 	}
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Action Error", "", returnPath))

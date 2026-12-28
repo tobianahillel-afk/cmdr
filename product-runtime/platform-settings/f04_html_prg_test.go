@@ -174,6 +174,26 @@ func TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	if rBadNotice := getPage("/settings/secrets?notice=evil", "tok-admin-prg"); rBadNotice.Code != http.StatusBadRequest {
 		t.Fatalf("invalid notice expected 400, got %d", rBadNotice.Code)
 	}
+	// L2 P2-4: 404/403 HTML errors must scrub denied ref_id from back-to-surface href.
+	rMissingSec := postForm("/settings/secrets/transition", "tok-admin-prg", "text/html", url.Values{
+		"_csrf": {csrfAdmin}, "_ui_flow": {"prg"}, "ref_id": {"sec-denied-99"},
+		"expected_version": {"1"}, "target_state": {"revoked"}, "reason": {"probe"},
+	})
+	if (rMissingSec.Code != http.StatusNotFound && rMissingSec.Code != http.StatusForbidden) ||
+		strings.Contains(rMissingSec.Body.String(), "sec-denied-99") {
+		t.Fatalf("404/403 settings HTML error leaked ref_id: %d body=%s", rMissingSec.Code, rMissingSec.Body.String())
+	}
+	// L2 P2-6: Deterministic pre-extraction of _ui_flow=prg & _return on malformed parse errors (even without Accept: text/html).
+	for i := 0; i < 10; i++ {
+		rDet := postForm("/settings/secrets/transition", "tok-admin-prg", "", url.Values{
+			"_csrf": {csrfAdmin}, "_ui_flow": {"prg"}, "_return": {"/studio/skills"},
+			"ref_id": {"sec-prg-1"}, "expected_version": {"not-a-number"},
+		})
+		if rDet.Code != http.StatusBadRequest || !strings.Contains(rDet.Header().Get("Content-Type"), "text/html") ||
+			!strings.Contains(rDet.Body.String(), "/studio/skills") {
+			t.Fatalf("iter %d: deterministic PRG parse error failed: %d ct=%s", i, rDet.Code, rDet.Header().Get("Content-Type"))
+		}
+	}
 
 	// 6. Explicit Accept: application/json keeps 100% JSON API contract!
 	rJSON := postForm("/settings/dependencies/upsert", "tok-admin-prg", "application/json", url.Values{

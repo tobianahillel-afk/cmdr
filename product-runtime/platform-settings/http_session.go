@@ -931,6 +931,23 @@ func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (st
 	flat := make(map[string]any, len(vals))
 	var csrfField string
 	var meta settingsFormMeta
+	// Pre-extract HTML PRG metadata deterministically before parsing payload fields so
+	// Go map iteration order never alters HTML error negotiation or return context (L2 P2-6).
+	if vs := vals["_ui_flow"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v == "" || v == "prg" {
+			meta.uiFlow = v
+		}
+	}
+	if vs := vals["_return"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		meta.retPath = safeSettingsReturnPath(vs[0])
+	}
+	if vs := vals["_kind"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && DependencyKind(v).IsValid() {
+			meta.kind = v
+		}
+	}
 	for k, vs := range vals {
 		if len(vs) != 1 || len(vs[0]) > 2048 || strings.ContainsAny(vs[0], "\x00\r\n") {
 			return "", meta, http.StatusBadRequest
@@ -944,17 +961,14 @@ func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (st
 			if v != "" && v != "prg" {
 				return "", meta, http.StatusBadRequest
 			}
-			meta.uiFlow = v
 			continue
 		case "_return":
-			meta.retPath = safeSettingsReturnPath(vs[0])
 			continue
 		case "_kind":
 			v := strings.TrimSpace(vs[0])
 			if v != "" && !DependencyKind(v).IsValid() {
 				return "", meta, http.StatusBadRequest
 			}
-			meta.kind = v
 			continue
 		}
 		switch k {

@@ -208,9 +208,12 @@ func safeTimelineReturnPath(raw string) string {
 		return ""
 	}
 	for _, allowed := range []string{
-		"/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
+		"/cmdr", "/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
+		"/command/bulk", "/command/escalations",
 		"/investigate/event-search", "/investigate/cases", "/investigate/hunts", "/investigate/saved-queries",
 		"/case-timeline", "/investigate/timeline",
+		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
+		"/settings/context", "/settings/secrets", "/settings/dependencies",
 	} {
 		if raw == allowed {
 			return raw
@@ -333,7 +336,11 @@ func mapTimelineMutationErr(err error, callerHasManagePerm bool) (int, string) {
 
 func (h *timelineMutationsHTTPHandler) writePostErr(w http.ResponseWriter, r *http.Request, p PrincipalIdentity, meta timelineFormMeta, status int, code string) {
 	if wantsTimelineHTMLPost(r, meta.uiFlow) {
-		writeTimelineHTMLError(w, p, status, code, meta.caseID, meta.retPath)
+		safeCaseID := meta.caseID
+		if status == http.StatusForbidden || status == http.StatusNotFound {
+			safeCaseID = ""
+		}
+		writeTimelineHTMLError(w, p, status, code, safeCaseID, meta.retPath)
 		return
 	}
 	writeTimelineJSON(w, status, map[string]string{"error": code})

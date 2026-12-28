@@ -119,6 +119,40 @@ func TestCmdrAppSeededWorkspaceFrontDoorAndRestartPersistence(t *testing.T) {
 		t.Fatalf("bearer JSON home failed: %d %s", recB.Code, recB.Body.String())
 	}
 
+	// 4b. L2 P1-3 security regressions: duplicate Authorization headers, Basic+cookie dual-channel, non-loopback Host, nil URL!
+	rDup := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+	rDup.Header.Add("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("operator:"+creds.operatorPassword)))
+	rDup.Header.Add("Authorization", "Bearer "+creds.commandOnlyToken)
+	recDup := httptest.NewRecorder()
+	h.ServeHTTP(recDup, rDup)
+	if recDup.Code != http.StatusUnauthorized {
+		t.Fatalf("duplicate Authorization headers expected 401, got %d", recDup.Code)
+	}
+	rDual := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+	rDual.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("operator:"+creds.operatorPassword)))
+	rDual.AddCookie(&http.Cookie{Name: "cmdr_session", Value: creds.operatorToken})
+	recDual := httptest.NewRecorder()
+	h.ServeHTTP(recDual, rDual)
+	if recDual.Code != http.StatusUnauthorized {
+		t.Fatalf("simultaneous Basic + cmdr_session cookie expected 401, got %d", recDual.Code)
+	}
+	rBadHost := httptest.NewRequest(http.MethodGet, "http://evil.example:8080/", nil)
+	rBadHost.Host = "evil.example:8080"
+	rBadHost.Header.Set("Authorization", "Bearer "+creds.operatorToken)
+	recBadHost := httptest.NewRecorder()
+	h.ServeHTTP(recBadHost, rBadHost)
+	if recBadHost.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback Host expected 403, got %d", recBadHost.Code)
+	}
+	recNil := httptest.NewRecorder()
+	h.ServeHTTP(recNil, &http.Request{})
+	if recNil.Code != http.StatusBadRequest {
+		t.Fatalf("nil URL request expected 400, got %d", recNil.Code)
+	}
+	if !isLoopbackHostHeader("LOCALHOST:8080") || !isLoopbackHostHeader("[::1]:8080") || isLoopbackHostHeader("") {
+		t.Fatal("isLoopbackHostHeader edge check failed")
+	}
+
 	// 5. Idempotent reload on the SAME workspace dir preserves seeded data without duplicate errors.
 	creds2, _ := newAppCredentials()
 	ws2, err := buildSeededUnifiedCMDRWorkspace(dir, creds2)

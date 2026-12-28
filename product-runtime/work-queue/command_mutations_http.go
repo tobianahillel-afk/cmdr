@@ -397,9 +397,11 @@ func safeCmdReturnPath(raw string) string {
 		return ""
 	}
 	for _, allowed := range []string{
-		"/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
+		"/cmdr", "/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
 		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
-		"/investigate/cases", "/investigate/event-search",
+		"/investigate/cases", "/investigate/hunts", "/investigate/saved-queries", "/investigate/event-search",
+		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
+		"/settings/context", "/settings/secrets", "/settings/dependencies",
 	} {
 		if raw == allowed {
 			return raw
@@ -582,8 +584,9 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 	}
 	if !VerifyCommandCSRFTokenForRequest(h.csrfSecret, caller, r, csrfTok) {
 		if wantsCmdHTMLPost(r, meta.uiFlow) {
-			base, _ := resolveCmdPostRedirect(r.URL.Path, meta, nil)
-			writeCmdHTML(w, http.StatusForbidden, renderCommandPostErrorHTML(caller, http.StatusForbidden, "csrf-invalid", buildCmdRedirectURL(base, meta, ""), meta.retPath))
+			scrubbed := cmdFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			base, _ := resolveCmdPostRedirect(r.URL.Path, scrubbed, nil)
+			writeCmdHTML(w, http.StatusForbidden, renderCommandPostErrorHTML(caller, http.StatusForbidden, "csrf-invalid", buildCmdRedirectURL(base, scrubbed, ""), scrubbed.retPath))
 			return
 		}
 		writeCmdJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
@@ -593,8 +596,12 @@ func handleCmdPost[T any](h *commandMutationsHTTPHandler, w http.ResponseWriter,
 	if err != nil {
 		if wantsCmdHTMLPost(r, meta.uiFlow) {
 			st, code := mapCmdErrorStatus(err)
-			base, _ := resolveCmdPostRedirect(r.URL.Path, meta, nil)
-			writeCmdHTML(w, st, renderCommandPostErrorHTML(caller, st, code, buildCmdRedirectURL(base, meta, ""), meta.retPath))
+			errMeta := meta
+			if st == http.StatusForbidden || st == http.StatusNotFound {
+				errMeta = cmdFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			}
+			base, _ := resolveCmdPostRedirect(r.URL.Path, errMeta, nil)
+			writeCmdHTML(w, st, renderCommandPostErrorHTML(caller, st, code, buildCmdRedirectURL(base, errMeta, ""), errMeta.retPath))
 			return
 		}
 		writeCmdError(w, err)

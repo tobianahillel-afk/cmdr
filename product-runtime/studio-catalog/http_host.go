@@ -210,6 +210,13 @@ func studioWantsHTMLPost(r *http.Request, uiFlow string) bool {
 	return uiFlow == "prg"
 }
 
+func isValidStudioRedirectVersion(v string) bool {
+	if len(v) == 0 || len(v) > 256 || strings.ContainsAny(v, "\x00\r\n \t/?#\\") {
+		return false
+	}
+	return isStrictPinnedSkillSemVer(v)
+}
+
 func buildStudioRedirectURL(basePath string, meta studioFormMeta, notice string) string {
 	q := url.Values{}
 	if safeRet := safeStudioReturnPath(meta.retPath); safeRet != "" {
@@ -218,10 +225,10 @@ func buildStudioRedirectURL(basePath string, meta studioFormMeta, notice string)
 	if basePath == "/studio/library" && meta.kind != "" && IsValidAssetKind(AssetKind(meta.kind)) {
 		q.Set("kind", meta.kind)
 	}
-	if basePath == "/studio/skills" && meta.state != "" {
+	if basePath == "/studio/skills" && meta.state != "" && SkillFunctionalState(meta.state).IsValid() {
 		q.Set("state", meta.state)
 	}
-	if (strings.HasPrefix(basePath, "/studio/tools/") || strings.HasPrefix(basePath, "/studio/skills/")) && meta.version != "" {
+	if (strings.HasPrefix(basePath, "/studio/tools/") || strings.HasPrefix(basePath, "/studio/skills/")) && isValidStudioRedirectVersion(meta.version) {
 		q.Set("version", meta.version)
 	}
 	if _, ok := studioNoticeMessages[notice]; ok {
@@ -231,6 +238,21 @@ func buildStudioRedirectURL(basePath string, meta studioFormMeta, notice string)
 		return basePath + "?" + enc
 	}
 	return basePath
+}
+
+func studioCollectionRootForPath(p string) string {
+	switch {
+	case strings.HasPrefix(p, "/studio/tools"):
+		return "/studio/tools"
+	case strings.HasPrefix(p, "/studio/tool-calls"):
+		return "/studio/tool-calls"
+	case strings.HasPrefix(p, "/studio/skills"):
+		return "/studio/skills"
+	case strings.HasPrefix(p, "/studio/control-room"):
+		return "/studio/control-room"
+	default:
+		return "/studio/library"
+	}
 }
 
 func studioFallbackPathForRoute(p string, meta studioFormMeta) string {
@@ -281,7 +303,11 @@ func writeStudioPostError(w http.ResponseWriter, r *http.Request, auth AuthConte
 		if env != nil && env.HTTPStatus != 0 {
 			st = env.HTTPStatus
 		}
-		backURL := buildStudioRedirectURL(fallbackPath, meta, "")
+		safeFallback := fallbackPath
+		if st == http.StatusForbidden || st == http.StatusNotFound {
+			safeFallback = studioCollectionRootForPath(fallbackPath)
+		}
+		backURL := buildStudioRedirectURL(safeFallback, meta, "")
 		writeStudioHTML(w, st, renderStudioPostErrorHTML(auth, env, backURL, meta.retPath))
 		return
 	}

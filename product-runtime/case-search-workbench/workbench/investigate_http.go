@@ -630,9 +630,11 @@ func safeInvReturnPath(raw string) string {
 		return ""
 	}
 	for _, allowed := range []string{
-		"/investigate/event-search", "/investigate/hunts", "/investigate/saved-queries",
+		"/cmdr", "/investigate/event-search", "/investigate/hunts", "/investigate/saved-queries",
 		"/investigate/cases", "/investigate/timeline", "/investigate/jobs",
-		"/command/work-queue", "/command/incidents", "/command/tasks", "/case-timeline",
+		"/command/work-queue", "/command/incidents", "/command/tasks", "/command/bulk", "/command/escalations", "/case-timeline",
+		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
+		"/settings/context", "/settings/secrets", "/settings/dependencies",
 	} {
 		if raw == allowed {
 			return raw
@@ -1078,8 +1080,9 @@ func handleInvPost[T any](
 	}
 	if !VerifyInvestigateCSRFTokenForRequest(h.csrfSecret, caller, r, csrfTok) {
 		if wantsInvHTMLPost(r, meta.uiFlow) {
-			base, tab, _ := resolveInvPostRedirect(r.URL.Path, meta, nil)
-			writeInvHTML(w, http.StatusForbidden, renderInvestigatePostErrorHTML(caller, http.StatusForbidden, "csrf-invalid", buildInvRedirectURL(base, tab, meta, ""), meta.retPath))
+			scrubbed := invFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, scrubbed, nil)
+			writeInvHTML(w, http.StatusForbidden, renderInvestigatePostErrorHTML(caller, http.StatusForbidden, "csrf-invalid", buildInvRedirectURL(base, tab, scrubbed, ""), scrubbed.retPath))
 			return
 		}
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
@@ -1088,8 +1091,12 @@ func handleInvPost[T any](
 	res, errStatus, errMsg := exec(ctx, caller, payload)
 	if errStatus != 0 {
 		if wantsInvHTMLPost(r, meta.uiFlow) {
-			base, tab, _ := resolveInvPostRedirect(r.URL.Path, meta, nil)
-			writeInvHTML(w, errStatus, renderInvestigatePostErrorHTML(caller, errStatus, errMsg, buildInvRedirectURL(base, tab, meta, ""), meta.retPath))
+			errMeta := meta
+			if errStatus == http.StatusForbidden || errStatus == http.StatusNotFound {
+				errMeta = invFormMeta{uiFlow: meta.uiFlow, retPath: meta.retPath}
+			}
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, errMeta, nil)
+			writeInvHTML(w, errStatus, renderInvestigatePostErrorHTML(caller, errStatus, errMsg, buildInvRedirectURL(base, tab, errMeta, ""), errMeta.retPath))
 			return
 		}
 		writeInvJSON(w, errStatus, map[string]string{"error": errMsg})

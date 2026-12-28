@@ -896,6 +896,43 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 	flat := make(map[string]any, len(vals))
 	var csrfField string
 	var meta studioFormMeta
+	// Pre-extract and strictly validate HTML PRG metadata in deterministic priority order
+	// before iterating vals map so parse failures never depend on Go map randomization (L2 P2-6).
+	if vs := vals["_ui_flow"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v == "" || v == "prg" {
+			meta.uiFlow = v
+		}
+	}
+	if vs := vals["_return"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		meta.retPath = safeStudioReturnPath(vs[0])
+	}
+	if vs := vals["_kind"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && IsValidAssetKind(AssetKind(v)) {
+			meta.kind = v
+		}
+	}
+	if vs := vals["_version"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && isValidStudioRedirectVersion(v) {
+			meta.version = v
+		}
+	}
+	if vs := vals["_state"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+		v := strings.TrimSpace(vs[0])
+		if v != "" && SkillFunctionalState(v).IsValid() {
+			meta.state = v
+		}
+	}
+	for _, idKey := range []string{"skill_id", "tool_id", "call_id", "asset_id", "id"} {
+		if vs := vals[idKey]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
+			if cand := strings.TrimSpace(vs[0]); cand != "" {
+				meta.refID = cand
+				break
+			}
+		}
+	}
 	type formBindingSlot struct {
 		name         string
 		sourceType   string
@@ -926,23 +963,27 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			if v != "" && v != "prg" {
 				return "", meta, "", http.StatusBadRequest
 			}
-			meta.uiFlow = v
 			continue
 		case "_return":
-			meta.retPath = safeStudioReturnPath(vs[0])
 			continue
 		case "_kind":
-			meta.kind = strings.TrimSpace(vs[0])
+			v := strings.TrimSpace(vs[0])
+			if v != "" && !IsValidAssetKind(AssetKind(v)) {
+				return "", meta, "", http.StatusBadRequest
+			}
 			continue
 		case "_version":
-			meta.version = strings.TrimSpace(vs[0])
+			v := strings.TrimSpace(vs[0])
+			if v != "" && !isValidStudioRedirectVersion(v) {
+				return "", meta, "", http.StatusBadRequest
+			}
 			continue
 		case "_state":
-			meta.state = strings.TrimSpace(vs[0])
+			v := strings.TrimSpace(vs[0])
+			if v != "" && !SkillFunctionalState(v).IsValid() {
+				return "", meta, "", http.StatusBadRequest
+			}
 			continue
-		}
-		if meta.refID == "" && (k == "asset_id" || k == "tool_id" || k == "call_id" || k == "skill_id" || k == "id") {
-			meta.refID = strings.TrimSpace(vs[0])
 		}
 		if strings.HasPrefix(k, "binding_") {
 			rest := strings.TrimPrefix(k, "binding_")
