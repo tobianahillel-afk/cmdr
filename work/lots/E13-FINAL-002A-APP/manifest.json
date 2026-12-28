@@ -42,6 +42,7 @@
     "product-runtime/studio-catalog/**",
     "product-runtime/platform-settings/**",
     "product-runtime/investigation-timeline/**",
+    "tools/cmdr-dev/**",
     "engineering/**",
     "work/**"
   ],

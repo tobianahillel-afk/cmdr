@@ -5,25 +5,26 @@
   "predecessor_work_unit": "E10-INV-005D",
   "runtime_boundary": "hunt-management-runtime",
   "runtime_root": "product-runtime/hunt-management/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "ACCEPTED",
+  "attestation_state": "settled",
+  "attested_commit": "53cad6b849e02417a4f93380dd39eb445ad322ff",
+  "attested_tree_sha": "5213ddbd3c64988b6bedcf2df2f43befddade801",
   "runtime_tree_digest": "sha256:eace327cb0f56262b5381baabdb24b2290d6e8604c844410f4bbd30d58171950",
-  "pull_request": 0,
+  "pull_request": 277,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 52298505701,
+    "pull_request_run": 52291655872,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/hunt-management test -race -count=1 -cover ./...",
       "go -C product-runtime/hunt-management vet ./...",
       "go -C product-runtime/case-search-workbench test -race -count=1 -cover ./...",
       "go -C tools/cmdr-dev run . sast-go --root ../.. --json",
       "go -C tools/cmdr-dev run . permission-catalog-audit --root ../.. --json",
-      "go -C tools/cmdr-dev run . security-test-audit --root ../.. --measure --json"
+      "go -C tools/cmdr-dev run . security-test-audit --root ../.. --measure --json",
+      "go -C tools/cmdr-dev run . mainline-health-gate --root ../.. --json"
     ],
     "test_results": {
       "passed": 27,
@@ -34,14 +35,16 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/52291655872",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/52298505701",
       "engineering/testing/runtime-security-evidence.json",
       "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md"
     ]
   },
   "invariants": [
     "historical E10-INV-005D/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:eace327cb0f56262b5381baabdb24b2290d6e8604c844410f4bbd30d58171950 matches current product-runtime/hunt-management tree",
-    "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge Lot 1 main SHA in Lot 2"
+    "settled runtime_tree_digest sha256:eace327cb0f56262b5381baabdb24b2290d6e8604c844410f4bbd30d58171950 matches product-runtime/hunt-management at main 53cad6b849e02417a4f93380dd39eb445ad322ff (tree 5213ddbd3c64988b6bedcf2df2f43befddade801)",
+    "PR #277 engineering-kernel-full (52291655872) and post-merge main push (52298505701) both verified success"
   ],
   "product_spec_mutated": false,
   "next_unlocked": []

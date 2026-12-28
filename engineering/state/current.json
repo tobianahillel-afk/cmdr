@@ -17,9 +17,9 @@
     "phase_title": "Restructured permanent engineering governance and taxonomy on main"
   },
   "execution": {
-    "active_work_unit": "E13-FINAL-001A-SEC",
-    "preferred_next_unit": "E13-FINAL-002A-APP",
-    "selection_rule": "Campaign E13-FINAL-000 Lot 1 (E13-FINAL-001A-SEC): P1 security remediation for F01 (indirect revocation scrubbing across case-queue, case-search-workbench, hunt-management, and investigation-timeline; recalculated Hypothesis comparison scores/tensions; zero direct-service bypass via ObjectAuthorizerPort) and F02 (full transitive Artifact & Evidence export provenance authorization and pre-hash scrubbing). Settles E12-PROD-006B-SETTLE (PR #276, main 76d6abc2aad85876804b37dc8d80bfbea8588107, 5/5 workflows PASS). Implementation ledger holds 11/11 entries (9 settled + 2 in_flight reverifications E10-INV-005H-REVERIFY & E10-INV-101K-REVERIFY to be settled post-merge in Lot 2 E13-FINAL-002A-APP). Work graph holds 271 units (255 ACCEPTED). Under multi-dimensional-v1, after E13-FINAL-001A-SEC..004A-CERT complete, roadmap resumes immediately with CAP-STD-001/002 formal ledger reconciliation and net-new CAP-STD-006."
+    "active_work_unit": "E13-FINAL-002A-APP",
+    "preferred_next_unit": "E13-FINAL-003A-SKILL",
+    "selection_rule": "Campaign E13-FINAL-000 Lot 2 (E13-FINAL-002A-APP): P2 App Integration remediating F03 (extracted importable case-search-workbench/workbench library, unified CMDR HTTP composition root UnifiedCMDRWorkspace + NewUnifiedCMDRHTTPHandler composing Command, Investigate, CMDR Studio, and Platform Settings over live shared durable stores with UnifiedCMDRRouteRegistry, UnifiedCMDRReturnAuthorizer, and runnable loopback server cmd/cmdr-app) and F04 (complete HTML browser PRG 303 See Other confirmation & HTML error workflows preserving context across all 5 modules while preserving 100% JSON API compatibility). Settles E13-FINAL-001A-SEC (PR #277, main 53cad6b849e02417a4f93380dd39eb445ad322ff, 6/6 workflows PASS), settles E10-INV-005H-REVERIFY & E10-INV-101K-REVERIFY, and reconciles PR #277. Implementation ledger holds 11/11 entries (6 settled + 5 in_flight Studio reverifications E10-STD-003I/004I/005I-REVERIFY, E10-STD-015C-REVERIFY, E10-STD-010B-REVERIFY to be settled post-merge in Lot 3 E13-FINAL-003A-SKILL). Work graph holds 276 units (258 ACCEPTED). Global runtime coverage: 90.86%."
   },
   "reconciliation": {
     "required_on_resume": true,

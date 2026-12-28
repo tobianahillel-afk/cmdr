@@ -3112,7 +3112,7 @@
       "id": "E13-FINAL-001A-SEC",
       "title": "Lot 1 (P1 Security) — Remediate F01 Indirect Revocation Scrubbing & F02 Transitive Export Authorization",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E12-PROD-006B-SETTLE"
       ],
@@ -3124,7 +3124,7 @@
       "id": "E13-FINAL-002A-APP",
       "title": "Lot 2 (P2 App Integration) — Unified CMDR HTTP Composition Root (F03) & Complete HTML PRG User Workflows (F04)",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E13-FINAL-001A-SEC"
       ],
@@ -3158,7 +3158,7 @@
       "id": "E10-INV-005H-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-005 (hunt-management-runtime) in Lot 1 (E13-FINAL-001A-SEC)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-005G-REVERIFY",
         "E12-PROD-006B-SETTLE"
@@ -3169,10 +3169,65 @@
       "id": "E10-INV-101K-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-INV-101 (case-queue-runtime) in Lot 1 (E13-FINAL-001A-SEC)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-INV-101J-REVERIFY",
         "E12-PROD-006B-SETTLE"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-003I-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-003H-REVERIFY",
+        "E13-FINAL-001A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-004I-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-004H-REVERIFY",
+        "E13-FINAL-001A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-005I-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-005H-REVERIFY",
+        "E13-FINAL-001A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-015C-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-015B-REVERIFY",
+        "E13-FINAL-001A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-010B-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-010 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-010A-SKILL",
+        "E13-FINAL-001A-SEC"
       ],
       "unlocks": []
     }

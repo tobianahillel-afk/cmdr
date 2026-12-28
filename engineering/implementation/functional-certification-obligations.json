@@ -2,10 +2,10 @@
   "schema_version": 2,
   "artifact_kind": "atomic-functional-certification-matrix",
   "campaign_id": "E13-FINAL-000",
-  "certification_lot": "E13-FINAL-001A-SEC",
+  "certification_lot": "E13-FINAL-002A-APP",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "76d6abc2aad85876804b37dc8d80bfbea8588107",
+  "reconciled_main_commit": "53cad6b849e02417a4f93380dd39eb445ad322ff",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -27,12 +27,12 @@
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
     "capabilities_formally_ledgered": 11,
-    "capabilities_ledgered_settled": 9,
-    "capabilities_ledgered_in_flight": 2,
+    "capabilities_ledgered_settled": 6,
+    "capabilities_ledgered_in_flight": 5,
     "ledgered_percent_of_catalog": 2.21,
-    "global_runtime_coverage_percent": 90.97,
-    "work_graph_total_units": 271,
-    "work_graph_accepted_units": 255
+    "global_runtime_coverage_percent": 90.86,
+    "work_graph_total_units": 276,
+    "work_graph_accepted_units": 258
   },
   "engaged_summary": {
     "capabilities": 36,
@@ -2450,12 +2450,13 @@
       "summary": "Canonical OBJ-SKILL contract definition (purpose, owner, consumers, I/O schemas, constraints, preconditions, provenance) and anti-Tool/Workflow/Agent boundary guard",
       "status": "COMPLETE",
       "code": "product-runtime/studio-catalog/skill.go",
-      "tests": "product-runtime/studio-catalog/skill_test.go",
+      "tests": "product-runtime/studio-catalog/skill_test.go,product-runtime/studio-catalog/f04_html_prg_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle",
-        "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock"
+        "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock",
+        "product-runtime/studio-catalog/f04_html_prg_test.go::TestF04_StudioHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 authors canonical OBJ-SKILL contracts with purpose, owner, consumers, I/O schemas, constraints, and provenance, while rejecting Tool, Workflow, Agent, subagent, or implicit Tool-invoke boundary violations fail-closed (asserted in TestCAPSTD010_CreateInspectUpdateVersionAndSevenStateLifecycle, TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock).",
       "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
@@ -2975,12 +2976,16 @@
       "summary": "Pure & server-authorized context envelope projection across all 5 canonical states (context-valid/context-incompatible/permission-denied/expired/source-missing) without mutating Tenant/Env",
       "status": "COMPLETE",
       "code": "product-runtime/context-envelope/{envelope,return_guard}.go,product-runtime/platform-settings/context_preservation.go",
-      "tests": "product-runtime/context-envelope/envelope_test.go,product-runtime/platform-settings/context_preservation_test.go",
+      "tests": "product-runtime/context-envelope/envelope_test.go,product-runtime/platform-settings/context_preservation_test.go,product-runtime/command-investigate-host/unified_cmdr_app_test.go,product-runtime/command-investigate-host/cmd/cmdr-app/main_test.go,product-runtime/platform-settings/f04_html_prg_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/platform-settings/context_preservation_test.go::TestContextPreservationServiceAndSettingsReturnRouteAuthorizer",
-        "product-runtime/platform-settings/context_preservation_test.go::TestDefaultClass2GovernanceGateFailClosedAndRevocation"
+        "product-runtime/platform-settings/context_preservation_test.go::TestDefaultClass2GovernanceGateFailClosedAndRevocation",
+        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersistence",
+        "product-runtime/command-investigate-host/cmd/cmdr-app/main_test.go::TestCmdrAppSeededWorkspaceFrontDoorAndRestartPersistence",
+        "product-runtime/command-investigate-host/cmd/cmdr-app/main_test.go::TestCmdrAppCredentialsAndLoopbackValidation",
+        "product-runtime/platform-settings/f04_html_prg_test.go::TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat"
       ],
       "expected_behavior": "Server-side authorization, scope isolation, and provenance controls for Platform Settings CAP-SET-004 allow operations strictly within verified active tenant/environment contexts, while revoked permissions, cross-tenant probes, unsafe return paths, and client-forged actors fail closed (asserted in TestContextPreservationServiceAndSettingsReturnRouteAuthorizer).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3012,14 +3017,14 @@
       "spec_path": "cmdr-product-spec/10-platform-settings/capabilities/cap-set-004-cross-product-tenant-environment-context-preservation.md",
       "summary": "Server-computed destination & return-route authorization (ProjectServerAuthorized, EvaluateReturn) even when ReturnOrigin empty, re-evaluating live caller scope & per-object ACLs (CTX-01/03/04)",
       "status": "COMPLETE",
-      "code": "product-runtime/context-envelope/return_guard.go,product-runtime/platform-settings/context_preservation.go,product-runtime/studio-catalog/context_bridge.go,product-runtime/command-investigate-host/context_preservation.go,product-runtime/event-inspection-host/context_adapters.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/context-envelope/lot7_route_and_auth_test.go,product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go,product-runtime/event-inspection-host/lot7_context_remediation_test.go,product-runtime/case-search-workbench/lot7_context_remediation_test.go,product-runtime/studio-catalog/lot7_context_remediation_test.go,product-runtime/platform-settings/lot7_context_remediation_test.go",
+      "code": "product-runtime/context-envelope/return_guard.go,product-runtime/platform-settings/context_preservation.go,product-runtime/studio-catalog/context_bridge.go,product-runtime/command-investigate-host/context_preservation.go,product-runtime/event-inspection-host/context_adapters.go,product-runtime/case-search-workbench/workbench/context_and_adapters.go",
+      "tests": "product-runtime/context-envelope/lot7_route_and_auth_test.go,product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go,product-runtime/event-inspection-host/lot7_context_remediation_test.go,product-runtime/case-search-workbench/workbench/lot7_context_remediation_test.go,product-runtime/studio-catalog/lot7_context_remediation_test.go,product-runtime/platform-settings/lot7_context_remediation_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go::TestLot7CTX01Through03ServerComputedDestinationAuthRouteRegistryAndExpiry",
         "product-runtime/context-envelope/lot7_route_and_auth_test.go::TestLot7_CTX01_CTX02_ServerAuthAndRouteRegistry",
-        "product-runtime/case-search-workbench/lot7_context_remediation_test.go::TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJobReturn"
+        "product-runtime/case-search-workbench/workbench/lot7_context_remediation_test.go::TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJobReturn"
       ],
       "expected_behavior": "Server-side authorization, scope isolation, and provenance controls for Platform Settings CAP-SET-004 allow operations strictly within verified active tenant/environment contexts, while revoked permissions, cross-tenant probes, unsafe return paths, and client-forged actors fail closed (asserted in TestLot7CTX01Through03ServerComputedDestinationAuthRouteRegistryAndExpiry).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3382,13 +3387,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/event-search.md",
       "summary": "Unified read/redaction/raw/aggregation authority (CanonicalTelemetryReadPolicy, WorkspaceOperationAuthorizer), composite (source, eventRef) identity in Go+JS & live per-actor source revocation (INV-S01/04/05/C04)",
       "status": "COMPLETE",
-      "code": "product-runtime/event-search/{read_policy,engine}.go,product-runtime/case-search-workbench/context_and_adapters.go,product-runtime/event-search-frontend/results.mjs",
-      "tests": "product-runtime/event-search/lot5_search_remediation_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go,product-runtime/event-search-frontend/lot5-remediation.test.mjs",
+      "code": "product-runtime/event-search/{read_policy,engine}.go,product-runtime/case-search-workbench/workbench/context_and_adapters.go,product-runtime/event-search-frontend/results.mjs",
+      "tests": "product-runtime/event-search/lot5_search_remediation_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go,product-runtime/event-search-frontend/lot5-remediation.test.mjs",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/event-search/lot5_search_remediation_test.go::TestLot5_INV_S01_CanonicalTelemetryReadPolicyAndRedaction",
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney"
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney"
       ],
       "expected_behavior": "Investigate CAP-INV-002 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestLot5_INV_S01_CanonicalTelemetryReadPolicyAndRedaction).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3442,11 +3447,11 @@
       "summary": "Server-verified durable Case result link handoff (PrepareCaseResultLink, FileCaseLinkHandoffStore -> AcceptEventSearchLink) with replay protection & zero automatic Evidence qualification (INV-C02)",
       "status": "COMPLETE",
       "code": "product-runtime/event-search/{engine,read_policy}.go,product-runtime/case-queue/case_lifecycle.go",
-      "tests": "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go,product-runtime/case-queue/lot5_case_remediation_test.go",
+      "tests": "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go,product-runtime/case-queue/lot5_case_remediation_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
         "product-runtime/case-queue/lot5_case_remediation_test.go::TestLot5CaseQueueRemediationC03C04C07R09R11R12"
       ],
       "expected_behavior": "Investigate CAP-INV-002 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestSection76_FullDurableInvestigateE2EJourney).",
@@ -3460,14 +3465,14 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/event-search.md",
       "summary": "Deep-link URL state & return-origin preservation restoring query, period, filters, selection & scroll, scrubbing on scope change",
       "status": "COMPLETE",
-      "code": "product-runtime/event-search-frontend/{state,results,shell,integration}.mjs,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/event-search-frontend/{state,results,integration,e2e}.test.mjs,product-runtime/case-search-workbench/lot7_context_remediation_test.go",
+      "code": "product-runtime/event-search-frontend/{state,results,shell,integration}.mjs,product-runtime/case-search-workbench/workbench/context_and_adapters.go",
+      "tests": "product-runtime/event-search-frontend/{state,results,integration,e2e}.test.mjs,product-runtime/case-search-workbench/workbench/lot7_context_remediation_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/event-search-frontend/state.test.mjs::scope-change-scrubs-active-object-and-incompatible-return-path",
         "product-runtime/event-search-frontend/integration.test.mjs::stale-completed-and-offline-transport-outcomes-are-explicit",
-        "product-runtime/case-search-workbench/lot7_context_remediation_test.go::TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJobReturn"
+        "product-runtime/case-search-workbench/workbench/lot7_context_remediation_test.go::TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJobReturn"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-002 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in scope-change-scrubs-active-object-and-incompatible-return-path).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3520,7 +3525,7 @@
       "summary": "Default Class-2 Case-link governance policy (OPEN-013) & query result retention/cost contract (OPEN-014/§26)",
       "status": "BLOCKED",
       "code": "product-runtime/event-search/engine.go",
-      "tests": "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "tests": "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "BLOCKED",
       "blocker": "OPEN-013; OPEN-014",
       "blocker_category": "PRODUCT_DECISION_PENDING",
@@ -3751,7 +3756,7 @@
       "summary": "Durable Hunt workspace lifecycle (CreateDraft, TransitionState across all 7 states draft/active/paused/blocked/completed/inconclusive/archived, ManageContributors, ReuseFromArchive preserving immutable archive)",
       "status": "COMPLETE",
       "code": "product-runtime/hunt-management/service.go",
-      "tests": "product-runtime/hunt-management/{service,lot5_hunt_remediation}_test.go,product-runtime/hunt-management/f01_reuse_authz_test.go,product-runtime/case-search-workbench/f01_f02_repro_test.go",
+      "tests": "product-runtime/hunt-management/{service,lot5_hunt_remediation}_test.go,product-runtime/hunt-management/f01_reuse_authz_test.go,product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
@@ -3759,8 +3764,8 @@
         "product-runtime/hunt-management/service_test.go::TestPhase3HuntManagementNegativeAndStoreCoverage",
         "product-runtime/hunt-management/lot5_hunt_remediation_test.go::TestLot5HuntRemediationC01C02C03C05",
         "product-runtime/hunt-management/f01_reuse_authz_test.go::TestF01_ReuseFromArchive_ReauthorizesArchivedQueryReferences",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_TimelineHuntSavedQueryAndEntityIndirectRevocation",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations"
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF01_TimelineHuntSavedQueryAndEntityIndirectRevocation",
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations"
       ],
       "expected_behavior": "Investigate CAP-INV-005 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3773,13 +3778,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/hunt-management.md",
       "summary": "Strict tenant/env/contributor scope auth, live source revocation & complete WorkspaceReferenceResolver verifying QueryRef/QueryVersion/ProvenanceRef across ad-hoc + Saved Query ACLs (INV-C01)",
       "status": "COMPLETE",
-      "code": "product-runtime/hunt-management/{service,scope_auth}.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/hunt-management/{scope_auth,lot5_hunt_remediation}_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "code": "product-runtime/hunt-management/{service,scope_auth}.go,product-runtime/case-search-workbench/workbench/context_and_adapters.go",
+      "tests": "product-runtime/hunt-management/{scope_auth,lot5_hunt_remediation}_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches",
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches",
         "product-runtime/hunt-management/lot5_hunt_remediation_test.go::TestLot5HuntRemediationC01C02C03C05"
       ],
       "expected_behavior": "Investigate CAP-INV-005 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestSection76_FullDurableInvestigateE2EJourney).",
@@ -3793,12 +3798,12 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/hunt-management.md",
       "summary": "Linking Queries, Search Jobs, results & Hypotheses (LinkReference, LaunchSearch) keeping Shared Query/Search Job & Investigate Case ownership distinct without creating a general Work Queue",
       "status": "COMPLETE",
-      "code": "product-runtime/hunt-management/service.go,product-runtime/case-search-workbench/investigate_wiring.go",
-      "tests": "product-runtime/hunt-management/service_test.go,product-runtime/case-search-workbench/investigate_journeys_e2e_test.go",
+      "code": "product-runtime/hunt-management/service.go,product-runtime/case-search-workbench/workbench/investigate_wiring.go",
+      "tests": "product-runtime/hunt-management/service_test.go,product-runtime/case-search-workbench/workbench/investigate_journeys_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_journeys_e2e_test.go::TestAuthorizedInvestigateJourneysAtoEAndAdversarial",
+        "product-runtime/case-search-workbench/workbench/investigate_journeys_e2e_test.go::TestAuthorizedInvestigateJourneysAtoEAndAdversarial",
         "product-runtime/hunt-management/service_test.go::TestPhase3HuntLifecycleSearchInconclusiveAndSelectivePromotion"
       ],
       "expected_behavior": "Investigate CAP-INV-005 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestAuthorizedInvestigateJourneysAtoEAndAdversarial).",
@@ -3813,11 +3818,11 @@
       "summary": "Selective server-verified Case promotion (PrepareCasePromotion -> AcceptHuntPromotion) with digest/TTL/replay protection (INV-C02), honest inconclusive closure on partial sources & zero silent Finding",
       "status": "COMPLETE",
       "code": "product-runtime/hunt-management/service.go,product-runtime/case-queue/case_lifecycle.go",
-      "tests": "product-runtime/hunt-management/lot5_hunt_remediation_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "tests": "product-runtime/hunt-management/lot5_hunt_remediation_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
         "product-runtime/hunt-management/lot5_hunt_remediation_test.go::TestLot5HuntRemediationC01C02C03C05"
       ],
       "expected_behavior": "Investigate CAP-INV-005 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestSection76_FullDurableInvestigateE2EJourney).",
@@ -3888,13 +3893,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/hunt-management.md",
       "summary": "Mounted Hunt workspace HTTP/UI surface rendering 7 UI states on /investigate/hunts",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-005 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3943,15 +3948,15 @@
       "summary": "Durable Saved Search & Query Asset lifecycle (CreateDraft, SaveNewVersion, Share, Duplicate w/ lineage, Deprecate, atomic acyclic Supersede, Archive) across all 7 states",
       "status": "COMPLETE",
       "code": "product-runtime/saved-query-assets/service.go",
-      "tests": "product-runtime/saved-query-assets/{service,lot5_saved_query_remediation}_test.go,product-runtime/case-search-workbench/f01_f02_repro_test.go",
+      "tests": "product-runtime/saved-query-assets/{service,lot5_saved_query_remediation}_test.go,product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/saved-query-assets/service_test.go::TestPhase3SavedQueryAssetsNegativeAndStoreCoverage",
         "product-runtime/saved-query-assets/service_test.go::TestPhase3SavedQueryAssetsLifecycleVersioningAndEventSearchExecution",
         "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go::TestLot5SavedQueryRemediationINVS04C01C02C06C08",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_SavedQueryHuntTimelineAndObjectAuthzBranchCoverage",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations"
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF01_SavedQueryHuntTimelineAndObjectAuthzBranchCoverage",
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF01_L2Round1_AssetIDvsQueryRef_PostRoutes_ObjectLinks_And_Limitations"
       ],
       "expected_behavior": "Investigate CAP-INV-006 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestPhase3SavedQueryAssetsNegativeAndStoreCoverage).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -3983,12 +3988,12 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/saved-searches-and-query-assets.md",
       "summary": "Dated source/field compatibility validation (compatible/stale/incompatible) wired to env-aware durable FileSourceSchemaCatalog respecting CAP-SET-012 (INV-C07)",
       "status": "COMPLETE",
-      "code": "product-runtime/saved-query-assets/{service,projection}.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "code": "product-runtime/saved-query-assets/{service,projection}.go,product-runtime/case-search-workbench/workbench/context_and_adapters.go",
+      "tests": "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
         "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go::TestLot5SavedQueryRemediationINVS04C01C02C06C08"
       ],
       "expected_behavior": "Investigate CAP-INV-006 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestSection76_FullDurableInvestigateE2EJourney).",
@@ -4003,12 +4008,12 @@
       "summary": "Execution handoff via Event Search (ExecuteViaEventSearch) re-evaluating live sources/permissions without altering asset + env+job-filtered ListExecutionHistoryFiltered (INV-C05)",
       "status": "COMPLETE",
       "code": "product-runtime/saved-query-assets/service.go,product-runtime/event-search/coordinator.go",
-      "tests": "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go,product-runtime/case-search-workbench/investigate_journeys_e2e_test.go",
+      "tests": "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go,product-runtime/case-search-workbench/workbench/investigate_journeys_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/saved-query-assets/lot5_saved_query_remediation_test.go::TestLot5SavedQueryRemediationINVS04C01C02C06C08",
-        "product-runtime/case-search-workbench/investigate_journeys_e2e_test.go::TestAuthorizedInvestigateJourneysAtoEAndAdversarial"
+        "product-runtime/case-search-workbench/workbench/investigate_journeys_e2e_test.go::TestAuthorizedInvestigateJourneysAtoEAndAdversarial"
       ],
       "expected_behavior": "Investigate CAP-INV-006 executes deterministic tenant-scoped query, inspection, and asset workflows with uniform field redaction and source/job integrity checks, while revoked permissions, substituted job or source references, and cross-tenant probes fail closed and purge protected data (asserted in TestLot5SavedQueryRemediationINVS04C01C02C06C08).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4079,12 +4084,12 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/signals-and-hunt/capabilities/saved-searches-and-query-assets.md",
       "summary": "Mounted Saved Searches HTTP/UI surface rendering 7 UI states on /investigate/saved-queries",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
         "product-runtime/event-inspection-host/search_page_http_test.go::TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-006 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
@@ -4134,13 +4139,15 @@
       "summary": "Permission-aware Case Queue projection exposing ONLY Investigate Cases as owned work items (Case Queue != Command Work Queue; zero Task/Decision/Run creation)",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/{projection,case_lifecycle}.go",
-      "tests": "product-runtime/case-queue/{projection,services}_test.go",
+      "tests": "product-runtime/case-queue/{projection,services}_test.go,product-runtime/case-search-workbench/workbench/f04_html_prg_test.go,product-runtime/command-investigate-host/unified_cmdr_app_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/services_test.go::TestInvestigateCaseLifecycleSavedViewsResolverAndPersistence",
         "product-runtime/case-queue/services_test.go::TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD",
-        "product-runtime/case-queue/projection_test.go::TestProjectionContextStatesAndPermissionFiltering"
+        "product-runtime/case-queue/projection_test.go::TestProjectionContextStatesAndPermissionFiltering",
+        "product-runtime/case-search-workbench/workbench/f04_html_prg_test.go::TestF04_InvestigateHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat",
+        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersistence"
       ],
       "expected_behavior": "Investigate CAP-INV-101 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestInvestigateCaseLifecycleSavedViewsResolverAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4192,14 +4199,14 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-queue.md",
       "summary": "Non-authorizing return-origin token & scope checks preserving view/filters/selection on round-trip navigation",
       "status": "COMPLETE",
-      "code": "product-runtime/case-queue/{handoff,scope_auth}.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/case-queue/{handoff,scope_auth}_test.go,product-runtime/case-search-workbench/lot7_context_remediation_test.go",
+      "code": "product-runtime/case-queue/{handoff,scope_auth}.go,product-runtime/case-search-workbench/workbench/context_and_adapters.go",
+      "tests": "product-runtime/case-queue/{handoff,scope_auth}_test.go,product-runtime/case-search-workbench/workbench/lot7_context_remediation_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/handoff_test.go::TestCaseWorkspaceHandoffRoundTripWithoutMutation",
         "product-runtime/case-queue/scope_auth_test.go::TestAUDIT_J_CaseQueueScopeAndOwnerResolution",
-        "product-runtime/case-search-workbench/lot7_context_remediation_test.go::TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJobReturn"
+        "product-runtime/case-search-workbench/workbench/lot7_context_remediation_test.go::TestLot7CTX01Through03InvestigateContextServerAuthRouteRegistryAndSearchJobReturn"
       ],
       "expected_behavior": "Server-side authorization, scope isolation, and provenance controls for Investigate CAP-INV-101 allow operations strictly within verified active tenant/environment contexts, while revoked permissions, cross-tenant probes, unsafe return paths, and client-forged actors fail closed (asserted in TestCaseWorkspaceHandoffRoundTripWithoutMutation).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4250,12 +4257,12 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-queue.md",
       "summary": "Mounted Case Queue HTTP/UI surface rendering 7 UI states, Inspector focus & scroll restore on /investigate/cases",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
         "product-runtime/event-inspection-host/search_page_http_test.go::TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-101 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
@@ -4323,13 +4330,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-lifecycle-and-coordination.md",
       "summary": "Canonical bidirectional Case–Incident linking (LinkIncident) verified live against Command via CommandStoreIncidentReadAdapter supporting multiple Incidents without mutating Command (INV-C06/R-11)",
       "status": "COMPLETE",
-      "code": "product-runtime/case-queue/case_lifecycle.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "code": "product-runtime/case-queue/case_lifecycle.go,product-runtime/case-search-workbench/workbench/context_and_adapters.go",
+      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/lot5_case_remediation_test.go::TestLot5CaseQueueRemediationC03C04C07R09R11R12",
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches"
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestLot5_AdaptersSchemaMigrationAndVerifierEdgeBranches"
       ],
       "expected_behavior": "Investigate CAP-INV-102 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestLot5CaseQueueRemediationC03C04C07R09R11R12).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4343,11 +4350,11 @@
       "summary": "Server-verified durable Case intake handoffs (AcceptHuntPromotion, AcceptEventSearchLink, AcceptEventInspectionLink) with digest verification & cross-restart replay protection (INV-C02/R-07)",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/{case_lifecycle,store}.go",
-      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
         "product-runtime/case-queue/lot5_case_remediation_test.go::TestLot5CaseQueueRemediationC03C04C07R09R11R12"
       ],
       "expected_behavior": "Investigate CAP-INV-102 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestSection76_FullDurableInvestigateE2EJourney).",
@@ -4439,12 +4446,12 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/case-lifecycle-and-coordination.md",
       "summary": "Mounted Case Workspace HTTP/UI surface rendering 7 UI states & stale-mutation guard",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
         "product-runtime/event-inspection-host/search_page_http_test.go::TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-102 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
@@ -4476,7 +4483,7 @@
       "summary": "External Govern Action Request lifecycle (CAP-INV-113), live Identity/Presence availability & external Collaboration",
       "status": "BLOCKED",
       "code": "product-runtime/case-queue/case_lifecycle.go",
-      "tests": "product-runtime/case-search-workbench/investigate_journeys_e2e_test.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_journeys_e2e_test.go",
       "integration": "BLOCKED",
       "blocker": "External Govern Action Request Owner; External IAM/Presence",
       "blocker_category": "INTERNAL_DEPENDENCY_PENDING",
@@ -4495,13 +4502,13 @@
       "summary": "Durable 7-state Hypothesis lifecycle (proposed/testing/supported/contradicted/inconclusive/rejected/superseded) with explicit confirm/refute criteria & acyclic supersession lineage",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/{case_lifecycle,store}.go",
-      "tests": "product-runtime/case-queue/services_test.go,product-runtime/case-search-workbench/f01_f02_repro_test.go,product-runtime/case-queue/f01_f02_domain_test.go",
+      "tests": "product-runtime/case-queue/services_test.go,product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go,product-runtime/case-queue/f01_f02_domain_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/services_test.go::TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD",
         "product-runtime/case-queue/services_test.go::TestL2Round1AdversarialRegressionsP1P2",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_IndirectEvidenceRevocation_HypothesisComparisonAndProjections",
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF01_IndirectEvidenceRevocation_HypothesisComparisonAndProjections",
         "product-runtime/case-queue/f01_f02_domain_test.go::TestF01_F02_CaseQueueDirectObjectAuthzAndSanitizers"
       ],
       "expected_behavior": "Investigate CAP-INV-103 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD).",
@@ -4592,13 +4599,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/hypothesis-management.md",
       "summary": "Side-by-side multi-Hypothesis comparison projection & mounted Hypothesis UI rendering 7 states",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-103 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4744,13 +4751,13 @@
       "summary": "Versioned Case-scoped Entity annotations & Entity Pivot Query draft generation (IDs/aliases/time range to Event Search)",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/{store,domain_extensions}.go",
-      "tests": "product-runtime/case-queue/increment2_domain_test.go; product-runtime/case-search-workbench/increment2_wiring_test.go",
+      "tests": "product-runtime/case-queue/increment2_domain_test.go; product-runtime/case-search-workbench/workbench/increment2_wiring_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/increment2_domain_test.go::TestCAP_INV_104_AnnotateEntityAndPrepareEntityPivot",
         "product-runtime/case-queue/increment2_domain_test.go::TestIncrement2_L2Round1Remediations",
-        "product-runtime/case-search-workbench/increment2_wiring_test.go::TestIncrement2_InvestigateWorkspaceEndToEndDomainGaps"
+        "product-runtime/case-search-workbench/workbench/increment2_wiring_test.go::TestIncrement2_InvestigateWorkspaceEndToEndDomainGaps"
       ],
       "expected_behavior": "Investigate CAP-INV-104 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestCAP_INV_104_AnnotateEntityAndPrepareEntityPivot).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4763,13 +4770,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/entity-and-relationship-management.md",
       "summary": "Mounted Entity Graph / Inspection UI rendering 7 states with sensitive-identifier masking",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go; product-runtime/event-inspection-host/search_page_http.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go; product-runtime/event-inspection-host/search_page_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm",
         "product-runtime/event-inspection-host/search_page_http_test.go::TestSearchPageHTTP_AuthorizedDegradedStatesExpiryAndSecurity"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-104 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
@@ -4818,13 +4825,13 @@
       "summary": "Durable Artifact registration, verified Inspection proposal intake (AcceptArtifactProposal, replay-protected INV-C02) & retirement across all 9 states (received..retired)",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/{evidence_findings,store}.go",
-      "tests": "product-runtime/case-queue/{services,lot5_case_remediation}_test.go,product-runtime/case-search-workbench/f01_f02_repro_test.go",
+      "tests": "product-runtime/case-queue/{services,lot5_case_remediation}_test.go,product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/lot5_case_remediation_test.go::TestLot5CaseQueueRemediationC03C04C07R09R11R12",
         "product-runtime/case-queue/services_test.go::TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF02_TransitiveExportAuthorization_ArtifactAndEvidence"
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF02_TransitiveExportAuthorization_ArtifactAndEvidence"
       ],
       "expected_behavior": "Investigate CAP-INV-105 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestLot5CaseQueueRemediationC03C04C07R09R11R12).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4876,12 +4883,12 @@
       "summary": "Artifact withdrawal/retirement cascade (RetireArtifact) propagating to supporting & contradicting Evidence and forcing mandatory Finding re-review (INV-C03/R-09)",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/evidence_findings.go",
-      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/lot5_case_remediation_test.go::TestLot5CaseQueueRemediationC03C04C07R09R11R12",
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney"
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney"
       ],
       "expected_behavior": "Investigate CAP-INV-105 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestLot5CaseQueueRemediationC03C04C07R09R11R12).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4933,13 +4940,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/artifact-management.md",
       "summary": "Artifact export request prep & mounted Artifact inspector UI rendering 7 states",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-105 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -4989,15 +4996,15 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/evidence-creation-and-management.md",
       "summary": "Durable Evidence creation (CreateEvidence, replay-protected AcceptEvidenceCandidate) requiring origin, acquisition, author, transformations & verified backing source via WorkspaceEvidenceSourceResolver",
       "status": "COMPLETE",
-      "code": "product-runtime/case-queue/{evidence_findings,store}.go,product-runtime/case-search-workbench/context_and_adapters.go",
-      "tests": "product-runtime/case-queue/{services,lot5_case_remediation}_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go,product-runtime/case-search-workbench/f01_f02_repro_test.go,product-runtime/case-queue/f01_f02_domain_test.go",
+      "code": "product-runtime/case-queue/{evidence_findings,store}.go,product-runtime/case-search-workbench/workbench/context_and_adapters.go",
+      "tests": "product-runtime/case-queue/{services,lot5_case_remediation}_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go,product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go,product-runtime/case-queue/f01_f02_domain_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney",
         "product-runtime/case-queue/lot5_case_remediation_test.go::TestLot5CaseQueueRemediationC03C04C07R09R11R12",
         "product-runtime/case-queue/services_test.go::TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF02_TransitiveExportAuthorization_ArtifactAndEvidence",
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF02_TransitiveExportAuthorization_ArtifactAndEvidence",
         "product-runtime/case-queue/f01_f02_domain_test.go::TestF01_F02_ObjectAuthzSanitizersAndMutationRevocationCoverage"
       ],
       "expected_behavior": "Investigate CAP-INV-107 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestSection76_FullDurableInvestigateE2EJourney).",
@@ -5089,13 +5096,13 @@
       "summary": "Dedicated Evidence-to-Evidence object supersession (preserving prior version + notifying Findings) & Evidence export package preparation",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/{store,evidence_findings,domain_extensions}.go",
-      "tests": "product-runtime/case-queue/increment2_domain_test.go; product-runtime/case-search-workbench/increment2_wiring_test.go",
+      "tests": "product-runtime/case-queue/increment2_domain_test.go; product-runtime/case-search-workbench/workbench/increment2_wiring_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/increment2_domain_test.go::TestCAP_INV_107_108_109_SupersedeExportContestWithdraw",
         "product-runtime/case-queue/increment2_domain_test.go::TestIncrement2_L2Round1Remediations",
-        "product-runtime/case-search-workbench/increment2_wiring_test.go::TestIncrement2_InvestigateWorkspaceEndToEndDomainGaps"
+        "product-runtime/case-search-workbench/workbench/increment2_wiring_test.go::TestIncrement2_InvestigateWorkspaceEndToEndDomainGaps"
       ],
       "expected_behavior": "Investigate CAP-INV-107 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestCAP_INV_107_108_109_SupersedeExportContestWithdraw).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -5108,13 +5115,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/evidence-creation-and-management.md",
       "summary": "Mounted Evidence Creation/Board UI rendering 7 states",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-107 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -5280,13 +5287,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/evidence-review-and-qualification.md",
       "summary": "Dedicated Contest resolution workflow (ResolveContest record/disposition) & mounted Evidence Review UI rendering 7 states",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-108 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -5319,13 +5326,13 @@
       "summary": "Durable Finding authoring, review submission, confirmation, dispute & supersession (AuthorFinding/SubmitForReview/ConfirmFinding/DisputeFinding/SupersedeFinding) with human author!=reviewer SoD",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/{evidence_findings,store}.go",
-      "tests": "product-runtime/case-queue/services_test.go,product-runtime/case-search-workbench/f01_f02_repro_test.go",
+      "tests": "product-runtime/case-queue/services_test.go,product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/services_test.go::TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD",
         "product-runtime/case-queue/services_test.go::TestExhaustiveNegativePathsAndCorruptSnapshots",
-        "product-runtime/case-search-workbench/f01_f02_repro_test.go::TestF01_IndirectEvidenceRevocation_HypothesisComparisonAndProjections"
+        "product-runtime/case-search-workbench/workbench/f01_f02_repro_test.go::TestF01_IndirectEvidenceRevocation_HypothesisComparisonAndProjections"
       ],
       "expected_behavior": "Investigate CAP-INV-109 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestHypothesesEntitiesArtifactsEvidenceFindingsAndSoD).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -5378,12 +5385,12 @@
       "summary": "Action Request input preparation (PrepareActionRequestInput) re-checking all backing Evidence/Artifacts pre-handoff (INV-C03/R-09) without creating any local Govern Decision",
       "status": "COMPLETE",
       "code": "product-runtime/case-queue/evidence_findings.go",
-      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/lot5_investigate_e2e_test.go",
+      "tests": "product-runtime/case-queue/lot5_case_remediation_test.go,product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go",
       "integration": "INTEGRATION_TESTED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/case-queue/lot5_case_remediation_test.go::TestLot5CaseQueueRemediationC03C04C07R09R11R12",
-        "product-runtime/case-search-workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney"
+        "product-runtime/case-search-workbench/workbench/lot5_investigate_e2e_test.go::TestSection76_FullDurableInvestigateE2EJourney"
       ],
       "expected_behavior": "Investigate CAP-INV-109 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestLot5CaseQueueRemediationC03C04C07R09R11R12).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -5435,13 +5442,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/finding-management.md",
       "summary": "Dedicated Finding withdrawal transition (WithdrawFinding -> withdrawn w/ rationale) & mounted Finding UI rendering 7 states",
       "status": "COMPLETE",
-      "code": "product-runtime/case-search-workbench/{investigate_http,investigate_html,context_and_adapters}.go",
-      "tests": "product-runtime/case-search-workbench/investigate_http_test.go",
+      "code": "product-runtime/case-search-workbench/workbench/{investigate_http,investigate_html,context_and_adapters}.go",
+      "tests": "product-runtime/case-search-workbench/workbench/investigate_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_CodexMaskingEntityPermAndSearchForm"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-109 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -5489,13 +5496,14 @@
       "summary": "Ordered Case Timeline projection with timezone/source provenance strictly separating observed, inferred, user-action, decision & response (inferred never shown as observed)",
       "status": "COMPLETE",
       "code": "product-runtime/investigation-timeline/{projection,durable_service}.go",
-      "tests": "product-runtime/investigation-timeline/{projection,durable_service}_test.go,product-runtime/investigation-timeline/f01_dispute_scrub_test.go",
+      "tests": "product-runtime/investigation-timeline/{projection,durable_service}_test.go,product-runtime/investigation-timeline/f01_dispute_scrub_test.go,product-runtime/investigation-timeline/f04_html_prg_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/investigation-timeline/durable_service_test.go::TestDurableTimelineMutationsHTTPAndPersistence",
         "product-runtime/investigation-timeline/durable_service_test.go::TestDurableTimelineStoreErrorsAndGuards",
-        "product-runtime/investigation-timeline/f01_dispute_scrub_test.go::TestF01_TimelineDisputeEntryScrubsUnauthorizedSuccessor"
+        "product-runtime/investigation-timeline/f01_dispute_scrub_test.go::TestF01_TimelineDisputeEntryScrubsUnauthorizedSuccessor",
+        "product-runtime/investigation-timeline/f04_html_prg_test.go::TestF04_TimelineHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat"
       ],
       "expected_behavior": "Investigate CAP-INV-110 domain services enforce tenant-scoped lifecycle rules, immutable provenance, separation of duties, and explicit qualification boundaries, while unverified promotions, cross-case or cross-tenant links, and unauthorized mutations fail closed with atomic rollback (asserted in TestDurableTimelineMutationsHTTPAndPersistence).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",
@@ -5644,13 +5652,13 @@
       "spec_path": "cmdr-product-spec/07-investigate/modules/cases-and-evidence/capabilities/investigation-timeline.md",
       "summary": "Mounted HTTP POST mutation routes & interactive HTML forms for creating/correcting Timeline entries",
       "status": "COMPLETE",
-      "code": "product-runtime/investigation-timeline/{durable_service,timeline_mutations_http}.go; product-runtime/command-investigate-host/interactive_http.go; product-runtime/case-search-workbench/investigate_http.go",
-      "tests": "product-runtime/investigation-timeline/timeline_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go; product-runtime/case-search-workbench/investigate_http_test.go",
+      "code": "product-runtime/investigation-timeline/{durable_service,timeline_mutations_http}.go; product-runtime/command-investigate-host/interactive_http.go; product-runtime/case-search-workbench/workbench/investigate_http.go",
+      "tests": "product-runtime/investigation-timeline/timeline_mutations_http_test.go; product-runtime/command-investigate-host/interactive_http_test.go; product-runtime/case-search-workbench/workbench/investigate_http_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/investigation-timeline/timeline_mutations_http_test.go::TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity",
-        "product-runtime/case-search-workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
+        "product-runtime/case-search-workbench/workbench/investigate_http_test.go::TestFullInvestigateHTTPHandler_AllSurfacesMutationsSecurityAndPersistence",
         "product-runtime/command-investigate-host/interactive_http_test.go::TestSameOriginInteractiveHTTPHandler_CommandAndTimelineE2EAndLegacyPreserved"
       ],
       "expected_behavior": "Mounted Investigate CAP-INV-110 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity).",
@@ -5685,13 +5693,15 @@
       "summary": "Single route (GET /command/work-queue) serving exactly 6 canonical views (all/my-work/unassigned/incidents/tasks/sla-risk), zero clone pages & zero Team Load view",
       "status": "COMPLETE",
       "code": "product-runtime/work-queue/{queue,http,command_services}.go,product-runtime/command-investigate-host/command_journeys_wiring.go",
-      "tests": "product-runtime/work-queue/{queue,http,mywork_relations}_test.go,product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go",
+      "tests": "product-runtime/work-queue/{queue,http,mywork_relations}_test.go,product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go,product-runtime/work-queue/f04_html_prg_test.go,product-runtime/command-investigate-host/unified_cmdr_app_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/work-queue/http_test.go::TestSingleCommandRouteRendersCanonicalSixViewsWithIndependentOwnerACL",
         "product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go::TestLot7CTX01Through03ServerComputedDestinationAuthRouteRegistryAndExpiry",
-        "product-runtime/work-queue/queue_test.go::TestCanonicalSixViewsWithRealAuthorization"
+        "product-runtime/work-queue/queue_test.go::TestCanonicalSixViewsWithRealAuthorization",
+        "product-runtime/work-queue/f04_html_prg_test.go::TestF04_CommandHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat",
+        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersistence"
       ],
       "expected_behavior": "Mounted Command CAP-CMD-101 HTTP/HTML surface renders authorized tenant/environment state with CSP/no-store headers and server-validated CSRF controls, while rejecting unauthenticated, cross-origin, cross-tenant, and offline mutations fail-closed (asserted in TestSingleCommandRouteRendersCanonicalSixViewsWithIndependentOwnerACL).",
       "audited_commit": "e1559b03a2c92e860a88a7b3dad9a8bef766ce78",

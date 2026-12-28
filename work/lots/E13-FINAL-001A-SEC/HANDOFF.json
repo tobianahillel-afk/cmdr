@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "work_unit": "E13-FINAL-001A-SEC",
+  "title": "Lot 1 (P1 Security) — Remediate F01 Indirect Revocation Scrubbing & F02 Transitive Export Authorization",
+  "result": "ACCEPTED",
+  "pull_request": 277,
+  "pr_head_commit": "1f1258b170633f9d962291ecb72a221f38e5719d",
+  "merged_commit": "53cad6b849e02417a4f93380dd39eb445ad322ff",
+  "merged_tree_sha": "5213ddbd3c64988b6bedcf2df2f43befddade801",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "4c0d5045-4fff-4c11-81db-f09240396a0b",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 0,
+    "non_blocking_notes": "All L2 Rounds 1-4 blocking findings resolved with adversarial regressions (asset-ID vs query-ref revocation, ObjectAuthorizerPort across all 6 services, transitive Artifact/Evidence export lineage scrubbing prior to hashing, clean baseline runtime-security-evidence.json anchored to reachable main base); L2_APPROVE at exact final candidate SHA 1f1258b170633f9d962291ecb72a221f38e5719d"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 52291655791,
+      "engineering-kernel-full": 52291655872,
+      "joint-tree-tests": 52291655787
+    },
+    "post_merge_main_runs_verified_success": {
+      "engineering-kernel": 52298505718,
+      "engineering-kernel-full": 52298505701,
+      "joint-tree-tests": 52298505687,
+      "command-investigate-readonly-host": 52298505727,
+      "case-queue-closure": 52298505694,
+      "investigation-timeline-runtime": 52298505635
+    },
+    "additional_closures": [
+      "Remediated P1 F01 (indirect revocation scrubbing across Case, Hypothesis, Artifact, Evidence, Finding, Entity, ObjectLink, Hunt, SavedQuery, and Timeline; recalculated Hypothesis comparison scores/tensions solely from authorized Evidence without mutating canonical records; zero direct-service bypass via deadlock-free ObjectAuthorizerPort)",
+      "Remediated P1 F02 (full transitive ancestor/source/derivative lineage authorization and silent provenance scrubbing prior to IntegrityHash/ManifestDigest computation on Artifact and Evidence exports)",
+      "Settled E12-PROD-006B-SETTLE and reconciled PR #276"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E13-FINAL-002A-APP"
+  ]
+}
