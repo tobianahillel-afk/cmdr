@@ -1,6 +1,7 @@
 package investigationtimeline
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,12 @@ func TestF04_TimelineHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	csrfSecret := []byte("0123456789abcdef0123456789abcdef-timeline-prg")
 	h, err := NewTimelineMutationsHTTPHandler(TimelineMutationsHTTPConfig{
 		Sessions: prov, Checker: prov, Catalog: prov, Entries: prov, Sources: prov, Mutations: mutSvc, CSRFSecret: csrfSecret,
+		ReturnRouteAuthorizer: func(_ context.Context, _ PrincipalIdentity, raw string) (string, bool) {
+			if raw == "/investigate/cases" {
+				return raw, true
+			}
+			return "", false
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewTimelineMutationsHTTPHandler: %v", err)
@@ -253,6 +260,28 @@ func TestF04_TimelineHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	h.ServeHTTP(badPctRec, badPctReq)
 	if badPctRec.Code != http.StatusBadRequest || !strings.Contains(badPctRec.Header().Get("Content-Type"), "text/html") {
 		t.Fatalf("malformed percent-encoding expected 400 HTML, got %d", badPctRec.Code)
+	}
+	// L2 P1-1: Pre-CSRF form-decode 400 HTML errors MUST authorize _return and scrub unverified case_id!
+	rBadDecode := postForm(timelineCreateEntryRoute, "tok-alice", "text/html", url.Values{
+		"_ui_flow": {"prg"},
+		"_return":  {"/settings/secrets/sec-1"},
+		"_case_id": {"case-precsrf-leak-77"},
+		"bogus":    {"1"},
+	})
+	if rBadDecode.Code != http.StatusBadRequest || !strings.Contains(rBadDecode.Header().Get("Content-Type"), "text/html") ||
+		strings.Contains(rBadDecode.Body.String(), "/settings/secrets/sec-1") ||
+		strings.Contains(rBadDecode.Body.String(), "case-precsrf-leak-77") {
+		t.Fatalf("L2 P1-1: timeline decode 400 HTML leaked unverified _return or case_id: %d body=%s", rBadDecode.Code, rBadDecode.Body.String())
+	}
+	rBadUnc := postForm(timelineCreateEntryRoute, "tok-alice", "text/html", url.Values{
+		"_ui_flow":             {"prg"},
+		"_return":              {"/settings/secrets/sec-1"},
+		"_case_id":             {"case-precsrf-leak-88"},
+		"clock_uncertainty_ms": {"not-an-int"},
+	})
+	if rBadUnc.Code != http.StatusBadRequest || strings.Contains(rBadUnc.Body.String(), "/settings/secrets/sec-1") ||
+		strings.Contains(rBadUnc.Body.String(), "case-precsrf-leak-88") {
+		t.Fatalf("L2 P1-1: pre-CSRF invalid-clock-uncertainty leaked _return or case_id: %d body=%s", rBadUnc.Code, rBadUnc.Body.String())
 	}
 }
 

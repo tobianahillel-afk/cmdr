@@ -122,15 +122,23 @@ func (b *workspaceTimelineSessionBridge) resolvePrincipal(req *http.Request) (ti
 
 // NewSameOriginInteractiveHTTPHandler composes the preserved read-only legacy endpoints
 // (/command/work-queue, /command/incident-detail, /case-timeline — completely unchanged)
-// alongside the mounted interactive Command HTML/POST surfaces (/command/incidents*,
-// /command/tasks*, /command/bulk*, /command/escalations*, /command/assignment/*,
-// /command/ownership/*, /command/priority/*, /command/sla/*, /command/freshness/*,
-// /command/views/*) and interactive Investigation Timeline HTML/POST surfaces
-// (/investigate/timeline, /investigate/timeline/entries{,/correct,/dispute}).
+// alongside the mounted interactive Command HTML/POST surfaces and interactive Timeline surfaces.
 func (w *CommandInvestigateWorkspace) NewSameOriginInteractiveHTTPHandler(
 	cmdSessions queue.SessionResolver,
 	tlAuth func(*http.Request) (timeline.PrincipalIdentity, error),
 	csrfSecret []byte,
+) (http.Handler, error) {
+	return w.NewSameOriginInteractiveHTTPHandlerWithReturnAuthorizers(cmdSessions, tlAuth, csrfSecret, nil, nil)
+}
+
+// NewSameOriginInteractiveHTTPHandlerWithReturnAuthorizers composes the Command & Timeline interactive
+// HTTP handler with explicit server-side owner-backed return-route authorizers (F06).
+func (w *CommandInvestigateWorkspace) NewSameOriginInteractiveHTTPHandlerWithReturnAuthorizers(
+	cmdSessions queue.SessionResolver,
+	tlAuth func(*http.Request) (timeline.PrincipalIdentity, error),
+	csrfSecret []byte,
+	cmdRetAuth queue.CommandReturnAuthorizerFunc,
+	tlRetAuth timeline.TimelineReturnAuthorizerFunc,
 ) (http.Handler, error) {
 	if w == nil || cmdSessions == nil || tlAuth == nil {
 		return nil, errors.New("workspace and independent command and timeline session resolvers are required")
@@ -146,21 +154,54 @@ func (w *CommandInvestigateWorkspace) NewSameOriginInteractiveHTTPHandler(
 	if err != nil {
 		return nil, err
 	}
+	if cmdRetAuth == nil {
+		cmdRetAuth = func(ctx context.Context, caller queue.CommandCallerContext, raw string) (string, bool) {
+			switch raw {
+			case "/case-timeline":
+				if ok, err := w.Auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, queue.PermInvestigateCaseRead); err == nil && ok {
+					return raw, true
+				}
+			case "/investigate/timeline":
+				okCase, err1 := w.Auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, queue.PermInvestigateCaseRead)
+				okTL, err2 := w.Auth.HasPermission(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, "perm.shared-capabilities.timeline-entry.read")
+				if err1 == nil && err2 == nil && okCase && okTL {
+					return raw, true
+				}
+			}
+			return "", false
+		}
+	}
+	if tlRetAuth == nil {
+		tlRetAuth = func(ctx context.Context, p timeline.PrincipalIdentity, raw string) (string, bool) {
+			switch raw {
+			case "/command/work-queue", "/command/tasks":
+				if ok, err := w.Auth.HasPermission(ctx, p.ActorRef, p.TenantRef, p.EnvironmentRef, queue.PermCommandRead); err == nil && ok {
+					return raw, true
+				}
+			case "/command/incidents":
+				if ok, err := w.Auth.HasPermission(ctx, p.ActorRef, p.TenantRef, p.EnvironmentRef, queue.PermIncidentRead); err == nil && ok {
+					return raw, true
+				}
+			}
+			return "", false
+		}
+	}
 	cmdMut, err := queue.NewCommandMutationsHTTPHandler(queue.CommandMutationsHTTPConfig{
-		Sessions:      cmdResolver,
-		Store:         w.CommandStore,
-		Owner:         w.CommandOwner,
-		Auth:          w.CommandOwner,
-		QueueSvc:      w.QueueSvc,
-		AssignmentSvc: w.AssignmentSvc,
-		OwnershipSvc:  w.OwnershipSvc,
-		PrioritySvc:   w.PrioritySvc,
-		SLASvc:        w.SLASvc,
-		IncidentSvc:   w.IncidentSvc,
-		TaskSvc:       w.TaskSvc,
-		BulkSvc:       w.BulkSvc,
-		EscalationSvc: w.EscalationSvc,
-		CSRFSecret:    csrfSecret,
+		Sessions:              cmdResolver,
+		Store:                 w.CommandStore,
+		Owner:                 w.CommandOwner,
+		Auth:                  w.CommandOwner,
+		QueueSvc:              w.QueueSvc,
+		AssignmentSvc:         w.AssignmentSvc,
+		OwnershipSvc:          w.OwnershipSvc,
+		PrioritySvc:           w.PrioritySvc,
+		SLASvc:                w.SLASvc,
+		IncidentSvc:           w.IncidentSvc,
+		TaskSvc:               w.TaskSvc,
+		BulkSvc:               w.BulkSvc,
+		EscalationSvc:         w.EscalationSvc,
+		ReturnRouteAuthorizer: cmdRetAuth,
+		CSRFSecret:            csrfSecret,
 	})
 	if err != nil {
 		return nil, err
@@ -176,13 +217,14 @@ func (w *CommandInvestigateWorkspace) NewSameOriginInteractiveHTTPHandler(
 		return nil, err
 	}
 	tlMut, err := timeline.NewTimelineMutationsHTTPHandler(timeline.TimelineMutationsHTTPConfig{
-		Sessions:   tlProvider,
-		Checker:    tlProvider,
-		Catalog:    tlProvider,
-		Entries:    tlProvider,
-		Sources:    tlProvider,
-		Mutations:  w.TimelineMutations,
-		CSRFSecret: csrfSecret,
+		Sessions:              tlProvider,
+		Checker:               tlProvider,
+		Catalog:               tlProvider,
+		Entries:               tlProvider,
+		Sources:               tlProvider,
+		Mutations:             w.TimelineMutations,
+		ReturnRouteAuthorizer: tlRetAuth,
+		CSRFSecret:            csrfSecret,
 	})
 	if err != nil {
 		return nil, err

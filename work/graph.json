@@ -3124,7 +3124,7 @@
       "id": "E13-FINAL-002A-APP",
       "title": "Lot 2 (P2 App Integration) — Unified CMDR HTTP Composition Root (F03) & Complete HTML PRG User Workflows (F04)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E13-FINAL-001A-SEC"
       ],
@@ -3136,7 +3136,7 @@
       "id": "E13-FINAL-003A-SKILL",
       "title": "Lot 3 (P2 CAP-STD-010 & UX) — Transitive Skill Validation (F05), Return-Route Auth (F06), Full Skill UI (F07) & Remove Synthetic ui_state (F08)",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E13-FINAL-002A-APP"
       ],
@@ -3180,7 +3180,7 @@
       "id": "E10-STD-003I-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-003H-REVERIFY",
         "E13-FINAL-001A-SEC"
@@ -3191,7 +3191,7 @@
       "id": "E10-STD-004I-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004H-REVERIFY",
         "E13-FINAL-001A-SEC"
@@ -3202,7 +3202,7 @@
       "id": "E10-STD-005I-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-005H-REVERIFY",
         "E13-FINAL-001A-SEC"
@@ -3213,7 +3213,7 @@
       "id": "E10-STD-015C-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-015B-REVERIFY",
         "E13-FINAL-001A-SEC"
@@ -3224,10 +3224,65 @@
       "id": "E10-STD-010B-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-010 (studio-catalog-runtime) in Lot 2 (E13-FINAL-002A-APP)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-010A-SKILL",
         "E13-FINAL-001A-SEC"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-003J-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-003I-REVERIFY",
+        "E13-FINAL-002A-APP"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-004J-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-004I-REVERIFY",
+        "E13-FINAL-002A-APP"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-005J-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-005I-REVERIFY",
+        "E13-FINAL-002A-APP"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-015D-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-015C-REVERIFY",
+        "E13-FINAL-002A-APP"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-010C-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-010 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-010B-REVERIFY",
+        "E13-FINAL-002A-APP"
       ],
       "unlocks": []
     }

@@ -816,16 +816,21 @@ type ValidateSkillContractRequest struct {
 	CorrelationID string `json:"correlation_id,omitempty"`
 }
 
-// SkillDependencyCheckStatus records the exact live resolution result for one Tool or Skill dependency.
+// SkillDependencyCheckStatus records the exact live resolution result for one direct or transitive Tool or Skill dependency.
 type SkillDependencyCheckStatus struct {
-	Kind                string `json:"kind"` // "tool" or "skill"
-	RefID               string `json:"ref_id"`
-	PinnedVersion       string `json:"pinned_version"`
-	Required            bool   `json:"required"`
-	Status              string `json:"status"` // "resolved", "missing", "incompatible-version", "unavailable", "cycle-detected"
-	Substituted         bool   `json:"substituted"`
-	ToolInvokeInherited bool   `json:"tool_invoke_inherited"`
-	Reason              string `json:"reason,omitempty"`
+	Kind                string   `json:"kind"` // "tool" or "skill"
+	RefID               string   `json:"ref_id"`
+	PinnedVersion       string   `json:"pinned_version"`
+	Required            bool     `json:"required"`
+	EffectiveRequired   bool     `json:"effective_required"`
+	Transitive          bool     `json:"transitive,omitempty"`
+	Depth               int      `json:"depth,omitempty"` // 1 = direct, >= 2 = transitive
+	ViaPath             []string `json:"via_path,omitempty"`
+	LifecycleState      string   `json:"lifecycle_state,omitempty"`
+	Status              string   `json:"status"` // "resolved", "deprecated", "superseded", "missing", "incompatible-version", "unavailable", "cycle-detected"
+	Substituted         bool     `json:"substituted"`
+	ToolInvokeInherited bool     `json:"tool_invoke_inherited"`
+	Reason              string   `json:"reason,omitempty"`
 }
 
 // SkillValidationResult captures deterministic CAP-STD-010 §13/§22/§25 validation outcomes.
@@ -905,12 +910,19 @@ func (r SkillConsumerReference) MarshalJSON() ([]byte, error) {
 // CAP-STD-010 SkillService
 // -------------------------------------------------------------------------
 
+// SkillReturnAuthorizerResolver resolves an owner-authority-backed ReturnRouteAuthorizer
+// and RouteRegistry for cross-product Skill consumer projections (F06).
+type SkillReturnAuthorizerResolver func(ctx context.Context, auth AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry)
+
 // SkillService implements canonical CAP-STD-010 Skill definition, deterministic validation,
 // versioned lifecycle management, and non-inheriting consumer reference projection.
 type SkillService struct {
-	store     SkillStore
-	toolStore ToolStore
-	now       func() time.Time
+	store                  SkillStore
+	toolStore              ToolStore
+	catalogStore           Store
+	toolCallStore          ToolCallStore
+	consumerReturnResolver SkillReturnAuthorizerResolver
+	now                    func() time.Time
 }
 
 // NewSkillService constructs a fail-closed SkillService backed by durable SkillStore and live ToolStore.
@@ -920,6 +932,30 @@ func NewSkillService(store SkillStore, toolStore ToolStore) *SkillService {
 		toolStore: toolStore,
 		now:       func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// WithCatalogStore wires the live Studio catalog store for server-side /studio/library return authorization (F06).
+func (s *SkillService) WithCatalogStore(store Store) *SkillService {
+	if s != nil {
+		s.catalogStore = store
+	}
+	return s
+}
+
+// WithToolCallStore wires the live Studio tool-call store for server-side /studio/tool-calls return authorization (F06).
+func (s *SkillService) WithToolCallStore(store ToolCallStore) *SkillService {
+	if s != nil {
+		s.toolCallStore = store
+	}
+	return s
+}
+
+// WithConsumerReturnAuthorizerResolver wires the owner-authority-backed cross-product return authorizer and registry (F06).
+func (s *SkillService) WithConsumerReturnAuthorizerResolver(fn SkillReturnAuthorizerResolver) *SkillService {
+	if s != nil {
+		s.consumerReturnResolver = fn
+	}
+	return s
 }
 
 // WithClock overrides the service clock for deterministic testing.
@@ -1223,7 +1259,7 @@ func normalizeSkillToolDeps(in []SkillToolDependencyRef) ([]SkillToolDependencyR
 		return nil, nil
 	}
 	out := make([]SkillToolDependencyRef, 0, len(in))
-	seen := make(map[string]bool, len(in))
+	seenIdx := make(map[string]int, len(in))
 	for _, dep := range in {
 		if validateStoreIdentifier(dep.ToolID, "tool_id") != nil || isWildcardScopeSelector(dep.ToolID) {
 			return nil, ErrInvalidIdentifier
@@ -1236,10 +1272,14 @@ func normalizeSkillToolDeps(in []SkillToolDependencyRef) ([]SkillToolDependencyR
 			return nil, ErrInvalidInput
 		}
 		key := dep.ToolID + "@" + ver
-		if seen[key] {
+		if idx, exists := seenIdx[key]; exists {
+			out[idx].Required = out[idx].Required || dep.Required
+			if out[idx].Purpose == "" && strings.TrimSpace(dep.Purpose) != "" {
+				out[idx].Purpose = strings.TrimSpace(dep.Purpose)
+			}
 			continue
 		}
-		seen[key] = true
+		seenIdx[key] = len(out)
 		out = append(out, SkillToolDependencyRef{
 			ToolID:               strings.TrimSpace(dep.ToolID),
 			PinnedVersion:        ver,
@@ -1256,7 +1296,7 @@ func normalizeSkillSkillDeps(in []SkillDependencyRef) ([]SkillDependencyRef, err
 		return nil, nil
 	}
 	out := make([]SkillDependencyRef, 0, len(in))
-	seen := make(map[string]bool, len(in))
+	seenIdx := make(map[string]int, len(in))
 	for _, dep := range in {
 		if validateStoreIdentifier(dep.SkillID, "skill_id") != nil || isWildcardScopeSelector(dep.SkillID) {
 			return nil, ErrInvalidIdentifier
@@ -1269,10 +1309,14 @@ func normalizeSkillSkillDeps(in []SkillDependencyRef) ([]SkillDependencyRef, err
 			return nil, ErrInvalidInput
 		}
 		key := dep.SkillID + "@" + ver
-		if seen[key] {
+		if idx, exists := seenIdx[key]; exists {
+			out[idx].Required = out[idx].Required || dep.Required
+			if out[idx].Purpose == "" && strings.TrimSpace(dep.Purpose) != "" {
+				out[idx].Purpose = strings.TrimSpace(dep.Purpose)
+			}
 			continue
 		}
-		seen[key] = true
+		seenIdx[key] = len(out)
 		out = append(out, SkillDependencyRef{
 			SkillID:       strings.TrimSpace(dep.SkillID),
 			PinnedVersion: ver,
@@ -1843,10 +1887,36 @@ func (s *SkillService) ValidateSkillContract(ctx context.Context, auth AuthConte
 		return nil, NewAssetNotFoundError(req.SkillID, req.TenantRef, corrID)
 	}
 
-	return s.evaluateSkillContract(ctx, auth, skill, corrID), nil
+	return s.evaluateSkillContract(ctx, auth, skill, req.AIEnabled, corrID), nil
 }
 
-func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthContext, skill *SkillDefinition, corrID string) *SkillValidationResult {
+const (
+	maxSkillDepGraphDepth = 32
+	maxSkillDepGraphNodes = 256
+)
+
+func skillDepStatusSeverity(st string) int {
+	switch st {
+	case "cycle-detected":
+		return 7
+	case "missing":
+		return 6
+	case "incompatible-version":
+		return 5
+	case "unavailable":
+		return 4
+	case "superseded":
+		return 3
+	case "deprecated":
+		return 2
+	case "resolved":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthContext, skill *SkillDefinition, aiEnabled bool, corrID string) *SkillValidationResult {
 	res := &SkillValidationResult{
 		SkillID:                        skill.ID,
 		Version:                        skill.Version.SemVer,
@@ -1865,59 +1935,121 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 	hasStructuralErr := false
 	hasDependencyGap := false
 
+	depIndex := make(map[string]int)
+	missingSeen := make(map[string]bool)
+	issueSeen := make(map[string]bool)
+
+	addIssue := func(iss ValidationIssue) {
+		k := iss.Field + "|" + iss.Code + "|" + string(iss.Severity) + "|" + iss.Message
+		if !issueSeen[k] {
+			issueSeen[k] = true
+			res.Issues = append(res.Issues, iss)
+		}
+	}
+	addMissing := func(ref string) {
+		if !missingSeen[ref] {
+			missingSeen[ref] = true
+			res.MissingDependencies = append(res.MissingDependencies, ref)
+		}
+	}
+	recordDep := func(chk SkillDependencyCheckStatus) {
+		chk.Substituted = false
+		chk.ToolInvokeInherited = false
+		key := chk.Kind + ":" + chk.RefID + "@" + chk.PinnedVersion
+		if idx, exists := depIndex[key]; exists {
+			prev := res.Dependencies[idx]
+			prev.Required = prev.Required || chk.Required
+			prev.EffectiveRequired = prev.EffectiveRequired || chk.EffectiveRequired
+			if chk.Depth > 0 && (prev.Depth == 0 || chk.Depth < prev.Depth) {
+				prev.Depth = chk.Depth
+				prev.Transitive = chk.Depth > 1
+				prev.ViaPath = append([]string(nil), chk.ViaPath...)
+			}
+			if skillDepStatusSeverity(chk.Status) > skillDepStatusSeverity(prev.Status) {
+				prev.Status = chk.Status
+				prev.Reason = chk.Reason
+				if chk.LifecycleState != "" {
+					prev.LifecycleState = chk.LifecycleState
+				}
+			}
+			res.Dependencies[idx] = prev
+			return
+		}
+		depIndex[key] = len(res.Dependencies)
+		res.Dependencies = append(res.Dependencies, chk)
+	}
+
 	// 1. Structural contract & boundary checks (Skill != Tool != Workflow != Agent).
 	if bIssues := validateSkillBoundary(skill.Boundary); len(bIssues) > 0 {
-		res.Issues = append(res.Issues, bIssues...)
+		for _, bi := range bIssues {
+			addIssue(bi)
+		}
 		hasStructuralErr = true
 	}
 	if strings.TrimSpace(skill.Purpose) == "" {
-		res.Issues = append(res.Issues, ValidationIssue{Field: "purpose", Code: "missing-purpose", Severity: "error", Message: "Skill purpose is required (CAP-STD-010 §8)"})
+		addIssue(ValidationIssue{Field: "purpose", Code: "missing-purpose", Severity: "error", Message: "Skill purpose is required (CAP-STD-010 §8)"})
 		hasStructuralErr = true
 	}
 	if strings.TrimSpace(skill.BehaviorSummary) == "" {
-		res.Issues = append(res.Issues, ValidationIssue{Field: "behavior_summary", Code: "missing-behavior", Severity: "error", Message: "Reusable behavior contract is required"})
+		addIssue(ValidationIssue{Field: "behavior_summary", Code: "missing-behavior", Severity: "error", Message: "Reusable behavior contract is required"})
 		hasStructuralErr = true
 	}
 	if len(skill.IntendedConsumers) == 0 {
-		res.Issues = append(res.Issues, ValidationIssue{Field: "intended_consumers", Code: "missing-consumers", Severity: "error", Message: "Intended consumers are required (CAP-STD-010 §8)"})
+		addIssue(ValidationIssue{Field: "intended_consumers", Code: "missing-consumers", Severity: "error", Message: "Intended consumers are required (CAP-STD-010 §8)"})
 		hasStructuralErr = true
 	}
 	if len(skill.Constraints.PermissionLimits) == 0 {
-		res.Issues = append(res.Issues, ValidationIssue{Field: "constraints.permission_limits", Code: "missing-constraints", Severity: "error", Message: "Permission constraints are required before availability claim (CAP-STD-010 §8)"})
+		addIssue(ValidationIssue{Field: "constraints.permission_limits", Code: "missing-constraints", Severity: "error", Message: "Permission constraints are required before availability claim (CAP-STD-010 §8)"})
 		hasStructuralErr = true
 	}
 	if skill.Owner.IsUnknown || strings.TrimSpace(skill.Owner.OwnerID) == "" || skill.Owner.OwnerID == "unknown" {
-		res.Issues = append(res.Issues, ValidationIssue{Field: "owner", Code: "owner-unknown", Severity: "error", Message: "Explicit Skill owner is required before availability claim (REQ-OBJ-009 / CAP-STD-010 §7)"})
+		addIssue(ValidationIssue{Field: "owner", Code: "owner-unknown", Severity: "error", Message: "Explicit Skill owner is required before availability claim (REQ-OBJ-009 / CAP-STD-010 §7)"})
 		hasStructuralErr = true
 	}
 	if skill.Constraints.IsAIPowered && (!skill.Constraints.HasNonAIFallback || strings.TrimSpace(skill.Constraints.NonAIFallbackDescription) == "") {
-		res.Issues = append(res.Issues, ValidationIssue{Field: "constraints.non_ai_fallback", Code: "missing-non-ai-fallback", Severity: "error", Message: "AI-powered Skill must document an explicit non-AI fallback path (REQ-AI-002 / CAP-STD-010 §3, §25 Given 3)"})
+		addIssue(ValidationIssue{Field: "constraints.non_ai_fallback", Code: "missing-non-ai-fallback", Severity: "error", Message: "AI-powered Skill must document an explicit non-AI fallback path (REQ-AI-002 / CAP-STD-010 §3, §25 Given 3)"})
 		hasStructuralErr = true
 	}
 	if pIssues := append(validateSkillParameters("input_schema", skill.InputSchema), validateSkillParameters("output_schema", skill.OutputSchema)...); len(pIssues) > 0 {
-		res.Issues = append(res.Issues, pIssues...)
+		for _, pi := range pIssues {
+			addIssue(pi)
+		}
 		hasStructuralErr = true
 	}
 
-	// 2. Live Tool dependency verification (NEVER inherits Tool invoke permissions, NEVER substitutes!).
-	for _, td := range skill.ToolDependencies {
+	// 2. Recursive versioned dependency validation over id@version (F05):
+	// handles direct + transitive chains, diamonds (upgrading optional->required),
+	// multi-deps, optional/required propagation, cycles at any depth, historical versions,
+	// live revocation, deprecated warnings, superseded gaps, and AI-off fallback checks.
+	evalToolDep := func(cur *SkillDefinition, td SkillToolDependencyRef, depth int, via []string, effReq bool) {
 		chk := SkillDependencyCheckStatus{
 			Kind:                "tool",
 			RefID:               td.ToolID,
 			PinnedVersion:       td.PinnedVersion,
 			Required:            td.Required,
+			EffectiveRequired:   effReq,
+			Transitive:          depth > 1,
+			Depth:               depth,
+			ViaPath:             append([]string(nil), via...),
 			Substituted:         false,
 			ToolInvokeInherited: false,
+		}
+		refKey := fmt.Sprintf("tool:%s@%s", td.ToolID, td.PinnedVersion)
+		recordGap := func(code string) {
+			if effReq {
+				hasDependencyGap = true
+				addMissing(refKey)
+				addIssue(ValidationIssue{Field: "tool_dependencies", Code: code, Severity: "error", Message: chk.Reason})
+			} else {
+				addIssue(ValidationIssue{Field: "tool_dependencies", Code: code, Severity: "warning", Message: chk.Reason})
+			}
 		}
 		if s.toolStore == nil {
 			chk.Status = "missing"
 			chk.Reason = "tool dependency registry unavailable; no silent substitution performed"
-			if td.Required {
-				hasDependencyGap = true
-				res.MissingDependencies = append(res.MissingDependencies, fmt.Sprintf("tool:%s@%s", td.ToolID, td.PinnedVersion))
-			}
-			res.Dependencies = append(res.Dependencies, chk)
-			continue
+			recordGap("missing-dependency")
+			recordDep(chk)
+			return
 		}
 		var (
 			toolDef *ToolDefinition
@@ -1928,125 +2060,233 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 		}
 		if toolDef == nil {
 			latestTool, lErr := s.toolStore.Get(ctx, skill.TenantID, td.ToolID)
-			if lErr == nil && latestTool != nil && EnvironmentVisibleToCaller(auth, latestTool.EnvironmentID) && dependencyEnvCompatible(skill.EnvironmentID, latestTool.EnvironmentID) {
+			if lErr == nil && latestTool != nil &&
+				EnvironmentVisibleToCaller(auth, latestTool.EnvironmentID) &&
+				dependencyEnvCompatible(cur.EnvironmentID, latestTool.EnvironmentID) &&
+				dependencyEnvCompatible(skill.EnvironmentID, latestTool.EnvironmentID) {
 				if latestTool.Version.SemVer == td.PinnedVersion {
 					toolDef = latestTool
 					tErr = nil
 				} else {
 					chk.Status = "incompatible-version"
+					chk.LifecycleState = string(latestTool.FunctionalState)
 					chk.Reason = fmt.Sprintf("pinned tool version %s does not match active version %s; no silent upgrade or substitution", td.PinnedVersion, latestTool.Version.SemVer)
-					if td.Required {
-						hasDependencyGap = true
-						res.MissingDependencies = append(res.MissingDependencies, fmt.Sprintf("tool:%s@%s", td.ToolID, td.PinnedVersion))
-						res.Issues = append(res.Issues, ValidationIssue{
-							Field: "tool_dependencies", Code: "incompatible-dependency-version", Severity: "error", Message: chk.Reason,
-						})
-					}
-					res.Dependencies = append(res.Dependencies, chk)
-					continue
+					recordGap("incompatible-dependency-version")
+					recordDep(chk)
+					return
 				}
 			}
 		}
-		if tErr != nil || toolDef == nil || !EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) || !dependencyEnvCompatible(skill.EnvironmentID, toolDef.EnvironmentID) {
+		if tErr != nil || toolDef == nil ||
+			!EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) ||
+			!dependencyEnvCompatible(cur.EnvironmentID, toolDef.EnvironmentID) ||
+			!dependencyEnvCompatible(skill.EnvironmentID, toolDef.EnvironmentID) {
 			chk.Status = "missing"
 			chk.Reason = fmt.Sprintf("referenced tool %s@%s is missing in active tenant/environment; no silent substitution", td.ToolID, td.PinnedVersion)
-			if td.Required {
-				hasDependencyGap = true
-				res.MissingDependencies = append(res.MissingDependencies, fmt.Sprintf("tool:%s@%s", td.ToolID, td.PinnedVersion))
-				res.Issues = append(res.Issues, ValidationIssue{
-					Field: "tool_dependencies", Code: "missing-dependency", Severity: "error", Message: chk.Reason,
-				})
-			}
-			res.Dependencies = append(res.Dependencies, chk)
-			continue
+			recordGap("missing-dependency")
+			recordDep(chk)
+			return
 		}
-		if toolDef.FunctionalState == ToolStateDisabled || toolDef.FunctionalState == ToolStateDraft {
+		chk.LifecycleState = string(toolDef.FunctionalState)
+		switch toolDef.FunctionalState {
+		case ToolStateDraft, ToolStateReviewReady, ToolStateDisabled:
 			chk.Status = "unavailable"
 			chk.Reason = fmt.Sprintf("referenced tool %s@%s is in state %q and not available for Skill reuse", td.ToolID, td.PinnedVersion, toolDef.FunctionalState)
-			if td.Required {
-				hasDependencyGap = true
-				res.MissingDependencies = append(res.MissingDependencies, fmt.Sprintf("tool:%s@%s", td.ToolID, td.PinnedVersion))
-				res.Issues = append(res.Issues, ValidationIssue{
-					Field: "tool_dependencies", Code: "unavailable-dependency", Severity: "error", Message: chk.Reason,
-				})
-			}
-			res.Dependencies = append(res.Dependencies, chk)
-			continue
+			recordGap("unavailable-dependency")
+		case ToolStateSuperseded:
+			chk.Status = "superseded"
+			chk.Reason = fmt.Sprintf("referenced tool %s@%s is superseded; no silent upgrade or substitution", td.ToolID, td.PinnedVersion)
+			recordGap("superseded-dependency")
+		case ToolStateDeprecated:
+			chk.Status = "deprecated"
+			chk.Reason = fmt.Sprintf("referenced tool %s@%s is deprecated; pinned version retained without silent upgrade", td.ToolID, td.PinnedVersion)
+			addIssue(ValidationIssue{Field: "tool_dependencies", Code: "deprecated-dependency", Severity: "warning", Message: chk.Reason})
+		default:
+			chk.Status = "resolved"
+			chk.Reason = "tool contract verified; Tool invoke permission is NOT inherited by Skill"
 		}
-		chk.Status = "resolved"
-		chk.Reason = "tool contract verified; Tool invoke permission is NOT inherited by Skill"
-		res.Dependencies = append(res.Dependencies, chk)
+		recordDep(chk)
 	}
 
-	// 3. Live Skill dependency verification + DFS transitive cycle detection (CAP-STD-010 §22).
+	rootKey := skillVersionNodeKey(skill.ID, skill.Version.SemVer)
 	cycleMembers := make(map[string]bool)
 	if cyclePath := s.detectSkillCycle(ctx, auth, skill); len(cyclePath) > 0 {
 		res.CyclePath = cyclePath
-		for _, id := range cyclePath {
-			cycleMembers[id] = true
+		for _, k := range cyclePath {
+			cycleMembers[k] = true
 		}
 		hasStructuralErr = true
-		res.Issues = append(res.Issues, ValidationIssue{
+		addIssue(ValidationIssue{
 			Field:    "skill_dependencies",
 			Code:     "skill-dependency-cycle",
 			Severity: "error",
 			Message:  fmt.Sprintf("Skill dependency cycle detected: %s (CAP-STD-010 §22)", strings.Join(cyclePath, " -> ")),
 		})
 	}
-	for _, sd := range skill.SkillDependencies {
-		chk := SkillDependencyCheckStatus{
-			Kind:                "skill",
-			RefID:               sd.SkillID,
-			PinnedVersion:       sd.PinnedVersion,
-			Required:            sd.Required,
-			Substituted:         false,
-			ToolInvokeInherited: false,
+	inStack := map[string]bool{rootKey: true}
+	stack := []string{rootKey}
+	visitedStrength := map[string]int{rootKey: 2} // 0=unvisited, 1=optional-only, 2=required
+	walkedSteps := 0
+
+	var walkNode func(cur *SkillDefinition, depth int, parentReq bool)
+	walkNode = func(cur *SkillDefinition, depth int, parentReq bool) {
+		if cur == nil {
+			return
 		}
-		depSkill, dErr := s.store.GetByVersion(ctx, skill.TenantID, sd.SkillID, sd.PinnedVersion)
-		if dErr != nil || depSkill == nil || !EnvironmentVisibleToCaller(auth, depSkill.EnvironmentID) || !dependencyEnvCompatible(skill.EnvironmentID, depSkill.EnvironmentID) {
-			latestDep, lErr := s.store.Get(ctx, skill.TenantID, sd.SkillID)
-			if lErr == nil && latestDep != nil && EnvironmentVisibleToCaller(auth, latestDep.EnvironmentID) && dependencyEnvCompatible(skill.EnvironmentID, latestDep.EnvironmentID) {
-				chk.Status = "incompatible-version"
-				chk.Reason = fmt.Sprintf("pinned skill version %s does not exist (active version %s); no silent upgrade", sd.PinnedVersion, latestDep.Version.SemVer)
-			} else {
-				chk.Status = "missing"
-				chk.Reason = fmt.Sprintf("referenced skill %s@%s is missing in active tenant/environment; no silent substitution", sd.SkillID, sd.PinnedVersion)
+		if depth > maxSkillDepGraphDepth || walkedSteps >= maxSkillDepGraphNodes {
+			hasStructuralErr = true
+			addIssue(ValidationIssue{
+				Field:    "skill_dependencies",
+				Code:     "dependency-graph-limit-exceeded",
+				Severity: "error",
+				Message:  "Skill dependency graph exceeded safe bounded traversal limit",
+			})
+			return
+		}
+		walkedSteps++
+
+		via := append([]string(nil), stack...)
+		for _, td := range cur.ToolDependencies {
+			evalToolDep(cur, td, depth, via, parentReq && td.Required)
+		}
+
+		for _, sd := range cur.SkillDependencies {
+			effReq := parentReq && sd.Required
+			depKey := skillVersionNodeKey(sd.SkillID, sd.PinnedVersion)
+			refKey := "skill:" + depKey
+			chk := SkillDependencyCheckStatus{
+				Kind:                "skill",
+				RefID:               sd.SkillID,
+				PinnedVersion:       sd.PinnedVersion,
+				Required:            sd.Required,
+				EffectiveRequired:   effReq,
+				Transitive:          depth > 1,
+				Depth:               depth,
+				ViaPath:             append([]string(nil), via...),
+				Substituted:         false,
+				ToolInvokeInherited: false,
 			}
-			if sd.Required {
-				hasDependencyGap = true
-				res.MissingDependencies = append(res.MissingDependencies, fmt.Sprintf("skill:%s@%s", sd.SkillID, sd.PinnedVersion))
-				res.Issues = append(res.Issues, ValidationIssue{
-					Field: "skill_dependencies", Code: "missing-dependency", Severity: "error", Message: chk.Reason,
+			recordGap := func(code string) {
+				if effReq {
+					hasDependencyGap = true
+					addMissing(refKey)
+					addIssue(ValidationIssue{Field: "skill_dependencies", Code: code, Severity: "error", Message: chk.Reason})
+				} else {
+					addIssue(ValidationIssue{Field: "skill_dependencies", Code: code, Severity: "warning", Message: chk.Reason})
+				}
+			}
+
+			if inStack[depKey] || cycleMembers[depKey] {
+				cyc := res.CyclePath
+				if inStack[depKey] {
+					for idx, k := range stack {
+						if k == depKey {
+							cyc = append([]string(nil), stack[idx:]...)
+							cyc = append(cyc, depKey)
+							break
+						}
+					}
+					if len(res.CyclePath) == 0 {
+						res.CyclePath = cyc
+					}
+				}
+				hasStructuralErr = true
+				chk.Status = "cycle-detected"
+				chk.Reason = fmt.Sprintf("referenced skill %s participates in dependency cycle (%s)", depKey, strings.Join(cyc, " -> "))
+				addIssue(ValidationIssue{
+					Field:    "skill_dependencies",
+					Code:     "skill-dependency-cycle",
+					Severity: "error",
+					Message:  fmt.Sprintf("Skill dependency cycle detected: %s (CAP-STD-010 §22)", strings.Join(cyc, " -> ")),
 				})
+				recordDep(chk)
+				continue
 			}
-			res.Dependencies = append(res.Dependencies, chk)
-			continue
-		}
-		if cycleMembers[skillVersionNodeKey(sd.SkillID, sd.PinnedVersion)] {
-			chk.Status = "cycle-detected"
-			chk.Reason = fmt.Sprintf("referenced skill %s@%s participates in dependency cycle (%s)", sd.SkillID, sd.PinnedVersion, strings.Join(res.CyclePath, " -> "))
-			res.Dependencies = append(res.Dependencies, chk)
-			continue
-		}
-		if depSkill.FunctionalState == SkillStateDisabled || depSkill.FunctionalState == SkillStateDraft || depSkill.FunctionalState == SkillStatePartial {
-			chk.Status = "unavailable"
-			chk.Reason = fmt.Sprintf("referenced skill %s@%s is in state %q and cannot satisfy required dependency", sd.SkillID, sd.PinnedVersion, depSkill.FunctionalState)
-			if sd.Required {
-				hasDependencyGap = true
-				res.MissingDependencies = append(res.MissingDependencies, fmt.Sprintf("skill:%s@%s", sd.SkillID, sd.PinnedVersion))
-				res.Issues = append(res.Issues, ValidationIssue{
-					Field: "skill_dependencies", Code: "unavailable-dependency", Severity: "error", Message: chk.Reason,
-				})
+
+			depSkill, dErr := s.store.GetByVersion(ctx, skill.TenantID, sd.SkillID, sd.PinnedVersion)
+			if dErr != nil || depSkill == nil ||
+				!EnvironmentVisibleToCaller(auth, depSkill.EnvironmentID) ||
+				!dependencyEnvCompatible(cur.EnvironmentID, depSkill.EnvironmentID) ||
+				!dependencyEnvCompatible(skill.EnvironmentID, depSkill.EnvironmentID) {
+				latestDep, lErr := s.store.Get(ctx, skill.TenantID, sd.SkillID)
+				if lErr == nil && latestDep != nil &&
+					EnvironmentVisibleToCaller(auth, latestDep.EnvironmentID) &&
+					dependencyEnvCompatible(cur.EnvironmentID, latestDep.EnvironmentID) &&
+					dependencyEnvCompatible(skill.EnvironmentID, latestDep.EnvironmentID) {
+					chk.Status = "incompatible-version"
+					chk.LifecycleState = string(latestDep.FunctionalState)
+					chk.Reason = fmt.Sprintf("pinned skill version %s does not exist (active version %s); no silent upgrade", sd.PinnedVersion, latestDep.Version.SemVer)
+					recordGap("incompatible-dependency-version")
+				} else {
+					chk.Status = "missing"
+					chk.Reason = fmt.Sprintf("referenced skill %s is missing in active tenant/environment; no silent substitution", depKey)
+					recordGap("missing-dependency")
+				}
+				recordDep(chk)
+				continue
 			}
-			res.Dependencies = append(res.Dependencies, chk)
-			continue
+
+			chk.LifecycleState = string(depSkill.FunctionalState)
+			switch depSkill.FunctionalState {
+			case SkillStateDraft, SkillStateReviewReady, SkillStatePartial, SkillStateDisabled:
+				chk.Status = "unavailable"
+				chk.Reason = fmt.Sprintf("referenced skill %s is in state %q and cannot satisfy required dependency", depKey, depSkill.FunctionalState)
+				recordGap("unavailable-dependency")
+				recordDep(chk)
+				continue
+			case SkillStateSuperseded:
+				chk.Status = "superseded"
+				chk.Reason = fmt.Sprintf("referenced skill %s is superseded by %q; no silent upgrade or substitution", depKey, depSkill.SupersededBy)
+				recordGap("superseded-dependency")
+				recordDep(chk)
+				continue
+			case SkillStateDeprecated:
+				chk.Status = "deprecated"
+				chk.Reason = fmt.Sprintf("referenced skill %s is deprecated; pinned version retained without silent upgrade", depKey)
+				addIssue(ValidationIssue{Field: "skill_dependencies", Code: "deprecated-dependency", Severity: "warning", Message: chk.Reason})
+			default:
+				chk.Status = "resolved"
+				chk.Reason = "skill dependency verified"
+			}
+
+			// Transitive AI-off fallback enforcement (REQ-AI-002 / CAP-STD-010 §25 Given 3 / F05).
+			if depSkill.Constraints.IsAIPowered && (!depSkill.Constraints.HasNonAIFallback || strings.TrimSpace(depSkill.Constraints.NonAIFallbackDescription) == "") {
+				if effReq {
+					if !aiEnabled {
+						chk.Status = "unavailable"
+						chk.Reason = fmt.Sprintf("referenced AI-powered skill %s lacks non-AI fallback with ai_enabled=false; no silent substitution", depKey)
+						hasDependencyGap = true
+						addMissing(refKey)
+						addIssue(ValidationIssue{Field: "constraints.non_ai_fallback", Code: "missing-non-ai-fallback", Severity: "error", Message: chk.Reason})
+					} else {
+						addIssue(ValidationIssue{Field: "constraints.non_ai_fallback", Code: "missing-non-ai-fallback", Severity: "warning", Message: fmt.Sprintf("referenced AI-powered skill %s lacks documented non-AI fallback", depKey)})
+					}
+				} else {
+					addIssue(ValidationIssue{Field: "constraints.non_ai_fallback", Code: "missing-non-ai-fallback", Severity: "warning", Message: fmt.Sprintf("optional AI-powered skill %s lacks documented non-AI fallback", depKey)})
+				}
+			}
+
+			recordDep(chk)
+
+			reqStrength := 1
+			if effReq {
+				reqStrength = 2
+			}
+			if visitedStrength[depKey] >= reqStrength {
+				continue
+			}
+			visitedStrength[depKey] = reqStrength
+			inStack[depKey] = true
+			stack = append(stack, depKey)
+			walkNode(depSkill, depth+1, effReq)
+			stack = stack[:len(stack)-1]
+			delete(inStack, depKey)
 		}
-		chk.Status = "resolved"
-		chk.Reason = "skill dependency verified"
-		res.Dependencies = append(res.Dependencies, chk)
 	}
 
-	// CAP-STD-010 §25 Given 2: missing or unavailable required dependency yields explicit Partial without substitution!
+	walkNode(skill, 1, true)
+
+	// CAP-STD-010 §25 Given 2: missing or unavailable required direct/transitive dependency yields explicit Partial without substitution!
 	if hasDependencyGap {
 		res.Valid = false
 		res.ResolvedState = SkillStatePartial
@@ -2072,12 +2312,14 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 	var cycle []string
 	visited := make(map[string]int) // 0=unvisited, 1=visiting, 2=done keyed by (skillID@version)
 	stack := make([]string, 0, 8)
+	nodes := 0
 
-	var dfs func(cur *SkillDefinition) bool
-	dfs = func(cur *SkillDefinition) bool {
-		if cur == nil {
+	var dfs func(cur *SkillDefinition, depth int) bool
+	dfs = func(cur *SkillDefinition, depth int) bool {
+		if cur == nil || depth > maxSkillDepGraphDepth || nodes >= maxSkillDepGraphNodes {
 			return false
 		}
+		nodes++
 		curKey := skillVersionNodeKey(cur.ID, cur.Version.SemVer)
 		visited[curKey] = 1
 		stack = append(stack, curKey)
@@ -2096,10 +2338,12 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 				continue
 			}
 			next, err := s.store.GetByVersion(ctx, cur.TenantID, dep.SkillID, dep.PinnedVersion)
-			if err != nil || next == nil || !EnvironmentVisibleToCaller(auth, next.EnvironmentID) || !dependencyEnvCompatible(root.EnvironmentID, next.EnvironmentID) {
+			if err != nil || next == nil || !EnvironmentVisibleToCaller(auth, next.EnvironmentID) ||
+				!dependencyEnvCompatible(cur.EnvironmentID, next.EnvironmentID) ||
+				!dependencyEnvCompatible(root.EnvironmentID, next.EnvironmentID) {
 				continue
 			}
-			if dfs(next) {
+			if dfs(next, depth+1) {
 				return true
 			}
 		}
@@ -2108,7 +2352,7 @@ func (s *SkillService) detectSkillCycle(ctx context.Context, auth AuthContext, r
 		return false
 	}
 
-	dfs(root)
+	dfs(root, 0)
 	return cycle
 }
 
@@ -2205,7 +2449,7 @@ func (s *SkillService) TransitionSkillState(ctx context.Context, auth AuthContex
 
 	var valRes *SkillValidationResult
 	if req.TargetState == SkillStateReviewReady || req.TargetState == SkillStateAvailable {
-		valRes = s.evaluateSkillContract(ctx, auth, existing, corrID)
+		valRes = s.evaluateSkillContract(ctx, auth, existing, false, corrID)
 		if !valRes.Valid {
 			return nil, valRes, NewError(ErrorCodeInvalidInput,
 				fmt.Sprintf("cannot transition Skill %q to %q: contract validation failed (resolved_state=%s, missing_deps=%d)",
@@ -2284,38 +2528,21 @@ func normalizeSkillConsumerProduct(raw string) (string, bool) {
 	}
 }
 
-// skillConsumerReturnRegistry extends StudioRouteRegistry with registered read-only Command/Investigate
-// collection return routes so same-tenant consumer projections validate both ref.ReturnOrigin and
-// ref.ContextEnvelope.ReturnOrigin through one authoritative server-side policy (P1-1).
-var skillConsumerRouteRegistry = func() *contextenvelope.RouteRegistry {
-	entries := append(StudioMountedRoutes(),
-		contextenvelope.RouteEntry{Path: "/studio", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioLibraryRead}},
-		contextenvelope.RouteEntry{Path: "/studio/builder", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceDomainContract, RequiredPermissions: []string{PermStudioBuilderRead}},
-		contextenvelope.RouteEntry{Path: "/command/work-queue", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/command/incident-detail", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/command/incidents", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/command/tasks", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/investigate/event-search", OwnerModule: "event-inspection-host", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/investigate/cases", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/investigate/hunts", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/investigate/saved-queries", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-		contextenvelope.RouteEntry{Path: "/investigate/timeline", OwnerModule: "investigation-timeline", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
-	)
-	reg, err := contextenvelope.NewRouteRegistry(entries...)
-	if err != nil {
-		panic("invalid skillConsumerRouteRegistry: " + err.Error())
-	}
-	return reg
-}()
-
+// skillConsumerReturnAuthorizer delegates Studio return routes to live StudioReturnRouteAuthorizer
+// (backed by catalog, tool, tool-call, and skill stores) and delegates foreign-product routes strictly
+// to the wired owner-authority-backed ReturnRouteAuthorizer, failing closed whenever absent or denied (F06).
 type skillConsumerReturnAuthorizer struct {
-	studioAuth      *StudioReturnRouteAuthorizer
-	consumerProduct string
-	auth            AuthContext
+	studioAuth  *StudioReturnRouteAuthorizer
+	foreignAuth contextenvelope.ReturnRouteAuthorizer
+	reg         *contextenvelope.RouteRegistry
+	auth        AuthContext
 }
 
 func (a *skillConsumerReturnAuthorizer) RouteRegistry() *contextenvelope.RouteRegistry {
-	return skillConsumerRouteRegistry
+	if a != nil && a.reg != nil {
+		return a.reg
+	}
+	return studioRegistry
 }
 
 func (a *skillConsumerReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, req contextenvelope.ReturnRouteAuthRequest) (contextenvelope.ReturnRouteAuthDecision, error) {
@@ -2328,12 +2555,11 @@ func (a *skillConsumerReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context
 	if req.ProductRoot == "studio" {
 		return a.studioAuth.AuthorizeReturnRoute(ctx, req)
 	}
-	// Allow only matching same-tenant collection routes (no unverified foreign embedded object refs) for Command/Investigate consumers.
-	if len(req.EmbeddedObjectRefs) == 0 && req.ProductRoot == a.consumerProduct &&
-		(req.ProductRoot == "command" || req.ProductRoot == "investigate") {
-		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+	// F06: Never rubber-stamp foreign Command/Investigate/Settings routes by syntax; require owner authority!
+	if a.foreignAuth == nil {
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
 	}
-	return contextenvelope.ReturnRouteAuthDecision{Allowed: false}, nil
+	return a.foreignAuth.AuthorizeReturnRoute(ctx, req)
 }
 
 // ProjectSkillForConsumer builds an explicit read-only reusable reference for authorized Studio, Command,
@@ -2367,12 +2593,9 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 	if req.ConsumerObjectRef != "" && (hasControlRune(req.ConsumerObjectRef) || containsPotentialSecretLiteral(req.ConsumerObjectRef) || len(req.ConsumerObjectRef) > 128) {
 		return nil, NewError(ErrorCodeInvalidInput, "invalid consumer_object_ref", corrID, 400, false)
 	}
-	retOrigin := ""
-	if strings.TrimSpace(req.ReturnOrigin) != "" {
-		retOrigin = safeStudioReturnPath(req.ReturnOrigin)
-		if retOrigin == "" {
-			return nil, NewError(ErrorCodeInvalidInput, "unsafe or unregistered return_origin", corrID, 400, false)
-		}
+	retOrigin := strings.TrimSpace(req.ReturnOrigin)
+	if retOrigin != "" && (hasControlRune(req.ReturnOrigin) || len(retOrigin) > 256) {
+		return nil, NewError(ErrorCodeInvalidInput, "unsafe or unregistered return_origin", corrID, 400, false)
 	}
 
 	var (
@@ -2397,7 +2620,7 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		return nil, NewAssetNotFoundError(req.SkillID, req.TenantRef, corrID)
 	}
 
-	val := s.evaluateSkillContract(ctx, auth, skill, corrID)
+	val := s.evaluateSkillContract(ctx, auth, skill, req.AIEnabled, corrID)
 	depStatus := "resolved"
 	if len(val.MissingDependencies) > 0 || val.ResolvedState == SkillStatePartial {
 		depStatus = "partial"
@@ -2412,11 +2635,21 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 	if envRef == "" {
 		envRef = auth.EnvironmentID
 	}
-	retAuth := NewStudioReturnRouteAuthorizer(auth, nil, s.toolStore, nil).WithSkillStore(s.store)
+	retAuth := NewStudioReturnRouteAuthorizer(auth, s.catalogStore, s.toolStore, s.toolCallStore).WithSkillStore(s.store)
+	var foreignAuth contextenvelope.ReturnRouteAuthorizer
+	reg := studioRegistry
+	if s.consumerReturnResolver != nil {
+		fAuth, fReg := s.consumerReturnResolver(ctx, auth, envRef)
+		foreignAuth = fAuth
+		if fReg != nil {
+			reg = fReg
+		}
+	}
 	consumerRetAuth := &skillConsumerReturnAuthorizer{
-		studioAuth:      retAuth,
-		consumerProduct: consumerProd,
-		auth:            auth,
+		studioAuth:  retAuth,
+		foreignAuth: foreignAuth,
+		reg:         reg,
+		auth:        auth,
 	}
 	ctxProj := contextenvelope.ProjectServerAuthorized(ctx, contextenvelope.Input{
 		SourceProduct:        consumerProd,
@@ -2426,7 +2659,7 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		EnvironmentRef:       envRef,
 		EnvironmentTenantRef: skill.TenantID,
 		ReturnOrigin:         retOrigin,
-	}, retAuth, consumerRetAuth, skillConsumerRouteRegistry)
+	}, retAuth, consumerRetAuth, reg)
 	if ctxProj.Error != "" {
 		return nil, NewError(ErrorCodeInvalidInput, "context envelope rejected consumer projection parameters", corrID, 400, false)
 	}
@@ -2440,6 +2673,16 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		depWarn = "Skill is deprecated; pinned version preserved without silent upgrade"
 	case SkillStateSuperseded:
 		depWarn = fmt.Sprintf("Skill is superseded by %q; pinned version preserved without silent upgrade", skill.SupersededBy)
+	}
+
+	aiRequired := skill.Constraints.IsAIPowered && !skill.Constraints.HasNonAIFallback
+	if !aiRequired && val != nil {
+		for _, iss := range val.Issues {
+			if iss.Code == "missing-non-ai-fallback" && strings.HasPrefix(iss.Message, "referenced AI-powered skill ") {
+				aiRequired = true
+				break
+			}
+		}
 	}
 
 	ref := &SkillConsumerReference{
@@ -2456,8 +2699,8 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		InheritedToolInvokePermissions: []string{},
 		IsExecutable:                   false,
 		DeploymentDeferredSTD4:         true,
-		AIRequired:                     skill.Constraints.IsAIPowered && !skill.Constraints.HasNonAIFallback,
-		NonAIFallbackAvailable:         !skill.Constraints.IsAIPowered || skill.Constraints.HasNonAIFallback,
+		AIRequired:                     aiRequired,
+		NonAIFallbackAvailable:         !aiRequired,
 		ConsumerProduct:                consumerProd,
 		ConsumerObjectRef:              strings.TrimSpace(req.ConsumerObjectRef),
 		ReturnOrigin:                   ctxProj.ReturnOrigin,

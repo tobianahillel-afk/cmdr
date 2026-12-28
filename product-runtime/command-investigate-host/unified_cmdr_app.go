@@ -376,9 +376,12 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 	provVerifier := studiocatalog.NewCanonicalToolCallProvenanceVerifier(callStore).WithClock(nowFn)
 	outputSvc := studiocatalog.NewDefaultToolOutputService(outStore, stdUnified.ToolStore()).
 		WithToolCallProvenanceVerifier(provVerifier)
-	skillSvc := studiocatalog.NewSkillService(skillStore, stdUnified.ToolStore()).WithClock(nowFn)
+	skillSvc := studiocatalog.NewSkillService(skillStore, stdUnified.ToolStore()).
+		WithCatalogStore(stdUnified.CatalogStore()).
+		WithToolCallStore(callStore).
+		WithClock(nowFn)
 
-	return &UnifiedCMDRWorkspace{
+	ws := &UnifiedCMDRWorkspace{
 		Dir:                      cleanDir,
 		Now:                      nowFn,
 		Sessions:                 sessions,
@@ -422,7 +425,15 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		StudioProvenanceVerifier: provVerifier,
 		StudioToolOutputSvc:      outputSvc,
 		StudioSkillSvc:           skillSvc,
-	}, nil
+	}
+	skillSvc.WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+		env := strings.TrimSpace(envRef)
+		if env == "" {
+			env = auth.EnvironmentID
+		}
+		return ws.newScopeReturnAuthorizer(ctx, auth.PrincipalID, auth.TenantID, env, &auth, nil), unifiedCMDRRegistry
+	})
+	return ws, nil
 }
 
 // RegisterUnifiedSession binds one opaque server-side session token across the unified
@@ -759,6 +770,71 @@ func (a *UnifiedCMDRReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 	}
 }
 
+func (u *UnifiedCMDRWorkspace) newScopeReturnAuthorizer(
+	ctx context.Context,
+	principal, tenant, env string,
+	overrideStudio *studiocatalog.AuthContext,
+	overrideSettings *platformsettings.AuthContext,
+) *UnifiedCMDRReturnAuthorizer {
+	var stdAuth studiocatalog.AuthContext
+	if overrideStudio != nil {
+		stdAuth = *overrideStudio
+	} else if u.StudioSessions != nil {
+		if liveStd, ok := u.StudioSessions.ResolveActiveAuthForScope(ctx, principal, tenant, env); ok {
+			stdAuth = liveStd
+		}
+	}
+	var setAuth platformsettings.AuthContext
+	if overrideSettings != nil {
+		setAuth = *overrideSettings
+	} else if u.SettingsSessions != nil {
+		if liveSet, ok := u.SettingsSessions.ResolveActiveAuthForScope(ctx, principal, tenant, env); ok {
+			setAuth = liveSet
+		}
+	}
+	return u.NewUnifiedCMDRReturnAuthorizer(principal, tenant, env, stdAuth, setAuth)
+}
+
+func (u *UnifiedCMDRWorkspace) authorizeUnifiedReturnPath(
+	ctx context.Context,
+	principal, tenant, env, raw string,
+	overrideStudio *studiocatalog.AuthContext,
+	overrideSettings *platformsettings.AuthContext,
+) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
+		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+		return "", false
+	}
+	if raw == "/cmdr" {
+		if validScopeRef(principal) && validScopeRef(tenant) && validScopeRef(env) {
+			return "/cmdr", true
+		}
+		return "", false
+	}
+	entry, _, ok := unifiedCMDRRegistry.Lookup(raw)
+	if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || !unifiedRouteAllowsGET(entry) {
+		return "", false
+	}
+	prodRoot, col, refs, refOK := contextenvelope.ExtractReturnRouteRefs(raw)
+	if !refOK {
+		return "", false
+	}
+	authz := u.newScopeReturnAuthorizer(ctx, principal, tenant, env, overrideStudio, overrideSettings)
+	dec, err := authz.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin:       raw,
+		ProductRoot:        prodRoot,
+		Collection:         col,
+		EmbeddedObjectRefs: refs,
+		TenantRef:          tenant,
+		EnvironmentRef:     env,
+	})
+	if err != nil || !dec.Allowed {
+		return "", false
+	}
+	return raw, true
+}
+
 // NewUnifiedCMDRHTTPHandler composes ALL four CMDR products (Command, Investigate,
 // CMDR Studio, Platform Settings) plus the unified authenticated `/` Application Shell
 // behind a single same-origin HTTP handler over live shared durable stores (F03).
@@ -797,7 +873,13 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 			buildErr = err
 		}
 	}
-	cmdHandler, err := u.Command.NewSameOriginInteractiveHTTPHandler(u.Sessions, tlAuthFn, cfg.CSRFSecret)
+	cmdRetAuth := func(ctx context.Context, caller queue.CommandCallerContext, raw string) (string, bool) {
+		return u.authorizeUnifiedReturnPath(ctx, caller.ActorRef, caller.TenantRef, caller.EnvironmentRef, raw, nil, nil)
+	}
+	tlRetAuth := func(ctx context.Context, p timeline.PrincipalIdentity, raw string) (string, bool) {
+		return u.authorizeUnifiedReturnPath(ctx, p.ActorRef, p.TenantRef, p.EnvironmentRef, raw, nil, nil)
+	}
+	cmdHandler, err := u.Command.NewSameOriginInteractiveHTTPHandlerWithReturnAuthorizers(u.Sessions, tlAuthFn, cfg.CSRFSecret, cmdRetAuth, tlRetAuth)
 	capture(err)
 	sharedTLProv, err := timeline.NewCanonicalTimelineProvider(tlAuthFn, u.Investigate.TimelineStore, u.Investigate.CaseAuthority, u.Investigate.SourceAuthority)
 	capture(err)
@@ -808,22 +890,32 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		InvestigateAuth: invBridge,
 		AccessPolicy:    u.InvestigateAccess,
 		ReadPolicy:      u.InvestigateReadPolicy,
-		CSRFSecret:      cfg.CSRFSecret,
-		Now:             nowFn,
+		ReturnRouteAuthorizerResolver: func(ctx context.Context, caller workbench.InvestigateCallerScope) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+			return u.newScopeReturnAuthorizer(ctx, caller.PrincipalID, caller.TenantRef, caller.EnvironmentRef, nil, nil), unifiedCMDRRegistry
+		},
+		CSRFSecret: cfg.CSRFSecret,
+		Now:        nowFn,
 	})
 	capture(err)
 	studioHandler, err := studiocatalog.NewStudioHTTPHandler(studiocatalog.StudioHTTPConfig{
-		Sessions:                      u.StudioSessions,
-		LibraryFacade:                 u.StudioLibraryFacade,
-		CatalogSvc:                    u.StudioCatalogSvc,
-		ToolStore:                     u.StudioStore.ToolStore(),
-		ToolSvc:                       u.StudioToolSvc,
-		ToolInputSvc:                  u.StudioToolInputSvc,
-		ToolOutputSvc:                 u.StudioToolOutputSvc,
-		EligibilitySvc:                u.StudioEligibilitySvc,
-		DependencySvc:                 u.StudioDependencySvc,
-		ToolCallSvc:                   u.StudioToolCallSvc,
-		SkillSvc:                      u.StudioSkillSvc,
+		Sessions:       u.StudioSessions,
+		LibraryFacade:  u.StudioLibraryFacade,
+		CatalogSvc:     u.StudioCatalogSvc,
+		ToolStore:      u.StudioStore.ToolStore(),
+		ToolSvc:        u.StudioToolSvc,
+		ToolInputSvc:   u.StudioToolInputSvc,
+		ToolOutputSvc:  u.StudioToolOutputSvc,
+		EligibilitySvc: u.StudioEligibilitySvc,
+		DependencySvc:  u.StudioDependencySvc,
+		ToolCallSvc:    u.StudioToolCallSvc,
+		SkillSvc:       u.StudioSkillSvc,
+		ReturnRouteAuthorizerResolver: func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+			env := strings.TrimSpace(envRef)
+			if env == "" {
+				env = auth.EnvironmentID
+			}
+			return u.newScopeReturnAuthorizer(ctx, auth.PrincipalID, auth.TenantID, env, &auth, nil), unifiedCMDRRegistry
+		},
 		RuntimeReconcilerResolver:     cfg.RuntimeReconcilerResolver,
 		RuntimeHealthReporterResolver: cfg.RuntimeHealthReporterResolver,
 		CSRFSecret:                    cfg.CSRFSecret,
@@ -831,10 +923,17 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 	})
 	capture(err)
 	settingsHandler, err := platformsettings.NewSettingsHTTPHandler(platformsettings.SettingsHTTPConfig{
-		Sessions:               u.SettingsSessions,
-		ContextSvc:             u.SettingsContextSvc,
-		SecretsSvc:             u.SettingsSecretsSvc,
-		DependenciesSvc:        u.SettingsDepsSvc,
+		Sessions:        u.SettingsSessions,
+		ContextSvc:      u.SettingsContextSvc,
+		SecretsSvc:      u.SettingsSecretsSvc,
+		DependenciesSvc: u.SettingsDepsSvc,
+		ReturnRouteAuthorizerResolver: func(ctx context.Context, auth platformsettings.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+			env := strings.TrimSpace(envRef)
+			if env == "" {
+				env = auth.EnvironmentID
+			}
+			return u.newScopeReturnAuthorizer(ctx, auth.PrincipalID, auth.TenantID, env, nil, &auth), unifiedCMDRRegistry
+		},
 		TechnicalOwnerResolver: cfg.TechnicalOwnerResolver,
 		HealthProducerResolver: cfg.HealthProducerResolver,
 		CSRFSecret:             cfg.CSRFSecret,
@@ -882,6 +981,10 @@ type unifiedHomeProductSummary struct {
 func (u *UnifiedCMDRWorkspace) serveUnifiedHome(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL != nil && r.URL.RawQuery != "" {
+		http.Error(w, "unexpected query parameters", http.StatusBadRequest)
 		return
 	}
 	scope, err := u.Sessions.ResolveSession(r.Context(), r)

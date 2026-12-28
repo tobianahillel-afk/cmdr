@@ -2,6 +2,7 @@ package studiocatalog
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,7 +16,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 	auth AuthContext,
 	p string,
 	q url.Values,
-	uiState, corrID, csrfTok, retPath, noticeCode string,
+	corrID, csrfTok, retPath, noticeCode string,
 	offline, wantsJSON bool,
 ) {
 	if h.cfg.SkillSvc == nil {
@@ -44,16 +45,14 @@ func (h *studioHTTPHandler) serveSkillGet(
 				hasPartial = true
 			}
 		}
-		eff := uiState
-		if eff == "" {
-			switch {
-			case offline:
-				eff = "offline"
-			case len(skills) == 0:
-				eff = "empty"
-			case hasPartial:
-				eff = "partial"
-			}
+		eff := ""
+		switch {
+		case offline:
+			eff = "offline"
+		case len(skills) == 0:
+			eff = "empty"
+		case hasPartial:
+			eff = "partial"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -110,14 +109,12 @@ func (h *studioHTTPHandler) serveSkillGet(
 		CorrelationID: corrID,
 	})
 
-	eff := uiState
-	if eff == "" {
-		switch {
-		case offline:
-			eff = "offline"
-		case skill.FunctionalState == SkillStatePartial || (valRes != nil && valRes.ResolvedState == SkillStatePartial):
-			eff = "partial"
-		}
+	eff := ""
+	switch {
+	case offline:
+		eff = "offline"
+	case skill.FunctionalState == SkillStatePartial || (valRes != nil && valRes.ResolvedState == SkillStatePartial):
+		eff = "partial"
 	}
 	if wantsJSON {
 		writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -153,6 +150,7 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			Owner                    Owner                    `json:"owner"`
 			OwnerID                  string                   `json:"owner_id,omitempty"`
 			OwnerName                string                   `json:"owner_name,omitempty"`
+			OwnerType                string                   `json:"owner_type,omitempty"`
 			IntendedConsumers        []string                 `json:"intended_consumers"`
 			InputSchema              []Parameter              `json:"input_schema,omitempty"`
 			OutputSchema             []Parameter              `json:"output_schema,omitempty"`
@@ -161,6 +159,8 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			Preconditions            []string                 `json:"preconditions,omitempty"`
 			Constraints              SkillConstraints         `json:"constraints"`
 			PermissionLimits         []string                 `json:"permission_limits,omitempty"`
+			AILimits                 []string                 `json:"ai_limits,omitempty"`
+			ExplicitLimitations      []string                 `json:"explicit_limitations,omitempty"`
 			IsAIPowered              *bool                    `json:"is_ai_powered,omitempty"`
 			HasNonAIFallback         *bool                    `json:"has_non_ai_fallback,omitempty"`
 			NonAIFallbackDescription string                   `json:"non_ai_fallback_description,omitempty"`
@@ -176,16 +176,26 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 		}
 		owner := in.Owner
 		if strings.TrimSpace(owner.OwnerID) == "" && strings.TrimSpace(in.OwnerID) != "" {
+			ownerType := strings.TrimSpace(in.OwnerType)
+			if ownerType == "" {
+				ownerType = "user"
+			}
 			owner = Owner{
 				OwnerID:     strings.TrimSpace(in.OwnerID),
 				OwnerName:   strings.TrimSpace(in.OwnerName),
-				OwnerType:   "user",
+				OwnerType:   ownerType,
 				DisplayName: strings.TrimSpace(in.OwnerName),
 			}
 		}
 		constraints := in.Constraints
 		if len(constraints.PermissionLimits) == 0 && len(in.PermissionLimits) > 0 {
 			constraints.PermissionLimits = in.PermissionLimits
+		}
+		if len(constraints.AILimits) == 0 && len(in.AILimits) > 0 {
+			constraints.AILimits = in.AILimits
+		}
+		if len(constraints.ExplicitLimitations) == 0 && len(in.ExplicitLimitations) > 0 {
+			constraints.ExplicitLimitations = in.ExplicitLimitations
 		}
 		if in.IsAIPowered != nil {
 			constraints.IsAIPowered = *in.IsAIPowered
@@ -239,23 +249,32 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 
 	case "/studio/skills/update":
 		type reqT struct {
-			SkillID           string                   `json:"skill_id"`
-			ExpectedRevision  uint64                   `json:"expected_revision"`
-			Name              string                   `json:"name,omitempty"`
-			DisplayName       string                   `json:"display_name,omitempty"`
-			Purpose           string                   `json:"purpose,omitempty"`
-			BehaviorSummary   string                   `json:"behavior_summary,omitempty"`
-			Owner             *Owner                   `json:"owner,omitempty"`
-			IntendedConsumers []string                 `json:"intended_consumers,omitempty"`
-			InputSchema       []Parameter              `json:"input_schema,omitempty"`
-			OutputSchema      []Parameter              `json:"output_schema,omitempty"`
-			ToolDependencies  []SkillToolDependencyRef `json:"tool_dependencies,omitempty"`
-			SkillDependencies []SkillDependencyRef     `json:"skill_dependencies,omitempty"`
-			Preconditions     []string                 `json:"preconditions,omitempty"`
-			Constraints       *SkillConstraints        `json:"constraints,omitempty"`
-			Boundary          *SkillContractBoundary   `json:"boundary,omitempty"`
-			Reason            string                   `json:"reason"`
-			CorrelationID     string                   `json:"correlation_id,omitempty"`
+			SkillID                  string                   `json:"skill_id"`
+			ExpectedRevision         uint64                   `json:"expected_revision"`
+			Name                     string                   `json:"name,omitempty"`
+			DisplayName              string                   `json:"display_name,omitempty"`
+			Purpose                  string                   `json:"purpose,omitempty"`
+			BehaviorSummary          string                   `json:"behavior_summary,omitempty"`
+			Owner                    *Owner                   `json:"owner,omitempty"`
+			OwnerID                  string                   `json:"owner_id,omitempty"`
+			OwnerName                string                   `json:"owner_name,omitempty"`
+			OwnerType                string                   `json:"owner_type,omitempty"`
+			IntendedConsumers        []string                 `json:"intended_consumers,omitempty"`
+			InputSchema              []Parameter              `json:"input_schema,omitempty"`
+			OutputSchema             []Parameter              `json:"output_schema,omitempty"`
+			ToolDependencies         []SkillToolDependencyRef `json:"tool_dependencies,omitempty"`
+			SkillDependencies        []SkillDependencyRef     `json:"skill_dependencies,omitempty"`
+			Preconditions            []string                 `json:"preconditions,omitempty"`
+			Constraints              *SkillConstraints        `json:"constraints,omitempty"`
+			PermissionLimits         []string                 `json:"permission_limits,omitempty"`
+			AILimits                 []string                 `json:"ai_limits,omitempty"`
+			ExplicitLimitations      []string                 `json:"explicit_limitations,omitempty"`
+			IsAIPowered              *bool                    `json:"is_ai_powered,omitempty"`
+			HasNonAIFallback         *bool                    `json:"has_non_ai_fallback,omitempty"`
+			NonAIFallbackDescription *string                  `json:"non_ai_fallback_description,omitempty"`
+			Boundary                 *SkillContractBoundary   `json:"boundary,omitempty"`
+			Reason                   string                   `json:"reason"`
+			CorrelationID            string                   `json:"correlation_id,omitempty"`
 		}
 		var in reqT
 		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
@@ -263,6 +282,77 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
+		ownerPtr := in.Owner
+		if ownerPtr == nil && strings.TrimSpace(in.OwnerID) != "" {
+			ot := strings.TrimSpace(in.OwnerType)
+			if ot == "" {
+				ot = "user"
+			}
+			o := Owner{
+				OwnerID:     strings.TrimSpace(in.OwnerID),
+				OwnerName:   strings.TrimSpace(in.OwnerName),
+				OwnerType:   ot,
+				DisplayName: strings.TrimSpace(in.OwnerName),
+			}
+			ownerPtr = &o
+		}
+		var curSkill *SkillDefinition
+		if cur, cErr := h.cfg.SkillSvc.InspectSkill(ctx, auth, auth.TenantID, in.SkillID, in.CorrelationID); cErr == nil && cur != nil {
+			curSkill = cur
+		}
+		// Preserve server-side sensitive/secret_ref default values intentionally omitted from HTML update hidden fields (P2-1 / F07).
+		preserveSensitiveDefaults := func(existing, submitted []Parameter) []Parameter {
+			if len(existing) == 0 || len(submitted) == 0 {
+				return submitted
+			}
+			byName := make(map[string]Parameter, len(existing))
+			for _, ep := range existing {
+				byName[ep.Name] = ep
+			}
+			out := make([]Parameter, len(submitted))
+			copy(out, submitted)
+			for i := range out {
+				if out[i].DefaultValue == nil {
+					if ep, ok := byName[out[i].Name]; ok && ep.DefaultValue != nil &&
+						(NormalizeFunctionalType(ep.Type) == FunctionalTypeSecretRef || looksLikeSensitiveParamName(ep.Name)) {
+						out[i].DefaultValue = ep.DefaultValue
+					}
+				}
+			}
+			return out
+		}
+		if curSkill != nil {
+			in.InputSchema = preserveSensitiveDefaults(curSkill.InputSchema, in.InputSchema)
+			in.OutputSchema = preserveSensitiveDefaults(curSkill.OutputSchema, in.OutputSchema)
+		}
+		constraintsPtr := in.Constraints
+		hasFlatConstraints := in.PermissionLimits != nil || in.AILimits != nil || in.ExplicitLimitations != nil ||
+			in.IsAIPowered != nil || in.HasNonAIFallback != nil || in.NonAIFallbackDescription != nil
+		if constraintsPtr == nil && hasFlatConstraints {
+			var base SkillConstraints
+			if curSkill != nil {
+				base = curSkill.Constraints
+			}
+			if in.PermissionLimits != nil {
+				base.PermissionLimits = in.PermissionLimits
+			}
+			if in.AILimits != nil {
+				base.AILimits = in.AILimits
+			}
+			if in.ExplicitLimitations != nil {
+				base.ExplicitLimitations = in.ExplicitLimitations
+			}
+			if in.IsAIPowered != nil {
+				base.IsAIPowered = *in.IsAIPowered
+			}
+			if in.HasNonAIFallback != nil {
+				base.HasNonAIFallback = *in.HasNonAIFallback
+			}
+			if in.NonAIFallbackDescription != nil {
+				base.NonAIFallbackDescription = strings.TrimSpace(*in.NonAIFallbackDescription)
+			}
+			constraintsPtr = &base
+		}
 		sk, errEnv := h.cfg.SkillSvc.UpdateDraftSkill(ctx, auth, UpdateDraftSkillRequest{
 			TenantRef:         auth.TenantID,
 			SkillID:           in.SkillID,
@@ -271,14 +361,14 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			DisplayName:       in.DisplayName,
 			Purpose:           in.Purpose,
 			BehaviorSummary:   in.BehaviorSummary,
-			Owner:             in.Owner,
+			Owner:             ownerPtr,
 			IntendedConsumers: in.IntendedConsumers,
 			InputSchema:       in.InputSchema,
 			OutputSchema:      in.OutputSchema,
 			ToolDependencies:  in.ToolDependencies,
 			SkillDependencies: in.SkillDependencies,
 			Preconditions:     in.Preconditions,
-			Constraints:       in.Constraints,
+			Constraints:       constraintsPtr,
 			Boundary:          in.Boundary,
 			Reason:            in.Reason,
 			CorrelationID:     in.CorrelationID,
@@ -450,6 +540,58 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+var canonicalSkillLifecycleStates = []SkillFunctionalState{
+	SkillStateDraft,
+	SkillStateReviewReady,
+	SkillStateAvailable,
+	SkillStatePartial,
+	SkillStateDeprecated,
+	SkillStateDisabled,
+	SkillStateSuperseded,
+}
+
+func allowedNextSkillStates(skill *SkillDefinition) []SkillFunctionalState {
+	if skill == nil {
+		return nil
+	}
+	var out []SkillFunctionalState
+	for _, st := range canonicalSkillLifecycleStates {
+		if !isAllowedSkillTransition(skill.FunctionalState, st) {
+			continue
+		}
+		if skill.FunctionalState == SkillStateDisabled && st == SkillStateDraft && skill.Version.IsImmutable {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func maskSkillParamDefaultHTML(p Parameter) string {
+	if p.DefaultValue == nil {
+		return ""
+	}
+	if NormalizeFunctionalType(p.Type) == FunctionalTypeSecretRef || looksLikeSensitiveParamName(p.Name) {
+		return "***"
+	}
+	return fmt.Sprintf("%v", p.DefaultValue)
+}
+
+func renderSkillParamTableHTML(heading string, params []Parameter) string {
+	var b strings.Builder
+	b.WriteString(`<section><h3>` + escStudio(heading) + `</h3>`)
+	if len(params) == 0 {
+		b.WriteString(`<p>None declared.</p></section>`)
+		return b.String()
+	}
+	b.WriteString(`<table><thead><tr><th>Name</th><th>Type</th><th>Required</th><th>Description</th><th>Default</th></tr></thead><tbody>`)
+	for _, p := range params {
+		b.WriteString(`<tr><td>` + escStudio(p.Name) + `</td><td>` + escStudio(p.Type) + `</td><td>` + fmt.Sprintf("%t", p.Required) + `</td><td>` + escStudio(p.Description) + `</td><td>` + escStudio(maskSkillParamDefaultHTML(p)) + `</td></tr>`)
+	}
+	b.WriteString(`</tbody></table></section>`)
+	return b.String()
+}
+
 func renderStudioSkillsListHTML(
 	auth AuthContext,
 	skills []*SkillDefinition,
@@ -459,11 +601,22 @@ func renderStudioSkillsListHTML(
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Skills (CAP-STD-010)", "", returnPath))
 	b.WriteString(`<main><h1>CMDR Studio Skills</h1>`)
-	b.WriteString(`<p data-executable="false" data-tool-invoke-inherited="false">Skill != Tool != Workflow != Agent. Skill discovery and reuse never inherit Tool invocation permissions and never imply execution authority (REQ-PROD-006 / CAP-STD-010).</p>`)
+	b.WriteString(`<p data-executable="false" data-tool-invoke-inherited="false" data-deployment-deferred="STD-4">Skill != Tool != Workflow != Agent. Skill discovery and reuse never inherit Tool invocation permissions and never imply execution authority (REQ-PROD-006 / CAP-STD-010).</p>`)
 	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
 	b.WriteString(`<form method="GET" action="/studio/skills">`)
-	b.WriteString(`<label>State <input name="state" value="` + escStudio(stateFilter) + `"></label>`)
+	b.WriteString(`<label>State <select name="state"><option value="">All states</option>`)
+	for _, st := range canonicalSkillLifecycleStates {
+		sel := ""
+		if string(st) == stateFilter {
+			sel = ` selected`
+		}
+		b.WriteString(`<option value="` + escStudio(string(st)) + `"` + sel + `>` + escStudio(string(st)) + `</option>`)
+	}
+	b.WriteString(`</select></label>`)
+	if returnPath != "" {
+		b.WriteString(`<input type="hidden" name="return" value="` + escStudio(returnPath) + `">`)
+	}
 	b.WriteString(`<button type="submit">Filter</button></form>`)
 	b.WriteString(`<table><thead><tr><th>Skill</th><th>Owner</th><th>State</th><th>Version</th><th>AI / Non-AI Fallback</th><th>Deps</th></tr></thead><tbody>`)
 	for _, sk := range skills {
@@ -482,8 +635,12 @@ func renderStudioSkillsListHTML(
 				aiDesc = "AI-powered (missing non-AI fallback)"
 			}
 		}
+		href := "/studio/skills/" + escStudio(sk.ID)
+		if returnPath != "" {
+			href += "?return=" + url.QueryEscape(returnPath)
+		}
 		b.WriteString(`<tr>`)
-		b.WriteString(`<td><a href="/studio/skills/` + escStudio(sk.ID) + `">` + escStudio(sk.DisplayName) + ` (` + escStudio(sk.ID) + `)</a></td>`)
+		b.WriteString(`<td><a href="` + href + `">` + escStudio(sk.DisplayName) + ` (` + escStudio(sk.ID) + `)</a></td>`)
 		b.WriteString(`<td>` + escStudio(ownerDisp) + `</td>`)
 		b.WriteString(`<td>` + escStudio(string(sk.FunctionalState)) + `</td>`)
 		b.WriteString(`<td>` + escStudio(sk.Version.SemVer) + `</td>`)
@@ -493,19 +650,41 @@ func renderStudioSkillsListHTML(
 	}
 	b.WriteString(`</tbody></table>`)
 
-	dis := studioDisabledAttr(offline)
-	b.WriteString(`<h2>Create Draft Skill</h2><form method="POST" action="/studio/skills/create">`)
-	b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", "", stateFilter))
-	b.WriteString(`<label>Skill ID <input name="id" required></label>`)
-	b.WriteString(`<label>Name <input name="name" required></label>`)
-	b.WriteString(`<label>Purpose <input name="purpose" required></label>`)
-	b.WriteString(`<label>Behavior Summary <input name="behavior_summary" required></label>`)
-	b.WriteString(`<label>Owner ID <input name="owner_id" required></label>`)
-	b.WriteString(`<label>Owner Name <input name="owner_name" required></label>`)
-	b.WriteString(`<label>Intended Consumers (CSV) <input name="intended_consumers" value="studio-library,investigate" required></label>`)
-	b.WriteString(`<label>Permission Limits (CSV) <input name="permission_limits" value="perm.studio.skill.read" required></label>`)
-	b.WriteString(`<label>Reason <input name="reason" required></label>`)
-	b.WriteString(`<button type="submit"` + dis + `>Create Draft Skill</button></form>`)
+	canManage := auth.HasPermission(PermStudioSkillManage)
+	if canManage {
+		dis := studioDisabledAttr(offline)
+		b.WriteString(`<h2>Create Draft Skill</h2><form method="POST" action="/studio/skills/create" data-form="skill-create">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", "", stateFilter))
+		b.WriteString(`<label>Skill ID <input name="id" required></label>`)
+		b.WriteString(`<label>Name <input name="name" required></label>`)
+		b.WriteString(`<label>Display Name <input name="display_name"></label>`)
+		b.WriteString(`<label>Initial SemVer <input name="semver" value="1.0.0"></label>`)
+		b.WriteString(`<label>Purpose <input name="purpose" required></label>`)
+		b.WriteString(`<label>Behavior Summary <input name="behavior_summary" required></label>`)
+		b.WriteString(`<label>Owner ID <input name="owner_id" required></label>`)
+		b.WriteString(`<label>Owner Name <input name="owner_name" required></label>`)
+		b.WriteString(`<label>Owner Type <select name="owner_type"><option value="user">user</option><option value="team">team</option><option value="service">service</option></select></label>`)
+		b.WriteString(`<label>Intended Consumers (CSV) <input name="intended_consumers" value="studio-library,investigate" required></label>`)
+		b.WriteString(`<label>Preconditions (CSV) <input name="preconditions"></label>`)
+		b.WriteString(`<label>Permission Limits (CSV) <input name="permission_limits" value="perm.studio.skill.read" required></label>`)
+		b.WriteString(`<label>AI Limits (CSV) <input name="ai_limits"></label>`)
+		b.WriteString(`<label>Explicit Limitations (CSV) <input name="explicit_limitations"></label>`)
+		b.WriteString(`<label>AI Powered <select name="is_ai_powered"><option value="false">false</option><option value="true">true</option></select></label>`)
+		b.WriteString(`<label>Has Non-AI Fallback <select name="has_non_ai_fallback"><option value="true">true</option><option value="false">false</option></select></label>`)
+		b.WriteString(`<label>Non-AI Fallback Description <input name="non_ai_fallback_description"></label>`)
+		b.WriteString(`<fieldset><legend>Input Parameter 0 (optional)</legend>`)
+		b.WriteString(`<label>Name <input name="input_0_name"></label><label>Type <input name="input_0_type"></label><label>Required <select name="input_0_required"><option value="false">false</option><option value="true">true</option></select></label><label>Description <input name="input_0_description"></label></fieldset>`)
+		b.WriteString(`<fieldset><legend>Output Parameter 0 (optional)</legend>`)
+		b.WriteString(`<label>Name <input name="output_0_name"></label><label>Type <input name="output_0_type"></label><label>Required <select name="output_0_required"><option value="false">false</option><option value="true">true</option></select></label><label>Description <input name="output_0_description"></label></fieldset>`)
+		b.WriteString(`<fieldset><legend>Tool Dependency 0 (optional, invoke never inherited)</legend>`)
+		b.WriteString(`<label>Tool ID <input name="tool_dep_0_tool_id"></label><label>Pinned Version <input name="tool_dep_0_pinned_version"></label><label>Required <select name="tool_dep_0_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="tool_dep_0_purpose"></label></fieldset>`)
+		b.WriteString(`<fieldset><legend>Skill Dependency 0 (optional)</legend>`)
+		b.WriteString(`<label>Skill ID <input name="skill_dep_0_skill_id"></label><label>Pinned Version <input name="skill_dep_0_pinned_version"></label><label>Required <select name="skill_dep_0_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="skill_dep_0_purpose"></label></fieldset>`)
+		b.WriteString(`<label>Reason <input name="reason" required></label>`)
+		b.WriteString(`<button type="submit"` + dis + `>Create Draft Skill</button></form>`)
+	} else {
+		b.WriteString(`<p data-permission-gate="perm.studio.skill.manage" role="note">Read-only view: Skill creation requires perm.studio.skill.manage.</p>`)
+	}
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Skills", b.String())
 }
@@ -538,25 +717,91 @@ func renderStudioSkillDetailHTML(
 		}
 		b.WriteString(`<dl>`)
 		b.WriteString(`<dt>ID</dt><dd>` + escStudio(skill.ID) + `</dd>`)
+		b.WriteString(`<dt>Name</dt><dd>` + escStudio(skill.Name) + `</dd>`)
 		b.WriteString(`<dt>Display Name</dt><dd>` + escStudio(skill.DisplayName) + `</dd>`)
+		b.WriteString(`<dt>Tenant</dt><dd>` + escStudio(skill.TenantID) + `</dd>`)
+		b.WriteString(`<dt>Environment</dt><dd>` + escStudio(skill.EnvironmentID) + `</dd>`)
 		b.WriteString(`<dt>Purpose</dt><dd>` + escStudio(skill.Purpose) + `</dd>`)
 		b.WriteString(`<dt>Reusable Behavior</dt><dd>` + escStudio(skill.BehaviorSummary) + `</dd>`)
-		b.WriteString(`<dt>Owner</dt><dd>` + escStudio(ownerDisp) + `</dd>`)
+		b.WriteString(`<dt>Owner</dt><dd>` + escStudio(ownerDisp) + ` (id=` + escStudio(skill.Owner.OwnerID) + `, type=` + escStudio(skill.Owner.OwnerType) + `)</dd>`)
 		b.WriteString(`<dt>Functional State</dt><dd>` + escStudio(string(skill.FunctionalState)) + `</dd>`)
-		b.WriteString(`<dt>Version</dt><dd>` + escStudio(skill.Version.SemVer) + ` (immutable=` + fmt.Sprintf("%t", skill.Version.IsImmutable) + `)</dd>`)
+		b.WriteString(`<dt>Version</dt><dd>` + escStudio(skill.Version.SemVer) + ` (version_id=` + escStudio(skill.Version.VersionID) + `, immutable=` + fmt.Sprintf("%t", skill.Version.IsImmutable) + `)</dd>`)
 		b.WriteString(`<dt>Revision</dt><dd>` + fmt.Sprintf("%d", skill.Revision) + `</dd>`)
+		b.WriteString(`<dt>Created At</dt><dd>` + escStudio(skill.CreatedAt.UTC().Format("2006-01-02T15:04:05Z")) + `</dd>`)
+		b.WriteString(`<dt>Updated At</dt><dd>` + escStudio(skill.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")) + `</dd>`)
+		if skill.Supersedes != "" {
+			b.WriteString(`<dt>Supersedes</dt><dd><a href="/studio/skills/` + escStudio(skill.Supersedes) + `">` + escStudio(skill.Supersedes) + `</a></dd>`)
+		}
+		if skill.SupersededBy != "" {
+			b.WriteString(`<dt>Superseded By</dt><dd><a href="/studio/skills/` + escStudio(skill.SupersededBy) + `">` + escStudio(skill.SupersededBy) + `</a> (no silent upgrade)</dd>`)
+		}
 		b.WriteString(`<dt>Intended Consumers</dt><dd>` + escStudio(strings.Join(skill.IntendedConsumers, ", ")) + `</dd>`)
+		b.WriteString(`<dt>Preconditions</dt><dd>` + escStudio(strings.Join(skill.Preconditions, ", ")) + `</dd>`)
 		b.WriteString(`<dt>Permission Limits</dt><dd>` + escStudio(strings.Join(skill.Constraints.PermissionLimits, ", ")) + `</dd>`)
+		b.WriteString(`<dt>AI Limits</dt><dd>` + escStudio(strings.Join(skill.Constraints.AILimits, ", ")) + `</dd>`)
+		b.WriteString(`<dt>AI Powered</dt><dd>` + fmt.Sprintf("%t", skill.Constraints.IsAIPowered) + ` | Has Non-AI Fallback: ` + fmt.Sprintf("%t", skill.Constraints.HasNonAIFallback) + ` (` + escStudio(skill.Constraints.NonAIFallbackDescription) + `)</dd>`)
+		b.WriteString(`<dt>Explicit Limitations</dt><dd>` + escStudio(strings.Join(skill.Constraints.ExplicitLimitations, ", ")) + `</dd>`)
 		b.WriteString(`</dl>`)
+
+		b.WriteString(renderSkillParamTableHTML("Input Schema", skill.InputSchema))
+		b.WriteString(renderSkillParamTableHTML("Output Schema", skill.OutputSchema))
+
+		b.WriteString(`<section aria-label="Declared Dependencies"><h2>Declared Dependencies</h2>`)
+		b.WriteString(`<h3>Tool Dependencies (<span data-tool-invoke-inherited="false">tool-invoke-not-inherited</span>)</h3>`)
+		if len(skill.ToolDependencies) == 0 {
+			b.WriteString(`<p>None declared.</p>`)
+		} else {
+			b.WriteString(`<ul>`)
+			for _, td := range skill.ToolDependencies {
+				reqLbl := "optional"
+				if td.Required {
+					reqLbl = "required"
+				}
+				b.WriteString(`<li><a href="/studio/tools/` + escStudio(td.ToolID) + `?version=` + escStudio(td.PinnedVersion) + `">` + escStudio(td.ToolID) + `@` + escStudio(td.PinnedVersion) + `</a> [` + reqLbl + `] — ` + escStudio(td.Purpose) + ` (tool-invoke-not-inherited)</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		b.WriteString(`<h3>Skill Dependencies</h3>`)
+		if len(skill.SkillDependencies) == 0 {
+			b.WriteString(`<p>None declared.</p>`)
+		} else {
+			b.WriteString(`<ul>`)
+			for _, sd := range skill.SkillDependencies {
+				reqLbl := "optional"
+				if sd.Required {
+					reqLbl = "required"
+				}
+				b.WriteString(`<li><a href="/studio/skills/` + escStudio(sd.SkillID) + `?version=` + escStudio(sd.PinnedVersion) + `">` + escStudio(sd.SkillID) + `@` + escStudio(sd.PinnedVersion) + `</a> [` + reqLbl + `] — ` + escStudio(sd.Purpose) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		b.WriteString(`</section>`)
 
 		if valRes != nil {
 			b.WriteString(`<section aria-label="Deterministic contract validation" data-valid="` + fmt.Sprintf("%t", valRes.Valid) + `" data-resolved-state="` + escStudio(string(valRes.ResolvedState)) + `">`)
 			b.WriteString(`<h2>Deterministic Validation (AI-Off Core Path)</h2>`)
-			b.WriteString(`<p>Valid: ` + fmt.Sprintf("%t", valRes.Valid) + ` | Resolved State: ` + escStudio(string(valRes.ResolvedState)) + ` | Substituted: false | Tool Invoke Inherited: false</p>`)
+			b.WriteString(`<p>Valid: ` + fmt.Sprintf("%t", valRes.Valid) + ` | Resolved State: ` + escStudio(string(valRes.ResolvedState)) + ` | Deterministic: ` + fmt.Sprintf("%t", valRes.DeterministicValidationUsed) + ` | AI Used: ` + fmt.Sprintf("%t", valRes.AIUsed) + ` | Core Path AI-Off: ` + fmt.Sprintf("%t", valRes.CorePathFunctionalWithAIOff) + ` | Substituted: false | Tool Invoke Inherited: false | Correlation: ` + escStudio(valRes.CorrelationID) + `</p>`)
+			if len(valRes.MissingDependencies) > 0 {
+				b.WriteString(`<p data-missing-dependencies="true">Missing / Unavailable Required Dependencies: ` + escStudio(strings.Join(valRes.MissingDependencies, ", ")) + `</p>`)
+			}
+			if len(valRes.CyclePath) > 0 {
+				b.WriteString(`<p data-cycle-path="true" role="alert">Dependency Cycle: ` + escStudio(strings.Join(valRes.CyclePath, " -> ")) + `</p>`)
+			}
 			if len(valRes.Dependencies) > 0 {
 				b.WriteString(`<ul>`)
 				for _, d := range valRes.Dependencies {
-					b.WriteString(`<li>` + escStudio(d.Kind) + `:` + escStudio(d.RefID) + `@` + escStudio(d.PinnedVersion) + ` — ` + escStudio(d.Status) + ` (` + escStudio(d.Reason) + `)</li>`)
+					hop := "direct"
+					if d.Transitive {
+						hop = fmt.Sprintf("transitive depth=%d via=%s", d.Depth, strings.Join(d.ViaPath, " -> "))
+					}
+					b.WriteString(`<li>` + escStudio(d.Kind) + `:` + escStudio(d.RefID) + `@` + escStudio(d.PinnedVersion) + ` [` + escStudio(hop) + `, effective_required=` + fmt.Sprintf("%t", d.EffectiveRequired) + `] — ` + escStudio(d.Status) + ` (` + escStudio(d.Reason) + `; substituted=false, tool_invoke_inherited=false)</li>`)
+				}
+				b.WriteString(`</ul>`)
+			}
+			if len(valRes.Issues) > 0 {
+				b.WriteString(`<ul>`)
+				for _, iss := range valRes.Issues {
+					b.WriteString(`<li data-issue-severity="` + escStudio(string(iss.Severity)) + `">[` + escStudio(string(iss.Severity)) + `] ` + escStudio(iss.Field) + ` (` + escStudio(iss.Code) + `): ` + escStudio(iss.Message) + `</li>`)
 				}
 				b.WriteString(`</ul>`)
 			}
@@ -571,48 +816,164 @@ func renderStudioSkillDetailHTML(
 			b.WriteString(`</ul>`)
 		}
 
+		b.WriteString(`<section aria-label="Provenance and Audit Trail"><h2>Provenance &amp; Audit Trail</h2>`)
+		b.WriteString(`<p>Created By: ` + escStudio(skill.Provenance.CreatedBy) + ` | Updated By: ` + escStudio(skill.Provenance.UpdatedBy) + ` | Chain: ` + escStudio(strings.Join(skill.Provenance.ProvenanceChain, " -> ")) + `</p>`)
+		if len(skill.AuditTrail) > 0 {
+			b.WriteString(`<table><thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Version</th><th>Reason</th><th>Correlation</th></tr></thead><tbody>`)
+			for _, ae := range skill.AuditTrail {
+				b.WriteString(`<tr><td>` + escStudio(ae.Timestamp.UTC().Format("2006-01-02T15:04:05Z")) + `</td><td>` + escStudio(ae.Actor) + `</td><td>` + escStudio(ae.Action) + `</td><td>` + escStudio(ae.Version) + `</td><td>` + escStudio(ae.Reason) + `</td><td>` + escStudio(ae.CorrelationID) + `</td></tr>`)
+			}
+			b.WriteString(`</tbody></table>`)
+		}
+		b.WriteString(`</section>`)
+
 		dis := studioDisabledAttr(offline)
-		b.WriteString(`<h2>Validate Contract (Class 1)</h2><form method="POST" action="/studio/skills/validate">`)
+		canManage := auth.HasPermission(PermStudioSkillManage)
+		nextStates := allowedNextSkillStates(skill)
+
+		// Class 1 deterministic validation (always available to PermStudioSkillRead, including offline).
+		b.WriteString(`<h2>Validate Contract (Class 1)</h2><form method="POST" action="/studio/skills/validate" data-form="skill-validate">`)
 		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 		b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
 		b.WriteString(`<button type="submit">Validate Deterministic</button></form>`)
 
-		if skill.FunctionalState.IsMutable() && !skill.Version.IsImmutable {
-			b.WriteString(`<h2>Update Draft Skill (Class 2)</h2><form method="POST" action="/studio/skills/update">`)
-			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
-			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
-			b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
-			b.WriteString(`<label>Purpose <input name="purpose" value="` + escStudio(skill.Purpose) + `"></label>`)
-			b.WriteString(`<label>Behavior Summary <input name="behavior_summary" value="` + escStudio(skill.BehaviorSummary) + `"></label>`)
-			b.WriteString(`<label>Reason <input name="reason" required></label>`)
-			b.WriteString(`<button type="submit"` + dis + `>Save Draft</button></form>`)
+		if canManage {
+			if skill.FunctionalState.IsMutable() && !skill.Version.IsImmutable {
+				b.WriteString(`<h2>Update Draft Skill (Class 2)</h2><form method="POST" action="/studio/skills/update" data-form="skill-update">`)
+				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
+				b.WriteString(`<label>Name <input name="name" value="` + escStudio(skill.Name) + `"></label>`)
+				b.WriteString(`<label>Display Name <input name="display_name" value="` + escStudio(skill.DisplayName) + `"></label>`)
+				b.WriteString(`<label>Purpose <input name="purpose" value="` + escStudio(skill.Purpose) + `"></label>`)
+				b.WriteString(`<label>Behavior Summary <input name="behavior_summary" value="` + escStudio(skill.BehaviorSummary) + `"></label>`)
+				b.WriteString(`<label>Owner ID <input name="owner_id" value="` + escStudio(skill.Owner.OwnerID) + `"></label>`)
+				b.WriteString(`<label>Owner Name <input name="owner_name" value="` + escStudio(skill.Owner.OwnerName) + `"></label>`)
+				b.WriteString(`<label>Owner Type <input name="owner_type" value="` + escStudio(skill.Owner.OwnerType) + `"></label>`)
+				b.WriteString(`<label>Intended Consumers (CSV) <input name="intended_consumers" value="` + escStudio(strings.Join(skill.IntendedConsumers, ",")) + `"></label>`)
+				b.WriteString(`<label>Preconditions (CSV) <input name="preconditions" value="` + escStudio(strings.Join(skill.Preconditions, ",")) + `"></label>`)
+				b.WriteString(`<label>Permission Limits (CSV) <input name="permission_limits" value="` + escStudio(strings.Join(skill.Constraints.PermissionLimits, ",")) + `"></label>`)
+				b.WriteString(`<label>AI Limits (CSV) <input name="ai_limits" value="` + escStudio(strings.Join(skill.Constraints.AILimits, ",")) + `"></label>`)
+				b.WriteString(`<label>Explicit Limitations (CSV) <input name="explicit_limitations" value="` + escStudio(strings.Join(skill.Constraints.ExplicitLimitations, ",")) + `"></label>`)
+				aiFalseSel, aiTrueSel := ` selected`, ``
+				if skill.Constraints.IsAIPowered {
+					aiFalseSel, aiTrueSel = ``, ` selected`
+				}
+				fbFalseSel, fbTrueSel := ` selected`, ``
+				if skill.Constraints.HasNonAIFallback {
+					fbFalseSel, fbTrueSel = ``, ` selected`
+				}
+				b.WriteString(`<label>AI Powered <select name="is_ai_powered"><option value="false"` + aiFalseSel + `>false</option><option value="true"` + aiTrueSel + `>true</option></select></label>`)
+				b.WriteString(`<label>Has Non-AI Fallback <select name="has_non_ai_fallback"><option value="true"` + fbTrueSel + `>true</option><option value="false"` + fbFalseSel + `>false</option></select></label>`)
+				b.WriteString(`<label>Non-AI Fallback Description <input name="non_ai_fallback_description" value="` + escStudio(skill.Constraints.NonAIFallbackDescription) + `"></label>`)
+				for i, p := range skill.InputSchema {
+					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_name" value="` + escStudio(p.Name) + `">`)
+					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_type" value="` + escStudio(p.Type) + `">`)
+					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", p.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_description" value="` + escStudio(p.Description) + `">`)
+					if p.DefaultValue != nil && NormalizeFunctionalType(p.Type) != FunctionalTypeSecretRef && !looksLikeSensitiveParamName(p.Name) {
+						if rawDef, mErr := json.Marshal(p.DefaultValue); mErr == nil {
+							b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_default_value_json" value="` + escStudio(string(rawDef)) + `">`)
+						}
+					}
+				}
+				nextIn := len(skill.InputSchema)
+				b.WriteString(`<label>Add Input Name <input name="input_` + fmt.Sprintf("%d", nextIn) + `_name"></label><label>Type <input name="input_` + fmt.Sprintf("%d", nextIn) + `_type"></label><label>Required <select name="input_` + fmt.Sprintf("%d", nextIn) + `_required"><option value="false">false</option><option value="true">true</option></select></label><label>Description <input name="input_` + fmt.Sprintf("%d", nextIn) + `_description"></label>`)
+				for i, p := range skill.OutputSchema {
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_name" value="` + escStudio(p.Name) + `">`)
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_type" value="` + escStudio(p.Type) + `">`)
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", p.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_description" value="` + escStudio(p.Description) + `">`)
+					if p.DefaultValue != nil && NormalizeFunctionalType(p.Type) != FunctionalTypeSecretRef && !looksLikeSensitiveParamName(p.Name) {
+						if rawDef, mErr := json.Marshal(p.DefaultValue); mErr == nil {
+							b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_default_value_json" value="` + escStudio(string(rawDef)) + `">`)
+						}
+					}
+				}
+				nextOut := len(skill.OutputSchema)
+				b.WriteString(`<label>Add Output Name <input name="output_` + fmt.Sprintf("%d", nextOut) + `_name"></label><label>Type <input name="output_` + fmt.Sprintf("%d", nextOut) + `_type"></label><label>Required <select name="output_` + fmt.Sprintf("%d", nextOut) + `_required"><option value="false">false</option><option value="true">true</option></select></label><label>Description <input name="output_` + fmt.Sprintf("%d", nextOut) + `_description"></label>`)
+				for i, td := range skill.ToolDependencies {
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_tool_id" value="` + escStudio(td.ToolID) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(td.PinnedVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", td.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(td.Purpose) + `">`)
+				}
+				nextTD := len(skill.ToolDependencies)
+				b.WriteString(`<label>Add Tool Dep ID <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_tool_id"></label><label>Version <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_pinned_version"></label><label>Required <select name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="tool_dep_` + fmt.Sprintf("%d", nextTD) + `_purpose"></label>`)
+				for i, sd := range skill.SkillDependencies {
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_skill_id" value="` + escStudio(sd.SkillID) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(sd.PinnedVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", sd.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(sd.Purpose) + `">`)
+				}
+				nextSD := len(skill.SkillDependencies)
+				b.WriteString(`<label>Add Skill Dep ID <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_skill_id"></label><label>Version <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_pinned_version"></label><label>Required <select name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="skill_dep_` + fmt.Sprintf("%d", nextSD) + `_purpose"></label>`)
+				b.WriteString(`<label>Reason <input name="reason" required></label>`)
+				b.WriteString(`<button type="submit"` + dis + `>Save Draft</button></form>`)
+			}
+
+			if skill.FunctionalState != SkillStateSuperseded {
+				b.WriteString(`<h2>Create Version (STD-SKL-001)</h2><form method="POST" action="/studio/skills/version" data-form="skill-version">`)
+				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
+				b.WriteString(`<label>New SemVer <input name="new_semver" placeholder="2.0.0" required></label>`)
+				b.WriteString(`<label>Reason <input name="reason" required></label>`)
+				b.WriteString(`<button type="submit"` + dis + `>Create Version</button></form>`)
+			}
+
+			if len(nextStates) > 0 {
+				hasSuperseded := false
+				b.WriteString(`<h2>Transition Lifecycle State</h2><form method="POST" action="/studio/skills/lifecycle" data-form="skill-lifecycle">`)
+				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
+				b.WriteString(`<label>Target State <select name="target_state" required>`)
+				for _, st := range nextStates {
+					if st == SkillStateSuperseded {
+						hasSuperseded = true
+					}
+					b.WriteString(`<option value="` + escStudio(string(st)) + `">` + escStudio(string(st)) + `</option>`)
+				}
+				b.WriteString(`</select></label>`)
+				if hasSuperseded {
+					b.WriteString(`<label>Superseded By (required for superseded) <input name="superseded_by_skill_id"></label>`)
+				}
+				b.WriteString(`<label>Reason <input name="reason" required></label>`)
+				b.WriteString(`<button type="submit"` + dis + `>Transition State</button></form>`)
+			} else if skill.FunctionalState == SkillStateDisabled && skill.Version.IsImmutable {
+				b.WriteString(`<p data-immutability-notice="true">This disabled version is immutable; create a new draft version to resume authoring.</p>`)
+			}
+		} else {
+			b.WriteString(`<p data-permission-gate="perm.studio.skill.manage" role="note">Read-only access: Skill authoring, versioning, and lifecycle transitions require perm.studio.skill.manage.</p>`)
 		}
 
-		b.WriteString(`<h2>Create Version (STD-SKL-001)</h2><form method="POST" action="/studio/skills/version">`)
-		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
-		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
-		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
-		b.WriteString(`<label>New SemVer <input name="new_semver" placeholder="2.0.0" required></label>`)
-		b.WriteString(`<label>Reason <input name="reason" required></label>`)
-		b.WriteString(`<button type="submit"` + dis + `>Create Version</button></form>`)
-
-		b.WriteString(`<h2>Transition Lifecycle State</h2><form method="POST" action="/studio/skills/lifecycle">`)
-		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
-		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
-		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
-		b.WriteString(`<label>Target State <input name="target_state" placeholder="review-ready" required></label>`)
-		b.WriteString(`<label>Superseded By (optional) <input name="superseded_by_skill_id"></label>`)
-		b.WriteString(`<label>Reason <input name="reason" required></label>`)
-		b.WriteString(`<button type="submit"` + dis + `>Transition State</button></form>`)
-
-		b.WriteString(`<h2>Project Read-Only Consumer Reference (Command / Investigate)</h2><form method="POST" action="/studio/skills/consumer-ref">`)
+		b.WriteString(`<h2>Project Read-Only Consumer Reference (Command / Investigate / Studio)</h2><form method="POST" action="/studio/skills/consumer-ref" data-form="skill-consumer-ref">`)
 		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 		b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
-		b.WriteString(`<label>Consumer Product <input name="consumer_product" value="investigate" required></label>`)
+		b.WriteString(`<input type="hidden" name="ai_enabled" value="false">`)
+		b.WriteString(`<label>Consumer Product <select name="consumer_product" required><option value="studio">studio</option><option value="command">command</option><option value="investigate" selected>investigate</option></select></label>`)
+		b.WriteString(`<label>Consumer Object Ref <input name="consumer_object_ref"></label>`)
 		b.WriteString(`<label>Return Origin <input name="return_origin" value="` + escStudio(returnPath) + `"></label>`)
 		b.WriteString(`<button type="submit">Project Consumer Reference</button></form>`)
+
+		// Canonical STD-SKL-001 Inspector (03-design-system/components/inspector.md, 8 sections).
+		b.WriteString(`<aside role="complementary" aria-label="Inspector" data-component="inspector" data-object-id="` + escStudio(activeObj) + `">`)
+		b.WriteString(`<section data-inspector-section="header"><h2>` + escStudio(skill.DisplayName) + `</h2><p><code>` + escStudio(activeObj) + `</code> | state=` + escStudio(string(skill.FunctionalState)) + ` | immutable=` + fmt.Sprintf("%t", skill.Version.IsImmutable) + `</p></section>`)
+		b.WriteString(`<section data-inspector-section="overview"><h3>Overview</h3><p>` + escStudio(skill.Purpose) + ` | Owner: ` + escStudio(ownerDisp) + ` | Consumers: ` + escStudio(strings.Join(skill.IntendedConsumers, ", ")) + ` | Executable: false | Deployment: deferred STD-4</p></section>`)
+		b.WriteString(`<section data-inspector-section="why"><h3>Why / Validation</h3>`)
+		if valRes != nil {
+			b.WriteString(`<p>Valid=` + fmt.Sprintf("%t", valRes.Valid) + ` | Resolved=` + escStudio(string(valRes.ResolvedState)) + ` | Missing=` + fmt.Sprintf("%d", len(valRes.MissingDependencies)) + ` | Issues=` + fmt.Sprintf("%d", len(valRes.Issues)) + `</p>`)
+		}
+		b.WriteString(`<p>Preconditions: ` + escStudio(strings.Join(skill.Preconditions, ", ")) + ` | Limitations: ` + escStudio(strings.Join(skill.Constraints.ExplicitLimitations, ", ")) + `</p></section>`)
+		b.WriteString(`<section data-inspector-section="relations"><h3>Relations</h3><p>Tools: ` + fmt.Sprintf("%d", len(skill.ToolDependencies)) + ` (tool-invoke-not-inherited) | Skills: ` + fmt.Sprintf("%d", len(skill.SkillDependencies)) + ` | Supersedes: ` + escStudio(skill.Supersedes) + ` | SupersededBy: ` + escStudio(skill.SupersededBy) + `</p></section>`)
+		b.WriteString(`<section data-inspector-section="evidence"><h3>Contract Evidence</h3><p>Inputs: ` + fmt.Sprintf("%d", len(skill.InputSchema)) + ` | Outputs: ` + fmt.Sprintf("%d", len(skill.OutputSchema)) + ` | Permission Limits: ` + escStudio(strings.Join(skill.Constraints.PermissionLimits, ", ")) + ` | Non-AI Fallback: ` + escStudio(skill.Constraints.NonAIFallbackDescription) + `</p></section>`)
+		b.WriteString(`<section data-inspector-section="actions"><h3>Actions</h3><p>Class 1: validate, consumer-ref | Class 2 manage permitted: ` + fmt.Sprintf("%t", canManage) + ` | Next states: ` + fmt.Sprintf("%d", len(nextStates)) + `</p></section>`)
+		b.WriteString(`<section data-inspector-section="activity"><h3>Activity</h3><p>Audit entries: ` + fmt.Sprintf("%d", len(skill.AuditTrail)) + `</p></section>`)
+		b.WriteString(`<section data-inspector-section="trace"><h3>Trace</h3><p>Tenant: ` + escStudio(skill.TenantID) + ` | Env: ` + escStudio(skill.EnvironmentID) + ` | Correlation: ` + escStudio(corrID) + ` | Provenance: ` + escStudio(strings.Join(skill.Provenance.ProvenanceChain, " -> ")) + `</p></section>`)
+		b.WriteString(`</aside>`)
 	}
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc(title, b.String())

@@ -792,6 +792,141 @@ func (r *VerifiedSettingsSessionResolver) ResolveSettingsSession(req *http.Reque
 	return req.Context(), auth, nil
 }
 
+// ApplyLiveOverrides reloads durable permission/step-up/offline overrides and applies them to a base Settings AuthContext (fail-closed on error).
+func (r *VerifiedSettingsSessionResolver) ApplyLiveOverrides(ctx context.Context, base AuthContext) (AuthContext, error) {
+	if r == nil {
+		return AuthContext{}, ErrSettingsSessionUnauthorized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlock, err := r.lockAndReload(ctx)
+	if err != nil {
+		return AuthContext{}, ErrSettingsSessionUnauthorized
+	}
+	defer unlock()
+	auth := cloneSettingsAuthContext(base)
+	if auth.Permissions == nil {
+		auth.Permissions = make(map[string]bool)
+	}
+	k := principalScopeKey{principalID: auth.PrincipalID, tenantID: auth.TenantID}
+	for p := range r.grantedPerms[k] {
+		for _, a := range settingsPermissionAliases(p) {
+			auth.Permissions[a] = true
+		}
+	}
+	for p := range r.revokedPerms[k] {
+		for _, a := range settingsPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	for p := range r.failedLocalRevokedPrm[k] {
+		for _, a := range settingsPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	if su, hasSU := r.stepUpOverrides[k]; hasSU {
+		auth.StepUpVerified = su.verified
+		auth.StepUpVerifiedAt = su.verifiedAt
+		auth.StepUpEvidenceRef = su.evidenceRef
+	}
+	if off, hasOff := r.offlineOverride[k]; hasOff {
+		auth.Offline = off
+	}
+	if err := validateSettingsSessionAuth(auth); err != nil {
+		return AuthContext{}, ErrSettingsSessionUnauthorized
+	}
+	return auth, nil
+}
+
+// ResolveActiveAuthForScope reloads durable sessions and returns the active, live-override-adjusted
+// Settings AuthContext for (principalID, tenantID, envID). Multiple active sessions intersect base
+// permissions (fail-closed, never escalating a narrower session).
+func (r *VerifiedSettingsSessionResolver) ResolveActiveAuthForScope(ctx context.Context, principalID, tenantID, envID string) (AuthContext, bool) {
+	if r == nil || strings.TrimSpace(principalID) == "" || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(envID) == "" {
+		return AuthContext{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlock, err := r.lockAndReload(ctx)
+	if err != nil {
+		return AuthContext{}, false
+	}
+	defer unlock()
+	now := r.now().UTC()
+	type matchedRec struct {
+		key string
+		rec registeredSettingsSession
+	}
+	var matched []matchedRec
+	for digest, rec := range r.sessions {
+		if r.localRevoked[digest] || rec.revoked || !now.Before(rec.expiresAt) {
+			continue
+		}
+		if rec.auth.PrincipalID != principalID || rec.auth.TenantID != tenantID {
+			continue
+		}
+		envAllowed := rec.auth.EnvironmentID == envID
+		if !envAllowed {
+			for _, ae := range rec.auth.AuthorizedEnvironments {
+				if ae == envID {
+					envAllowed = true
+					break
+				}
+			}
+		}
+		if !envAllowed {
+			continue
+		}
+		matched = append(matched, matchedRec{key: hex.EncodeToString(digest[:]), rec: rec})
+	}
+	if len(matched) == 0 {
+		return AuthContext{}, false
+	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i].key < matched[j].key })
+	auth := cloneSettingsAuthContext(matched[0].rec.auth)
+	auth.EnvironmentID = envID
+	if auth.Permissions == nil {
+		auth.Permissions = make(map[string]bool)
+	}
+	for _, m := range matched[1:] {
+		for p := range auth.Permissions {
+			if !m.rec.auth.HasPermission(p) {
+				delete(auth.Permissions, p)
+			}
+		}
+	}
+	k := principalScopeKey{principalID: auth.PrincipalID, tenantID: auth.TenantID}
+	for p := range r.grantedPerms[k] {
+		for _, a := range settingsPermissionAliases(p) {
+			auth.Permissions[a] = true
+		}
+	}
+	for p := range r.revokedPerms[k] {
+		for _, a := range settingsPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	for p := range r.failedLocalRevokedPrm[k] {
+		for _, a := range settingsPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	if su, hasSU := r.stepUpOverrides[k]; hasSU {
+		auth.StepUpVerified = su.verified
+		auth.StepUpVerifiedAt = su.verifiedAt
+		auth.StepUpEvidenceRef = su.evidenceRef
+	}
+	if off, hasOff := r.offlineOverride[k]; hasOff {
+		auth.Offline = off
+	}
+	if err := validateSettingsSessionAuth(auth); err != nil {
+		return AuthContext{}, false
+	}
+	return auth, true
+}
+
 // ComputeSettingsCSRFTokenForRequest derives a session- and credential-digest-bound HMAC-SHA256 CSRF token.
 func ComputeSettingsCSRFTokenForRequest(secret []byte, auth AuthContext, r *http.Request) string {
 	mac := hmac.New(sha256.New, secret)
@@ -940,7 +1075,9 @@ func decodeSettingsPostBody(w http.ResponseWriter, r *http.Request, dst any) (st
 		}
 	}
 	if vs := vals["_return"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
-		meta.retPath = safeSettingsReturnPath(vs[0])
+		if isSyntacticallySafeSettingsReturnPath(vs[0]) {
+			meta.retPath = strings.TrimSpace(vs[0])
+		}
 	}
 	if vs := vals["_kind"]; len(vs) == 1 && len(vs[0]) <= 2048 && !strings.ContainsAny(vs[0], "\x00\r\n") {
 		v := strings.TrimSpace(vs[0])

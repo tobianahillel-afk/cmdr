@@ -21,19 +21,24 @@ type TechnicalOwnerRequestResolver func(r *http.Request, auth AuthContext) (Auth
 // from an authenticated request (SET-04 / SET-05). Self-declared HTTP body fields NEVER suffice.
 type HealthProducerRequestResolver func(r *http.Request, auth AuthContext) (AuthenticatedHealthProducer, bool)
 
+// SettingsReturnAuthorizerResolver resolves an owner-authority-backed ReturnRouteAuthorizer
+// and RouteRegistry for cross-product ?return= / _return links on Platform Settings (F06).
+type SettingsReturnAuthorizerResolver func(ctx context.Context, auth AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry)
+
 // SettingsHTTPConfig wires the fail-closed server-authorized Platform Settings HTTP/HTML host:
 //   - GET /settings/context, POST /settings/context/{project,evaluate-return}
 //   - GET /settings/secrets[/{ref_id}], POST /settings/secrets/{register,validate,transition,handoff,external-outcome}
 //   - GET /settings/dependencies[/{ref_id}], POST /settings/dependencies/{upsert,health,consumers,revoke}
 type SettingsHTTPConfig struct {
-	Sessions               SettingsSessionResolver
-	ContextSvc             *ContextPreservationService
-	SecretsSvc             *SecretReferenceService
-	DependenciesSvc        *DependencyProjectionService
-	TechnicalOwnerResolver TechnicalOwnerRequestResolver
-	HealthProducerResolver HealthProducerRequestResolver
-	CSRFSecret             []byte
-	Now                    func() time.Time
+	Sessions                      SettingsSessionResolver
+	ContextSvc                    *ContextPreservationService
+	SecretsSvc                    *SecretReferenceService
+	DependenciesSvc               *DependencyProjectionService
+	ReturnRouteAuthorizerResolver SettingsReturnAuthorizerResolver
+	TechnicalOwnerResolver        TechnicalOwnerRequestResolver
+	HealthProducerResolver        HealthProducerRequestResolver
+	CSRFSecret                    []byte
+	Now                           func() time.Time
 }
 
 type settingsHTTPHandler struct {
@@ -61,15 +66,6 @@ func NewSettingsHTTPHandler(cfg SettingsHTTPConfig) (http.Handler, error) {
 	}, nil
 }
 
-func validSettingsUIState(v string) bool {
-	switch v {
-	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
-		return true
-	default:
-		return false
-	}
-}
-
 func settingsEntryAllowsGET(entry contextenvelope.RouteEntry) bool {
 	for _, m := range entry.Methods {
 		if strings.EqualFold(m, http.MethodGet) {
@@ -79,26 +75,73 @@ func settingsEntryAllowsGET(entry contextenvelope.RouteEntry) bool {
 	return false
 }
 
-func safeSettingsReturnPath(raw string) string {
+func isSyntacticallySafeSettingsReturnPath(raw string) bool {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
-		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+	return raw != "" && strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") &&
+		!strings.Contains(raw, "..") && !strings.ContainsAny(raw, "\r\n\x00\\?") && len(raw) <= 256
+}
+
+// authorizeReturnPath enforces server-side GET-route and owner-authority verification for ?return= and _return (F06).
+func (h *settingsHTTPHandler) authorizeReturnPath(ctx context.Context, auth AuthContext, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !isSyntacticallySafeSettingsReturnPath(raw) {
 		return ""
 	}
 	if entry, _, ok := settingsRegistry.Lookup(raw); ok && entry.SurfaceKind == contextenvelope.SurfaceMountedHTTP && settingsEntryAllowsGET(entry) {
+		prodRoot, col, refs, refOK := contextenvelope.ExtractReturnRouteRefs(raw)
+		if !refOK {
+			return ""
+		}
+		secAuth := NewSettingsReturnRouteAuthorizer(auth, h.cfg.SecretsSvc.store, h.cfg.DependenciesSvc.store)
+		dec, err := secAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+			ReturnOrigin:       raw,
+			ProductRoot:        prodRoot,
+			Collection:         col,
+			EmbeddedObjectRefs: refs,
+			TenantRef:          auth.TenantID,
+			EnvironmentRef:     auth.EnvironmentID,
+		})
+		if err != nil || !dec.Allowed {
+			return ""
+		}
 		return raw
 	}
-	for _, mounted := range []string{
-		"/cmdr", "/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
-		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
-		"/investigate/event-search", "/investigate/jobs", "/investigate/hunts", "/investigate/saved-queries",
-		"/investigate/cases", "/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
-	} {
-		if raw == mounted {
-			return raw
-		}
+	if h.cfg.ReturnRouteAuthorizerResolver == nil {
+		return ""
 	}
-	return ""
+	foreignAuth, reg := h.cfg.ReturnRouteAuthorizerResolver(ctx, auth, auth.EnvironmentID)
+	if foreignAuth == nil {
+		return ""
+	}
+	if raw == "/cmdr" {
+		if auth.TenantID != "" && auth.PrincipalID != "" {
+			return "/cmdr"
+		}
+		return ""
+	}
+	if reg == nil {
+		return ""
+	}
+	entry, _, ok := reg.Lookup(raw)
+	if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || !settingsEntryAllowsGET(entry) {
+		return ""
+	}
+	prodRoot, col, refs, refOK := contextenvelope.ExtractReturnRouteRefs(raw)
+	if !refOK {
+		return ""
+	}
+	dec, err := foreignAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin:       raw,
+		ProductRoot:        prodRoot,
+		Collection:         col,
+		EmbeddedObjectRefs: refs,
+		TenantRef:          auth.TenantID,
+		EnvironmentRef:     auth.EnvironmentID,
+	})
+	if err != nil || !dec.Allowed {
+		return ""
+	}
+	return raw
 }
 
 func settingsWantsJSON(r *http.Request) bool {
@@ -122,8 +165,8 @@ func settingsWantsHTMLPost(r *http.Request, uiFlow string) bool {
 
 func buildSettingsRedirectURL(basePath string, meta settingsFormMeta, notice string) string {
 	q := url.Values{}
-	if safeRet := safeSettingsReturnPath(meta.retPath); safeRet != "" {
-		q.Set("return", safeRet)
+	if isSyntacticallySafeSettingsReturnPath(meta.retPath) {
+		q.Set("return", strings.TrimSpace(meta.retPath))
 	}
 	if basePath == "/settings/dependencies" && meta.kind != "" && DependencyKind(meta.kind).IsValid() {
 		q.Set("kind", meta.kind)
@@ -241,7 +284,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 	}
 	for k, vs := range q {
 		switch k {
-		case "ui_state", "return", "kind", "notice":
+		case "return", "kind", "notice":
 			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
 				writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-query"})
 				return
@@ -251,7 +294,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 				return
 			}
 		default:
-			// Reject client-supplied tenant, principal, permission, step_up, or unknown parameters.
+			// Reject client-supplied tenant, principal, permission, step_up, synthetic ui_state, or unknown parameters (F08).
 			writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-query"})
 			return
 		}
@@ -263,11 +306,6 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 	}
-	uiState := q.Get("ui_state")
-	if !validSettingsUIState(uiState) {
-		writeSettingsJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-ui-state"})
-		return
-	}
 
 	ctx, auth, sErr := h.cfg.Sessions.ResolveSettingsSession(r)
 	if sErr != nil || ctx == nil || ctx.Err() != nil {
@@ -276,7 +314,7 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 	}
 	wantsJSON := settingsWantsJSON(r)
 	csrfTok := ComputeSettingsCSRFTokenForRequest(h.csrfSecret, auth, r)
-	retPath := safeSettingsReturnPath(q.Get("return"))
+	retPath := h.authorizeReturnPath(ctx, auth, q.Get("return"))
 
 	switch {
 	case p == "/settings/context":
@@ -290,13 +328,11 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			writeSettingsHTML(w, st, renderSettingsDeniedHTML(auth, "Permission Denied", "Permission denied for Platform Settings context diagnostics."))
 			return
 		}
-		eff := uiState
-		if eff == "" {
-			if auth.Offline {
-				eff = "offline"
-			} else if len(records) == 0 {
-				eff = "empty"
-			}
+		eff := ""
+		if auth.Offline {
+			eff = "offline"
+		} else if len(records) == 0 {
+			eff = "empty"
 		}
 		if wantsJSON {
 			writeSettingsJSON(w, http.StatusOK, map[string]any{
@@ -318,23 +354,21 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			writeSettingsHTML(w, st, renderSettingsDeniedHTML(auth, "Sensitive Metadata Unavailable", "Sensitive metadata unavailable: caller lacks secret reference read authority."))
 			return
 		}
-		eff := uiState
-		if eff == "" {
-			if auth.Offline {
-				eff = "offline"
-			} else if len(refs) == 0 {
-				eff = "empty"
-			} else {
-				hasStale := false
-				for _, rp := range refs {
-					if rp != nil && rp.IsStale {
-						hasStale = true
-						break
-					}
+		eff := ""
+		if auth.Offline {
+			eff = "offline"
+		} else if len(refs) == 0 {
+			eff = "empty"
+		} else {
+			hasStale := false
+			for _, rp := range refs {
+				if rp != nil && rp.IsStale {
+					hasStale = true
+					break
 				}
-				if hasStale {
-					eff = "stale"
-				}
+			}
+			if hasStale {
+				eff = "stale"
 			}
 		}
 		if wantsJSON {
@@ -371,13 +405,11 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 		}
 		handoffs, _ := h.cfg.SecretsSvc.ListExternalOperationHandoffs(ctx, auth, auth.TenantID, refID)
 		audit, _ := h.cfg.SecretsSvc.ListAuditEvents(ctx, auth, auth.TenantID, refID)
-		eff := uiState
-		if eff == "" {
-			if auth.Offline {
-				eff = "offline"
-			} else if proj.IsStale {
-				eff = "stale"
-			}
+		eff := ""
+		if auth.Offline {
+			eff = "offline"
+		} else if proj.IsStale {
+			eff = "stale"
 		}
 		if wantsJSON {
 			writeSettingsJSON(w, http.StatusOK, map[string]any{
@@ -404,29 +436,27 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			writeSettingsHTML(w, st, renderSettingsDeniedHTML(auth, "Permission Denied", "Permission denied for Platform Settings dependency projections."))
 			return
 		}
-		eff := uiState
-		if eff == "" {
-			if auth.Offline {
-				eff = "offline"
-			} else if len(deps) == 0 {
-				eff = "empty"
-			} else {
-				hasStale, hasDegraded := false, false
-				for _, d := range deps {
-					if d.HealthState == DependencyStateStale {
-						hasStale = true
-					} else if d.HealthState == DependencyStateDegraded || d.HealthState == DependencyStateUnavailable {
-						hasDegraded = true
-					}
+		eff := ""
+		if auth.Offline {
+			eff = "offline"
+		} else if len(deps) == 0 {
+			eff = "empty"
+		} else {
+			hasStale, hasDegraded := false, false
+			for _, d := range deps {
+				if d.HealthState == DependencyStateStale {
+					hasStale = true
+				} else if d.HealthState == DependencyStateDegraded || d.HealthState == DependencyStateUnavailable {
+					hasDegraded = true
 				}
-				switch {
-				case hasStale && hasDegraded:
-					eff = "partial-stale"
-				case hasStale:
-					eff = "stale"
-				case hasDegraded:
-					eff = "partial"
-				}
+			}
+			switch {
+			case hasStale && hasDegraded:
+				eff = "partial-stale"
+			case hasStale:
+				eff = "stale"
+			case hasDegraded:
+				eff = "partial"
 			}
 		}
 		if wantsJSON {
@@ -458,15 +488,13 @@ func (h *settingsHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p
 			writeSettingsJSON(w, st, map[string]string{"error": code})
 			return
 		}
-		eff := uiState
-		if eff == "" {
-			if auth.Offline {
-				eff = "offline"
-			} else if dep.HealthState == DependencyStateStale {
-				eff = "stale"
-			} else if dep.HealthState == DependencyStateDegraded || dep.HealthState == DependencyStateUnavailable {
-				eff = "partial"
-			}
+		eff := ""
+		if auth.Offline {
+			eff = "offline"
+		} else if dep.HealthState == DependencyStateStale {
+			eff = "stale"
+		} else if dep.HealthState == DependencyStateDegraded || dep.HealthState == DependencyStateUnavailable {
+			eff = "partial"
 		}
 		if wantsJSON {
 			writeSettingsJSON(w, http.StatusOK, map[string]any{
@@ -495,6 +523,7 @@ func (h *settingsHTTPHandler) authenticatePost(w http.ResponseWriter, r *http.Re
 		return nil, AuthContext{}, settingsFormMeta{}, false
 	}
 	csrfField, meta, st := decodeSettingsPostBody(w, r, dst)
+	meta.retPath = h.authorizeReturnPath(ctx, auth, meta.retPath)
 	if st != http.StatusOK {
 		writeSettingsPostError(w, r, auth, meta, st, "invalid-request", fallback)
 		return nil, AuthContext{}, meta, false

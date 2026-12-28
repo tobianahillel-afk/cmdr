@@ -159,21 +159,56 @@ func TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity(t *test
 		t.Fatalf("unexpected created entry: %+v", createOut)
 	}
 
-	// 2. GET /investigate/timeline HTML & JSON with all 7 states + forms only for manager (hidden for read-only bob)!
-	for _, st := range []string{"", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
-		target := "/investigate/timeline?case_id=case-1&return=%2Finvestigate%2Fcases"
-		if st != "" {
-			target += "&ui_state=" + st
-		}
-		req := httptest.NewRequest(http.MethodGet, target, nil)
+	// 2. GET /investigate/timeline HTML & JSON: real server states + F08 ?ui_state= 400 rejection + forms only for manager!
+	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
+		req := httptest.NewRequest(http.MethodGet, "/investigate/timeline?case_id=case-1&ui_state="+st, nil)
 		req.Header.Set("Authorization", "Bearer tok-alice")
 		req.Header.Set("Accept", "text/html")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `aria-label="Context bar"`) ||
-			!strings.Contains(rec.Body.String(), entryID) || !strings.Contains(rec.Body.String(), `action="/investigate/timeline/entries/correct"`) {
-			t.Fatalf("GET interactive timeline ui_state=%q failed: %d body=%s", st, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("F08 synthetic ui_state=%q expected 400, got %d", st, rec.Code)
 		}
+	}
+	reqNorm := httptest.NewRequest(http.MethodGet, "/investigate/timeline?case_id=case-1&return=%2Finvestigate%2Ftimeline", nil)
+	reqNorm.Header.Set("Authorization", "Bearer tok-alice")
+	reqNorm.Header.Set("Accept", "text/html")
+	recNorm := httptest.NewRecorder()
+	h.ServeHTTP(recNorm, reqNorm)
+	if recNorm.Code != http.StatusOK || !strings.Contains(recNorm.Body.String(), `aria-label="Context bar"`) ||
+		!strings.Contains(recNorm.Body.String(), entryID) || !strings.Contains(recNorm.Body.String(), `action="/investigate/timeline/entries/correct"`) ||
+		!strings.Contains(recNorm.Body.String(), `data-context="return-link" href="/investigate/timeline"`) {
+		t.Fatalf("GET interactive timeline failed: %d body=%s", recNorm.Code, recNorm.Body.String())
+	}
+	// F06: Unwired foreign ?return=/investigate/cases is scrubbed fail-closed!
+	reqForbRet := httptest.NewRequest(http.MethodGet, "/investigate/timeline?case_id=case-1&return=%2Finvestigate%2Fcases", nil)
+	reqForbRet.Header.Set("Authorization", "Bearer tok-alice")
+	reqForbRet.Header.Set("Accept", "text/html")
+	recForbRet := httptest.NewRecorder()
+	h.ServeHTTP(recForbRet, reqForbRet)
+	if recForbRet.Code != http.StatusOK || strings.Contains(recForbRet.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("F06 unwired foreign return must be scrubbed: %d", recForbRet.Code)
+	}
+	// F08: Real server offline context renders data-ui-state="offline" + disables forms and blocks POST with 409!
+	reqOff := httptest.NewRequest(http.MethodGet, "/investigate/timeline?case_id=case-1", nil).WithContext(WithTimelineOffline(context.Background(), true))
+	reqOff.Header.Set("Authorization", "Bearer tok-alice")
+	reqOff.Header.Set("Accept", "text/html")
+	recOff := httptest.NewRecorder()
+	h.ServeHTTP(recOff, reqOff)
+	if recOff.Code != http.StatusOK || !strings.Contains(recOff.Body.String(), `data-ui-state="offline"`) {
+		t.Fatalf("real offline timeline expected 200+offline, got %d", recOff.Code)
+	}
+	reqOffPost := httptest.NewRequest(http.MethodPost, "https://cmdr.local/investigate/timeline/entries/dispute",
+		strings.NewReader(`{"entry_id":"`+entryID+`","expected_rev":1,"reason":"offline write"}`)).WithContext(WithTimelineOffline(context.Background(), true))
+	reqOffPost.Header.Set("Authorization", "Bearer tok-alice")
+	reqOffPost.Header.Set("Content-Type", "application/json")
+	reqOffPost.Header.Set("X-CSRF-Token", aliceCSRF)
+	reqOffPost.Header.Set("Origin", "https://cmdr.local")
+	reqOffPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	recOffPost := httptest.NewRecorder()
+	h.ServeHTTP(recOffPost, reqOffPost)
+	if recOffPost.Code != http.StatusConflict {
+		t.Fatalf("offline timeline POST expected 409, got %d body=%s", recOffPost.Code, recOffPost.Body.String())
 	}
 	// Read-only bob sees entry but ZERO mutation forms!
 	reqBob := httptest.NewRequest(http.MethodGet, "/investigate/timeline?case_id=case-1", nil)
@@ -447,8 +482,9 @@ func TestTimelineMutationsHTTP_InteractiveHTMLCSRFConcurrencyAndSecurity(t *test
 	if rec405.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET on POST route expected 405, got %d", rec405.Code)
 	}
-	if safeTimelineReturnPath("/unlisted/path") != "" {
-		t.Fatal("unlisted return path must return empty string")
+	th := h.(*timelineMutationsHTTPHandler)
+	if th.authorizeReturnPath(context.Background(), alice, "/unlisted/path") != "" || th.authorizeReturnPath(context.Background(), PrincipalIdentity{ActorRef: "zero", TenantRef: "tenant-a", EnvironmentRef: "prod"}, "/investigate/timeline") != "" {
+		t.Fatal("unlisted or unauthorized return path must return empty string")
 	}
 
 	// 6. L2 Round 1 Regression Tests (P1-7 anti-oracle 404, P2-3 query filtering & limit/offset, P3-1 rotated session CSRF, P3-2 duplicate Origin):

@@ -27,20 +27,43 @@ const (
 	jobsPageRoute         = "/investigate/jobs"
 )
 
+// SearchReturnAuthorizerFunc enforces server-side owner authorization for non-local ?return= / return paths (F06).
+type SearchReturnAuthorizerFunc func(ctx context.Context, session Session, raw string) (string, bool)
+
+type inspectionOfflineCtxKey struct{}
+
+// WithInspectionOffline attaches real server-side offline read-only state to the request context (F08).
+func WithInspectionOffline(ctx context.Context, offline bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, inspectionOfflineCtxKey{}, offline)
+}
+
+// IsInspectionOffline reports whether the verified server session context is in offline read-only mode (F08).
+func IsInspectionOffline(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(inspectionOfflineCtxKey{}).(bool)
+	return v
+}
+
 // SearchPageConfig configures the server-authorized GET /investigate/event-search,
 // POST /investigate/event-search/submit, and GET /investigate/jobs[/{job_id}] HTML/JSON host
 // wired directly to durable SearchJobCoordinator, SearchJobStore, QueryExecutionStore,
 // TelemetryEventStore, and CanonicalInspectionAccessPolicy.
 type SearchPageConfig struct {
-	Sessions    SessionResolver
-	Coordinator *eventsearch.SearchJobCoordinator
-	JobStore    eventsearch.SearchJobStore
-	ExecStore   eventsearch.QueryExecutionStore
-	Events      eventsearch.TelemetryEventStore
-	ReadPolicy  eventsearch.TelemetryReadPolicy
-	Policy      *CanonicalInspectionAccessPolicy
-	CSRFSecret  []byte
-	Now         func() time.Time
+	Sessions              SessionResolver
+	Coordinator           *eventsearch.SearchJobCoordinator
+	JobStore              eventsearch.SearchJobStore
+	ExecStore             eventsearch.QueryExecutionStore
+	Events                eventsearch.TelemetryEventStore
+	ReadPolicy            eventsearch.TelemetryReadPolicy
+	Policy                *CanonicalInspectionAccessPolicy
+	ReturnRouteAuthorizer SearchReturnAuthorizerFunc
+	CSRFSecret            []byte
+	Now                   func() time.Time
 }
 
 type searchPageHandler struct {
@@ -173,32 +196,65 @@ func writeSearchHTML(w http.ResponseWriter, status int, body string) {
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body)) // #nosec G705 -- every dynamic interpolation is escaped with html.EscapeString under CSP default-src 'none'
 }
-func validSearchPageUIState(v string) bool {
-	switch v {
-	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
-		return true
-	default:
-		return false
-	}
+func isSyntacticallySafeSearchReturnPath(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return raw != "" && strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") &&
+		!strings.Contains(raw, "..") && !strings.ContainsAny(raw, "\r\n\x00\\?") && len(raw) <= 256
 }
 
-func safeInvestigateReturnPath(raw string) string {
+// authorizeReturnPath enforces server-side GET-route and owner-authority verification for ?return= / return (F06).
+func (h *searchPageHandler) authorizeReturnPath(ctx context.Context, session Session, raw string) string {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
-		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
+	if !isSyntacticallySafeSearchReturnPath(raw) {
 		return ""
 	}
-	if inspectionRegistry.IsMountedHTTP(raw) {
-		return raw
-	}
-	for _, allowed := range []string{
-		"/command/work-queue", "/command/incident-detail", "/command/incidents", "/command/tasks",
-		"/command/bulk", "/command/escalations", "/case-timeline", "/investigate/timeline",
-		"/investigate/cases", "/investigate/hunts", "/investigate/saved-queries",
-	} {
-		if raw == allowed {
+	canExec := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchExecute)
+	canJobRead := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchJobRead)
+	canTelRead := h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionTelemetryRead)
+	switch {
+	case raw == searchPageRoute:
+		if canExec || canJobRead {
 			return raw
 		}
+		return ""
+	case raw == jobsPageRoute:
+		if canJobRead {
+			return raw
+		}
+		return ""
+	case strings.HasPrefix(raw, jobsPageRoute+"/"):
+		id := strings.TrimPrefix(raw, jobsPageRoute+"/")
+		if !canJobRead || !canTelRead || !validRef(id) || strings.Contains(id, "/") {
+			return ""
+		}
+		job, jErr := h.cfg.JobStore.Get(ctx, session.Tenant, id)
+		if jErr != nil || job.Provenance.TenantRef != session.Tenant || job.Provenance.EnvironmentRef != session.Environment ||
+			!h.allJobSourcesAllowed(ctx, session, job, true) {
+			return ""
+		}
+		if job.State != eventsearch.JobQueued && job.State != eventsearch.JobRunning {
+			if h.cfg.ExecStore == nil {
+				return ""
+			}
+			execRec, eErr := h.cfg.ExecStore.GetExecution(ctx, session.Tenant, job.RunID)
+			if eErr != nil || eventsearch.ValidateExecutionBinding(job, execRec) != nil {
+				return ""
+			}
+			now := time.Now().UTC()
+			if h.cfg.Now != nil {
+				now = h.cfg.Now().UTC()
+			}
+			if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+				return ""
+			}
+		}
+		return raw
+	}
+	if h.cfg.ReturnRouteAuthorizer == nil {
+		return ""
+	}
+	if allowed, ok := h.cfg.ReturnRouteAuthorizer(ctx, session, raw); ok && isSyntacticallySafeSearchReturnPath(allowed) {
+		return strings.TrimSpace(allowed)
 	}
 	return ""
 }
@@ -242,7 +298,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isSearchPage {
 		for k, vals := range query {
 			switch k {
-			case "q", "from", "to", "job_id", "return", "ui_state":
+			case "q", "from", "to", "job_id", "return":
 				if len(vals) != 1 || len(vals[0]) > 1024 || strings.ContainsAny(vals[0], "\x00\r\n") {
 					setStrictJSONHeaders(w)
 					unavailable(w, http.StatusBadRequest)
@@ -262,7 +318,7 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			default:
-				// Rejects client-supplied tenant, principal, permission, environment, or unknown params.
+				// Rejects client-supplied tenant, principal, permission, environment, synthetic ui_state, or unknown params (F08).
 				setStrictJSONHeaders(w)
 				unavailable(w, http.StatusBadRequest)
 				return
@@ -270,18 +326,12 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		for k, vals := range query {
-			if (k != "return" && k != "ui_state") || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
+			if k != "return" || len(vals) != 1 || len(vals[0]) > 256 || strings.ContainsAny(vals[0], "\x00\r\n") {
 				setStrictJSONHeaders(w)
 				unavailable(w, http.StatusBadRequest)
 				return
 			}
 		}
-	}
-	uiState := query.Get("ui_state")
-	if !validSearchPageUIState(uiState) {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusBadRequest)
-		return
 	}
 	jobID := ""
 	if isSearchPage {
@@ -339,8 +389,9 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := h.cfg.Now().UTC()
+	offline := IsInspectionOffline(ctx)
 	csrfTok := ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r)
-	retPath := safeInvestigateReturnPath(query.Get("return"))
+	retPath := h.authorizeReturnPath(ctx, session, query.Get("return"))
 
 	// Handle GET /investigate/jobs (authorized tenant/environment job list).
 	if isJobsList {
@@ -361,8 +412,10 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			visible = append(visible, j)
 		}
 		sort.Slice(visible, func(i, k int) bool { return visible[i].ID < visible[k].ID })
-		effState := uiState
-		if effState == "" && len(visible) == 0 {
+		effState := ""
+		if offline {
+			effState = "offline"
+		} else if len(visible) == 0 {
 			effState = "empty"
 		}
 		if wantsJSON {
@@ -396,81 +449,88 @@ func (h *searchPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			unavailable(w, http.StatusNotFound)
 			return
 		}
-		execRec, eErr := h.cfg.ExecStore.GetExecution(ctx, session.Tenant, job.RunID)
-		if eErr != nil || eventsearch.ValidateExecutionBinding(job, execRec) != nil {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusNotFound)
-			return
-		}
-		if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
-			jobExpired = true
-			if isJobDetail {
-				if wantsJSON {
-					setStrictJSONHeaders(w)
-					writeBoundedJSON(w, http.StatusGone, map[string]any{
-						"error":  "search-job-expired",
-						"job_id": job.ID,
-					})
-					return
-				}
-				writeSearchHTML(w, http.StatusGone, renderJobExpiredHTML(session, job.ID, retPath))
+		if job.State == eventsearch.JobQueued || job.State == eventsearch.JobRunning {
+			activeJob = &job
+		} else {
+			execRec, eErr := h.cfg.ExecStore.GetExecution(ctx, session.Tenant, job.RunID)
+			if eErr != nil || eventsearch.ValidateExecutionBinding(job, execRec) != nil {
+				setStrictJSONHeaders(w)
+				unavailable(w, http.StatusNotFound)
 				return
 			}
-		} else {
-			activeJob = &job
-			renderedAllowed := h.allJobRenderedAllowed(ctx, session, job)
-			page, pErr := eventsearch.QueryAuthorizedResults(ctx, h.cfg.JobStore, h.cfg.ExecStore, h.cfg.Events, now, eventsearch.ResultQueryRequest{
-				ActorRef:               session.Principal,
-				Policy:                 h.cfg.ReadPolicy,
-				TenantRef:              session.Tenant,
-				AuthorizedTenants:      []string{session.Tenant},
-				EnvironmentRef:         session.Environment,
-				AuthorizedEnvironments: append([]string(nil), session.AuthorizedEnvironments...),
-				JobID:                  job.ID,
-				RenderedAccessAllowed:  renderedAllowed,
-				Limit:                  50,
-			})
-			if pErr != nil {
-				if errors.Is(pErr, eventsearch.ErrResultsExpired) {
-					jobExpired = true
-					activeJob = nil
-				} else if page.JobID == "" {
-					setStrictJSONHeaders(w)
-					unavailable(w, http.StatusNotFound)
+			if execRec.ExpiresAt.IsZero() || !now.Before(execRec.ExpiresAt.UTC()) {
+				jobExpired = true
+				if isJobDetail {
+					if wantsJSON {
+						setStrictJSONHeaders(w)
+						writeBoundedJSON(w, http.StatusGone, map[string]any{
+							"error":  "search-job-expired",
+							"job_id": job.ID,
+						})
+						return
+					}
+					writeSearchHTML(w, http.StatusGone, renderJobExpiredHTML(session, job.ID, retPath))
 					return
+				}
+			} else {
+				activeJob = &job
+				renderedAllowed := h.allJobRenderedAllowed(ctx, session, job)
+				page, pErr := eventsearch.QueryAuthorizedResults(ctx, h.cfg.JobStore, h.cfg.ExecStore, h.cfg.Events, now, eventsearch.ResultQueryRequest{
+					ActorRef:               session.Principal,
+					Policy:                 h.cfg.ReadPolicy,
+					TenantRef:              session.Tenant,
+					AuthorizedTenants:      []string{session.Tenant},
+					EnvironmentRef:         session.Environment,
+					AuthorizedEnvironments: append([]string(nil), session.AuthorizedEnvironments...),
+					JobID:                  job.ID,
+					RenderedAccessAllowed:  renderedAllowed,
+					Limit:                  50,
+				})
+				if pErr != nil {
+					if errors.Is(pErr, eventsearch.ErrResultsExpired) {
+						jobExpired = true
+						activeJob = nil
+					} else if page.JobID == "" {
+						setStrictJSONHeaders(w)
+						unavailable(w, http.StatusNotFound)
+						return
+					} else {
+						resultPage = &page
+					}
 				} else {
 					resultPage = &page
 				}
-			} else {
-				resultPage = &page
 			}
 		}
 	}
 
-	effState := uiState
-	if effState == "" {
-		if jobExpired {
-			effState = "expired"
-		} else if activeJob != nil && resultPage != nil {
-			hasStale := false
-			for _, sf := range resultPage.SourceFreshness {
-				if sf.Stale || sf.Status == eventsearch.FreshnessStale {
-					hasStale = true
-					break
-				}
+	effState := ""
+	switch {
+	case offline:
+		effState = "offline"
+	case jobExpired:
+		effState = "expired"
+	case activeJob != nil && (activeJob.State == eventsearch.JobQueued || activeJob.State == eventsearch.JobRunning):
+		effState = "loading"
+	case activeJob != nil && resultPage != nil:
+		hasStale := false
+		for _, sf := range resultPage.SourceFreshness {
+			if sf.Stale || sf.Status == eventsearch.FreshnessStale {
+				hasStale = true
+				break
 			}
-			if (resultPage.Incomplete || activeJob.State == eventsearch.JobPartial) && hasStale {
-				effState = "partial-stale"
-			} else if resultPage.Incomplete || activeJob.State == eventsearch.JobPartial {
-				effState = "partial"
-			} else if hasStale {
-				effState = "stale"
-			} else if len(resultPage.Rows) == 0 {
-				effState = "empty"
-			}
-		} else {
+		}
+		if (resultPage.Incomplete || activeJob.State == eventsearch.JobPartial) && hasStale {
+			effState = "partial-stale"
+		} else if resultPage.Incomplete || activeJob.State == eventsearch.JobPartial {
+			effState = "partial"
+		} else if hasStale {
+			effState = "stale"
+		} else if len(resultPage.Rows) == 0 {
 			effState = "empty"
 		}
+	default:
+		effState = "empty"
 	}
 
 	if wantsJSON {
@@ -854,6 +914,15 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 		unavailable(w, http.StatusForbidden)
 		return
 	}
+	if IsInspectionOffline(ctx) {
+		if wantsJSON {
+			setStrictJSONHeaders(w)
+			unavailable(w, http.StatusConflict)
+			return
+		}
+		writeSearchHTML(w, http.StatusConflict, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {fromRaw}, "to": {toRaw}}, true, nil, nil, "offline", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
+		return
+	}
 
 	if !h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchExecute) {
 		if wantsJSON {
@@ -877,7 +946,7 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 			unavailable(w, http.StatusBadRequest)
 			return
 		}
-		writeSearchHTML(w, http.StatusBadRequest, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {fromRaw}, "to": {toRaw}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), safeInvestigateReturnPath(rawReturn)))
+		writeSearchHTML(w, http.StatusBadRequest, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {fromRaw}, "to": {toRaw}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
 		return
 	}
 
@@ -1004,7 +1073,7 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 			writeSearchHTML(w, status, renderSearchPermissionDeniedHTML(session))
 			return
 		}
-		writeSearchHTML(w, status, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {timeStartStr}, "to": {timeEndStr}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), safeInvestigateReturnPath(rawReturn)))
+		writeSearchHTML(w, status, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {timeStartStr}, "to": {timeEndStr}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
 		return
 	}
 	finalJob, err := h.cfg.Coordinator.Execute(ctx, session.Tenant, created.ID, audit)
@@ -1014,7 +1083,7 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 		return
 	}
 
-	retPath := safeInvestigateReturnPath(rawReturn)
+	retPath := h.authorizeReturnPath(ctx, session, rawReturn)
 	redirParams := url.Values{}
 	redirParams.Set("job_id", finalJob.ID)
 	redirParams.Set("q", queryText)

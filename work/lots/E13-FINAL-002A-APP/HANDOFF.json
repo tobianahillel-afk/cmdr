@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "work_unit": "E13-FINAL-002A-APP",
+  "title": "Lot 2 (P2 App Integration) — Unified CMDR HTTP Composition Root (F03) & Complete HTML PRG User Workflows (F04)",
+  "result": "ACCEPTED",
+  "pull_request": 278,
+  "pr_head_commit": "a91ac313732a8fed9d4a863037f1b2c3d9996e18",
+  "merged_commit": "a0c9623fc5bcbdcd39f458d254b142d0768cfa98",
+  "merged_tree_sha": "fb33860b46ff242ea6e97803080c8d6db839ea1f",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "8428fbc6-2b58-408b-bd70-b662a04d919b",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 0,
+    "non_blocking_notes": "All L2 Rounds 1-3 blocking findings resolved (unified CMDR composition root F03, complete HTML PRG workflows preserving JSON APIs F04, >=90% changed-file coverage across all 6 security-critical scopes, clean baseline watched_tree_digest matching committed runtime tree); L2 Round 4 L2_APPROVE at exact final candidate SHA a91ac313732a8fed9d4a863037f1b2c3d9996e18"
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 52319374714,
+      "engineering-kernel-full": 52319374674
+    },
+    "post_merge_main_runs_verified_success": {
+      "engineering-kernel": 52327146451,
+      "engineering-kernel-full": 52327146460,
+      "joint-tree-tests": 52327146386,
+      "command-investigate-readonly-host": 52327146426,
+      "command-work-queue-runtime": 52327146437,
+      "investigation-timeline-runtime": 52327146475,
+      "case-queue-closure": 52327146522,
+      "Event Inspection authorized HTTP host": 52327146552
+    },
+    "additional_closures": [
+      "Remediated P2 F03 (extracted importable case-search-workbench/workbench library, created unified CMDR composition root UnifiedCMDRWorkspace + NewUnifiedCMDRHTTPHandler composing Command, Investigate, CMDR Studio, and Platform Settings over live shared durable stores with UnifiedCMDRRouteRegistry, UnifiedCMDRReturnAuthorizer, and runnable loopback server cmd/cmdr-app)",
+      "Remediated P2 F04 (complete HTML browser PRG 303 See Other confirmation & HTML error workflows preserving context across all 5 modules while maintaining 100% JSON API compatibility)",
+      "Settled E13-FINAL-001A-SEC, E10-INV-005H-REVERIFY, E10-INV-101K-REVERIFY, and reconciled PR #277"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E13-FINAL-003A-SKILL"
+  ]
+}

@@ -2,10 +2,10 @@
   "schema_version": 2,
   "artifact_kind": "atomic-functional-certification-matrix",
   "campaign_id": "E13-FINAL-000",
-  "certification_lot": "E13-FINAL-002A-APP",
+  "certification_lot": "E13-FINAL-003A-SKILL",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "53cad6b849e02417a4f93380dd39eb445ad322ff",
+  "reconciled_main_commit": "a0c9623fc5bcbdcd39f458d254b142d0768cfa98",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -30,9 +30,9 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 5,
     "ledgered_percent_of_catalog": 2.21,
-    "global_runtime_coverage_percent": 91.09,
-    "work_graph_total_units": 276,
-    "work_graph_accepted_units": 258
+    "global_runtime_coverage_percent": 91.01,
+    "work_graph_total_units": 281,
+    "work_graph_accepted_units": 264
   },
   "engaged_summary": {
     "capabilities": 36,
@@ -2528,7 +2528,7 @@
       "summary": "Missing, incompatible-version, or unavailable Tool/Skill dependencies resolve deterministically to Partial without substitution plus DFS transitive cycle detection",
       "status": "COMPLETE",
       "code": "product-runtime/studio-catalog/skill.go",
-      "tests": "product-runtime/studio-catalog/skill_test.go",
+      "tests": "product-runtime/studio-catalog/skill_test.go,product-runtime/studio-catalog/f05_f08_remediation_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
@@ -2536,7 +2536,8 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock",
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_ComprehensiveValidationStoreAndEdgeCaseCoverage",
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_L2Round1SecurityAndLifecycleRegressions",
-        "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_CodexP2VersionedGraphAndSkillReturnContext"
+        "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_CodexP2VersionedGraphAndSkillReturnContext",
+        "product-runtime/studio-catalog/f05_f08_remediation_test.go::TestF05_RecursiveVersionedSkillDependencyGraph"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-010 resolves live pinned Tool and Skill dependencies deterministically and blocks promotion with ResolvedState=partial and Substituted=false whenever required dependencies are missing, incompatible, or disabled, while rejecting direct and transitive Skill cycles via DFS (asserted in TestCAPSTD010_Given2_MissingOrIncompatibleDependencyTransitionsToPartialWithoutSubstitution, TestCAPSTD010_AdversarialBoundaryCycleTenantAntiOracleSecretAndExecutionBlock).",
       "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",
@@ -2588,7 +2589,7 @@
       "summary": "Mounted server-authorized HTTP/HTML Skill surface (/studio/skills[/{id}], 6 CSRF POST routes, 6 mandatory UI states, deep-links, XSS escaping, live revocation) and Command/Investigate consumer projection & state.mjs wiring",
       "status": "COMPLETE",
       "code": "product-runtime/studio-catalog/{skill_http,http_host,http_html,http_session,context_bridge}.go, product-runtime/event-search-frontend/state.mjs",
-      "tests": "product-runtime/studio-catalog/{skill_http_test,skill_test}.go, product-runtime/event-search-frontend/lot7-ux-and-actions.test.mjs",
+      "tests": "product-runtime/studio-catalog/{skill_http_test,skill_test}.go, product-runtime/event-search-frontend/lot7-ux-and-actions.test.mjs,product-runtime/studio-catalog/f05_f08_remediation_test.go",
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
@@ -2598,7 +2599,8 @@
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_ConsumerProjectionAndReturnRouteAuthorizer",
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_L2Round1SecurityAndLifecycleRegressions",
         "product-runtime/studio-catalog/skill_test.go::TestCAPSTD010_CodexP2VersionedGraphAndSkillReturnContext",
-        "product-runtime/event-search-frontend/lot7-ux-and-actions.test.mjs::CAP-STD-010: state.mjs accepts mounted /studio/skills and /studio/skills/{id} return routes while rejecting POST-only actions and execution verbs"
+        "product-runtime/event-search-frontend/lot7-ux-and-actions.test.mjs::CAP-STD-010: state.mjs accepts mounted /studio/skills and /studio/skills/{id} return routes while rejecting POST-only actions and execution verbs",
+        "product-runtime/studio-catalog/f05_f08_remediation_test.go::TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState"
       ],
       "expected_behavior": "Mounted HTTP/HTML CMDR Studio CAP-STD-010 STD-SKL-001 routes render all 6 mandatory UI states, versioned deep-links, escaped HTML, and authorized Command/Investigate consumer references with CSRF and same-origin checks, while live permission revocations, offline mutations, unsafe return routes, and XSS payloads fail closed (asserted in TestStudioHTTP_CAPSTD010_SkillsCRUDVersioningValidationLifecycleAndConsumerRef, TestStudioHTTP_STDSKL001_SixMandatoryUIStatesDeepLinksXSSAndAuthRevocation).",
       "audited_commit": "db8e7140fc8c808124cad00d06088e366213ec81",

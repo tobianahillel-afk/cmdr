@@ -2,6 +2,7 @@ package platformsettings
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -345,13 +346,13 @@ func TestSettingsHTTPFullEndToEndLifecycleAndHTMLViews(t *testing.T) {
 	csrfApprover := fetchSettingsCSRF(t, h, tokApprover)
 
 	// 1. GET /settings/context HTML renders Context Bar, empty state, and escaped XSS-safe output.
-	rr := doSettingsReq(t, h, http.MethodGet, "/settings/context?return=/studio/tools", tokCreator, "", nil, nil)
+	rr := doSettingsReq(t, h, http.MethodGet, "/settings/context?return=/settings/secrets", tokCreator, "", nil, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("GET /settings/context HTML expected 200, got %d", rr.Code)
 	}
 	htmlBody := rr.Body.String()
 	for _, want := range []string{
-		`aria-label="Context bar"`, `tenant-a`, `env-prod`, `href="/studio/tools"`,
+		`aria-label="Context bar"`, `tenant-a`, `env-prod`, `data-context="return-link" href="/settings/secrets"`,
 		`data-ui-state="empty"`, `name="_csrf"`,
 	} {
 		if !strings.Contains(htmlBody, want) {
@@ -361,23 +362,25 @@ func TestSettingsHTTPFullEndToEndLifecycleAndHTMLViews(t *testing.T) {
 	if csp := rr.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
 		t.Fatalf("unexpected CSP header: %q", csp)
 	}
+	// F06: Unwired foreign ?return=/studio/tools is scrubbed fail-closed from return-link.
+	rrForbRet := doSettingsReq(t, h, http.MethodGet, "/settings/context?return=/studio/tools", tokCreator, "", nil, nil)
+	if rrForbRet.Code != http.StatusOK || strings.Contains(rrForbRet.Body.String(), `data-context="return-link"`) {
+		t.Fatalf("F06 unwired foreign ?return= must be scrubbed fail-closed, got %d", rrForbRet.Code)
+	}
 
-	// Verify all 7 canonical UI states + partial-stale render properly on /settings/context.
+	// F08: Synthetic ?ui_state= must be rejected with 400 Bad Request across all values; offline comes from real server state!
 	for _, st := range []string{"loading", "empty", "partial", "stale", "partial-stale", "error", "offline"} {
 		rSt := doSettingsReq(t, h, http.MethodGet, "/settings/context?ui_state="+st, tokCreator, "", nil, nil)
-		if rSt.Code != http.StatusOK || !strings.Contains(rSt.Body.String(), `data-ui-state="`+st+`"`) {
-			t.Fatalf("ui_state %q failed: status=%d", st, rSt.Code)
-		}
-		if st == "loading" && !strings.Contains(rSt.Body.String(), `aria-busy="true"`) {
-			t.Fatal("loading state missing aria-busy=true")
-		}
-		if st == "error" && !strings.Contains(rSt.Body.String(), `role="alert"`) {
-			t.Fatal("error state missing role=alert")
-		}
-		if st == "offline" && !strings.Contains(rSt.Body.String(), `disabled`) {
-			t.Fatal("offline state must disable mutation submit controls")
+		if rSt.Code != http.StatusBadRequest {
+			t.Fatalf("F08 synthetic ui_state %q expected 400, got %d", st, rSt.Code)
 		}
 	}
+	sessions.SetOffline("admin-creator", "tenant-a", true)
+	rOff := doSettingsReq(t, h, http.MethodGet, "/settings/context", tokCreator, "", nil, nil)
+	if rOff.Code != http.StatusOK || !strings.Contains(rOff.Body.String(), `data-ui-state="offline"`) || !strings.Contains(rOff.Body.String(), `disabled`) {
+		t.Fatalf("real offline state on /settings/context failed: status=%d", rOff.Code)
+	}
+	sessions.SetOffline("admin-creator", "tenant-a", false)
 
 	// 2. POST /settings/context/project (JSON) and POST /settings/context/evaluate-return.
 	projBody, _ := json.Marshal(map[string]any{
@@ -1013,12 +1016,14 @@ func TestSettingsHTTPEdgeCasesCoverageAndAutoDegradedStates(t *testing.T) {
 		t.Fatalf("expected auto-detected stale on dep-stale, got %d: %s", rrStaleDetail.Code, rrStaleDetail.Body.String())
 	}
 
-	// Safe return path rejects unsafe URLs and accepts mounted routes.
-	if safeSettingsReturnPath("//evil.example") != "" || safeSettingsReturnPath("/settings/general") != "" {
+	// Server-authorized return path rejects unsafe URLs, unmounted routes, and unwired foreign routes (F06).
+	sh := h.(*settingsHTTPHandler)
+	testCtx := httptest.NewRequest(http.MethodGet, "/", http.NoBody).Context()
+	if isSyntacticallySafeSettingsReturnPath("//evil.example") || sh.authorizeReturnPath(testCtx, admin, "/settings/general") != "" {
 		t.Fatal("unsafe or unmounted return path must be rejected")
 	}
-	if safeSettingsReturnPath("/studio/control-room") != "/studio/control-room" {
-		t.Fatal("mounted /studio/control-room should be accepted")
+	if sh.authorizeReturnPath(testCtx, admin, "/studio/control-room") != "" || sh.authorizeReturnPath(testCtx, admin, "/settings/secrets") != "/settings/secrets" {
+		t.Fatal("unwired foreign return must fail closed while authorized Settings route succeeds")
 	}
 
 	// Nil TechnicalOwnerResolver / HealthProducerResolver handler fails closed 403.
@@ -1151,10 +1156,12 @@ func TestSettingsHTTPL2Round2SecurityRegressions(t *testing.T) {
 	}
 	sessions.SetOffline("admin-l2", "tenant-a", false)
 
-	// P2-2: safeSettingsReturnPath rejects POST-only action routes.
+	// P2-2: authorizeReturnPath rejects POST-only action routes.
+	shP2 := h.(*settingsHTTPHandler)
+	p2Ctx := httptest.NewRequest(http.MethodGet, "/", http.NoBody).Context()
 	for _, postOnly := range []string{"/settings/secrets/register", "/settings/dependencies/upsert", "/settings/context/project"} {
-		if got := safeSettingsReturnPath(postOnly); got != "" {
-			t.Fatalf("P2-2: safeSettingsReturnPath must reject POST-only %s, got %q", postOnly, got)
+		if got := shP2.authorizeReturnPath(p2Ctx, admin, postOnly); got != "" {
+			t.Fatalf("P2-2: authorizeReturnPath must reject POST-only %s, got %q", postOnly, got)
 		}
 	}
 
@@ -1279,5 +1286,74 @@ func TestSettingsDurableSessionPermissionRevocationPersistsAcrossResolvers(t *te
 		if _, err := NewDurableVerifiedSettingsSessionResolver(corruptPath); err == nil {
 			t.Fatalf("expected corrupt permission_overrides %s to fail closed", name)
 		}
+	}
+
+	// L2 P1-2: ApplyLiveOverrides applies live grant/revoke/step-up/offline overrides and fails closed on nil/invalid auth!
+	if _, err := (*VerifiedSettingsSessionResolver)(nil).ApplyLiveOverrides(nil, admin); err == nil {
+		t.Fatal("nil Settings ApplyLiveOverrides must fail closed")
+	}
+	if _, err := rReopened.ApplyLiveOverrides(nil, AuthContext{}); err == nil {
+		t.Fatal("invalid auth ApplyLiveOverrides must fail closed")
+	}
+	rReopened.RevokePermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+	rReopened.SetStepUp("admin-persist", "tenant-a", true, now, "ev-su-1")
+	rReopened.SetOffline("admin-persist", "tenant-a", true)
+	liveAdmin, aErr := rReopened.ApplyLiveOverrides(nil, admin)
+	if aErr != nil || liveAdmin.HasPermission(PermSettingsSecretManage) || !liveAdmin.StepUpVerified || !liveAdmin.Offline {
+		t.Fatalf("ApplyLiveOverrides did not apply revoke/step-up/offline: %v %+v", aErr, liveAdmin)
+	}
+	rReopened.GrantPermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+	liveAdmin2, aErr := rReopened.ApplyLiveOverrides(nil, admin)
+	if aErr != nil || !liveAdmin2.HasPermission(PermSettingsSecretManage) {
+		t.Fatalf("ApplyLiveOverrides did not apply grant: %v %+v", aErr, liveAdmin2)
+	}
+
+	// Codex P2: ResolveActiveAuthForScope recovers persisted active sessions after reopen, intersects concurrent sessions, and fails closed!
+	if _, ok := (*VerifiedSettingsSessionResolver)(nil).ResolveActiveAuthForScope(nil, "admin-persist", "tenant-a", "env-prod"); ok {
+		t.Fatal("nil Settings ResolveActiveAuthForScope must fail closed")
+	}
+	if _, ok := rReopened.ResolveActiveAuthForScope(nil, "unknown-user", "tenant-a", "env-prod"); ok {
+		t.Fatal("missing Settings ResolveActiveAuthForScope must fail closed")
+	}
+	recSet, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-persist", "tenant-a", "env-prod")
+	if !ok || !recSet.HasPermission(PermSettingsSecretReadMetadata) || !recSet.StepUpVerified || !recSet.Offline {
+		t.Fatalf("ResolveActiveAuthForScope expected active reopened perms/step-up/offline: ok=%v %+v", ok, recSet)
+	}
+	narrowAdmin := NewAuthContext("admin-persist", "tenant-a", PermSettingsSecretReadMetadata).WithEnvironment("env-prod", "env-prod")
+	if err := rReopened.RegisterSession("tok-settings-narrow-concurrent", narrowAdmin, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register narrow settings session: %v", err)
+	}
+	rReopened.RevokePermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+	interSet, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-persist", "tenant-a", "env-prod")
+	if !ok || !interSet.HasPermission(PermSettingsSecretReadMetadata) || interSet.HasPermission(PermSettingsSecretManage) {
+		t.Fatalf("Settings ResolveActiveAuthForScope intersection/revocation failed: ok=%v %+v", ok, interSet)
+	}
+	_ = rReopened.RevokeSession("tok-settings-narrow-concurrent")
+	// Exercise AuthorizedEnvironments secondary env match, unauthorized env rejection, and cancelled ctx fail-closed!
+	multiEnvAdmin := NewAuthContext("admin-multienv", "tenant-a", PermSettingsSecretReadMetadata).WithEnvironment("env-prod", "env-prod", "env-staging")
+	if err := rReopened.RegisterSession("tok-settings-multienv", multiEnvAdmin, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register multiEnv session: %v", err)
+	}
+	if gotME, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-staging"); !ok || gotME.EnvironmentID != "env-staging" {
+		t.Fatalf("expected secondary AuthorizedEnvironments match for env-staging, got ok=%v %+v", ok, gotME)
+	}
+	if _, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-other"); ok {
+		t.Fatal("unauthorized env-other must fail closed")
+	}
+	rReopened.GrantPermission("admin-multienv", "tenant-a", PermSettingsHealthRead)
+	if gotG, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-prod"); !ok || !gotG.HasPermission(PermSettingsHealthRead) {
+		t.Fatalf("expected granted perm on ResolveActiveAuthForScope: ok=%v %+v", ok, gotG)
+	}
+	_ = rReopened.RevokeSession("tok-settings-multienv")
+	if _, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-prod"); ok {
+		t.Fatal("revoked session must fail closed")
+	}
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := rReopened.ResolveActiveAuthForScope(cancelledCtx, "admin-persist", "tenant-a", "env-prod"); ok {
+		t.Fatal("cancelled context must fail closed on ResolveActiveAuthForScope")
+	}
+	if _, err := rReopened.ApplyLiveOverrides(cancelledCtx, admin); err == nil {
+		t.Fatal("cancelled context must fail closed on ApplyLiveOverrides")
 	}
 }

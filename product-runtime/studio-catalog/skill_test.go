@@ -606,7 +606,24 @@ func TestCAPSTD010_ConsumerProjectionAndReturnRouteAuthorizer(t *testing.T) {
 		t.Fatalf("expected 400 on unsafe return_origin, got %v", badRet)
 	}
 
-	// Valid Command consumer projection with safe return_origin & CAP-SET-004 context envelope.
+	// F06: Unwired foreign return_origin fails closed (scrubbed to empty); wired owner-backed authorizer allows authorized foreign route!
+	refUnwired, errEnv := svc.ProjectSkillForConsumer(ctx, designer, SkillConsumerProjectionRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: sk.ID,
+		ConsumerProduct: "command", ConsumerObjectRef: "inc-42", ReturnOrigin: "/command/work-queue",
+	})
+	if errEnv != nil || refUnwired.ReturnOrigin != "" || refUnwired.ContextEnvelope == nil || refUnwired.ContextEnvelope.ReturnOrigin != "" {
+		t.Fatalf("F06 expected unwired foreign return_origin scrubbed fail-closed, got %v %+v", errEnv, refUnwired)
+	}
+	ownerReg, regErr := contextenvelope.NewRouteRegistry(append(StudioMountedRoutes(),
+		contextenvelope.RouteEntry{Path: "/command/work-queue", OwnerModule: "work-queue", Product: "command", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+		contextenvelope.RouteEntry{Path: "/investigate/cases", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+	)...)
+	if regErr != nil {
+		t.Fatal(regErr)
+	}
+	svc.WithConsumerReturnAuthorizerResolver(func(_ context.Context, a AuthContext, _ string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+		return &stubForeignOwnerReturnAuth{allowedTenant: a.TenantID, allowedRoot: "command"}, ownerReg
+	})
 	ref, errEnv := svc.ProjectSkillForConsumer(ctx, designer, SkillConsumerProjectionRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: sk.ID,
 		ConsumerProduct: "command", ConsumerObjectRef: "inc-42", ReturnOrigin: "/command/work-queue",
@@ -1217,7 +1234,13 @@ func TestCAPSTD010_L2Round1SecurityAndLifecycleRegressions(t *testing.T) {
 	}); e == nil || e.HTTPStatus != 403 {
 		t.Fatalf("P1-1 Repro C expected 403 for wildcard principal, got %v", e)
 	}
-	// Repro D: Same-tenant Command/Investigate collection return origin aligns BOTH ref.ReturnOrigin and ContextEnvelope.ReturnOrigin!
+	// Repro D: Same-tenant Investigate collection return origin requires owner-backed authorizer (F06) and aligns BOTH ref.ReturnOrigin and ContextEnvelope.ReturnOrigin!
+	invOwnerReg, _ := contextenvelope.NewRouteRegistry(append(StudioMountedRoutes(),
+		contextenvelope.RouteEntry{Path: "/investigate/cases", OwnerModule: "case-search-workbench", Product: "investigate", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}},
+	)...)
+	svc.WithConsumerReturnAuthorizerResolver(func(_ context.Context, a AuthContext, _ string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+		return &stubForeignOwnerReturnAuth{allowedTenant: a.TenantID, allowedRoot: "investigate"}, invOwnerReg
+	})
 	refInv, errEnv := svc.ProjectSkillForConsumer(ctx, designerA, SkillConsumerProjectionRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: skProd.ID,
 		ConsumerProduct: "investigate", ReturnOrigin: "/investigate/cases",
@@ -1225,6 +1248,7 @@ func TestCAPSTD010_L2Round1SecurityAndLifecycleRegressions(t *testing.T) {
 	if errEnv != nil || refInv.ReturnOrigin != "/investigate/cases" || refInv.ContextEnvelope.ReturnOrigin != "/investigate/cases" {
 		t.Fatalf("P1-1 Repro D split-brain return origin: ref=%q env=%q (%v)", refInv.ReturnOrigin, refInv.ContextEnvelope.ReturnOrigin, errEnv)
 	}
+	svc.WithConsumerReturnAuthorizerResolver(nil)
 	// Repro E: Unauthorized req.EnvironmentID fails closed 403 cross-scope-blocked.
 	if _, e := svc.ProjectSkillForConsumer(ctx, designerA, SkillConsumerProjectionRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-staging", SkillID: skProd.ID, ConsumerProduct: "investigate",

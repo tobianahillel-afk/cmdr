@@ -1,0 +1,114 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-015D-REVERIFY",
+  "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Record an in-flight schema_version=2 successor attestation binding product-runtime/studio-catalog modifications in Lot 3 (E13-FINAL-003A-SKILL: F05 recursive versioned transitive Skill dependency validation, F06 owner-authority-backed Skill & HTTP ?return= authorization, F07 complete STD-SKL-001 HTML UI/Inspector/forms, and F08 complete removal of synthetic ?ui_state=) without borrowing prior CI runs or mutating historical E10-STD-015A-LEDGER/HANDOFF.json; settle post-merge in Lot 4 (E13-FINAL-004A-CERT).",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-015"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-PROD-017",
+      "REQ-SEC-001"
+    ],
+    "screens": [],
+    "permissions": [
+      "perm.studio.library.read",
+      "perm.studio.artifact.manage",
+      "perm.platform-settings.secret-reference.read",
+      "perm.platform-settings.model-provider.read",
+      "perm.platform-settings.integration.read",
+      "perm.platform-settings.sandbox-environment.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/model-provider.md",
+      "cmdr-product-spec/05-domain-model/objects/secret-reference.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-015C-REVERIFY",
+    "E13-FINAL-002A-APP"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "work/lots/E10-STD-015D-REVERIFY/**",
+    "work/lots/E10-STD-015A-LEDGER/RUNTIME-EVIDENCE-SUCCESSOR.json",
+    "work/graph.json",
+    "engineering/state/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**",
+    "work/lots/E10-STD-015A-LEDGER/HANDOFF.json",
+    "work/lots/E10-STD-015C-REVERIFY/HANDOFF.json"
+  ],
+  "inputs": [
+    "Frozen historical E10-STD-015A-LEDGER/HANDOFF.json and settled E10-STD-015C-REVERIFY/HANDOFF.json",
+    "Lot 3 (E13-FINAL-003A-SKILL) F05-F08 updates on product-runtime/studio-catalog"
+  ],
+  "outputs": [
+    "work/lots/E10-STD-015D-REVERIFY/HANDOFF.json (in_flight during Lot 3 PR #279, settled post-merge in Lot 4)",
+    "work/lots/E10-STD-015A-LEDGER/RUNTIME-EVIDENCE-SUCCESSOR.json sidecar"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains read-only (0-byte diff)",
+    "historical E10-STD-015A-LEDGER/HANDOFF.json remains untouched",
+    "attested_commit, attested_tree_sha, runtime_tree_digest, and CI run IDs are immutably bound"
+  ],
+  "security_properties": [
+    "rejects reusing old CI runs for new runtime trees",
+    "rejects digest-only substitution without matching commit tree"
+  ],
+  "acceptance_tests": [
+    "cmdr-dev implementation-ledger-audit passes in-flight and --require-settled passes after post-merge settlement",
+    "cmdr-dev doctor passes"
+  ],
+  "performance_budget": {
+    "applicable": false,
+    "rationale": "reverification attestation metadata only; runtime benchmarks tracked separately",
+    "metrics": []
+  },
+  "migration": {
+    "required": false,
+    "rationale": "attestation metadata only",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert successor attestation lot without modifying historical handoff",
+    "verification": [
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-STD-015C-REVERIFY and E13-FINAL-002A-APP are ACCEPTED on main"
+  ],
+  "definition_of_done": [
+    "E10-STD-015D-REVERIFY/HANDOFF.json matches exact Lot 3 product-runtime/studio-catalog runtime_tree_digest (in_flight) and is settled post-merge in Lot 4"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 3,
+    "estimated_net_loc": 120,
+    "production_files": 0,
+    "net_production_loc": 0,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

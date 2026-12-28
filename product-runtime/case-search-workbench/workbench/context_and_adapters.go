@@ -759,7 +759,7 @@ func InvestigateRouteRegistry() *contextenvelope.RouteRegistry {
 			Product:             "investigate",
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
-			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "return", "ui_state"},
+			AllowedQueryParams:  []string{"case_id", "kind", "q", "from", "to", "limit", "offset", "return"},
 			RequiredPermissions: []string{casequeue.PermCaseRead},
 		},
 		contextenvelope.RouteEntry{
@@ -768,7 +768,7 @@ func InvestigateRouteRegistry() *contextenvelope.RouteRegistry {
 			Product:             "investigate",
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
-			AllowedQueryParams:  []string{"tab", "view", "status", "selected", "scroll", "return", "return_token", "ui_state"},
+			AllowedQueryParams:  []string{"tab", "view", "status", "selected", "scroll", "return", "return_token"},
 			AllowObjectSuffix:   true,
 			MaxObjectSegments:   1,
 			RequiredPermissions: []string{casequeue.PermCaseRead},
@@ -779,7 +779,7 @@ func InvestigateRouteRegistry() *contextenvelope.RouteRegistry {
 			Product:             "investigate",
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
-			AllowedQueryParams:  []string{"ui_state", "return"},
+			AllowedQueryParams:  []string{"return"},
 			AllowObjectSuffix:   true,
 			MaxObjectSegments:   1,
 			RequiredPermissions: []string{hunt.PermissionHypothesisRead, hunt.PermissionQueryRead, hunt.PermissionCaseRead},
@@ -790,7 +790,7 @@ func InvestigateRouteRegistry() *contextenvelope.RouteRegistry {
 			Product:             "investigate",
 			SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
 			Methods:             []string{"GET"},
-			AllowedQueryParams:  []string{"ui_state", "return"},
+			AllowedQueryParams:  []string{"return"},
 			AllowObjectSuffix:   true,
 			MaxObjectSegments:   1,
 			RequiredPermissions: []string{savedquery.PermissionQueryRead},
@@ -1157,6 +1157,9 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 		if len(req.EmbeddedObjectRefs) != 1 || a.ws.Hunts == nil {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/hunts"}, nil
 		}
+		if a.ws.SourceAuthority != nil && a.ws.SourceAuthority.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "hunt", req.EmbeddedObjectRefs[0]) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/hunts"}, nil
+		}
 		h, code := a.ws.Hunts.Get(ctx, hunt.CallerContext{
 			PrincipalID:            a.caller.PrincipalID,
 			ActiveTenantRef:        req.TenantRef,
@@ -1181,6 +1184,16 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 		if len(req.EmbeddedObjectRefs) != 1 || a.ws.QueryAssets == nil {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/saved-queries"}, nil
 		}
+		isQueryRevoked := func(id string) bool {
+			if a.ws.SourceAuthority == nil || strings.TrimSpace(id) == "" {
+				return false
+			}
+			return a.ws.SourceAuthority.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "saved-query", id) ||
+				a.ws.SourceAuthority.IsObjectRevoked(req.TenantRef, req.EnvironmentRef, "query", id)
+		}
+		if isQueryRevoked(req.EmbeddedObjectRefs[0]) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/saved-queries"}, nil
+		}
 		asset, code := a.ws.QueryAssets.Get(ctx, savedquery.CallerContext{
 			PrincipalID:            a.caller.PrincipalID,
 			ActiveTenantRef:        req.TenantRef,
@@ -1190,7 +1203,8 @@ func (a *InvestigateReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Cont
 			Teams:                  a.caller.Teams,
 			Permissions:            a.caller.Permissions,
 		}, req.TenantRef, req.EmbeddedObjectRefs[0])
-		if code != savedquery.ErrorNone || asset == nil || asset.TenantRef != req.TenantRef || asset.LifecycleState == savedquery.LifecycleArchived {
+		if code != savedquery.ErrorNone || asset == nil || asset.TenantRef != req.TenantRef || asset.LifecycleState == savedquery.LifecycleArchived ||
+			isQueryRevoked(asset.AssetID) || isQueryRevoked(asset.QueryRef) {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/saved-queries"}, nil
 		}
 		if asset.EnvironmentRef != "" && asset.EnvironmentRef != req.EnvironmentRef {

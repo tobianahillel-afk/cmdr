@@ -23,6 +23,7 @@ import (
 	"time"
 
 	casequeue "github.com/tobianahillel-afk/cmdr/product-runtime/case-queue"
+	contextenvelope "github.com/tobianahillel-afk/cmdr/product-runtime/context-envelope"
 	inspection "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection"
 	inspectionhost "github.com/tobianahillel-afk/cmdr/product-runtime/event-inspection-host"
 	search "github.com/tobianahillel-afk/cmdr/product-runtime/event-search"
@@ -39,6 +40,29 @@ type InvestigateHTTPSessionResolver interface {
 	ResolveInvestigateCaller(r *http.Request) (context.Context, InvestigateCallerScope, error)
 }
 
+// InvestigateReturnAuthorizerResolver resolves an owner-authority-backed ReturnRouteAuthorizer
+// and RouteRegistry for cross-product ?return= / _return links on Investigate (F06).
+type InvestigateReturnAuthorizerResolver func(ctx context.Context, caller InvestigateCallerScope) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry)
+
+type investigateOfflineCtxKey struct{}
+
+// WithInvestigateOffline attaches real server-side offline read-only state to the request context (F08).
+func WithInvestigateOffline(ctx context.Context, offline bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, investigateOfflineCtxKey{}, offline)
+}
+
+// IsInvestigateOffline reports whether the verified server session context is in offline read-only mode (F08).
+func IsInvestigateOffline(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(investigateOfflineCtxKey{}).(bool)
+	return v
+}
+
 // FullInvestigateHTTPConfig configures the unified Investigate HTTP/HTML host composing:
 //   - GET /investigate/event-search, GET /investigate/jobs[/{job_id}], plus all 11 Search/Inspection/Pivot/Actions POST routes
 //   - GET /investigate/timeline + POST /investigate/timeline/entries{,/correct,/dispute}
@@ -46,14 +70,15 @@ type InvestigateHTTPSessionResolver interface {
 //   - GET /investigate/saved-queries[/{id}] + 9 Saved Query POST routes
 //   - GET /investigate/cases[/{id}] (all workspace tabs) + 43 Case/Hypothesis/Entity/Artifact/Evidence/Finding POST routes
 type FullInvestigateHTTPConfig struct {
-	Sessions        inspectionhost.SessionResolver
-	InvestigateAuth InvestigateHTTPSessionResolver
-	AccessPolicy    *inspectionhost.CanonicalInspectionAccessPolicy
-	ReadPolicy      search.TelemetryReadPolicy
-	CaseVerifier    inspectionhost.CaseTargetVerifier
-	AuditRecorder   inspectionhost.ActionAuditRecorder
-	CSRFSecret      []byte
-	Now             func() time.Time
+	Sessions                      inspectionhost.SessionResolver
+	InvestigateAuth               InvestigateHTTPSessionResolver
+	AccessPolicy                  *inspectionhost.CanonicalInspectionAccessPolicy
+	ReadPolicy                    search.TelemetryReadPolicy
+	CaseVerifier                  inspectionhost.CaseTargetVerifier
+	AuditRecorder                 inspectionhost.ActionAuditRecorder
+	ReturnRouteAuthorizerResolver InvestigateReturnAuthorizerResolver
+	CSRFSecret                    []byte
+	Now                           func() time.Time
 }
 
 func invRequestCredentialDigest(r *http.Request) string {
@@ -128,6 +153,24 @@ func VerifyInvestigateCSRFTokenForRequest(secret []byte, caller InvestigateCalle
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
 }
 
+type invPolicyLiveAdapter struct {
+	pol *inspectionhost.CanonicalInspectionAccessPolicy
+}
+
+func (a *invPolicyLiveAdapter) AuthorizeScope(ctx context.Context, principal, tenant, env string) (bool, error) {
+	if a == nil || a.pol == nil || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	return len(a.pol.GrantedPermissions(principal, tenant, env)) > 0, nil
+}
+
+func (a *invPolicyLiveAdapter) HasPermission(ctx context.Context, principal, tenant, env, perm string) (bool, error) {
+	if a == nil || a.pol == nil || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	return a.pol.HasPermission(principal, tenant, env, perm), nil
+}
+
 type mergeProposalMeta struct {
 	caseID         string
 	sourceEntityID string
@@ -135,12 +178,13 @@ type mergeProposalMeta struct {
 }
 
 type fullInvestigateWorkbenchHandler struct {
-	ws           *InvestigateWorkspace
-	auth         InvestigateHTTPSessionResolver
-	csrfSecret   []byte
-	now          func() time.Time
-	proposalMu   sync.RWMutex
-	proposalMeta map[string]mergeProposalMeta
+	ws                 *InvestigateWorkspace
+	auth               InvestigateHTTPSessionResolver
+	returnAuthResolver InvestigateReturnAuthorizerResolver
+	csrfSecret         []byte
+	now                func() time.Time
+	proposalMu         sync.RWMutex
+	proposalMeta       map[string]mergeProposalMeta
 }
 
 // NewFullInvestigateHTTPHandler builds the fail-closed full Investigate HTTP/HTML workbench.
@@ -208,16 +252,42 @@ func (w *InvestigateWorkspace) NewFullInvestigateHTTPHandler(cfg FullInvestigate
 	if err != nil {
 		return nil, err
 	}
+	wb := &fullInvestigateWorkbenchHandler{
+		ws:                 w,
+		auth:               cfg.InvestigateAuth,
+		returnAuthResolver: cfg.ReturnRouteAuthorizerResolver,
+		csrfSecret:         append([]byte(nil), cfg.CSRFSecret...),
+		now:                nowFn,
+		proposalMeta:       make(map[string]mergeProposalMeta),
+	}
+
+	livePolAdapter := &invPolicyLiveAdapter{pol: cfg.AccessPolicy}
+	searchReturnAuth := func(ctx context.Context, session inspectionhost.Session, raw string) (string, bool) {
+		caller := InvestigateCallerScope{
+			PrincipalID:            session.Principal,
+			TenantRef:              session.Tenant,
+			AuthorizedTenants:      []string{session.Tenant},
+			EnvironmentRef:         session.Environment,
+			AuthorizedEnvironments: append([]string(nil), session.AuthorizedEnvironments...),
+			Permissions:            cfg.AccessPolicy.GrantedPermissions(session.Principal, session.Tenant, session.Environment),
+			LiveAuthorizer:         livePolAdapter,
+		}
+		if res := wb.authorizeReturnPath(ctx, caller, raw); res != "" {
+			return res, true
+		}
+		return "", false
+	}
 	pageHandler, err := inspectionhost.NewSearchPageHandler(inspectionhost.SearchPageConfig{
-		Sessions:    cfg.Sessions,
-		Coordinator: w.SearchCoordinator,
-		JobStore:    w.JobStore,
-		ExecStore:   w.ExecutionStore,
-		Events:      w.TelemetryStore,
-		ReadPolicy:  cfg.ReadPolicy,
-		Policy:      cfg.AccessPolicy,
-		CSRFSecret:  cfg.CSRFSecret,
-		Now:         nowFn,
+		Sessions:              cfg.Sessions,
+		Coordinator:           w.SearchCoordinator,
+		JobStore:              w.JobStore,
+		ExecStore:             w.ExecutionStore,
+		Events:                w.TelemetryStore,
+		ReadPolicy:            cfg.ReadPolicy,
+		Policy:                cfg.AccessPolicy,
+		ReturnRouteAuthorizer: searchReturnAuth,
+		CSRFSecret:            cfg.CSRFSecret,
+		Now:                   nowFn,
 	})
 	if err != nil {
 		return nil, err
@@ -244,25 +314,33 @@ func (w *InvestigateWorkspace) NewFullInvestigateHTTPHandler(cfg FullInvestigate
 	if err != nil {
 		return nil, err
 	}
+	tlReturnAuth := func(ctx context.Context, p timeline.PrincipalIdentity, raw string) (string, bool) {
+		caller := InvestigateCallerScope{
+			PrincipalID:            p.ActorRef,
+			TenantRef:              p.TenantRef,
+			AuthorizedTenants:      append([]string(nil), p.AuthorizedTenants...),
+			EnvironmentRef:         p.EnvironmentRef,
+			AuthorizedEnvironments: append([]string(nil), p.AuthorizedEnvironments...),
+			Permissions:            append([]string(nil), p.Permissions...),
+			LiveAuthorizer:         livePolAdapter,
+		}
+		if res := wb.authorizeReturnPath(ctx, caller, raw); res != "" {
+			return res, true
+		}
+		return "", false
+	}
 	tlMut, err := timeline.NewTimelineMutationsHTTPHandler(timeline.TimelineMutationsHTTPConfig{
-		Sessions:   tlProv,
-		Checker:    tlProv,
-		Catalog:    tlProv,
-		Entries:    tlProv,
-		Sources:    tlProv,
-		Mutations:  w.TimelineMutations,
-		CSRFSecret: cfg.CSRFSecret,
+		Sessions:              tlProv,
+		Checker:               tlProv,
+		Catalog:               tlProv,
+		Entries:               tlProv,
+		Sources:               tlProv,
+		Mutations:             w.TimelineMutations,
+		ReturnRouteAuthorizer: tlReturnAuth,
+		CSRFSecret:            cfg.CSRFSecret,
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	wb := &fullInvestigateWorkbenchHandler{
-		ws:           w,
-		auth:         cfg.InvestigateAuth,
-		csrfSecret:   append([]byte(nil), cfg.CSRFSecret...),
-		now:          nowFn,
-		proposalMeta: make(map[string]mergeProposalMeta),
 	}
 
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -614,33 +692,84 @@ func (h *fullInvestigateWorkbenchHandler) ensureMergeProposalNotRevoked(ctx cont
 	return 0, ""
 }
 
-func validInvUIState(v string) bool {
-	switch v {
-	case "", "loading", "empty", "partial", "stale", "partial-stale", "error", "offline":
-		return true
-	default:
-		return false
-	}
-}
-
-func safeInvReturnPath(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") ||
-		strings.Contains(raw, "..") || strings.ContainsAny(raw, "\r\n\x00\\?") || len(raw) > 256 {
-		return ""
-	}
-	for _, allowed := range []string{
-		"/cmdr", "/investigate/event-search", "/investigate/hunts", "/investigate/saved-queries",
-		"/investigate/cases", "/investigate/timeline", "/investigate/jobs",
-		"/command/work-queue", "/command/incidents", "/command/tasks", "/command/bulk", "/command/escalations", "/case-timeline",
-		"/studio/library", "/studio/tools", "/studio/skills", "/studio/tool-calls", "/studio/control-room",
-		"/settings/context", "/settings/secrets", "/settings/dependencies",
-	} {
-		if raw == allowed {
-			return raw
+func invEntryAllowsGET(entry contextenvelope.RouteEntry) bool {
+	for _, m := range entry.Methods {
+		if strings.EqualFold(m, http.MethodGet) {
+			return true
 		}
 	}
-	return ""
+	return false
+}
+
+func isSyntacticallySafeInvReturnPath(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	return raw != "" && strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") &&
+		!strings.Contains(raw, "..") && !strings.ContainsAny(raw, "\r\n\x00\\?") && len(raw) <= 256
+}
+
+var investigateHTTPRouteRegistry = InvestigateRouteRegistry()
+
+// authorizeReturnPath enforces server-side GET-route and owner-authority verification for ?return= and _return (F06).
+func (h *fullInvestigateWorkbenchHandler) authorizeReturnPath(ctx context.Context, caller InvestigateCallerScope, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if !isSyntacticallySafeInvReturnPath(raw) {
+		return ""
+	}
+	if entry, _, ok := investigateHTTPRouteRegistry.Lookup(raw); ok && entry.SurfaceKind == contextenvelope.SurfaceMountedHTTP && invEntryAllowsGET(entry) {
+		prodRoot, col, refs, refOK := contextenvelope.ExtractReturnRouteRefs(raw)
+		if !refOK {
+			return ""
+		}
+		invAuth := NewInvestigateReturnRouteAuthorizer(caller, h.ws)
+		dec, err := invAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+			ReturnOrigin:       raw,
+			ProductRoot:        prodRoot,
+			Collection:         col,
+			EmbeddedObjectRefs: refs,
+			TenantRef:          caller.TenantRef,
+			EnvironmentRef:     caller.EnvironmentRef,
+		})
+		if err != nil || !dec.Allowed {
+			return ""
+		}
+		return raw
+	}
+	if h.returnAuthResolver == nil {
+		return ""
+	}
+	foreignAuth, reg := h.returnAuthResolver(ctx, caller)
+	if foreignAuth == nil {
+		return ""
+	}
+	if raw == "/cmdr" {
+		if caller.PrincipalID != "" && caller.TenantRef != "" {
+			return "/cmdr"
+		}
+		return ""
+	}
+	if reg == nil {
+		return ""
+	}
+	entry, _, ok := reg.Lookup(raw)
+	if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || !invEntryAllowsGET(entry) {
+		return ""
+	}
+	prodRoot, col, refs, refOK := contextenvelope.ExtractReturnRouteRefs(raw)
+	if !refOK {
+		return ""
+	}
+	dec, err := foreignAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin:       raw,
+		ProductRoot:        prodRoot,
+		Collection:         col,
+		EmbeddedObjectRefs: refs,
+		TenantRef:          caller.TenantRef,
+		EnvironmentRef:     caller.EnvironmentRef,
+	})
+	if err != nil || !dec.Allowed {
+		return ""
+	}
+	return raw
 }
 
 func liveIntersectInvestigatePerms(ctx context.Context, caller InvestigateCallerScope) []string {
@@ -740,8 +869,8 @@ func buildInvRedirectURL(basePath, tab string, meta invFormMeta, notice string) 
 	if strings.HasPrefix(basePath, "/investigate/cases/") && validInvTab(tab) {
 		q.Set("tab", tab)
 	}
-	if safeRet := safeInvReturnPath(meta.retPath); safeRet != "" {
-		q.Set("return", safeRet)
+	if isSyntacticallySafeInvReturnPath(meta.retPath) {
+		q.Set("return", strings.TrimSpace(meta.retPath))
 	}
 	if _, ok := investigateNoticeMessages[notice]; ok {
 		q.Set("notice", notice)
@@ -901,11 +1030,13 @@ func resolveInvPostRedirect(path string, meta invFormMeta, res any) (string, str
 	}
 }
 
-func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, caller InvestigateCallerScope, ct string, dst any) (string, invFormMeta, bool) {
+func (h *fullInvestigateWorkbenchHandler) decodeInvRequestBody(ctx context.Context, w http.ResponseWriter, r *http.Request, caller InvestigateCallerScope, ct string, dst any) (string, invFormMeta, bool) {
 	writeErr := func(meta invFormMeta, code string) {
 		if wantsInvHTMLPost(r, meta.uiFlow) {
-			base, tab, _ := resolveInvPostRedirect(r.URL.Path, meta, nil)
-			writeInvHTML(w, http.StatusBadRequest, renderInvestigatePostErrorHTML(caller, http.StatusBadRequest, code, buildInvRedirectURL(base, tab, meta, ""), meta.retPath))
+			authRet := h.authorizeReturnPath(ctx, caller, meta.retPath)
+			scrubbed := invFormMeta{uiFlow: meta.uiFlow, retPath: authRet}
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, scrubbed, nil)
+			writeInvHTML(w, http.StatusBadRequest, renderInvestigatePostErrorHTML(caller, http.StatusBadRequest, code, buildInvRedirectURL(base, tab, scrubbed, ""), authRet))
 			return
 		}
 		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": code})
@@ -957,7 +1088,9 @@ func decodeInvRequestBody(w http.ResponseWriter, r *http.Request, caller Investi
 			}
 			meta.uiFlow = uf
 		}
-		meta.retPath = safeInvReturnPath(vals.Get("_return"))
+		if rawRet := strings.TrimSpace(vals.Get("_return")); isSyntacticallySafeInvReturnPath(rawRet) {
+			meta.retPath = rawRet
+		}
 		meta.tab = strings.TrimSpace(vals.Get("_tab"))
 		meta.caseID = strings.TrimSpace(vals.Get("_case_id"))
 		if meta.caseID == "" {
@@ -1070,10 +1203,11 @@ func handleInvPost[T any](
 		return
 	}
 	var payload T
-	csrfBody, meta, ok := decodeInvRequestBody(w, r, caller, mt, &payload)
+	csrfBody, meta, ok := h.decodeInvRequestBody(ctx, w, r, caller, mt, &payload)
 	if !ok {
 		return
 	}
+	meta.retPath = h.authorizeReturnPath(ctx, caller, meta.retPath)
 	csrfTok := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
 	if csrfTok == "" {
 		csrfTok = strings.TrimSpace(csrfBody)
@@ -1086,6 +1220,15 @@ func handleInvPost[T any](
 			return
 		}
 		writeInvJSON(w, http.StatusForbidden, map[string]string{"error": "csrf-invalid"})
+		return
+	}
+	if IsInvestigateOffline(ctx) {
+		if wantsInvHTMLPost(r, meta.uiFlow) {
+			base, tab, _ := resolveInvPostRedirect(r.URL.Path, meta, nil)
+			writeInvHTML(w, http.StatusConflict, renderInvestigatePostErrorHTML(caller, http.StatusConflict, "offline-read-only", buildInvRedirectURL(base, tab, meta, ""), meta.retPath))
+			return
+		}
+		writeInvJSON(w, http.StatusConflict, map[string]string{"error": "offline-read-only"})
 		return
 	}
 	res, errStatus, errMsg := exec(ctx, caller, payload)
@@ -1426,16 +1569,16 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 	switch routeKind {
 	case "/investigate/cases":
 		allowedParams = map[string]bool{
-			"ui_state": true, "return": true, "view": true, "status": true,
+			"return": true, "view": true, "status": true,
 			"selected": true, "scroll": true, "return_token": true, "notice": true,
 		}
 	case "/investigate/cases/{id}":
 		allowedParams = map[string]bool{
-			"ui_state": true, "return": true, "tab": true, "notice": true,
+			"return": true, "tab": true, "notice": true,
 		}
 	default:
 		allowedParams = map[string]bool{
-			"ui_state": true, "return": true, "notice": true,
+			"return": true, "notice": true,
 		}
 	}
 	for k, vals := range q {
@@ -1450,11 +1593,6 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 			writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-notice"})
 			return
 		}
-	}
-	uiState := q.Get("ui_state")
-	if !validInvUIState(uiState) {
-		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-ui-state"})
-		return
 	}
 	if objectID != "" && !validWorkbenchRef(objectID) {
 		writeInvJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-object-id"})
@@ -1485,7 +1623,8 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 	}
 
 	csrfTok := ComputeInvestigateCSRFTokenForRequest(h.csrfSecret, caller, r)
-	retPath := safeInvReturnPath(q.Get("return"))
+	retPath := h.authorizeReturnPath(ctx, caller, q.Get("return"))
+	offline := IsInvestigateOffline(ctx)
 
 	switch routeKind {
 	case "/investigate/hunts":
@@ -1507,8 +1646,10 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 				visible = append(visible, h.sanitizeHuntForCaller(ctx, caller, got))
 			}
 		}
-		eff := uiState
-		if eff == "" && len(visible) == 0 {
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if len(visible) == 0 {
 			eff = "empty"
 		}
 		if wantsJSON {
@@ -1530,12 +1671,16 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 		}
 		sanRec := h.sanitizeHuntForCaller(ctx, caller, rec)
 		proj := h.ws.Hunts.ProjectAuthoritative(ctx, hc, caller.TenantRef, caller.EnvironmentRef, objectID, "inv-http-"+caller.PrincipalID)
+		eff := ""
+		if offline {
+			eff = "offline"
+		}
 		if wantsJSON {
-			writeInvJSON(w, http.StatusOK, map[string]any{"hunt": sanRec, "projection": proj, "ui_state": uiState, "csrf_token": csrfTok})
+			writeInvJSON(w, http.StatusOK, map[string]any{"hunt": sanRec, "projection": proj, "ui_state": eff, "csrf_token": csrfTok})
 			return
 		}
 		writeInvHTML(w, http.StatusOK, renderHuntDetailHTML(
-			caller, sanRec, uiState,
+			caller, sanRec, eff,
 			invCallerHasLivePerm(ctx, caller, hunt.PermissionHypothesisManage),
 			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
 			invCallerHasLivePerm(ctx, caller, casequeue.PermCaseCreate),
@@ -1560,8 +1705,10 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 				visible = append(visible, h.sanitizeSavedQueryForCaller(ctx, caller, got))
 			}
 		}
-		eff := uiState
-		if eff == "" && len(visible) == 0 {
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if len(visible) == 0 {
 			eff = "empty"
 		}
 		if wantsJSON {
@@ -1601,12 +1748,16 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 				runs = append(runs, run)
 			}
 		}
+		eff := ""
+		if offline {
+			eff = "offline"
+		}
 		if wantsJSON {
-			writeInvJSON(w, http.StatusOK, map[string]any{"asset": sanRec, "versions": vers, "executions": runs, "ui_state": uiState, "csrf_token": csrfTok})
+			writeInvJSON(w, http.StatusOK, map[string]any{"asset": sanRec, "versions": vers, "executions": runs, "ui_state": eff, "csrf_token": csrfTok})
 			return
 		}
 		writeInvHTML(w, http.StatusOK, renderSavedQueryDetailHTML(
-			caller, sanRec, vers, runs, uiState,
+			caller, sanRec, vers, runs, eff,
 			invCallerHasLivePerm(ctx, caller, savedquery.PermissionQueryManage),
 			invCallerHasLivePerm(ctx, caller, search.PermissionSearchExecute),
 			csrfTok, retPath, noticeCode,
@@ -1642,8 +1793,10 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 				}
 			}
 		}
-		eff := uiState
-		if eff == "" && len(visible) == 0 {
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if len(visible) == 0 {
 			eff = "empty"
 		}
 		selectedID := q.Get("selected")
@@ -1797,18 +1950,24 @@ func (h *fullInvestigateWorkbenchHandler) handleInteractiveGet(w http.ResponseWr
 				}
 			}
 		}
+		eff := ""
+		if offline {
+			eff = "offline"
+		} else if !canEntityRead {
+			eff = "partial"
+		}
 		if wantsJSON {
 			writeInvJSON(w, http.StatusOK, map[string]any{
 				"case": cRec, "tab": tab, "hypotheses": hyps, "hypothesis_comparison": comp,
 				"entities": entities, "entities_restricted": !canEntityRead, "object_links": links,
-				"artifacts": arts, "evidence": evs, "findings": fnds, "ui_state": uiState, "csrf_token": csrfTok,
+				"artifacts": arts, "evidence": evs, "findings": fnds, "ui_state": eff, "csrf_token": csrfTok,
 			})
 			return
 		}
 		writeInvHTML(w, http.StatusOK, renderCaseWorkspaceHTML(caller, caseWorkspaceRenderData{
 			Case: cRec, Tab: tab, Hypotheses: hyps, Comparison: comp,
 			Entities: entities, CanEntityRead: canEntityRead, ObjectLinks: links, Artifacts: arts, Evidence: evs, Findings: fnds,
-			UIState:   uiState,
+			UIState:   eff,
 			CanManage: invCallerHasLivePerm(ctx, caller, casequeue.PermCaseManage),
 			CanHyp:    invCallerHasLivePerm(ctx, caller, casequeue.PermHypothesisManage),
 			CanArt:    invCallerHasLivePerm(ctx, caller, casequeue.PermArtifactManage),
