@@ -531,6 +531,29 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 		t.Fatalf("settings secret did not persist across restart: %v", err)
 	}
 
+	// Codex P2: Reopened workspace u2 (ZERO RegisterUnifiedSession calls after restart!) MUST still authorize
+	// cross-product ?return= links into Studio & Settings from durable persisted session stores!
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("u2 NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	for _, tc := range []struct {
+		path     string
+		wantHref string
+	}{
+		{"/settings/secrets?return=/studio/skills/skl-u1", `href="/studio/skills/skl-u1"`},
+		{"/studio/skills?return=/settings/secrets/sec-edr-u1", `href="/settings/secrets/sec-edr-u1"`},
+	} {
+		reqRe := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+tc.path, nil)
+		reqRe.Header.Set("Authorization", "Bearer "+tokAlice)
+		reqRe.Header.Set("Accept", "text/html")
+		recRe := httptest.NewRecorder()
+		h2.ServeHTTP(recRe, reqRe)
+		if recRe.Code != http.StatusOK || !strings.Contains(recRe.Body.String(), tc.wantHref) {
+			t.Fatalf("Codex P2 post-restart cross-product return %s failed: %d body=%s", tc.path, recRe.Code, recRe.Body.String())
+		}
+	}
+
 	// 8. Exercise Event Search (ResolveInspectionSession) and defensive nil/cancelled fail-closed branches.
 	if rES := doGET("/investigate/event-search", tokAlice, "text/html"); rES.Code != http.StatusOK {
 		t.Fatalf("GET /investigate/event-search expected 200, got %d body=%s", rES.Code, rES.Body.String())

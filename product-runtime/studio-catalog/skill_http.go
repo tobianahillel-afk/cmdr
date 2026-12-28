@@ -2,6 +2,7 @@ package studiocatalog
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -872,7 +873,9 @@ func renderStudioSkillDetailHTML(
 					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", p.Required) + `">`)
 					b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_description" value="` + escStudio(p.Description) + `">`)
 					if p.DefaultValue != nil && NormalizeFunctionalType(p.Type) != FunctionalTypeSecretRef && !looksLikeSensitiveParamName(p.Name) {
-						b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_default_value" value="` + escStudio(fmt.Sprintf("%v", p.DefaultValue)) + `">`)
+						if rawDef, mErr := json.Marshal(p.DefaultValue); mErr == nil {
+							b.WriteString(`<input type="hidden" name="input_` + fmt.Sprintf("%d", i) + `_default_value_json" value="` + escStudio(string(rawDef)) + `">`)
+						}
 					}
 				}
 				nextIn := len(skill.InputSchema)
@@ -883,7 +886,9 @@ func renderStudioSkillDetailHTML(
 					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", p.Required) + `">`)
 					b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_description" value="` + escStudio(p.Description) + `">`)
 					if p.DefaultValue != nil && NormalizeFunctionalType(p.Type) != FunctionalTypeSecretRef && !looksLikeSensitiveParamName(p.Name) {
-						b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_default_value" value="` + escStudio(fmt.Sprintf("%v", p.DefaultValue)) + `">`)
+						if rawDef, mErr := json.Marshal(p.DefaultValue); mErr == nil {
+							b.WriteString(`<input type="hidden" name="output_` + fmt.Sprintf("%d", i) + `_default_value_json" value="` + escStudio(string(rawDef)) + `">`)
+						}
 					}
 				}
 				nextOut := len(skill.OutputSchema)

@@ -543,8 +543,10 @@ func TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState(t *tes
 		Owner:             Owner{OwnerID: "o1", OwnerName: "SecOps", OwnerType: "team"},
 		IntendedConsumers: []string{"investigate"},
 		InputSchema: []Parameter{
-			{Name: "limit", Type: "integer", Required: false, Description: "Max rows", DefaultValue: "42"},
+			{Name: "limit", Type: "integer", Required: false, Description: "Max rows", DefaultValue: 42},
 			{Name: "api_token", Type: "secret-ref", Required: false, Description: "Opaque ref", DefaultValue: "***"},
+			{Name: "strict_mode", Type: "boolean", Required: false, Description: "Strict flag", DefaultValue: true},
+			{Name: "options", Type: "object", Required: false, Description: "Structured defaults", DefaultValue: map[string]any{"mode": "strict", "retries": 3}},
 		},
 		OutputSchema: []Parameter{
 			{Name: "summary", Type: "string", Required: true, Description: "Summary out", DefaultValue: "none"},
@@ -568,9 +570,11 @@ func TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState(t *tes
 	}
 	p21HTML := rrP21Get.Body.String()
 	for _, must := range []string{
-		`name="input_0_default_value" value="42"`,
+		`name="input_0_default_value_json" value="42"`,
+		`name="input_2_default_value_json" value="true"`,
+		`name="input_3_default_value_json" value="{&#34;mode&#34;:&#34;strict&#34;,&#34;retries&#34;:3}"`,
 		`name="output_0_name" value="summary"`,
-		`name="output_0_default_value" value="none"`,
+		`name="output_0_default_value_json" value="&#34;none&#34;"`,
 		`name="output_1_name"`,
 		`name="is_ai_powered"`,
 		`name="has_non_ai_fallback"`,
@@ -578,10 +582,10 @@ func TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState(t *tes
 		`name="skill_dep_0_required"`,
 	} {
 		if !strings.Contains(p21HTML, must) {
-			t.Fatalf("L2 P2-1: Update Draft Skill HTML missing %q", must)
+			t.Fatalf("L2 P2-1: Update Draft Skill HTML missing %q in %s", must, p21HTML)
 		}
 	}
-	if strings.Contains(p21HTML, `name="input_1_default_value"`) {
+	if strings.Contains(p21HTML, `name="input_1_default_value`) {
 		t.Fatal("L2 P2-1: sensitive secret_ref default_value must NEVER be emitted into HTML hidden input")
 	}
 	updP21Vals := url.Values{
@@ -594,9 +598,11 @@ func TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState(t *tes
 		"is_ai_powered":               {"false"},
 		"has_non_ai_fallback":         {"false"},
 		"non_ai_fallback_description": {""}, // explicitly cleared!
-		"input_0_name":                {"limit"}, "input_0_type": {"integer"}, "input_0_required": {"false"}, "input_0_description": {"Max rows"}, "input_0_default_value": {"42"},
+		"input_0_name":                {"limit"}, "input_0_type": {"integer"}, "input_0_required": {"false"}, "input_0_description": {"Max rows"}, "input_0_default_value_json": {"42"},
 		"input_1_name": {"api_token"}, "input_1_type": {"secret-ref"}, "input_1_required": {"false"}, "input_1_description": {"Opaque ref"},
-		"output_0_name": {"summary"}, "output_0_type": {"string"}, "output_0_required": {"true"}, "output_0_description": {"Summary out"}, "output_0_default_value": {"none"},
+		"input_2_name": {"strict_mode"}, "input_2_type": {"boolean"}, "input_2_required": {"false"}, "input_2_description": {"Strict flag"}, "input_2_default_value_json": {"true"},
+		"input_3_name": {"options"}, "input_3_type": {"object"}, "input_3_required": {"false"}, "input_3_description": {"Structured defaults"}, "input_3_default_value_json": {`{"mode":"strict","retries":3}`},
+		"output_0_name": {"summary"}, "output_0_type": {"string"}, "output_0_required": {"true"}, "output_0_description": {"Summary out"}, "output_0_default_value_json": {`"none"`},
 		"output_1_name": {"score"}, "output_1_type": {"number"}, "output_1_required": {"false"}, "output_1_description": {"Confidence"},
 		"tool_dep_0_tool_id": {"tool-dep-p21"}, "tool_dep_0_pinned_version": {"1.0.0"}, "tool_dep_0_required": {"true"}, "tool_dep_0_purpose": {"required lookup"},
 		"reason": {"roundtrip update"},
@@ -612,8 +618,33 @@ func TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState(t *tes
 	if errEnvUpd != nil {
 		t.Fatalf("inspect updated p21: %v", errEnvUpd)
 	}
-	if len(gotP21.InputSchema) != 2 || gotP21.InputSchema[0].DefaultValue != "42" || gotP21.InputSchema[1].DefaultValue != "***" {
-		t.Fatalf("L2 P2-1: expected non-secret default '42' and server-preserved sensitive default '***', got %+v", gotP21.InputSchema)
+	if len(gotP21.InputSchema) != 4 {
+		t.Fatalf("L2 P2-1: expected 4 input params, got %+v", gotP21.InputSchema)
+	}
+	if numDef, ok := gotP21.InputSchema[0].DefaultValue.(float64); !ok || numDef != 42 {
+		t.Fatalf("Codex P2: numeric default 42 must preserve float64(42), got %T(%v)", gotP21.InputSchema[0].DefaultValue, gotP21.InputSchema[0].DefaultValue)
+	}
+	if gotP21.InputSchema[1].DefaultValue != "***" {
+		t.Fatalf("L2 P2-1: expected server-preserved sensitive default '***', got %+v", gotP21.InputSchema[1].DefaultValue)
+	}
+	if boolDef, ok := gotP21.InputSchema[2].DefaultValue.(bool); !ok || !boolDef {
+		t.Fatalf("Codex P2: boolean default true must preserve bool(true), got %T(%v)", gotP21.InputSchema[2].DefaultValue, gotP21.InputSchema[2].DefaultValue)
+	}
+	if mapDef, ok := gotP21.InputSchema[3].DefaultValue.(map[string]any); !ok || mapDef["mode"] != "strict" || mapDef["retries"] != float64(3) {
+		t.Fatalf("Codex P2: structured default must preserve map, got %T(%#v)", gotP21.InputSchema[3].DefaultValue, gotP21.InputSchema[3].DefaultValue)
+	}
+	for _, badDefForm := range []url.Values{
+		{"_csrf": {csrfDes}, "input_0_name": {"x"}, "input_0_type": {"integer"}, "input_0_default_value_json": {"{bad"}},
+		{"_csrf": {csrfDes}, "input_0_name": {"x"}, "input_0_type": {"integer"}, "input_0_default_value": {"1"}, "input_0_default_value_json": {"1"}},
+		{"_csrf": {csrfDes}, "output_0_name": {"y"}, "output_0_type": {"string"}, "output_0_default_value_json": {"{bad"}},
+	} {
+		rrBadDef := doStudioReq(t, env.handler, http.MethodPost, "/studio/skills/create", tokDes,
+			"application/x-www-form-urlencoded", []byte(badDefForm.Encode()), map[string]string{
+				"Accept": "application/json", "Origin": "https://studio.cmdr.local", "Sec-Fetch-Site": "same-origin",
+			})
+		if rrBadDef.Code != http.StatusBadRequest {
+			t.Fatalf("bad default_value_json form %v expected 400, got %d", badDefForm, rrBadDef.Code)
+		}
 	}
 	if len(gotP21.OutputSchema) != 2 || gotP21.OutputSchema[0].DefaultValue != "none" || gotP21.OutputSchema[1].Name != "score" {
 		t.Fatalf("L2 P2-1: expected output schema preserved + extended, got %+v", gotP21.OutputSchema)
@@ -683,4 +714,26 @@ func TestF06_F07_F08_StudioSkillReturnAuthCompleteUIAndNoSyntheticUIState(t *tes
 	if err != nil || !liveDes2.HasPermission(PermStudioSkillManage) {
 		t.Fatalf("ApplyLiveOverrides must apply granted perm: %v %+v", err, liveDes2)
 	}
+
+	// Codex P2: ResolveActiveAuthForScope resolves durable active sessions, intersects concurrent sessions, and fails closed on nil/missing!
+	if _, ok := (*VerifiedStudioSessionResolver)(nil).ResolveActiveAuthForScope(nil, "f07-designer", "tenant-a", "env-prod"); ok {
+		t.Fatal("nil ResolveActiveAuthForScope must fail closed")
+	}
+	if _, ok := env.sessions.ResolveActiveAuthForScope(nil, "unknown-user", "tenant-a", "env-prod"); ok {
+		t.Fatal("missing principal ResolveActiveAuthForScope must fail closed")
+	}
+	resolvedStd, ok := env.sessions.ResolveActiveAuthForScope(nil, designer.PrincipalID, "tenant-a", "env-prod")
+	if !ok || !resolvedStd.HasPermission(PermStudioSkillRead) || !resolvedStd.HasPermission(PermStudioSkillManage) {
+		t.Fatalf("ResolveActiveAuthForScope expected active designer perms: ok=%v %+v", ok, resolvedStd)
+	}
+	narrowDes := NewAuthContext(designer.PrincipalID, "tenant-a", []string{"tenant-a"}, PermStudioSkillRead).WithEnvironment("env-prod", "env-prod")
+	if err := env.sessions.RegisterSession("tok-f07-narrow-concurrent", narrowDes, env.now.Add(time.Hour)); err != nil {
+		t.Fatalf("register narrow concurrent session: %v", err)
+	}
+	env.sessions.RevokePermission(designer.PrincipalID, "tenant-a", PermStudioControlRoomRead)
+	interStd, ok := env.sessions.ResolveActiveAuthForScope(context.Background(), designer.PrincipalID, "tenant-a", "env-prod")
+	if !ok || !interStd.HasPermission(PermStudioSkillRead) || interStd.HasPermission(PermStudioControlRoomRead) {
+		t.Fatalf("ResolveActiveAuthForScope intersection/revocation failed: ok=%v %+v", ok, interStd)
+	}
+	_ = env.sessions.RevokeSession("tok-f07-narrow-concurrent")
 }

@@ -759,6 +759,86 @@ func (r *VerifiedStudioSessionResolver) ApplyLiveOverrides(ctx context.Context, 
 	return auth, nil
 }
 
+// ResolveActiveAuthForScope reloads durable sessions and returns the active, live-override-adjusted
+// Studio AuthContext for (principalID, tenantID, envID). When multiple active sessions match the same
+// scope, base permissions are intersected (fail-closed, never escalating a narrower token).
+func (r *VerifiedStudioSessionResolver) ResolveActiveAuthForScope(ctx context.Context, principalID, tenantID, envID string) (AuthContext, bool) {
+	if r == nil || strings.TrimSpace(principalID) == "" || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(envID) == "" {
+		return AuthContext{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlock, err := r.lockAndReload(ctx)
+	if err != nil {
+		return AuthContext{}, false
+	}
+	defer unlock()
+	now := r.now().UTC()
+	type matchedRec struct {
+		key string
+		rec registeredStudioSession
+	}
+	var matched []matchedRec
+	for digest, rec := range r.sessions {
+		if r.localRevoked[digest] || rec.revoked || !now.Before(rec.expiresAt) {
+			continue
+		}
+		if rec.auth.PrincipalID != principalID || rec.auth.TenantID != tenantID {
+			continue
+		}
+		envAllowed := rec.auth.EnvironmentID == envID
+		if !envAllowed {
+			for _, ae := range rec.auth.AuthorizedEnvironments {
+				if ae == envID {
+					envAllowed = true
+					break
+				}
+			}
+		}
+		if !envAllowed {
+			continue
+		}
+		matched = append(matched, matchedRec{key: hex.EncodeToString(digest[:]), rec: rec})
+	}
+	if len(matched) == 0 {
+		return AuthContext{}, false
+	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i].key < matched[j].key })
+	auth := cloneStudioAuthContext(matched[0].rec.auth)
+	auth.EnvironmentID = envID
+	if auth.Permissions == nil {
+		auth.Permissions = make(map[string]bool)
+	}
+	for _, m := range matched[1:] {
+		for p := range auth.Permissions {
+			if !m.rec.auth.HasPermission(p) {
+				delete(auth.Permissions, p)
+			}
+		}
+	}
+	k := studioPrincipalScopeKey{principalID: auth.PrincipalID, tenantID: auth.TenantID}
+	for p := range r.grantedPerms[k] {
+		for _, a := range studioPermissionAliases(p) {
+			auth.Permissions[a] = true
+		}
+	}
+	for p := range r.revokedPerms[k] {
+		for _, a := range studioPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	for p := range r.failedLocalRevokedPrm[k] {
+		for _, a := range studioPermissionAliases(p) {
+			delete(auth.Permissions, a)
+		}
+	}
+	if err := validateStudioSessionAuth(auth); err != nil {
+		return AuthContext{}, false
+	}
+	return auth, true
+}
+
 // ComputeStudioCSRFTokenForRequest derives a session- and credential-digest-bound HMAC-SHA256 CSRF token.
 func ComputeStudioCSRFTokenForRequest(secret []byte, auth AuthContext, r *http.Request) string {
 	mac := hmac.New(sha256.New, secret)
@@ -986,11 +1066,13 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		queryAssetID string
 	}
 	type formParamSlot struct {
-		name         string
-		paramType    string
-		required     bool
-		description  string
-		defaultValue string
+		name             string
+		paramType        string
+		required         bool
+		description      string
+		defaultValue     string
+		defaultValueJSON string
+		hasDefaultJSON   bool
 	}
 	type formToolDepSlot struct {
 		toolID        string
@@ -1142,6 +1224,9 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				slot.description = strings.TrimSpace(vs[0])
 			case "default_value":
 				slot.defaultValue = vs[0]
+			case "default_value_json":
+				slot.defaultValueJSON = vs[0]
+				slot.hasDefaultJSON = true
 			default:
 				return "", meta, "", http.StatusBadRequest
 			}
@@ -1313,9 +1398,9 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		}
 		flat["bindings"] = assembled
 	}
-	assembleParams := func(slots map[int]*formParamSlot) []Parameter {
+	assembleParams := func(slots map[int]*formParamSlot) ([]Parameter, bool) {
 		if len(slots) == 0 {
-			return nil
+			return nil, true
 		}
 		idxs := make([]int, 0, len(slots))
 		for i := range slots {
@@ -1325,21 +1410,38 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		out := make([]Parameter, 0, len(idxs))
 		for _, i := range idxs {
 			sl := slots[i]
-			if sl.name == "" && sl.paramType == "" && sl.description == "" && sl.defaultValue == "" {
+			if sl.name == "" && sl.paramType == "" && sl.description == "" && sl.defaultValue == "" && !sl.hasDefaultJSON {
 				continue
 			}
 			p := Parameter{Name: sl.name, Type: sl.paramType, Required: sl.required, Description: sl.description}
-			if sl.defaultValue != "" {
+			if sl.hasDefaultJSON && strings.TrimSpace(sl.defaultValueJSON) != "" {
+				if sl.defaultValue != "" {
+					return nil, false
+				}
+				var typed any
+				if err := json.Unmarshal([]byte(sl.defaultValueJSON), &typed); err != nil {
+					return nil, false
+				}
+				p.DefaultValue = typed
+			} else if sl.defaultValue != "" {
 				p.DefaultValue = sl.defaultValue
 			}
 			out = append(out, p)
 		}
-		return out
+		return out, true
 	}
-	if inParams := assembleParams(inputParamSlots); len(inParams) > 0 {
+	inParams, inOK := assembleParams(inputParamSlots)
+	if !inOK {
+		return "", meta, "", http.StatusBadRequest
+	}
+	if len(inParams) > 0 {
 		flat["input_schema"] = inParams
 	}
-	if outParams := assembleParams(outputParamSlots); len(outParams) > 0 {
+	outParams, outOK := assembleParams(outputParamSlots)
+	if !outOK {
+		return "", meta, "", http.StatusBadRequest
+	}
+	if len(outParams) > 0 {
 		flat["output_schema"] = outParams
 	}
 	if len(toolDepSlots) > 0 {

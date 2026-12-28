@@ -2,6 +2,7 @@ package platformsettings
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -1305,5 +1306,54 @@ func TestSettingsDurableSessionPermissionRevocationPersistsAcrossResolvers(t *te
 	liveAdmin2, aErr := rReopened.ApplyLiveOverrides(nil, admin)
 	if aErr != nil || !liveAdmin2.HasPermission(PermSettingsSecretManage) {
 		t.Fatalf("ApplyLiveOverrides did not apply grant: %v %+v", aErr, liveAdmin2)
+	}
+
+	// Codex P2: ResolveActiveAuthForScope recovers persisted active sessions after reopen, intersects concurrent sessions, and fails closed!
+	if _, ok := (*VerifiedSettingsSessionResolver)(nil).ResolveActiveAuthForScope(nil, "admin-persist", "tenant-a", "env-prod"); ok {
+		t.Fatal("nil Settings ResolveActiveAuthForScope must fail closed")
+	}
+	if _, ok := rReopened.ResolveActiveAuthForScope(nil, "unknown-user", "tenant-a", "env-prod"); ok {
+		t.Fatal("missing Settings ResolveActiveAuthForScope must fail closed")
+	}
+	recSet, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-persist", "tenant-a", "env-prod")
+	if !ok || !recSet.HasPermission(PermSettingsSecretReadMetadata) || !recSet.StepUpVerified || !recSet.Offline {
+		t.Fatalf("ResolveActiveAuthForScope expected active reopened perms/step-up/offline: ok=%v %+v", ok, recSet)
+	}
+	narrowAdmin := NewAuthContext("admin-persist", "tenant-a", PermSettingsSecretReadMetadata).WithEnvironment("env-prod", "env-prod")
+	if err := rReopened.RegisterSession("tok-settings-narrow-concurrent", narrowAdmin, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register narrow settings session: %v", err)
+	}
+	rReopened.RevokePermission("admin-persist", "tenant-a", PermSettingsSecretManage)
+	interSet, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-persist", "tenant-a", "env-prod")
+	if !ok || !interSet.HasPermission(PermSettingsSecretReadMetadata) || interSet.HasPermission(PermSettingsSecretManage) {
+		t.Fatalf("Settings ResolveActiveAuthForScope intersection/revocation failed: ok=%v %+v", ok, interSet)
+	}
+	_ = rReopened.RevokeSession("tok-settings-narrow-concurrent")
+	// Exercise AuthorizedEnvironments secondary env match, unauthorized env rejection, and cancelled ctx fail-closed!
+	multiEnvAdmin := NewAuthContext("admin-multienv", "tenant-a", PermSettingsSecretReadMetadata).WithEnvironment("env-prod", "env-prod", "env-staging")
+	if err := rReopened.RegisterSession("tok-settings-multienv", multiEnvAdmin, now.Add(time.Hour)); err != nil {
+		t.Fatalf("register multiEnv session: %v", err)
+	}
+	if gotME, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-staging"); !ok || gotME.EnvironmentID != "env-staging" {
+		t.Fatalf("expected secondary AuthorizedEnvironments match for env-staging, got ok=%v %+v", ok, gotME)
+	}
+	if _, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-other"); ok {
+		t.Fatal("unauthorized env-other must fail closed")
+	}
+	rReopened.GrantPermission("admin-multienv", "tenant-a", PermSettingsHealthRead)
+	if gotG, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-prod"); !ok || !gotG.HasPermission(PermSettingsHealthRead) {
+		t.Fatalf("expected granted perm on ResolveActiveAuthForScope: ok=%v %+v", ok, gotG)
+	}
+	_ = rReopened.RevokeSession("tok-settings-multienv")
+	if _, ok := rReopened.ResolveActiveAuthForScope(nil, "admin-multienv", "tenant-a", "env-prod"); ok {
+		t.Fatal("revoked session must fail closed")
+	}
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := rReopened.ResolveActiveAuthForScope(cancelledCtx, "admin-persist", "tenant-a", "env-prod"); ok {
+		t.Fatal("cancelled context must fail closed on ResolveActiveAuthForScope")
+	}
+	if _, err := rReopened.ApplyLiveOverrides(cancelledCtx, admin); err == nil {
+		t.Fatal("cancelled context must fail closed on ApplyLiveOverrides")
 	}
 }

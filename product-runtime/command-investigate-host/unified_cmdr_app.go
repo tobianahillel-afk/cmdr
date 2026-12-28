@@ -191,11 +191,9 @@ type UnifiedCMDRWorkspace struct {
 	InvestigateReadPolicy *search.CanonicalTelemetryReadPolicy
 	InvestigatePerms      *WorkspaceCommandAuthorizer
 
-	invMetaMu     sync.RWMutex
-	invTeams      map[wsPrincipalScopeKey][]string
-	invSources    map[wsPrincipalScopeKey][]string
-	studioAuths   map[wsPrincipalScopeKey]studiocatalog.AuthContext
-	settingsAuths map[wsPrincipalScopeKey]platformsettings.AuthContext
+	invMetaMu  sync.RWMutex
+	invTeams   map[wsPrincipalScopeKey][]string
+	invSources map[wsPrincipalScopeKey][]string
 
 	// Product 3: Platform Settings (CAP-SET-004, CAP-SET-009, Dependency Projections).
 	SettingsSecretStore    *platformsettings.FileSecretReferenceStore
@@ -400,8 +398,6 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		InvestigatePerms:         invPerms,
 		invTeams:                 make(map[wsPrincipalScopeKey][]string),
 		invSources:               make(map[wsPrincipalScopeKey][]string),
-		studioAuths:              make(map[wsPrincipalScopeKey]studiocatalog.AuthContext),
-		settingsAuths:            make(map[wsPrincipalScopeKey]platformsettings.AuthContext),
 		SettingsSecretStore:      secStore,
 		SettingsDepStore:         depStore,
 		SettingsGovGate:          govGate,
@@ -509,8 +505,6 @@ func (u *UnifiedCMDRWorkspace) RegisterUnifiedSession(reg UnifiedSessionRegistra
 	u.invMetaMu.Lock()
 	u.invTeams[k] = append([]string(nil), reg.InvestigateTeams...)
 	u.invSources[k] = append([]string(nil), reg.InvestigateSources...)
-	u.studioAuths[k] = stdAuth
-	u.settingsAuths[k] = setAuth
 	u.invMetaMu.Unlock()
 	if len(reg.InvestigatePerms) > 0 {
 		u.InvestigatePerms.Grant(reg.PrincipalID, reg.TenantID, reg.EnvironmentID, reg.InvestigatePerms...)
@@ -782,27 +776,20 @@ func (u *UnifiedCMDRWorkspace) newScopeReturnAuthorizer(
 	overrideStudio *studiocatalog.AuthContext,
 	overrideSettings *platformsettings.AuthContext,
 ) *UnifiedCMDRReturnAuthorizer {
-	k := wsPrincipalScopeKey{principal: principal, tenant: tenant, env: env}
-	u.invMetaMu.RLock()
-	stdAuth := u.studioAuths[k]
-	setAuth := u.settingsAuths[k]
-	u.invMetaMu.RUnlock()
+	var stdAuth studiocatalog.AuthContext
 	if overrideStudio != nil {
 		stdAuth = *overrideStudio
-	} else if u.StudioSessions != nil && stdAuth.PrincipalID != "" {
-		if liveStd, err := u.StudioSessions.ApplyLiveOverrides(ctx, stdAuth); err == nil {
+	} else if u.StudioSessions != nil {
+		if liveStd, ok := u.StudioSessions.ResolveActiveAuthForScope(ctx, principal, tenant, env); ok {
 			stdAuth = liveStd
-		} else {
-			stdAuth = studiocatalog.AuthContext{}
 		}
 	}
+	var setAuth platformsettings.AuthContext
 	if overrideSettings != nil {
 		setAuth = *overrideSettings
-	} else if u.SettingsSessions != nil && setAuth.PrincipalID != "" {
-		if liveSet, err := u.SettingsSessions.ApplyLiveOverrides(ctx, setAuth); err == nil {
+	} else if u.SettingsSessions != nil {
+		if liveSet, ok := u.SettingsSessions.ResolveActiveAuthForScope(ctx, principal, tenant, env); ok {
 			setAuth = liveSet
-		} else {
-			setAuth = platformsettings.AuthContext{}
 		}
 	}
 	return u.NewUnifiedCMDRReturnAuthorizer(principal, tenant, env, stdAuth, setAuth)
