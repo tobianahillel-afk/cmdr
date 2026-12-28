@@ -269,4 +269,126 @@ func TestF04_CommandHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T)
 	if err := json.Unmarshal(rJSON.Body.Bytes(), &parsed); err != nil || parsed["incident"] == nil {
 		t.Fatalf("expected JSON incident payload, got %v %s", err, rJSON.Body.String())
 	}
+
+	// 8. Cross-origin HTML POST returns 403 HTML without mutating.
+	reqCross := httptest.NewRequest(http.MethodPost, "https://cmdr.local/command/incidents/create", strings.NewReader("_ui_flow=prg"))
+	reqCross.Header.Set("Authorization", "Bearer tok-alice")
+	reqCross.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqCross.Header.Set("Accept", "text/html")
+	reqCross.Header.Set("Origin", "https://evil.example")
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCross := httptest.NewRecorder()
+	h.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden || !strings.Contains(recCross.Header().Get("Content-Type"), "text/html") ||
+		!strings.Contains(recCross.Body.String(), `data-error-code="cross-origin-forbidden"`) {
+		t.Fatalf("cross-origin HTML POST expected 403 HTML, got %d ct=%s", recCross.Code, recCross.Header().Get("Content-Type"))
+	}
 }
+
+func TestF04_CommandPRGRedirectAndHelperContracts(t *testing.T) {
+	if wantsCmdHTMLPost(nil, "prg") {
+		t.Fatal("nil request must not want HTML POST")
+	}
+	reqJSON := httptest.NewRequest(http.MethodPost, "https://cmdr.local/command/incidents/create", nil)
+	reqJSON.Header.Set("Accept", "application/json")
+	if wantsCmdHTMLPost(reqJSON, "prg") {
+		t.Fatal("explicit Accept: application/json must stay JSON even with _ui_flow=prg")
+	}
+	reqPlain := httptest.NewRequest(http.MethodPost, "https://cmdr.local/command/incidents/create", nil)
+	if !wantsCmdHTMLPost(reqPlain, "prg") || wantsCmdHTMLPost(reqPlain, "") {
+		t.Fatal("_ui_flow=prg fallback failed")
+	}
+
+	// safeCmdReturnPath allow-list and injection rejections.
+	if got := safeCmdReturnPath("/cmdr"); got != "/cmdr" {
+		t.Fatalf("expected /cmdr allowed, got %q", got)
+	}
+	for _, bad := range []string{"", "https://evil.example", "//evil.example", "/command/../etc", "/command/incidents?x=1", "/unknown/surface"} {
+		if got := safeCmdReturnPath(bad); got != "" {
+			t.Fatalf("expected %q rejected, got %q", bad, got)
+		}
+	}
+
+	// mapCmdErrorStatus and commandErrorMessageForCode complete coverage.
+	for _, tc := range []struct {
+		err  error
+		want int
+		code string
+	}{
+		{ErrCommandInvalidInput, http.StatusBadRequest, "invalid-input"},
+		{ErrCommandUnauthorized, http.StatusForbidden, "forbidden"},
+		{ErrCommandNotFound, http.StatusNotFound, "not-found"},
+		{ErrCommandConflict, http.StatusConflict, "conflict"},
+		{ErrCommandInvariant, http.StatusUnprocessableEntity, "invariant-or-boundary-violation"},
+		{ErrCommandExternalUnavailable, http.StatusServiceUnavailable, "external-owner-unavailable"},
+		{contextDeadlineSentinel{}, http.StatusServiceUnavailable, "unavailable"},
+	} {
+		st, code := mapCmdErrorStatus(tc.err)
+		if st != tc.want || code != tc.code {
+			t.Fatalf("mapCmdErrorStatus(%v) = (%d,%q), want (%d,%q)", tc.err, st, code, tc.want, tc.code)
+		}
+		if msg := commandErrorMessageForCode(st, code); msg == "" {
+			t.Fatalf("empty error message for (%d,%q)", st, code)
+		}
+	}
+
+	incRec := CommandIncidentRecord{IncidentID: "inc-rec-1"}
+	tskRec := CommandTaskRecord{TaskID: "tsk-rec-1"}
+	cases := []struct {
+		name       string
+		path       string
+		meta       cmdFormMeta
+		res        any
+		wantBase   string
+		wantNotice string
+	}{
+		{"ingest-alert", "/command/incidents/ingest-alert", cmdFormMeta{}, nil, "/command/incidents", "alert-ingested"},
+		{"inc-create-val", "/command/incidents/create", cmdFormMeta{}, map[string]any{"incident": incRec}, "/command/incidents/inc-rec-1", "incident-created"},
+		{"inc-create-ptr", "/command/incidents/create", cmdFormMeta{}, map[string]any{"incident": &incRec}, "/command/incidents/inc-rec-1", "incident-created"},
+		{"inc-create-id", "/command/incidents/create", cmdFormMeta{}, map[string]any{"incident_id": "inc-id-2"}, "/command/incidents/inc-id-2", "incident-created"},
+		{"inc-create-empty", "/command/incidents/create", cmdFormMeta{}, nil, "/command/incidents", "incident-created"},
+		{"inc-transition-id", "/command/incidents/transition", cmdFormMeta{targetID: "inc-meta-1"}, nil, "/command/incidents/inc-meta-1", "incident-transitioned"},
+		{"inc-transition-empty", "/command/incidents/transition", cmdFormMeta{}, nil, "/command/incidents", "incident-transitioned"},
+		{"inc-link-id", "/command/incidents/link-task", cmdFormMeta{targetID: "inc-meta-2"}, nil, "/command/incidents/inc-meta-2", "incident-updated"},
+		{"inc-link-empty", "/command/incidents/link-task", cmdFormMeta{}, nil, "/command/incidents", "incident-updated"},
+		{"tsk-create-val", "/command/tasks/create", cmdFormMeta{}, map[string]any{"task": tskRec}, "/command/tasks/tsk-rec-1", "task-created"},
+		{"tsk-create-ptr", "/command/tasks/create", cmdFormMeta{}, map[string]any{"task": &tskRec}, "/command/tasks/tsk-rec-1", "task-created"},
+		{"tsk-create-id", "/command/tasks/create", cmdFormMeta{}, map[string]any{"task_id": "tsk-id-2"}, "/command/tasks/tsk-id-2", "task-created"},
+		{"tsk-create-empty", "/command/tasks/create", cmdFormMeta{}, nil, "/command/tasks", "task-created"},
+		{"tsk-transition-meta", "/command/tasks/transition", cmdFormMeta{targetID: "tsk-meta-1"}, nil, "/command/tasks/tsk-meta-1", "task-transitioned"},
+		{"tsk-transition-empty", "/command/tasks/transition", cmdFormMeta{}, nil, "/command/tasks", "task-transitioned"},
+		{"tsk-close-meta", "/command/tasks/close", cmdFormMeta{targetID: "tsk-meta-1"}, nil, "/command/tasks/tsk-meta-1", "task-closed"},
+		{"tsk-close-empty", "/command/tasks/close", cmdFormMeta{}, nil, "/command/tasks", "task-closed"},
+		{"tsk-link-meta", "/command/tasks/link-parent", cmdFormMeta{targetID: "tsk-meta-2"}, nil, "/command/tasks/tsk-meta-2", "task-updated"},
+		{"tsk-link-empty", "/command/tasks/link-parent", cmdFormMeta{}, nil, "/command/tasks", "task-updated"},
+		{"assign-task", "/command/assignment/assign", cmdFormMeta{kind: "Task", targetID: "tsk-1"}, nil, "/command/tasks/tsk-1", "assignment-updated"},
+		{"assign-empty", "/command/assignment/assign", cmdFormMeta{}, nil, "/command/incidents", "assignment-updated"},
+		{"ownership-inc", "/command/ownership/update", cmdFormMeta{kind: "Incident", targetID: "inc-1"}, nil, "/command/incidents/inc-1", "ownership-updated"},
+		{"ownership-empty", "/command/ownership/update", cmdFormMeta{}, nil, "/command/incidents", "ownership-updated"},
+		{"priority-inc", "/command/priority/update", cmdFormMeta{kind: "Incident", targetID: "inc-1"}, nil, "/command/incidents/inc-1", "priority-updated"},
+		{"priority-empty", "/command/priority/update", cmdFormMeta{}, nil, "/command/incidents", "priority-updated"},
+		{"sla-task", "/command/sla/pause", cmdFormMeta{kind: "Task", targetID: "tsk-1"}, nil, "/command/tasks/tsk-1", "sla-updated"},
+		{"sla-empty", "/command/sla/pause", cmdFormMeta{}, nil, "/command/tasks", "sla-updated"},
+		{"freshness-inc", "/command/freshness/acknowledge", cmdFormMeta{kind: "Incident", targetID: "inc-1"}, nil, "/command/incidents/inc-1", "freshness-updated"},
+		{"freshness-empty", "/command/freshness/acknowledge", cmdFormMeta{}, nil, "/command/incidents", "freshness-updated"},
+		{"bulk", "/command/bulk/execute", cmdFormMeta{}, nil, "/command/bulk", "bulk-updated"},
+		{"escalations", "/command/escalations/create", cmdFormMeta{}, nil, "/command/escalations", "escalation-updated"},
+		{"views-default", "/command/views/save", cmdFormMeta{}, nil, "/command/incidents", "view-updated"},
+	}
+	for _, tc := range cases {
+		base, notice := resolveCmdPostRedirect(tc.path, tc.meta, tc.res)
+		if base != tc.wantBase || notice != tc.wantNotice {
+			t.Fatalf("%s: got (%q,%q), want (%q,%q)", tc.name, base, notice, tc.wantBase, tc.wantNotice)
+		}
+		if loc := buildCmdRedirectURL(base, cmdFormMeta{retPath: "/cmdr"}, notice); !strings.HasPrefix(loc, base+"?") {
+			t.Fatalf("%s: unexpected redirect URL %q", tc.name, loc)
+		}
+	}
+	if bare := buildCmdRedirectURL("/command/incidents", cmdFormMeta{}, "unknown-notice"); bare != "/command/incidents" {
+		t.Fatalf("expected bare path without valid notice/return, got %q", bare)
+	}
+}
+
+type contextDeadlineSentinel struct{}
+
+func (contextDeadlineSentinel) Error() string { return "generic-error" }

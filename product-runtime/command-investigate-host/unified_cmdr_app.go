@@ -247,130 +247,98 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 	setDir := filepath.Join(cleanDir, "settings")
 	stdDir := filepath.Join(cleanDir, "studio")
 	sessDir := filepath.Join(cleanDir, "sessions")
-	for _, sub := range []string{cmdDir, invDir, setDir, stdDir, sessDir} {
-		if err := os.MkdirAll(sub, 0o700); err != nil {
-			return nil, err
-		}
-	}
-
-	// 1. Shared durable session resolvers.
-	sessions, err := NewDurableWorkspaceSessionResolver(filepath.Join(sessDir, "core-sessions.json"))
-	if err != nil {
-		return nil, err
-	}
-	sessions.WithClock(nowFn)
-	setSessions, err := platformsettings.NewDurableVerifiedSettingsSessionResolver(filepath.Join(sessDir, "settings-sessions.json"))
-	if err != nil {
-		return nil, err
-	}
-	setSessions.WithClock(nowFn)
-	stdSessions, err := studiocatalog.NewDurableVerifiedStudioSessionResolver(filepath.Join(sessDir, "studio-sessions.json"))
-	if err != nil {
-		return nil, err
-	}
-	stdSessions.WithClock(nowFn)
-
-	// 2. Command workspace (durable CommandStore, IdentityDir, Govern, Export).
-	cmdWS, err := NewCommandInvestigateWorkspace(cmdDir)
-	if err != nil {
-		return nil, err
-	}
-
-	// 3. Investigate workspace wired directly to Command's live Incident read port.
-	opAuth := workbench.NewWorkspaceOperationAuthorizer()
-	schemaCat, err := workbench.NewFileSourceSchemaCatalog(filepath.Join(invDir, "schema.json"))
-	if err != nil {
-		return nil, err
-	}
-	invAccess := inspectionhost.NewCanonicalInspectionAccessPolicy()
-	invReadPol := search.NewCanonicalTelemetryReadPolicy()
-	invPerms := NewWorkspaceCommandAuthorizer()
-
-	// Create mutable liveCaseBridge BEFORE constructing liveCmdOwner so BOTH Command and
-	// Investigate share the exact same live CanonicalCommandOwner and live Investigate CaseStore!
-	liveCaseBridge := &unifiedInvestigateCaseBridge{invPerms: invPerms}
-	liveCmdOwner, err := queue.NewCanonicalCommandOwner(cmdWS.CommandStore, cmdWS.Auth, liveCaseBridge)
-	if err != nil {
-		return nil, err
-	}
 	var initErr error
 	captureInit := func(err error) {
 		if initErr == nil && err != nil {
 			initErr = err
 		}
 	}
-	cmdWS.CommandOwner = liveCmdOwner
-	cmdWS.QueueSvc, err = queue.NewCommandQueueService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy)
-	captureInit(err)
-	if cmdWS.QueueSvc != nil {
-		cmdWS.QueueSvc.WithAuthorizer(liveCmdOwner)
-	}
-	cmdWS.AssignmentSvc, err = queue.NewAssignmentService(cmdWS.CommandStore, cmdWS.Policy)
-	captureInit(err)
-	if cmdWS.AssignmentSvc != nil {
-		cmdWS.AssignmentSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
-	}
-	cmdWS.OwnershipSvc, err = queue.NewOwnershipService(cmdWS.CommandStore, cmdWS.Policy)
-	captureInit(err)
-	if cmdWS.OwnershipSvc != nil {
-		cmdWS.OwnershipSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
-	}
-	cmdWS.PrioritySvc, err = queue.NewPriorityService(cmdWS.CommandStore, cmdWS.Policy)
-	captureInit(err)
-	if cmdWS.PrioritySvc != nil {
-		cmdWS.PrioritySvc.WithAuthorizer(liveCmdOwner)
-	}
-	cmdWS.SLASvc, err = queue.NewSLAService(cmdWS.CommandStore, cmdWS.Policy)
-	captureInit(err)
-	if cmdWS.SLASvc != nil {
-		cmdWS.SLASvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
-	}
-	cmdWS.IncidentSvc, err = queue.NewIncidentService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
-	captureInit(err)
-	if cmdWS.IncidentSvc != nil {
-		cmdWS.IncidentSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithGovernResultOwner(cmdWS.Govern)
-	}
-	cmdWS.TaskSvc, err = queue.NewTaskService(cmdWS.CommandStore, cmdWS.Policy)
-	captureInit(err)
-	if cmdWS.TaskSvc != nil {
-		cmdWS.TaskSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir).WithGovernResultOwner(cmdWS.Govern)
-	}
-	cmdWS.BulkSvc, err = queue.NewBulkService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy, cmdWS.Export)
-	captureInit(err)
-	if cmdWS.BulkSvc != nil {
-		cmdWS.BulkSvc.WithIdentityResolver(cmdWS.IdentityDir)
-	}
-	cmdWS.EscalationSvc, err = queue.NewEscalationService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
-	captureInit(err)
-	if cmdWS.EscalationSvc != nil {
-		cmdWS.EscalationSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
+	for _, sub := range []string{cmdDir, invDir, setDir, stdDir, sessDir} {
+		captureInit(os.MkdirAll(sub, 0o700))
 	}
 	if initErr != nil {
 		return nil, initErr
 	}
 
+	// 1. Shared durable session resolvers.
+	sessions, err := NewDurableWorkspaceSessionResolver(filepath.Join(sessDir, "core-sessions.json"))
+	captureInit(err)
+	setSessions, err := platformsettings.NewDurableVerifiedSettingsSessionResolver(filepath.Join(sessDir, "settings-sessions.json"))
+	captureInit(err)
+	stdSessions, err := studiocatalog.NewDurableVerifiedStudioSessionResolver(filepath.Join(sessDir, "studio-sessions.json"))
+	captureInit(err)
+	cmdWS, err := NewCommandInvestigateWorkspace(cmdDir)
+	captureInit(err)
+	schemaCat, err := workbench.NewFileSourceSchemaCatalog(filepath.Join(invDir, "schema.json"))
+	captureInit(err)
+	secStore, err := platformsettings.NewFileSecretReferenceStore(filepath.Join(setDir, "secrets.json"))
+	captureInit(err)
+	depStore, err := platformsettings.NewFileDependencyProjectionStore(filepath.Join(setDir, "dependencies.json"))
+	captureInit(err)
+	stdUnified, err := studiocatalog.NewFileUnifiedStudioStore(filepath.Join(stdDir, "catalog.json"), filepath.Join(stdDir, "tools.json"))
+	captureInit(err)
+	callStore, err := studiocatalog.NewFileToolCallStore(filepath.Join(stdDir, "tool-calls.json"))
+	captureInit(err)
+	outStore, err := studiocatalog.NewFileToolOutputContractStore(filepath.Join(stdDir, "tool-outputs.json"))
+	captureInit(err)
+	skillStore, err := studiocatalog.NewFileSkillStore(filepath.Join(stdDir, "skills.json"))
+	captureInit(err)
+	if initErr != nil {
+		return nil, initErr
+	}
+	sessions.WithClock(nowFn)
+	setSessions.WithClock(nowFn)
+	stdSessions.WithClock(nowFn)
+
+	// 2. Wire Command + Investigate live bidirectional stores.
+	opAuth := workbench.NewWorkspaceOperationAuthorizer()
+	invAccess := inspectionhost.NewCanonicalInspectionAccessPolicy()
+	invReadPol := search.NewCanonicalTelemetryReadPolicy()
+	invPerms := NewWorkspaceCommandAuthorizer()
+
+	liveCaseBridge := &unifiedInvestigateCaseBridge{invPerms: invPerms}
+	liveCmdOwner, err := queue.NewCanonicalCommandOwner(cmdWS.CommandStore, cmdWS.Auth, liveCaseBridge)
+	captureInit(err)
+	cmdWS.CommandOwner = liveCmdOwner
+	cmdWS.QueueSvc, err = queue.NewCommandQueueService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy)
+	captureInit(err)
+	cmdWS.AssignmentSvc, err = queue.NewAssignmentService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	cmdWS.OwnershipSvc, err = queue.NewOwnershipService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	cmdWS.PrioritySvc, err = queue.NewPriorityService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	cmdWS.SLASvc, err = queue.NewSLAService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	cmdWS.IncidentSvc, err = queue.NewIncidentService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
+	captureInit(err)
+	cmdWS.TaskSvc, err = queue.NewTaskService(cmdWS.CommandStore, cmdWS.Policy)
+	captureInit(err)
+	cmdWS.BulkSvc, err = queue.NewBulkService(cmdWS.CommandStore, liveCmdOwner, cmdWS.Policy, cmdWS.Export)
+	captureInit(err)
+	cmdWS.EscalationSvc, err = queue.NewEscalationService(cmdWS.CommandStore, cmdWS.Policy, liveCaseBridge, cmdWS.Govern)
+	captureInit(err)
 	incPort, err := workbench.NewCommandStoreIncidentReadAdapter(cmdWS.CommandStore, liveCmdOwner)
-	if err != nil {
-		return nil, err
-	}
+	captureInit(err)
 	invWS, err := workbench.NewInvestigateWorkspace(invDir, opAuth, schemaCat, incPort)
-	if err != nil {
-		return nil, err
+	captureInit(err)
+	if initErr != nil {
+		return nil, initErr
 	}
+	cmdWS.QueueSvc.WithAuthorizer(liveCmdOwner)
+	cmdWS.AssignmentSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
+	cmdWS.OwnershipSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
+	cmdWS.PrioritySvc.WithAuthorizer(liveCmdOwner)
+	cmdWS.SLASvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir)
+	cmdWS.IncidentSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithGovernResultOwner(cmdWS.Govern)
+	cmdWS.TaskSvc.WithAuthorizer(liveCmdOwner).WithOwnerServiceAuthorizer(cmdWS.Auth).WithIdentityResolver(cmdWS.IdentityDir).WithGovernResultOwner(cmdWS.Govern)
+	cmdWS.BulkSvc.WithIdentityResolver(cmdWS.IdentityDir)
+	cmdWS.EscalationSvc.WithAuthorizer(liveCmdOwner).WithIdentityResolver(cmdWS.IdentityDir)
 	liveCaseBridge.inv = invWS
-	// Share the live Timeline store cleanly across Command and Investigate!
 	cmdWS.TimelineStore = invWS.TimelineStore
 	cmdWS.TimelineMutations = invWS.TimelineMutations
 
-	// 5. Platform Settings durable stores & services.
-	secStore, err := platformsettings.NewFileSecretReferenceStore(filepath.Join(setDir, "secrets.json"))
-	if err != nil {
-		return nil, err
-	}
-	depStore, err := platformsettings.NewFileDependencyProjectionStore(filepath.Join(setDir, "dependencies.json"))
-	if err != nil {
-		return nil, err
-	}
+	// 3. Platform Settings services.
 	govGate := platformsettings.NewDefaultClass2GovernanceGate()
 	consumerPol := platformsettings.NewDefaultConsumerAccessPolicy()
 	techAuth := platformsettings.NewDefaultTechnicalOwnerAuthorizer()
@@ -387,23 +355,7 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		WithHealthProducerAuthorizer(healthAuth)
 	ctxSvc := platformsettings.NewContextPreservationService(secStore, depStore)
 
-	// 6. CMDR Studio durable stores & services wired LIVE to Platform Settings SecretsSvc & DepsSvc!
-	stdUnified, err := studiocatalog.NewFileUnifiedStudioStore(filepath.Join(stdDir, "catalog.json"), filepath.Join(stdDir, "tools.json"))
-	if err != nil {
-		return nil, err
-	}
-	callStore, err := studiocatalog.NewFileToolCallStore(filepath.Join(stdDir, "tool-calls.json"))
-	if err != nil {
-		return nil, err
-	}
-	outStore, err := studiocatalog.NewFileToolOutputContractStore(filepath.Join(stdDir, "tool-outputs.json"))
-	if err != nil {
-		return nil, err
-	}
-	skillStore, err := studiocatalog.NewFileSkillStore(filepath.Join(stdDir, "skills.json"))
-	if err != nil {
-		return nil, err
-	}
+	// 4. CMDR Studio services wired LIVE to Platform Settings SecretsSvc & DepsSvc!
 	catalogSvc := studiocatalog.NewCatalogService(stdUnified.CatalogStore())
 	libraryFacade := studiocatalog.NewLibraryCatalogFacade(catalogSvc, nil).WithClock(nowFn)
 	depBoundarySvc := studiocatalog.NewDependencyBoundaryService(nil, depSvc, secSvc).
@@ -839,23 +791,18 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		}, nil
 	}
 
-	// 1. Command interactive + legacy read-only handler (/command/*).
+	var buildErr error
+	capture := func(err error) {
+		if buildErr == nil && err != nil {
+			buildErr = err
+		}
+	}
 	cmdHandler, err := u.Command.NewSameOriginInteractiveHTTPHandler(u.Sessions, tlAuthFn, cfg.CSRFSecret)
-	if err != nil {
-		return nil, err
-	}
-
-	// 2. Unified /case-timeline handler backed directly by the shared Investigate TimelineStore & CaseAuthority.
+	capture(err)
 	sharedTLProv, err := timeline.NewCanonicalTimelineProvider(tlAuthFn, u.Investigate.TimelineStore, u.Investigate.CaseAuthority, u.Investigate.SourceAuthority)
-	if err != nil {
-		return nil, err
-	}
+	capture(err)
 	sharedTLHandlers, err := timeline.NewCaseInvestigationHTTPHandlers(sharedTLProv, sharedTLProv, sharedTLProv, sharedTLProv, sharedTLProv, sharedTLProv)
-	if err != nil {
-		return nil, err
-	}
-
-	// 3. Full Investigate HTTP/HTML workbench (/investigate/*).
+	capture(err)
 	invHandler, err := u.Investigate.NewFullInvestigateHTTPHandler(workbench.FullInvestigateHTTPConfig{
 		Sessions:        invBridge,
 		InvestigateAuth: invBridge,
@@ -864,11 +811,7 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		CSRFSecret:      cfg.CSRFSecret,
 		Now:             nowFn,
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	// 4. Full CMDR Studio HTTP/HTML handler (/studio/*).
+	capture(err)
 	studioHandler, err := studiocatalog.NewStudioHTTPHandler(studiocatalog.StudioHTTPConfig{
 		Sessions:                      u.StudioSessions,
 		LibraryFacade:                 u.StudioLibraryFacade,
@@ -886,11 +829,7 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		CSRFSecret:                    cfg.CSRFSecret,
 		Now:                           nowFn,
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	// 5. Full Platform Settings HTTP/HTML handler (/settings/*).
+	capture(err)
 	settingsHandler, err := platformsettings.NewSettingsHTTPHandler(platformsettings.SettingsHTTPConfig{
 		Sessions:               u.SettingsSessions,
 		ContextSvc:             u.SettingsContextSvc,
@@ -901,8 +840,9 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		CSRFSecret:             cfg.CSRFSecret,
 		Now:                    nowFn,
 	})
-	if err != nil {
-		return nil, err
+	capture(err)
+	if buildErr != nil {
+		return nil, buildErr
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

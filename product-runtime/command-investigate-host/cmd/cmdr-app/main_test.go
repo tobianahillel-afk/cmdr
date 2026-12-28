@@ -16,6 +16,10 @@ type failingEntropyReader struct{}
 
 func (failingEntropyReader) Read([]byte) (int, error) { return 0, errors.New("entropy unavailable") }
 
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
 func TestCmdrAppCredentialsAndLoopbackValidation(t *testing.T) {
 	if _, err := appCredentialsFrom(nil); err == nil {
 		t.Fatal("nil reader must fail")
@@ -180,5 +184,12 @@ func TestCmdrAppSeededWorkspaceFrontDoorAndRestartPersistence(t *testing.T) {
 	}
 	if !strings.Contains(liveOut.String(), "CMDR Unified Local Application listening on http://127.0.0.1:") {
 		t.Fatalf("expected startup banner, got: %s", liveOut.String())
+	}
+	// Exercise explicit -workspace-dir & failing stdout writer error branch + nil BasicAuth.
+	if _, ok := creds.tokenForBasicAuth(nil); ok {
+		t.Fatal("nil request must fail tokenForBasicAuth")
+	}
+	if err := runWithContext(runCtx, []string{"-addr", "127.0.0.1:0", "-workspace-dir", dir}, failingWriter{}); err == nil {
+		t.Fatal("failing stdout writer must return error")
 	}
 }

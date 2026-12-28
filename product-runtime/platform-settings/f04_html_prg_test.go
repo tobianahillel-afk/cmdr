@@ -208,3 +208,55 @@ func TestF04_SettingsHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 		t.Fatalf("expected valid JSON dependency, got %v %s", err, rJSON.Body.String())
 	}
 }
+
+func TestF04_SettingsPRGHelperAndErrorContracts(t *testing.T) {
+	if settingsWantsHTMLPost(nil, "prg") {
+		t.Fatal("nil request must not want HTML POST")
+	}
+	plainReq := httptest.NewRequest(http.MethodPost, "https://cmdr.local/settings/secrets/register", nil)
+	if !settingsWantsHTMLPost(plainReq, "prg") || settingsWantsHTMLPost(plainReq, "") {
+		t.Fatal("settingsWantsHTMLPost _ui_flow fallback failed")
+	}
+	if loc := buildSettingsRedirectURL("/settings/dependencies", settingsFormMeta{retPath: "/cmdr", kind: "provider"}, "dependency-upserted"); !strings.Contains(loc, "kind=provider") || !strings.Contains(loc, "return=%2Fcmdr") || !strings.Contains(loc, "notice=dependency-upserted") {
+		t.Fatalf("unexpected buildSettingsRedirectURL: %q", loc)
+	}
+	if bare := buildSettingsRedirectURL("/settings/context", settingsFormMeta{}, "unknown"); bare != "/settings/context" {
+		t.Fatalf("expected bare settings redirect, got %q", bare)
+	}
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{nil, http.StatusOK},
+		{ErrRawSecretRejected, http.StatusBadRequest},
+		{ErrInvalidIdentifier, http.StatusBadRequest},
+		{ErrPermissionDenied, http.StatusForbidden},
+		{ErrNotFound, http.StatusNotFound},
+		{ErrVersionConflict, http.StatusConflict},
+		{ErrOfflineMutationForbidden, http.StatusConflict},
+		{ErrExternalOwnerUnassigned, http.StatusConflict},
+		{settingsGenericErrSentinel{}, http.StatusServiceUnavailable},
+	} {
+		st, code := mapSettingsErrStatus(tc.err)
+		if st != tc.want {
+			t.Fatalf("mapSettingsErrStatus(%v)=%d, want %d", tc.err, st, tc.want)
+		}
+		if st != http.StatusOK {
+			if msg := settingsErrorMessageForCode(st, code); msg == "" {
+				t.Fatalf("empty settings error message for (%d,%q)", st, code)
+			}
+		}
+	}
+	for _, code := range []string{"csrf-invalid", "permission-denied"} {
+		if msg := settingsErrorMessageForCode(http.StatusForbidden, code); msg == "" {
+			t.Fatalf("empty 403 message for %q", code)
+		}
+	}
+	if NewVerifiedSettingsSessionResolver() == nil {
+		t.Fatal("NewVerifiedSettingsSessionResolver returned nil")
+	}
+}
+
+type settingsGenericErrSentinel struct{}
+
+func (settingsGenericErrSentinel) Error() string { return "generic-settings-error" }

@@ -223,4 +223,88 @@ func TestF04_TimelineHTMLPRGWorkflowErrorsDoubleSubmitAndJSONCompat(t *testing.T
 	if err := json.Unmarshal(rJSON.Body.Bytes(), &parsed); err != nil || parsed["entry"] == nil {
 		t.Fatalf("expected valid JSON entry payload, got %v %s", err, rJSON.Body.String())
 	}
+
+	// 7. Malformed / unsupported form fields return clean HTML or JSON 400 errors.
+	badFieldVals := url.Values{"_csrf": {csrfAlice}, "_ui_flow": {"prg"}, "unknown_field": {"1"}}
+	if rUnk := postForm(timelineCreateEntryRoute, "tok-alice", "text/html", badFieldVals); rUnk.Code != http.StatusBadRequest ||
+		!strings.Contains(rUnk.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("unsupported form field HTML expected 400 HTML, got %d", rUnk.Code)
+	}
+	if rUnkJSON := postForm(timelineCreateEntryRoute, "tok-alice", "application/json", url.Values{"unknown_field": {"1"}}); rUnkJSON.Code != http.StatusBadRequest ||
+		!strings.Contains(rUnkJSON.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("unsupported form field JSON expected 400 JSON, got %d", rUnkJSON.Code)
+	}
+	if rBadMeta := postForm(timelineCreateEntryRoute, "tok-alice", "text/html", url.Values{"_ui_flow": {"prg"}, "_return": {"/cmdr\r\n"}}); rBadMeta.Code != http.StatusBadRequest {
+		t.Fatalf("CRLF in _return expected 400, got %d", rBadMeta.Code)
+	}
+	if rBadMetaJSON := postForm(timelineCreateEntryRoute, "tok-alice", "application/json", url.Values{"_return": {"/cmdr\r\n"}}); rBadMetaJSON.Code != http.StatusBadRequest {
+		t.Fatalf("CRLF in _return JSON expected 400, got %d", rBadMetaJSON.Code)
+	}
+	if rBadFlowJSON := postForm(timelineCreateEntryRoute, "tok-alice", "application/json", url.Values{"_ui_flow": {"bad"}}); rBadFlowJSON.Code != http.StatusBadRequest {
+		t.Fatalf("invalid _ui_flow JSON expected 400, got %d", rBadFlowJSON.Code)
+	}
+	badPctReq := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+timelineCreateEntryRoute, strings.NewReader("case_id=%ZZ"))
+	badPctReq.Header.Set("Authorization", "Bearer tok-alice")
+	badPctReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badPctReq.Header.Set("Accept", "text/html")
+	badPctReq.Header.Set("Origin", "https://cmdr.local")
+	badPctReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badPctRec := httptest.NewRecorder()
+	h.ServeHTTP(badPctRec, badPctReq)
+	if badPctRec.Code != http.StatusBadRequest || !strings.Contains(badPctRec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("malformed percent-encoding expected 400 HTML, got %d", badPctRec.Code)
+	}
 }
+
+func TestF04_TimelinePRGHelperAndErrorContracts(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef-timeline-helper")
+	p := PrincipalIdentity{ActorRef: "alice", TenantRef: "tenant-a", EnvironmentRef: "prod"}
+	tok := ComputeTimelineCSRFToken(secret, p)
+	if !VerifyTimelineCSRFToken(secret, p, tok) {
+		t.Fatal("VerifyTimelineCSRFToken failed for valid token")
+	}
+	if VerifyTimelineCSRFToken([]byte("short"), p, tok) || VerifyTimelineCSRFToken(secret, p, "bad") {
+		t.Fatal("VerifyTimelineCSRFToken must reject short secret or short token")
+	}
+
+	if wantsTimelineHTMLPost(nil, "prg") {
+		t.Fatal("nil request must not want HTML POST")
+	}
+	plainReq := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+timelineCreateEntryRoute, nil)
+	if !wantsTimelineHTMLPost(plainReq, "prg") || wantsTimelineHTMLPost(plainReq, "") {
+		t.Fatal("_ui_flow=prg fallback failed")
+	}
+	if got := buildTimelineRedirectURL("", "", ""); got != timelineInteractiveRoute {
+		t.Fatalf("expected bare route, got %q", got)
+	}
+
+	for _, tc := range []struct {
+		err     error
+		manage  bool
+		wantSt  int
+		wantCod string
+	}{
+		{ErrTimelineInvalidInput, false, http.StatusBadRequest, "invalid-input"},
+		{ErrTimelineUnauthorized, false, http.StatusForbidden, "forbidden"},
+		{ErrTimelineUnauthorized, true, http.StatusNotFound, "not-found"},
+		{ErrTimelineNotFound, false, http.StatusNotFound, "not-found"},
+		{ErrTimelineConflict, false, http.StatusConflict, "conflict"},
+		{ErrTimelineInvariant, false, http.StatusUnprocessableEntity, "invariant-violation"},
+		{timelineGenericErrSentinel{}, false, http.StatusServiceUnavailable, "unavailable"},
+	} {
+		st, code := mapTimelineMutationErr(tc.err, tc.manage)
+		if st != tc.wantSt || code != tc.wantCod {
+			t.Fatalf("mapTimelineMutationErr(%v,%v)=(%d,%q), want (%d,%q)", tc.err, tc.manage, st, code, tc.wantSt, tc.wantCod)
+		}
+		if msg := timelineErrorMessageForCode(st, code); msg == "" {
+			t.Fatalf("empty timeline error message for (%d,%q)", st, code)
+		}
+	}
+	if msg := timelineErrorMessageForCode(http.StatusForbidden, "csrf-invalid"); !strings.Contains(msg, "CSRF") {
+		t.Fatalf("unexpected csrf message: %q", msg)
+	}
+}
+
+type timelineGenericErrSentinel struct{}
+
+func (timelineGenericErrSentinel) Error() string { return "generic-error" }

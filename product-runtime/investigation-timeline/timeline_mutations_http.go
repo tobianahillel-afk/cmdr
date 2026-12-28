@@ -609,36 +609,6 @@ func (h *timelineMutationsHTTPHandler) verifyPostCSRF(w http.ResponseWriter, r *
 	return true
 }
 
-func writeTimelineMutationError(w http.ResponseWriter, err error, callerHasManagePerm bool) {
-	// Anti-oracle (P1-7): Once the caller is verified to hold PermTimelineManage, any
-	// ErrTimelineUnauthorized comes from per-object Case or Source authorization denial
-	// AFTER object lookup — collapse it to uniform 404 matching ErrTimelineNotFound so
-	// callers cannot probe unauthorized Entry/Case IDs. Class-2 policy denial runs before
-	// lookup and stays 403.
-	if callerHasManagePerm && errors.Is(err, ErrTimelineUnauthorized) {
-		writeTimelineJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
-		return
-	}
-	writeTimelineServiceError(w, err)
-}
-
-func writeTimelineServiceError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, ErrTimelineInvalidInput):
-		writeTimelineJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid-input"})
-	case errors.Is(err, ErrTimelineUnauthorized), errors.Is(err, ErrTimelinePolicyReq):
-		writeTimelineJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-	case errors.Is(err, ErrTimelineNotFound):
-		writeTimelineJSON(w, http.StatusNotFound, map[string]string{"error": "not-found"})
-	case errors.Is(err, ErrTimelineConflict):
-		writeTimelineJSON(w, http.StatusConflict, map[string]string{"error": "conflict"})
-	case errors.Is(err, ErrTimelineInvariant):
-		writeTimelineJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "invariant-violation"})
-	default:
-		writeTimelineJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable"})
-	}
-}
-
 type createTimelineEntryHTTPReq struct {
 	CSRF               string `json:"_csrf,omitempty"`
 	EntryID            string `json:"entry_id,omitempty"`

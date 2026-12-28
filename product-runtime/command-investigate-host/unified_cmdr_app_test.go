@@ -584,4 +584,13 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 	if rEmpty := doGET("/cmdr", tokEmpty, "text/html"); rEmpty.Code != http.StatusOK || !strings.Contains(rEmpty.Body.String(), `data-ui-state="empty"`) {
 		t.Fatalf("empty principal /cmdr expected empty banner, got %d %s", rEmpty.Code, rEmpty.Body.String())
 	}
+	// Exercise nil-URL request and unauthenticated /case-timeline guard branches.
+	recNilURL := httptest.NewRecorder()
+	h.ServeHTTP(recNilURL, &http.Request{})
+	if recNilURL.Code != http.StatusBadRequest {
+		t.Fatalf("nil URL request expected 400, got %d", recNilURL.Code)
+	}
+	if rTLUnauth := doGET("/case-timeline?case_id="+url.QueryEscape(caseID), "", "text/html"); rTLUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /case-timeline expected 401, got %d", rTLUnauth.Code)
+	}
 }
