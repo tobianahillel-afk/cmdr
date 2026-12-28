@@ -2,9 +2,9 @@
   "schema_version": 1,
   "status": "measured",
   "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
-  "source_commit": "76d6abc2aad85876804b37dc8d80bfbea8588107",
+  "source_commit": "bd36f2ffbc693955fb4f6c544d9390cce977b399",
   "watched_tree_digest": "sha256:366b59714ddc801e75027836dc1ed13355ea3733f4481c7984dd12f7d0fd2058",
-  "global_coverage_percent": 90.97372549798423,
+  "global_coverage_percent": 90.96578158203086,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
@@ -41,8 +41,8 @@
     {
       "boundary_id": "hunt-management-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.42224510813594,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -57,16 +57,16 @@
     {
       "boundary_id": "case-queue-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.10455563853623,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
     {
       "boundary_id": "investigation-timeline-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 91.29032258064517,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -113,8 +113,8 @@
     {
       "boundary_id": "case-search-workbench-runtime",
       "implementation_state": "implemented",
-      "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.20661157024793,
+      "changed_security_critical": false,
+      "changed_security_critical_coverage_percent": null,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     }

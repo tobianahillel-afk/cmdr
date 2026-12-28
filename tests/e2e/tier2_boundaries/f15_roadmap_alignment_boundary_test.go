@@ -226,7 +226,7 @@ func TestT2_F15_5_RoadmapAlignmentValidatorAssertsCAPSTD005Planned(t *testing.T)
 	foundAccepted := false
 	for _, n := range graph.Nodes {
 		if n.Status == "PLANNED" {
-			if !strings.HasPrefix(n.ID, "E11-REMED-") && !strings.HasPrefix(n.ID, "E12-PROD-") {
+			if !strings.HasPrefix(n.ID, "E11-REMED-") && !strings.HasPrefix(n.ID, "E12-PROD-") && !strings.HasPrefix(n.ID, "E13-FINAL-") {
 				t.Fatalf("T2.F15.5 FAIL: unreconciled non-remediation PLANNED node %s in work/graph.json", n.ID)
 			}
 			manifestFile := filepath.Join(root, "work", "lots", n.ID, "manifest.json")
