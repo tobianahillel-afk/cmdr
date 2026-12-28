@@ -3,8 +3,8 @@
   "status": "measured",
   "reason": "CI-generated measured runtime security evidence for the exact checked-out commit",
   "source_commit": "76d6abc2aad85876804b37dc8d80bfbea8588107",
-  "watched_tree_digest": "sha256:2c5170b3fb81da8fd201faa78a6f0266602fddeed4b328d420623db880305287",
-  "global_coverage_percent": 90.96237135931975,
+  "watched_tree_digest": "sha256:366b59714ddc801e75027836dc1ed13355ea3733f4481c7984dd12f7d0fd2058",
+  "global_coverage_percent": 90.97372549798423,
   "scopes": [
     {
       "boundary_id": "pilot-context-envelope-runtime",
@@ -42,7 +42,7 @@
       "boundary_id": "hunt-management-runtime",
       "implementation_state": "implemented",
       "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.33264033264034,
+      "changed_security_critical_coverage_percent": 90.42224510813594,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     },
@@ -114,7 +114,7 @@
       "boundary_id": "case-search-workbench-runtime",
       "implementation_state": "implemented",
       "changed_security_critical": true,
-      "changed_security_critical_coverage_percent": 90.08298755186722,
+      "changed_security_critical_coverage_percent": 90.20661157024793,
       "authorization_negative_passed": true,
       "tenant_isolation_negative_passed": true
     }
