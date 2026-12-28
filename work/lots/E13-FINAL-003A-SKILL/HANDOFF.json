@@ -1,0 +1,44 @@
+{
+  "schema_version": 2,
+  "work_unit": "E13-FINAL-003A-SKILL",
+  "title": "Lot 3 (P2 CAP-STD-010 & UX) — Recursive Versioned Skill Deps (F05), Owner-Backed Return Auth (F06), Complete STD-SKL-001 UI (F07) & Real UI States (F08)",
+  "result": "ACCEPTED",
+  "pull_request": 279,
+  "pr_head_commit": "596966d8a06e508eb8568a5e5e92deb2ca8d9d63",
+  "merged_commit": "32e8acc66b629ee3f19748a71ce54392e6c0124e",
+  "merged_tree_sha": "d60d1abe0c1abd5f5e9ff11824ee1a5c5ddfa858",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "ee277d8e-37a8-4094-a2d0-25737b16eb90",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 2,
+    "non_blocking_notes": "Resolved all L2 Round 1 findings (pre-CSRF form decode _return/ID scrub, live Studio/Settings override reload, Hunt/SavedQuery/SearchJob/standalone return parity, lossless Update Draft Skill form) and both Codex P2 threads (lossless default_value_json typed defaults, restart-durable ResolveActiveAuthForScope with alias-aware intersection); L2 Round 3 L2_APPROVE at exact final candidate SHA 596966d8a06e508eb8568a5e5e92deb2ca8d9d63."
+  },
+  "evidence": {
+    "pr_runs": {
+      "engineering-kernel": 52387746008,
+      "engineering-kernel-full": 52387746124
+    },
+    "post_merge_main_runs_verified_success": {
+      "engineering-kernel": 52393778722,
+      "engineering-kernel-full": 52393778718,
+      "joint-tree-tests": 52393778691,
+      "command-investigate-readonly-host": 52393778623,
+      "command-work-queue-runtime": 52393778867,
+      "investigation-timeline-runtime": 52393778632,
+      "Event Inspection authorized HTTP host": 52393778696
+    },
+    "additional_closures": [
+      "Remediated P2 F05 (recursive bounded DFS over versioned id@version Skill dependency graphs with diamond strength-upgrade deduplication, cycle detection, and transitive revocation/deprecated/superseded/AI-off propagation without substitution)",
+      "Remediated P2 F06 (owner-authority-backed Skill & HTTP ?return=/_return authorization across all 6 HTTP hosts and UnifiedCMDRApp with restart-durable live ResolveActiveAuthForScope)",
+      "Remediated P2 F07 (complete STD-SKL-001 HTML UI, 8-section Inspector, permission-gated Class 2 forms, and lossless default_value_json typed defaults)",
+      "Remediated P2 F08 (complete removal of synthetic ?ui_state= across all 6 HTTP hosts and 5 RouteRegistry files with 400 rejection and real server-derived offline/loading states)",
+      "Settled E13-FINAL-002A-APP, E10-STD-003I/004I/005I/010B/015C-REVERIFY, and reconciled PR #278"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E13-FINAL-004A-CERT"
+  ]
+}

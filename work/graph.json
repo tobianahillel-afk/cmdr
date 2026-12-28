@@ -3136,7 +3136,7 @@
       "id": "E13-FINAL-003A-SKILL",
       "title": "Lot 3 (P2 CAP-STD-010 & UX) — Transitive Skill Validation (F05), Return-Route Auth (F06), Full Skill UI (F07) & Remove Synthetic ui_state (F08)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E13-FINAL-002A-APP"
       ],
@@ -3148,7 +3148,7 @@
       "id": "E13-FINAL-004A-CERT",
       "title": "Lot 4 (P2 Certification Proofs) — Real Execution-Backed Verifier (F09), Horizontal Verification & Honest Final Recertification",
       "type": "task",
-      "status": "PLANNED",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E13-FINAL-003A-SKILL"
       ],
@@ -3235,7 +3235,7 @@
       "id": "E10-STD-003J-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-003I-REVERIFY",
         "E13-FINAL-002A-APP"
@@ -3246,7 +3246,7 @@
       "id": "E10-STD-004J-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004I-REVERIFY",
         "E13-FINAL-002A-APP"
@@ -3257,7 +3257,7 @@
       "id": "E10-STD-005J-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-005I-REVERIFY",
         "E13-FINAL-002A-APP"
@@ -3268,7 +3268,7 @@
       "id": "E10-STD-015D-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-015C-REVERIFY",
         "E13-FINAL-002A-APP"
@@ -3279,7 +3279,7 @@
       "id": "E10-STD-010C-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-010 (studio-catalog-runtime) in Lot 3 (E13-FINAL-003A-SKILL)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-010B-REVERIFY",
         "E13-FINAL-002A-APP"

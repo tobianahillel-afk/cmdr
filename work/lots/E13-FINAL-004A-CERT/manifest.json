@@ -4,7 +4,7 @@
   "title": "Lot 4 (P2 Certification Proofs) — Real Execution-Backed Verifier (F09), Horizontal Verification & Honest Final Recertification",
   "type": "task",
   "parent": "E13-FINAL-000",
-  "goal": "Remediate F09 (upgrade certification-matrix-audit with Go AST & Node non-empty assertion/no-skip checks, real go test -json / node --test execution evidence artifact bound to exact per-file SHA-256 digests, and schema_version=3 independent normative review metadata plus 6 falsification tests), perform horizontal security/wiring check, and settle all ledgered capabilities.",
+  "goal": "Remediate F09 (upgrade certification-matrix-audit with Go AST & Node non-empty assertion/no-skip checks, real go test -json / node --test execution evidence artifact bound to exact per-file SHA-256 digests, and schema_version=3 independent normative review metadata plus 6 falsification tests), remediate all 6 §8 horizontal audit findings across work-queue (P1-1 per-Case revocation masking on Incidents/Escalations, P1-2 revoked ValidationTask scrubbing in StalenessAcks, P1-3 Escalation mutation response masking), event-inspection-host (P2-1 complete HTML error responses on /investigate/event-search/submit), and command-investigate-host (P2-2 mount /case-source-navigation on UnifiedCMDRHTTPHandler & UnifiedCMDRRouteRegistry, P3-1 standalone timeline return permission parity), settle Lot 3 (E13-FINAL-003A-SKILL, PR #279) and all 5 Studio reverifications to 11/11 settled (0 in_flight), and deliver final honest recertification.",
   "product_refs": {
     "capabilities": [
       "CAP-STD-010"
@@ -25,6 +25,9 @@
   ],
   "allowed_paths": [
     "tools/cmdr-dev/**",
+    "product-runtime/work-queue/**",
+    "product-runtime/event-inspection-host/**",
+    "product-runtime/command-investigate-host/**",
     "engineering/**",
     "work/**",
     "tests/**"
@@ -78,10 +81,10 @@
   ],
   "complexity": {
     "primary_components": 1,
-    "estimated_files_changed": 8,
-    "estimated_net_loc": 400,
-    "production_files": 0,
-    "net_production_loc": 0,
+    "estimated_files_changed": 10,
+    "estimated_net_loc": 500,
+    "production_files": 5,
+    "net_production_loc": 250,
     "bounded_contexts": 1,
     "independent_migrations": 0,
     "distinct_security_models": 1,
