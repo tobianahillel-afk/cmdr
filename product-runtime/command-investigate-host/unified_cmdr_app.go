@@ -224,6 +224,7 @@ type UnifiedCMDRWorkspace struct {
 	StudioToolCallSvc        *studiocatalog.ToolCallService
 	StudioProvenanceVerifier *studiocatalog.CanonicalToolCallProvenanceVerifier
 	StudioToolOutputSvc      *studiocatalog.DefaultToolOutputService
+	StudioToolVersionSvc     *studiocatalog.ToolVersionService
 	StudioSkillSvc           *studiocatalog.SkillService
 }
 
@@ -380,6 +381,11 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		WithCatalogStore(stdUnified.CatalogStore()).
 		WithToolCallStore(callStore).
 		WithClock(nowFn)
+	toolVersionSvc := studiocatalog.NewToolVersionService(stdUnified.ToolStore(), toolSvc, depBoundarySvc).
+		WithToolCallStore(callStore).
+		WithOutputContractStore(outStore).
+		WithSkillStore(skillStore).
+		WithClock(nowFn)
 
 	ws := &UnifiedCMDRWorkspace{
 		Dir:                      cleanDir,
@@ -424,6 +430,7 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		StudioToolCallSvc:        callSvc,
 		StudioProvenanceVerifier: provVerifier,
 		StudioToolOutputSvc:      outputSvc,
+		StudioToolVersionSvc:     toolVersionSvc,
 		StudioSkillSvc:           skillSvc,
 	}
 	skillSvc.WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
@@ -926,6 +933,7 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		EligibilitySvc: u.StudioEligibilitySvc,
 		DependencySvc:  u.StudioDependencySvc,
 		ToolCallSvc:    u.StudioToolCallSvc,
+		ToolVersionSvc: u.StudioToolVersionSvc,
 		SkillSvc:       u.StudioSkillSvc,
 		ReturnRouteAuthorizerResolver: func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
 			env := strings.TrimSpace(envRef)

@@ -2089,7 +2089,7 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 		}
 		chk.LifecycleState = string(toolDef.FunctionalState)
 		switch toolDef.FunctionalState {
-		case ToolStateDraft, ToolStateReviewReady, ToolStateDisabled:
+		case ToolStateDraft, ToolStateReviewReady, ToolStateDisabled, ToolStateRetiredReference:
 			chk.Status = "unavailable"
 			chk.Reason = fmt.Sprintf("referenced tool %s@%s is in state %q and not available for Skill reuse", td.ToolID, td.PinnedVersion, toolDef.FunctionalState)
 			recordGap("unavailable-dependency")

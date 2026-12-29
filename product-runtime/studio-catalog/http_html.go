@@ -8,36 +8,43 @@ import (
 )
 
 var studioNoticeMessages = map[string]string{
-	"metadata-validated":         "Asset metadata validated (Class 1 read-only check).",
-	"metadata-updated":           "Draft asset metadata saved.",
-	"owner-assigned":             "Asset owner updated.",
-	"asset-superseded":           "Asset supersession recorded.",
-	"clone-prepared":             "Draft clone preparation created.",
-	"tool-created":               "Draft tool definition created and persisted.",
-	"tool-updated":               "Draft tool definition saved.",
-	"tool-validated":             "Tool contract validated (Class 1 read-only check).",
-	"tool-availability-updated":  "Tool runtime availability updated.",
-	"tool-inputs-validated":      "Tool input bindings validated.",
-	"tool-inputs-prepared":       "Corrected tool input bindings prepared.",
-	"tool-output-registered":     "Tool output contract registered.",
-	"tool-output-evaluated":      "Tool technical outcome evaluated (AutoPromoted=false).",
-	"tool-error-explained":       "Tool technical error explanation generated.",
-	"tool-consumer-linked":       "Consumer output link prepared (AutoPromoted=false).",
-	"tool-eligibility-evaluated": "Tool execution eligibility evaluated.",
-	"dependency-validated":       "Platform Settings dependency availability validated.",
-	"dependency-bound":           "Platform Settings dependency reference bound.",
-	"dependency-refreshed":       "Dependency health projection refreshed.",
-	"call-prepared":              "Tool call request prepared (no execution performed).",
-	"call-submitted":             "Tool call marked as submitted to external runtime.",
-	"call-cancel-requested":      "Tool call cancellation requested.",
-	"call-handoff-prepared":      "Cross-product Tool Call handoff package prepared.",
-	"control-room-reconciled":    "Runtime status event reconciled (AutoPromoted=false).",
-	"skill-created":              "Draft Skill contract created and persisted.",
-	"skill-updated":              "Draft Skill contract saved.",
-	"skill-version-created":      "New Skill version created.",
-	"skill-validated":            "Skill contract validated deterministically.",
-	"skill-transitioned":         "Skill lifecycle state updated.",
-	"skill-consumer-projected":   "Read-only Skill consumer reference projected.",
+	"metadata-validated":             "Asset metadata validated (Class 1 read-only check).",
+	"metadata-updated":               "Draft asset metadata saved.",
+	"owner-assigned":                 "Asset owner updated.",
+	"asset-superseded":               "Asset supersession recorded.",
+	"clone-prepared":                 "Draft clone preparation created.",
+	"tool-created":                   "Draft tool definition created and persisted.",
+	"tool-updated":                   "Draft tool definition saved.",
+	"tool-validated":                 "Tool contract validated (Class 1 read-only check).",
+	"tool-availability-updated":      "Tool runtime availability updated.",
+	"tool-inputs-validated":          "Tool input bindings validated.",
+	"tool-inputs-prepared":           "Corrected tool input bindings prepared.",
+	"tool-output-registered":         "Tool output contract registered.",
+	"tool-output-evaluated":          "Tool technical outcome evaluated (AutoPromoted=false).",
+	"tool-error-explained":           "Tool technical error explanation generated.",
+	"tool-consumer-linked":           "Consumer output link prepared (AutoPromoted=false).",
+	"tool-eligibility-evaluated":     "Tool execution eligibility evaluated.",
+	"dependency-validated":           "Platform Settings dependency availability validated.",
+	"dependency-bound":               "Platform Settings dependency reference bound.",
+	"dependency-refreshed":           "Dependency health projection refreshed.",
+	"call-prepared":                  "Tool call request prepared (no execution performed).",
+	"call-submitted":                 "Tool call marked as submitted to external runtime.",
+	"call-cancel-requested":          "Tool call cancellation requested.",
+	"call-handoff-prepared":          "Cross-product Tool Call handoff package prepared.",
+	"control-room-reconciled":        "Runtime status event reconciled (AutoPromoted=false).",
+	"skill-created":                  "Draft Skill contract created and persisted.",
+	"skill-updated":                  "Draft Skill contract saved.",
+	"skill-version-created":          "New Skill version created.",
+	"skill-validated":                "Skill contract validated deterministically.",
+	"skill-transitioned":             "Skill lifecycle state updated.",
+	"skill-consumer-projected":       "Read-only Skill consumer reference projected.",
+	"version-created":                "New immutable pinned Tool version created (no silent upgrade).",
+	"version-compared":               "Deterministic Tool version comparison matrix generated (AI off).",
+	"version-compatibility-assessed": "Tool version compatibility assessment completed.",
+	"version-deprecated":             "Tool version deprecated; historical version remains visible without silent upgrade.",
+	"version-superseded":             "Tool version superseded; historical reference preserved without silent upgrade.",
+	"version-disabled":               "Tool version disabled; historical reference preserved.",
+	"version-retired":                "Tool version marked retired-reference; historical reference preserved read-only.",
 }
 
 func renderStudioNoticeBannerHTML(noticeCode string) string {
@@ -369,6 +376,9 @@ func renderStudioToolDetailHTML(
 	inputContract *ToolInputContract,
 	outputContract *ToolOutputContract,
 	bindings []*StudioDependencyBinding,
+	versionDetail *ToolVersionDetailView,
+	compat *ToolCompatibilityAssessmentResult,
+	comparison *CompareToolVersionsResult,
 	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
@@ -417,6 +427,7 @@ func renderStudioToolDetailHTML(
 			b.WriteString(`</ul>`)
 		}
 		dis := studioDisabledAttr(offline)
+		b.WriteString(renderStudioToolVersioningSectionHTML(auth, tool, versions, versionDetail, compat, comparison, csrfToken, returnPath, dis))
 		b.WriteString(`<h2>Validate Tool Contract</h2><form method="POST" action="/studio/tools/validate">`)
 		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
 		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
@@ -433,6 +444,143 @@ func renderStudioToolDetailHTML(
 	}
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc(title, b.String())
+}
+
+func renderStudioToolVersioningSectionHTML(
+	auth AuthContext,
+	tool *ToolDefinition,
+	versions []*ToolDefinition,
+	versionDetail *ToolVersionDetailView,
+	compat *ToolCompatibilityAssessmentResult,
+	comparison *CompareToolVersionsResult,
+	csrfToken, returnPath, dis string,
+) string {
+	if tool == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(`<section data-capability="CAP-STD-006" data-no-silent-upgrade="true" aria-label="Tool Versioning, Compatibility and Deprecation">`)
+	b.WriteString(`<h2>Tool Versioning, Compatibility &amp; Deprecation (CAP-STD-006)</h2>`)
+	canonState := CanonicalToolVersionState(tool.FunctionalState)
+	b.WriteString(`<p data-pinned-version="` + escStudio(tool.Version.SemVer) + `" data-canonical-state="` + escStudio(canonState) + `">Pinned version: <strong>` + escStudio(tool.Version.SemVer) + `</strong> | State: <strong>` + escStudio(canonState) + `</strong> | Silent Upgrade: <strong>disabled (explicit opt-in only)</strong></p>`)
+	if tool.Deprecation != nil {
+		b.WriteString(`<aside data-deprecation-notice="true" role="status"><strong>Deprecation Notice:</strong> ` + escStudio(tool.Deprecation.Reason))
+		if tool.Deprecation.MigrationNotice != "" {
+			b.WriteString(` | <strong>Migration:</strong> ` + escStudio(tool.Deprecation.MigrationNotice))
+		}
+		b.WriteString(`</aside>`)
+	}
+	if tool.DisabledNotice != nil {
+		b.WriteString(`<aside data-disabled-notice="true" role="status"><strong>Disabled (Historical Ref Preserved):</strong> ` + escStudio(tool.DisabledNotice.Reason) + `</aside>`)
+	}
+	if tool.RetiredNotice != nil {
+		b.WriteString(`<aside data-retired-notice="true" role="status"><strong>Retired Reference (Read-Only Historical Ref):</strong> ` + escStudio(tool.RetiredNotice.Reason) + `</aside>`)
+	}
+	if versionDetail != nil && versionDetail.ReplacementRef != nil {
+		b.WriteString(`<p data-replacement-ref="true">Replacement available (no automatic upgrade): <a href="` + escStudio(versionDetail.ReplacementRef.InspectPath) + `">` + escStudio(versionDetail.ReplacementRef.ToolID+"@"+versionDetail.ReplacementRef.Version) + `</a></p>`)
+	}
+	if len(versions) > 0 {
+		b.WriteString(`<h3>Pinned Version History</h3><table><thead><tr><th>SemVer</th><th>Canonical State</th><th>Immutable</th><th>Supersession</th><th>Inspect</th></tr></thead><tbody>`)
+		for _, vt := range versions {
+			if vt == nil {
+				continue
+			}
+			sup := "none"
+			if vt.Supersession.IsSuperseded {
+				sup = "superseded by " + vt.Supersession.SupersededBy
+			} else if vt.Supersession.Supersedes != "" {
+				sup = "supersedes " + vt.Supersession.Supersedes
+			}
+			b.WriteString(`<tr>`)
+			b.WriteString(`<td>` + escStudio(vt.Version.SemVer) + `</td>`)
+			b.WriteString(`<td>` + escStudio(CanonicalToolVersionState(vt.FunctionalState)) + `</td>`)
+			b.WriteString(`<td>` + fmt.Sprintf("%t", vt.Version.IsImmutable) + `</td>`)
+			b.WriteString(`<td>` + escStudio(sup) + `</td>`)
+			b.WriteString(`<td><a href="/studio/tools/` + escStudio(tool.ID) + `?version=` + escStudio(vt.Version.SemVer) + `">Open exact ` + escStudio(vt.Version.SemVer) + `</a></td>`)
+			b.WriteString(`</tr>`)
+		}
+		b.WriteString(`</tbody></table>`)
+	}
+	if compat != nil {
+		b.WriteString(`<section data-compatibility-status="` + escStudio(string(compat.OverallCompatibility)) + `" data-reproducibility="` + escStudio(compat.ReproducibilityStatus) + `">`)
+		b.WriteString(`<h3>Compatibility Assessment</h3><p>Overall: <strong>` + escStudio(string(compat.OverallCompatibility)) + `</strong> | Reproducibility: ` + escStudio(compat.ReproducibilityStatus) + `</p>`)
+		if len(compat.UnresolvedDependencies) > 0 {
+			b.WriteString(`<p data-unresolved-deps="true">Unresolved/Unknown Dependencies: ` + escStudio(strings.Join(compat.UnresolvedDependencies, ", ")) + `</p>`)
+		}
+		if len(compat.ConsumerResults) > 0 {
+			b.WriteString(`<ul>`)
+			for _, cr := range compat.ConsumerResults {
+				b.WriteString(`<li>` + escStudio(cr.ConsumerKind) + ` ` + escStudio(cr.ConsumerRef) + ` (` + escStudio(cr.Status) + `) — ` + escStudio(cr.Note) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		b.WriteString(`</section>`)
+	}
+	if comparison != nil {
+		b.WriteString(`<section data-deterministic-matrix="true" data-ai-required="false" data-comparison-verdict="` + escStudio(string(comparison.Verdict)) + `">`)
+		b.WriteString(`<h3>Deterministic Version Comparison Matrix (` + escStudio(comparison.FromVersion) + ` -&gt; ` + escStudio(comparison.ToVersion) + `)</h3>`)
+		b.WriteString(`<p>Verdict: <strong>` + escStudio(string(comparison.Verdict)) + `</strong> | Breaking Changes: ` + fmt.Sprintf("%d", len(comparison.BreakingChanges)) + `</p>`)
+		b.WriteString(`<table><thead><tr><th>Dimension</th><th>From</th><th>To</th><th>Breaking</th><th>Assessment</th></tr></thead><tbody>`)
+		for _, row := range comparison.MatrixRows {
+			b.WriteString(`<tr><td>` + escStudio(row.Dimension) + `</td><td>` + escStudio(row.FromValue) + `</td><td>` + escStudio(row.ToValue) + `</td><td>` + fmt.Sprintf("%t", row.Breaking) + `</td><td>` + escStudio(row.Assessment) + `</td></tr>`)
+		}
+		b.WriteString(`</tbody></table></section>`)
+	}
+	if auth.HasPermission(PermCmdrStudioVersionRead) {
+		b.WriteString(`<form method="POST" action="/studio/tools/versions/compare">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
+		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
+		b.WriteString(`<label>From Version <input name="from_version" value="` + escStudio(tool.Version.SemVer) + `" required></label>`)
+		b.WriteString(`<label>To Version <input name="to_version" required></label>`)
+		b.WriteString(`<button type="submit">Compare Versions (Deterministic)</button></form>`)
+		b.WriteString(`<form method="POST" action="/studio/tools/versions/compatibility">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
+		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
+		b.WriteString(`<input type="hidden" name="tool_version" value="` + escStudio(tool.Version.SemVer) + `">`)
+		b.WriteString(`<button type="submit">Assess Compatibility</button></form>`)
+	}
+	if auth.HasPermission(PermStudioArtifactManage) && auth.HasPermission(PermCmdrStudioVersionManage) {
+		b.WriteString(`<form method="POST" action="/studio/tools/versions/create">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
+		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
+		b.WriteString(`<input type="hidden" name="base_version" value="` + escStudio(tool.Version.SemVer) + `">`)
+		b.WriteString(`<label>New SemVer <input name="new_version" placeholder="1.1.0" required></label>`)
+		b.WriteString(`<label>Reason <input name="reason" required></label>`)
+		b.WriteString(`<button type="submit"` + dis + `>Create Immutable Version</button></form>`)
+
+		b.WriteString(`<form method="POST" action="/studio/tools/versions/deprecate">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
+		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
+		b.WriteString(`<input type="hidden" name="tool_version" value="` + escStudio(tool.Version.SemVer) + `">`)
+		b.WriteString(`<label>Replacement Version <input name="replacement_version" placeholder="2.0.0"></label>`)
+		b.WriteString(`<label>Migration Notice <input name="migration_notice"></label>`)
+		b.WriteString(`<label>Reason <input name="reason" required></label>`)
+		b.WriteString(`<button type="submit"` + dis + `>Deprecate Version</button></form>`)
+
+		b.WriteString(`<form method="POST" action="/studio/tools/versions/supersede">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
+		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
+		b.WriteString(`<input type="hidden" name="older_version" value="` + escStudio(tool.Version.SemVer) + `">`)
+		b.WriteString(`<label>Newer Version <input name="newer_version" placeholder="2.0.0" required></label>`)
+		b.WriteString(`<label>Reason <input name="reason" required></label>`)
+		b.WriteString(`<button type="submit"` + dis + `>Supersede Version</button></form>`)
+
+		b.WriteString(`<form method="POST" action="/studio/tools/versions/disable">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
+		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
+		b.WriteString(`<input type="hidden" name="tool_version" value="` + escStudio(tool.Version.SemVer) + `">`)
+		b.WriteString(`<label>Reason <input name="reason" required></label>`)
+		b.WriteString(`<button type="submit"` + dis + `>Disable Version</button></form>`)
+
+		b.WriteString(`<form method="POST" action="/studio/tools/versions/retire">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", tool.Version.SemVer, ""))
+		b.WriteString(`<input type="hidden" name="tool_id" value="` + escStudio(tool.ID) + `">`)
+		b.WriteString(`<input type="hidden" name="tool_version" value="` + escStudio(tool.Version.SemVer) + `">`)
+		b.WriteString(`<label>Reason <input name="reason" required></label>`)
+		b.WriteString(`<button type="submit"` + dis + `>Retire Reference</button></form>`)
+	}
+	b.WriteString(`</section>`)
+	return b.String()
 }
 
 func renderStudioTypedBindingFieldsHTML(inputContract *ToolInputContract) string {
