@@ -623,6 +623,15 @@ func UnifiedCMDRRouteRegistry() *contextenvelope.RouteRegistry {
 		}
 	}
 	appendUnique(CommandInvestigateMountedRoutes())
+	appendUnique([]contextenvelope.RouteEntry{{
+		Path:                "/investigate/timeline/source-navigation",
+		OwnerModule:         "command-investigate-host",
+		Product:             "investigate",
+		SurfaceKind:         contextenvelope.SurfaceMountedHTTP,
+		Methods:             []string{"GET"},
+		AllowedQueryParams:  []string{"case_id", "entry_id", "kind", "q", "from", "to", "limit", "offset"},
+		RequiredPermissions: []string{queue.PermInvestigateCaseRead, "perm.shared-capabilities.timeline-entry.read"},
+	}})
 	appendUnique(workbench.InvestigateRouteRegistry().Entries())
 	appendUnique(studiocatalog.StudioMountedRoutes())
 	appendUnique(platformsettings.SettingsMountedRoutes())
@@ -760,6 +769,15 @@ func (a *UnifiedCMDRReturnAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 	case "command":
 		return a.cmdAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "investigate":
+		if canonicalReq.Collection == "timeline" || canonicalReq.ProductRoot == "case-timeline" {
+			if a.u == nil || a.u.InvestigatePerms == nil {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
+			}
+			hasTLRead, tErr := a.u.InvestigatePerms.HasPermission(ctx, a.principal, canonicalReq.TenantRef, canonicalReq.EnvironmentRef, "perm.shared-capabilities.timeline-entry.read")
+			if tErr != nil || !hasTLRead {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/investigate/cases"}, nil
+			}
+		}
 		return a.invAuth.AuthorizeReturnRoute(ctx, canonicalReq)
 	case "studio":
 		return a.stdAuth.AuthorizeReturnRoute(ctx, canonicalReq)
@@ -959,6 +977,8 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 			u.serveUnifiedHome(w, r)
 		case p == "/case-timeline":
 			sharedTLHandlers.Timeline.ServeHTTP(w, r)
+		case p == "/case-source-navigation" || p == "/investigate/timeline/source-navigation":
+			sharedTLHandlers.Navigate.ServeHTTP(w, r)
 		case p == "/command" || strings.HasPrefix(p, "/command/"):
 			cmdHandler.ServeHTTP(w, r)
 		case p == "/investigate" || strings.HasPrefix(p, "/investigate/"):

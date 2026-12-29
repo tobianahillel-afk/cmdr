@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -163,24 +164,36 @@ type CertificationObligationRow struct {
 	PositiveNegativeVerified   bool     `json:"positive_negative_verified,omitempty"`
 }
 
+type CertificationNormativeReview struct {
+	AuthorID            string            `json:"author_id"`
+	ReviewerID          string            `json:"reviewer_id"`
+	ReviewerRole        string            `json:"reviewer_role"`
+	ReviewVerdict       string            `json:"review_verdict"`
+	ReviewCommit        string            `json:"review_commit"`
+	ReviewedObligations int               `json:"reviewed_obligations_count"`
+	ReviewedComplete    int               `json:"reviewed_complete_count"`
+	SpecFileSHA256      map[string]string `json:"spec_file_sha256"`
+}
+
 type CertificationObligationsDataset struct {
-	SchemaVersion                int                          `json:"schema_version"`
-	ArtifactKind                 string                       `json:"artifact_kind"`
-	CampaignID                   string                       `json:"campaign_id"`
-	CertificationLot             string                       `json:"certification_lot"`
-	ProductSpecBaseline          string                       `json:"product_spec_baseline"`
-	AuditedReferenceBaseline     string                       `json:"audited_reference_baseline"`
-	ReconciledMainCommit         string                       `json:"reconciled_main_commit"`
-	OverallVerdict               string                       `json:"overall_verdict"`
-	AccountingRules              CertificationAccountingRules `json:"accounting_rules"`
-	ProductProgress              CertificationProductProgress `json:"product_progress"`
-	EngagedSummary               CertificationEngagedSummary  `json:"engaged_summary"`
-	BoundedPreparationsSummary   CertificationPrepSummary     `json:"bounded_preparations_summary"`
-	Domains                      []CertificationDomainRollup  `json:"domains"`
-	CapabilityDashboard          []CertificationCapabilityRow `json:"capability_dashboard"`
-	BoundedPreparationsDashboard []CertificationCapabilityRow `json:"bounded_preparations_dashboard"`
-	EngagedObligations           []CertificationObligationRow `json:"engaged_obligations"`
-	BoundedPreparations          []CertificationObligationRow `json:"bounded_preparations"`
+	SchemaVersion                int                           `json:"schema_version"`
+	ArtifactKind                 string                        `json:"artifact_kind"`
+	CampaignID                   string                        `json:"campaign_id"`
+	CertificationLot             string                        `json:"certification_lot"`
+	ProductSpecBaseline          string                        `json:"product_spec_baseline"`
+	AuditedReferenceBaseline     string                        `json:"audited_reference_baseline"`
+	ReconciledMainCommit         string                        `json:"reconciled_main_commit"`
+	OverallVerdict               string                        `json:"overall_verdict"`
+	NormativeReview              *CertificationNormativeReview `json:"normative_review"`
+	AccountingRules              CertificationAccountingRules  `json:"accounting_rules"`
+	ProductProgress              CertificationProductProgress  `json:"product_progress"`
+	EngagedSummary               CertificationEngagedSummary   `json:"engaged_summary"`
+	BoundedPreparationsSummary   CertificationPrepSummary      `json:"bounded_preparations_summary"`
+	Domains                      []CertificationDomainRollup   `json:"domains"`
+	CapabilityDashboard          []CertificationCapabilityRow  `json:"capability_dashboard"`
+	BoundedPreparationsDashboard []CertificationCapabilityRow  `json:"bounded_preparations_dashboard"`
+	EngagedObligations           []CertificationObligationRow  `json:"engaged_obligations"`
+	BoundedPreparations          []CertificationObligationRow  `json:"bounded_preparations"`
 }
 
 type CertificationMatrixAuditSummary struct {
@@ -202,6 +215,8 @@ type CertificationMatrixAuditSummary struct {
 	VerifiedCodeFiles           int                           `json:"verified_code_files"`
 	VerifiedTestFiles           int                           `json:"verified_test_files"`
 	VerifiedTestSymbols         int                           `json:"verified_test_symbols"`
+	CodeTestTreeDigest          string                        `json:"code_test_tree_digest,omitempty"`
+	NormativeReviewVerified     bool                          `json:"normative_review_verified"`
 	ForbiddenOverclaimsDetected int                           `json:"forbidden_overclaims_detected"`
 	Status                      string                        `json:"status"`
 }
@@ -393,9 +408,589 @@ func expandCitedPaths(raw string) ([]string, error) {
 	return expanded, nil
 }
 
+type testBlockQuality struct {
+	nonEmpty          bool
+	hasAssertion      bool
+	unconditionalSkip bool
+}
+
 type parsedGoTestFile struct {
-	funcs    map[string]bool
-	subtests map[string]map[string]bool
+	funcs    map[string]testBlockQuality
+	subtests map[string]map[string]testBlockQuality
+}
+
+var (
+	goTestingAssertMethods = map[string]bool{
+		"Error":   true,
+		"Errorf":  true,
+		"Fail":    true,
+		"FailNow": true,
+		"Fatal":   true,
+		"Fatalf":  true,
+	}
+	goTestingSkipMethods = map[string]bool{
+		"Skip":    true,
+		"Skipf":   true,
+		"SkipNow": true,
+	}
+)
+
+func isAnyTestingParamType(expr ast.Expr, testingAliases map[string]bool, dotImported bool) bool {
+	if isPointerToTestingType(expr, testingAliases, dotImported, "T") ||
+		isPointerToTestingType(expr, testingAliases, dotImported, "B") ||
+		isPointerToTestingType(expr, testingAliases, dotImported, "F") {
+		return true
+	}
+	switch x := expr.(type) {
+	case *ast.SelectorExpr:
+		id, ok := x.X.(*ast.Ident)
+		return ok && testingAliases[id.Name] && x.Sel != nil && x.Sel.Name == "TB"
+	case *ast.Ident:
+		return dotImported && x.Name == "TB"
+	default:
+		return false
+	}
+}
+
+func extractTestingParamNames(ft *ast.FuncType, testingAliases map[string]bool, dotImported bool) map[string]bool {
+	out := make(map[string]bool)
+	if ft == nil || ft.Params == nil {
+		return out
+	}
+	for _, field := range ft.Params.List {
+		if !isAnyTestingParamType(field.Type, testingAliases, dotImported) {
+			continue
+		}
+		for _, n := range field.Names {
+			if n != nil && n.Name != "" && n.Name != "_" {
+				out[n.Name] = true
+			}
+		}
+	}
+	return out
+}
+
+func extractGoTestingAliases(file *ast.File) (map[string]bool, bool) {
+	testingAliases := make(map[string]bool)
+	dotImported := false
+	for _, imp := range file.Imports {
+		if imp == nil || imp.Path == nil {
+			continue
+		}
+		unq, uErr := strconv.Unquote(imp.Path.Value)
+		if uErr != nil || unq != "testing" {
+			continue
+		}
+		if imp.Name == nil {
+			testingAliases["testing"] = true
+		} else if imp.Name.Name == "." {
+			dotImported = true
+		} else if imp.Name.Name != "_" {
+			testingAliases[imp.Name.Name] = true
+		}
+	}
+	return testingAliases, dotImported
+}
+
+func evalConstBoolExpr(expr ast.Expr) (bool, bool) {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return evalConstBoolExpr(e.X)
+	case *ast.Ident:
+		if e.Name == "true" {
+			return true, true
+		}
+		if e.Name == "false" {
+			return false, true
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.NOT {
+			if v, ok := evalConstBoolExpr(e.X); ok {
+				return !v, true
+			}
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.LAND || e.Op == token.LOR {
+			lv, lok := evalConstBoolExpr(e.X)
+			rv, rok := evalConstBoolExpr(e.Y)
+			if lok && rok {
+				if e.Op == token.LAND {
+					return lv && rv, true
+				}
+				return lv || rv, true
+			}
+			if e.Op == token.LAND && ((lok && !lv) || (rok && !rv)) {
+				return false, true
+			}
+			if e.Op == token.LOR && ((lok && lv) || (rok && rv)) {
+				return true, true
+			}
+		}
+		if e.Op == token.EQL || e.Op == token.NEQ {
+			lx, lok := e.X.(*ast.BasicLit)
+			rx, rok := e.Y.(*ast.BasicLit)
+			if lok && rok && lx.Kind == rx.Kind {
+				eq := lx.Value == rx.Value
+				if e.Op == token.EQL {
+					return eq, true
+				}
+				return !eq, true
+			}
+		}
+	}
+	return false, false
+}
+
+func isDirectGoSkipCall(call *ast.CallExpr, activeIdents map[string]bool) bool {
+	if call == nil {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || !goTestingSkipMethods[sel.Sel.Name] {
+		return false
+	}
+	recv, ok := sel.X.(*ast.Ident)
+	return ok && activeIdents[recv.Name]
+}
+
+func stmtHasUnconditionalGoSkip(stmt ast.Stmt, activeIdents map[string]bool) bool {
+	switch s := stmt.(type) {
+	case *ast.ExprStmt:
+		if call, ok := s.X.(*ast.CallExpr); ok && isDirectGoSkipCall(call, activeIdents) {
+			return true
+		}
+	case *ast.DeferStmt:
+		if isDirectGoSkipCall(s.Call, activeIdents) {
+			return true
+		}
+	case *ast.BlockStmt:
+		for _, inner := range s.List {
+			if stmtHasUnconditionalGoSkip(inner, activeIdents) {
+				return true
+			}
+		}
+	case *ast.IfStmt:
+		if val, isConst := evalConstBoolExpr(s.Cond); isConst {
+			if val && s.Body != nil {
+				for _, inner := range s.Body.List {
+					if stmtHasUnconditionalGoSkip(inner, activeIdents) {
+						return true
+					}
+				}
+			} else if !val && s.Else != nil {
+				return stmtHasUnconditionalGoSkip(s.Else, activeIdents)
+			}
+		}
+	}
+	return false
+}
+
+func callPassesActiveIdent(call *ast.CallExpr, activeIdents map[string]bool) bool {
+	for _, arg := range call.Args {
+		if id, ok := arg.(*ast.Ident); ok && activeIdents[id.Name] {
+			return true
+		}
+	}
+	return false
+}
+
+func inspectGoTestBlock(
+	body *ast.BlockStmt,
+	testingAliases map[string]bool,
+	dotImported bool,
+	activeIdents map[string]bool,
+	pkgHelpers map[string]bool,
+	pkgAssertMethods map[string]bool,
+) testBlockQuality {
+	if body == nil || len(body.List) == 0 {
+		return testBlockQuality{nonEmpty: false}
+	}
+	q := testBlockQuality{nonEmpty: true}
+	for _, st := range body.List {
+		if stmtHasUnconditionalGoSkip(st, activeIdents) {
+			q.unconditionalSkip = true
+			break
+		}
+	}
+
+	// Pre-scan reachable statements to find local identifiers actually invoked as functions,
+	// so dead/uncalled closures (`_ = func() { t.Fatal(...) }` or unused `fn := func() { ... }`) are never credited (L2 P1-2).
+	calledLocalFuncs := make(map[string]bool)
+	var collectCalled func(n ast.Node)
+	collectCalled = func(n ast.Node) {
+		if n == nil {
+			return
+		}
+		switch x := n.(type) {
+		case *ast.IfStmt:
+			if x.Init != nil {
+				collectCalled(x.Init)
+			}
+			if val, isConst := evalConstBoolExpr(x.Cond); isConst {
+				if val {
+					collectCalled(x.Body)
+				} else if x.Else != nil {
+					collectCalled(x.Else)
+				}
+				return
+			}
+			collectCalled(x.Cond)
+			collectCalled(x.Body)
+			if x.Else != nil {
+				collectCalled(x.Else)
+			}
+			return
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok {
+				calledLocalFuncs[id.Name] = true
+			}
+			collectCalled(x.Fun)
+			for _, arg := range x.Args {
+				collectCalled(arg)
+			}
+			return
+		case *ast.AssignStmt:
+			for _, rhs := range x.Rhs {
+				if _, isFL := rhs.(*ast.FuncLit); isFL {
+					continue
+				}
+				collectCalled(rhs)
+			}
+			return
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			switch child.(type) {
+			case *ast.IfStmt, *ast.CallExpr, *ast.AssignStmt:
+				collectCalled(child)
+				return false
+			}
+			return true
+		})
+	}
+	collectCalled(body)
+
+	localIdents := make(map[string]bool, len(activeIdents))
+	for k, v := range activeIdents {
+		localIdents[k] = v
+	}
+
+	var walkNode func(n ast.Node, idents map[string]bool)
+	walkFuncLit := func(fl *ast.FuncLit, idents map[string]bool, checkSubtestSkip bool) {
+		if fl == nil || fl.Body == nil {
+			return
+		}
+		extra := extractTestingParamNames(fl.Type, testingAliases, dotImported)
+		next := idents
+		if len(extra) > 0 {
+			next = make(map[string]bool, len(idents)+len(extra))
+			for k, v := range idents {
+				next[k] = v
+			}
+			for k := range extra {
+				next[k] = true
+			}
+		}
+		if checkSubtestSkip {
+			subQ := inspectGoTestBlock(fl.Body, testingAliases, dotImported, next, pkgHelpers, pkgAssertMethods)
+			if subQ.unconditionalSkip {
+				q.unconditionalSkip = true
+				return
+			}
+			if subQ.hasAssertion {
+				q.hasAssertion = true
+			}
+			return
+		}
+		walkNode(fl.Body, next)
+	}
+
+	walkNode = func(n ast.Node, idents map[string]bool) {
+		if n == nil {
+			return
+		}
+		switch x := n.(type) {
+		case *ast.IfStmt:
+			if x.Init != nil {
+				walkNode(x.Init, idents)
+			}
+			if val, isConst := evalConstBoolExpr(x.Cond); isConst {
+				if val {
+					walkNode(x.Body, idents)
+				} else if x.Else != nil {
+					walkNode(x.Else, idents)
+				}
+				return
+			}
+			walkNode(x.Cond, idents)
+			walkNode(x.Body, idents)
+			if x.Else != nil {
+				walkNode(x.Else, idents)
+			}
+			return
+		case *ast.AssignStmt:
+			// Only inspect FuncLit RHS when assigned to a non-blank local variable that is actually called!
+			for idx, rhs := range x.Rhs {
+				if fl, ok := rhs.(*ast.FuncLit); ok {
+					if idx < len(x.Lhs) {
+						if lhsID, okID := x.Lhs[idx].(*ast.Ident); okID && lhsID.Name != "_" && calledLocalFuncs[lhsID.Name] {
+							walkFuncLit(fl, idents, false)
+						}
+					}
+					continue
+				}
+				walkNode(rhs, idents)
+			}
+			return
+		case *ast.ValueSpec:
+			for idx, rhs := range x.Values {
+				if fl, ok := rhs.(*ast.FuncLit); ok {
+					if idx < len(x.Names) && x.Names[idx] != nil && x.Names[idx].Name != "_" && calledLocalFuncs[x.Names[idx].Name] {
+						walkFuncLit(fl, idents, false)
+					}
+					continue
+				}
+				walkNode(rhs, idents)
+			}
+			return
+		case *ast.FuncLit:
+			// Bare uncalled FuncLit (not invoked or passed as call arg): do NOT credit assertions!
+			return
+		case *ast.CallExpr:
+			// Check direct t.Run("sub", func(t *testing.T) { ... }) for subtest unconditional skips (L2 P1-1)!
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil {
+				if recv, ok := sel.X.(*ast.Ident); ok && idents[recv.Name] {
+					if goTestingAssertMethods[sel.Sel.Name] {
+						q.hasAssertion = true
+					}
+					if sel.Sel.Name == "Run" && len(x.Args) == 2 {
+						if fl, ok := x.Args[1].(*ast.FuncLit); ok {
+							walkFuncLit(fl, idents, true)
+							return
+						}
+					}
+				}
+				if pkgAssertMethods[sel.Sel.Name] {
+					q.hasAssertion = true
+				}
+			} else if fnID, ok := x.Fun.(*ast.Ident); ok {
+				if pkgHelpers[fnID.Name] && callPassesActiveIdent(x, idents) {
+					q.hasAssertion = true
+				}
+			}
+			// Walk immediately-invoked FuncLit (`func() { ... }()`) and FuncLit call arguments!
+			if fl, ok := x.Fun.(*ast.FuncLit); ok {
+				walkFuncLit(fl, idents, false)
+			} else {
+				walkNode(x.Fun, idents)
+			}
+			for _, arg := range x.Args {
+				if fl, ok := arg.(*ast.FuncLit); ok {
+					walkFuncLit(fl, idents, false)
+				} else {
+					walkNode(arg, idents)
+				}
+			}
+			return
+		}
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			switch child.(type) {
+			case *ast.IfStmt, *ast.AssignStmt, *ast.ValueSpec, *ast.FuncLit, *ast.CallExpr:
+				walkNode(child, idents)
+				return false
+			}
+			return true
+		})
+	}
+	walkNode(body, localIdents)
+	return q
+}
+
+// buildDirGoAssertHelpers parses all *_test.go files in a package directory once and computes,
+// via bounded fixed-point propagation, which top-level helper functions (taking *testing.T/TB)
+// and test harness methods perform genuine testing assertions (rejecting symlinks via resolveRepoPath).
+func buildDirGoAssertHelpers(root, dirAbs string) (map[string]bool, map[string]bool) {
+	helpers := make(map[string]bool)
+	methods := make(map[string]bool)
+	relDir, rErr := filepath.Rel(root, dirAbs)
+	if rErr != nil {
+		return helpers, methods
+	}
+	cleanDirAbs, cErr := resolveRepoPath(root, filepath.ToSlash(relDir), false)
+	if cErr != nil {
+		return helpers, methods
+	}
+	entries, err := os.ReadDir(cleanDirAbs)
+	if err != nil {
+		return helpers, methods
+	}
+	type declInfo struct {
+		name           string
+		isMethod       bool
+		body           *ast.BlockStmt
+		testingAliases map[string]bool
+		dotImported    bool
+		activeIdents   map[string]bool
+		recvTestingFld map[string]bool // receiver.field names of type *testing.T/TB
+	}
+	fset := token.NewFileSet()
+	structTestingFields := make(map[string]map[string]bool) // typeName -> fieldName -> true
+	var parsedFiles []*ast.File
+	var fileAliases []map[string]bool
+	var fileDot []bool
+
+	for _, e := range entries {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		fileRel := filepath.ToSlash(filepath.Join(relDir, e.Name()))
+		abs, fErr := resolveRepoPath(root, fileRel, false)
+		if fErr != nil {
+			continue
+		}
+		f, pErr := parser.ParseFile(fset, abs, nil, 0)
+		if pErr != nil {
+			continue
+		}
+		aliases, dot := extractGoTestingAliases(f)
+		if len(aliases) == 0 && !dot {
+			continue
+		}
+		parsedFiles = append(parsedFiles, f)
+		fileAliases = append(fileAliases, aliases)
+		fileDot = append(fileDot, dot)
+		// Discover test harness structs that embed or store *testing.T / testing.TB
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok || ts.Name == nil {
+					continue
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok || st.Fields == nil {
+					continue
+				}
+				for _, fld := range st.Fields.List {
+					if !isAnyTestingParamType(fld.Type, aliases, dot) {
+						continue
+					}
+					if structTestingFields[ts.Name.Name] == nil {
+						structTestingFields[ts.Name.Name] = make(map[string]bool)
+					}
+					if len(fld.Names) == 0 {
+						// Embedded *testing.T / testing.TB
+						structTestingFields[ts.Name.Name]["T"] = true
+						structTestingFields[ts.Name.Name]["TB"] = true
+					}
+					for _, fn := range fld.Names {
+						if fn != nil && fn.Name != "" {
+							structTestingFields[ts.Name.Name][fn.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var decls []declInfo
+	for idx, f := range parsedFiles {
+		aliases, dot := fileAliases[idx], fileDot[idx]
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Name == nil || fn.Body == nil {
+				continue
+			}
+			active := extractTestingParamNames(fn.Type, aliases, dot)
+			isMethod := fn.Recv != nil && len(fn.Recv.List) > 0
+			var recvFields map[string]bool
+			if isMethod {
+				recvTypeName := ""
+				switch rt := fn.Recv.List[0].Type.(type) {
+				case *ast.StarExpr:
+					if id, ok := rt.X.(*ast.Ident); ok {
+						recvTypeName = id.Name
+					}
+				case *ast.Ident:
+					recvTypeName = rt.Name
+				}
+				if flds := structTestingFields[recvTypeName]; len(flds) > 0 {
+					recvFields = flds
+					if len(fn.Recv.List[0].Names) == 1 && fn.Recv.List[0].Names[0] != nil {
+						rName := fn.Recv.List[0].Names[0].Name
+						if flds["T"] || flds["TB"] {
+							active[rName] = true
+						}
+					}
+				}
+			}
+			if len(active) == 0 && len(recvFields) == 0 {
+				continue
+			}
+			decls = append(decls, declInfo{
+				name:           fn.Name.Name,
+				isMethod:       isMethod,
+				body:           fn.Body,
+				testingAliases: aliases,
+				dotImported:    dot,
+				activeIdents:   active,
+				recvTestingFld: recvFields,
+			})
+		}
+	}
+
+	// Fixed-point propagation (max 8 passes) over package-local test helpers and harness methods
+	for pass := 0; pass < 8; pass++ {
+		changed := false
+		for _, d := range decls {
+			if (!d.isMethod && helpers[d.name]) || (d.isMethod && methods[d.name]) {
+				continue
+			}
+			// Also recognize recv.<field>.Fatalf(...) on test harness structs storing *testing.T
+			hasDirectFieldAssert := false
+			if len(d.recvTestingFld) > 0 {
+				ast.Inspect(d.body, func(n ast.Node) bool {
+					if hasDirectFieldAssert {
+						return false
+					}
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok || sel.Sel == nil || !goTestingAssertMethods[sel.Sel.Name] {
+						return true
+					}
+					if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel != nil && d.recvTestingFld[inner.Sel.Name] {
+						hasDirectFieldAssert = true
+						return false
+					}
+					return true
+				})
+			}
+			q := inspectGoTestBlock(d.body, d.testingAliases, d.dotImported, d.activeIdents, helpers, methods)
+			if hasDirectFieldAssert || q.hasAssertion {
+				if d.isMethod {
+					methods[d.name] = true
+				} else {
+					helpers[d.name] = true
+				}
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return helpers, methods
 }
 
 func goTestingKindForName(name string) (string, bool) {
@@ -467,7 +1062,16 @@ func extractSingleTestingParamName(ft *ast.FuncType, testingAliases map[string]b
 	return "", true
 }
 
-func collectGoSubtests(body *ast.BlockStmt, testingAliases map[string]bool, dotImported bool, wantType string, activeIdents map[string]bool, out map[string]bool) {
+func collectGoSubtests(
+	body *ast.BlockStmt,
+	testingAliases map[string]bool,
+	dotImported bool,
+	wantType string,
+	activeIdents map[string]bool,
+	pkgHelpers map[string]bool,
+	pkgAssertMethods map[string]bool,
+	out map[string]testBlockQuality,
+) {
 	if body == nil || len(activeIdents) == 0 {
 		return
 	}
@@ -483,19 +1087,32 @@ func collectGoSubtests(body *ast.BlockStmt, testingAliases map[string]bool, dotI
 						validCB := false
 						var nestedLit *ast.FuncLit
 						var nestedParam string
+						var subQuality testBlockQuality
 						switch cb := call.Args[1].(type) {
 						case *ast.FuncLit:
 							if pName, ok := extractSingleTestingParamName(cb.Type, testingAliases, dotImported, wantType); ok {
 								validCB = true
 								nestedLit = cb
 								nestedParam = pName
+								subIdents := make(map[string]bool, len(idents)+1)
+								for k, v := range idents {
+									subIdents[k] = v
+								}
+								if pName != "" && pName != "_" {
+									subIdents[pName] = true
+								}
+								subQuality = inspectGoTestBlock(cb.Body, testingAliases, dotImported, subIdents, pkgHelpers, pkgAssertMethods)
 							}
-						case *ast.Ident, *ast.SelectorExpr:
+						case *ast.Ident:
 							validCB = true
+							subQuality = testBlockQuality{nonEmpty: true, hasAssertion: pkgHelpers[cb.Name]}
+						case *ast.SelectorExpr:
+							validCB = true
+							subQuality = testBlockQuality{nonEmpty: true, hasAssertion: cb.Sel != nil && pkgAssertMethods[cb.Sel.Name]}
 						}
 						if validCB {
 							if unq, err := strconv.Unquote(lit.Value); err == nil && unq != "" {
-								out[unq] = true
+								out[unq] = subQuality
 							}
 							if nestedLit != nil && nestedLit.Body != nil {
 								nextIdents := make(map[string]bool, len(idents)+1)
@@ -531,33 +1148,16 @@ func collectGoSubtests(body *ast.BlockStmt, testingAliases map[string]bool, dotI
 	}
 }
 
-func parseGoTestSymbols(absPath string, src []byte) (*parsedGoTestFile, error) {
+func parseGoTestSymbols(absPath string, src []byte, pkgHelpers, pkgAssertMethods map[string]bool) (*parsedGoTestFile, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, absPath, src, 0)
 	if err != nil {
 		return nil, fmt.Errorf("parse Go test AST %s: %w", absPath, err)
 	}
-	testingAliases := make(map[string]bool)
-	dotImported := false
-	for _, imp := range file.Imports {
-		if imp == nil || imp.Path == nil {
-			continue
-		}
-		unq, uErr := strconv.Unquote(imp.Path.Value)
-		if uErr != nil || unq != "testing" {
-			continue
-		}
-		if imp.Name == nil {
-			testingAliases["testing"] = true
-		} else if imp.Name.Name == "." {
-			dotImported = true
-		} else if imp.Name.Name != "_" {
-			testingAliases[imp.Name.Name] = true
-		}
-	}
+	testingAliases, dotImported := extractGoTestingAliases(file)
 	out := &parsedGoTestFile{
-		funcs:    make(map[string]bool),
-		subtests: make(map[string]map[string]bool),
+		funcs:    make(map[string]testBlockQuality),
+		subtests: make(map[string]map[string]testBlockQuality),
 	}
 	if len(testingAliases) == 0 && !dotImported {
 		return out, nil
@@ -576,10 +1176,15 @@ func parseGoTestSymbols(absPath string, src []byte) (*parsedGoTestFile, error) {
 		if !validSig {
 			continue
 		}
-		out.funcs[name] = true
+		active := make(map[string]bool)
+		if paramName != "" && paramName != "_" {
+			active[paramName] = true
+		}
+		q := inspectGoTestBlock(fn.Body, testingAliases, dotImported, active, pkgHelpers, pkgAssertMethods)
+		out.funcs[name] = q
 		if (wantType == "T" || wantType == "B") && paramName != "" && paramName != "_" {
-			subs := make(map[string]bool)
-			collectGoSubtests(fn.Body, testingAliases, dotImported, wantType, map[string]bool{paramName: true}, subs)
+			subs := make(map[string]testBlockQuality)
+			collectGoSubtests(fn.Body, testingAliases, dotImported, wantType, active, pkgHelpers, pkgAssertMethods, subs)
 			if len(subs) > 0 {
 				out.subtests[name] = subs
 			}
@@ -600,6 +1205,7 @@ const (
 type jsToken struct {
 	kind jsTokKind
 	val  string
+	line int
 }
 
 var jsRegexPrecedingKeywords = map[string]bool{
@@ -639,23 +1245,30 @@ func tokenizeJS(src string) []jsToken {
 	// templateStack tracks open brace depths inside `${ ... }` template interpolations.
 	var templateStack []int
 	braceDepth := 0
+	lineNum := 1
 	i := 0
 	skipTemplateChunk := func() {
 		for i < n {
+			if src[i] == '\n' {
+				lineNum++
+			}
 			if src[i] == '\\' && i+1 < n {
+				if src[i+1] == '\n' {
+					lineNum++
+				}
 				i += 2
 				continue
 			}
 			if src[i] == '`' {
 				i++
-				toks = append(toks, jsToken{kind: jsTokOther, val: "`"})
+				toks = append(toks, jsToken{kind: jsTokOther, val: "`", line: lineNum})
 				return
 			}
 			if src[i] == '$' && i+1 < n && src[i+1] == '{' {
 				i += 2
 				braceDepth++
 				templateStack = append(templateStack, braceDepth)
-				toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "{", line: lineNum})
 				return
 			}
 			i++
@@ -664,7 +1277,12 @@ func tokenizeJS(src string) []jsToken {
 
 	for i < n {
 		c := src[i]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+		if c == '\n' {
+			lineNum++
+			i++
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' {
 			i++
 			continue
 		}
@@ -678,6 +1296,9 @@ func tokenizeJS(src string) []jsToken {
 		if c == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
 			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					lineNum++
+				}
 				i++
 			}
 			if i+1 < n {
@@ -706,15 +1327,22 @@ func tokenizeJS(src string) []jsToken {
 				}
 				i++
 			}
-			toks = append(toks, jsToken{kind: jsTokOther, val: "/re/"})
+			toks = append(toks, jsToken{kind: jsTokOther, val: "/re/", line: lineNum})
 			continue
 		}
 		if c == '"' || c == '\'' {
 			quote := c
 			start := i
+			startLine := lineNum
 			i++
 			for i < n {
+				if src[i] == '\n' {
+					lineNum++
+				}
 				if src[i] == '\\' && i+1 < n {
+					if src[i+1] == '\n' {
+						lineNum++
+					}
 					i += 2
 					continue
 				}
@@ -732,7 +1360,7 @@ func tokenizeJS(src string) []jsToken {
 						inner = strings.ReplaceAll(inner, `\\`, `\`)
 						val = inner
 					}
-					toks = append(toks, jsToken{kind: jsTokString, val: val})
+					toks = append(toks, jsToken{kind: jsTokString, val: val, line: startLine})
 					break
 				}
 				i++
@@ -746,7 +1374,7 @@ func tokenizeJS(src string) []jsToken {
 		}
 		if c == '{' {
 			braceDepth++
-			toks = append(toks, jsToken{kind: jsTokPunct, val: "{"})
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "{", line: lineNum})
 			i++
 			continue
 		}
@@ -754,7 +1382,7 @@ func tokenizeJS(src string) []jsToken {
 			if len(templateStack) > 0 && templateStack[len(templateStack)-1] == braceDepth {
 				templateStack = templateStack[:len(templateStack)-1]
 				braceDepth--
-				toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+				toks = append(toks, jsToken{kind: jsTokPunct, val: "}", line: lineNum})
 				i++
 				skipTemplateChunk()
 				continue
@@ -762,7 +1390,7 @@ func tokenizeJS(src string) []jsToken {
 			if braceDepth > 0 {
 				braceDepth--
 			}
-			toks = append(toks, jsToken{kind: jsTokPunct, val: "}"})
+			toks = append(toks, jsToken{kind: jsTokPunct, val: "}", line: lineNum})
 			i++
 			continue
 		}
@@ -772,7 +1400,7 @@ func tokenizeJS(src string) []jsToken {
 			for i < n && isIdentPart(src[i]) {
 				i++
 			}
-			toks = append(toks, jsToken{kind: jsTokIdent, val: src[start:i]})
+			toks = append(toks, jsToken{kind: jsTokIdent, val: src[start:i], line: lineNum})
 			continue
 		}
 		if c >= '0' && c <= '9' {
@@ -781,10 +1409,10 @@ func tokenizeJS(src string) []jsToken {
 			for i < n && (isIdentPart(src[i]) || src[i] == '.') {
 				i++
 			}
-			toks = append(toks, jsToken{kind: jsTokOther, val: src[start:i]})
+			toks = append(toks, jsToken{kind: jsTokOther, val: src[start:i], line: lineNum})
 			continue
 		}
-		toks = append(toks, jsToken{kind: jsTokPunct, val: string(c)})
+		toks = append(toks, jsToken{kind: jsTokPunct, val: string(c), line: lineNum})
 		i++
 	}
 	return toks
@@ -983,15 +1611,635 @@ func splitJSCallArgs(toks []jsToken, openParenIdx int) ([][2]int, bool) {
 	return nil, false
 }
 
+func isNodeAssertSpecifier(spec string) bool {
+	return spec == "node:assert" || spec == "node:assert/strict" || spec == "assert" || spec == "assert/strict"
+}
+
+// extractNodeAssertBindings extracts local bindings imported from node:assert / node:assert/strict.
+func extractNodeAssertBindings(toks []jsToken) (defaultBindings map[string]bool, namedBindings map[string]bool) {
+	defaultBindings = make(map[string]bool)
+	namedBindings = make(map[string]bool)
+	n := len(toks)
+	for i := 0; i < n; i++ {
+		if toks[i].kind == jsTokIdent && toks[i].val == "import" {
+			j := i + 1
+			fromIdx := -1
+			for j < n {
+				if toks[j].kind == jsTokPunct && toks[j].val == ";" {
+					break
+				}
+				if toks[j].kind == jsTokIdent && toks[j].val == "from" && j+1 < n && toks[j+1].kind == jsTokString {
+					if isNodeAssertSpecifier(toks[j+1].val) {
+						fromIdx = j
+					}
+					break
+				}
+				j++
+			}
+			if fromIdx < 0 {
+				continue
+			}
+			k := i + 1
+			if k+2 < fromIdx && toks[k].kind == jsTokPunct && toks[k].val == "*" &&
+				toks[k+1].kind == jsTokIdent && toks[k+1].val == "as" && toks[k+2].kind == jsTokIdent {
+				defaultBindings[toks[k+2].val] = true
+				i = fromIdx + 1
+				continue
+			}
+			if k < fromIdx && toks[k].kind == jsTokIdent {
+				defaultBindings[toks[k].val] = true
+				k++
+				if k < fromIdx && toks[k].kind == jsTokPunct && toks[k].val == "," {
+					k++
+				}
+			}
+			if k < fromIdx && toks[k].kind == jsTokPunct && toks[k].val == "{" {
+				k++
+				for k < fromIdx && !(toks[k].kind == jsTokPunct && toks[k].val == "}") {
+					if toks[k].kind == jsTokIdent {
+						exported := toks[k].val
+						local := exported
+						k++
+						if k+1 < fromIdx && toks[k].kind == jsTokIdent && toks[k].val == "as" && toks[k+1].kind == jsTokIdent {
+							local = toks[k+1].val
+							k += 2
+						}
+						if exported == "default" {
+							defaultBindings[local] = true
+						} else {
+							namedBindings[local] = true
+						}
+					} else {
+						k++
+					}
+				}
+			}
+			i = fromIdx + 1
+			continue
+		}
+		if toks[i].kind == jsTokIdent && toks[i].val == "require" && i+3 < n &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" &&
+			toks[i+2].kind == jsTokString && isNodeAssertSpecifier(toks[i+2].val) &&
+			toks[i+3].kind == jsTokPunct && toks[i+3].val == ")" {
+			if i >= 2 && toks[i-1].kind == jsTokPunct && toks[i-1].val == "=" {
+				if toks[i-2].kind == jsTokIdent {
+					defaultBindings[toks[i-2].val] = true
+				} else if toks[i-2].kind == jsTokPunct && toks[i-2].val == "}" {
+					openBrace := i - 3
+					for openBrace >= 0 && !(toks[openBrace].kind == jsTokPunct && toks[openBrace].val == "{") {
+						openBrace--
+					}
+					if openBrace >= 0 {
+						k := openBrace + 1
+						for k < i-2 {
+							if toks[k].kind == jsTokIdent {
+								exported := toks[k].val
+								local := exported
+								k++
+								if k+1 < i-2 && toks[k].kind == jsTokPunct && toks[k].val == ":" && toks[k+1].kind == jsTokIdent {
+									local = toks[k+1].val
+									k += 2
+								}
+								if exported == "default" {
+									defaultBindings[local] = true
+								} else {
+									namedBindings[local] = true
+								}
+							} else {
+								k++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for i := 0; i+2 < n; i++ {
+		if toks[i].kind == jsTokIdent && toks[i].val == "function" && toks[i+1].kind == jsTokIdent && toks[i+2].kind == jsTokPunct && toks[i+2].val == "(" {
+			delete(defaultBindings, toks[i+1].val)
+			delete(namedBindings, toks[i+1].val)
+		}
+	}
+	return defaultBindings, namedBindings
+}
+
+func evalJSConstBoolCond(toks []jsToken, start, end int) (bool, bool) {
+	for start < end && toks[start].kind == jsTokPunct && toks[start].val == "(" &&
+		findMatchingJSParen(toks, start, end) == end-1 {
+		start++
+		end--
+	}
+	if start >= end {
+		return false, false
+	}
+	if start+1 == end {
+		if toks[start].kind == jsTokIdent {
+			if toks[start].val == "true" {
+				return true, true
+			}
+			if toks[start].val == "false" {
+				return false, true
+			}
+		}
+		if toks[start].kind == jsTokOther && toks[start].val == "0" {
+			return false, true
+		}
+		if toks[start].kind == jsTokOther && toks[start].val == "1" {
+			return true, true
+		}
+	}
+	if toks[start].kind == jsTokPunct && toks[start].val == "!" {
+		if v, ok := evalJSConstBoolCond(toks, start+1, end); ok {
+			return !v, true
+		}
+	}
+	return false, false
+}
+
+func skipJSClosureBody(toks []jsToken, i, end int) int {
+	// Skip arrow `([params]) => { ... }` or `ident => { ... }` or `function [name](...) { ... }`
+	if i < end && toks[i].kind == jsTokIdent && toks[i].val == "async" {
+		i++
+	}
+	if i < end && toks[i].kind == jsTokIdent && toks[i].val == "function" {
+		i++
+		if i < end && toks[i].kind == jsTokIdent {
+			i++
+		}
+		if i < end && toks[i].kind == jsTokPunct && toks[i].val == "(" {
+			cp := findMatchingJSParen(toks, i, end)
+			if cp >= 0 && cp+1 < end && toks[cp+1].kind == jsTokPunct && toks[cp+1].val == "{" {
+				cb := findMatchingJSBrace(toks, cp+1, end)
+				if cb >= 0 {
+					return cb + 1
+				}
+			}
+		}
+		return -1
+	}
+	if i < end && toks[i].kind == jsTokPunct && toks[i].val == "(" {
+		cp := findMatchingJSParen(toks, i, end)
+		if cp >= 0 && cp+2 < end && toks[cp+1].kind == jsTokPunct && toks[cp+1].val == "=" &&
+			toks[cp+2].kind == jsTokPunct && toks[cp+2].val == ">" {
+			aa := cp + 3
+			if aa < end && toks[aa].kind == jsTokPunct && toks[aa].val == "{" {
+				cb := findMatchingJSBrace(toks, aa, end)
+				if cb >= 0 {
+					return cb + 1
+				}
+			} else if aa < end {
+				j := aa
+				for j < end && !(toks[j].kind == jsTokPunct && toks[j].val == ";") &&
+					(j == aa || toks[j].line == toks[aa].line) {
+					j++
+				}
+				return j
+			}
+		}
+		return -1
+	}
+	if i < end && toks[i].kind == jsTokIdent && i+2 < end &&
+		toks[i+1].kind == jsTokPunct && toks[i+1].val == "=" &&
+		toks[i+2].kind == jsTokPunct && toks[i+2].val == ">" {
+		aa := i + 3
+		if aa < end && toks[aa].kind == jsTokPunct && toks[aa].val == "{" {
+			cb := findMatchingJSBrace(toks, aa, end)
+			if cb >= 0 {
+				return cb + 1
+			}
+		} else if aa < end {
+			j := aa
+			for j < end && !(toks[j].kind == jsTokPunct && toks[j].val == ";") &&
+				(j == aa || toks[j].line == toks[aa].line) {
+				j++
+			}
+			return j
+		}
+	}
+	return -1
+}
+
+func jsIdentCalledInSlice(toks []jsToken, start, end int, name string) bool {
+	for i := start; i+1 < end; i++ {
+		if toks[i].kind == jsTokIdent && toks[i].val == name &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+			if i > start && toks[i-1].kind == jsTokPunct && toks[i-1].val == "." {
+				continue
+			}
+			if i > start && toks[i-1].kind == jsTokIdent && toks[i-1].val == "function" {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func jsTokenSliceHasAssertion(toks []jsToken, start, end int, ctxParam string, defaultAssert, namedAssert, helperFuncs map[string]bool) bool {
+	for i := start; i < end; i++ {
+		// Skip dead `if (false) { ... }` / `if (!true) { ... }` blocks (L2 P1-2).
+		if toks[i].kind == jsTokIdent && toks[i].val == "if" && i+1 < end &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+			cp := findMatchingJSParen(toks, i+1, end)
+			if cp > i+1 {
+				if val, isConst := evalJSConstBoolCond(toks, i+2, cp); isConst && !val {
+					after := cp + 1
+					if after < end && toks[after].kind == jsTokPunct && toks[after].val == "{" {
+						if cb := findMatchingJSBrace(toks, after, end); cb > after {
+							i = cb
+							continue
+						}
+					} else if after < end {
+						j := after
+						for j < end && !(toks[j].kind == jsTokPunct && toks[j].val == ";") &&
+							(j == after || toks[j].line == toks[after].line) {
+							j++
+						}
+						i = j - 1
+						continue
+					}
+				}
+			}
+		}
+		// Skip uncalled local function/arrow declarations (`const f = () => { assert.ok(true); }` where `f(` is never invoked, L2 P1-2).
+		if toks[i].kind == jsTokIdent && (toks[i].val == "const" || toks[i].val == "let" || toks[i].val == "var") &&
+			i+3 < end && toks[i+1].kind == jsTokIdent && toks[i+2].kind == jsTokPunct && toks[i+2].val == "=" {
+			varName := toks[i+1].val
+			if nextIdx := skipJSClosureBody(toks, i+3, end); nextIdx > i+3 {
+				if !jsIdentCalledInSlice(toks, nextIdx, end, varName) {
+					i = nextIdx - 1
+					continue
+				}
+			}
+		}
+		if toks[i].kind == jsTokIdent && toks[i].val == "function" && i+2 < end && toks[i+1].kind == jsTokIdent &&
+			toks[i+2].kind == jsTokPunct && toks[i+2].val == "(" {
+			fnName := toks[i+1].val
+			if nextIdx := skipJSClosureBody(toks, i, end); nextIdx > i {
+				if !jsIdentCalledInSlice(toks, start, i, fnName) && !jsIdentCalledInSlice(toks, nextIdx, end, fnName) {
+					i = nextIdx - 1
+					continue
+				}
+			}
+		}
+		if toks[i].kind != jsTokIdent {
+			continue
+		}
+		if toks[i].val == "throw" {
+			return true
+		}
+		// Skip property names after `.`
+		if i > start && toks[i-1].kind == jsTokPunct && toks[i-1].val == "." {
+			continue
+		}
+		if defaultAssert[toks[i].val] {
+			if i+1 < end && toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+				return true
+			}
+			if i+3 < end && toks[i+1].kind == jsTokPunct && toks[i+1].val == "." &&
+				toks[i+2].kind == jsTokIdent && toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
+				return true
+			}
+		}
+		if namedAssert[toks[i].val] && i+1 < end && toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+			return true
+		}
+		if ctxParam != "" && toks[i].val == ctxParam && i+3 < end &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "." &&
+			toks[i+2].kind == jsTokIdent && toks[i+2].val == "assert" {
+			// Require an actual invocation `t.assert(...)` or `t.assert.<method>(...)`, never bare property access (Codex P2).
+			if toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
+				return true
+			}
+			if i+5 < end && toks[i+3].kind == jsTokPunct && toks[i+3].val == "." &&
+				toks[i+4].kind == jsTokIdent && toks[i+5].kind == jsTokPunct && toks[i+5].val == "(" {
+				return true
+			}
+		}
+		if helperFuncs[toks[i].val] && i+1 < end && toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+			return true
+		}
+	}
+	return false
+}
+
+func findMatchingJSBrace(toks []jsToken, openIdx, limit int) int {
+	if openIdx >= limit || toks[openIdx].kind != jsTokPunct || toks[openIdx].val != "{" {
+		return -1
+	}
+	depth := 0
+	for i := openIdx; i < limit; i++ {
+		if toks[i].kind == jsTokPunct {
+			if toks[i].val == "{" {
+				depth++
+			} else if toks[i].val == "}" {
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func findMatchingJSParen(toks []jsToken, openIdx, limit int) int {
+	if openIdx >= limit || toks[openIdx].kind != jsTokPunct || toks[openIdx].val != "(" {
+		return -1
+	}
+	depth := 0
+	for i := openIdx; i < limit; i++ {
+		if toks[i].kind == jsTokPunct {
+			if toks[i].val == "(" {
+				depth++
+			} else if toks[i].val == ")" {
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func extractNodeAssertHelperFuncs(toks []jsToken, defaultAssert, namedAssert map[string]bool) map[string]bool {
+	type jsFuncBody struct {
+		name  string
+		start int
+		end   int
+	}
+	var funcs []jsFuncBody
+	n := len(toks)
+	for i := 0; i+3 < n; i++ {
+		if toks[i].kind == jsTokIdent && toks[i].val == "function" && toks[i+1].kind == jsTokIdent &&
+			toks[i+2].kind == jsTokPunct && toks[i+2].val == "(" {
+			closeP := findMatchingJSParen(toks, i+2, n)
+			if closeP < 0 || closeP+1 >= n || toks[closeP+1].kind != jsTokPunct || toks[closeP+1].val != "{" {
+				continue
+			}
+			closeB := findMatchingJSBrace(toks, closeP+1, n)
+			if closeB > closeP+1 {
+				funcs = append(funcs, jsFuncBody{name: toks[i+1].val, start: closeP + 2, end: closeB})
+			}
+		}
+	}
+	helpers := make(map[string]bool)
+	for pass := 0; pass < 6; pass++ {
+		changed := false
+		for _, f := range funcs {
+			if helpers[f.name] {
+				continue
+			}
+			if jsTokenSliceHasAssertion(toks, f.start, f.end, "", defaultAssert, namedAssert, helpers) {
+				helpers[f.name] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return helpers
+}
+
+func jsBlockHasUnconditionalSkip(toks []jsToken, bodyStart, bodyEnd int, ctxParam string, isBlock bool) bool {
+	if ctxParam == "" || bodyStart >= bodyEnd {
+		return false
+	}
+	// Expression-body arrow `(t) => t.skip()` / `t => t.todo()` (L2 P1-1).
+	if !isBlock {
+		i := bodyStart
+		if toks[i].kind == jsTokIdent && toks[i].val == "await" {
+			i++
+		}
+		if i+3 < bodyEnd && toks[i].kind == jsTokIdent && toks[i].val == ctxParam &&
+			toks[i+1].kind == jsTokPunct && toks[i+1].val == "." &&
+			toks[i+2].kind == jsTokIdent && (toks[i+2].val == "skip" || toks[i+2].val == "todo") &&
+			toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
+			return true
+		}
+	}
+	// Walk statements inside callback block; detect top-level t.skip()/t.todo(), `if (true) { t.skip(); }`,
+	// ASI newline-terminated single-statement `if (c) f()\n t.skip()`, and nested `t.test(..., { skip/todo })` / nested subtest skips!
+	braceDepth := 0
+	parenDepth := 0
+	inCondStmt := false
+	condLine := -1
+	for i := bodyStart; i < bodyEnd; i++ {
+		tk := toks[i]
+		if braceDepth == 0 && parenDepth == 0 && inCondStmt && condLine > 0 && tk.line > condLine {
+			// Single-statement `if (c) stmt` without `{` ended on previous line (ASI).
+			inCondStmt = false
+			condLine = -1
+		}
+		if tk.kind == jsTokPunct {
+			switch tk.val {
+			case "{":
+				braceDepth++
+				continue
+			case "}":
+				if braceDepth > 0 {
+					braceDepth--
+				}
+				if braceDepth == 0 {
+					inCondStmt = false
+					condLine = -1
+				}
+				continue
+			case "(":
+				parenDepth++
+				continue
+			case ")":
+				if parenDepth > 0 {
+					parenDepth--
+				}
+				continue
+			case ";":
+				if braceDepth == 0 && parenDepth == 0 {
+					inCondStmt = false
+					condLine = -1
+				}
+				continue
+			}
+		}
+		if braceDepth == 0 && parenDepth == 0 && tk.kind == jsTokIdent {
+			if tk.val == "if" && i+1 < bodyEnd && toks[i+1].kind == jsTokPunct && toks[i+1].val == "(" {
+				cp := findMatchingJSParen(toks, i+1, bodyEnd)
+				if cp > i+1 {
+					if val, isConst := evalJSConstBoolCond(toks, i+2, cp); isConst && val {
+						after := cp + 1
+						if after < bodyEnd && toks[after].kind == jsTokPunct && toks[after].val == "{" {
+							if cb := findMatchingJSBrace(toks, after, bodyEnd); cb > after {
+								if jsBlockHasUnconditionalSkip(toks, after+1, cb, ctxParam, true) {
+									return true
+								}
+								i = cb
+								continue
+							}
+						} else if after < bodyEnd {
+							// `if (true) t.skip()` — evaluate single statement directly without setting inCondStmt!
+							i = cp
+							continue
+						}
+					}
+					inCondStmt = true
+					condLine = toks[cp].line
+					if cp+1 < bodyEnd && toks[cp+1].kind == jsTokPunct && toks[cp+1].val == "{" {
+						condLine = -1 // block-scoped `if (...) { ... }`: cleared on matching `}`
+					}
+					i = cp
+					continue
+				}
+			}
+			switch tk.val {
+			case "for", "while", "switch", "catch":
+				inCondStmt = true
+				condLine = -1
+				continue
+			}
+			if !inCondStmt && tk.val == ctxParam && i+3 < bodyEnd &&
+				toks[i+1].kind == jsTokPunct && toks[i+1].val == "." &&
+				toks[i+2].kind == jsTokIdent && toks[i+3].kind == jsTokPunct && toks[i+3].val == "(" {
+				if toks[i+2].val == "skip" || toks[i+2].val == "todo" {
+					return true
+				}
+				// Nested subtest `t.test("child", { skip: true }, ...)` or `t.test("child", (st) => st.skip())` (L2 P1-1)!
+				if toks[i+2].val == "test" {
+					if args, okArgs := splitJSCallArgs(toks, i+3); okArgs {
+						if len(args) == 3 {
+							_, hasSkip, optOK := jsOptionsObjHasSkipOrTodo(toks, args[1][0])
+							if !optOK || hasSkip {
+								return true
+							}
+							subQ := inspectJSTestCallback(toks, args[2][0], args[2][1], nil, nil, nil)
+							if subQ.unconditionalSkip {
+								return true
+							}
+						} else if len(args) == 2 {
+							subQ := inspectJSTestCallback(toks, args[1][0], args[1][1], nil, nil, nil)
+							if subQ.unconditionalSkip {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func inspectJSTestCallback(toks []jsToken, cbStart, cbEnd int, defaultAssert, namedAssert, helperFuncs map[string]bool) testBlockQuality {
+	if cbEnd <= cbStart {
+		return testBlockQuality{}
+	}
+	i := cbStart
+	if toks[i].kind == jsTokIdent && toks[i].val == "async" {
+		i++
+	}
+	if i >= cbEnd {
+		return testBlockQuality{}
+	}
+	ctxParam := ""
+	bodyStart := -1
+	bodyEnd := -1
+	isBlock := false
+
+	// Function expression: [async] function [name](params) { ... }
+	if toks[i].kind == jsTokIdent && toks[i].val == "function" {
+		i++
+		if i < cbEnd && toks[i].kind == jsTokIdent {
+			i++
+		}
+		if i < cbEnd && toks[i].kind == jsTokPunct && toks[i].val == "(" {
+			closeP := findMatchingJSParen(toks, i, cbEnd)
+			if closeP < 0 {
+				return testBlockQuality{}
+			}
+			if i+1 < closeP && toks[i+1].kind == jsTokIdent {
+				ctxParam = toks[i+1].val
+			}
+			if closeP+1 < cbEnd && toks[closeP+1].kind == jsTokPunct && toks[closeP+1].val == "{" {
+				closeB := findMatchingJSBrace(toks, closeP+1, cbEnd)
+				if closeB < 0 {
+					return testBlockQuality{}
+				}
+				bodyStart = closeP + 2
+				bodyEnd = closeB
+				isBlock = true
+			}
+		}
+	} else if toks[i].kind == jsTokPunct && toks[i].val == "(" {
+		// Arrow function: [async] (params) => ...
+		closeP := findMatchingJSParen(toks, i, cbEnd)
+		if closeP >= 0 && closeP+2 < cbEnd &&
+			toks[closeP+1].kind == jsTokPunct && toks[closeP+1].val == "=" &&
+			toks[closeP+2].kind == jsTokPunct && toks[closeP+2].val == ">" {
+			if i+1 < closeP && toks[i+1].kind == jsTokIdent {
+				ctxParam = toks[i+1].val
+			}
+			afterArrow := closeP + 3
+			if afterArrow < cbEnd && toks[afterArrow].kind == jsTokPunct && toks[afterArrow].val == "{" {
+				closeB := findMatchingJSBrace(toks, afterArrow, cbEnd)
+				if closeB < 0 {
+					return testBlockQuality{}
+				}
+				bodyStart = afterArrow + 1
+				bodyEnd = closeB
+				isBlock = true
+			} else if afterArrow < cbEnd {
+				bodyStart = afterArrow
+				bodyEnd = cbEnd
+			}
+		}
+	} else if toks[i].kind == jsTokIdent && i+2 < cbEnd &&
+		toks[i+1].kind == jsTokPunct && toks[i+1].val == "=" &&
+		toks[i+2].kind == jsTokPunct && toks[i+2].val == ">" {
+		// Single-ident arrow: [async] t => ...
+		ctxParam = toks[i].val
+		afterArrow := i + 3
+		if afterArrow < cbEnd && toks[afterArrow].kind == jsTokPunct && toks[afterArrow].val == "{" {
+			closeB := findMatchingJSBrace(toks, afterArrow, cbEnd)
+			if closeB < 0 {
+				return testBlockQuality{}
+			}
+			bodyStart = afterArrow + 1
+			bodyEnd = closeB
+			isBlock = true
+		} else if afterArrow < cbEnd {
+			bodyStart = afterArrow
+			bodyEnd = cbEnd
+		}
+	} else if toks[i].kind == jsTokIdent && i+1 == cbEnd {
+		// Named function reference: test("name", helperFn)
+		return testBlockQuality{nonEmpty: true, hasAssertion: helperFuncs[toks[i].val]}
+	}
+
+	if bodyStart < 0 || bodyEnd < bodyStart {
+		return testBlockQuality{}
+	}
+	if bodyEnd == bodyStart {
+		return testBlockQuality{nonEmpty: false}
+	}
+	q := testBlockQuality{nonEmpty: true}
+	q.unconditionalSkip = jsBlockHasUnconditionalSkip(toks, bodyStart, bodyEnd, ctxParam, isBlock)
+	q.hasAssertion = jsTokenSliceHasAssertion(toks, bodyStart, bodyEnd, ctxParam, defaultAssert, namedAssert, helperFuncs)
+	return q
+}
+
 // parseNodeTestSymbols extracts active (non-skipped, non-todo) node:test calls bound strictly
-// to identifiers imported from "node:test", rejecting unresolved non-literal options variables.
-func parseNodeTestSymbols(src []byte) map[string]bool {
+// to identifiers imported from "node:test", inspecting callback bodies for non-empty assertions
+// and absence of unconditional skips (F09).
+func parseNodeTestSymbols(src []byte) map[string]testBlockQuality {
 	toks := tokenizeJS(string(src))
-	out := make(map[string]bool)
+	out := make(map[string]testBlockQuality)
 	bindings := extractNodeTestBindings(toks)
 	if len(bindings) == 0 {
 		return out
 	}
+	defaultAssert, namedAssert := extractNodeAssertBindings(toks)
+	helperFuncs := extractNodeAssertHelperFuncs(toks, defaultAssert, namedAssert)
 	for i := 0; i < len(toks); i++ {
 		if toks[i].kind != jsTokIdent || !bindings[toks[i].val] {
 			continue
@@ -1022,7 +2270,7 @@ func parseNodeTestSymbols(src []byte) map[string]bool {
 			if toks[args[1][0]].kind == jsTokPunct && toks[args[1][0]].val == "{" {
 				continue
 			}
-			out[name] = true
+			out[name] = inspectJSTestCallback(toks, args[1][0], args[1][1], defaultAssert, namedAssert, helperFuncs)
 			continue
 		}
 		// 3-arg form: test("name", { ... }, callback) — 2nd arg MUST be an exact inline object literal
@@ -1038,25 +2286,29 @@ func parseNodeTestSymbols(src []byte) map[string]bool {
 		if args[2][1] <= args[2][0] {
 			continue
 		}
-		out[name] = true
+		out[name] = inspectJSTestCallback(toks, args[2][0], args[2][1], defaultAssert, namedAssert, helperFuncs)
 	}
 	return out
 }
 
 type certificationSymbolIndex struct {
-	root       string
-	goFiles    map[string]*parsedGoTestFile
-	jsFiles    map[string]map[string]bool
-	gitCommits map[string]bool
-	headCommit string
+	root         string
+	goFiles      map[string]*parsedGoTestFile
+	goDirHelpers map[string]map[string]bool
+	goDirMethods map[string]map[string]bool
+	jsFiles      map[string]map[string]testBlockQuality
+	gitCommits   map[string]bool
+	headCommit   string
 }
 
 func newCertificationSymbolIndex(root string) *certificationSymbolIndex {
 	return &certificationSymbolIndex{
-		root:       root,
-		goFiles:    make(map[string]*parsedGoTestFile),
-		jsFiles:    make(map[string]map[string]bool),
-		gitCommits: make(map[string]bool),
+		root:         root,
+		goFiles:      make(map[string]*parsedGoTestFile),
+		goDirHelpers: make(map[string]map[string]bool),
+		goDirMethods: make(map[string]map[string]bool),
+		jsFiles:      make(map[string]map[string]testBlockQuality),
+		gitCommits:   make(map[string]bool),
 	}
 }
 
@@ -1069,7 +2321,15 @@ func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error 
 				return fmt.Errorf("read Go test file %q: %w", relFile, err)
 			}
 			absPath := filepath.Join(idx.root, filepath.FromSlash(relFile))
-			parsed, err = parseGoTestSymbols(absPath, src)
+			dirAbs := filepath.Dir(absPath)
+			helpers, loaded := idx.goDirHelpers[dirAbs]
+			methods := idx.goDirMethods[dirAbs]
+			if !loaded {
+				helpers, methods = buildDirGoAssertHelpers(idx.root, dirAbs)
+				idx.goDirHelpers[dirAbs] = helpers
+				idx.goDirMethods[dirAbs] = methods
+			}
+			parsed, err = parseGoTestSymbols(absPath, src, helpers, methods)
 			if err != nil {
 				return err
 			}
@@ -1078,16 +2338,40 @@ func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error 
 		if slash := strings.IndexByte(symbol, '/'); slash >= 0 {
 			parent := symbol[:slash]
 			sub := symbol[slash+1:]
-			if !parsed.funcs[parent] {
+			parentQ, parentOK := parsed.funcs[parent]
+			if !parentOK {
 				return fmt.Errorf("Go test symbol %q not found in %s (missing valid Go test parent %q)", symbol, relFile, parent)
 			}
-			if sub == "" || !parsed.subtests[parent][sub] {
+			if parentQ.unconditionalSkip {
+				return fmt.Errorf("Go test parent %q in %s contains an unconditional skip", parent, relFile)
+			}
+			subQ, subOK := parsed.subtests[parent][sub]
+			if sub == "" || !subOK {
 				return fmt.Errorf("Go subtest %q not found on active testing parameter in %s::%s", sub, relFile, parent)
+			}
+			if !subQ.nonEmpty {
+				return fmt.Errorf("Go subtest %q in %s has an empty body", symbol, relFile)
+			}
+			if subQ.unconditionalSkip {
+				return fmt.Errorf("Go subtest %q in %s contains an unconditional skip", symbol, relFile)
+			}
+			if !subQ.hasAssertion {
+				return fmt.Errorf("Go subtest %q in %s contains no verifiable testing assertion", symbol, relFile)
 			}
 			return nil
 		}
-		if !parsed.funcs[symbol] {
+		q, ok := parsed.funcs[symbol]
+		if !ok {
 			return fmt.Errorf("Go test function %q not found as valid top-level Go testing function in %s", symbol, relFile)
+		}
+		if !q.nonEmpty {
+			return fmt.Errorf("Go test function %q in %s has an empty body", symbol, relFile)
+		}
+		if q.unconditionalSkip {
+			return fmt.Errorf("Go test function %q in %s contains an unconditional skip", symbol, relFile)
+		}
+		if !q.hasAssertion {
+			return fmt.Errorf("Go test function %q in %s contains no verifiable testing assertion", symbol, relFile)
 		}
 		return nil
 	}
@@ -1101,8 +2385,18 @@ func (idx *certificationSymbolIndex) verifySymbol(relFile, symbol string) error 
 			syms = parseNodeTestSymbols(src)
 			idx.jsFiles[relFile] = syms
 		}
-		if !syms[symbol] {
+		q, found := syms[symbol]
+		if !found {
 			return fmt.Errorf("active node:test symbol %q not found in %s", symbol, relFile)
+		}
+		if !q.nonEmpty {
+			return fmt.Errorf("node:test symbol %q in %s has an empty callback body", symbol, relFile)
+		}
+		if q.unconditionalSkip {
+			return fmt.Errorf("node:test symbol %q in %s contains an unconditional skip", symbol, relFile)
+		}
+		if !q.hasAssertion {
+			return fmt.Errorf("node:test symbol %q in %s contains no verifiable assertion", symbol, relFile)
 		}
 		return nil
 	}
@@ -1132,6 +2426,7 @@ type certificationMatrixAuditOptions struct {
 	checkSecurityEvidence bool
 	checkWorkGraph        bool
 	checkTestSymbols      bool
+	checkTestEvidence     bool
 	checkGitCommits       bool
 }
 
@@ -1141,6 +2436,7 @@ func runCertificationMatrixAudit(root string) (CertificationMatrixAuditSummary, 
 		checkSecurityEvidence: true,
 		checkWorkGraph:        true,
 		checkTestSymbols:      true,
+		checkTestEvidence:     true,
 		checkGitCommits:       true,
 	})
 }
@@ -1154,6 +2450,7 @@ func runCertificationMatrixAuditForTraceability(root string) (CertificationMatri
 		checkSecurityEvidence: false,
 		checkWorkGraph:        true,
 		checkTestSymbols:      true,
+		checkTestEvidence:     true,
 		checkGitCommits:       true,
 	})
 }
@@ -1236,8 +2533,25 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		return summary, fmt.Errorf("load certification obligations dataset: %w", err)
 	}
 
-	if doc.SchemaVersion != 2 {
-		return summary, fmt.Errorf("certification obligations dataset schema_version must be 2, got %d", doc.SchemaVersion)
+	if doc.SchemaVersion != 3 {
+		return summary, fmt.Errorf("certification obligations dataset schema_version must be 3, got %d", doc.SchemaVersion)
+	}
+	if doc.NormativeReview == nil {
+		return summary, fmt.Errorf("certification obligations dataset requires normative_review metadata (schema_version=3 / F09)")
+	}
+	nr := doc.NormativeReview
+	if strings.TrimSpace(nr.AuthorID) == "" || strings.TrimSpace(nr.ReviewerID) == "" || strings.TrimSpace(nr.ReviewerRole) == "" {
+		return summary, fmt.Errorf("normative_review requires non-empty author_id, reviewer_id, and reviewer_role")
+	}
+	if strings.EqualFold(strings.TrimSpace(nr.AuthorID), strings.TrimSpace(nr.ReviewerID)) {
+		return summary, fmt.Errorf("normative_review reviewer_id (%q) must be independent from author_id (%q)", nr.ReviewerID, nr.AuthorID)
+	}
+	if nr.ReviewVerdict != "APPROVED" {
+		return summary, fmt.Errorf("normative_review review_verdict must be APPROVED, got %q", nr.ReviewVerdict)
+	}
+	nrCommit, nrErr := validateFullCommitID(nr.ReviewCommit)
+	if nrErr != nil {
+		return summary, fmt.Errorf("normative_review review_commit invalid: %w", nrErr)
 	}
 	if doc.ArtifactKind != "atomic-functional-certification-matrix" {
 		return summary, fmt.Errorf("unexpected certification dataset artifact_kind %q", doc.ArtifactKind)
@@ -1276,8 +2590,14 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	verifiedSpecPaths := make(map[string]bool)
 	verifiedCodeFiles := make(map[string]bool)
 	verifiedTestFiles := make(map[string]bool)
+	allCitedSymbols := make(map[string]bool)
 	verifiedSymbolsTotal := 0
 	symIdx := newCertificationSymbolIndex(root)
+	if opts.checkGitCommits {
+		if err := symIdx.verifyGitCommit(nrCommit); err != nil {
+			return summary, fmt.Errorf("normative_review review_commit %s not an ancestor of HEAD: %w", nrCommit, err)
+		}
+	}
 
 	validateObligationRow := func(row CertificationObligationRow, group string) error {
 		if strings.TrimSpace(row.ID) == "" || row.ID != strings.TrimSpace(row.ID) {
@@ -1437,6 +2757,7 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 						return fmt.Errorf("complete obligation %s symbol verification failed: %w", row.ID, err)
 					}
 				}
+				allCitedSymbols[rawSym] = true
 				verifiedSymbolsTotal++
 			}
 		} else if row.Status == "ABSENT" || row.Status == "UNVERIFIED" {
@@ -1874,6 +3195,15 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	if !strings.Contains(mdText, fmt.Sprintf("- **Reconciled Runtime `main` Commit:** `%s`", doc.ReconciledMainCommit)) {
 		return summary, fmt.Errorf("%s reconciled_main_commit header does not match dataset %q", certificationMatrixMarkdownPath, doc.ReconciledMainCommit)
 	}
+	recCommit, recErr := validateFullCommitID(doc.ReconciledMainCommit)
+	if recErr != nil {
+		return summary, fmt.Errorf("reconciled_main_commit invalid: %w", recErr)
+	}
+	if opts.checkGitCommits {
+		if err := symIdx.verifyGitCommit(recCommit); err != nil {
+			return summary, fmt.Errorf("reconciled_main_commit %s not an ancestor of HEAD: %w", recCommit, err)
+		}
+	}
 
 	mdLines := make(map[string]bool)
 	mdOblRowCount := 0
@@ -2013,6 +3343,39 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 		}
 	}
 
+	// F09: Verify independent normative_review counts and exact canonical spec_file_sha256 digests!
+	if nr.ReviewedObligations != engagedTotal.total || nr.ReviewedComplete != engagedTotal.complete {
+		return summary, fmt.Errorf("normative_review reviewed counts (%d/%d) != engaged counts (%d/%d)", nr.ReviewedObligations, nr.ReviewedComplete, engagedTotal.total, engagedTotal.complete)
+	}
+	if len(nr.SpecFileSHA256) != len(verifiedSpecPaths) {
+		return summary, fmt.Errorf("normative_review spec_file_sha256 count (%d) != cited spec_path count (%d)", len(nr.SpecFileSHA256), len(verifiedSpecPaths))
+	}
+	for sp := range verifiedSpecPaths {
+		recorded, ok := nr.SpecFileSHA256[sp]
+		if !ok {
+			return summary, fmt.Errorf("normative_review missing spec_file_sha256 for cited canonical spec %q", sp)
+		}
+		if !sha256DigestPattern.MatchString(recorded) {
+			return summary, fmt.Errorf("normative_review spec_file_sha256[%q] must match sha256:<64-hex>", sp)
+		}
+		live, dErr := sha256RepoFile(root, sp)
+		if dErr != nil {
+			return summary, fmt.Errorf("normative_review hash live spec %q: %w", sp, dErr)
+		}
+		if live != recorded {
+			return summary, fmt.Errorf("normative_review spec_file_sha256 mismatch for %q: recorded %s != live %s", sp, recorded, live)
+		}
+	}
+
+	// F09: Verify real execution-backed certification-test-evidence.json bound to exact SHA-256 of cited code & test files!
+	if opts.checkTestEvidence {
+		treeDigest, evErr := validateCertificationTestEvidence(root, symIdx, opts, verifiedCodeFiles, verifiedTestFiles, allCitedSymbols)
+		if evErr != nil {
+			return summary, evErr
+		}
+		summary.CodeTestTreeDigest = treeDigest
+	}
+
 	summary.EngagedCapabilities = es.Capabilities
 	summary.EngagedObligations = es.TotalObligations
 	summary.EngagedComplete = es.Complete
@@ -2029,6 +3392,7 @@ func runCertificationMatrixAuditWithOptions(root string, opts certificationMatri
 	summary.VerifiedCodeFiles = len(verifiedCodeFiles)
 	summary.VerifiedTestFiles = len(verifiedTestFiles)
 	summary.VerifiedTestSymbols = verifiedSymbolsTotal
+	summary.NormativeReviewVerified = true
 	summary.Status = "PASS"
 	return summary, nil
 }

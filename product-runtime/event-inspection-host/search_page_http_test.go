@@ -981,4 +981,53 @@ func TestSearchPageHTTP_FormSubmitExecutesSearchAndSecurity(t *testing.T) {
 	if got := expiredPageH.(*searchPageHandler).authorizeReturnPath(ctx, aliceSess, jobRet); got != "" {
 		t.Fatalf("L2 P1-3: expired job return must be denied, got %q", got)
 	}
+
+	// F04 P2-1: HTML form submit (Accept: text/html) MUST return Content-Type: text/html with data-ui-state="error"
+	// (NEVER raw JSON) across ALL validation, CSRF/origin, form-parse, and Execute error paths, while Accept: application/json stays JSON!
+	assertHTMLError := func(label string, rec *httptest.ResponseRecorder, wantStatus int) {
+		t.Helper()
+		if rec.Code != wantStatus {
+			t.Fatalf("F04 %s: expected status %d, got %d body=%s", label, wantStatus, rec.Code, rec.Body.String())
+		}
+		ct := rec.Header().Get("Content-Type")
+		if !strings.HasPrefix(ct, "text/html") || !strings.Contains(rec.Body.String(), `data-ui-state="error"`) {
+			t.Fatalf("F04 %s: expected HTML error page, got ct=%q body=%s", label, ct, rec.Body.String())
+		}
+	}
+	// Partial from/to, inverted from/to, invalid RFC3339, invalid source syntax, bad query_version & correlation_id!
+	assertHTMLError("partial-from", postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "from": {now.Format(time.RFC3339)},
+	}), http.StatusBadRequest)
+	assertHTMLError("inverted-range", postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "from": {now.Format(time.RFC3339)}, "to": {now.Add(-time.Hour).Format(time.RFC3339)},
+	}), http.StatusBadRequest)
+	assertHTMLError("invalid-source-syntax", postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "source": {"bad*src"},
+	}), http.StatusBadRequest)
+	assertHTMLError("invalid-query-version", postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "query_version": {"bad*ver"},
+	}), http.StatusBadRequest)
+	assertHTMLError("invalid-correlation-id", postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "correlation_id": {"bad*corr"},
+	}), http.StatusBadRequest)
+	// Pre-CSRF HTML error paths: cross-origin 403, missing CSRF 403, unknown param 400, unauth 401!
+	assertHTMLError("cross-origin", postForm("tok-alice-sub", "text/html", "https://evil.example", "cross-site", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`},
+	}), http.StatusForbidden)
+	assertHTMLError("missing-csrf", postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"q": {`host = "srv-submit"`},
+	}), http.StatusForbidden)
+	assertHTMLError("unknown-param", postForm("tok-alice-sub", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`}, "tenant": {"tenant-b"},
+	}), http.StatusBadRequest)
+	assertHTMLError("unauth", postForm("", "text/html", "https://cmdr.local", "same-origin", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`},
+	}), http.StatusUnauthorized)
+	// Verify JSON Accept on pre-CSRF & validation errors STILL returns application/json!
+	rJSONBad := postForm("tok-alice-sub", "application/json", "https://evil.example", "cross-site", url.Values{
+		"_csrf": {aliceCSRF}, "q": {`host = "srv-submit"`},
+	})
+	if rJSONBad.Code != http.StatusForbidden || !strings.HasPrefix(rJSONBad.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("F04 JSON Accept expected 403 application/json, got %d ct=%q", rJSONBad.Code, rJSONBad.Header().Get("Content-Type"))
+	}
 }

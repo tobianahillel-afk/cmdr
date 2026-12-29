@@ -763,43 +763,50 @@ func renderEventSearchPageHTML(
 	return sb.String()
 }
 
+func renderSearchSubmitErrorHTML(status int) string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>CMDR Investigate — Event Search Error</title></head><body>` +
+		`<main><h1>Event Search</h1><section data-ui-state="error" role="alert">Search request rejected (` + fmt.Sprintf("%d", status) + `).</section></main></body></html>`
+}
+
 func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http.Request) {
+	wantsJSON := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
+		!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+	writePreCSRFErr := func(status int) {
+		if wantsJSON {
+			setStrictJSONHeaders(w)
+			unavailable(w, status)
+			return
+		}
+		writeSearchHTML(w, status, renderSearchSubmitErrorHTML(status))
+	}
+
 	if r.Method != http.MethodPost {
-		setStrictJSONHeaders(w)
 		w.Header().Set("Allow", http.MethodPost)
-		unavailable(w, http.StatusMethodNotAllowed)
+		writePreCSRFErr(http.StatusMethodNotAllowed)
 		return
 	}
 	if r.URL.RawQuery != "" || r.Body == nil {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusBadRequest)
+		writePreCSRFErr(http.StatusBadRequest)
 		return
 	}
 	if !checkInspectionSameOrigin(r) {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusForbidden)
+		writePreCSRFErr(http.StatusForbidden)
 		return
 	}
 	ctx, session, sErr := h.cfg.Sessions.ResolveInspectionSession(r)
 	if sErr != nil || ctx == nil || ctx.Err() != nil || !validStrictSessionIdent(session.Principal) ||
 		!validStrictSessionIdent(session.Tenant) || !validStrictSessionIdent(session.Environment) {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusUnauthorized)
+		writePreCSRFErr(http.StatusUnauthorized)
 		return
 	}
 	if _, envOK := resolvedAuthorizedEnvironments(session); !envOK {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusUnauthorized)
+		writePreCSRFErr(http.StatusUnauthorized)
 		return
 	}
 
-	wantsJSON := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
-		!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
-
 	media, _, mErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if mErr != nil || (media != "application/x-www-form-urlencoded" && media != "application/json") {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusUnsupportedMediaType)
+		writePreCSRFErr(http.StatusUnsupportedMediaType)
 		return
 	}
 
@@ -817,40 +824,34 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 	if media == "application/x-www-form-urlencoded" {
 		rawBody, rErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 		if rErr != nil {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusBadRequest)
+			writePreCSRFErr(http.StatusBadRequest)
 			return
 		}
 		vals, pErr := url.ParseQuery(string(rawBody))
 		if pErr != nil {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusBadRequest)
+			writePreCSRFErr(http.StatusBadRequest)
 			return
 		}
 		for k, vs := range vals {
 			switch k {
 			case "_csrf", "q", "from", "to", "return", "correlation_id", "query_version", "rationale":
 				if len(vs) != 1 || len(vs[0]) > 1024 || strings.ContainsAny(vs[0], "\x00\r\n") {
-					setStrictJSONHeaders(w)
-					unavailable(w, http.StatusBadRequest)
+					writePreCSRFErr(http.StatusBadRequest)
 					return
 				}
 			case "source":
 				if len(vs) > 16 {
-					setStrictJSONHeaders(w)
-					unavailable(w, http.StatusBadRequest)
+					writePreCSRFErr(http.StatusBadRequest)
 					return
 				}
 				for _, sv := range vs {
 					if len(sv) > 256 || strings.ContainsAny(sv, "\x00\r\n") {
-						setStrictJSONHeaders(w)
-						unavailable(w, http.StatusBadRequest)
+						writePreCSRFErr(http.StatusBadRequest)
 						return
 					}
 				}
 			default:
-				setStrictJSONHeaders(w)
-				unavailable(w, http.StatusBadRequest)
+				writePreCSRFErr(http.StatusBadRequest)
 				return
 			}
 		}
@@ -879,14 +880,12 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&body); err != nil {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusBadRequest)
+			writePreCSRFErr(http.StatusBadRequest)
 			return
 		}
 		var extra any
 		if err := dec.Decode(&extra); err != io.EOF {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusBadRequest)
+			writePreCSRFErr(http.StatusBadRequest)
 			return
 		}
 		csrfField = strings.TrimSpace(body.CSRFToken)
@@ -905,48 +904,56 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 	if csrfCand == "" {
 		csrfCand = csrfHeader
 	} else if csrfHeader != "" && subtle.ConstantTimeCompare([]byte(csrfCand), []byte(csrfHeader)) != 1 {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusForbidden)
+		writePreCSRFErr(http.StatusForbidden)
 		return
 	}
 	if !VerifyInspectionCSRFTokenForRequest(h.csrfSecret, session, r, csrfCand) {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusForbidden)
+		writePreCSRFErr(http.StatusForbidden)
 		return
 	}
+
+	formValues := func(fromVal, toVal string) url.Values {
+		v := url.Values{"q": {queryText}, "from": {fromVal}, "to": {toVal}}
+		if len(rawSources) > 0 {
+			v.Set("source", strings.TrimSpace(rawSources[0]))
+		}
+		return v
+	}
+	writeSubmitErr := func(status int, permDenied bool, fromVal, toVal string) {
+		if wantsJSON {
+			setStrictJSONHeaders(w)
+			unavailable(w, status)
+			return
+		}
+		if permDenied {
+			writeSearchHTML(w, status, renderSearchPermissionDeniedHTML(session))
+			return
+		}
+		writeSearchHTML(w, status, renderEventSearchPageHTML(session, formValues(fromVal, toVal), true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
+	}
+
 	if IsInspectionOffline(ctx) {
 		if wantsJSON {
 			setStrictJSONHeaders(w)
 			unavailable(w, http.StatusConflict)
 			return
 		}
-		writeSearchHTML(w, http.StatusConflict, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {fromRaw}, "to": {toRaw}}, true, nil, nil, "offline", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
+		writeSearchHTML(w, http.StatusConflict, renderEventSearchPageHTML(session, formValues(fromRaw, toRaw), true, nil, nil, "offline", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
 		return
 	}
 
 	if !h.cfg.Policy.HasPermission(session.Principal, session.Tenant, session.Environment, eventsearch.PermissionSearchExecute) {
-		if wantsJSON {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusForbidden)
-			return
-		}
-		writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
+		writeSubmitErr(http.StatusForbidden, true, fromRaw, toRaw)
 		return
 	}
 	if h.cfg.Coordinator == nil {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusServiceUnavailable)
+		writeSubmitErr(http.StatusServiceUnavailable, false, fromRaw, toRaw)
 		return
 	}
 
 	now := h.cfg.Now().UTC()
 	if queryText == "" || len(queryText) > 1024 || strings.ContainsAny(queryText, "\x00\r\n") || !eventsearch.ValidateQueryStructure(queryText) {
-		if wantsJSON {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusBadRequest)
-			return
-		}
-		writeSearchHTML(w, http.StatusBadRequest, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {fromRaw}, "to": {toRaw}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
+		writeSubmitErr(http.StatusBadRequest, false, fromRaw, toRaw)
 		return
 	}
 
@@ -955,15 +962,13 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 		timeEndStr = now.Format(time.RFC3339)
 		timeStartStr = now.Add(-time.Hour).Format(time.RFC3339)
 	} else if fromRaw == "" || toRaw == "" {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusBadRequest)
+		writeSubmitErr(http.StatusBadRequest, false, fromRaw, toRaw)
 		return
 	} else {
 		ft, fErr := time.Parse(time.RFC3339, fromRaw)
 		tt, tErr := time.Parse(time.RFC3339, toRaw)
 		if fErr != nil || tErr != nil || !ft.Before(tt) {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusBadRequest)
+			writeSubmitErr(http.StatusBadRequest, false, fromRaw, toRaw)
 			return
 		}
 		timeStartStr = ft.UTC().Format(time.RFC3339)
@@ -971,8 +976,7 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 	}
 
 	if len(rawSources) > 16 {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusBadRequest)
+		writeSubmitErr(http.StatusBadRequest, false, timeStartStr, timeEndStr)
 		return
 	}
 	policySources := h.cfg.Policy.AuthorizedSources(session.Principal, session.Tenant, session.Environment)
@@ -997,17 +1001,11 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 			continue
 		}
 		if !validRef(trimmed) {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusBadRequest)
+			writeSubmitErr(http.StatusBadRequest, false, timeStartStr, timeEndStr)
 			return
 		}
 		if !authSrcSet[trimmed] {
-			if wantsJSON {
-				setStrictJSONHeaders(w)
-				unavailable(w, http.StatusForbidden)
-				return
-			}
-			writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
+			writeSubmitErr(http.StatusForbidden, true, timeStartStr, timeEndStr)
 			return
 		}
 		reqSources = append(reqSources, trimmed)
@@ -1016,12 +1014,7 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 		reqSources = append([]string(nil), authSources...)
 	}
 	if len(reqSources) == 0 {
-		if wantsJSON {
-			setStrictJSONHeaders(w)
-			unavailable(w, http.StatusForbidden)
-			return
-		}
-		writeSearchHTML(w, http.StatusForbidden, renderSearchPermissionDeniedHTML(session))
+		writeSubmitErr(http.StatusForbidden, true, timeStartStr, timeEndStr)
 		return
 	}
 
@@ -1029,15 +1022,13 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 		queryVersion = "v1"
 	}
 	if !validRef(queryVersion) {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusBadRequest)
+		writeSubmitErr(http.StatusBadRequest, false, timeStartStr, timeEndStr)
 		return
 	}
 	if corrID == "" {
 		corrID = fmt.Sprintf("corr-form-%d", now.UnixNano())
 	} else if !validRef(corrID) {
-		setStrictJSONHeaders(w)
-		unavailable(w, http.StatusBadRequest)
+		writeSubmitErr(http.StatusBadRequest, false, timeStartStr, timeEndStr)
 		return
 	}
 	if rationale == "" {
@@ -1064,22 +1055,13 @@ func (h *searchPageHandler) serveSearchFormSubmit(w http.ResponseWriter, r *http
 	created, err := h.cfg.Coordinator.Create(ctx, in, audit)
 	if err != nil {
 		status := mapSearchErrorStatus(err)
-		if wantsJSON {
-			setStrictJSONHeaders(w)
-			unavailable(w, status)
-			return
-		}
-		if status == http.StatusForbidden {
-			writeSearchHTML(w, status, renderSearchPermissionDeniedHTML(session))
-			return
-		}
-		writeSearchHTML(w, status, renderEventSearchPageHTML(session, url.Values{"q": {queryText}, "from": {timeStartStr}, "to": {timeEndStr}}, true, nil, nil, "error", false, ComputeInspectionCSRFTokenForRequest(h.csrfSecret, session, r), h.authorizeReturnPath(ctx, session, rawReturn)))
+		writeSubmitErr(status, status == http.StatusForbidden, timeStartStr, timeEndStr)
 		return
 	}
 	finalJob, err := h.cfg.Coordinator.Execute(ctx, session.Tenant, created.ID, audit)
 	if err != nil && !isTerminalSearchState(finalJob) {
-		setStrictJSONHeaders(w)
-		unavailable(w, mapSearchErrorStatus(err))
+		status := mapSearchErrorStatus(err)
+		writeSubmitErr(status, status == http.StatusForbidden, timeStartStr, timeEndStr)
 		return
 	}
 

@@ -55,7 +55,10 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 
 	pol := &stubCmdPolicy{}
 	idRes := newDefaultStubCmdIdentityResolver("tenant-a", "prod")
-	owner, err := NewCanonicalCommandOwner(store, auth, nil)
+	casePort := &stubCasePort{cases: map[string]*LinkedCaseSummary{
+		"case-secret-99": {CaseID: "case-secret-99", Status: "investigating", LinkSource: "Shared", StatusSource: "Investigate"},
+	}}
+	owner, err := NewCanonicalCommandOwner(store, auth, casePort)
 	if err != nil {
 		t.Fatalf("NewCanonicalCommandOwner: %v", err)
 	}
@@ -80,7 +83,7 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	slaSvc.now = nowFn
 
 	incSvc, _ := NewIncidentService(store, pol, nil, nil)
-	incSvc.WithAuthorizer(auth).WithOwnerServiceAuthorizer(auth)
+	incSvc.WithAuthorizer(auth).WithOwnerServiceAuthorizer(auth).WithCaseReadPort(casePort)
 	incSvc.now = nowFn
 
 	tskSvc, _ := NewTaskService(store, pol)
@@ -91,7 +94,7 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	bulkSvc.now = nowFn
 
 	escSvc, _ := NewEscalationService(store, pol, nil, nil)
-	escSvc.WithAuthorizer(auth).WithIdentityResolver(idRes)
+	escSvc.WithAuthorizer(auth).WithIdentityResolver(idRes).WithCaseReadPort(casePort)
 	escSvc.now = nowFn
 
 	alice := CommandCallerContext{
@@ -732,10 +735,18 @@ func TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity(t *test
 	if rEscMask.Code != http.StatusOK || strings.Contains(rEscMask.Body.String(), "case-secret-99") || strings.Contains(rEscMask.Body.String(), "gov-secret-99") {
 		t.Fatalf("P1-2: GET /command/escalations leaked LinkedCaseID/GovernActionReqID without permissions: %d %s", rEscMask.Code, rEscMask.Body.String())
 	}
-	// Authorized alice DOES see them!
+	// Authorized alice DOES see them when case-secret-99 is authorized!
 	rEscAlice := getReq("/command/escalations", "tok-alice", "application/json")
 	if rEscAlice.Code != http.StatusOK || !strings.Contains(rEscAlice.Body.String(), "case-secret-99") || !strings.Contains(rEscAlice.Body.String(), "gov-secret-99") {
 		t.Fatalf("P1-2: authorized alice expected LinkedCaseID/GovernActionReqID, got %d %s", rEscAlice.Code, rEscAlice.Body.String())
+	}
+	// F01 P1-1: Revoking case-secret-99 per-Case scrubs LinkedCaseID even while alice retains PermInvestigateCaseRead!
+	casePort.mu.Lock()
+	delete(casePort.cases, "case-secret-99")
+	casePort.mu.Unlock()
+	rEscRevoked := getReq("/command/escalations", "tok-alice", "application/json")
+	if rEscRevoked.Code != http.StatusOK || strings.Contains(rEscRevoked.Body.String(), "case-secret-99") || !strings.Contains(rEscRevoked.Body.String(), "gov-secret-99") {
+		t.Fatalf("F01 P1-1: per-Case revocation must strip LinkedCaseID while preserving authorized GovernActionReqID, got %d %s", rEscRevoked.Code, rEscRevoked.Body.String())
 	}
 
 	// P1-7: Revoking all Incidents for a user must yield ui_state="empty" (NOT "partial" existence oracle)!

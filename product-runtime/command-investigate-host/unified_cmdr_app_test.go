@@ -801,4 +801,75 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 	if strings.Contains(recTLNoInc.Body.String(), `href="/command/incidents"`) {
 		t.Fatalf("L2 P1-3: standalone fallback tlRetAuth must require PermIncidentRead for /command/incidents: %d %s", recTLNoInc.Code, recTLNoInc.Body.String())
 	}
+
+	// F03 P2-2: /case-source-navigation and /investigate/timeline/source-navigation MUST be mounted on UnifiedCMDRHTTPHandler
+	// and /investigate/timeline/source-navigation registered in UnifiedCMDRRouteRegistry!
+	navEntry, _, navOK := reg.Lookup("/investigate/timeline/source-navigation")
+	if !navOK || navEntry.SurfaceKind != contextenvelope.SurfaceMountedHTTP || navEntry.Product != "investigate" {
+		t.Fatalf("F03 P2-2: /investigate/timeline/source-navigation must be registered as mounted HTTP route, got ok=%v entry=%+v", navOK, navEntry)
+	}
+	entries := u.Investigate.TimelineStore.ListCaseEntries("tenant-a", "prod", caseID)
+	if len(entries) == 0 {
+		t.Fatalf("expected timeline entry on case %q for /case-source-navigation test", caseID)
+	}
+	entryID := entries[0].Entry.ID
+	for _, navPath := range []string{"/case-source-navigation", "/investigate/timeline/source-navigation"} {
+		rNavOK := doGET(navPath+"?case_id="+url.QueryEscape(caseID)+"&entry_id="+url.QueryEscape(entryID), tokAlice, "application/json")
+		if rNavOK.Code != http.StatusOK || !strings.Contains(rNavOK.Body.String(), `"status":"ready"`) || !strings.Contains(rNavOK.Body.String(), `"return_case_id":"`+caseID+`"`) || !strings.Contains(rNavOK.Body.String(), `"return_is_authority":false`) {
+			t.Fatalf("F03 P2-2: authorized GET %s expected 200 draft, got %d %s", navPath, rNavOK.Code, rNavOK.Body.String())
+		}
+		if rNavUnauth := doGET(navPath+"?case_id="+url.QueryEscape(caseID)+"&entry_id="+url.QueryEscape(entryID), "", "application/json"); rNavUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("F03 P2-2: unauthenticated %s expected 401, got %d", navPath, rNavUnauth.Code)
+		}
+		if rNavCmdOnly := doGET(navPath+"?case_id="+url.QueryEscape(caseID)+"&entry_id="+url.QueryEscape(entryID), tokCmdReadOnly, "application/json"); rNavCmdOnly.Code != http.StatusNotFound {
+			t.Fatalf("F03 P2-2: command-only caller on %s expected 404 fail-closed, got %d %s", navPath, rNavCmdOnly.Code, rNavCmdOnly.Body.String())
+		}
+		if rNavBadQ := doGET(navPath+"?case_id="+url.QueryEscape(caseID)+"&entry_id="+url.QueryEscape(entryID)+"&ui_state=error", tokAlice, "application/json"); rNavBadQ.Code != http.StatusBadRequest {
+			t.Fatalf("F08: %s?ui_state=error expected 400, got %d", navPath, rNavBadQ.Code)
+		}
+	}
+
+	// F06 P3-1: Standalone CommandInvestigateReturnAuthorizer requires BOTH PermInvestigateCaseRead AND timeline-entry.read for /investigate/timeline!
+	standaloneRetNoTL := NewCommandInvestigateReturnAuthorizer("cmdreadonly", "tenant-a", "prod", u.Command.Auth, u.Command.CommandStore, u.Command.CommandOwner, u.Command.CaseBridge)
+	decNoTL, err := standaloneRetNoTL.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin:   "/investigate/timeline",
+		ProductRoot:    "investigate",
+		Collection:     "timeline",
+		TenantRef:      "tenant-a",
+		EnvironmentRef: "prod",
+	})
+	if err != nil || decNoTL.Allowed || decNoTL.SafeFallbackRoute != "/investigate/cases" {
+		t.Fatalf("F06 P3-1: standalone AuthorizeReturnRoute(/investigate/timeline) without timeline-entry.read must fail closed to /investigate/cases, got %+v err=%v", decNoTL, err)
+	}
+	standaloneRetAlice := NewCommandInvestigateReturnAuthorizer("alice", "tenant-a", "prod", u.Command.Auth, u.Command.CommandStore, u.Command.CommandOwner, u.Command.CaseBridge)
+	u.Command.Auth.Grant("alice", "tenant-a", "prod", queue.PermInvestigateCaseRead, "perm.shared-capabilities.timeline-entry.read")
+	decWithTL, err := standaloneRetAlice.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin:   "/investigate/timeline",
+		ProductRoot:    "investigate",
+		Collection:     "timeline",
+		TenantRef:      "tenant-a",
+		EnvironmentRef: "prod",
+	})
+	if err != nil || !decWithTL.Allowed {
+		t.Fatalf("F06 P3-1: standalone AuthorizeReturnRoute(/investigate/timeline) with both perms expected Allowed, got %+v err=%v", decWithTL, err)
+	}
+	// L2 P2-3: UnifiedCMDRReturnAuthorizer MUST enforce identical timeline-entry.read parity on /investigate/timeline!
+	const tokCaseOnlyUnified = "tok-case-only-no-tl-p23"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokCaseOnlyUnified, PrincipalID: "caseonlyp23", TenantID: "tenant-a", EnvironmentID: "prod",
+		CommandPermissions: []string{queue.PermCommandRead},
+		InvestigatePerms:   []string{queue.PermInvestigateCaseRead}, // NO perm.shared-capabilities.timeline-entry.read!
+	}); err != nil {
+		t.Fatalf("register caseonlyp23: %v", err)
+	}
+	for _, tlRet := range []string{"/investigate/timeline", "/case-timeline"} {
+		rUnifiedNoTL := doGET("/command/tasks?return="+url.QueryEscape(tlRet), tokCaseOnlyUnified, "text/html")
+		if rUnifiedNoTL.Code != http.StatusOK || strings.Contains(rUnifiedNoTL.Body.String(), `href="`+tlRet+`"`) {
+			t.Fatalf("L2 P2-3/P2-1: UnifiedCMDRHTTPHandler must scrub ?return=%s without timeline-entry.read: %d %s", tlRet, rUnifiedNoTL.Code, rUnifiedNoTL.Body.String())
+		}
+		rUnifiedWithTL := doGET("/command/tasks?return="+url.QueryEscape(tlRet), tokAlice, "text/html")
+		if rUnifiedWithTL.Code != http.StatusOK || !strings.Contains(rUnifiedWithTL.Body.String(), `href="`+tlRet+`"`) {
+			t.Fatalf("L2 P2-3/P2-1: UnifiedCMDRHTTPHandler expected ?return=%s with both perms: %d %s", tlRet, rUnifiedWithTL.Code, rUnifiedWithTL.Body.String())
+		}
+	}
 }
