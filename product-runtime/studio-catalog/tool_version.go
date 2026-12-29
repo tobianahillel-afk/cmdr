@@ -938,15 +938,15 @@ func (s *ToolVersionService) computeDeterministicComparison(
 				ImpactNote: fmt.Sprintf("Input parameter %q type changed from %s to %s", name, fp.Type, tp.Type),
 			})
 			checklist = append(checklist, fmt.Sprintf("Update consumer bindings for parameter %q type change %s -> %s", name, fp.Type, tp.Type))
-		} else if !fp.Required && tp.Required && tp.DefaultValue == nil {
+		} else if !fp.Required && tp.Required {
 			inChanged, inBreaking = true, true
 			record(ToolVersionDiffEntry{
 				Category:   "input-contract",
 				Field:      "parameters." + name + ".required",
 				Breaking:   true,
 				OldValue:   "optional",
-				NewValue:   "required (no default)",
-				ImpactNote: fmt.Sprintf("Input parameter %q became required without default", name),
+				NewValue:   "required",
+				ImpactNote: fmt.Sprintf("Input parameter %q became required (explicit binding required regardless of default per CAP-STD-004 §25)", name),
 			})
 			checklist = append(checklist, fmt.Sprintf("Supply explicit binding for newly required parameter %q", name))
 		} else if fp.Required && !tp.Required {
@@ -966,7 +966,7 @@ func (s *ToolVersionService) computeDeterministicComparison(
 			continue
 		}
 		tp := toParams[name]
-		isBreak := tp.Required && tp.DefaultValue == nil
+		isBreak := tp.Required
 		inChanged = true
 		if isBreak {
 			inBreaking = true
@@ -978,7 +978,7 @@ func (s *ToolVersionService) computeDeterministicComparison(
 			Breaking:   isBreak,
 			OldValue:   "(absent)",
 			NewValue:   fmt.Sprintf("%s (required=%t)", tp.Type, tp.Required),
-			ImpactNote: ternaryStr(isBreak, "New required input parameter added without default", "New optional input parameter added"),
+			ImpactNote: ternaryStr(isBreak, "New required input parameter added (explicit binding required regardless of default per CAP-STD-004 §25)", "New optional input parameter added"),
 		})
 	}
 	matrix = append(matrix, ToolVersionMatrixRow{
@@ -1262,6 +1262,7 @@ func (s *ToolVersionService) AssessToolCompatibility(
 	// 1. Evaluate declared ProviderRefs, Dependencies, and bound StudioDependencyBindings via Settings boundary.
 	type depProbe struct {
 		refID              string
+		versionConstraint  string
 		kind               StudioDependencyKind
 		rawKind            string
 		optional           bool
@@ -1271,7 +1272,7 @@ func (s *ToolVersionService) AssessToolCompatibility(
 	var probes []depProbe
 	seenProbe := make(map[string]bool)
 	addProbe := func(p depProbe) {
-		key := string(p.kind) + "|" + p.rawKind + "|" + p.refID + "|" + p.expectedSecretType + "|" + p.requiredScope
+		key := string(p.kind) + "|" + p.rawKind + "|" + p.refID + "|" + p.versionConstraint + "|" + p.expectedSecretType + "|" + p.requiredScope
 		if seenProbe[key] {
 			return
 		}
@@ -1287,10 +1288,11 @@ func (s *ToolVersionService) AssessToolCompatibility(
 	}
 	for _, d := range tool.Dependencies {
 		addProbe(depProbe{
-			refID:    strings.TrimSpace(d.RefID),
-			kind:     mapToolDepKindToStudioKind(d.Kind),
-			rawKind:  strings.TrimSpace(d.Kind),
-			optional: d.IsOptional,
+			refID:             strings.TrimSpace(d.RefID),
+			versionConstraint: strings.TrimSpace(d.VersionConstraint),
+			kind:              mapToolDepKindToStudioKind(d.Kind),
+			rawKind:           strings.TrimSpace(d.Kind),
+			optional:          d.IsOptional,
 		})
 	}
 	if s.boundaries != nil {
@@ -1321,29 +1323,52 @@ func (s *ToolVersionService) AssessToolCompatibility(
 			continue
 		}
 		if pr.kind == "" {
-			// Internal Studio tool reference check
+			// Internal Studio tool reference check — honor declared VersionConstraint without silent upgrade to latest (Codex P2).
 			if strings.EqualFold(pr.rawKind, string(AssetKindTool)) {
-				depTool, dErr := s.store.Get(ctx, tenantID, pr.refID)
+				verConstraint := strings.TrimSpace(pr.versionConstraint)
+				depLabel := pr.refID
+				if verConstraint != "" {
+					depLabel = pr.refID + "@" + verConstraint
+				}
+				var depTool *ToolDefinition
+				var dErr error
+				if verConstraint != "" {
+					if !isPinnedToolVersion(verConstraint) {
+						depResults = append(depResults, DependencyCompatibilityItem{
+							RefID:    depLabel,
+							Kind:     pr.rawKind,
+							Optional: pr.optional,
+							Status:   ToolCompatUnknown,
+							Reason:   fmt.Sprintf("internal tool dependency constraint %q is not an exact pinned version; compatibility remains unknown", verConstraint),
+						})
+						unresolvedDeps = append(unresolvedDeps, "tool:"+depLabel)
+						hasUnknown = true
+						continue
+					}
+					depTool, dErr = s.store.GetByVersion(ctx, tenantID, pr.refID, verConstraint)
+				} else {
+					depTool, dErr = s.store.Get(ctx, tenantID, pr.refID)
+				}
 				if dErr != nil || depTool == nil || !EnvironmentVisibleToCaller(auth, depTool.EnvironmentID) {
 					depResults = append(depResults, DependencyCompatibilityItem{
-						RefID:    pr.refID,
+						RefID:    depLabel,
 						Kind:     pr.rawKind,
 						Optional: pr.optional,
 						Status:   ToolCompatUnknown,
-						Reason:   "referenced internal tool is missing or invisible in scope",
+						Reason:   "referenced internal tool or declared pinned version is missing or invisible in scope",
 					})
-					unresolvedDeps = append(unresolvedDeps, "tool:"+pr.refID)
+					unresolvedDeps = append(unresolvedDeps, "tool:"+depLabel)
 					hasUnknown = true
 					continue
 				}
 				if depTool.FunctionalState == ToolStateDisabled || depTool.FunctionalState == ToolStateRetiredReference {
 					depResults = append(depResults, DependencyCompatibilityItem{
-						RefID:       pr.refID,
+						RefID:       depLabel,
 						Kind:        pr.rawKind,
 						Optional:    pr.optional,
 						Status:      ToolCompatIncompatible,
 						HealthState: string(depTool.FunctionalState),
-						Reason:      fmt.Sprintf("referenced tool %q is %s", pr.refID, depTool.FunctionalState),
+						Reason:      fmt.Sprintf("referenced tool %q is %s", depLabel, depTool.FunctionalState),
 					})
 					if !pr.optional {
 						hasIncompatible = true
@@ -1353,12 +1378,12 @@ func (s *ToolVersionService) AssessToolCompatibility(
 					continue
 				}
 				depResults = append(depResults, DependencyCompatibilityItem{
-					RefID:       pr.refID,
+					RefID:       depLabel,
 					Kind:        pr.rawKind,
 					Optional:    pr.optional,
 					Status:      ToolCompatCompatible,
 					HealthState: string(depTool.FunctionalState),
-					Reason:      "internal studio tool reference resolved",
+					Reason:      "internal studio tool reference resolved at declared version",
 				})
 				continue
 			}
@@ -2548,10 +2573,21 @@ func (s *ToolVersionService) ListVersionAudit(
 					seen[k] = true
 					oldVer := ar.Version
 					newVer := ""
+					compatResult := ""
 					if mappedAction == "create-version" {
 						newVer = ar.Version
 						if strings.HasPrefix(ar.OldMetadata, "version=") {
 							oldVer = strings.TrimPrefix(ar.OldMetadata, "version=")
+						}
+						// Restore persisted compatibility verdict from NewMetadata or VersionProvenance (CAP-STD-006 §20 / Codex P2).
+						for _, tok := range strings.Split(ar.NewMetadata, ",") {
+							if v, okV := strings.CutPrefix(strings.TrimSpace(tok), "verdict="); okV && strings.TrimSpace(v) != "" {
+								compatResult = strings.TrimSpace(v)
+								break
+							}
+						}
+						if compatResult == "" && vt.VersionProvenance != nil {
+							compatResult = strings.TrimSpace(vt.VersionProvenance.CompatibilitySummary)
 						}
 					} else if mappedAction == "supersede-version" {
 						if _, nv, okRef := parseToolVersionRef(ar.SupersessionRef); okRef {
@@ -2559,19 +2595,20 @@ func (s *ToolVersionService) ListVersionAudit(
 						}
 					}
 					out = append(out, ToolVersionAuditRecord{
-						EventID:            fmt.Sprintf("persisted-%s-%s-%d", vt.ID, ar.Version, ar.Timestamp.UTC().UnixNano()),
-						Action:             mappedAction,
-						TenantID:           tenantID,
-						EnvironmentID:      vt.EnvironmentID,
-						ToolID:             vt.ID,
-						OldVersion:         oldVer,
-						NewVersion:         newVer,
-						ActorPrincipalID:   sanitizeAuditActor(ar.Actor),
-						Reason:             ar.Reason,
-						DependencySnapshot: snapshotToolDependencyRefs(vt),
-						SupersessionRef:    ar.SupersessionRef,
-						CorrelationID:      ar.CorrelationID,
-						Timestamp:          ar.Timestamp,
+						EventID:             fmt.Sprintf("persisted-%s-%s-%d", vt.ID, ar.Version, ar.Timestamp.UTC().UnixNano()),
+						Action:              mappedAction,
+						TenantID:            tenantID,
+						EnvironmentID:       vt.EnvironmentID,
+						ToolID:              vt.ID,
+						OldVersion:          oldVer,
+						NewVersion:          newVer,
+						ActorPrincipalID:    sanitizeAuditActor(ar.Actor),
+						Reason:              ar.Reason,
+						CompatibilityResult: compatResult,
+						DependencySnapshot:  snapshotToolDependencyRefs(vt),
+						SupersessionRef:     ar.SupersessionRef,
+						CorrelationID:       ar.CorrelationID,
+						Timestamp:           ar.Timestamp,
 					})
 				}
 			}

@@ -1656,3 +1656,135 @@ func TestCAPSTD006_L2Round1Regressions(t *testing.T) {
 		t.Fatalf("P2-3 failed: expected volatile audit ring capped at %d, got %d", maxInMemoryVersionAudit, audLen)
 	}
 }
+
+// TestCAPSTD006_CodexP2Regressions verifies all 3 PR #282 Codex P2 findings:
+//  1. Optional->required tightening and newly added required inputs are ALWAYS classified breaking regardless of DefaultValue (CAP-STD-004 §25).
+//  2. Internal tool dependencies with VersionConstraint resolve the exact pinned version (disabled 1.0.0 stays incompatible even when 2.0.0 is available) and report unknown on unpinned constraints.
+//  3. Persisted create-version audit records restore CompatibilityResult across cold restarts in ListVersionAudit (CAP-STD-006 §20).
+func TestCAPSTD006_CodexP2Regressions(t *testing.T) {
+	ctx := context.Background()
+	now := std006BaseTime()
+	clock := func() time.Time { return now }
+
+	// 1. Required inputs with DefaultValue MUST still be classified breaking!
+	unified := NewInMemoryUnifiedStudioStore()
+	toolSvc := NewDefaultToolService(unified.ToolStore()).WithClock(clock)
+	verSvc := NewToolVersionService(unified.ToolStore(), toolSvc, nil).WithClock(clock)
+	auth := std006FullAuth("tenant-a", "prod")
+
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-req-def", nil, nil)
+	crDef, crDefErr := verSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-req-def", BaseVersion: "1.0.0", NewVersion: "1.1.0",
+		Parameters: []Parameter{
+			{Name: "domain", Type: "string", Required: true},
+			{Name: "record_type", Type: "string", Required: true, DefaultValue: "A"},       // optional -> required WITH default -> MUST BE BREAKING!
+			{Name: "region", Type: "string", Required: true, DefaultValue: "eu-west-1"},    // new required WITH default -> MUST BE BREAKING!
+			{Name: "optional_hint", Type: "string", Required: false, DefaultValue: "fast"}, // new optional -> non-breaking
+		},
+		Reason: "codex p2 required-with-default breaking check",
+	})
+	if crDefErr != nil {
+		t.Fatalf("CreateToolVersion 1.1.0: %v", crDefErr)
+	}
+	if !crDef.Comparison.HasBreakingChanges || crDef.Comparison.Verdict != ComparisonVerdictBreakingIncompat || crDef.Comparison.SemVerAlignmentWarning == "" {
+		t.Fatalf("Codex P2-1 failed: required params with defaults must be breaking-incompatible with SemVer warning, got %+v", crDef.Comparison)
+	}
+	breakingFields := make(map[string]bool)
+	for _, bc := range crDef.Comparison.BreakingChanges {
+		breakingFields[bc.Field] = true
+	}
+	if !breakingFields["parameters.record_type.required"] || !breakingFields["parameters.region"] {
+		t.Fatalf("Codex P2-1 failed: expected both parameters.record_type.required and parameters.region in breaking changes, got %+v", breakingFields)
+	}
+
+	// 2. Internal tool dependency honors exact VersionConstraint without falling back to latest 2.0.0!
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-dep-ver", nil, nil)
+	if _, err := verSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-dep-ver", BaseVersion: "1.0.0", NewVersion: "2.0.0", Reason: "dep v2 available",
+	}); err != nil {
+		t.Fatalf("create dep 2.0.0: %v", err)
+	}
+	// Disable 1.0.0 while 2.0.0 remains available-reference (latest)!
+	if _, err := verSvc.DisableToolVersion(ctx, auth, ToolVersionLifecycleActionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-dep-ver", ToolVersion: "1.0.0", Reason: "disable pinned 1.0.0",
+	}); err != nil {
+		t.Fatalf("disable dep 1.0.0: %v", err)
+	}
+	// Consumer pinned to disabled tool-dep-ver@1.0.0 MUST evaluate incompatible (NOT compatible via 2.0.0)!
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-cons-pinned-disabled", []Dependency{
+		{RefID: "tool-dep-ver", Kind: "tool", VersionConstraint: "1.0.0"},
+	}, nil)
+	compatPin, cpErr := verSvc.AssessToolCompatibility(ctx, auth, AssessToolCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ToolID: "tool-cons-pinned-disabled", ToolVersion: "1.0.0",
+	})
+	if cpErr != nil || compatPin.OverallCompatibility != ToolCompatIncompatible {
+		t.Fatalf("Codex P2-2 failed: dependency pinned to disabled 1.0.0 must be incompatible even when 2.0.0 is available, got %+v err=%v", compatPin, cpErr)
+	}
+	// Consumer pinned to unpinned range constraint ">=1.0.0" MUST explicitly report unknown compatibility!
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-cons-range", []Dependency{
+		{RefID: "tool-dep-ver", Kind: "tool", VersionConstraint: ">=1.0.0"},
+	}, nil)
+	compatRange, crErr := verSvc.AssessToolCompatibility(ctx, auth, AssessToolCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ToolID: "tool-cons-range", ToolVersion: "1.0.0",
+	})
+	if crErr != nil || compatRange.OverallCompatibility != ToolCompatUnknown || len(compatRange.UnresolvedDependencies) == 0 {
+		t.Fatalf("Codex P2-2 failed: non-pinned VersionConstraint >=1.0.0 must report unknown compatibility, got %+v err=%v", compatRange, crErr)
+	}
+	// Consumer pinned to available tool-dep-ver@2.0.0 resolves compatible for that dependency item!
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-cons-pinned-ok", []Dependency{
+		{RefID: "tool-dep-ver", Kind: "tool", VersionConstraint: "2.0.0"},
+	}, nil)
+	compatOK, coErr := verSvc.AssessToolCompatibility(ctx, auth, AssessToolCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ToolID: "tool-cons-pinned-ok", ToolVersion: "1.0.0",
+	})
+	if coErr != nil {
+		t.Fatalf("AssessToolCompatibility pinned 2.0.0: %v", coErr)
+	}
+	foundPinnedOK := false
+	for _, dr := range compatOK.DependencyResults {
+		if dr.RefID == "tool-dep-ver@2.0.0" && dr.Status == ToolCompatCompatible {
+			foundPinnedOK = true
+		}
+	}
+	if !foundPinnedOK {
+		t.Fatalf("Codex P2-2 failed: expected compatible DependencyResult for tool-dep-ver@2.0.0, got %+v", compatOK.DependencyResults)
+	}
+
+	// 3. Cold reload preserves CompatibilityResult on persisted create-version audit records in ListVersionAudit!
+	dir := t.TempDir()
+	u1, err := NewFileUnifiedStudioStore(filepath.Join(dir, "cat.json"), filepath.Join(dir, "tools.json"))
+	if err != nil {
+		t.Fatalf("NewFileUnifiedStudioStore: %v", err)
+	}
+	ts1 := NewDefaultToolService(u1.ToolStore()).WithClock(clock)
+	vs1 := NewToolVersionService(u1.ToolStore(), ts1, nil).WithClock(clock)
+	_ = std006SeedTool(t, ctx, u1.ToolStore(), ts1, auth, "tool-aud-compat", nil, nil)
+	if _, e := vs1.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-aud-compat", BaseVersion: "1.0.0", NewVersion: "2.0.0",
+		Parameters: []Parameter{{Name: "domain", Type: "integer", Required: true}}, // breaking
+		Reason:     "breaking release for durable audit verdict",
+	}); e != nil {
+		t.Fatalf("CreateToolVersion durable: %v", e)
+	}
+	u2, err := NewFileUnifiedStudioStore(filepath.Join(dir, "cat.json"), filepath.Join(dir, "tools.json"))
+	if err != nil {
+		t.Fatalf("reopen NewFileUnifiedStudioStore: %v", err)
+	}
+	vs2 := NewToolVersionService(u2.ToolStore(), NewDefaultToolService(u2.ToolStore()).WithClock(clock), nil).WithClock(clock)
+	reloadedAud, aErr := vs2.ListVersionAudit(ctx, auth, "tenant-a", "tool-aud-compat")
+	if aErr != nil {
+		t.Fatalf("ListVersionAudit after reload: %v", aErr)
+	}
+	foundCreateVerdict := false
+	for _, rec := range reloadedAud {
+		if rec.Action == "create-version" && rec.NewVersion == "2.0.0" {
+			if rec.CompatibilityResult != string(ComparisonVerdictBreakingIncompat) {
+				t.Fatalf("Codex P2-3 failed: expected persisted CompatibilityResult=%q, got %q", ComparisonVerdictBreakingIncompat, rec.CompatibilityResult)
+			}
+			foundCreateVerdict = true
+		}
+	}
+	if !foundCreateVerdict {
+		t.Fatalf("Codex P2-3 failed: persisted create-version audit record missing after cold reload: %+v", reloadedAud)
+	}
+}
