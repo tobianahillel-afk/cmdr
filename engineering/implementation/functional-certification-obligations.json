@@ -2026,7 +2026,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_Given3_DeterministicVersionComparisonMatrixWithAIOff",
-        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards"
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards",
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "With AI disabled (AIRequired=false, DeterministicEvaluated=true), CompareToolVersions produces a deterministic comparison matrix classifying breaking vs non-breaking changes across all 8 dimensions, emits SemVerAlignmentWarning when breaking changes ship under a minor/patch bump, and provides a manual migration checklist while rejecting floating version references and unauthorized callers (asserted in TestCAPSTD006_Given3_DeterministicVersionComparisonMatrixWithAIOff).",
       "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
@@ -2046,7 +2047,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_Given2_UnknownAndStaleProviderCompatibilityStaysUnknownOrPartial",
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards",
-        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_L2Round1Regressions"
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_L2Round1Regressions",
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "AssessToolCompatibility evaluates Settings provider projections, internal Tool dependencies, self runtime availability proof TTL, optional target-version migration impact, and live Skill/ToolCall/declared consumers with GrantsExecutionAuthorization=false; missing, unwired, degraded, or expired provider/runtime state yields explicit unknown, partial, or stale compatibility while unauthorized callers receive only permission-filtered consumer counts (asserted in TestCAPSTD006_Given2_UnknownAndStaleProviderCompatibilityStaysUnknownOrPartial, TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards).",
       "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
@@ -2064,7 +2066,8 @@
       "integration": "PRODUCT_VERIFIED",
       "blocker": "none",
       "verified_test_symbols": [
-        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_DurableFileAndUnifiedStoreWALPersistence"
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_DurableFileAndUnifiedStoreWALPersistence",
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "FileToolStore and WAL-backed UnifiedStudioStore persist created versions, deprecation/disable/retire notices, and atomic supersession edges across cold reloads while enforcing contract-field immutability on lifecycle updates (asserted in TestCAPSTD006_DurableFileAndUnifiedStoreWALPersistence).",
       "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
@@ -2084,7 +2087,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_SecurityRBACTenantEnvFloatingTagsSecretsAndExecutionBlocked",
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards",
-        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_L2Round1Regressions"
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_L2Round1Regressions",
+        "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "ToolVersionService enforces version read/manage RBAC, isolates versions by tenant and environment with uniform 404 anti-oracle responses, blocks cross-tenant mutations with 403, rejects raw secrets in descriptions/reasons/notices, records scoped §20 audit provenance in ListVersionAudit, and permanently blocks invoke, execute, run, call, and trigger with HTTP 400 execution-blocked (asserted in TestCAPSTD006_SecurityRBACTenantEnvFloatingTagsSecretsAndExecutionBlocked).",
       "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
