@@ -19,7 +19,7 @@
   "execution": {
     "active_work_unit": "E10-STD-011A-COMPOSE",
     "preferred_next_unit": "E10-STD-011A-COMPOSE",
-    "selection_rule": "PR #283 settled CAP-STD-006 & all 7 Studio reverifications to 14/14 settled on main (1def858db499451e86e4e5bf724e36dbf52c7a32, PR CI 5/5 PASS; post-merge main push CI 3/3 PASS: engineering-kernel 52603797946, engineering-kernel-full 52603798163, joint-tree-tests 52603798187). Active net-new capability delivery: E10-STD-011A-COMPOSE (CAP-STD-011 Skill Composition, Dependencies and Preconditions, 0 OPEN-*, PR #284) with 8 in-flight Studio reverifications (E10-STD-001F/002D/003L/004L/005L/006B/010E/015F-REVERIFY) to settle alongside CAP-STD-011 formal ledger onboarding (15/15) in post-merge settlement PR #285. Work graph holds 300 units (282 ACCEPTED). Global runtime coverage: 90.95%."
+    "selection_rule": "PR #283 settled CAP-STD-006 & all 7 Studio reverifications to 14/14 settled on main (1def858db499451e86e4e5bf724e36dbf52c7a32, PR CI 5/5 PASS; post-merge main push CI 3/3 PASS: engineering-kernel 52603797946, engineering-kernel-full 52603798163, joint-tree-tests 52603798187). Active net-new capability delivery: E10-STD-011A-COMPOSE (CAP-STD-011 Skill Composition, Dependencies and Preconditions, 0 OPEN-*, PR #284) with 8 in-flight Studio reverifications (E10-STD-001F/002D/003L/004L/005L/006B/010E/015F-REVERIFY) to settle alongside CAP-STD-011 formal ledger onboarding (15/15) in post-merge settlement PR #285. Work graph holds 300 units (282 ACCEPTED). Global runtime coverage: 90.94%."
   },
   "reconciliation": {
     "required_on_resume": true,

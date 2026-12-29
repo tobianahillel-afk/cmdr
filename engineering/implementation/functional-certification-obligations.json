@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 8,
     "ledgered_percent_of_catalog": 2.81,
-    "global_runtime_coverage_percent": 90.95,
+    "global_runtime_coverage_percent": 90.94,
     "work_graph_total_units": 300,
     "work_graph_accepted_units": 282
   },
