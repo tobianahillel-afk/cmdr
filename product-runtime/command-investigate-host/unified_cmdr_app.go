@@ -207,25 +207,26 @@ type UnifiedCMDRWorkspace struct {
 	SettingsContextSvc     *platformsettings.ContextPreservationService
 
 	// Product 4: CMDR Studio (CAP-STD-001..005, CAP-STD-010, CAP-STD-015 wired live to Platform Settings).
-	StudioStore              *studiocatalog.UnifiedStudioStore
-	StudioToolCallStore      *studiocatalog.FileToolCallStore
-	StudioToolOutputStore    *studiocatalog.FileToolOutputContractStore
-	StudioSkillStore         *studiocatalog.FileSkillStore
-	StudioCatalogSvc         *studiocatalog.DefaultCatalogService
-	StudioLibraryFacade      *studiocatalog.LibraryCatalogFacade
-	StudioDependencySvc      *studiocatalog.DependencyBoundaryService
-	StudioHealthAuthority    *studiocatalog.PlatformSettingsRuntimeHealthAuthority
-	StudioToolSvc            *studiocatalog.DefaultToolService
-	StudioSecretAuthorizer   *studiocatalog.PlatformSettingsSecretAuthorizer
-	StudioToolInputSvc       *studiocatalog.DefaultToolInputService
-	StudioSensitivePolicy    *studiocatalog.DefaultSensitiveInvocationPolicy
-	StudioEligibilitySvc     *studiocatalog.EligibilityService
-	StudioObserverAuth       *studiocatalog.DefaultRuntimeObserverAuthorizer
-	StudioToolCallSvc        *studiocatalog.ToolCallService
-	StudioProvenanceVerifier *studiocatalog.CanonicalToolCallProvenanceVerifier
-	StudioToolOutputSvc      *studiocatalog.DefaultToolOutputService
-	StudioToolVersionSvc     *studiocatalog.ToolVersionService
-	StudioSkillSvc           *studiocatalog.SkillService
+	StudioStore               *studiocatalog.UnifiedStudioStore
+	StudioToolCallStore       *studiocatalog.FileToolCallStore
+	StudioToolOutputStore     *studiocatalog.FileToolOutputContractStore
+	StudioSkillStore          *studiocatalog.FileSkillStore
+	StudioCatalogSvc          *studiocatalog.DefaultCatalogService
+	StudioLibraryFacade       *studiocatalog.LibraryCatalogFacade
+	StudioDependencySvc       *studiocatalog.DependencyBoundaryService
+	StudioHealthAuthority     *studiocatalog.PlatformSettingsRuntimeHealthAuthority
+	StudioToolSvc             *studiocatalog.DefaultToolService
+	StudioSecretAuthorizer    *studiocatalog.PlatformSettingsSecretAuthorizer
+	StudioToolInputSvc        *studiocatalog.DefaultToolInputService
+	StudioSensitivePolicy     *studiocatalog.DefaultSensitiveInvocationPolicy
+	StudioEligibilitySvc      *studiocatalog.EligibilityService
+	StudioObserverAuth        *studiocatalog.DefaultRuntimeObserverAuthorizer
+	StudioToolCallSvc         *studiocatalog.ToolCallService
+	StudioProvenanceVerifier  *studiocatalog.CanonicalToolCallProvenanceVerifier
+	StudioToolOutputSvc       *studiocatalog.DefaultToolOutputService
+	StudioToolVersionSvc      *studiocatalog.ToolVersionService
+	StudioSkillSvc            *studiocatalog.SkillService
+	StudioSkillCompositionSvc *studiocatalog.SkillCompositionService
 }
 
 // NewUnifiedCMDRWorkspace initializes or reloads the unified durable CMDR application
@@ -386,52 +387,56 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		WithOutputContractStore(outStore).
 		WithSkillStore(skillStore).
 		WithClock(nowFn)
+	skillCompSvc := studiocatalog.NewSkillCompositionService(skillStore, stdUnified.ToolStore(), depBoundarySvc).
+		WithToolVersionService(toolVersionSvc).
+		WithClock(nowFn)
 
 	ws := &UnifiedCMDRWorkspace{
-		Dir:                      cleanDir,
-		Now:                      nowFn,
-		Sessions:                 sessions,
-		SettingsSessions:         setSessions,
-		StudioSessions:           stdSessions,
-		Command:                  cmdWS,
-		LiveCaseBridge:           liveCaseBridge,
-		LiveIncidentPort:         incPort,
-		Investigate:              invWS,
-		InvestigateOpAuth:        opAuth,
-		InvestigateSchema:        schemaCat,
-		InvestigateAccess:        invAccess,
-		InvestigateReadPolicy:    invReadPol,
-		InvestigatePerms:         invPerms,
-		invTeams:                 make(map[wsPrincipalScopeKey][]string),
-		invSources:               make(map[wsPrincipalScopeKey][]string),
-		SettingsSecretStore:      secStore,
-		SettingsDepStore:         depStore,
-		SettingsGovGate:          govGate,
-		SettingsConsumerPolicy:   consumerPol,
-		SettingsTechAuth:         techAuth,
-		SettingsHealthAuth:       healthAuth,
-		SettingsSecretsSvc:       secSvc,
-		SettingsDepsSvc:          depSvc,
-		SettingsContextSvc:       ctxSvc,
-		StudioStore:              stdUnified,
-		StudioToolCallStore:      callStore,
-		StudioToolOutputStore:    outStore,
-		StudioSkillStore:         skillStore,
-		StudioCatalogSvc:         catalogSvc,
-		StudioLibraryFacade:      libraryFacade,
-		StudioDependencySvc:      depBoundarySvc,
-		StudioHealthAuthority:    healthAuthority,
-		StudioToolSvc:            toolSvc,
-		StudioSecretAuthorizer:   secAuthorizer,
-		StudioToolInputSvc:       inputSvc,
-		StudioSensitivePolicy:    sensPolicy,
-		StudioEligibilitySvc:     eligSvc,
-		StudioObserverAuth:       obsAuth,
-		StudioToolCallSvc:        callSvc,
-		StudioProvenanceVerifier: provVerifier,
-		StudioToolOutputSvc:      outputSvc,
-		StudioToolVersionSvc:     toolVersionSvc,
-		StudioSkillSvc:           skillSvc,
+		Dir:                       cleanDir,
+		Now:                       nowFn,
+		Sessions:                  sessions,
+		SettingsSessions:          setSessions,
+		StudioSessions:            stdSessions,
+		Command:                   cmdWS,
+		LiveCaseBridge:            liveCaseBridge,
+		LiveIncidentPort:          incPort,
+		Investigate:               invWS,
+		InvestigateOpAuth:         opAuth,
+		InvestigateSchema:         schemaCat,
+		InvestigateAccess:         invAccess,
+		InvestigateReadPolicy:     invReadPol,
+		InvestigatePerms:          invPerms,
+		invTeams:                  make(map[wsPrincipalScopeKey][]string),
+		invSources:                make(map[wsPrincipalScopeKey][]string),
+		SettingsSecretStore:       secStore,
+		SettingsDepStore:          depStore,
+		SettingsGovGate:           govGate,
+		SettingsConsumerPolicy:    consumerPol,
+		SettingsTechAuth:          techAuth,
+		SettingsHealthAuth:        healthAuth,
+		SettingsSecretsSvc:        secSvc,
+		SettingsDepsSvc:           depSvc,
+		SettingsContextSvc:        ctxSvc,
+		StudioStore:               stdUnified,
+		StudioToolCallStore:       callStore,
+		StudioToolOutputStore:     outStore,
+		StudioSkillStore:          skillStore,
+		StudioCatalogSvc:          catalogSvc,
+		StudioLibraryFacade:       libraryFacade,
+		StudioDependencySvc:       depBoundarySvc,
+		StudioHealthAuthority:     healthAuthority,
+		StudioToolSvc:             toolSvc,
+		StudioSecretAuthorizer:    secAuthorizer,
+		StudioToolInputSvc:        inputSvc,
+		StudioSensitivePolicy:     sensPolicy,
+		StudioEligibilitySvc:      eligSvc,
+		StudioObserverAuth:        obsAuth,
+		StudioToolCallSvc:         callSvc,
+		StudioProvenanceVerifier:  provVerifier,
+		StudioToolOutputSvc:       outputSvc,
+		StudioToolVersionSvc:      toolVersionSvc,
+		StudioSkillSvc:            skillSvc,
+		StudioSkillCompositionSvc: skillCompSvc,
 	}
 	skillSvc.WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
 		env := strings.TrimSpace(envRef)
@@ -923,18 +928,19 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 	})
 	capture(err)
 	studioHandler, err := studiocatalog.NewStudioHTTPHandler(studiocatalog.StudioHTTPConfig{
-		Sessions:       u.StudioSessions,
-		LibraryFacade:  u.StudioLibraryFacade,
-		CatalogSvc:     u.StudioCatalogSvc,
-		ToolStore:      u.StudioStore.ToolStore(),
-		ToolSvc:        u.StudioToolSvc,
-		ToolInputSvc:   u.StudioToolInputSvc,
-		ToolOutputSvc:  u.StudioToolOutputSvc,
-		EligibilitySvc: u.StudioEligibilitySvc,
-		DependencySvc:  u.StudioDependencySvc,
-		ToolCallSvc:    u.StudioToolCallSvc,
-		ToolVersionSvc: u.StudioToolVersionSvc,
-		SkillSvc:       u.StudioSkillSvc,
+		Sessions:            u.StudioSessions,
+		LibraryFacade:       u.StudioLibraryFacade,
+		CatalogSvc:          u.StudioCatalogSvc,
+		ToolStore:           u.StudioStore.ToolStore(),
+		ToolSvc:             u.StudioToolSvc,
+		ToolInputSvc:        u.StudioToolInputSvc,
+		ToolOutputSvc:       u.StudioToolOutputSvc,
+		EligibilitySvc:      u.StudioEligibilitySvc,
+		DependencySvc:       u.StudioDependencySvc,
+		ToolCallSvc:         u.StudioToolCallSvc,
+		ToolVersionSvc:      u.StudioToolVersionSvc,
+		SkillSvc:            u.StudioSkillSvc,
+		SkillCompositionSvc: u.StudioSkillCompositionSvc,
 		ReturnRouteAuthorizerResolver: func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
 			env := strings.TrimSpace(envRef)
 			if env == "" {

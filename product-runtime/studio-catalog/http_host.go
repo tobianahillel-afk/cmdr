@@ -46,6 +46,7 @@ type StudioHTTPConfig struct {
 	ToolCallSvc                   *ToolCallService
 	ToolVersionSvc                *ToolVersionService
 	SkillSvc                      *SkillService
+	SkillCompositionSvc           *SkillCompositionService
 	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
@@ -86,6 +87,11 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 			vSvc.WithSkillStore(cfg.SkillSvc.store)
 		}
 		cfg.ToolVersionSvc = vSvc
+	}
+	if cfg.SkillCompositionSvc == nil && cfg.SkillSvc != nil {
+		cfg.SkillCompositionSvc = NewSkillCompositionService(cfg.SkillSvc.store, cfg.ToolStore, cfg.DependencySvc).
+			WithToolVersionService(cfg.ToolVersionSvc).
+			WithClock(nowFn)
 	}
 	return &studioHTTPHandler{
 		cfg:        cfg,
@@ -430,6 +436,23 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 		}
 		return mapStudioErrToEnvelope(err)
 	}
+	if strings.HasPrefix(path, "/studio/skills/composition/") && h.cfg.SkillCompositionSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.SkillCompositionSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.SkillCompositionSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.SkillCompositionSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.SkillCompositionSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.SkillCompositionSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
 	if strings.HasPrefix(path, "/studio/skills") && h.cfg.SkillSvc != nil {
 		switch verb {
 		case "invoke":
@@ -538,7 +561,10 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/skills/version",
 		"/studio/skills/validate",
 		"/studio/skills/lifecycle",
-		"/studio/skills/consumer-ref":
+		"/studio/skills/consumer-ref",
+		"/studio/skills/composition/inspect",
+		"/studio/skills/composition/validate",
+		"/studio/skills/composition/update":
 		h.serveSkillPost(w, r, p)
 		return
 	}

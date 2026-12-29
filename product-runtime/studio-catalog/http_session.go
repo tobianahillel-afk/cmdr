@@ -1303,7 +1303,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				}
 			}
 			flat[k] = parts
-		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback":
+		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback", "clear_tool_dependencies", "clear_skill_dependencies", "clear_preconditions", "reject_cycle_candidates":
 			tr := strings.TrimSpace(vs[0])
 			switch {
 			case strings.EqualFold(tr, "true"):
