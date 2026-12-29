@@ -6575,5 +6575,47 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Remediates F05 (recursive versioned Skill dep graph), F06 (owner-backed live return auth), F07 (complete STD-SKL-001 HTML UI with lossless typed defaults), and F08 (zero synthetic ?ui_state= across all 6 HTTP hosts); settles E13-FINAL-002A-APP and reconciles PR #278."
+  },
+  {
+    "pr_number": 280,
+    "title": "feat(cert,sec): Lot 4 (E13-FINAL-004A-CERT) — F09 execution-backed verifier, §8 horizontal fixes & 11/11 ledger settlement",
+    "head_branch": "feat/e13-lot4-f09-cert-proofs-audit",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Campaign E13-FINAL-000 Lot 4 (E13-FINAL-004A-CERT): remediates P2 F09 (hardened Go AST & Node certification-matrix-audit rejecting empty/assertion-less/skipped/dead-code/bare-property-read tests, execution-backed certification-test-evidence.json bound to exact SHA-256 of 279 cited files & 267/267 PASS symbols across 13 Go modules and 6 Node suites, schema_version=3 independent normative_review, and 6 F09 adversarial falsification tests) plus all 6 §8 horizontal audit findings across work-queue (per-Case revocation masking on Incidents/Escalations, revoked ValidationTask scrubbing in StalenessAcks, masked Escalation mutations), event-inspection-host (complete HTML error handling on /investigate/event-search/submit), and command-investigate-host (mounted /case-source-navigation & /investigate/timeline/source-navigation, timeline return perm parity); settles E13-FINAL-003A-SKILL & all 5 Lot 3 Studio reverifications (11/11 settled, 0 in_flight) and reconciles PR #279; independent Normative & Horizontal Audit APPROVED/CLEAN (d913fc5b), L2 Round 3 L2_APPROVE (c299c311 at 8cc56484), Codex P2 thread PRRT_kwDOR7G4ec7JzNUr resolved, L2 Round 4 L2_APPROVE (472351c3 at 0cf608fb), PR CI 14/14 PASS (kernel 52408296351, full-kernel 52408296284), post-merge main 6/7 workflows PASS (kernel 52490847467, security-deep 52492237723, joint-tree 52490847417, inspection-host 52490847244, work-queue 52490847368, readonly-host 52490847491; full-kernel 52490847346 cancelled at 45m runner timeout cap with 0 test failures, remediated by 75m timeout bump in PR #281), squash-merged without --admin at ee486b675ae4325ed689cd9789b0291712f42c0d.",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/INTERFACE-INTEGRATION-INVENTORY.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/state/current.json",
+      "engineering/testing/certification-test-evidence.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "product-runtime/command-investigate-host/context_preservation.go",
+      "product-runtime/command-investigate-host/unified_cmdr_app.go",
+      "product-runtime/command-investigate-host/unified_cmdr_app_test.go",
+      "product-runtime/event-inspection-host/search_page_http.go",
+      "product-runtime/event-inspection-host/search_page_http_test.go",
+      "product-runtime/work-queue/command_coordination.go",
+      "product-runtime/work-queue/command_mutations_http.go",
+      "product-runtime/work-queue/command_mutations_http_test.go",
+      "product-runtime/work-queue/command_remediation.go",
+      "product-runtime/work-queue/f01_horizontal_masking_test.go",
+      "tools/cmdr-dev/certification_matrix_audit.go",
+      "tools/cmdr-dev/certification_matrix_audit_test.go",
+      "tools/cmdr-dev/certification_test_evidence.go",
+      "tools/cmdr-dev/main.go",
+      "work/graph.json",
+      "work/lots/E10-STD-003J-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-004J-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-005J-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-010C-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-015D-REVERIFY/HANDOFF.json",
+      "work/lots/E13-FINAL-003A-SKILL/HANDOFF.json",
+      "work/lots/E13-FINAL-004A-CERT/manifest.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Remediates F09 (execution-backed certification-test-evidence.json, hardened Go AST & Node verifier, schema_version=3 normative_review, 6 falsification tests) and all 6 §8 horizontal findings across work-queue, event-inspection-host, and command-investigate-host; settles E13-FINAL-003A-SKILL and all 5 Lot 3 Studio reverifications to 11/11 settled."
   }
 ]

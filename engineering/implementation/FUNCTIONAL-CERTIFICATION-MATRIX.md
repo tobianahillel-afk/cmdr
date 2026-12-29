@@ -9,7 +9,7 @@
 - **Campaign:** `E13-FINAL-000` (Certification Lot `E13-FINAL-004A-CERT`)
 - **Canonical Product Spec Baseline:** `82e630fce3a7f6236e03709116eca6dd0a1acd40` (`cmdr-product-spec/**`, 0-byte diff invariant)
 - **Audited Reference Baseline:** `e359af88c269b289f36e5c6bfc1591c337aac79c` (PR #260)
-- **Reconciled Runtime `main` Commit:** `32e8acc66b629ee3f19748a71ce54392e6c0124e` (PR #279, `E13-FINAL-003A-SKILL`)
+- **Reconciled Runtime `main` Commit:** `ee486b675ae4325ed689cd9789b0291712f42c0d` (PR #280, `E13-FINAL-004A-CERT`)
 - **Remediation Register:** [POST-PR260-REMEDIATION-REGISTER.md](POST-PR260-REMEDIATION-REGISTER.md)
 - **Integration & UX Inventory:** [INTERFACE-INTEGRATION-INVENTORY.md](INTERFACE-INTEGRATION-INVENTORY.md)
 - **Overall Matrix Verdict:** `CERTIFIED_BOUNDED_HONEST_RECERTIFICATION`
@@ -26,7 +26,7 @@
 | 4 | Capabilities Product-Wired & HTTP/UI Verified | **36 / 36** | **all engaged (36/36)** | All 36 engaged capabilities across Investigate (13), Command (10), CMDR Studio (11, incl. `CAP-STD-010` `/studio/skills`), and Platform Settings (2) are `PRODUCT_VERIFIED` with mounted server-authorized HTTP/HTML surfaces; unmounted `/studio/builder` and `/settings/{general,tenants,environments}` remain honestly marked `domain-surface-contract` |
 | 5 | Capabilities Verified in Bounded Scope | **36 `VERIFIED_BOUNDED`** | **36 / 36** (0 `VERIFIED_DOMAIN_BOUNDED`, 0 `PARTIAL_BOUNDED`) | All 36 engaged capabilities hold **0 first-party gaps** (270/270 actionable obligations `COMPLETE` with A05 disk-verified Go AST & `node:test` symbol proofs, 270/334 = 80.84% strict completeness); 64 `BLOCKED` obligations classified across 4 canonical A08 categories (29 internal CMDR deps, 29 product `OPEN-*` decisions, 6 third-party integrations, 0 deployment validation) |
 | 6 | Capabilities Fully Verified Unbounded | **0 / 498** | **0.00%** | Every engaged CAP has >= 1 `BLOCKED` dependency (across internal CMDR deps, `OPEN-*` decisions, or third-party integrations) (`OPEN-007/008/013/014/015`, `REQ-PROD-006`, external Govern/IAM/KMS/SIEM/Export/Reporting) |
-| 7 | Capabilities Formally Registered in Ledger | **11 / 498** | **2.21%** of catalog | **11 settled, 0 in-flight** (all 5 Lot 3 Studio reverifications `E10-STD-003J/004J/005J/010C/015D-REVERIFY` settled against `32e8acc6` / PR #279, passing `--require-settled`); distinct from work-graph acceptance (270/281 units) |
+| 7 | Capabilities Formally Registered in Ledger | **13 / 498** | **2.61%** of catalog | **13 settled, 0 in-flight** (`CAP-STD-001` via `E10-STD-001D-LEDGER` and `CAP-STD-002` via `E10-STD-002B-LEDGER` formally reconciled alongside all 11 prior entries, passing `--require-settled`); distinct from work-graph acceptance (274/284 units) |
 
 ---
 
@@ -58,8 +58,8 @@
 
 | CAP | Domain | Total | Complete | Partial | Absent | Blocked | Unverified | Strict % | Actionable | Module Coverage % | Integration Level | Residual Non-External Gaps | Verdict | Next Action |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|---|---|
-| `CAP-STD-001` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | External enterprise Shared Search & Govern backends remain external boundaries |
-| `CAP-STD-002` | CMDR Studio | 9 | 8 | 0 | 0 | 1 | 0 | 88.89% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Resolve OPEN-013/014 external governance; mounted Studio Library metadata UI verified |
+| `CAP-STD-001` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Formally ledger-reconciled via E10-STD-001D-LEDGER (13/13 settled); external Shared Search & Govern backends remain external boundaries. |
+| `CAP-STD-002` | CMDR Studio | 9 | 8 | 0 | 0 | 1 | 0 | 88.89% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Formally ledger-reconciled via E10-STD-002B-LEDGER (13/13 settled); resolve OPEN-013/014 external governance. |
 | `CAP-STD-003` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via post-merge E10-STD-003J/004J/005J-REVERIFY (PR #279, 11/11 settled); only upstream/external blockers remain. |
 | `CAP-STD-004` | CMDR Studio | 10 | 9 | 0 | 0 | 1 | 0 | 90.00% | 9/9 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via post-merge E10-STD-003J/004J/005J-REVERIFY (PR #279, 11/11 settled); only upstream/external blockers remain. |
 | `CAP-STD-005` | CMDR Studio | 10 | 8 | 0 | 0 | 2 | 0 | 80.00% | 8/8 | 90.6% | `PRODUCT_VERIFIED` | none | `VERIFIED_BOUNDED` | Settled in ledger via post-merge E10-STD-003J/004J/005J-REVERIFY (PR #279, 11/11 settled); only upstream/external blockers remain. |

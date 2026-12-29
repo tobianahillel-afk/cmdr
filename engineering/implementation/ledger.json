@@ -90,6 +90,22 @@
       "handoff_path": "work/lots/E10-STD-010A-SKILL/HANDOFF.json",
       "runtime_boundary": "studio-catalog-runtime",
       "runtime_root": "product-runtime/studio-catalog/**"
+    },
+    {
+      "capability": "CAP-STD-001",
+      "work_unit": "E10-STD-001D-LEDGER",
+      "manifest_path": "work/lots/E10-STD-001D-LEDGER/manifest.json",
+      "handoff_path": "work/lots/E10-STD-001D-LEDGER/HANDOFF.json",
+      "runtime_boundary": "studio-catalog-runtime",
+      "runtime_root": "product-runtime/studio-catalog/**"
+    },
+    {
+      "capability": "CAP-STD-002",
+      "work_unit": "E10-STD-002B-LEDGER",
+      "manifest_path": "work/lots/E10-STD-002B-LEDGER/manifest.json",
+      "handoff_path": "work/lots/E10-STD-002B-LEDGER/HANDOFF.json",
+      "runtime_boundary": "studio-catalog-runtime",
+      "runtime_root": "product-runtime/studio-catalog/**"
     }
   ]
 }

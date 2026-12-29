@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "work_unit": "E13-FINAL-004A-CERT",
+  "title": "Lot 4 (P2 Certification Proofs) — Real Execution-Backed Verifier (F09), Horizontal Verification & Honest Final Recertification",
+  "result": "ACCEPTED",
+  "pull_request": 280,
+  "pr_head_commit": "0cf608fb66a7d671c410779b12f152374f95a409",
+  "merged_commit": "ee486b675ae4325ed689cd9789b0291712f42c0d",
+  "merged_tree_sha": "5cfef67825ee327efc8aa85d7ed274b927de6c63",
+  "merge_method": "squash_without_admin",
+  "l2_review": {
+    "verdict": "L2_APPROVE",
+    "reviewer_session": "472351c3-e916-4cad-84b5-1682a3864667",
+    "prior_round_session": "c299c311-345d-43a7-8e7b-88e83c9cd6fb",
+    "normative_audit_session": "d913fc5b-d8a6-4e63-9290-91243c4902db",
+    "blocking_findings": 0,
+    "codex_threads_resolved": 1,
+    "non_blocking_notes": "Resolved all L2 Round 1 & Round 2 findings (c299c311 -> L2_APPROVE at 8cc56484), independent Normative & §8 Horizontal Audit (d913fc5b -> APPROVED & CLEAN), and Codex P2 thread PRRT_kwDOR7G4ec7JzNUr (bare t.assert property read rejection in JS verifier); Round 4 L2_APPROVE (472351c3) at exact final candidate SHA 0cf608fb66a7d671c410779b12f152374f95a409."
+  },
+  "evidence": {
+    "pr_runs_verified_success": {
+      "engineering-kernel": 52408296351,
+      "engineering-kernel-full": 52408296284
+    },
+    "post_merge_main_runs_verified_success": {
+      "engineering-kernel": 52490847467,
+      "security-deep": 52492237723,
+      "joint-tree-tests": 52490847417,
+      "Event Inspection authorized HTTP host": 52490847244,
+      "command-work-queue-runtime": 52490847368,
+      "command-investigate-readonly-host": 52490847491
+    },
+    "post_merge_main_runs_timed_out_45m_cap": {
+      "engineering-kernel-full": {
+        "run_id": 52490847346,
+        "attempts": 2,
+        "conclusion": "cancelled",
+        "zero_test_failures_before_timeout": true,
+        "root_cause": "GitHub Actions runner hit 45-minute timeout-minutes cap during tier4_workflows after tier1/tier2/tier3 passed with zero failures (PR #280 run 52408296284 passed in 41m38s over identical tree 5cfef678). Remediated by raising engineering-kernel-full.yml timeout-minutes from 45 to 75 and go test -timeout from 35m to 50m in PR #281."
+      }
+    },
+    "additional_closures": [
+      "Remediated P2 F09: real execution-backed certification-test-evidence.json (13 Go modules + 6 Node suites, 267/267 PASS symbols bound to exact SHA-256 of 279 cited code/test files), hardened Go AST & Node assertion/no-skip verifier, schema_version=3 independent normative_review metadata, and 6 F09 adversarial falsification tests",
+      "Remediated all 6 §8 horizontal audit findings across work-queue (per-Case revocation masking on Incidents/Escalations, revoked ValidationTask scrubbing in StalenessAcks, live masking on all 6 EscalationService mutations & HTTP endpoints), event-inspection-host (complete CSP-protected HTML error views on /investigate/event-search/submit), and command-investigate-host (mounted /case-source-navigation & /investigate/timeline/source-navigation on UnifiedCMDRHTTPHandler & UnifiedCMDRRouteRegistry, standalone/unified timeline return permission parity)",
+      "Settled E13-FINAL-003A-SKILL (PR #279), reconciled PR #279, and settled all 5 Lot 3 Studio reverifications to 11/11 settled (0 in_flight under --require-settled)"
+    ]
+  },
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E10-STD-006A-VERSION"
+  ]
+}

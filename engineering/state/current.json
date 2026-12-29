@@ -17,9 +17,9 @@
     "phase_title": "Restructured permanent engineering governance and taxonomy on main"
   },
   "execution": {
-    "active_work_unit": "E13-FINAL-004A-CERT",
-    "preferred_next_unit": "E10-SCALE-007",
-    "selection_rule": "Campaign E13-FINAL-000 Lot 4 (E13-FINAL-004A-CERT): remediates P2 F09 (hardened certification-matrix-audit with Go AST & Node non-empty assertion/no-skip verification, real execution-backed certification-test-evidence.json bound to exact per-file SHA-256 digests, schema_version=3 independent normative_review metadata, and 6 tamper/falsification tests) plus all 6 §8 horizontal findings across work-queue (per-Case revocation masking on Incidents/Escalations, revoked ValidationTask scrubbing in StalenessAcks, masked Escalation mutation responses), event-inspection-host (complete HTML error handling on /investigate/event-search/submit), and command-investigate-host (mounted /case-source-navigation on UnifiedCMDRHTTPHandler & UnifiedCMDRRouteRegistry, standalone timeline return perm parity). Settles E13-FINAL-003A-SKILL (PR #279, main 32e8acc66b629ee3f19748a71ce54392e6c0124e, 7/7 workflows PASS), reconciles PR #279, and settles all 5 Lot 3 Studio reverifications (11/11 ledger entries settled, 0 in_flight under --require-settled). Work graph holds 281 units (270 ACCEPTED). Global runtime coverage: 91.02%."
+    "active_work_unit": "E10-STD-006A-VERSION",
+    "preferred_next_unit": "E10-STD-006A-VERSION",
+    "selection_rule": "Campaign E13-FINAL-000 COMPLETE on main (ee486b675ae4325ed689cd9789b0291712f42c0d, PR #280 reconciled honestly with engineering-kernel-full timeout raised 45m->75m for reliable full E2E execution on main). Formally reconciled pre-existing verified CAP-STD-001 (E10-STD-001D-LEDGER) and CAP-STD-002 (E10-STD-002B-LEDGER) into engineering/implementation/ledger.json (13/13 settled, 0 in_flight under --require-settled). Next READY product work unit: E10-STD-006A-VERSION (net-new CAP-STD-006 Tool Versioning, Compatibility and Deprecation, 0 OPEN-*). Work graph holds 284 units (274 ACCEPTED). Global runtime coverage: 91.02%."
   },
   "reconciliation": {
     "required_on_resume": true,
