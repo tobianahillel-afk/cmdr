@@ -5,7 +5,7 @@
   "certification_lot": "E13-FINAL-004A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "32e8acc66b629ee3f19748a71ce54392e6c0124e",
+  "reconciled_main_commit": "ee486b675ae4325ed689cd9789b0291712f42c0d",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -26,13 +26,13 @@
     "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
-    "capabilities_formally_ledgered": 11,
-    "capabilities_ledgered_settled": 11,
+    "capabilities_formally_ledgered": 13,
+    "capabilities_ledgered_settled": 13,
     "capabilities_ledgered_in_flight": 0,
-    "ledgered_percent_of_catalog": 2.21,
+    "ledgered_percent_of_catalog": 2.61,
     "global_runtime_coverage_percent": 91.02,
-    "work_graph_total_units": 281,
-    "work_graph_accepted_units": 270
+    "work_graph_total_units": 284,
+    "work_graph_accepted_units": 274
   },
   "engaged_summary": {
     "capabilities": 36,
@@ -178,7 +178,7 @@
       "domain": "CMDR Studio",
       "name": "Studio Library & Asset Catalog",
       "module": "product-runtime/studio-catalog",
-      "ledgered": false,
+      "ledgered": true,
       "total_obligations": 10,
       "complete": 9,
       "partial": 0,
@@ -191,7 +191,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "External enterprise Shared Search & Govern backends remain external boundaries",
+      "next_action": "Formally ledger-reconciled via E10-STD-001D-LEDGER (13/13 settled); external Shared Search & Govern backends remain external boundaries.",
       "blocked": 1
     },
     {
@@ -199,7 +199,7 @@
       "domain": "CMDR Studio",
       "name": "Asset Metadata, Lifecycle & Supersession",
       "module": "product-runtime/studio-catalog",
-      "ledgered": false,
+      "ledgered": true,
       "total_obligations": 9,
       "complete": 8,
       "partial": 0,
@@ -212,7 +212,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Resolve OPEN-013/014 external governance; mounted Studio Library metadata UI verified",
+      "next_action": "Formally ledger-reconciled via E10-STD-002B-LEDGER (13/13 settled); resolve OPEN-013/014 external governance.",
       "blocked": 1
     },
     {

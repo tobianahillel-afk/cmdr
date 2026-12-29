@@ -3100,7 +3100,7 @@
       "id": "E13-FINAL-000",
       "title": "Targeted Final Remediation (F01-F09), Real Unified CMDR App Integration, Certification Hardening & Roadmap Continuation",
       "type": "epic",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E12-PROD-006B-SETTLE"
       ],
@@ -3148,11 +3148,13 @@
       "id": "E13-FINAL-004A-CERT",
       "title": "Lot 4 (P2 Certification Proofs) — Real Execution-Backed Verifier (F09), Horizontal Verification & Honest Final Recertification",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E13-FINAL-003A-SKILL"
       ],
-      "unlocks": []
+      "unlocks": [
+        "E10-STD-006A-VERSION"
+      ]
     },
     {
       "id": "E10-INV-005H-REVERIFY",
@@ -3283,6 +3285,46 @@
       "depends_on": [
         "E10-STD-010B-REVERIFY",
         "E13-FINAL-002A-APP"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-001D-LEDGER",
+      "title": "Formal ledger reconciliation for pre-existing verified CAP-STD-001 runtime (studio-catalog-runtime)",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-STD-001C-RUNTIME",
+        "E13-FINAL-003A-SKILL"
+      ],
+      "unlocks": [
+        "E10-STD-006A-VERSION"
+      ]
+    },
+    {
+      "id": "E10-STD-002B-LEDGER",
+      "title": "Formal ledger reconciliation for pre-existing verified CAP-STD-002 runtime (studio-catalog-runtime)",
+      "type": "task",
+      "status": "ACCEPTED",
+      "depends_on": [
+        "E10-STD-002A-METADATA",
+        "E13-FINAL-003A-SKILL"
+      ],
+      "unlocks": [
+        "E10-STD-006A-VERSION"
+      ]
+    },
+    {
+      "id": "E10-STD-006A-VERSION",
+      "title": "Implement CAP-STD-006 Tool Versioning, Compatibility and Deprecation (studio-catalog-runtime)",
+      "type": "task",
+      "status": "READY",
+      "depends_on": [
+        "E10-STD-003A-TOOL",
+        "E10-STD-005A-OUTPUT",
+        "E10-STD-001D-LEDGER",
+        "E10-STD-002B-LEDGER",
+        "E13-FINAL-004A-CERT"
       ],
       "unlocks": []
     }
