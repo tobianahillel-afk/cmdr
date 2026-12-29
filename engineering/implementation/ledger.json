@@ -106,6 +106,14 @@
       "handoff_path": "work/lots/E10-STD-002B-LEDGER/HANDOFF.json",
       "runtime_boundary": "studio-catalog-runtime",
       "runtime_root": "product-runtime/studio-catalog/**"
+    },
+    {
+      "capability": "CAP-STD-006",
+      "work_unit": "E10-STD-006A-VERSION",
+      "manifest_path": "work/lots/E10-STD-006A-VERSION/manifest.json",
+      "handoff_path": "work/lots/E10-STD-006A-VERSION/HANDOFF.json",
+      "runtime_boundary": "studio-catalog-runtime",
+      "runtime_root": "product-runtime/studio-catalog/**"
     }
   ]
 }

@@ -5,18 +5,18 @@
   "predecessor_work_unit": "E10-STD-015A-LEDGER",
   "runtime_boundary": "studio-catalog-runtime",
   "runtime_root": "product-runtime/studio-catalog/**",
-  "result": "IN_FLIGHT",
-  "attestation_state": "in_flight",
-  "attested_commit": "",
-  "attested_tree_sha": "",
+  "result": "ACCEPTED",
+  "attestation_state": "settled",
+  "attested_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
+  "attested_tree_sha": "200aeebed63edb857f61b1d1f766624537b2626e",
   "runtime_tree_digest": "sha256:4005dbcae83121389836f0a91d28b58964f2716fcb2563553e7e046f464d5603",
-  "pull_request": 0,
+  "pull_request": 282,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
-    "push_run": 0,
-    "pull_request_run": 0,
-    "trigger_event": "pull_request",
-    "conclusion": "in_flight_local_verified",
+    "push_run": 52562420104,
+    "pull_request_run": 52553264480,
+    "trigger_event": "push",
+    "conclusion": "success",
     "commands_executed": [
       "go -C product-runtime/studio-catalog test -race -count=1 -cover ./...",
       "go -C product-runtime/studio-catalog vet ./...",
@@ -34,6 +34,8 @@
       "sca_actionable_findings": 0
     },
     "artifacts": [
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/52553264480",
+      "https://github.com/tobianahillel-afk/cmdr/actions/runs/52562420104",
       "engineering/testing/runtime-security-evidence.json",
       "engineering/testing/certification-test-evidence.json",
       "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md"
@@ -41,8 +43,8 @@
   },
   "invariants": [
     "historical E10-STD-015A-LEDGER/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:4005dbcae83121389836f0a91d28b58964f2716fcb2563553e7e046f464d5603 matches current product-runtime/studio-catalog tree",
-    "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge CAP-STD-006 main SHA in follow-up settlement PR"
+    "settled runtime_tree_digest sha256:4005dbcae83121389836f0a91d28b58964f2716fcb2563553e7e046f464d5603 matches product-runtime/studio-catalog at main 27a3e12f8c653d1a93c1a54d6636087c644715da (tree 200aeebed63edb857f61b1d1f766624537b2626e)",
+    "PR #282 engineering-kernel-full (52553264480) and post-merge main push (52562420104) both verified success"
   ],
   "product_spec_mutated": false,
   "next_unlocked": []
