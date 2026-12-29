@@ -777,7 +777,7 @@
       "outcome": "pass",
       "file_sha256": "sha256:e5bb2e1ad4e69c968e4acbd1649bf4d00f50f49896282ecd30642b76b35538a0"
     },
-    "product-runtime/event-search-frontend/a01-a04-a06-remediation.test.mjs::A06: shell.mjs renders clickable <a> for mounted Investigate/Command HTTP routes and never for unmounted domain-surface-contract routes": {
+    "product-runtime/event-search-frontend/a01-a04-a06-remediation.test.mjs::A06: shell.mjs renders clickable \u003ca\u003e for mounted Investigate/Command HTTP routes and never for unmounted domain-surface-contract routes": {
       "runner": "node-test-tap",
       "outcome": "pass",
       "file_sha256": "sha256:86e420d55e63f67978c6889b0064ecf556a87cb213a1bf6dc228e6480a78dc8f"
@@ -787,7 +787,7 @@
       "outcome": "pass",
       "file_sha256": "sha256:835a5847c3cd54b6a8fb666ad46c8a2c3712f5f9992163ff306cfc5ea40bd066"
     },
-    "product-runtime/event-search-frontend/lot5-remediation.test.mjs::INV-S08 & INV-S09: partial zero-result, expired state, unknown-freshness, and async lifecycle never pair stale window with new job": {
+    "product-runtime/event-search-frontend/lot5-remediation.test.mjs::INV-S08 \u0026 INV-S09: partial zero-result, expired state, unknown-freshness, and async lifecycle never pair stale window with new job": {
       "runner": "node-test-tap",
       "outcome": "pass",
       "file_sha256": "sha256:7cd05eeaebdff30682a4a8a2ebff76d42cca721ad962a3c44961fdc1331c3bb1"

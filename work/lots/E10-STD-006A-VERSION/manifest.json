@@ -45,8 +45,6 @@
   "allowed_paths": [
     "product-runtime/studio-catalog/**",
     "product-runtime/command-investigate-host/**",
-    "work/lots/E10-STD-006*/**",
-    "work/lots/E10-STD-*/**",
     "engineering/**",
     "work/**"
   ],
@@ -56,7 +54,7 @@
   "inputs": [
     "CAP-STD-006 canonical specification (cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-006-tool-versioning-compatibility-and-deprecation.md, 0 OPEN-*)",
     "OBJ-VERSION canonical object (cmdr-product-spec/05-domain-model/objects/version.md)",
-    "Existing VersionedToolStore, FileToolStore, DependencyBoundaryService, EligibilityService, StudioHTTPHandler, and UnifiedCMDRWorkspace"
+    "Existing VersionedToolStore, FileToolStore, DependencyBoundaryService, EligibilityService, NewStudioHTTPHandler, and UnifiedCMDRWorkspace"
   ],
   "outputs": [
     "product-runtime/studio-catalog/tool_version.go and tool_version_test.go",

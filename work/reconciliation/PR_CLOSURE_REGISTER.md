@@ -468,6 +468,6 @@ Le présent registre consacre la clôture formelle et traçable de la totalité 
 - **Tags de sauvegarde actifs sur origin :** 27 (21 tags de consolidation + 6 tags unmerged scellés, 100% vérifiés via `git ls-remote --tags origin "backup/*"`)
 - **Branches distantes obsolètes élaguées :** 171 branches historiques supprimées sur GitHub origin (après scellement cryptographique des 6 unmerged)
 - **Branches distantes actives sur origin :** 1 (`origin/main`)
-- **État d'intégration de `main` :** Conforme, stable, protégé (commit canonique `ee486b675ae4325ed689cd9789b0291712f42c0d`, checks obligatoires CI verts, branch protection active) et sous le contrôle permanent du `MAINLINE_HEALTH_GATE`.
+- **État d'intégration de `main` :** Conforme, stable, protégé (commit canonique `ee486b675ae4325ed689cd9789b0291712f42c0d`, checks PR #280 14/14 verts sur arbre identique `5cfef678` ; post-merge `main` 6/7 workflows verts, `engineering-kernel-full` `52490847346` annulé au plafond 45m avec 0 échec de test, rehaussé à 75m en PR #281, branch protection active) et sous le contrôle permanent du `MAINLINE_HEALTH_GATE`.
 - **Causalité squash mono-PR :** Conformément à `ValidatePRRegisterConsistency` (`GitCommitExistsInDir`), seules les PRs déjà fusionnées sur `main` jusqu'à `#280` (`ee486b675ae4325ed689cd9789b0291712f42c0d`) sont inscrites dans `prs.json` avant le merge de la PR `#281` (réconciliation ledger `CAP-STD-001` / `CAP-STD-002`, clôture `E13-FINAL-000`, rehaussement du timeout CI `engineering-kernel-full` à 75m et préparation `CAP-STD-006` READY).
 
