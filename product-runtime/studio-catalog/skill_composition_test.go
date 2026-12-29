@@ -382,8 +382,17 @@ func TestCAPSTD011_SettingsProviderFreshnessStaleIncompatibleAndUnauthorized(t *
 
 	depStore := platformsettings.NewInMemoryDependencyProjectionStore()
 	depSvc := platformsettings.NewDependencyProjectionService(depStore).WithClock(clock)
-	secStore := platformsettings.NewInMemorySecretReferenceStore()
-	secSvc := platformsettings.NewSecretReferenceService(secStore).WithClock(clock)
+	gate := platformsettings.NewDefaultClass2GovernanceGate()
+	gate.AllowScope("tenant-a", "prod", platformsettings.ActionSecretRegister)
+	consumerPolicy := platformsettings.NewDefaultConsumerAccessPolicy()
+	consumerPolicy.Allow("tenant-a", "prod", studioConsumerProduct, "", "read", "validate-binding")
+	consumerPolicy.Allow("tenant-a", "prod", studioConsumerProduct, "", "read", "validate-dependency")
+	secSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).
+		WithClock(clock).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
+		WithClass2GovernanceGate(gate).
+		WithConsumerAccessPolicy(consumerPolicy)
 	depBoundary := NewDependencyBoundaryService(nil, depSvc, secSvc).WithUnifiedStore(unified).WithClock(clock)
 
 	auth := std011FullAuth("tenant-a", "prod")
@@ -804,8 +813,17 @@ func TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage(t *testing.T) {
 
 	depStore := platformsettings.NewInMemoryDependencyProjectionStore()
 	depSvc := platformsettings.NewDependencyProjectionService(depStore).WithClock(clock)
-	secStore := platformsettings.NewInMemorySecretReferenceStore()
-	secSvc := platformsettings.NewSecretReferenceService(secStore).WithClock(clock)
+	gate := platformsettings.NewDefaultClass2GovernanceGate()
+	gate.AllowScope("tenant-a", "prod", platformsettings.ActionSecretRegister)
+	consumerPolicy := platformsettings.NewDefaultConsumerAccessPolicy()
+	consumerPolicy.Allow("tenant-a", "prod", studioConsumerProduct, "", "read", "validate-binding")
+	consumerPolicy.Allow("tenant-a", "prod", studioConsumerProduct, "", "read", "validate-dependency")
+	secSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).
+		WithClock(clock).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
+		WithClass2GovernanceGate(gate).
+		WithConsumerAccessPolicy(consumerPolicy)
 	depBoundary := NewDependencyBoundaryService(nil, depSvc, secSvc).WithUnifiedStore(unified).WithClock(clock)
 
 	// Exercise default NewSkillCompositionService clock (without WithClock) too.
@@ -1021,5 +1039,232 @@ func TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage(t *testing.T) {
 	compCold := NewSkillCompositionService(skillStore, unified.ToolStore(), depBoundary).WithClock(clock)
 	if audCold, aErr := compCold.ListCompositionAudit(ctx, auth, "tenant-a", ""); aErr != nil || len(audCold) == 0 {
 		t.Fatalf("cold tenant-wide ListCompositionAudit failed: %d err=%v", len(audCold), aErr)
+	}
+}
+
+// TestCAPSTD011_L2Round1RemediationRegressions proves every Round 1 Normative/L2 finding (P1-1..P1-3,
+// P2-1..P2-3, P3-1..P3-4): req.EnvironmentID validation & parent precedence, multi-env dependencyEnvCompatible,
+// nil-receiver fail-closed safety, non-stale attested Tool RuntimeAvailability failures, diamond deduplication
+// & exact MaskedDependencyCount, CAP-STD-015 binding precedence over Dependency declarations, CorrelationID
+// store-identifier enforcement, child AI-off fallback parity, and PermissionLimits normalization.
+func TestCAPSTD011_L2Round1RemediationRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := std011BaseTime()
+	clock := func() time.Time { return now }
+
+	// 1. P1-3: Nil receiver MUST fail closed across all public methods and execution guards without panicking.
+	var nilSvc *SkillCompositionService
+	authProd := std011FullAuth("tenant-a", "prod")
+	if _, e := nilSvc.InspectSkillCompositionGraph(ctx, authProd, InspectSkillCompositionRequest{TenantRef: "tenant-a", SkillID: "skill-x"}); e == nil || e.HTTPStatus != 500 {
+		t.Fatalf("nil Inspect expected 500, got %v", e)
+	}
+	if _, e := nilSvc.ValidateSkillComposition(ctx, authProd, ValidateSkillCompositionRequest{TenantRef: "tenant-a", SkillID: "skill-x"}); e == nil || e.HTTPStatus != 500 {
+		t.Fatalf("nil Validate expected 500, got %v", e)
+	}
+	if _, e := nilSvc.UpdateSkillCompositionDraft(ctx, authProd, UpdateSkillCompositionDraftRequest{TenantRef: "tenant-a", SkillID: "skill-x", ExpectedRevision: 1, Reason: "r"}); e == nil || e.HTTPStatus != 500 {
+		t.Fatalf("nil Update expected 500, got %v", e)
+	}
+	if _, e := nilSvc.ListCompositionAudit(ctx, authProd, "tenant-a", "skill-x"); e == nil || e.HTTPStatus != 500 {
+		t.Fatalf("nil ListCompositionAudit expected 500, got %v", e)
+	}
+	nilSvc.appendAudit(SkillCompositionAuditRecord{Action: "inspect-composition"})
+	for _, fn := range []func(context.Context, AuthContext, any) error{nilSvc.Invoke, nilSvc.Execute, nilSvc.Run, nilSvc.Call, nilSvc.Trigger} {
+		if err := fn(ctx, authProd, nil); err == nil || !strings.Contains(err.Error(), "execution-blocked") {
+			t.Fatalf("nil execution guard expected execution-blocked, got %v", err)
+		}
+	}
+
+	unified := NewInMemoryUnifiedStudioStore()
+	toolSvc := NewDefaultToolService(unified.ToolStore()).WithClock(clock)
+	verSvc := NewToolVersionService(unified.ToolStore(), toolSvc, nil).WithClock(clock)
+	skillStore := NewInMemorySkillStore()
+	skillSvc := NewSkillService(skillStore, unified.ToolStore()).WithClock(clock)
+	depStore := platformsettings.NewInMemoryDependencyProjectionStore()
+	depSvc := platformsettings.NewDependencyProjectionService(depStore).WithClock(clock)
+	gate := platformsettings.NewDefaultClass2GovernanceGate()
+	gate.AllowScope("tenant-a", "prod", platformsettings.ActionSecretRegister)
+	consumerPolicy := platformsettings.NewDefaultConsumerAccessPolicy()
+	consumerPolicy.Allow("tenant-a", "prod", studioConsumerProduct, "", "read", "validate-binding")
+	consumerPolicy.Allow("tenant-a", "prod", studioConsumerProduct, "", "read", "validate-dependency")
+	secSvc := platformsettings.NewSecretReferenceService(platformsettings.NewInMemorySecretReferenceStore()).
+		WithClock(clock).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 10 * time.Minute}).
+		WithClass2GovernanceGate(gate).
+		WithConsumerAccessPolicy(consumerPolicy)
+	depBoundary := NewDependencyBoundaryService(nil, depSvc, secSvc).WithUnifiedStore(unified).WithClock(clock)
+	compSvc := NewSkillCompositionService(skillStore, unified.ToolStore(), depBoundary).WithToolVersionService(verSvc).WithClock(clock)
+
+	authStaging := std011FullAuth("tenant-a", "staging")
+	multiEnvAuth := NewAuthContext("multi-env-designer", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioArtifactManage, PermStudioSkillRead, PermStudioSkillManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage,
+	).WithEnvironment("", "prod", "staging")
+
+	skProd := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-l2-prod", "1.0.0", SkillStateDraft, nil, nil, nil)
+
+	// 2. P1-1: Direct service req.EnvironmentID validation (403 on unauthorized/wildcard/ctrl) & 404 anti-oracle mismatch!
+	for _, badEnv := range []string{"staging", "*", "prod\x00"} {
+		if _, e := compSvc.InspectSkillCompositionGraph(ctx, authProd, InspectSkillCompositionRequest{TenantRef: "tenant-a", EnvironmentID: badEnv, SkillID: skProd.ID}); e == nil || e.HTTPStatus != 403 {
+			t.Fatalf("Inspect unauthorized req.EnvironmentID=%q expected 403, got %v", badEnv, e)
+		}
+		if _, e := compSvc.ValidateSkillComposition(ctx, authProd, ValidateSkillCompositionRequest{TenantRef: "tenant-a", EnvironmentID: badEnv, SkillID: skProd.ID}); e == nil || e.HTTPStatus != 403 {
+			t.Fatalf("Validate unauthorized req.EnvironmentID=%q expected 403, got %v", badEnv, e)
+		}
+		if _, e := compSvc.UpdateSkillCompositionDraft(ctx, authProd, UpdateSkillCompositionDraftRequest{TenantRef: "tenant-a", EnvironmentID: badEnv, SkillID: skProd.ID, ExpectedRevision: skProd.Revision, Reason: "r"}); e == nil || e.HTTPStatus != 403 {
+			t.Fatalf("Update unauthorized req.EnvironmentID=%q expected 403, got %v", badEnv, e)
+		}
+	}
+	// Multi-env caller requesting staging for a prod Skill -> uniform 404 anti-oracle (NEVER overrides parent.EnvironmentID!).
+	if _, e := compSvc.InspectSkillCompositionGraph(ctx, multiEnvAuth, InspectSkillCompositionRequest{TenantRef: "tenant-a", EnvironmentID: "staging", SkillID: skProd.ID}); e == nil || e.HTTPStatus != 404 {
+		t.Fatalf("multi-env mismatch Inspect expected 404, got %v", e)
+	}
+	if _, e := compSvc.ValidateSkillComposition(ctx, multiEnvAuth, ValidateSkillCompositionRequest{TenantRef: "tenant-a", EnvironmentID: "staging", SkillID: skProd.ID}); e == nil || e.HTTPStatus != 404 {
+		t.Fatalf("multi-env mismatch Validate expected 404, got %v", e)
+	}
+	if _, e := compSvc.UpdateSkillCompositionDraft(ctx, multiEnvAuth, UpdateSkillCompositionDraftRequest{TenantRef: "tenant-a", EnvironmentID: "staging", SkillID: skProd.ID, ExpectedRevision: skProd.Revision, Reason: "r"}); e == nil || e.HTTPStatus != 404 {
+		t.Fatalf("multi-env mismatch Update expected 404, got %v", e)
+	}
+
+	// 3. P1-2: Multi-env caller MUST NOT resolve cross-environment staging Tool or staging child Skill inside a prod parent Skill!
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, authStaging, "tool-l2-stg", nil, nil)
+	skStgChild := std011SeedSkill(t, ctx, skillSvc, authStaging, "skill-l2-stg-child", "1.0.0", SkillStateAvailable, nil, nil, nil)
+	skCross := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-l2-cross-env", "1.0.0", SkillStateDraft,
+		[]SkillToolDependencyRef{{ToolID: "tool-l2-stg", PinnedVersion: "1.0.0", Required: true}},
+		[]SkillDependencyRef{{SkillID: skStgChild.ID, PinnedVersion: "1.0.0", Required: true}}, nil)
+	resCross, cErr := compSvc.ValidateSkillComposition(ctx, multiEnvAuth, ValidateSkillCompositionRequest{TenantRef: "tenant-a", SkillID: skCross.ID})
+	if cErr != nil || resCross.Valid || resCross.CompositionState != CompositionStateBlocked {
+		t.Fatalf("P1-2 multi-env cross-env deps must be blocked, got %+v err=%v", resCross, cErr)
+	}
+	for _, nd := range resCross.Graph.Nodes {
+		if (nd.RefID == "tool-l2-stg" || nd.RefID == skStgChild.ID) && nd.Status != "cross-env-incompatible" {
+			t.Fatalf("P1-2 expected cross-env-incompatible node status, got %+v", nd)
+		}
+	}
+
+	// 4. P2-1: Non-stale attested Tool RuntimeAvailability failures (degraded, unavailable, version-mismatch unverified) MUST propagate!
+	rtCases := []struct {
+		toolID, wantProv string
+		rt               RuntimeAvailabilityStatus
+	}{
+		{"tool-rt-deg", "degraded", RuntimeAvailabilityStatus{HealthStatus: "degraded", CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "settings-monitor", EvidenceRef: "ev-d", ToolVersion: "1.0.0", RuntimeID: "rt-1", ProofVersion: 1}},
+		{"tool-rt-unavail", "unavailable", RuntimeAvailabilityStatus{HealthStatus: "unavailable", CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "settings-monitor", EvidenceRef: "ev-u", ToolVersion: "1.0.0", RuntimeID: "rt-1", ProofVersion: 1}},
+		{"tool-rt-mismatch", "unknown", RuntimeAvailabilityStatus{HealthStatus: "available", IsAvailable: true, CheckedAt: now, ExpiresAt: now.Add(time.Hour), AuthoritativeSource: "settings-monitor", EvidenceRef: "ev-m", ToolVersion: "9.9.9", RuntimeID: "rt-1", ProofVersion: 1}},
+	}
+	cCtx := attachVerifiedStudioConsumerContext(ctx, authProd, "prod")
+	for _, tc := range rtCases {
+		_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, authProd, tc.toolID, nil, nil)
+		if err := unified.ToolStore().UpdateRuntimeAvailability(ctx, "tenant-a", tc.toolID, tc.rt); err != nil {
+			t.Fatalf("UpdateRuntimeAvailability %s: %v", tc.toolID, err)
+		}
+		sk := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-"+tc.toolID, "1.0.0", SkillStateDraft,
+			[]SkillToolDependencyRef{{ToolID: tc.toolID, PinnedVersion: "1.0.0", Required: true}}, nil, nil)
+		res, e := compSvc.ValidateSkillComposition(cCtx, authProd, ValidateSkillCompositionRequest{TenantRef: "tenant-a", SkillID: sk.ID})
+		if e != nil || res.Valid || res.CompositionState != CompositionStatePartial || res.Graph.CompatibilityContext.OverallStatus != tc.wantProv {
+			t.Fatalf("P2-1 case %s expected partial/%s, got state=%q prov=%q err=%v", tc.toolID, tc.wantProv, res.CompositionState, res.Graph.CompatibilityContext.OverallStatus, e)
+		}
+	}
+
+	// 5. P2-2 & P3-3: Diamond re-walk (optional -> required) MUST NOT duplicate edges/incompatibilities or double-count MaskedDependencyCount!
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, authProd, "tool-l2-dep-leaf", nil, nil)
+	_, _ = verSvc.CreateToolVersion(ctx, authProd, CreateToolVersionRequest{TenantRef: "tenant-a", ToolID: "tool-l2-dep-leaf", BaseVersion: "1.0.0", NewVersion: "2.0.0", Reason: "v2"})
+	_, _ = verSvc.DeprecateToolVersion(ctx, authProd, DeprecateToolVersionRequest{TenantRef: "tenant-a", ToolID: "tool-l2-dep-leaf", ToolVersion: "1.0.0", ReplacementVersion: "2.0.0", Reason: "dep"})
+	leafD := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-d-leaf", "1.0.0", SkillStateAvailable,
+		[]SkillToolDependencyRef{{ToolID: "tool-l2-dep-leaf", PinnedVersion: "1.0.0", Required: true}}, nil, nil)
+	midOpt := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-d-opt", "1.0.0", SkillStateAvailable, nil,
+		[]SkillDependencyRef{{SkillID: leafD.ID, PinnedVersion: "1.0.0", Required: true}}, nil)
+	midReq := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-d-req", "1.0.0", SkillStateAvailable, nil,
+		[]SkillDependencyRef{{SkillID: leafD.ID, PinnedVersion: "1.0.0", Required: true}}, nil)
+	rootD := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-d-root", "1.0.0", SkillStateDraft, nil,
+		[]SkillDependencyRef{
+			{SkillID: midOpt.ID, PinnedVersion: "1.0.0", Required: false},
+			{SkillID: midReq.ID, PinnedVersion: "1.0.0", Required: true},
+		}, nil)
+	noVerReader := NewAuthContext("no-ver", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead, PermStudioSkillRead).WithEnvironment("prod", "prod")
+	gD, gDErr := compSvc.InspectSkillCompositionGraph(cCtx, noVerReader, InspectSkillCompositionRequest{TenantRef: "tenant-a", SkillID: rootD.ID})
+	if gDErr != nil {
+		t.Fatalf("diamond inspect: %v", gDErr)
+	}
+	// Exactly 1 edge leafD -> tool-l2-dep-leaf, 1 incompatibility for tool-l2-dep-leaf, MaskedDependencyCount == 1, and in-scope Tool node.Masked == false (P3-3)!
+	leafToolEdges, depIncomp := 0, 0
+	for _, ed := range gD.Edges {
+		if ed.FromNodeID == "skill:skill-d-leaf@1.0.0" && ed.ToNodeID == "tool:tool-l2-dep-leaf@1.0.0" {
+			leafToolEdges++
+			if !ed.EffectiveRequired {
+				t.Fatalf("P2-2 diamond edge failed to upgrade EffectiveRequired: %+v", ed)
+			}
+		}
+	}
+	for _, inc := range gD.Incompatibilities {
+		if inc.RefID == "tool-l2-dep-leaf" {
+			depIncomp++
+		}
+	}
+	if leafToolEdges != 1 || depIncomp != 1 || gD.MaskedDependencyCount != 1 {
+		t.Fatalf("P2-2 diamond deduplication failed: edges=%d incomp=%d masked=%d", leafToolEdges, depIncomp, gD.MaskedDependencyCount)
+	}
+	for _, nd := range gD.Nodes {
+		if nd.RefID == "tool-l2-dep-leaf" && (nd.Masked || nd.InspectPath == "" || nd.MaskReason == "") {
+			t.Fatalf("P3-3 in-scope deprecated Tool should keep InspectPath with MaskReason and Masked=false: %+v", nd)
+		}
+	}
+
+	// 6. P2-3: CorrelationID charset rejected if not a valid store identifier, AND CAP-STD-015 binding ExpectedSecretType takes precedence over bare Dependency!
+	if _, e := compSvc.InspectSkillCompositionGraph(cCtx, authProd, InspectSkillCompositionRequest{TenantRef: "tenant-a", SkillID: skProd.ID, CorrelationID: "req:trace/1"}); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P2-3 invalid correlation_id charset expected 400, got %v", e)
+	}
+	setAdmin := platformsettings.NewAuthContext("set-admin", "tenant-a", platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("prod", "prod").WithStepUp(now.Add(-time.Minute), "su-std011-1")
+	if _, rErr := secSvc.RegisterSecretReference(ctx, setAdmin, platformsettings.RegisterSecretReferenceRequest{
+		TenantID: "tenant-a", EnvironmentID: "prod", RefID: "sec-api-key", Purpose: "API Key binding test",
+		SecretType: "api-token", OpaqueLocator: "opaque:prod-api-01", AllowedConsumers: []string{"cmdr-studio"},
+		AllowedScopes: []string{"read"}, InitialState: platformsettings.SecretRefStateActive, ExpiresAt: now.Add(2 * time.Hour),
+	}); rErr != nil {
+		t.Fatalf("RegisterSecretReference: %v", rErr)
+	}
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, authProd, "tool-sec-bind",
+		[]Dependency{{Kind: "secret-reference", RefID: "sec-api-key"}}, nil)
+	if _, bErr := depBoundary.BindDependencyReference(cCtx, authProd, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", AssetID: "tool-sec-bind", AssetKind: AssetKindTool, AssetVersion: "1.0.0",
+		RefID: "sec-api-key", Kind: StudioDepKindSecretReference, Purpose: "strict oauth binding",
+		ExpectedSecretType: "api-token", RequiredScope: "read",
+	}); bErr != nil {
+		t.Fatalf("BindDependencyReference: %v", bErr)
+	}
+	// Tighten binding ExpectedSecretType in store (simulating secret rotation/type drift) so ValidateDependencyAvailability rejects mismatch!
+	depBoundary.store.mu.Lock()
+	for _, b := range depBoundary.store.bindings {
+		if b.AssetID == "tool-sec-bind" && b.RefID == "sec-api-key" {
+			b.ExpectedSecretType = "oauth-token"
+		}
+	}
+	depBoundary.store.mu.Unlock()
+	skSec := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-sec-bind", "1.0.0", SkillStateDraft,
+		[]SkillToolDependencyRef{{ToolID: "tool-sec-bind", PinnedVersion: "1.0.0", Required: true}}, nil, nil)
+	resSec, sErr := compSvc.ValidateSkillComposition(cCtx, authProd, ValidateSkillCompositionRequest{TenantRef: "tenant-a", SkillID: skSec.ID})
+	if sErr != nil || resSec.CompositionState != CompositionStateIncompatible {
+		t.Fatalf("P2-3 binding ExpectedSecretType mismatch must yield incompatible (not dropped by bare Dependency), got %+v err=%v", resSec, sErr)
+	}
+
+	// 7. P3-1 & P3-4: Child AI-powered skill with missing fallback rejected even when AIEnabled=true, AND empty PermissionLimits rejected!
+	childAIBad := &SkillDefinition{
+		ID: "skill-child-ai-bad", Name: "child-ai-bad", DisplayName: "Child AI Bad", TenantID: "tenant-a", EnvironmentID: "prod",
+		Purpose: "p", BehaviorSummary: "b", Owner: Owner{OwnerID: "o1", OwnerName: "O1", OwnerType: "team"},
+		IntendedConsumers: []string{"investigate"}, FunctionalState: SkillStateAvailable,
+		Version: VersionInfo{VersionID: "v1.0.0", SemVer: "1.0.0"}, Revision: 1,
+		Constraints: SkillConstraints{PermissionLimits: []string{"perm.studio.skill.read"}, IsAIPowered: true, HasNonAIFallback: false},
+		CreatedAt:   now, UpdatedAt: now,
+	}
+	_ = skillStore.Create(ctx, childAIBad)
+	skParAI := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-par-ai", "1.0.0", SkillStateDraft, nil,
+		[]SkillDependencyRef{{SkillID: childAIBad.ID, PinnedVersion: "1.0.0", Required: true}}, nil)
+	if r, e := compSvc.ValidateSkillComposition(cCtx, authProd, ValidateSkillCompositionRequest{TenantRef: "tenant-a", SkillID: skParAI.ID, AIEnabled: true}); e != nil || r.CompositionState != CompositionStateIncompatible {
+		t.Fatalf("P3-1 child AI missing fallback with AIEnabled=true expected incompatible, got %+v err=%v", r, e)
+	}
+	if _, e := compSvc.UpdateSkillCompositionDraft(cCtx, authProd, UpdateSkillCompositionDraftRequest{
+		TenantRef: "tenant-a", SkillID: skProd.ID, ExpectedRevision: skProd.Revision,
+		Constraints: &SkillConstraints{PermissionLimits: []string{"  ", ""}}, Reason: "empty perms",
+	}); e == nil || e.HTTPStatus != 400 {
+		t.Fatalf("P3-4 empty PermissionLimits expected 400, got %v", e)
 	}
 }

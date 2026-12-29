@@ -1032,6 +1032,12 @@ func renderStudioSkillDetailHTML(
 				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
 				b.WriteString(`<label>Preconditions (CSV) <input name="preconditions" value="` + escStudio(strings.Join(skill.Preconditions, ", ")) + `"></label>`)
+				b.WriteString(`<label>Add Tool Dep ID <input name="tool_dep_0_tool_id"></label><label>Version <input name="tool_dep_0_pinned_version"></label><label>Required <select name="tool_dep_0_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="tool_dep_0_purpose"></label>`)
+				b.WriteString(`<label>Add Skill Dep ID <input name="skill_dep_0_skill_id"></label><label>Version <input name="skill_dep_0_pinned_version"></label><label>Required <select name="skill_dep_0_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="skill_dep_0_purpose"></label>`)
+				b.WriteString(`<label>Reject Cycle Candidates <select name="reject_cycle_candidates"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Clear Tool Deps <select name="clear_tool_dependencies"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Clear Skill Deps <select name="clear_skill_dependencies"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Clear Preconditions <select name="clear_preconditions"><option value="false">false</option><option value="true">true</option></select></label>`)
 				b.WriteString(`<label>Reason <input name="reason" required></label>`)
 				b.WriteString(`<button type="submit"` + studioDisabledAttr(offline) + `>Update Composition Draft</button></form>`)
 			}

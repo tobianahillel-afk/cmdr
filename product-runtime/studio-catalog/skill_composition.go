@@ -349,6 +349,9 @@ func (s *SkillCompositionService) nowUTC() time.Time {
 }
 
 func (s *SkillCompositionService) nextID(prefix string) string {
+	if s == nil {
+		return fmt.Sprintf("%s-%s-0", prefix, GenerateCorrelationID())
+	}
 	s.mu.Lock()
 	s.seq++
 	n := s.seq
@@ -361,13 +364,27 @@ func (s *SkillCompositionService) resolveCorr(raw string) (string, *ErrorEnvelop
 	if c == "" {
 		return s.nextID("corr-std011"), nil
 	}
-	if hasControlRune(raw) || containsPotentialSecretLiteral(c) || len(c) > 128 {
+	if hasControlRune(raw) || containsPotentialSecretLiteral(c) || len(c) > 128 || validateStoreIdentifier(c, "correlation_id") != nil {
 		return "", NewError(ErrorCodeInvalidInput, "invalid correlation_id", GenerateCorrelationID(), 400, false)
 	}
 	return c, nil
 }
 
+func validateCompositionReqEnv(auth AuthContext, rawEnv, corrID string) (string, *ErrorEnvelope) {
+	reqEnv := strings.TrimSpace(rawEnv)
+	if reqEnv == "" {
+		return "", nil
+	}
+	if hasControlRune(rawEnv) || validateStoreIdentifier(reqEnv, "environment_id") != nil || isWildcardScopeSelector(reqEnv) || !EnvironmentVisibleToCaller(auth, reqEnv) {
+		return "", NewError(ErrorCodeCrossScopeBlocked, "environment scope is invalid or not authorized for caller", corrID, 403, false)
+	}
+	return reqEnv, nil
+}
+
 func (s *SkillCompositionService) appendAudit(rec SkillCompositionAuditRecord) {
+	if s == nil {
+		return
+	}
 	rec.ActorPrincipalID = sanitizeAuditActor(rec.ActorPrincipalID)
 	if containsPotentialSecretLiteral(rec.Reason) || hasControlRune(rec.Reason) {
 		rec.Reason = "[REDACTED]"
@@ -629,7 +646,9 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 	nodes := make([]SkillCompositionNode, 0)
 	nodeIndex := make(map[string]int)
 	edges := make([]SkillCompositionEdge, 0)
+	edgeIndex := make(map[string]int)
 	incompatibilities := make([]SkillCompositionIncompatibility, 0)
+	incompatIndex := make(map[string]int)
 	var cyclePaths [][]string
 	var issues []ValidationIssue
 	var missingDeps []string
@@ -675,10 +694,60 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 			if n.Depth < nodes[idx].Depth {
 				nodes[idx].Depth = n.Depth
 			}
+			if n.Masked {
+				nodes[idx].Masked = true
+			}
+			if n.MaskReason != "" && nodes[idx].MaskReason == "" {
+				nodes[idx].MaskReason = n.MaskReason
+			}
 			return
 		}
 		nodeIndex[n.NodeID] = len(nodes)
 		nodes = append(nodes, n)
+	}
+
+	upsertEdge := func(e SkillCompositionEdge) {
+		k := e.FromNodeID + "|" + e.ToNodeID + "|" + e.DependencyType
+		if idx, exists := edgeIndex[k]; exists {
+			if e.EffectiveRequired {
+				edges[idx].EffectiveRequired = true
+			}
+			if e.Required {
+				edges[idx].Required = true
+			}
+			if e.Direct {
+				edges[idx].Direct = true
+				edges[idx].Transitive = false
+			}
+			if e.Depth < edges[idx].Depth {
+				edges[idx].Depth = e.Depth
+			}
+			if e.Masked {
+				edges[idx].Masked = true
+				edges[idx].Purpose = ""
+			}
+			return
+		}
+		edgeIndex[k] = len(edges)
+		edges = append(edges, e)
+	}
+
+	upsertIncompat := func(inc SkillCompositionIncompatibility) {
+		k := inc.Code + "|" + inc.Kind + "|" + inc.RefID + "|" + inc.PinnedVersion
+		if idx, exists := incompatIndex[k]; exists {
+			if inc.Required {
+				incompatibilities[idx].Required = true
+			}
+			if inc.Severity == "error" {
+				incompatibilities[idx].Severity = "error"
+			}
+			if inc.ReplacementRef != nil && incompatibilities[idx].ReplacementRef == nil {
+				incompatibilities[idx].ReplacementRef = inc.ReplacementRef
+			}
+			return
+		}
+		incompatIndex[k] = len(incompatibilities)
+		incompatibilities = append(incompatibilities, inc)
 	}
 
 	// Root parent node
@@ -840,7 +909,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				node.Status = "incompatible-version"
 				edge.Status = node.Status
 				addIncompat("tool:" + tRef)
-				incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+				upsertIncompat(SkillCompositionIncompatibility{
 					Code: "unpinned-tool-version", Kind: "tool", RefID: tID, PinnedVersion: tVer,
 					Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 					Reason: fmt.Sprintf("Tool dependency %q must specify an exact pinned version (no floating tags)", tRef),
@@ -863,8 +932,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				edge.Status = "denied-masked"
 				edge.Masked = true
 				edge.Purpose = ""
-				maskedCount++
-				incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+				upsertIncompat(SkillCompositionIncompatibility{
 					Code: "restricted-tool-dependency", Kind: "tool", RefID: tID, PinnedVersion: tVer,
 					Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 					Reason: "Referenced Tool metadata is restricted in caller environment scope",
@@ -879,15 +947,39 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 					hasPartialOrDegraded = true
 				}
 
+			case toolDef != nil && (!dependencyEnvCompatible(cur.EnvironmentID, toolDef.EnvironmentID) || !dependencyEnvCompatible(parent.EnvironmentID, toolDef.EnvironmentID)):
+				// Cross-environment Tool dependency visible to a multi-env caller is strictly incompatible with parent/current Skill environment (P1-2).
+				node.DisplayName = toolDef.DisplayName
+				node.OwnerDisplay = formatOwnerDisplaySafe(toolDef.Owner)
+				node.LifecycleState = string(toolDef.FunctionalState)
+				node.CanonicalState = "cross-env-incompatible"
+				node.Status = "cross-env-incompatible"
+				edge.Status = "cross-env-incompatible"
+				addIncompat("tool:" + tRef)
+				upsertIncompat(SkillCompositionIncompatibility{
+					Code: "cross-env-tool-dependency", Kind: "tool", RefID: tID, PinnedVersion: tVer,
+					Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
+					Reason: fmt.Sprintf("Referenced Tool %q belongs to incompatible environment %q (parent environment %q)", tRef, toolDef.EnvironmentID, parent.EnvironmentID),
+				})
+				if effReq {
+					hasBlocked = true
+					issues = append(issues, ValidationIssue{
+						Field: "tool_dependencies", Code: "cross-env-tool-dependency", Severity: "error",
+						Message: fmt.Sprintf("Required Tool dependency %q is in an incompatible environment", tRef),
+					})
+				} else {
+					hasPartialOrDegraded = true
+				}
+
 			case toolDef == nil:
-				if otherAny != nil && EnvironmentVisibleToCaller(auth, otherAny.EnvironmentID) {
+				if otherAny != nil && EnvironmentVisibleToCaller(auth, otherAny.EnvironmentID) && dependencyEnvCompatible(cur.EnvironmentID, otherAny.EnvironmentID) && dependencyEnvCompatible(parent.EnvironmentID, otherAny.EnvironmentID) {
 					node.DisplayName = otherAny.DisplayName
 					node.OwnerDisplay = formatOwnerDisplaySafe(otherAny.Owner)
 					node.CanonicalState = "incompatible-version"
 					node.Status = "incompatible-version"
 					edge.Status = node.Status
 					addIncompat("tool:" + tRef)
-					incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+					upsertIncompat(SkillCompositionIncompatibility{
 						Code: "tool-version-mismatch", Kind: "tool", RefID: tID, PinnedVersion: tVer,
 						Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 						Reason: fmt.Sprintf("Pinned Tool version %q does not exist (no silent upgrade to latest %s)", tRef, canonicalToolVersionKey(otherAny)),
@@ -932,9 +1024,8 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				if canReadVersionMeta {
 					repRef = buildReplacementRef(toolDef)
 				} else if toolDef.FunctionalState == ToolStateDeprecated || toolDef.FunctionalState == ToolStateSuperseded {
-					node.Masked = true
+					// P3-3: Keep node.Masked=false so HTML & JSON InspectPath stay consistent for in-scope Tools while recording masked migration metadata.
 					node.MaskReason = "version-migration-metadata-requires-version-read"
-					maskedCount++
 				}
 
 				switch toolDef.FunctionalState {
@@ -943,7 +1034,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				case ToolStateDeprecated:
 					node.Status = "deprecated"
 					hasPartialOrDegraded = true
-					incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+					upsertIncompat(SkillCompositionIncompatibility{
 						Code: "tool-version-deprecated", Kind: "tool", RefID: tID, PinnedVersion: tVer,
 						Required: effReq, Severity: "warning",
 						Reason:         fmt.Sprintf("Pinned Tool %q is deprecated; exact version retained with zero silent upgrade", tRef),
@@ -952,7 +1043,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				case ToolStateSuperseded:
 					node.Status = "superseded"
 					addIncompat("tool:" + tRef)
-					incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+					upsertIncompat(SkillCompositionIncompatibility{
 						Code: "tool-version-superseded", Kind: "tool", RefID: tID, PinnedVersion: tVer,
 						Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 						Reason:         fmt.Sprintf("Pinned Tool %q is superseded; explicit designer migration required (no silent upgrade)", tRef),
@@ -970,7 +1061,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				default: // disabled, retired-reference, draft, review-ready
 					node.Status = "unavailable"
 					addMissing("tool:" + tRef)
-					incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+					upsertIncompat(SkillCompositionIncompatibility{
 						Code: "tool-version-unavailable", Kind: "tool", RefID: tID, PinnedVersion: tVer,
 						Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 						Reason: fmt.Sprintf("Pinned Tool %q is in state %q and unavailable for composition", tRef, canonState),
@@ -991,7 +1082,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				}
 			}
 			upsertNode(node)
-			edges = append(edges, edge)
+			upsertEdge(edge)
 		}
 
 		// 2. Evaluate child Skill dependencies declared on cur
@@ -1060,13 +1151,13 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 					Severity: "error",
 					Message:  fmt.Sprintf("Cycle candidate detected in Skill composition graph: %s", strings.Join(cyclePath, " -> ")),
 				})
-				incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+				upsertIncompat(SkillCompositionIncompatibility{
 					Code: "skill-cycle-candidate", Kind: "skill", RefID: cID, PinnedVersion: cVer,
 					Required: effReq, Severity: "error",
 					Reason: fmt.Sprintf("Cyclic dependency path detected: %s", strings.Join(cyclePath, " -> ")),
 				})
 				upsertNode(node)
-				edges = append(edges, edge)
+				upsertEdge(edge)
 				continue
 			}
 
@@ -1083,21 +1174,21 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 					hasPartialOrDegraded = true
 				}
 				upsertNode(node)
-				edges = append(edges, edge)
+				upsertEdge(edge)
 				continue
 			}
 
 			childSkill, cErr := s.skillStore.GetByVersion(ctx, cur.TenantID, cID, cVer)
 			if cErr != nil || childSkill == nil {
 				latestChild, _ := s.skillStore.Get(ctx, cur.TenantID, cID)
-				if latestChild != nil && EnvironmentVisibleToCaller(auth, latestChild.EnvironmentID) {
+				if latestChild != nil && EnvironmentVisibleToCaller(auth, latestChild.EnvironmentID) && dependencyEnvCompatible(cur.EnvironmentID, latestChild.EnvironmentID) && dependencyEnvCompatible(parent.EnvironmentID, latestChild.EnvironmentID) {
 					node.DisplayName = latestChild.DisplayName
 					node.OwnerDisplay = formatOwnerDisplaySafe(latestChild.Owner)
 					node.CanonicalState = "incompatible-version"
 					node.Status = "incompatible-version"
 					edge.Status = node.Status
 					addIncompat("skill:" + cKey)
-					incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+					upsertIncompat(SkillCompositionIncompatibility{
 						Code: "skill-version-mismatch", Kind: "skill", RefID: cID, PinnedVersion: cVer,
 						Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 						Reason: fmt.Sprintf("Pinned child Skill %q not found (no silent substitution to %s)", cKey, latestChild.Version.SemVer),
@@ -1129,7 +1220,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 					}
 				}
 				upsertNode(node)
-				edges = append(edges, edge)
+				upsertEdge(edge)
 				continue
 			}
 
@@ -1145,8 +1236,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				edge.Status = "denied-masked"
 				edge.Masked = true
 				edge.Purpose = ""
-				maskedCount++
-				incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+				upsertIncompat(SkillCompositionIncompatibility{
 					Code: "restricted-skill-dependency", Kind: "skill", RefID: cID, PinnedVersion: cVer,
 					Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 					Reason: "Referenced child Skill metadata is restricted in caller environment scope",
@@ -1161,7 +1251,35 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 					hasPartialOrDegraded = true
 				}
 				upsertNode(node)
-				edges = append(edges, edge)
+				upsertEdge(edge)
+				continue
+			}
+
+			if !dependencyEnvCompatible(cur.EnvironmentID, childSkill.EnvironmentID) || !dependencyEnvCompatible(parent.EnvironmentID, childSkill.EnvironmentID) {
+				// Multi-env caller cross-environment child Skill is strictly incompatible with parent/current Skill environment (P1-2); do not recurse.
+				node.DisplayName = childSkill.DisplayName
+				node.OwnerDisplay = formatOwnerDisplaySafe(childSkill.Owner)
+				node.LifecycleState = string(childSkill.FunctionalState)
+				node.CanonicalState = "cross-env-incompatible"
+				node.Status = "cross-env-incompatible"
+				edge.Status = "cross-env-incompatible"
+				addIncompat("skill:" + cKey)
+				upsertIncompat(SkillCompositionIncompatibility{
+					Code: "cross-env-skill-dependency", Kind: "skill", RefID: cID, PinnedVersion: cVer,
+					Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
+					Reason: fmt.Sprintf("Referenced child Skill %q belongs to incompatible environment %q (parent environment %q)", cKey, childSkill.EnvironmentID, parent.EnvironmentID),
+				})
+				if effReq {
+					hasBlocked = true
+					issues = append(issues, ValidationIssue{
+						Field: "skill_dependencies", Code: "cross-env-skill-dependency", Severity: "error",
+						Message: fmt.Sprintf("Required child Skill %q is in an incompatible environment", cKey),
+					})
+				} else {
+					hasPartialOrDegraded = true
+				}
+				upsertNode(node)
+				upsertEdge(edge)
 				continue
 			}
 
@@ -1177,7 +1295,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 			case SkillStateDeprecated:
 				node.Status = "deprecated"
 				hasPartialOrDegraded = true
-				incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+				upsertIncompat(SkillCompositionIncompatibility{
 					Code: "skill-deprecated", Kind: "skill", RefID: cID, PinnedVersion: cVer,
 					Required: effReq, Severity: "warning",
 					Reason: fmt.Sprintf("Child Skill %q is deprecated; pinned version retained without silent replacement", cKey),
@@ -1185,7 +1303,7 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 			case SkillStateSuperseded:
 				node.Status = "superseded"
 				addIncompat("skill:" + cKey)
-				incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+				upsertIncompat(SkillCompositionIncompatibility{
 					Code: "skill-superseded", Kind: "skill", RefID: cID, PinnedVersion: cVer,
 					Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
 					Reason: fmt.Sprintf("Child Skill %q is superseded by %q; explicit update required", cKey, childSkill.SupersededBy),
@@ -1208,22 +1326,30 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 					hasPartialOrDegraded = true
 				}
 			}
-			if !aiEnabled && childSkill.Constraints.IsAIPowered && !childSkill.Constraints.HasNonAIFallback {
+			// P3-1: Full parity with parent Skill & SkillService for AI-powered non-AI fallback contract rules.
+			if childSkill.Constraints.IsAIPowered && !childSkill.Constraints.HasNonAIFallback {
 				addIncompat("skill:" + cKey)
-				incompatibilities = append(incompatibilities, SkillCompositionIncompatibility{
+				upsertIncompat(SkillCompositionIncompatibility{
 					Code: "child-skill-ai-fallback-missing", Kind: "skill", RefID: cID, PinnedVersion: cVer,
 					Required: effReq, Severity: ternaryStr(effReq, "error", "warning"),
-					Reason: fmt.Sprintf("Child Skill %q is AI-powered with no non-AI fallback while AI is off", cKey),
+					Reason: fmt.Sprintf("Child Skill %q is AI-powered with no deterministic non-AI fallback (REQ-PROD-016)", cKey),
 				})
 				if effReq {
 					hasRequiredIncompat = true
 				} else {
 					hasPartialOrDegraded = true
 				}
+			} else if !aiEnabled && childSkill.Constraints.IsAIPowered && strings.TrimSpace(childSkill.Constraints.NonAIFallbackDescription) == "" {
+				hasPartialOrDegraded = true
+				upsertIncompat(SkillCompositionIncompatibility{
+					Code: "child-skill-ai-off-fallback-undocumented", Kind: "skill", RefID: cID, PinnedVersion: cVer,
+					Required: effReq, Severity: "warning",
+					Reason: fmt.Sprintf("Child Skill %q is AI-powered with blank non-AI fallback description while AI is off", cKey),
+				})
 			}
 			edge.Status = node.Status
 			upsertNode(node)
-			edges = append(edges, edge)
+			upsertEdge(edge)
 
 			// Recurse if unseen or upgraded from optional -> effectiveRequired (F05 diamond parity)
 			prevReq, seen := visitedStrength[cKey]
@@ -1270,16 +1396,8 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 			requiredScope      string
 		}
 		var targets []depTarget
-		for _, pr := range td.ProviderRefs {
-			if k := mapToolDepKindToStudioKind(pr.ProviderType); k != "" && strings.TrimSpace(pr.ProviderID) != "" {
-				targets = append(targets, depTarget{refID: strings.TrimSpace(pr.ProviderID), kind: k})
-			}
-		}
-		for _, d := range td.Dependencies {
-			if k := mapToolDepKindToStudioKind(d.Kind); k != "" && strings.TrimSpace(d.RefID) != "" {
-				targets = append(targets, depTarget{refID: strings.TrimSpace(d.RefID), kind: k})
-			}
-		}
+		// P2-3: Collect CAP-STD-015 Studio bindings FIRST so stricter ExpectedSecretType / RequiredScope
+		// constraints are preserved when deduplicating against declared ProviderRefs & Dependencies.
 		if s.boundaries != nil {
 			for _, b := range s.boundaries.listBindingsForAssetVersion(parent.TenantID, td.ID, AssetKindTool, canonVer, strings.TrimSpace(td.Version.VersionID), effEnv) {
 				targets = append(targets, depTarget{
@@ -1288,6 +1406,16 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 					expectedSecretType: b.ExpectedSecretType,
 					requiredScope:      b.RequiredScope,
 				})
+			}
+		}
+		for _, pr := range td.ProviderRefs {
+			if k := mapToolDepKindToStudioKind(pr.ProviderType); k != "" && strings.TrimSpace(pr.ProviderID) != "" {
+				targets = append(targets, depTarget{refID: strings.TrimSpace(pr.ProviderID), kind: k})
+			}
+		}
+		for _, d := range td.Dependencies {
+			if k := mapToolDepKindToStudioKind(d.Kind); k != "" && strings.TrimSpace(d.RefID) != "" {
+				targets = append(targets, depTarget{refID: strings.TrimSpace(d.RefID), kind: k})
 			}
 		}
 
@@ -1364,7 +1492,6 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 				st.CheckedAt = nil
 				st.ExpiresAt = nil
 				st.Reason = "Settings dependency metadata is unauthorized/restricted (masked)"
-				maskedCount++
 				if entry.required {
 					hasBlocked = true
 				} else {
@@ -1378,18 +1505,57 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 			providers = append(providers, st)
 		}
 
-		// Also check Tool's own RuntimeAvailability staleness if previously attested (never fabricate fresh if stale!)
-		rtStatus, rtOK := evaluateToolRuntimeHealthProof(td, td.RuntimeAvailability, now, DefaultRuntimeHealthMaxAge)
-		if !rtOK && rtStatus.HealthStatus == "stale" {
-			provHasStale = true
-			hasStale = true
-			hasPartialOrDegraded = true
-			addStale("tool-runtime:" + tRef)
+		// P2-1: Check Tool's own attested RuntimeAvailability proof for ALL non-OK states (stale, degraded, unavailable, unverified/mismatch)!
+		if isRuntimeAvailabilityAttested(td.RuntimeAvailability) {
+			rtStatus, rtOK := evaluateToolRuntimeHealthProof(td, td.RuntimeAvailability, now, DefaultRuntimeHealthMaxAge)
+			if !rtOK {
+				rtHealth := strings.ToLower(strings.TrimSpace(rtStatus.HealthStatus))
+				reason := strings.TrimSpace(rtStatus.Message)
+				switch rtHealth {
+				case "stale":
+					provHasStale = true
+					hasStale = true
+					hasPartialOrDegraded = true
+					addStale("tool-runtime:" + tRef)
+					if reason == "" {
+						reason = "Tool runtime availability proof is stale"
+					}
+				case "degraded":
+					provHasDegraded = true
+					hasPartialOrDegraded = true
+					if reason == "" {
+						reason = "Tool runtime availability is degraded"
+					}
+				case "unavailable":
+					provHasUnavailable = true
+					hasPartialOrDegraded = true
+					if reason == "" {
+						reason = "Tool runtime availability is unavailable"
+					}
+				default:
+					rtHealth = "unknown"
+					provHasUnknown = true
+					hasPartialOrDegraded = true
+					if reason == "" {
+						reason = "Tool runtime availability proof could not be verified for pinned version/dependencies"
+					}
+				}
+				providers = append(providers, SkillSettingsProviderStatus{
+					RefID:         td.ID,
+					Kind:          "tool-runtime",
+					ViaToolRef:    tRef,
+					SettingsOwner: "Settings",
+					HealthState:   rtHealth,
+					CheckedAt:     timePtrIfNonZero(rtStatus.CheckedAt),
+					ExpiresAt:     timePtrIfNonZero(rtStatus.ExpiresAt),
+					Reason:        reason,
+				})
+			}
 		}
 	}
 
 	overallProvStatus := "none-declared"
-	if len(providers) > 0 || provHasStale {
+	if len(providers) > 0 || provHasStale || provHasDegraded || provHasUnavailable || provHasUnknown {
 		switch {
 		case provHasUnauthorized:
 			overallProvStatus = "unauthorized"
@@ -1405,6 +1571,19 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 			overallProvStatus = "unknown"
 		default:
 			overallProvStatus = "fresh"
+		}
+	}
+
+	// P2-2: Compute MaskedDependencyCount deterministically from unique masked nodes/version-read gates + unique masked providers.
+	maskedCount = 0
+	for _, nd := range nodes {
+		if nd.Masked || nd.MaskReason != "" {
+			maskedCount++
+		}
+	}
+	for _, p := range providers {
+		if p.Masked {
+			maskedCount++
 		}
 	}
 
@@ -1510,20 +1689,30 @@ func (s *SkillCompositionService) InspectSkillCompositionGraph(
 	if corrErr != nil {
 		return nil, corrErr
 	}
+	if s == nil || s.skillStore == nil {
+		return nil, NewError(ErrorCodeInternalError, "skill composition service is unavailable", corr, 500, false)
+	}
 	if errEnv := checkSkillReadAuth(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
+	}
+	reqEnv, envErr := validateCompositionReqEnv(auth, req.EnvironmentID, corr)
+	if envErr != nil {
+		return nil, envErr
 	}
 	tenantID := strings.TrimSpace(req.TenantRef)
 	parent, errEnv := s.resolveParentSkill(ctx, auth, tenantID, req.SkillID, req.Version, corr)
 	if errEnv != nil {
 		return nil, errEnv
 	}
-	effEnv := strings.TrimSpace(req.EnvironmentID)
+	if reqEnv != "" && parent.EnvironmentID != "" && parent.EnvironmentID != reqEnv {
+		return nil, NewAssetNotFoundError(req.SkillID, tenantID, corr)
+	}
+	effEnv := strings.TrimSpace(parent.EnvironmentID)
 	if effEnv == "" {
-		effEnv = strings.TrimSpace(parent.EnvironmentID)
+		effEnv = reqEnv
 	}
 	if effEnv == "" {
-		effEnv = auth.EnvironmentID
+		effEnv = strings.TrimSpace(auth.EnvironmentID)
 	}
 	now := s.nowUTC()
 	graph, _, _, _, _ := s.buildCompositionEvaluation(ctx, auth, parent, effEnv, false, corr, now)
@@ -1561,20 +1750,30 @@ func (s *SkillCompositionService) ValidateSkillComposition(
 	if corrErr != nil {
 		return nil, corrErr
 	}
+	if s == nil || s.skillStore == nil {
+		return nil, NewError(ErrorCodeInternalError, "skill composition service is unavailable", corr, 500, false)
+	}
 	if errEnv := checkSkillReadAuth(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
+	}
+	reqEnv, envErr := validateCompositionReqEnv(auth, req.EnvironmentID, corr)
+	if envErr != nil {
+		return nil, envErr
 	}
 	tenantID := strings.TrimSpace(req.TenantRef)
 	parent, errEnv := s.resolveParentSkill(ctx, auth, tenantID, req.SkillID, req.Version, corr)
 	if errEnv != nil {
 		return nil, errEnv
 	}
-	effEnv := strings.TrimSpace(req.EnvironmentID)
+	if reqEnv != "" && parent.EnvironmentID != "" && parent.EnvironmentID != reqEnv {
+		return nil, NewAssetNotFoundError(req.SkillID, tenantID, corr)
+	}
+	effEnv := strings.TrimSpace(parent.EnvironmentID)
 	if effEnv == "" {
-		effEnv = strings.TrimSpace(parent.EnvironmentID)
+		effEnv = reqEnv
 	}
 	if effEnv == "" {
-		effEnv = auth.EnvironmentID
+		effEnv = strings.TrimSpace(auth.EnvironmentID)
 	}
 	now := s.nowUTC()
 	graph, issues, missingDeps, incompatDeps, staleRefs := s.buildCompositionEvaluation(ctx, auth, parent, effEnv, req.AIEnabled, corr, now)
@@ -1672,8 +1871,15 @@ func (s *SkillCompositionService) UpdateSkillCompositionDraft(
 	if corrErr != nil {
 		return nil, corrErr
 	}
+	if s == nil || s.skillStore == nil {
+		return nil, NewError(ErrorCodeInternalError, "skill composition service is unavailable", corr, 500, false)
+	}
 	if errEnv := checkSkillManageAuth(auth, req.TenantRef, corr); errEnv != nil {
 		return nil, errEnv
+	}
+	reqEnv, envErr := validateCompositionReqEnv(auth, req.EnvironmentID, corr)
+	if envErr != nil {
+		return nil, envErr
 	}
 	if req.ExpectedRevision == 0 {
 		return nil, NewError(ErrorCodeInvalidInput, "expected_revision > 0 is required for optimistic CAS composition update", corr, 400, false)
@@ -1689,6 +1895,9 @@ func (s *SkillCompositionService) UpdateSkillCompositionDraft(
 	existing, errEnv := s.resolveParentSkill(ctx, auth, tenantID, req.SkillID, "", corr)
 	if errEnv != nil {
 		return nil, errEnv
+	}
+	if reqEnv != "" && existing.EnvironmentID != "" && existing.EnvironmentID != reqEnv {
+		return nil, NewAssetNotFoundError(req.SkillID, tenantID, corr)
 	}
 	if existing.Revision != req.ExpectedRevision {
 		return nil, NewError(ErrorCodeConcurrencyConflict, fmt.Sprintf("skill %q revision mismatch: expected %d, current %d", existing.ID, req.ExpectedRevision, existing.Revision), corr, 409, true)
@@ -1744,18 +1953,26 @@ func (s *SkillCompositionService) UpdateSkillCompositionDraft(
 		updated.Preconditions = pres
 	}
 	if req.Constraints != nil {
-		updated.Constraints = req.Constraints.Clone()
+		normC := req.Constraints.Clone()
+		normC.PermissionLimits = trimNonEmptyStrings(normC.PermissionLimits)
+		normC.AILimits = trimNonEmptyStrings(normC.AILimits)
+		normC.ExplicitLimitations = trimNonEmptyStrings(normC.ExplicitLimitations)
+		normC.NonAIFallbackDescription = strings.TrimSpace(normC.NonAIFallbackDescription)
+		if len(normC.PermissionLimits) == 0 {
+			return nil, NewError(ErrorCodeInvalidInput, "constraints.permission_limits must declare at least one permission limit", corr, 400, false)
+		}
+		updated.Constraints = normC
 	}
 	if req.Boundary != nil {
 		updated.Boundary = *req.Boundary
 	}
 
-	effEnv := strings.TrimSpace(req.EnvironmentID)
+	effEnv := strings.TrimSpace(updated.EnvironmentID)
 	if effEnv == "" {
-		effEnv = strings.TrimSpace(updated.EnvironmentID)
+		effEnv = reqEnv
 	}
 	if effEnv == "" {
-		effEnv = auth.EnvironmentID
+		effEnv = strings.TrimSpace(auth.EnvironmentID)
 	}
 
 	now := s.nowUTC()
@@ -1880,6 +2097,9 @@ func (s *SkillCompositionService) ListCompositionAudit(
 	tenantRef, skillID string,
 ) ([]SkillCompositionAuditRecord, *ErrorEnvelope) {
 	corr := s.nextID("corr-std011")
+	if s == nil {
+		return nil, NewError(ErrorCodeInternalError, "skill composition service is unavailable", corr, 500, false)
+	}
 	if errEnv := checkSkillReadAuth(auth, tenantRef, corr); errEnv != nil {
 		return nil, errEnv
 	}
@@ -1985,6 +2205,25 @@ func timePtrIfNonZero(t time.Time) *time.Time {
 	}
 	v := t
 	return &v
+}
+
+func isRuntimeAvailabilityAttested(rt RuntimeAvailabilityStatus) bool {
+	if !rt.CheckedAt.IsZero() || !rt.ExpiresAt.IsZero() || rt.IsAvailable ||
+		strings.TrimSpace(rt.AuthoritativeSource) != "" || strings.TrimSpace(rt.EvidenceRef) != "" {
+		return true
+	}
+	hs := strings.ToLower(strings.TrimSpace(rt.HealthStatus))
+	return hs != "" && hs != "unverified" && hs != "unknown"
+}
+
+func trimNonEmptyStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if tr := strings.TrimSpace(s); tr != "" {
+			out = append(out, tr)
+		}
+	}
+	return out
 }
 
 // Clone returns a deep copy of SkillConstraints so caller mutations never alias store state.
