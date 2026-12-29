@@ -1977,8 +1977,9 @@ func (s *SkillCompositionService) UpdateSkillCompositionDraft(
 
 	now := s.nowUTC()
 	// Evaluate composition deterministically BEFORE persisting so RejectCycleCandidates can fail closed cleanly
+	// regardless of whether an unrelated blocking condition (restricted/cross-env dep) takes aggregate state precedence.
 	graph, issues, missingDeps, incompatDeps, staleRefs := s.buildCompositionEvaluation(ctx, auth, updated, effEnv, false, corr, now)
-	if req.RejectCycleCandidates && graph.CompositionState == CompositionStateCycleCandidate {
+	if req.RejectCycleCandidates && (graph.CompositionState == CompositionStateCycleCandidate || len(graph.CycleCandidatePaths) > 0) {
 		return nil, NewError(ErrorCodeCircularSupersession, "composition edit introduces a transitive cycle-candidate path", corr, 400, false)
 	}
 

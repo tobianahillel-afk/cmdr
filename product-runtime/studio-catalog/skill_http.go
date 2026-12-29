@@ -1032,8 +1032,22 @@ func renderStudioSkillDetailHTML(
 				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
 				b.WriteString(`<label>Preconditions (CSV) <input name="preconditions" value="` + escStudio(strings.Join(skill.Preconditions, ", ")) + `"></label>`)
-				b.WriteString(`<label>Add Tool Dep ID <input name="tool_dep_0_tool_id"></label><label>Version <input name="tool_dep_0_pinned_version"></label><label>Required <select name="tool_dep_0_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="tool_dep_0_purpose"></label>`)
-				b.WriteString(`<label>Add Skill Dep ID <input name="skill_dep_0_skill_id"></label><label>Version <input name="skill_dep_0_pinned_version"></label><label>Required <select name="skill_dep_0_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="skill_dep_0_purpose"></label>`)
+				for i, td := range skill.ToolDependencies {
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_tool_id" value="` + escStudio(td.ToolID) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(td.PinnedVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", td.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(td.Purpose) + `">`)
+				}
+				nextCompTD := len(skill.ToolDependencies)
+				b.WriteString(`<label>Add Tool Dep ID <input name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_tool_id"></label><label>Version <input name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_pinned_version"></label><label>Required <select name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_purpose"></label>`)
+				for i, sd := range skill.SkillDependencies {
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_skill_id" value="` + escStudio(sd.SkillID) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(sd.PinnedVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", sd.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(sd.Purpose) + `">`)
+				}
+				nextCompSD := len(skill.SkillDependencies)
+				b.WriteString(`<label>Add Skill Dep ID <input name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_skill_id"></label><label>Version <input name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_pinned_version"></label><label>Required <select name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_purpose"></label>`)
 				b.WriteString(`<label>Reject Cycle Candidates <select name="reject_cycle_candidates"><option value="false">false</option><option value="true">true</option></select></label>`)
 				b.WriteString(`<label>Clear Tool Deps <select name="clear_tool_dependencies"><option value="false">false</option><option value="true">true</option></select></label>`)
 				b.WriteString(`<label>Clear Skill Deps <select name="clear_skill_dependencies"><option value="false">false</option><option value="true">true</option></select></label>`)

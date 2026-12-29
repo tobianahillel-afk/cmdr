@@ -1267,4 +1267,93 @@ func TestCAPSTD011_L2Round1RemediationRegressions(t *testing.T) {
 	}); e == nil || e.HTTPStatus != 400 {
 		t.Fatalf("P3-4 empty PermissionLimits expected 400, got %v", e)
 	}
+
+	// 8. Codex PR #284 P2-2: RejectCycleCandidates MUST reject a transitive cycle even when an unrelated
+	// restricted/cross-env required dependency causes aggregate CompositionStateBlocked!
+	cycBlockedA := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-cb-a", "1.0.0", SkillStateDraft, nil, nil, nil)
+	cycBlockedB := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-cb-b", "1.0.0", SkillStateDraft, nil,
+		[]SkillDependencyRef{{SkillID: cycBlockedA.ID, PinnedVersion: "1.0.0", Required: true}}, nil)
+	if _, e := compSvc.UpdateSkillCompositionDraft(ctx, authProd, UpdateSkillCompositionDraftRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", SkillID: cycBlockedA.ID, ExpectedRevision: cycBlockedA.Revision,
+		ToolDependencies:      []SkillToolDependencyRef{{ToolID: "tool-l2-stg", PinnedVersion: "1.0.0", Required: true}},
+		SkillDependencies:     []SkillDependencyRef{{SkillID: cycBlockedB.ID, PinnedVersion: "1.0.0", Required: true}},
+		RejectCycleCandidates: true,
+		Reason:                "cycle coexisting with restricted blocked tool must still be rejected",
+	}); e == nil || e.Code != ErrorCodeCircularSupersession {
+		t.Fatalf("Codex P2-2: RejectCycleCandidates must fail closed with circular-supersession even under blocked aggregate state, got %v", e)
+	}
+
+	// 9. Codex PR #284 P2-1: CAP-STD-011 HTML form preserves existing Tool/Skill dependencies via hidden inputs
+	// before rendering the next indexed Add slot so appending a new dependency never discards existing ones!
+	sessions := NewVerifiedStudioSessionResolver().WithClock(clock)
+	catSvc := NewCatalogService(unified.CatalogStore())
+	libFacade := NewLibraryCatalogFacade(catSvc, nil).WithClock(clock)
+	inSvc := NewDefaultToolInputService(unified.ToolStore())
+	outSvc := NewDefaultToolOutputService(NewInMemoryToolOutputContractStore(), unified.ToolStore())
+	eligSvc := NewEligibilityService(unified.ToolStore(), depBoundary).WithClock(clock)
+	callSvc := NewToolCallService(NewInMemoryToolCallStore(), unified.ToolStore(), inSvc, eligSvc).WithClock(clock)
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-codex-p2")
+	h, hErr := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions: sessions, LibraryFacade: libFacade, CatalogSvc: catSvc, ToolStore: unified.ToolStore(),
+		ToolSvc: toolSvc, ToolInputSvc: inSvc, ToolOutputSvc: outSvc, EligibilitySvc: eligSvc,
+		DependencySvc: depBoundary, ToolCallSvc: callSvc, SkillSvc: skillSvc, SkillCompositionSvc: compSvc,
+		CSRFSecret: csrfSecret, Now: clock,
+	})
+	if hErr != nil {
+		t.Fatalf("NewStudioHTTPHandler: %v", hErr)
+	}
+	const tokCodex = "tok-codex-p2-0001"
+	_ = sessions.RegisterSession(tokCodex, authProd, now.Add(time.Hour))
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, authProd, "tool-keep-1", nil, nil)
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, authProd, "tool-add-2", nil, nil)
+	skKeep := std011SeedSkill(t, ctx, skillSvc, authProd, "skill-html-keep", "1.0.0", SkillStateDraft,
+		[]SkillToolDependencyRef{{ToolID: "tool-keep-1", PinnedVersion: "1.0.0", Required: true, Purpose: "keep me"}}, nil, nil)
+	reqHTML := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-html-keep?version=1.0.0", nil)
+	reqHTML.Header.Set("Authorization", "Bearer "+tokCodex)
+	reqHTML.Header.Set("Accept", "text/html")
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET HTML skill-html-keep expected 200, got %d", recHTML.Code)
+	}
+	htmlBody := recHTML.Body.String()
+	idxForm := strings.Index(htmlBody, `data-form="skill-composition-update"`)
+	if idxForm < 0 {
+		t.Fatalf("missing skill-composition-update form in HTML")
+	}
+	compForm := htmlBody[idxForm:]
+	if end := strings.Index(compForm, `</form>`); end > 0 {
+		compForm = compForm[:end]
+	}
+	if !strings.Contains(compForm, `name="tool_dep_0_tool_id" value="tool-keep-1"`) || !strings.Contains(compForm, `name="tool_dep_1_tool_id"`) {
+		t.Fatalf("Codex P2-1: skill-composition-update form must preserve existing tool_dep_0 and expose add slot tool_dep_1, got: %s", compForm)
+	}
+	reqJSON := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-html-keep?version=1.0.0", nil)
+	reqJSON.Header.Set("Authorization", "Bearer "+tokCodex)
+	reqJSON.Header.Set("Accept", "application/json")
+	recJSON := httptest.NewRecorder()
+	h.ServeHTTP(recJSON, reqJSON)
+	var jmap map[string]any
+	_ = json.Unmarshal(recJSON.Body.Bytes(), &jmap)
+	csrfVal, _ := jmap["csrf_token"].(string)
+	vals := url.Values{
+		"_csrf": {csrfVal}, "_ui_flow": {"prg"}, "skill_id": {skKeep.ID}, "expected_revision": {"1"},
+		"tool_dep_0_tool_id": {"tool-keep-1"}, "tool_dep_0_pinned_version": {"1.0.0"}, "tool_dep_0_required": {"true"}, "tool_dep_0_purpose": {"keep me"},
+		"tool_dep_1_tool_id": {"tool-add-2"}, "tool_dep_1_pinned_version": {"1.0.0"}, "tool_dep_1_required": {"true"}, "tool_dep_1_purpose": {"second dep"},
+		"reason": {"append second tool without losing first"},
+	}
+	reqPost := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/composition/update", strings.NewReader(vals.Encode()))
+	reqPost.Header.Set("Authorization", "Bearer "+tokCodex)
+	reqPost.Header.Set("Origin", "https://cmdr.local")
+	reqPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqPost.Header.Set("Accept", "text/html")
+	recPost := httptest.NewRecorder()
+	h.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusSeeOther {
+		t.Fatalf("PRG append expected 303, got %d %s", recPost.Code, recPost.Body.String())
+	}
+	after, _ := skillStore.GetByVersion(ctx, "tenant-a", skKeep.ID, "1.0.0")
+	if after == nil || len(after.ToolDependencies) != 2 {
+		t.Fatalf("Codex P2-1: expected 2 preserved ToolDependencies after HTML append, got %+v", after)
+	}
 }
