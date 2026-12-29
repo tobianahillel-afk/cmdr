@@ -5,7 +5,7 @@
   "certification_lot": "E13-FINAL-004A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+  "reconciled_main_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -26,13 +26,13 @@
     "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
-    "capabilities_formally_ledgered": 13,
-    "capabilities_ledgered_settled": 6,
-    "capabilities_ledgered_in_flight": 7,
-    "ledgered_percent_of_catalog": 2.61,
+    "capabilities_formally_ledgered": 14,
+    "capabilities_ledgered_settled": 14,
+    "capabilities_ledgered_in_flight": 0,
+    "ledgered_percent_of_catalog": 2.81,
     "global_runtime_coverage_percent": 90.94,
-    "work_graph_total_units": 291,
-    "work_graph_accepted_units": 274
+    "work_graph_total_units": 292,
+    "work_graph_accepted_units": 282
   },
   "engaged_summary": {
     "capabilities": 37,
@@ -191,7 +191,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Ledgered via E10-STD-001D-LEDGER; active in_flight reverification E10-STD-001E-REVERIFY during PR #282 (settling in post-merge PR #283); external Shared Search & Govern backends remain external boundaries.",
+      "next_action": "Settled in ledger via E10-STD-001D-LEDGER + E10-STD-001E-REVERIFY (PR #282/#283, 14/14 settled); external Shared Search & Govern backends remain external boundaries.",
       "blocked": 1
     },
     {
@@ -212,7 +212,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Ledgered via E10-STD-002B-LEDGER; active in_flight reverification E10-STD-002C-REVERIFY during PR #282 (settling in post-merge PR #283); resolve OPEN-013/014 external governance.",
+      "next_action": "Settled in ledger via E10-STD-002B-LEDGER + E10-STD-002C-REVERIFY (PR #282/#283, 14/14 settled); resolve OPEN-013/014 external governance.",
       "blocked": 1
     },
     {
@@ -233,7 +233,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Ledgered via E10-STD-003A-TOOL; active in_flight reverification E10-STD-003K-REVERIFY during PR #282 (settling in post-merge PR #283); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-003A-TOOL + E10-STD-003K-REVERIFY (PR #282/#283, 14/14 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -254,7 +254,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Ledgered via E10-STD-004A-INPUT; active in_flight reverification E10-STD-004K-REVERIFY during PR #282 (settling in post-merge PR #283); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-004A-INPUT + E10-STD-004K-REVERIFY (PR #282/#283, 14/14 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -275,7 +275,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Ledgered via E10-STD-005A-OUTPUT; active in_flight reverification E10-STD-005K-REVERIFY during PR #282 (settling in post-merge PR #283); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-005A-OUTPUT + E10-STD-005K-REVERIFY (PR #282/#283, 14/14 settled); only upstream/external blockers remain.",
       "blocked": 2
     },
     {
@@ -296,8 +296,8 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "ledgered": false,
-      "next_action": "Delivered in E10-STD-006A-VERSION (PR #282); formally onboard CAP-STD-006 and settle all 7 Studio reverifications in post-merge settlement PR #283 once main CI passes; STD-4 deployment/promotion and live third-party provider health daemons remain external boundaries."
+      "ledgered": true,
+      "next_action": "Settled and formally onboarded in ledger via E10-STD-006A-VERSION (PR #282/#283, 14/14 settled); STD-4 deployment/promotion, Shared Versioning, and live external provider health daemons remain external boundaries."
     },
     {
       "capability": "CAP-STD-007",
@@ -381,7 +381,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Ledgered via E10-STD-010A-SKILL; active in_flight reverification E10-STD-010D-REVERIFY during PR #282 (settling in post-merge PR #283); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
+      "next_action": "Settled in ledger via E10-STD-010A-SKILL + E10-STD-010D-REVERIFY (PR #282/#283, 14/14 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
     },
     {
       "capability": "CAP-STD-015",
@@ -401,7 +401,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Ledgered via E10-STD-015A-LEDGER; active in_flight reverification E10-STD-015E-REVERIFY during PR #282 (settling in post-merge PR #283); only OPEN-008 & external KMS/Provider connectors remain.",
+      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015E-REVERIFY (PR #282/#283, 14/14 settled); only OPEN-008 & external KMS/Provider connectors remain.",
       "blocked": 2
     },
     {
@@ -1971,7 +1971,7 @@
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_L2Round1Regressions"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-006 creates immutable SemVer Tool snapshots with fresh unverified runtime availability and contract validation, while floating tags, duplicate version registrations, anti-agent boundary violations, and retroactive contract mutations fail closed (asserted in TestCAPSTD006_Given1_DeprecatedToolVersionVisibleWithoutSilentUpgrade, TestCAPSTD006_SecurityRBACTenantEnvFloatingTagsSecretsAndExecutionBlocked).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -1991,7 +1991,7 @@
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_L2Round1Regressions"
       ],
       "expected_behavior": "CMDR Studio CAP-STD-006 maintains distinct deprecated, disabled, superseded, and terminal retired-reference states preserving historical resolvability while rejecting self-supersession, transitive supersession cycles, draft deprecation/retirement, and further transitions on terminal retired-reference versions, with EligibilityService and SkillService treating retired-reference as incompatible/partial without silent substitution (asserted in TestCAPSTD006_DistinctLifecycleStatesAndAtomicSupersessionCycles).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -2010,7 +2010,7 @@
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards"
       ],
       "expected_behavior": "Opening a deprecated pinned Tool version via InspectToolVersionDetail resolves the exact requested version with SilentUpgradePerformed=false, NoSilentUpgrade=true, read-only ReplacementRef, and HistoricalRefResolvable=true, while callers lacking perm.studio.control-room.read see only permission-filtered historical call counts without leaking concrete call IDs (asserted in TestCAPSTD006_Given1_DeprecatedToolVersionVisibleWithoutSilentUpgrade).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -2030,7 +2030,7 @@
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "With AI disabled (AIRequired=false, DeterministicEvaluated=true), CompareToolVersions produces a deterministic comparison matrix classifying breaking vs non-breaking changes across all 8 dimensions, emits SemVerAlignmentWarning when breaking changes ship under a minor/patch bump, and provides a manual migration checklist while rejecting floating version references and unauthorized callers (asserted in TestCAPSTD006_Given3_DeterministicVersionComparisonMatrixWithAIOff).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -2051,7 +2051,7 @@
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "AssessToolCompatibility evaluates Settings provider projections, internal Tool dependencies, self runtime availability proof TTL, optional target-version migration impact, and live Skill/ToolCall/declared consumers with GrantsExecutionAuthorization=false; missing, unwired, degraded, or expired provider/runtime state yields explicit unknown, partial, or stale compatibility while unauthorized callers receive only permission-filtered consumer counts (asserted in TestCAPSTD006_Given2_UnknownAndStaleProviderCompatibilityStaysUnknownOrPartial, TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -2070,7 +2070,7 @@
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "FileToolStore and WAL-backed UnifiedStudioStore persist created versions, deprecation/disable/retire notices, and atomic supersession edges across cold reloads while enforcing contract-field immutability on lifecycle updates (asserted in TestCAPSTD006_DurableFileAndUnifiedStoreWALPersistence).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -2091,7 +2091,7 @@
         "product-runtime/studio-catalog/tool_version_test.go::TestCAPSTD006_CodexP2Regressions"
       ],
       "expected_behavior": "ToolVersionService enforces version read/manage RBAC, isolates versions by tenant and environment with uniform 404 anti-oracle responses, blocks cross-tenant mutations with 403, rejects raw secrets in descriptions/reasons/notices, records scoped §20 audit provenance in ListVersionAudit, and permanently blocks invoke, execute, run, call, and trigger with HTTP 400 execution-blocked (asserted in TestCAPSTD006_SecurityRBACTenantEnvFloatingTagsSecretsAndExecutionBlocked).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -2110,7 +2110,7 @@
         "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD006_UnifiedCMDRWorkspaceVersioningEndToEnd"
       ],
       "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace HTTP/HTML routes render pinned version details, compatibility badges, deterministic comparison matrices, and permission-gated CSRF PRG lifecycle forms surviving cold disk reload, while missing CSRF tokens, malformed JSON, unauthorized version reads, offline mutations, and execution verbs fail closed (asserted in TestCAPSTD006_HTTPAndHTMLPRGWorkflowsAndSecurity, TestCAPSTD006_UnifiedCMDRWorkspaceVersioningEndToEnd).",
-      "audited_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+      "audited_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
       "positive_negative_verified": true
     },
     {
@@ -7894,7 +7894,7 @@
     "reviewer_id": "independent-normative-l2-auditor-b92670e7-6a1d-441d-9242-de99caa8d49c",
     "reviewer_role": "independent-readonly-normative-and-l2-auditor",
     "review_verdict": "APPROVED",
-    "review_commit": "ed70de3449a53dbb34cc8d7ce8c8c32794e7e191",
+    "review_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
     "reviewed_obligations_count": 344,
     "reviewed_complete_count": 278,
     "spec_file_sha256": {
