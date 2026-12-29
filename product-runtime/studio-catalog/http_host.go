@@ -411,9 +411,26 @@ func mapStudioErrToEnvelope(err error) *ErrorEnvelope {
 	}
 }
 
-func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth AuthContext, verb string, skillPath bool) *ErrorEnvelope {
+func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth AuthContext, verb string, path string) *ErrorEnvelope {
 	var err error
-	if skillPath && h.cfg.SkillSvc != nil {
+	if strings.HasPrefix(path, "/studio/tools/versions/") && h.cfg.ToolVersionSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.ToolVersionSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.ToolVersionSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.ToolVersionSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.ToolVersionSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.ToolVersionSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
+	if strings.HasPrefix(path, "/studio/skills") && h.cfg.SkillSvc != nil {
 		switch verb {
 		case "invoke":
 			err = h.cfg.SkillSvc.Invoke(ctx, auth, nil)
@@ -448,8 +465,11 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 }
 
 func (h *studioHTTPHandler) rejectExecutionBlocked(w http.ResponseWriter, r *http.Request, ctx context.Context, auth AuthContext, verb string) {
-	isSkillPath := r != nil && r.URL != nil && strings.HasPrefix(r.URL.Path, "/studio/skills")
-	env := h.invokeServiceBlockedVerb(ctx, auth, verb, isSkillPath)
+	reqPath := ""
+	if r != nil && r.URL != nil {
+		reqPath = r.URL.Path
+	}
+	env := h.invokeServiceBlockedVerb(ctx, auth, verb, reqPath)
 	if env == nil {
 		env = NewExecutionBlockedError(verb, GenerateCorrelationID())
 	}
@@ -870,6 +890,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				ToolVersion:   pinnedSemVer,
 				TargetVersion: compareWith,
 				CorrelationID: corrID,
+				SkipAudit:     true,
 			}); cErr == nil {
 				compat = cm
 				if cm.TargetComparison != nil {
@@ -890,6 +911,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 					FromVersion:   pinnedSemVer,
 					ToVersion:     compareWith,
 					CorrelationID: corrID,
+					SkipAudit:     true,
 				}); cmpErr == nil {
 					comparison = cmpRes
 				} else {
@@ -1434,7 +1456,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
 		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
-			fallback = "/studio/tools/" + in.ToolID
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
 		}
 		res, errEnv := h.cfg.ToolVersionSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
 			TenantRef: auth.TenantID, ToolID: in.ToolID, BaseVersion: in.BaseVersion, NewVersion: in.NewVersion,
@@ -1468,7 +1490,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
 		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
-			fallback = "/studio/tools/" + in.ToolID
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
 		}
 		res, errEnv := h.cfg.ToolVersionSvc.CompareToolVersions(ctx, auth, CompareToolVersionsRequest{
 			TenantRef: auth.TenantID, ToolID: in.ToolID, FromVersion: in.FromVersion,
@@ -1507,7 +1529,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
 		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
-			fallback = "/studio/tools/" + in.ToolID
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
 		}
 		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
 		if envErr != nil {
@@ -1544,7 +1566,15 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
 		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
-			fallback = "/studio/tools/" + in.ToolID
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		if !auth.HasPermission(PermStudioArtifactManage) {
+			writeStudioPostError(w, r, auth, meta, NewPermissionDeniedError(PermStudioArtifactManage, GenerateCorrelationID()), fallback)
+			return
+		}
+		if !auth.HasPermission(PermCmdrStudioVersionManage) {
+			writeStudioPostError(w, r, auth, meta, NewPermissionDeniedError(PermCmdrStudioVersionManage, GenerateCorrelationID()), fallback)
+			return
 		}
 		var targetRet *time.Time
 		if tr := strings.TrimSpace(in.TargetRetirementAt); tr != "" {
@@ -1587,7 +1617,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
 		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
-			fallback = "/studio/tools/" + in.ToolID
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
 		}
 		res, errEnv := h.cfg.ToolVersionSvc.SupersedeToolVersion(ctx, auth, SupersedeToolVersionRequest{
 			TenantRef: auth.TenantID, ToolID: in.ToolID, OlderVersion: in.OlderVersion,
@@ -1617,7 +1647,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
 		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
-			fallback = "/studio/tools/" + in.ToolID
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
 		}
 		res, errEnv := h.cfg.ToolVersionSvc.DisableToolVersion(ctx, auth, ToolVersionLifecycleActionRequest{
 			TenantRef: auth.TenantID, ToolID: in.ToolID, ToolVersion: in.ToolVersion,
@@ -1646,7 +1676,7 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 		}
 		fallback := studioFallbackPathForRoute(p, meta)
 		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
-			fallback = "/studio/tools/" + in.ToolID
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
 		}
 		res, errEnv := h.cfg.ToolVersionSvc.RetireToolVersionReference(ctx, auth, ToolVersionLifecycleActionRequest{
 			TenantRef: auth.TenantID, ToolID: in.ToolID, ToolVersion: in.ToolVersion,

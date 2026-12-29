@@ -1226,6 +1226,15 @@ func mirrorToolIntoCatalog(ctx context.Context, cat *InMemoryStore, tool *ToolDe
 			cur.LifecycleState = projected.LifecycleState
 			cur.FunctionalState = projected.FunctionalState
 		}
+		if projected.Supersession.IsSuperseded && !cur.Supersession.IsSuperseded {
+			cur.Supersession.IsSuperseded = true
+			cur.Supersession.SupersededBy = projected.Supersession.SupersededBy
+			cur.LifecycleState = LifecycleStateSuperseded
+			cur.FunctionalState = FunctionalStateSuperseded
+		}
+		if projected.Supersession.Supersedes != "" && cur.Supersession.Supersedes == "" {
+			cur.Supersession.Supersedes = projected.Supersession.Supersedes
+		}
 		if len(projected.Consumers) > 0 {
 			cur.Consumers = append([]Consumer(nil), projected.Consumers...)
 		}

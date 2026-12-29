@@ -16,11 +16,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxInMemoryVersionAudit = 2048
 
 // Canonical CAP-STD-006 compatibility & lifecycle status labels.
 type ToolCompatibilityStatus string
@@ -147,6 +150,7 @@ type CompareToolVersionsRequest struct {
 	FromVersion   string `json:"from_version"`
 	ToVersion     string `json:"to_version"`
 	CorrelationID string `json:"correlation_id,omitempty"`
+	SkipAudit     bool   `json:"-"` // Internal-only: avoids read-amplification audit flood during passive GET page hydration
 }
 
 // CompareToolVersionsResult is the deterministic CAP-STD-006 version comparison matrix.
@@ -201,6 +205,7 @@ type AssessToolCompatibilityRequest struct {
 	ToolVersion   string `json:"tool_version"`
 	TargetVersion string `json:"target_version,omitempty"` // Optional migration candidate for consumer impact
 	CorrelationID string `json:"correlation_id,omitempty"`
+	SkipAudit     bool   `json:"-"` // Internal-only: avoids read-amplification audit flood during passive GET page hydration
 }
 
 // ToolCompatibilityAssessmentResult is the deterministic Class 1 CAP-STD-006 compatibility verdict.
@@ -426,7 +431,24 @@ func (s *ToolVersionService) appendAudit(rec ToolVersionAuditRecord) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.audit) >= maxInMemoryVersionAudit {
+		// Evict oldest volatile entry to keep memory strictly bounded (Class 2 mutations persist durably in ToolDefinition.AuditTrail).
+		copy(s.audit, s.audit[1:])
+		s.audit[len(s.audit)-1] = rec
+		return
+	}
 	s.audit = append(s.audit, rec)
+}
+
+// parseToolVersionRef splits a canonical "<tool_id>@<version>" reference on the LAST '@',
+// preserving tool IDs that legitimately contain '@' (e.g. "team@dns-tool@2.0.0").
+func parseToolVersionRef(ref string) (toolID, version string, ok bool) {
+	s := strings.TrimSpace(ref)
+	idx := strings.LastIndexByte(s, '@')
+	if idx <= 0 || idx >= len(s)-1 {
+		return "", "", false
+	}
+	return s[:idx], s[idx+1:], true
 }
 
 func snapshotToolDependencyRefs(tool *ToolDefinition) []string {
@@ -521,16 +543,16 @@ func buildReplacementRef(tool *ToolDefinition) *ToolVersionReplacementRef {
 		return &ToolVersionReplacementRef{
 			ToolID:          repID,
 			Version:         repVer,
-			InspectPath:     fmt.Sprintf("/studio/tools/%s?version=%s", repID, repVer),
+			InspectPath:     fmt.Sprintf("/studio/tools/%s?version=%s", url.PathEscape(repID), url.QueryEscape(repVer)),
 			NoSilentUpgrade: true,
 		}
 	}
 	if tool.Supersession.IsSuperseded && strings.TrimSpace(tool.Supersession.SupersededBy) != "" {
-		if idPart, verPart, ok := strings.Cut(strings.TrimSpace(tool.Supersession.SupersededBy), "@"); ok && idPart != "" && verPart != "" {
+		if idPart, verPart, ok := parseToolVersionRef(tool.Supersession.SupersededBy); ok {
 			return &ToolVersionReplacementRef{
 				ToolID:          idPart,
 				Version:         verPart,
-				InspectPath:     fmt.Sprintf("/studio/tools/%s?version=%s", idPart, verPart),
+				InspectPath:     fmt.Sprintf("/studio/tools/%s?version=%s", url.PathEscape(idPart), url.QueryEscape(verPart)),
 				NoSilentUpgrade: true,
 			}
 		}
@@ -1162,21 +1184,23 @@ func (s *ToolVersionService) CompareToolVersions(
 	}
 	now := s.nowTime()
 	res := s.computeDeterministicComparison(ctx, fromTool, toTool, corr, now)
-	s.appendAudit(ToolVersionAuditRecord{
-		EventID:             s.nextID("aud-std006"),
-		Action:              "compare-versions",
-		TenantID:            tenantID,
-		EnvironmentID:       fromTool.EnvironmentID,
-		ToolID:              fromTool.ID,
-		OldVersion:          res.FromVersion,
-		NewVersion:          res.ToVersion,
-		ActorPrincipalID:    auth.PrincipalID,
-		Reason:              "deterministic-version-comparison",
-		CompatibilityResult: string(res.Verdict),
-		DependencySnapshot:  snapshotToolDependencyRefs(toTool),
-		CorrelationID:       corr,
-		Timestamp:           now,
-	})
+	if !req.SkipAudit {
+		s.appendAudit(ToolVersionAuditRecord{
+			EventID:             s.nextID("aud-std006"),
+			Action:              "compare-versions",
+			TenantID:            tenantID,
+			EnvironmentID:       fromTool.EnvironmentID,
+			ToolID:              fromTool.ID,
+			OldVersion:          res.FromVersion,
+			NewVersion:          res.ToVersion,
+			ActorPrincipalID:    auth.PrincipalID,
+			Reason:              "deterministic-version-comparison",
+			CompatibilityResult: string(res.Verdict),
+			DependencySnapshot:  snapshotToolDependencyRefs(toTool),
+			CorrelationID:       corr,
+			Timestamp:           now,
+		})
+	}
 	return res, nil
 }
 
@@ -1484,13 +1508,17 @@ func (s *ToolVersionService) AssessToolCompatibility(
 	permFilteredConsumers := 0
 
 	consumerStatusForState := func() (string, string) {
+		breakingSuffix := ""
+		if targetComp != nil && targetComp.HasBreakingChanges {
+			breakingSuffix = fmt.Sprintf("; migration to %s introduces %d breaking change(s)", targetComp.ToVersion, len(targetComp.BreakingChanges))
+		}
 		switch tool.FunctionalState {
 		case ToolStateDeprecated:
-			return "deprecated-pinned", "Tool version is deprecated; pinned consumer retains exact version without silent upgrade"
+			return "deprecated-pinned", "Tool version is deprecated; pinned consumer retains exact version without silent upgrade" + breakingSuffix
 		case ToolStateSuperseded:
-			return "superseded-pinned", "Tool version is superseded; explicit consumer migration required without silent upgrade"
+			return "superseded-pinned", "Tool version is superseded; explicit consumer migration required without silent upgrade" + breakingSuffix
 		case ToolStateDisabled, ToolStateRetiredReference:
-			return "incompatible", fmt.Sprintf("Tool version is %s; historical ref preserved but new invocations are blocked", tool.FunctionalState)
+			return "incompatible", fmt.Sprintf("Tool version is %s; historical ref preserved but new invocations are blocked", tool.FunctionalState) + breakingSuffix
 		default:
 			if targetComp != nil && targetComp.HasBreakingChanges {
 				return "incompatible", fmt.Sprintf("Migration to %s introduces %d breaking change(s)", targetComp.ToVersion, len(targetComp.BreakingChanges))
@@ -1656,21 +1684,23 @@ func (s *ToolVersionService) AssessToolCompatibility(
 		AssessedAt:                   now,
 	}
 
-	s.appendAudit(ToolVersionAuditRecord{
-		EventID:             s.nextID("aud-std006"),
-		Action:              "assess-compatibility",
-		TenantID:            tenantID,
-		EnvironmentID:       effEnv,
-		ToolID:              tool.ID,
-		OldVersion:          canonVer,
-		NewVersion:          targetVer,
-		ActorPrincipalID:    auth.PrincipalID,
-		Reason:              "deterministic-compatibility-assessment",
-		CompatibilityResult: string(overall),
-		DependencySnapshot:  snapshotToolDependencyRefs(tool),
-		CorrelationID:       corr,
-		Timestamp:           now,
-	})
+	if !req.SkipAudit {
+		s.appendAudit(ToolVersionAuditRecord{
+			EventID:             s.nextID("aud-std006"),
+			Action:              "assess-compatibility",
+			TenantID:            tenantID,
+			EnvironmentID:       effEnv,
+			ToolID:              tool.ID,
+			OldVersion:          canonVer,
+			NewVersion:          targetVer,
+			ActorPrincipalID:    auth.PrincipalID,
+			Reason:              "deterministic-compatibility-assessment",
+			CompatibilityResult: string(overall),
+			DependencySnapshot:  snapshotToolDependencyRefs(tool),
+			CorrelationID:       corr,
+			Timestamp:           now,
+		})
+	}
 	return res, nil
 }
 
@@ -1761,6 +1791,9 @@ func (s *ToolVersionService) CreateToolVersion(
 	if req.Parameters != nil {
 		candidate.Parameters = cloneParameters(req.Parameters)
 		candidate.InputContract = nil // Re-derived cleanly from Parameters
+	} else if candidate.InputContract != nil {
+		// Rebind cloned InputContract to the new immutable version so CAP-STD-004/008 remain valid (P1-1).
+		candidate.InputContract.ToolVersion = newVer
 	}
 	if req.OutputParameters != nil {
 		candidate.OutputParameters = cloneParameters(req.OutputParameters)
@@ -1792,6 +1825,9 @@ func (s *ToolVersionService) CreateToolVersion(
 	}
 	if req.Limitations != nil {
 		candidate.Limitations = cloneStrings(req.Limitations)
+	}
+	if textErr := validateCreateToolVersionTextFields(req, corr); textErr != nil {
+		return nil, textErr
 	}
 
 	// New version starts with unverified decoupled runtime availability (STD-09: never copy old version health proofs!).
@@ -1955,7 +1991,7 @@ func (s *ToolVersionService) DeprecateToolVersion(
 		if repErr != nil {
 			return nil, repErr
 		}
-		if repTool.FunctionalState == ToolStateDisabled || repTool.FunctionalState == ToolStateRetiredReference {
+		if repTool.FunctionalState == ToolStateDraft || repTool.FunctionalState == ToolStateDisabled || repTool.FunctionalState == ToolStateRetiredReference {
 			return nil, NewError(ErrorCodeInvalidMetadata, fmt.Sprintf("replacement version %s@%s cannot be in state %q", repToolID, repVer, repTool.FunctionalState), corr, 400, false)
 		}
 		repVer = canonicalToolVersionKey(repTool)
@@ -2085,6 +2121,9 @@ func (s *ToolVersionService) SupersedeToolVersion(
 		if older.FunctionalState == ToolStateDraft || newer.FunctionalState == ToolStateDraft {
 			return NewError(ErrorCodeInvalidMetadata, "draft versions cannot participate in formal supersession", corr, 400, false)
 		}
+		if older.FunctionalState == ToolStateSuperseded || older.Supersession.IsSuperseded {
+			return NewError(ErrorCodeInvalidMetadata, fmt.Sprintf("tool version %s is already superseded by %q and cannot be re-superseded", oldCanon, older.Supersession.SupersededBy), corr, 400, false)
+		}
 		if older.FunctionalState == ToolStateDisabled || older.FunctionalState == ToolStateRetiredReference {
 			return NewError(ErrorCodeInvalidMetadata, fmt.Sprintf("cannot supersede tool version in state %q (prohibited migration)", older.FunctionalState), corr, 400, false)
 		}
@@ -2092,12 +2131,13 @@ func (s *ToolVersionService) SupersedeToolVersion(
 			return NewError(ErrorCodeInvalidMetadata, fmt.Sprintf("replacement version %s cannot be in state %q", newCanon, newer.FunctionalState), corr, 400, false)
 		}
 		// Detect direct & transitive supersession cycles: walking newer -> SupersededBy must never reach older!
+		// Split on the LAST '@' and verify matching tool.ID prefix so tool IDs containing '@' never bypass cycle checks (P1-2).
 		nextByVer := make(map[string]string, len(allVersions))
 		for _, v := range allVersions {
 			if v == nil || !v.Supersession.IsSuperseded {
 				continue
 			}
-			if _, nextV, ok := strings.Cut(strings.TrimSpace(v.Supersession.SupersededBy), "@"); ok && nextV != "" {
+			if idPart, nextV, ok := parseToolVersionRef(v.Supersession.SupersededBy); ok && idPart == oldRec.ID && nextV != "" {
 				nextByVer[canonicalToolVersionKey(v)] = nextV
 			}
 		}
@@ -2310,7 +2350,126 @@ func (s *ToolVersionService) applyTerminalOrDisableState(
 	return sanitizeToolForHTTP(updated), nil
 }
 
-// ListVersionAudit returns tenant- and environment-filtered CAP-STD-006 §20 provenance audit records.
+// validateCreateToolVersionTextFields enforces secret-free & control-rune-free invariants
+// across all nested metadata fields of CreateToolVersionRequest (P2-1).
+func validateCreateToolVersionTextFields(req CreateToolVersionRequest, corr string) *ErrorEnvelope {
+	checkVal := func(val, field string) *ErrorEnvelope {
+		if val == "" {
+			return nil
+		}
+		if hasControlRune(val) {
+			return NewError(ErrorCodeInvalidInput, fmt.Sprintf("%s contains invalid control characters", field), corr, 400, false)
+		}
+		if looksLikeRawSecret(val) {
+			return NewError(ErrorCodeRestrictedInput, fmt.Sprintf("%s must not contain raw secret values", field), corr, 400, false)
+		}
+		return nil
+	}
+	checkParam := func(p Parameter, prefix string) *ErrorEnvelope {
+		if err := checkVal(p.Name, prefix+".name"); err != nil {
+			return err
+		}
+		if err := checkVal(p.Description, prefix+".description"); err != nil {
+			return err
+		}
+		if s, ok := p.DefaultValue.(string); ok {
+			if err := checkVal(s, prefix+".default_value"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, op := range req.SupportedOperations {
+		if err := checkVal(op, "supported_operations"); err != nil {
+			return err
+		}
+	}
+	for _, op := range req.Operations {
+		if err := checkVal(op.OperationID, "operations.operation_id"); err != nil {
+			return err
+		}
+		if err := checkVal(op.Name, "operations.name"); err != nil {
+			return err
+		}
+		if err := checkVal(op.Description, "operations.description"); err != nil {
+			return err
+		}
+		if err := checkVal(op.SideEffectContext.MutationScope, "operations.mutation_scope"); err != nil {
+			return err
+		}
+		for _, p := range op.Parameters {
+			if err := checkParam(p, "operations.parameters"); err != nil {
+				return err
+			}
+		}
+		for _, p := range op.OutputParameters {
+			if err := checkParam(p, "operations.output_parameters"); err != nil {
+				return err
+			}
+		}
+	}
+	for _, p := range req.Parameters {
+		if err := checkParam(p, "parameters"); err != nil {
+			return err
+		}
+	}
+	for _, p := range req.OutputParameters {
+		if err := checkParam(p, "output_parameters"); err != nil {
+			return err
+		}
+	}
+	for _, d := range req.Dependencies {
+		if err := checkVal(d.Kind, "dependencies.kind"); err != nil {
+			return err
+		}
+		if err := checkVal(d.RefID, "dependencies.ref_id"); err != nil {
+			return err
+		}
+		if err := checkVal(d.VersionConstraint, "dependencies.version_constraint"); err != nil {
+			return err
+		}
+	}
+	for _, c := range req.Consumers {
+		if err := checkVal(c.ConsumerType, "consumers.consumer_type"); err != nil {
+			return err
+		}
+		if err := checkVal(c.ConsumerRef, "consumers.consumer_ref"); err != nil {
+			return err
+		}
+	}
+	if req.SideEffects != nil {
+		if err := checkVal(req.SideEffects.MutationScope, "side_effects.mutation_scope"); err != nil {
+			return err
+		}
+	}
+	for _, lim := range req.Limitations {
+		if err := checkVal(lim, "limitations"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mapPersistedVersionAuditAction(action string) (string, bool) {
+	switch action {
+	case "create-tool-version":
+		return "create-version", true
+	case "deprecate-tool-version":
+		return "deprecate-version", true
+	case "supersede-tool-version":
+		return "supersede-version", true
+	case "disable-tool-version":
+		return "disable-version", true
+	case "retire-tool-version-reference":
+		return "retire-reference", true
+	default:
+		return "", false
+	}
+}
+
+// ListVersionAudit returns tenant- and environment-filtered CAP-STD-006 §20 provenance audit records,
+// merging durable persisted Class 2 mutation audit records from ToolStore (surviving cold restarts)
+// with bounded in-memory volatile assessment/comparison records (P2-3).
 func (s *ToolVersionService) ListVersionAudit(
 	ctx context.Context,
 	auth AuthContext,
@@ -2327,9 +2486,14 @@ func (s *ToolVersionService) ListVersionAudit(
 		return nil, NewPermissionDeniedError(PermCmdrStudioVersionRead, corr)
 	}
 	tenantID := strings.TrimSpace(tenantRef)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	out := make([]ToolVersionAuditRecord, 0)
+	seen := make(map[string]bool)
+	dedupKey := func(action, tID, ver, cID string, ts time.Time) string {
+		return fmt.Sprintf("%s|%s|%s|%s|%d", action, tID, ver, cID, ts.UTC().UnixNano())
+	}
+
+	// 1. Collect bounded in-memory records (Class 0/1 reads + current-process Class 2 writes).
+	s.mu.RLock()
 	for _, rec := range s.audit {
 		if rec.TenantID != tenantID {
 			continue
@@ -2343,7 +2507,79 @@ func (s *ToolVersionService) ListVersionAudit(
 		cp := rec
 		cp.DependencySnapshot = cloneStrings(rec.DependencySnapshot)
 		out = append(out, cp)
+		verKey := rec.OldVersion
+		if rec.Action == "create-version" && rec.NewVersion != "" {
+			verKey = rec.NewVersion
+		}
+		seen[dedupKey(rec.Action, rec.ToolID, verKey, rec.CorrelationID, rec.Timestamp)] = true
 	}
+	s.mu.RUnlock()
+
+	// 2. Merge durable persisted Class 2 mutation audit records from ToolStore so ListVersionAudit survives cold reloads!
+	if s.store != nil {
+		var toolIDs []string
+		if toolID != "" {
+			toolIDs = []string{toolID}
+		} else if allTools, lErr := s.store.List(ctx, tenantID); lErr == nil {
+			for _, t := range allTools {
+				if t != nil {
+					toolIDs = append(toolIDs, t.ID)
+				}
+			}
+		}
+		for _, tid := range toolIDs {
+			versions, vErr := s.store.ListVersions(ctx, tenantID, tid)
+			if vErr != nil {
+				continue
+			}
+			for _, vt := range versions {
+				if vt == nil || strings.TrimSpace(vt.TenantID) != tenantID || !EnvironmentVisibleToCaller(auth, vt.EnvironmentID) {
+					continue
+				}
+				for _, ar := range vt.AuditTrail {
+					mappedAction, ok := mapPersistedVersionAuditAction(ar.Action)
+					if !ok {
+						continue
+					}
+					k := dedupKey(mappedAction, vt.ID, ar.Version, ar.CorrelationID, ar.Timestamp)
+					if seen[k] {
+						continue
+					}
+					seen[k] = true
+					oldVer := ar.Version
+					newVer := ""
+					if mappedAction == "create-version" {
+						newVer = ar.Version
+						if strings.HasPrefix(ar.OldMetadata, "version=") {
+							oldVer = strings.TrimPrefix(ar.OldMetadata, "version=")
+						}
+					} else if mappedAction == "supersede-version" {
+						if _, nv, okRef := parseToolVersionRef(ar.SupersessionRef); okRef {
+							newVer = nv
+						}
+					}
+					out = append(out, ToolVersionAuditRecord{
+						EventID:            fmt.Sprintf("persisted-%s-%s-%d", vt.ID, ar.Version, ar.Timestamp.UTC().UnixNano()),
+						Action:             mappedAction,
+						TenantID:           tenantID,
+						EnvironmentID:      vt.EnvironmentID,
+						ToolID:             vt.ID,
+						OldVersion:         oldVer,
+						NewVersion:         newVer,
+						ActorPrincipalID:   sanitizeAuditActor(ar.Actor),
+						Reason:             ar.Reason,
+						DependencySnapshot: snapshotToolDependencyRefs(vt),
+						SupersessionRef:    ar.SupersessionRef,
+						CorrelationID:      ar.CorrelationID,
+						Timestamp:          ar.Timestamp,
+					})
+				}
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Timestamp.Before(out[j].Timestamp)
+	})
 	return out, nil
 }
 

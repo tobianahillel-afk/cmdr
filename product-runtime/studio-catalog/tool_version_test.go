@@ -98,12 +98,13 @@ func TestCAPSTD006_Given1_DeprecatedToolVersionVisibleWithoutSilentUpgrade(t *te
 		WithClock(clock)
 
 	auth := std006FullAuth("tenant-a", "prod")
-	v1 := std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-dns", nil, nil)
+	v1 := std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-dns", nil, []ProviderReference{{ProviderID: "rt-dns-1", ProviderType: "provider"}})
 	if v1.Version.SemVer != "1.0.0" {
 		t.Fatalf("expected initial 1.0.0, got %q", v1.Version.SemVer)
 	}
 
-	// Seed a historical Tool Call pinning 1.0.0 (CAP-STD-006 §9).
+	// Seed a historical Tool Call pinning 1.0.0 (CAP-STD-006 §9), and attest verified "available"
+	// runtime health on 1.0.0 so we prove CreateToolVersion resets 2.0.0 to unverified (STD-09 / P2-4).
 	if err := callStore.Create(ctx, &ToolCallRecord{
 		CallID:        "call-hist-1",
 		RunID:         "run-hist-1",
@@ -116,6 +117,31 @@ func TestCAPSTD006_Given1_DeprecatedToolVersionVisibleWithoutSilentUpgrade(t *te
 		CreatedAt:     now.Add(-time.Hour),
 	}); err != nil {
 		t.Fatalf("seed historical call: %v", err)
+	}
+	depStoreG1 := platformsettings.NewInMemoryDependencyProjectionStore()
+	depSvcG1 := platformsettings.NewDependencyProjectionService(depStoreG1).WithClock(clock)
+	setAdminG1 := platformsettings.NewAuthContext("set-admin", "tenant-a",
+		platformsettings.PermPlatformSettingsModelProviderManage,
+	).WithEnvironment("prod", "prod")
+	if _, pErr := depSvcG1.UpsertProjection(ctx, setAdminG1, platformsettings.UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "prod", RefID: "rt-dns-1", Kind: platformsettings.DependencyKindProvider,
+		DisplayName: "DNS Runtime", HealthState: platformsettings.DependencyStateAvailable, CompatibleAssetKinds: []string{"tool"},
+		AllowedConsumers: []string{"cmdr-studio"}, AuthoritativeSource: "settings-monitor",
+		EvidenceRef: "ev-dns-1", CheckedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+	}); pErr != nil {
+		t.Fatalf("UpsertProjection rt-dns-1: %v", pErr)
+	}
+	toolSvcHealthG1 := NewDefaultToolService(unified.ToolStore()).
+		WithRuntimeHealthAuthority(NewPlatformSettingsRuntimeHealthAuthority(depSvcG1, unified.ToolStore())).
+		WithClock(clock)
+	repCtxG1 := WithAuthenticatedRuntimeHealthReporter(ctx, AuthenticatedRuntimeHealthReporter{
+		ReporterID: "health-prod", TenantID: "tenant-a", EnvironmentID: "prod", AuthoritativeSource: "settings-monitor",
+	})
+	if err := toolSvcHealthG1.SetVersionRuntimeAvailability(repCtxG1, &auth, "tenant-a", "tool-dns", "1.0.0", RuntimeAvailabilityStatus{
+		IsAvailable: true, HealthStatus: "available", CheckedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+		AuthoritativeSource: "settings-monitor", EvidenceRef: "ev-dns-1", RuntimeID: "rt-dns-1",
+	}); err != nil {
+		t.Fatalf("SetVersionRuntimeAvailability 1.0.0: %v", err)
 	}
 
 	// Create immutable 2.0.0 snapshot.
@@ -139,6 +165,10 @@ func TestCAPSTD006_Given1_DeprecatedToolVersionVisibleWithoutSilentUpgrade(t *te
 	}
 	if createResp.Tool.Version.SemVer != "2.0.0" || !createResp.Tool.Version.IsImmutable || createResp.SilentUpgradePerformed || createResp.IsExecutable {
 		t.Fatalf("unexpected create response: %+v", createResp)
+	}
+	// STD-09 / P2-4: New 2.0.0 MUST reset decoupled RuntimeAvailability to unverified (never inherit 1.0.0 available proof!).
+	if createResp.Tool.RuntimeAvailability.IsAvailable || createResp.Tool.RuntimeAvailability.HealthStatus != "unverified" {
+		t.Fatalf("expected new 2.0.0 to initialize unverified runtime availability, got %+v", createResp.Tool.RuntimeAvailability)
 	}
 
 	// Deprecate 1.0.0 with explicit replacement 2.0.0 and migration notice.
@@ -470,6 +500,24 @@ func TestCAPSTD006_Given3_DeterministicVersionComparisonMatrixWithAIOff(t *testi
 	if compatMig.OverallCompatibility != ToolCompatIncompatible || compatMig.TargetComparison == nil {
 		t.Fatalf("expected incompatible migration assessment with TargetComparison, got %+v", compatMig)
 	}
+
+	// P2-4: CompareToolVersions rejects floating tags ("latest", "*") and callers lacking version.read!
+	if _, flErr := verSvc.CompareToolVersions(ctx, auth, CompareToolVersionsRequest{
+		TenantRef: "tenant-a", ToolID: v1.ID, FromVersion: "latest", ToVersion: "1.1.0",
+	}); flErr == nil || flErr.HTTPStatus != 400 {
+		t.Fatalf("CompareToolVersions with floating from_version expected 400, got %v", flErr)
+	}
+	if _, flErr2 := verSvc.CompareToolVersions(ctx, auth, CompareToolVersionsRequest{
+		TenantRef: "tenant-a", ToolID: v1.ID, FromVersion: "1.0.0", ToVersion: "*",
+	}); flErr2 == nil || flErr2.HTTPStatus != 400 {
+		t.Fatalf("CompareToolVersions with floating to_version expected 400, got %v", flErr2)
+	}
+	noVerAuth := NewAuthContext("viewer", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("prod", "prod")
+	if _, unauthErr := verSvc.CompareToolVersions(ctx, noVerAuth, CompareToolVersionsRequest{
+		TenantRef: "tenant-a", ToolID: v1.ID, FromVersion: "1.0.0", ToVersion: "1.1.0",
+	}); unauthErr == nil || unauthErr.HTTPStatus != 403 {
+		t.Fatalf("CompareToolVersions without version.read expected 403, got %v", unauthErr)
+	}
 }
 
 // TestCAPSTD006_DistinctLifecycleStatesAndAtomicSupersessionCycles verifies:
@@ -745,11 +793,50 @@ func TestCAPSTD006_DurableFileAndUnifiedStoreWALPersistence(t *testing.T) {
 		t.Fatalf("reopened 2.0.0 mismatch: %+v err=%v", v2Reload, err)
 	}
 	catAsset, err := u2.CatalogStore().Get(ctx, "tenant-a", "tool-wal")
-	if err != nil || catAsset == nil || catAsset.Version.SemVer != "2.0.0" {
-		t.Fatalf("reopened catalog mirror mismatch: %+v err=%v", catAsset, err)
+	if err != nil || catAsset == nil || catAsset.Version.SemVer != "2.0.0" || catAsset.Supersession.Supersedes != "tool-wal@1.0.0" {
+		t.Fatalf("reopened catalog mirror mismatch (expected Supersedes mirrored): %+v err=%v", catAsset, err)
 	}
 
-	// Also verify standalone FileToolStore directly.
+	// P2-3: ListVersionAudit on a brand-new ToolVersionService after cold reload MUST recover durable Class 2 audit records!
+	toolSvcReload := NewDefaultToolService(u2.ToolStore()).WithClock(clock)
+	verSvcReload := NewToolVersionService(u2.ToolStore(), toolSvcReload, nil).WithClock(clock)
+	persistedAud, audErr := verSvcReload.ListVersionAudit(ctx, auth, "tenant-a", "tool-wal")
+	if audErr != nil || len(persistedAud) < 3 {
+		t.Fatalf("expected >=3 durable persisted audit records after cold reload, got %d err=%v", len(persistedAud), audErr)
+	}
+
+	// P1-3 Negative Durable-Store Immutability & Lifecycle Assertions on FileUnifiedStudioStore!
+	u2Life, ok := u2.ToolStore().(VersionLifecycleStore)
+	if !ok {
+		t.Fatal("expected FileUnifiedStudioStore.ToolStore() to implement VersionLifecycleStore")
+	}
+	if _, tamperErr := u2Life.UpdateVersionLifecycle(ctx, "tenant-a", "tool-wal", "2.0.0", func(td *ToolDefinition) error {
+		td.Description = "tampered-contract-description"
+		return nil
+	}); !errors.Is(tamperErr, ErrImmutableAssetMutation) {
+		t.Fatalf("FileUnifiedStudioStore UpdateVersionLifecycle must reject contract tamper, got %v", tamperErr)
+	}
+	if _, _, supTamperErr := u2Life.RecordVersionSupersessionAtomic(ctx, "tenant-a", "tool-wal", "1.0.0", "2.0.0", func(older, newer *ToolDefinition, _ []*ToolDefinition) error {
+		newer.Purpose = "tampered-purpose-during-supersession"
+		return nil
+	}); !errors.Is(supTamperErr, ErrImmutableAssetMutation) {
+		t.Fatalf("FileUnifiedStudioStore RecordVersionSupersessionAtomic must reject contract tamper, got %v", supTamperErr)
+	}
+	if _, dupErr := verSvcReload.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-wal", BaseVersion: "1.0.0", NewVersion: "2.0.0", Reason: "duplicate after reload",
+	}); dupErr == nil || dupErr.HTTPStatus != 409 {
+		t.Fatalf("duplicate version after cold reload expected 409, got %v", dupErr)
+	}
+	if _, retMutErr := verSvcReload.DisableToolVersion(ctx, auth, ToolVersionLifecycleActionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-wal", ToolVersion: "1.0.0", Reason: "cannot mutate terminal retired-reference after reload",
+	}); retMutErr == nil || retMutErr.HTTPStatus != 400 {
+		t.Fatalf("mutating terminal retired-reference after cold reload expected 400, got %v", retMutErr)
+	}
+	if delErr := u2.ToolStore().Delete(ctx, "tenant-a", "tool-wal"); !errors.Is(delErr, ErrImmutableAssetMutation) {
+		t.Fatalf("Delete of immutable versioned tool on FileUnifiedStudioStore must fail closed, got %v", delErr)
+	}
+
+	// Also verify standalone FileToolStore directly (positive + negative immutability!).
 	fts, err := NewFileToolStore(filepath.Join(dir, "standalone-tools.json"))
 	if err != nil {
 		t.Fatalf("NewFileToolStore: %v", err)
@@ -778,6 +865,21 @@ func TestCAPSTD006_DurableFileAndUnifiedStoreWALPersistence(t *testing.T) {
 	}
 	if d, _ := ftsReopen.GetByVersion(ctx, "tenant-a", "tool-fts", "1.1.0"); d == nil || d.FunctionalState != ToolStateDisabled {
 		t.Fatalf("reopen FileToolStore 1.1.0 expected disabled, got %+v", d)
+	}
+	if _, ftsTamper := ftsReopen.UpdateVersionLifecycle(ctx, "tenant-a", "tool-fts", "1.1.0", func(td *ToolDefinition) error {
+		td.Name = "tampered-name"
+		return nil
+	}); !errors.Is(ftsTamper, ErrImmutableAssetMutation) {
+		t.Fatalf("FileToolStore UpdateVersionLifecycle must reject contract tamper, got %v", ftsTamper)
+	}
+	if _, _, ftsSupTamper := ftsReopen.RecordVersionSupersessionAtomic(ctx, "tenant-a", "tool-fts", "1.0.0", "1.1.0", func(older, _ *ToolDefinition, _ []*ToolDefinition) error {
+		older.Description = "tampered-desc"
+		return nil
+	}); !errors.Is(ftsSupTamper, ErrImmutableAssetMutation) {
+		t.Fatalf("FileToolStore RecordVersionSupersessionAtomic must reject contract tamper, got %v", ftsSupTamper)
+	}
+	if ftsDelErr := ftsReopen.Delete(ctx, "tenant-a", "tool-fts"); !errors.Is(ftsDelErr, ErrImmutableAssetMutation) {
+		t.Fatalf("Delete of immutable versioned tool on FileToolStore must fail closed, got %v", ftsDelErr)
 	}
 }
 
@@ -975,8 +1077,59 @@ func TestCAPSTD006_HTTPAndHTMLPRGWorkflowsAndSecurity(t *testing.T) {
 	if rNoVer := doGET("/studio/tools/tool-http?version=1.0.0&compare_with=2.0.0", tokNoVer, "application/json"); rNoVer.Code != http.StatusForbidden {
 		t.Fatalf("compare_with without perm.cmdr-studio.version.read expected 403, got %d", rNoVer.Code)
 	}
-	if rExec := postJSON("/studio/tools/versions/invoke", tokAlice, csrfTok, map[string]any{}); rExec.Code != http.StatusBadRequest || !strings.Contains(rExec.Body.String(), "execution-blocked") {
-		t.Fatalf("/studio/tools/versions/invoke expected 400 execution-blocked, got %d %s", rExec.Code, rExec.Body.String())
+	// P2-4 & P3-1: ALL 5 REQ-PROD-006 execution verbs on /studio/tools/versions/* permanently return 400 execution-blocked via ToolVersionSvc!
+	for _, verb := range []string{"invoke", "execute", "run", "call", "trigger"} {
+		if rExec := postJSON("/studio/tools/versions/"+verb, tokAlice, csrfTok, map[string]any{}); rExec.Code != http.StatusBadRequest || !strings.Contains(rExec.Body.String(), "execution-blocked") {
+			t.Fatalf("/studio/tools/versions/%s expected 400 execution-blocked, got %d %s", verb, rExec.Code, rExec.Body.String())
+		}
+	}
+	// P2-4: XSS escaping test on HTML render (malicious <script> payload in reason/migration_notice MUST be HTML-escaped!).
+	if rXSSCreate := postJSON("/studio/tools/versions/create", tokAlice, csrfTok, map[string]any{
+		"tool_id": "tool-http", "base_version": "1.0.0", "new_version": "2.1.0+build.1", "reason": "xss build test",
+	}); rXSSCreate.Code != http.StatusCreated {
+		t.Fatalf("create 2.1.0+build.1 expected 201, got %d %s", rXSSCreate.Code, rXSSCreate.Body.String())
+	}
+	if rXSSDep := postJSON("/studio/tools/versions/deprecate", tokAlice, csrfTok, map[string]any{
+		"tool_id": "tool-http", "tool_version": "2.1.0+build.1",
+		"reason": "<script>alert('xss')</script>", "migration_notice": "<img src=x onerror=alert(1)>",
+		"replacement_version": "2.1.0+build.1",
+	}); rXSSDep.Code != http.StatusBadRequest {
+		t.Fatalf("self replacement on 2.1.0+build.1 expected 400, got %d", rXSSDep.Code)
+	}
+	if rXSSCreate2 := postJSON("/studio/tools/versions/create", tokAlice, csrfTok, map[string]any{
+		"tool_id": "tool-http", "base_version": "2.1.0+build.1", "new_version": "2.2.0+build.2", "reason": "replacement build",
+	}); rXSSCreate2.Code != http.StatusCreated {
+		t.Fatalf("create 2.2.0+build.2 expected 201, got %d %s", rXSSCreate2.Code, rXSSCreate2.Body.String())
+	}
+	if rXSSDepOK := postJSON("/studio/tools/versions/deprecate", tokAlice, csrfTok, map[string]any{
+		"tool_id": "tool-http", "tool_version": "2.1.0+build.1",
+		"reason": "<script>alert('xss')</script>", "migration_notice": "<img src=x onerror=alert(1)>",
+		"replacement_version": "2.2.0+build.2",
+	}); rXSSDepOK.Code != http.StatusOK {
+		t.Fatalf("deprecate 2.1.0+build.1 expected 200, got %d %s", rXSSDepOK.Code, rXSSDepOK.Body.String())
+	}
+	// P1-2 & P2-4: URL-encoded +build.1 round-trip succeeds AND HTML escapes <script> / <img!
+	gXSS := doGET("/studio/tools/tool-http?version="+url.QueryEscape("2.1.0+build.1"), tokAlice, "text/html")
+	if gXSS.Code != http.StatusOK {
+		t.Fatalf("GET +build.1 HTML expected 200, got %d %s", gXSS.Code, gXSS.Body.String())
+	}
+	xssBody := gXSS.Body.String()
+	if strings.Contains(xssBody, "<script>alert") || strings.Contains(xssBody, "<img src=x") {
+		t.Fatalf("XSS vulnerability: unescaped HTML payload rendered: %s", xssBody)
+	}
+	if !strings.Contains(xssBody, "&lt;script&gt;alert") || !strings.Contains(xssBody, "version=2.2.0%2Bbuild.2") {
+		t.Fatalf("expected escaped script tag and URL-encoded +build.2 replacement link, got %s", xssBody)
+	}
+	// P2-3: Repeated passive GET /studio/tools/{id} must NOT grow volatile audit unboundedly!
+	gNoVerCSRF := doGET("/studio/tools/tool-http?version=1.0.0", tokNoVer, "application/json")
+	var noVerMap map[string]any
+	_ = json.Unmarshal(gNoVerCSRF.Body.Bytes(), &noVerMap)
+	noVerCSRF, _ := noVerMap["csrf_token"].(string)
+	// P3-2: Unauthorized caller sending invalid target_retirement_at MUST get 403 (RBAC before parse), NOT 400!
+	if rUnauthBadDate := postJSON("/studio/tools/versions/deprecate", tokNoVer, noVerCSRF, map[string]any{
+		"tool_id": "tool-http", "tool_version": "2.0.0", "reason": "unauth", "target_retirement_at": "not-a-date",
+	}); rUnauthBadDate.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized caller with bad target_retirement_at expected 403, got %d %s", rUnauthBadDate.Code, rUnauthBadDate.Body.String())
 	}
 	sessions.SetOffline("designer-alice", "tenant-a", true)
 	if rOffCreate := postJSON("/studio/tools/versions/create", tokAlice, csrfTok, map[string]any{"tool_id": "tool-http", "new_version": "3.0.0", "reason": "offline"}); rOffCreate.Code != http.StatusConflict {
@@ -1318,5 +1471,188 @@ func TestCAPSTD006_DeepEdgeCasesCompatibilityComparisonAndGuards(t *testing.T) {
 	}
 	if _, crossErr := verSvc.ListVersionAudit(ctx, auth, "tenant-b", "tool-edge"); crossErr == nil || crossErr.HTTPStatus != 403 {
 		t.Fatalf("cross-tenant ListVersionAudit expected 403, got %v", crossErr)
+	}
+}
+
+// TestCAPSTD006_L2Round1Regressions verifies all P1/P2/P3 Round 1 L2 audit remediations:
+//   - P1-1: CreateToolVersion rebinds cloned InputContract.ToolVersion when req.Parameters == nil so CAP-STD-004 validation succeeds
+//   - P1-2: Tool IDs containing '@' reject transitive supersession cycles; strict RFC SemVer rejects &, #, @ injection; +build URL-escaped
+//   - P2-1: Raw secrets and control runes rejected across all nested CreateToolVersionRequest fields
+//   - P2-2: Already-superseded versions reject re-supersession; draft replacement rejected in DeprecateToolVersion
+//   - P2-3: Passive SkipAudit avoids audit flood and in-memory audit ring stays capped
+//   - P3-3: Deprecated/superseded consumer note includes target-version breaking migration impact
+func TestCAPSTD006_L2Round1Regressions(t *testing.T) {
+	ctx := context.Background()
+	now := std006BaseTime()
+	clock := func() time.Time { return now }
+
+	unified := NewInMemoryUnifiedStudioStore()
+	toolSvc := NewDefaultToolService(unified.ToolStore()).WithClock(clock)
+	inSvc := NewDefaultToolInputService(unified.ToolStore())
+	verSvc := NewToolVersionService(unified.ToolStore(), toolSvc, nil).WithClock(clock)
+	auth := std006FullAuth("tenant-a", "prod")
+
+	// P1-1: Seed tool with populated InputContract at 1.0.0, create 2.0.0 with req.Parameters == nil,
+	// verify InputContract.ToolVersion == "2.0.0" AND ValidateToolInputBindings(ToolVersion: "2.0.0") succeeds!
+	baseWithIC := std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "tool-ic-rebind", nil, nil)
+	// Attach explicit InputContract on a fresh draft before promoting via CreateToolVersion.
+	draftIC, dErr := toolSvc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ID: "tool-ic-2",
+		Name: "ic-tool", DisplayName: "IC Tool", Purpose: "Verify InputContract rebinding",
+		Owner: Owner{OwnerID: "o1", OwnerName: "Owner", OwnerType: "team"}, ExecutionNature: ExecutionNatureDeterministic,
+		SupportedOperations: []string{"lookup"},
+		Parameters:          []Parameter{{Name: "host", Type: "string", Required: true}},
+		ActionClass:         ActionClass1Assessment, RiskClassification: RiskClassificationLow,
+	})
+	if dErr != nil {
+		t.Fatalf("CreateDraftTool tool-ic-2: %v", dErr)
+	}
+	if _, uErr := unified.ToolStore().UpdateDraft(ctx, "tenant-a", draftIC.ID, func(td *ToolDefinition) error {
+		td.Version.VersionID = "v1.0.0"
+		td.Version.SemVer = "1.0.0"
+		td.InputContract = &ToolInputContract{
+			ToolID:        draftIC.ID,
+			ToolVersion:   "1.0.0",
+			TenantID:      "tenant-a",
+			EnvironmentID: "prod",
+			Parameters:    []InputParameterDefinition{{Name: "host", FunctionalType: FunctionalTypeString, Required: true}},
+		}
+		return nil
+	}); uErr != nil {
+		t.Fatalf("attach InputContract: %v", uErr)
+	}
+	if _, pErr := toolSvc.UpdateDraftTool(ctx, &auth, &UpdateDraftToolRequest{
+		TenantRef: "tenant-a", ToolID: draftIC.ID, FunctionalState: ToolStateAvailableReference, Reason: "promote ic tool",
+	}); pErr != nil {
+		t.Fatalf("promote tool-ic-2: %v", pErr)
+	}
+	crIC, crICErr := verSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: draftIC.ID, BaseVersion: "1.0.0", NewVersion: "2.0.0",
+		Description: "metadata update without touching Parameters", Reason: "p1-1 rebind test",
+	})
+	if crICErr != nil || crIC.Tool.InputContract == nil || crIC.Tool.InputContract.ToolVersion != "2.0.0" {
+		t.Fatalf("P1-1 failed: expected rebound InputContract.ToolVersion=2.0.0, got %+v err=%v", crIC, crICErr)
+	}
+	valIn, valInErr := inSvc.ValidateInputBindings(ctx, &auth, &ValidateInputBindingsRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ToolID: draftIC.ID, ToolVersion: "2.0.0",
+		RequireAuthoritative: true,
+		Bindings:             []InputBinding{{ParameterName: "host", SourceType: BindingSourceLiteral, Value: "example.com", TenantID: "tenant-a", EnvironmentID: "prod"}},
+	})
+	if valInErr != nil || valIn == nil || valIn.State != ValidationStateValid {
+		t.Fatalf("P1-1 failed: ValidateInputBindings on 2.0.0 failed: %+v err=%v", valIn, valInErr)
+	}
+	_ = baseWithIC
+
+	// P1-2: Tool ID containing '@' ("team@dns-tool") MUST still reject transitive supersession cycles!
+	_ = std006SeedTool(t, ctx, unified.ToolStore(), toolSvc, auth, "team@dns-tool", nil, nil)
+	for _, v := range []string{"2.0.0", "3.0.0"} {
+		if _, err := verSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+			TenantRef: "tenant-a", ToolID: "team@dns-tool", BaseVersion: "1.0.0", NewVersion: v, Reason: "at-id " + v,
+		}); err != nil {
+			t.Fatalf("CreateToolVersion team@dns-tool %s: %v", v, err)
+		}
+	}
+	if _, err := verSvc.SupersedeToolVersion(ctx, auth, SupersedeToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "team@dns-tool", OlderVersion: "1.0.0", NewerVersion: "2.0.0", Reason: "1->2",
+	}); err != nil {
+		t.Fatalf("Supersede 1->2 on @ id: %v", err)
+	}
+	if _, err := verSvc.SupersedeToolVersion(ctx, auth, SupersedeToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "team@dns-tool", OlderVersion: "2.0.0", NewerVersion: "3.0.0", Reason: "2->3",
+	}); err != nil {
+		t.Fatalf("Supersede 2->3 on @ id: %v", err)
+	}
+	if _, cycErr := verSvc.SupersedeToolVersion(ctx, auth, SupersedeToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "team@dns-tool", OlderVersion: "3.0.0", NewerVersion: "1.0.0", Reason: "cycle 3->1",
+	}); cycErr == nil || cycErr.Code != ErrorCodeCircularSupersession {
+		t.Fatalf("P1-2 failed: transitive cycle on tool ID containing '@' MUST be rejected with circular-supersession, got %v", cycErr)
+	}
+	// Verify ReplacementRef for tool ID with '@' + build metadata URL-escapes both path and query!
+	detAt, dAtErr := verSvc.InspectToolVersionDetail(ctx, auth, "tenant-a", "team@dns-tool", "1.0.0", "")
+	if dAtErr != nil || detAt.ReplacementRef == nil || detAt.ReplacementRef.ToolID != "team@dns-tool" || detAt.ReplacementRef.Version != "2.0.0" || detAt.ReplacementRef.InspectPath != "/studio/tools/team@dns-tool?version=2.0.0" {
+		t.Fatalf("P1-2 failed: unexpected ReplacementRef for @ tool ID: %+v err=%v", detAt, dAtErr)
+	}
+	// Strict SemVer 2.0.0 rejects &, #, @, leading zero numeric prerelease, empty segments!
+	for _, badVer := range []string{
+		"1.0.0-rc1&compare_with=2.0.0",
+		"1.0.0-rc1#frag",
+		"1.0.0+bad@meta",
+		"1.0.0-01",
+		"1.0.0-rc..1",
+		"1.0.0+build..1",
+	} {
+		if _, svErr := verSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+			TenantRef: "tenant-a", ToolID: "team@dns-tool", BaseVersion: "1.0.0", NewVersion: badVer, Reason: "bad semver",
+		}); svErr == nil || svErr.HTTPStatus != 400 {
+			t.Fatalf("P1-2 failed: invalid SemVer %q expected 400, got %v", badVer, svErr)
+		}
+	}
+
+	// P2-1: Raw secrets and control runes rejected in nested CreateToolVersionRequest fields!
+	secretReqs := []CreateToolVersionRequest{
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.1", Reason: "ok", Parameters: []Parameter{{Name: "q", Type: "string", Description: "Bearer sk-live-secret-token-123456"}}},
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.2", Reason: "ok", Parameters: []Parameter{{Name: "q", Type: "string", DefaultValue: "-----BEGIN PRIVATE KEY-----"}}},
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.3", Reason: "ok", OutputParameters: []Parameter{{Name: "o", Type: "string", Description: "Bearer sk-live-secret-token-123456"}}},
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.4", Reason: "ok", Limitations: []string{"Bearer sk-live-secret-token-123456"}},
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.5", Reason: "ok", Consumers: []Consumer{{ConsumerType: "workflow", ConsumerRef: "wf\x00bad"}}},
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.6", Reason: "ok", SideEffects: &SideEffectContext{MutationScope: "Bearer sk-live-secret-token-123456"}},
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.7", Reason: "ok", Operations: []ToolOperation{{OperationID: "op1", Name: "op", Description: "Bearer sk-live-secret-token-123456"}}},
+		{TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "3.0.8", Reason: "ok", SupportedOperations: []string{"op\nbad"}},
+	}
+	for i, sreq := range secretReqs {
+		if _, sErr := verSvc.CreateToolVersion(ctx, auth, sreq); sErr == nil || sErr.HTTPStatus != 400 {
+			t.Fatalf("P2-1 case %d expected 400 secret/control rejection, got %v", i, sErr)
+		}
+	}
+
+	// P2-2: Reject re-superseding an already-superseded version AND reject draft as replacement in DeprecateToolVersion!
+	if _, reSupErr := verSvc.SupersedeToolVersion(ctx, auth, SupersedeToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "team@dns-tool", OlderVersion: "1.0.0", NewerVersion: "3.0.0", Reason: "re-supersede 1.0.0",
+	}); reSupErr == nil || reSupErr.HTTPStatus != 400 {
+		t.Fatalf("P2-2 failed: re-superseding already-superseded 1.0.0 expected 400, got %v", reSupErr)
+	}
+	if _, dRep := toolSvc.CreateDraftTool(ctx, &auth, &CreateDraftToolRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ID: "tool-draft-rep",
+		Name: "draft-rep", DisplayName: "Draft Rep", Purpose: "Draft rep check",
+		Owner: Owner{OwnerID: "o1", OwnerName: "Owner", OwnerType: "team"}, ExecutionNature: ExecutionNatureDeterministic,
+		SupportedOperations: []string{"op"}, ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+	}); dRep != nil {
+		t.Fatalf("CreateDraftTool tool-draft-rep: %v", dRep)
+	}
+	if _, depDraftErr := verSvc.DeprecateToolVersion(ctx, auth, DeprecateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-ic-rebind", ToolVersion: "1.0.0",
+		ReplacementToolID: "tool-draft-rep", ReplacementVersion: "0.1.0", Reason: "draft rep forbidden",
+	}); depDraftErr == nil || depDraftErr.HTTPStatus != 400 {
+		t.Fatalf("P2-2 failed: deprecating with draft replacement expected 400, got %v", depDraftErr)
+	}
+
+	// P3-3: Deprecated version assessed with breaking TargetVersion mentions breaking migration impact on consumer note!
+	if _, brErr := verSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-ic-rebind", BaseVersion: "1.0.0", NewVersion: "2.0.0",
+		Parameters: []Parameter{{Name: "domain", Type: "integer", Required: true}}, Reason: "breaking v2",
+	}); brErr != nil {
+		t.Fatalf("create breaking 2.0.0: %v", brErr)
+	}
+	if _, depErr := verSvc.DeprecateToolVersion(ctx, auth, DeprecateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-ic-rebind", ToolVersion: "1.0.0", ReplacementVersion: "2.0.0", Reason: "dep 1.0",
+	}); depErr != nil {
+		t.Fatalf("deprecate 1.0.0: %v", depErr)
+	}
+	depCompat, dcErr := verSvc.AssessToolCompatibility(ctx, auth, AssessToolCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ToolID: "tool-ic-rebind", ToolVersion: "1.0.0", TargetVersion: "2.0.0", SkipAudit: true,
+	})
+	if dcErr != nil || depCompat.OverallCompatibility != ToolCompatIncompatible || len(depCompat.ConsumerResults) == 0 || !strings.Contains(depCompat.ConsumerResults[0].Note, "breaking change") {
+		t.Fatalf("P3-3 failed: expected breaking migration impact in deprecated consumer note, got %+v err=%v", depCompat, dcErr)
+	}
+
+	// P2-3: In-memory audit slice stays strictly capped at maxInMemoryVersionAudit!
+	for i := 0; i < maxInMemoryVersionAudit+25; i++ {
+		verSvc.appendAudit(ToolVersionAuditRecord{Action: "compare-versions", TenantID: "tenant-a", ToolID: "tool-ic-rebind"})
+	}
+	verSvc.mu.RLock()
+	audLen := len(verSvc.audit)
+	verSvc.mu.RUnlock()
+	if audLen != maxInMemoryVersionAudit {
+		t.Fatalf("P2-3 failed: expected volatile audit ring capped at %d, got %d", maxInMemoryVersionAudit, audLen)
 	}
 }

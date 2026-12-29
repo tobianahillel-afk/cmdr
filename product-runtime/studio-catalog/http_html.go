@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -496,7 +497,7 @@ func renderStudioToolVersioningSectionHTML(
 			b.WriteString(`<td>` + escStudio(CanonicalToolVersionState(vt.FunctionalState)) + `</td>`)
 			b.WriteString(`<td>` + fmt.Sprintf("%t", vt.Version.IsImmutable) + `</td>`)
 			b.WriteString(`<td>` + escStudio(sup) + `</td>`)
-			b.WriteString(`<td><a href="/studio/tools/` + escStudio(tool.ID) + `?version=` + escStudio(vt.Version.SemVer) + `">Open exact ` + escStudio(vt.Version.SemVer) + `</a></td>`)
+			b.WriteString(`<td><a href="/studio/tools/` + escStudio(url.PathEscape(tool.ID)) + `?version=` + escStudio(url.QueryEscape(vt.Version.SemVer)) + `">Open exact ` + escStudio(vt.Version.SemVer) + `</a></td>`)
 			b.WriteString(`</tr>`)
 		}
 		b.WriteString(`</tbody></table>`)
