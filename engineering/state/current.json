@@ -19,7 +19,7 @@
   "execution": {
     "active_work_unit": "E10-STD-006A-VERSION",
     "preferred_next_unit": "E10-STD-006A-VERSION",
-    "selection_rule": "Campaign E13-FINAL-000 COMPLETE on main (ee486b675ae4325ed689cd9789b0291712f42c0d, PR #280 reconciled honestly with engineering-kernel-full timeout raised 45m->75m for reliable full E2E execution on main). Formally reconciled pre-existing verified CAP-STD-001 (E10-STD-001D-LEDGER) and CAP-STD-002 (E10-STD-002B-LEDGER) into engineering/implementation/ledger.json (13/13 settled, 0 in_flight under --require-settled). Next READY product work unit: E10-STD-006A-VERSION (net-new CAP-STD-006 Tool Versioning, Compatibility and Deprecation, 0 OPEN-*). Work graph holds 284 units (274 ACCEPTED). Global runtime coverage: 91.02%."
+    "selection_rule": "PR #281 merged to main (ed70de3449a53dbb34cc8d7ce8c8c32794e7e191, all 3 post-merge workflows PASS: engineering-kernel 52518080948, engineering-kernel-full 52518080893, joint-tree-tests 52518081082). Active net-new capability delivery: E10-STD-006A-VERSION (CAP-STD-006 Tool Versioning, Compatibility and Deprecation, 0 OPEN-*, PR #282) with 7 in-flight Studio reverifications (E10-STD-001E/002C/003K/004K/005K/010D/015E-REVERIFY) to settle alongside CAP-STD-006 formal ledger onboarding in post-merge settlement PR #283. Work graph holds 291 units (274 ACCEPTED). Global runtime coverage: 90.94%."
   },
   "reconciliation": {
     "required_on_resume": true,

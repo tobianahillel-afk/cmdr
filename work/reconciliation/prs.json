@@ -6617,5 +6617,33 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Remediates F09 (execution-backed certification-test-evidence.json, hardened Go AST & Node verifier, schema_version=3 normative_review, 6 falsification tests) and all 6 §8 horizontal findings across work-queue, event-inspection-host, and command-investigate-host; settles E13-FINAL-003A-SKILL and all 5 Lot 3 Studio reverifications to 11/11 settled."
+  },
+  {
+    "pr_number": 281,
+    "title": "chore(ledger,ci): reconcile CAP-STD-001 & CAP-STD-002 (13/13 settled), close E13-FINAL-000, ready CAP-STD-006 & raise full-kernel timeout to 75m",
+    "head_branch": "feat/e10-std-001-002-ledger-reconciliation",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Formally reconciled pre-existing verified CAP-STD-001 (E10-STD-001D-LEDGER) and CAP-STD-002 (E10-STD-002B-LEDGER) into engineering/implementation/ledger.json (13/13 settled, 0 in_flight under --require-settled), settled E13-FINAL-004A-CERT and closed Campaign E13-FINAL-000 (ACCEPTED), reconciled PR #280 honestly (noting post-merge engineering-kernel-full 52490847346 cancelled at 45m runner timeout with 0 test failures), raised .github/workflows/engineering-kernel-full.yml timeout-minutes 45->75 and go test -timeout 35m->50m without weakening any check, and registered net-new E10-STD-006A-VERSION (CAP-STD-006, 0 OPEN-*) as READY; independent L2 Round 2 L2_APPROVE (d60180ae at a2bc8f40), Codex 0 findings, PR CI 3/3 PASS (kernel 52510518178, full-kernel 52510518232 in 43m56s, joint-tree 52510518396), post-merge main push CI 3/3 PASS (kernel 52518080948, full-kernel 52518080893 in 31m20s, joint-tree 52518081082), squash-merged without --admin at ed70de3449a53dbb34cc8d7ce8c8c32794e7e191.",
+    "files_introduced": [
+      ".github/workflows/engineering-kernel-full.yml",
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/implementation/ledger.json",
+      "engineering/state/current.json",
+      "engineering/testing/certification-test-evidence.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "work/graph.json",
+      "work/lots/E10-STD-001D-LEDGER/HANDOFF.json",
+      "work/lots/E10-STD-001D-LEDGER/manifest.json",
+      "work/lots/E10-STD-002B-LEDGER/HANDOFF.json",
+      "work/lots/E10-STD-002B-LEDGER/manifest.json",
+      "work/lots/E10-STD-006A-VERSION/manifest.json",
+      "work/lots/E13-FINAL-004A-CERT/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Formally reconciles CAP-STD-001 & CAP-STD-002 into ledger (13/13 settled), closes Campaign E13-FINAL-000, raises engineering-kernel-full CI timeout to 75m (verified PASS in 31m20s post-merge), and readies net-new CAP-STD-006."
   }
 ]
