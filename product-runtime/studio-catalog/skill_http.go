@@ -108,6 +108,20 @@ func (h *studioHTTPHandler) serveSkillGet(
 		AIEnabled:     false,
 		CorrelationID: corrID,
 	})
+	var compGraph *SkillCompositionGraph
+	if h.cfg.SkillCompositionSvc != nil {
+		ctxWithConsumer := attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID)
+		if cg, cgErr := h.cfg.SkillCompositionSvc.InspectSkillCompositionGraph(ctxWithConsumer, auth, InspectSkillCompositionRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: auth.EnvironmentID,
+			SkillID:       skill.ID,
+			Version:       skill.Version.SemVer,
+			CorrelationID: corrID,
+			SkipAudit:     true,
+		}); cgErr == nil {
+			compGraph = cg
+		}
+	}
 
 	eff := ""
 	switch {
@@ -115,12 +129,16 @@ func (h *studioHTTPHandler) serveSkillGet(
 		eff = "offline"
 	case skill.FunctionalState == SkillStatePartial || (valRes != nil && valRes.ResolvedState == SkillStatePartial):
 		eff = "partial"
+	case compGraph != nil && compGraph.UIState != "" && compGraph.UIState != "ready":
+		eff = compGraph.UIState
 	}
 	if wantsJSON {
 		writeStudioJSON(w, http.StatusOK, map[string]any{
 			"skill":                             skill,
 			"versions":                          versions,
 			"validation":                        valRes,
+			"composition_graph":                 compGraph,
+			"composition_is_not_orchestration":  true,
 			"is_executable":                     false,
 			"tool_invoke_permissions_inherited": false,
 			"deployment_deferred_std4":          true,
@@ -129,7 +147,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 		})
 		return
 	}
-	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, eff, corrID, csrfTok, retPath, noticeCode, offline))
+	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, compGraph, eff, corrID, csrfTok, retPath, noticeCode, offline))
 }
 
 func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Request, p string) {
@@ -537,6 +555,170 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			meta.version = in.Version
 		}
 		writeStudioPostSuccess(w, r, meta, http.StatusOK, ref, fallback, "skill-consumer-projected")
+
+	case "/studio/skills/composition/inspect":
+		if h.cfg.SkillCompositionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill composition surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			SkillID       string `json:"skill_id"`
+			Version       string `json:"version,omitempty"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		graph, errEnv := h.cfg.SkillCompositionSvc.InspectSkillCompositionGraph(ctx, auth, InspectSkillCompositionRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: envID,
+			SkillID:       in.SkillID,
+			Version:       in.Version,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if graph != nil {
+			meta.version = graph.ParentVersion
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, graph, fallback, "skill-composition-inspected")
+
+	case "/studio/skills/composition/validate":
+		if h.cfg.SkillCompositionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill composition surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			SkillID       string `json:"skill_id"`
+			Version       string `json:"version,omitempty"`
+			AIEnabled     bool   `json:"ai_enabled,omitempty"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.SkillCompositionSvc.ValidateSkillComposition(ctx, auth, ValidateSkillCompositionRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: envID,
+			SkillID:       in.SkillID,
+			Version:       in.Version,
+			AIEnabled:     in.AIEnabled,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil {
+			meta.version = res.Version
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "skill-composition-validated")
+
+	case "/studio/skills/composition/update":
+		if h.cfg.SkillCompositionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill composition surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID         string                   `json:"environment_id,omitempty"`
+			SkillID               string                   `json:"skill_id"`
+			ExpectedRevision      uint64                   `json:"expected_revision"`
+			ToolDependencies      []SkillToolDependencyRef `json:"tool_dependencies,omitempty"`
+			ClearToolDependencies bool                     `json:"clear_tool_dependencies,omitempty"`
+			SkillDependencies     []SkillDependencyRef     `json:"skill_dependencies,omitempty"`
+			ClearSkillDeps        bool                     `json:"clear_skill_dependencies,omitempty"`
+			Preconditions         []string                 `json:"preconditions,omitempty"`
+			ClearPreconditions    bool                     `json:"clear_preconditions,omitempty"`
+			Constraints           *SkillConstraints        `json:"constraints,omitempty"`
+			Boundary              *SkillContractBoundary   `json:"boundary,omitempty"`
+			RejectCycleCandidates bool                     `json:"reject_cycle_candidates,omitempty"`
+			Reason                string                   `json:"reason"`
+			CorrelationID         string                   `json:"correlation_id,omitempty"`
+			Branches              []string                 `json:"branches,omitempty"`
+			Retries               any                      `json:"retries,omitempty"`
+			Scheduler             string                   `json:"scheduler,omitempty"`
+			ControlFlow           string                   `json:"control_flow,omitempty"`
+			ExecutionOrder        []string                 `json:"execution_order,omitempty"`
+			Parallelism           int                      `json:"parallelism,omitempty"`
+			ErrorFallbackGraph    string                   `json:"error_fallback_graph,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.SkillCompositionSvc.UpdateSkillCompositionDraft(ctx, auth, UpdateSkillCompositionDraftRequest{
+			TenantRef:             auth.TenantID,
+			EnvironmentID:         envID,
+			SkillID:               in.SkillID,
+			ExpectedRevision:      in.ExpectedRevision,
+			ToolDependencies:      in.ToolDependencies,
+			ClearToolDependencies: in.ClearToolDependencies,
+			SkillDependencies:     in.SkillDependencies,
+			ClearSkillDeps:        in.ClearSkillDeps,
+			Preconditions:         in.Preconditions,
+			ClearPreconditions:    in.ClearPreconditions,
+			Constraints:           in.Constraints,
+			Boundary:              in.Boundary,
+			RejectCycleCandidates: in.RejectCycleCandidates,
+			Reason:                in.Reason,
+			CorrelationID:         in.CorrelationID,
+			Branches:              in.Branches,
+			Retries:               in.Retries,
+			Scheduler:             in.Scheduler,
+			ControlFlow:           in.ControlFlow,
+			ExecutionOrder:        in.ExecutionOrder,
+			Parallelism:           in.Parallelism,
+			ErrorFallbackGraph:    in.ErrorFallbackGraph,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		target := fallback
+		if res != nil && res.Skill != nil && validateStoreIdentifier(res.Skill.ID, "skill_id") == nil {
+			target = "/studio/skills/" + url.PathEscape(res.Skill.ID)
+			meta.version = res.Skill.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, target, "skill-composition-updated")
 	}
 }
 
@@ -694,6 +876,7 @@ func renderStudioSkillDetailHTML(
 	skill *SkillDefinition,
 	versions []*SkillDefinition,
 	valRes *SkillValidationResult,
+	compGraph *SkillCompositionGraph,
 	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
@@ -804,6 +987,73 @@ func renderStudioSkillDetailHTML(
 					b.WriteString(`<li data-issue-severity="` + escStudio(string(iss.Severity)) + `">[` + escStudio(string(iss.Severity)) + `] ` + escStudio(iss.Field) + ` (` + escStudio(iss.Code) + `): ` + escStudio(iss.Message) + `</li>`)
 				}
 				b.WriteString(`</ul>`)
+			}
+			b.WriteString(`</section>`)
+		}
+
+		if compGraph != nil {
+			b.WriteString(`<section aria-label="Skill Composition Graph" data-capability="CAP-STD-011" data-composition-state="` + escStudio(string(compGraph.CompositionState)) + `" data-composition-not-orchestration="true" data-tool-invoke-inherited="false">`)
+			b.WriteString(`<h2>Skill Composition &amp; Dependency Graph (CAP-STD-011)</h2>`)
+			b.WriteString(`<p>State: <strong>` + escStudio(string(compGraph.CompositionState)) + `</strong> | Composition != Workflow Orchestration (STD-2) | Tool Invoke Inherited: <strong>false</strong> | Substituted: <strong>false</strong> | Masked Dependencies: ` + fmt.Sprintf("%d", compGraph.MaskedDependencyCount) + `</p>`)
+			if len(compGraph.Nodes) > 0 {
+				b.WriteString(`<table><thead><tr><th>Kind</th><th>Ref</th><th>Version</th><th>Depth</th><th>Required</th><th>Status</th><th>Owner</th><th>Inspect</th></tr></thead><tbody>`)
+				for _, nd := range compGraph.Nodes {
+					linkHTML := "restricted"
+					if !nd.Masked && nd.InspectPath != "" {
+						linkHTML = `<a href="` + escStudio(nd.InspectPath) + `">Inspect</a>`
+					}
+					b.WriteString(`<tr><td>` + escStudio(nd.Kind) + `</td><td>` + escStudio(nd.RefID) + `</td><td>` + escStudio(nd.PinnedVersion) + `</td><td>` + fmt.Sprintf("%d", nd.Depth) + `</td><td>` + fmt.Sprintf("%t", nd.EffectiveRequired) + `</td><td>` + escStudio(nd.Status) + `</td><td>` + escStudio(nd.OwnerDisplay) + `</td><td>` + linkHTML + `</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+			}
+			b.WriteString(`<p data-compatibility-context="` + escStudio(compGraph.CompatibilityContext.OverallStatus) + `">Settings Provider/Runtime Freshness: <strong>` + escStudio(compGraph.CompatibilityContext.OverallStatus) + `</strong> (` + fmt.Sprintf("%d", len(compGraph.CompatibilityContext.Providers)) + ` projection(s))</p>`)
+			if len(compGraph.CycleCandidatePaths) > 0 {
+				b.WriteString(`<ul data-cycle-candidates="true" role="alert">`)
+				for _, cp := range compGraph.CycleCandidatePaths {
+					b.WriteString(`<li>Cycle candidate: ` + escStudio(strings.Join(cp, " -> ")) + `</li>`)
+				}
+				b.WriteString(`</ul>`)
+			}
+			if len(compGraph.Incompatibilities) > 0 {
+				b.WriteString(`<ul data-composition-incompatibilities="true">`)
+				for _, inc := range compGraph.Incompatibilities {
+					b.WriteString(`<li>[` + escStudio(inc.Severity) + `] ` + escStudio(inc.Code) + ` (` + escStudio(inc.Kind) + `:` + escStudio(inc.RefID) + `@` + escStudio(inc.PinnedVersion) + `): ` + escStudio(inc.Reason) + `</li>`)
+				}
+				b.WriteString(`</ul>`)
+			}
+			b.WriteString(`<form method="POST" action="/studio/skills/composition/validate" data-form="skill-composition-validate">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+			b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
+			b.WriteString(`<button type="submit">Validate Composition Graph (AI Off)</button></form>`)
+			if auth.HasPermission(PermStudioSkillManage) && skill.FunctionalState.IsMutable() && !skill.Version.IsImmutable {
+				b.WriteString(`<form method="POST" action="/studio/skills/composition/update" data-form="skill-composition-update">`)
+				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
+				b.WriteString(`<label>Preconditions (CSV) <input name="preconditions" value="` + escStudio(strings.Join(skill.Preconditions, ", ")) + `"></label>`)
+				for i, td := range skill.ToolDependencies {
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_tool_id" value="` + escStudio(td.ToolID) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(td.PinnedVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", td.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="tool_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(td.Purpose) + `">`)
+				}
+				nextCompTD := len(skill.ToolDependencies)
+				b.WriteString(`<label>Add Tool Dep ID <input name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_tool_id"></label><label>Version <input name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_pinned_version"></label><label>Required <select name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="tool_dep_` + fmt.Sprintf("%d", nextCompTD) + `_purpose"></label>`)
+				for i, sd := range skill.SkillDependencies {
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_skill_id" value="` + escStudio(sd.SkillID) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_pinned_version" value="` + escStudio(sd.PinnedVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_required" value="` + fmt.Sprintf("%t", sd.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_dep_` + fmt.Sprintf("%d", i) + `_purpose" value="` + escStudio(sd.Purpose) + `">`)
+				}
+				nextCompSD := len(skill.SkillDependencies)
+				b.WriteString(`<label>Add Skill Dep ID <input name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_skill_id"></label><label>Version <input name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_pinned_version"></label><label>Required <select name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_required"><option value="true">true</option><option value="false">false</option></select></label><label>Purpose <input name="skill_dep_` + fmt.Sprintf("%d", nextCompSD) + `_purpose"></label>`)
+				b.WriteString(`<label>Reject Cycle Candidates <select name="reject_cycle_candidates"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Clear Tool Deps <select name="clear_tool_dependencies"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Clear Skill Deps <select name="clear_skill_dependencies"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Clear Preconditions <select name="clear_preconditions"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Reason <input name="reason" required></label>`)
+				b.WriteString(`<button type="submit"` + studioDisabledAttr(offline) + `>Update Composition Draft</button></form>`)
 			}
 			b.WriteString(`</section>`)
 		}

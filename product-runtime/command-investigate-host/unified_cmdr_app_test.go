@@ -1021,3 +1021,145 @@ func TestCAPSTD006_UnifiedCMDRWorkspaceVersioningEndToEnd(t *testing.T) {
 		t.Fatalf("reloaded HTML missing persisted deprecated 1.0.0 & comparison matrix: %d %s", rec2.Code, rec2.Body.String())
 	}
 }
+
+// TestCAPSTD011_UnifiedCMDRWorkspaceSkillCompositionEndToEnd verifies net-new CAP-STD-011
+// (Skill Composition, Dependencies and Preconditions) wired live into UnifiedCMDRWorkspace &
+// UnifiedCMDRHTTPHandler with durable disk persistence, cold reload, and cross-product isolation.
+func TestCAPSTD011_UnifiedCMDRWorkspaceSkillCompositionEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-unified-std011")
+
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+	if u.StudioSkillCompositionSvc == nil {
+		t.Fatal("expected UnifiedCMDRWorkspace.StudioSkillCompositionSvc wired")
+	}
+	const tokStd = "tok-u011-studio-0001"
+	const tokInvOnly = "tok-u011-inv-0002"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStd, PrincipalID: "claire", TenantID: "tenant-a", EnvironmentID: "prod",
+		StudioPermissions: []string{
+			studiocatalog.PermStudioLibraryRead,
+			studiocatalog.PermStudioArtifactManage,
+			studiocatalog.PermStudioSkillRead,
+			studiocatalog.PermStudioSkillManage,
+			studiocatalog.PermCmdrStudioVersionRead,
+		},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession studio: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokInvOnly, PrincipalID: "bob", TenantID: "tenant-a", EnvironmentID: "prod",
+		InvestigatePerms: []string{casequeue.PermCaseRead},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession inv-only: %v", err)
+	}
+
+	ctx := context.Background()
+	stdAuth := studiocatalog.NewAuthContext("claire", "tenant-a", []string{"tenant-a"},
+		studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioArtifactManage,
+		studiocatalog.PermStudioSkillRead, studiocatalog.PermStudioSkillManage,
+		studiocatalog.PermCmdrStudioVersionRead,
+	).WithEnvironment("prod", "prod")
+
+	// Seed a pinned Tool 0.1.0 (available-reference) and a draft Skill!
+	if _, err := u.StudioToolSvc.CreateDraftTool(ctx, &stdAuth, &studiocatalog.CreateDraftToolRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ID: "tool-u011",
+		Name: "unified-comp-tool", DisplayName: "Unified Comp Tool", Purpose: "Test unified CAP-STD-011",
+		Owner:               studiocatalog.Owner{OwnerID: "team-1", OwnerName: "Team 1", OwnerType: "team"},
+		ExecutionNature:     studiocatalog.ExecutionNatureDeterministic,
+		SupportedOperations: []string{"enrich"},
+		ActionClass:         studiocatalog.ActionClass1Assessment, RiskClassification: studiocatalog.RiskClassificationLow,
+	}); err != nil {
+		t.Fatalf("CreateDraftTool: %v", err)
+	}
+	if _, err := u.StudioToolSvc.UpdateDraftTool(ctx, &stdAuth, &studiocatalog.UpdateDraftToolRequest{
+		TenantRef: "tenant-a", ToolID: "tool-u011", FunctionalState: studiocatalog.ToolStateAvailableReference, Reason: "promote",
+	}); err != nil {
+		t.Fatalf("UpdateDraftTool: %v", err)
+	}
+	sk, skErr := u.StudioSkillSvc.CreateDraftSkill(ctx, stdAuth, studiocatalog.CreateDraftSkillRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ID: "sk-u011", Name: "unified-comp-skill",
+		Purpose: "Unified CAP-STD-011 test", BehaviorSummary: "Bounded analysis",
+		Owner:             studiocatalog.Owner{OwnerID: "team-1", OwnerName: "Team 1", OwnerType: "team"},
+		IntendedConsumers: []string{"investigate"},
+		Constraints:       studiocatalog.SkillConstraints{PermissionLimits: []string{"perm.studio.skill.read"}, HasNonAIFallback: true},
+		SemVer:            "1.0.0", Reason: "seed unified skill",
+	})
+	if skErr != nil {
+		t.Fatalf("CreateDraftSkill: %v", skErr)
+	}
+
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(path, tok, csrf string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	g := getReq("/studio/skills/sk-u011?version=1.0.0", tokStd, "application/json")
+	if g.Code != http.StatusOK {
+		t.Fatalf("GET /studio/skills/sk-u011 expected 200, got %d %s", g.Code, g.Body.String())
+	}
+	var gm map[string]any
+	_ = json.Unmarshal(g.Body.Bytes(), &gm)
+	csrfTok, _ := gm["csrf_token"].(string)
+
+	// Attach tool-u011@0.1.0 via UnifiedCMDRHTTPHandler /studio/skills/composition/update!
+	rUpd := postJSON("/studio/skills/composition/update", tokStd, csrfTok, map[string]any{
+		"skill_id":          "sk-u011",
+		"expected_revision": sk.Revision,
+		"tool_dependencies": []map[string]any{{"tool_id": "tool-u011", "pinned_version": "0.1.0", "required": true}},
+		"preconditions":     []string{"tenant verified"},
+		"reason":            "unified attach dep",
+	})
+	if rUpd.Code != http.StatusOK {
+		t.Fatalf("unified /composition/update expected 200, got %d %s", rUpd.Code, rUpd.Body.String())
+	}
+	// Cross-product isolation: Investigate-only principal MUST receive 403!
+	if r := getReq("/studio/skills/sk-u011?version=1.0.0", tokInvOnly, "application/json"); r.Code != http.StatusForbidden {
+		t.Fatalf("investigate-only GET /studio/skills expected 403, got %d", r.Code)
+	}
+
+	// Cold reload UnifiedCMDRWorkspace from disk and confirm persisted composition graph + HTML markers survive!
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("reload UnifiedCMDRWorkspace: %v", err)
+	}
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("reloaded NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/sk-u011?version=1.0.0", nil)
+	req2.Header.Set("Authorization", "Bearer "+tokStd)
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-capability="CAP-STD-011"`) || !strings.Contains(rec2.Body.String(), `data-composition-state="complete"`) || !strings.Contains(rec2.Body.String(), `tool-u011`) {
+		t.Fatalf("reloaded HTML missing persisted CAP-STD-011 composition state: %d %s", rec2.Code, rec2.Body.String())
+	}
+}

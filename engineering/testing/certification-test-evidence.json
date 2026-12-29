@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "evidence_kind": "certification-test-execution-evidence",
-  "generated_at": "2026-12-29T15:19:22Z",
-  "source_commit": "27a3e12f8c653d1a93c1a54d6636087c644715da",
-  "code_test_tree_digest": "sha256:bd1fd0db23a23a5a743bbef113eb773d4e7713245d85653e2df87f35635e1229",
+  "generated_at": "2026-12-29T21:13:39Z",
+  "source_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+  "code_test_tree_digest": "sha256:26f2943a02222c720335ba402f45aa921c738c2079369f3a85f94c511cd289d6",
   "file_digests": {
     "product-runtime/case-queue/case_lifecycle.go": "sha256:5001a7c671f17b50f285a1436bea595a564faebcfb395f629e0a6fb327fc00c8",
     "product-runtime/case-queue/domain_extensions.go": "sha256:3bf13e239cb625da2898ce11aa0214b664c39780f1ed2df332bd8ba1829450e6",
@@ -46,8 +46,8 @@
     "product-runtime/command-investigate-host/interactive_http_test.go": "sha256:d4a96eba384ff434903b6a5978b83d9472b5a142bb257fb8c792fafeb02a534d",
     "product-runtime/command-investigate-host/lot6_command_e2e_test.go": "sha256:60d95f0bde785ad0b141e20671474c207a71b34955948012ae701a1a26d15f6c",
     "product-runtime/command-investigate-host/lot7_context_and_routes_e2e_test.go": "sha256:87c853c68b0dc1028553558d505db8e475b7aa4d5a7756810d1167862f1adc47",
-    "product-runtime/command-investigate-host/unified_cmdr_app.go": "sha256:ff777bde04523a89291eb0896ca09fe9e4bb527d0299cfd03303eee777cde348",
-    "product-runtime/command-investigate-host/unified_cmdr_app_test.go": "sha256:99266c59b0d852b1d199b295978dae7cb659a1ddcb5eb92dbb893af6db9bfdca",
+    "product-runtime/command-investigate-host/unified_cmdr_app.go": "sha256:c7b6d17c4ea0f456e37eebb223efd0c0ea62dd2883e6a85d3ef879c902355fe9",
+    "product-runtime/command-investigate-host/unified_cmdr_app_test.go": "sha256:0140611bab987ae368127e737c5b00710e84d8a7e0744a6ab65089181c0b4032",
     "product-runtime/context-envelope/envelope.go": "sha256:23aa8820596b25d414b70964e242bd35baf9a0c93744068cae6b0ec6d3cda4ec",
     "product-runtime/context-envelope/envelope_test.go": "sha256:40e57c761af47bdad241f8df185e68ac74deb5ee130a41aced20d4e147976141",
     "product-runtime/context-envelope/lot7_route_and_auth_test.go": "sha256:ae736bc1c331d012ba5e5d3c94b040ff7a605f840776af017d7ec18007d56b0b",
@@ -178,7 +178,7 @@
     "product-runtime/studio-catalog/auth.go": "sha256:a29605a51ada3e1ac433c8d07e861b8826a59935cd871593c3c1e5be132779bb",
     "product-runtime/studio-catalog/catalog.go": "sha256:45ec6bf348bdfb73c55db724c6bb96cfc2647084b441a3387b56c2242e68009c",
     "product-runtime/studio-catalog/catalog_test.go": "sha256:cf74a573d8fa0f1ce0936ee1079b056d502ff29c15eb2ec4067857382495e0b7",
-    "product-runtime/studio-catalog/context_bridge.go": "sha256:f8800a571611a1ca0632788d0d9bd2091d2cf19ec1d9ca0c4585c6a030432be8",
+    "product-runtime/studio-catalog/context_bridge.go": "sha256:3268c6c6ae1e375fa57b72295d6d20c144dc69bc515e252c03d764bd79264605",
     "product-runtime/studio-catalog/context_bridge_test.go": "sha256:f19e18d303b84e8f8a931aef7fa03cf815f0ece5813535f368411d8c08a94fb6",
     "product-runtime/studio-catalog/dependency_boundary.go": "sha256:2d0288c18d3a89f8d7d6ac457f1b50591d853fe1d7b90f2c25fae34d1ff3b1fd",
     "product-runtime/studio-catalog/dependency_boundary_test.go": "sha256:efabc752800c07138bcbe0a7e77fef53ecbf30f6d76eb52b74e3e3be2497c756",
@@ -187,10 +187,10 @@
     "product-runtime/studio-catalog/f04_html_prg_test.go": "sha256:db0a8b5de4dbfe89bab19015b16360866495a3d1d008ffd3b4ca1ae7c46b719c",
     "product-runtime/studio-catalog/f05_f08_remediation_test.go": "sha256:873120f9ccf9a6e2cf170765f427ee07169edd9ffea2ba0ea261cb48b01a8e21",
     "product-runtime/studio-catalog/file_lock.go": "sha256:178cbfd26f9b0c9562aa7537a4ec5a28a019ef0b58da644f4bc07b682c71b8f4",
-    "product-runtime/studio-catalog/http_host.go": "sha256:333ccf46148835ed524899ec7c004bd3529a67682c36d293ce561d389d904609",
+    "product-runtime/studio-catalog/http_host.go": "sha256:8af78c9eb2b264686a1544a0bc768a9a60e98bc26b8b392a2baa34936927b432",
     "product-runtime/studio-catalog/http_host_test.go": "sha256:bdcdecfc2eab701170ed4e6139ff761b4a8d11a19c460076a9cbd528f73a8b66",
-    "product-runtime/studio-catalog/http_html.go": "sha256:9897acc97760f25ce1f6a4775feda7aa995c5eac8811e973b94ac6a8697e8132",
-    "product-runtime/studio-catalog/http_session.go": "sha256:6ce038d0d8ed987fa25310378fb36a87bb03e08f753f1da6bf4c21a94e5f1058",
+    "product-runtime/studio-catalog/http_html.go": "sha256:4d7d84b2bd006171a0bd337dc4ddd2a9479b4430088b890d4b6ed00c20ed32d5",
+    "product-runtime/studio-catalog/http_session.go": "sha256:845c6fe5a8bb15cbc5e39db285e969533b72d1fe3ea05fe73b24785e08767701",
     "product-runtime/studio-catalog/lot2_security_remediation_test.go": "sha256:261263449ebde47f455f2b0b61f2d26cf32eef55953e1a7603674747cb14ea8e",
     "product-runtime/studio-catalog/lot3_persistence_wal_test.go": "sha256:03feb00e5b020b3ddbbe538f9b6aa5dd5c7614e13d1a3345d73c1e47b169303c",
     "product-runtime/studio-catalog/lot4_studio_functional_remediation_test.go": "sha256:c362a2d643f80217608cd4fda44408b71f82e76247fbb7aed7759f5075549368",
@@ -201,7 +201,9 @@
     "product-runtime/studio-catalog/security_defect_remediation_test.go": "sha256:16cd87b155fd89afcb5d170a1871e5912c9d53e058cff806f95c9473d965e45d",
     "product-runtime/studio-catalog/settings_bridge.go": "sha256:457bcd5aefc107903d3bcdadd68337ae0697072497d5ddc61ba620d9bcb084bd",
     "product-runtime/studio-catalog/skill.go": "sha256:9942f3af4db7c09e7220348393c432e736ed2ee608cc1c63a0ddcb87dc1b747b",
-    "product-runtime/studio-catalog/skill_http.go": "sha256:6b6da1fa01a158abf7bd05bbb6b145a80e72b039d8515a756ee3f340a6589d75",
+    "product-runtime/studio-catalog/skill_composition.go": "sha256:0537c74c64ea84af5e5ccfc1e6b45941bc72c4e89d1e42670ebee13653221604",
+    "product-runtime/studio-catalog/skill_composition_test.go": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26",
+    "product-runtime/studio-catalog/skill_http.go": "sha256:d2d37fd6dc51415fc065b3f67185e932d448d36f2dddfc13be7b48fd25ac9323",
     "product-runtime/studio-catalog/skill_http_test.go": "sha256:8370cc95b5605b3cd48288e26c8cf318370045a69b6e9a19a62be05b0445bec6",
     "product-runtime/studio-catalog/skill_test.go": "sha256:285f05d83f75865cd35fd43f60e697a384fe62cba33daf3f095fc02a6d23f309",
     "product-runtime/studio-catalog/studio_audit_runtime_authority_test.go": "sha256:9bb736b0388ec1243611542615abe02c38f95f84633d4172fdb9b8653bbba89f",
@@ -305,7 +307,7 @@
     {
       "module_dir": "product-runtime/command-investigate-host",
       "command": "go -C product-runtime/command-investigate-host test -json -count=1 ./...",
-      "passed": 44,
+      "passed": 45,
       "failed": 0,
       "skipped": 0
     },
@@ -368,7 +370,7 @@
     {
       "module_dir": "product-runtime/studio-catalog",
       "command": "go -C product-runtime/studio-catalog test -json -count=1 ./...",
-      "passed": 297,
+      "passed": 305,
       "failed": 0,
       "skipped": 0
     },
@@ -687,13 +689,19 @@
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/command-investigate-host",
       "outcome": "pass",
-      "file_sha256": "sha256:99266c59b0d852b1d199b295978dae7cb659a1ddcb5eb92dbb893af6db9bfdca"
+      "file_sha256": "sha256:0140611bab987ae368127e737c5b00710e84d8a7e0744a6ab65089181c0b4032"
+    },
+    "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD011_UnifiedCMDRWorkspaceSkillCompositionEndToEnd": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/command-investigate-host",
+      "outcome": "pass",
+      "file_sha256": "sha256:0140611bab987ae368127e737c5b00710e84d8a7e0744a6ab65089181c0b4032"
     },
     "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersistence": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/command-investigate-host",
       "outcome": "pass",
-      "file_sha256": "sha256:99266c59b0d852b1d199b295978dae7cb659a1ddcb5eb92dbb893af6db9bfdca"
+      "file_sha256": "sha256:0140611bab987ae368127e737c5b00710e84d8a7e0744a6ab65089181c0b4032"
     },
     "product-runtime/context-envelope/envelope_test.go::TestProjectRejectsInvalidTenantReferences": {
       "runner": "go-test-json",
@@ -1437,6 +1445,54 @@
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
       "file_sha256": "sha256:5581a4cd029c45ac6adef8aa10aaaed9bfaa9bd0052de4320b5304b535ab5877"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_Given1_MissingRequiredDependencyResolvesPartialWithoutSubstitution": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_Given2_ToolPermissionDistinctAndRestrictedMetadataMasked": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_Given3_CompositionIsNotOrchestrationAndCycleDetection": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_HTTPAndHTMLPRGWorkflowsAndSecurity": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_L2Round1RemediationRegressions": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_SecurityDurabilityAuditAndExecutionBlocked": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
+    },
+    "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_SettingsProviderFreshnessStaleIncompatibleAndUnauthorized": {
+      "runner": "go-test-json",
+      "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
+      "outcome": "pass",
+      "file_sha256": "sha256:e50923b436456f0d177693716deb87b89b0ac0f3dae8cf6690e63db722b94d26"
     },
     "product-runtime/studio-catalog/skill_http_test.go::TestStudioHTTP_CAPSTD010_CSRFOriginAndREQPROD006FiveVerbBlock": {
       "runner": "go-test-json",

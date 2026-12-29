@@ -6699,5 +6699,35 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Delivers net-new CAP-STD-006 (Tool Versioning, Compatibility and Deprecation) end-to-end across studio-catalog and UnifiedCMDRWorkspace with atomic certification proofs, 7 in-flight Studio reverifications, and PR #281 reconciliation."
+  },
+  {
+    "pr_number": 283,
+    "title": "chore(ledger): settle CAP-STD-006 & 7 Studio reverifications (14/14 settled), reconcile PR #282 & ready CAP-STD-011",
+    "head_branch": "chore/settle-cap-std-006-ledger",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Post-merge settlement for CAP-STD-006 (PR #282 at 27a3e12f8c653d1a93c1a54d6636087c644715da, tree 200aeebed63edb857f61b1d1f766624537b2626e): settled all 7 Studio Schema-v2 reverifications (E10-STD-001E/002C/003K/004K/005K/010D/015E-REVERIFY), created Schema-v1 work/lots/E10-STD-006A-VERSION/HANDOFF.json and formally onboarded CAP-STD-006 into engineering/implementation/ledger.json (14/14 settled, 0 in_flight under --require-settled), reconciled PR #282 in prs.json and PR_CLOSURE_REGISTER.md, anchored runtime-security-evidence.json & certification-test-evidence.json to 27a3e12f, and created work/lots/E10-STD-011A-COMPOSE/manifest.json (CAP-STD-011 READY, ranked #1 by implementation-wave multi-dimensional-v1 score 105); independent L2 L2_APPROVE (82f06491 at 7747c487), Codex 0 findings, PR CI 5/5 PASS (engineering-kernel 52595912537, engineering-kernel-full 52595912532 in 40m16s, joint-tree-tests 52595912519), squash-merged without --admin at 1def858db499451e86e4e5bf724e36dbf52c7a32 (tree f0dec0ee5c92a5f51973a585a8d7112beac29dd0); post-merge main push CI 3/3 PASS (engineering-kernel 52603797946, engineering-kernel-full 52603798163, joint-tree-tests 52603798187).",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/implementation/ledger.json",
+      "engineering/state/current.json",
+      "engineering/testing/certification-test-evidence.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "work/graph.json",
+      "work/lots/E10-STD-001E-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-002C-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-003K-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-004K-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-005K-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-006A-VERSION/HANDOFF.json",
+      "work/lots/E10-STD-010D-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-011A-COMPOSE/manifest.json",
+      "work/lots/E10-STD-015E-REVERIFY/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Settles all 7 Studio reverifications and formally onboards CAP-STD-006 into ledger.json (14/14 settled, 0 in_flight under --require-settled), reconciles PR #282, and readies net-new CAP-STD-011 (E10-STD-011A-COMPOSE)."
   }
 ]
