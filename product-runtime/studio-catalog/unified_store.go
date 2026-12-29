@@ -396,7 +396,7 @@ func validateToolStoreRecord(t *ToolDefinition) error {
 	if t.FunctionalState != "" {
 		switch t.FunctionalState {
 		case ToolStateDraft, ToolStateReviewReady, ToolStateAvailableReference,
-			ToolStateDeprecated, ToolStateDisabled, ToolStateSuperseded:
+			ToolStateDeprecated, ToolStateDisabled, ToolStateSuperseded, ToolStateRetiredReference:
 		default:
 			return fmt.Errorf("invalid tool functional_state %q", t.FunctionalState)
 		}
@@ -738,6 +738,30 @@ func (s *FileToolStore) RegisterVersion(ctx context.Context, tool *ToolDefinitio
 	})
 }
 
+func (s *FileToolStore) UpdateVersionLifecycle(ctx context.Context, tenantID, toolID, version string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
+	var out *ToolDefinition
+	err := s.withWriteReload(ctx, func(cand *InMemoryToolStore) error {
+		var e error
+		out, e = cand.UpdateVersionLifecycle(ctx, tenantID, toolID, version, mutate)
+		return e
+	})
+	return out, err
+}
+
+func (s *FileToolStore) RecordVersionSupersessionAtomic(
+	ctx context.Context,
+	tenantID, toolID, olderVersion, newerVersion string,
+	mutate func(older, newer *ToolDefinition, allVersions []*ToolDefinition) error,
+) (*ToolDefinition, *ToolDefinition, error) {
+	var outOld, outNew *ToolDefinition
+	err := s.withWriteReload(ctx, func(cand *InMemoryToolStore) error {
+		var e error
+		outOld, outNew, e = cand.RecordVersionSupersessionAtomic(ctx, tenantID, toolID, olderVersion, newerVersion, mutate)
+		return e
+	})
+	return outOld, outNew, err
+}
+
 // -------------------------------------------------------------------------
 // UnifiedStudioStore — Eliminates ToolDefinition <-> Library Catalog Divergence
 // -------------------------------------------------------------------------
@@ -770,6 +794,9 @@ func ToolToCatalogAsset(tool *ToolDefinition) *Asset {
 	case ToolStateSuperseded:
 		lifecycle = LifecycleStateSuperseded
 		funcState = FunctionalStateSuperseded
+	case ToolStateRetiredReference:
+		lifecycle = LifecycleStateRetired
+		funcState = FunctionalStateStale
 	}
 
 	execClass := fmt.Sprintf("class-%d", cp.ActionClass)
@@ -809,6 +836,7 @@ func ToolToCatalogAsset(tool *ToolDefinition) *Asset {
 		Parameters:         cloneParameters(cp.Parameters),
 		Dependencies:       append([]Dependency(nil), cp.Dependencies...),
 		Consumers:          append([]Consumer(nil), cp.Consumers...),
+		Supersession:       cp.Supersession,
 		Provenance:         cp.Provenance,
 		AuditTrail:         append([]AuditRecord(nil), cp.AuditTrail...),
 		CreatedAt:          cp.CreatedAt,
@@ -1198,6 +1226,15 @@ func mirrorToolIntoCatalog(ctx context.Context, cat *InMemoryStore, tool *ToolDe
 			cur.LifecycleState = projected.LifecycleState
 			cur.FunctionalState = projected.FunctionalState
 		}
+		if projected.Supersession.IsSuperseded && !cur.Supersession.IsSuperseded {
+			cur.Supersession.IsSuperseded = true
+			cur.Supersession.SupersededBy = projected.Supersession.SupersededBy
+			cur.LifecycleState = LifecycleStateSuperseded
+			cur.FunctionalState = FunctionalStateSuperseded
+		}
+		if projected.Supersession.Supersedes != "" && cur.Supersession.Supersedes == "" {
+			cur.Supersession.Supersedes = projected.Supersession.Supersedes
+		}
 		if len(projected.Consumers) > 0 {
 			cur.Consumers = append([]Consumer(nil), projected.Consumers...)
 		}
@@ -1584,6 +1621,47 @@ func (v *unifiedToolStoreView) RegisterVersion(ctx context.Context, tool *ToolDe
 		}
 		return mirrorToolIntoCatalog(ctx, candCat, stored, true)
 	})
+}
+
+func (v *unifiedToolStoreView) UpdateVersionLifecycle(ctx context.Context, tenantID, toolID, version string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
+	var out *ToolDefinition
+	err := v.parent.withUnifiedTxn(ctx, func(candTools *InMemoryToolStore, candCat *InMemoryStore) error {
+		var e error
+		out, e = candTools.UpdateVersionLifecycle(ctx, tenantID, toolID, version, mutate)
+		if e != nil {
+			return e
+		}
+		latest, getErr := candTools.Get(ctx, tenantID, toolID)
+		if getErr != nil || latest == nil {
+			return getErr
+		}
+		if canonicalToolVersionKey(latest) == canonicalToolVersionKey(out) {
+			return mirrorToolIntoCatalog(ctx, candCat, latest, false)
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (v *unifiedToolStoreView) RecordVersionSupersessionAtomic(
+	ctx context.Context,
+	tenantID, toolID, olderVersion, newerVersion string,
+	mutate func(older, newer *ToolDefinition, allVersions []*ToolDefinition) error,
+) (*ToolDefinition, *ToolDefinition, error) {
+	var outOld, outNew *ToolDefinition
+	err := v.parent.withUnifiedTxn(ctx, func(candTools *InMemoryToolStore, candCat *InMemoryStore) error {
+		var e error
+		outOld, outNew, e = candTools.RecordVersionSupersessionAtomic(ctx, tenantID, toolID, olderVersion, newerVersion, mutate)
+		if e != nil {
+			return e
+		}
+		latest, getErr := candTools.Get(ctx, tenantID, toolID)
+		if getErr != nil || latest == nil {
+			return getErr
+		}
+		return mirrorToolIntoCatalog(ctx, candCat, latest, false)
+	})
+	return outOld, outNew, err
 }
 
 // -------------------------------------------------------------------------

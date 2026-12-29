@@ -573,7 +573,7 @@ func (s *EligibilityService) EvaluateEligibility(
 		return finalize(EligibilityStateIncompatible, fmt.Sprintf("tool functional state %q is invalid", tool.FunctionalState))
 	}
 	switch tool.FunctionalState {
-	case ToolStateDisabled, ToolStateSuperseded:
+	case ToolStateDisabled, ToolStateSuperseded, ToolStateRetiredReference:
 		return finalize(EligibilityStateIncompatible, fmt.Sprintf("tool functional state %q is not eligible for invocation", tool.FunctionalState))
 	case ToolStateDraft, ToolStateReviewReady:
 		if req.RequireAvailableReference {

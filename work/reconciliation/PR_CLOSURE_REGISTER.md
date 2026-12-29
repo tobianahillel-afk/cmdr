@@ -459,15 +459,15 @@ git push origin <commit_sha>:refs/heads/<branch_name>
 
 Le présent registre consacre la clôture formelle et traçable de la totalité de la dette technique Git accumulée sur le dépôt `cmdr`. En accord avec le mandat des Milestones 3, 4, 5 et 6, **la branche `main` est désormais l'unique source de vérité et la seule cible de développement et d'intégration**.
 
-- **Nombre total de PRs réconciliées :** 279 / 279 (100.0%, PR #1 à #280, #180 non assigné)
-- **CLOSED_INCORPORATED / MERGED :** 102 (36.6%)
-- **CLOSED_SUPERSEDED :** 176 (63.1%)
+- **Nombre total de PRs réconciliées :** 280 / 280 (100.0%, PR #1 à #281, #180 non assigné)
+- **CLOSED_INCORPORATED / MERGED :** 103 (36.8%)
+- **CLOSED_SUPERSEDED :** 176 (62.9%)
 - **CLOSED_REJECTED :** 1 (0.4%)
 - **STILL_REQUIRED restant :** 0 (0.0%)
 - **PRs ouvertes sur GitHub :** 0
 - **Tags de sauvegarde actifs sur origin :** 27 (21 tags de consolidation + 6 tags unmerged scellés, 100% vérifiés via `git ls-remote --tags origin "backup/*"`)
 - **Branches distantes obsolètes élaguées :** 171 branches historiques supprimées sur GitHub origin (après scellement cryptographique des 6 unmerged)
 - **Branches distantes actives sur origin :** 1 (`origin/main`)
-- **État d'intégration de `main` :** Conforme, stable, protégé (commit canonique `ee486b675ae4325ed689cd9789b0291712f42c0d`, checks PR #280 14/14 verts sur arbre identique `5cfef678` ; post-merge `main` 6/7 workflows verts, `engineering-kernel-full` `52490847346` annulé au plafond 45m avec 0 échec de test, rehaussé à 75m en PR #281, branch protection active) et sous le contrôle permanent du `MAINLINE_HEALTH_GATE`.
-- **Causalité squash mono-PR :** Conformément à `ValidatePRRegisterConsistency` (`GitCommitExistsInDir`), seules les PRs déjà fusionnées sur `main` jusqu'à `#280` (`ee486b675ae4325ed689cd9789b0291712f42c0d`) sont inscrites dans `prs.json` avant le merge de la PR `#281` (réconciliation ledger `CAP-STD-001` / `CAP-STD-002`, clôture `E13-FINAL-000`, rehaussement du timeout CI `engineering-kernel-full` à 75m et préparation `CAP-STD-006` READY).
+- **État d'intégration de `main` :** Conforme, stable, protégé (commit canonique `ed70de3449a53dbb34cc8d7ce8c8c32794e7e191`, PR #281 fusionnée sans `--admin` ; checks PR 3/3 verts dont `engineering-kernel-full` `52510518232` en 43m56s, post-merge `main` 3/3 verts dont `engineering-kernel` `52518080948`, `engineering-kernel-full` `52518080893` en 31m20s et `joint-tree-tests` `52518081082`, branch protection active) et sous le contrôle permanent du `MAINLINE_HEALTH_GATE`.
+- **Causalité squash mono-PR :** Conformément à `ValidatePRRegisterConsistency` (`GitCommitExistsInDir`), seules les PRs déjà fusionnées sur `main` jusqu'à `#281` (`ed70de3449a53dbb34cc8d7ce8c8c32794e7e191`) sont inscrites dans `prs.json` avant le merge de la PR `#282` (implémentation `CAP-STD-006` / `E10-STD-006A-VERSION` avec 7 revérifications Studio `in_flight`, suivie de la PR de règlement post-merge `#283`).
 

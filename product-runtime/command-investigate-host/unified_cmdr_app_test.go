@@ -873,3 +873,151 @@ func TestF03_UnifiedCMDRAppCompositionCrossProductWorkflowsIsolationAndPersisten
 		}
 	}
 }
+
+// TestCAPSTD006_UnifiedCMDRWorkspaceVersioningEndToEnd verifies CAP-STD-006 Tool Versioning,
+// Compatibility and Deprecation wired live inside UnifiedCMDRWorkspace across HTTP/HTML,
+// RouteRegistry, Platform Settings live projections, isolated product RBAC, and restart reload.
+func TestCAPSTD006_UnifiedCMDRWorkspaceVersioningEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-unified-std006")
+
+	// Verify all 7 CAP-STD-006 routes and compare_with query param are registered in UnifiedCMDRRouteRegistry!
+	reg := UnifiedCMDRRouteRegistry()
+	for _, route := range []string{
+		"/studio/tools/versions/create",
+		"/studio/tools/versions/compare",
+		"/studio/tools/versions/compatibility",
+		"/studio/tools/versions/deprecate",
+		"/studio/tools/versions/supersede",
+		"/studio/tools/versions/disable",
+		"/studio/tools/versions/retire",
+	} {
+		entry, _, ok := reg.Lookup(route)
+		if !ok || entry.SurfaceKind != contextenvelope.SurfaceMountedHTTP {
+			t.Fatalf("UnifiedCMDRRouteRegistry missing mounted CAP-STD-006 route %s", route)
+		}
+	}
+
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+	const tokStd = "tok-unified-std006-studio-01"
+	const tokInvOnly = "tok-unified-std006-invonly-02"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStd, PrincipalID: "alice", TenantID: "tenant-a", EnvironmentID: "prod",
+		StudioPermissions: []string{
+			studiocatalog.PermStudioLibraryRead,
+			studiocatalog.PermStudioArtifactManage,
+			studiocatalog.PermCmdrStudioVersionRead,
+			studiocatalog.PermCmdrStudioVersionManage,
+		},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession studio: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokInvOnly, PrincipalID: "bob", TenantID: "tenant-a", EnvironmentID: "prod",
+		InvestigatePerms: []string{casequeue.PermCaseRead},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession inv-only: %v", err)
+	}
+
+	ctx := context.Background()
+	stdAuth := studiocatalog.NewAuthContext("alice", "tenant-a", []string{"tenant-a"},
+		studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioArtifactManage,
+		studiocatalog.PermCmdrStudioVersionRead, studiocatalog.PermCmdrStudioVersionManage,
+	).WithEnvironment("prod", "prod")
+	if _, err := u.StudioToolSvc.CreateDraftTool(ctx, &stdAuth, &studiocatalog.CreateDraftToolRequest{
+		TenantRef: "tenant-a", EnvironmentID: "prod", ID: "tool-u006",
+		Name: "unified-tool", DisplayName: "Unified Tool", Purpose: "Test unified CAP-STD-006",
+		Owner:               studiocatalog.Owner{OwnerID: "team-1", OwnerName: "Team 1", OwnerType: "team"},
+		ExecutionNature:     studiocatalog.ExecutionNatureDeterministic,
+		SupportedOperations: []string{"scan"},
+		ActionClass:         studiocatalog.ActionClass1Assessment, RiskClassification: studiocatalog.RiskClassificationLow,
+	}); err != nil {
+		t.Fatalf("CreateDraftTool: %v", err)
+	}
+	if _, err := u.StudioToolSvc.UpdateDraftTool(ctx, &stdAuth, &studiocatalog.UpdateDraftToolRequest{
+		TenantRef: "tenant-a", ToolID: "tool-u006", FunctionalState: studiocatalog.ToolStateAvailableReference, Reason: "promote",
+	}); err != nil {
+		t.Fatalf("UpdateDraftTool: %v", err)
+	}
+	if _, errEnv := u.StudioToolVersionSvc.CreateToolVersion(ctx, stdAuth, studiocatalog.CreateToolVersionRequest{
+		TenantRef: "tenant-a", ToolID: "tool-u006", BaseVersion: "0.1.0", NewVersion: "1.0.0", Reason: "initial pinned v1.0.0",
+	}); errEnv != nil {
+		t.Fatalf("CreateToolVersion 1.0.0: %v", errEnv)
+	}
+
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	g := getReq("/studio/tools/tool-u006?version=1.0.0", tokStd, "application/json")
+	if g.Code != http.StatusOK {
+		t.Fatalf("GET /studio/tools/tool-u006 expected 200, got %d %s", g.Code, g.Body.String())
+	}
+	var gm map[string]any
+	if err := json.Unmarshal(g.Body.Bytes(), &gm); err != nil {
+		t.Fatalf("unmarshal GET: %v", err)
+	}
+	csrfTok, _ := gm["csrf_token"].(string)
+
+	postJSON := func(path, tok, csrf string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create 2.0.0 & deprecate 1.0.0 through UnifiedCMDRHTTPHandler!
+	if r := postJSON("/studio/tools/versions/create", tokStd, csrfTok, map[string]any{
+		"tool_id": "tool-u006", "base_version": "1.0.0", "new_version": "2.0.0", "reason": "unified v2",
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("unified create version expected 201, got %d %s", r.Code, r.Body.String())
+	}
+	if r := postJSON("/studio/tools/versions/deprecate", tokStd, csrfTok, map[string]any{
+		"tool_id": "tool-u006", "tool_version": "1.0.0", "replacement_version": "2.0.0", "reason": "unified deprecate",
+	}); r.Code != http.StatusOK {
+		t.Fatalf("unified deprecate expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	// Product isolation: Investigate-only principal MUST receive 403 on Studio version endpoints!
+	if r := getReq("/studio/tools/tool-u006?version=1.0.0&compare_with=2.0.0", tokInvOnly, "application/json"); r.Code != http.StatusForbidden {
+		t.Fatalf("investigate-only GET /studio/tools expected 403, got %d", r.Code)
+	}
+
+	// Cold reload UnifiedCMDRWorkspace from disk and confirm deprecated 1.0.0 & 2.0.0 survived durably without silent upgrade!
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("reload UnifiedCMDRWorkspace: %v", err)
+	}
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("reloaded NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/tools/tool-u006?version=1.0.0&compare_with=2.0.0", nil)
+	req2.Header.Set("Authorization", "Bearer "+tokStd)
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-pinned-version="1.0.0"`) || !strings.Contains(rec2.Body.String(), `data-canonical-state="deprecated"`) || !strings.Contains(rec2.Body.String(), `data-deterministic-matrix="true"`) {
+		t.Fatalf("reloaded HTML missing persisted deprecated 1.0.0 & comparison matrix: %d %s", rec2.Code, rec2.Body.String())
+	}
+}

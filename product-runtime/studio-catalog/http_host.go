@@ -44,6 +44,7 @@ type StudioHTTPConfig struct {
 	EligibilitySvc                *EligibilityService
 	DependencySvc                 *DependencyBoundaryService
 	ToolCallSvc                   *ToolCallService
+	ToolVersionSvc                *ToolVersionService
 	SkillSvc                      *SkillService
 	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
@@ -72,6 +73,19 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	if cfg.ToolVersionSvc == nil {
+		vSvc := NewToolVersionService(cfg.ToolStore, cfg.ToolSvc, cfg.DependencySvc).WithClock(nowFn)
+		if cfg.ToolCallSvc != nil {
+			vSvc.WithToolCallStore(cfg.ToolCallSvc.store)
+		}
+		if cfg.ToolOutputSvc != nil {
+			vSvc.WithOutputContractStore(cfg.ToolOutputSvc.contracts)
+		}
+		if cfg.SkillSvc != nil {
+			vSvc.WithSkillStore(cfg.SkillSvc.store)
+		}
+		cfg.ToolVersionSvc = vSvc
 	}
 	return &studioHTTPHandler{
 		cfg:        cfg,
@@ -397,9 +411,26 @@ func mapStudioErrToEnvelope(err error) *ErrorEnvelope {
 	}
 }
 
-func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth AuthContext, verb string, skillPath bool) *ErrorEnvelope {
+func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth AuthContext, verb string, path string) *ErrorEnvelope {
 	var err error
-	if skillPath && h.cfg.SkillSvc != nil {
+	if strings.HasPrefix(path, "/studio/tools/versions/") && h.cfg.ToolVersionSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.ToolVersionSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.ToolVersionSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.ToolVersionSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.ToolVersionSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.ToolVersionSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
+	if strings.HasPrefix(path, "/studio/skills") && h.cfg.SkillSvc != nil {
 		switch verb {
 		case "invoke":
 			err = h.cfg.SkillSvc.Invoke(ctx, auth, nil)
@@ -434,8 +465,11 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 }
 
 func (h *studioHTTPHandler) rejectExecutionBlocked(w http.ResponseWriter, r *http.Request, ctx context.Context, auth AuthContext, verb string) {
-	isSkillPath := r != nil && r.URL != nil && strings.HasPrefix(r.URL.Path, "/studio/skills")
-	env := h.invokeServiceBlockedVerb(ctx, auth, verb, isSkillPath)
+	reqPath := ""
+	if r != nil && r.URL != nil {
+		reqPath = r.URL.Path
+	}
+	env := h.invokeServiceBlockedVerb(ctx, auth, verb, reqPath)
 	if env == nil {
 		env = NewExecutionBlockedError(verb, GenerateCorrelationID())
 	}
@@ -475,6 +509,13 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/tools/update",
 		"/studio/tools/validate",
 		"/studio/tools/runtime-availability",
+		"/studio/tools/versions/create",
+		"/studio/tools/versions/compare",
+		"/studio/tools/versions/compatibility",
+		"/studio/tools/versions/deprecate",
+		"/studio/tools/versions/supersede",
+		"/studio/tools/versions/disable",
+		"/studio/tools/versions/retire",
 		"/studio/tools/inputs/validate",
 		"/studio/tools/inputs/prepare",
 		"/studio/tools/outputs/register",
@@ -532,7 +573,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	}
 	for k, vs := range q {
 		switch k {
-		case "return", "q", "kind", "version", "state", "notice":
+		case "return", "q", "kind", "version", "compare_with", "state", "notice":
 			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
@@ -546,6 +587,10 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				return
 			}
 			if k == "version" && !strings.HasPrefix(p, "/studio/tools/") && !strings.HasPrefix(p, "/studio/skills/") {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+			if k == "compare_with" && !strings.HasPrefix(p, "/studio/tools/") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
@@ -829,15 +874,79 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 		} else if !safeResp.RuntimeAvailability.IsAvailable {
 			eff = "partial"
 		}
+		var versionDetail *ToolVersionDetailView
+		var compat *ToolCompatibilityAssessmentResult
+		var comparison *CompareToolVersionsResult
+		compareWith := strings.TrimSpace(q.Get("compare_with"))
+		if h.cfg.ToolVersionSvc != nil && auth.HasPermission(PermCmdrStudioVersionRead) {
+			ctxWithConsumer := attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID)
+			if vd, vErr := h.cfg.ToolVersionSvc.InspectToolVersionDetail(ctxWithConsumer, auth, auth.TenantID, toolID, pinnedSemVer, corrID); vErr == nil {
+				versionDetail = vd
+			}
+			if cm, cErr := h.cfg.ToolVersionSvc.AssessToolCompatibility(ctxWithConsumer, auth, AssessToolCompatibilityRequest{
+				TenantRef:     auth.TenantID,
+				EnvironmentID: auth.EnvironmentID,
+				ToolID:        toolID,
+				ToolVersion:   pinnedSemVer,
+				TargetVersion: compareWith,
+				CorrelationID: corrID,
+				SkipAudit:     true,
+			}); cErr == nil {
+				compat = cm
+				if cm.TargetComparison != nil {
+					comparison = cm.TargetComparison
+				}
+				if eff == "" {
+					if cm.UIState == "stale" {
+						eff = "stale"
+					} else if cm.UIState == "partial" {
+						eff = "partial"
+					}
+				}
+			}
+			if compareWith != "" && comparison == nil {
+				if cmpRes, cmpErr := h.cfg.ToolVersionSvc.CompareToolVersions(ctxWithConsumer, auth, CompareToolVersionsRequest{
+					TenantRef:     auth.TenantID,
+					ToolID:        toolID,
+					FromVersion:   pinnedSemVer,
+					ToVersion:     compareWith,
+					CorrelationID: corrID,
+					SkipAudit:     true,
+				}); cmpErr == nil {
+					comparison = cmpRes
+				} else {
+					if wantsJSON {
+						writeStudioErrorEnvelope(w, cmpErr)
+						return
+					}
+					if cmpErr.HTTPStatus == http.StatusForbidden {
+						writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", cmpErr.Message, cmpErr.CorrelationID))
+						return
+					}
+					writeStudioErrorEnvelope(w, cmpErr)
+					return
+				}
+			}
+		} else if compareWith != "" {
+			env := NewPermissionDeniedError(PermCmdrStudioVersionRead, corrID)
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, env)
+				return
+			}
+			writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", env.Message, corrID))
+			return
+		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
 				"inspection": &safeResp, "versions": versions,
 				"input_contract": inContract, "output_contract": outContract,
-				"bindings": bindings, "is_executable": false, "ui_state": eff, "csrf_token": csrfTok,
+				"bindings": bindings, "version_detail": versionDetail,
+				"compatibility": compat, "comparison": comparison,
+				"is_executable": false, "ui_state": eff, "csrf_token": csrfTok,
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioToolDetailHTML(auth, safeResp.Tool, versions, inContract, outContract, bindings, eff, corrID, csrfTok, retPath, noticeCode, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioToolDetailHTML(auth, safeResp.Tool, versions, inContract, outContract, bindings, versionDetail, compat, comparison, eff, corrID, csrfTok, retPath, noticeCode, offline))
 
 	case p == "/studio/tool-calls":
 		calls, errEnv := h.cfg.ToolCallSvc.ListToolCalls(ctx, auth, auth.TenantID)
@@ -1315,6 +1424,272 @@ func (h *studioHTTPHandler) servePost(w http.ResponseWriter, r *http.Request, p 
 			return
 		}
 		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"updated": true, "tool_id": in.ToolID, "tool_version": in.ToolVersion}, fallback, "tool-availability-updated")
+
+	case "/studio/tools/versions/create":
+		type reqT struct {
+			ToolID              string                `json:"tool_id"`
+			BaseVersion         string                `json:"base_version,omitempty"`
+			NewVersion          string                `json:"new_version"`
+			Description         string                `json:"description,omitempty"`
+			Purpose             string                `json:"purpose,omitempty"`
+			ExecutionNature     ExecutionNature       `json:"execution_nature,omitempty"`
+			Boundary            *ToolContractBoundary `json:"boundary,omitempty"`
+			SupportedOperations []string              `json:"supported_operations,omitempty"`
+			Operations          []ToolOperation       `json:"operations,omitempty"`
+			Parameters          []Parameter           `json:"parameters,omitempty"`
+			OutputParameters    []Parameter           `json:"output_parameters,omitempty"`
+			Dependencies        []Dependency          `json:"dependencies,omitempty"`
+			ProviderRefs        []ProviderReference   `json:"provider_refs,omitempty"`
+			Consumers           []Consumer            `json:"consumers,omitempty"`
+			ActionClass         *ActionClass          `json:"action_class,omitempty"`
+			RiskClassification  RiskClassification    `json:"risk_classification,omitempty"`
+			SideEffects         *SideEffectContext    `json:"side_effects,omitempty"`
+			Limitations         []string              `json:"limitations,omitempty"`
+			ChangeSummary       string                `json:"change_summary,omitempty"`
+			Reason              string                `json:"reason"`
+			CorrelationID       string                `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		res, errEnv := h.cfg.ToolVersionSvc.CreateToolVersion(ctx, auth, CreateToolVersionRequest{
+			TenantRef: auth.TenantID, ToolID: in.ToolID, BaseVersion: in.BaseVersion, NewVersion: in.NewVersion,
+			Description: in.Description, Purpose: in.Purpose, ExecutionNature: in.ExecutionNature,
+			Boundary: in.Boundary, SupportedOperations: in.SupportedOperations, Operations: in.Operations,
+			Parameters: in.Parameters, OutputParameters: in.OutputParameters, Dependencies: in.Dependencies,
+			ProviderRefs: in.ProviderRefs, Consumers: in.Consumers, ActionClass: in.ActionClass,
+			RiskClassification: in.RiskClassification, SideEffects: in.SideEffects, Limitations: in.Limitations,
+			ChangeSummary: in.ChangeSummary, Reason: in.Reason, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil && res.Tool != nil {
+			meta.version = res.Tool.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, res, fallback, "version-created")
+
+	case "/studio/tools/versions/compare":
+		type reqT struct {
+			ToolID        string `json:"tool_id"`
+			FromVersion   string `json:"from_version"`
+			ToVersion     string `json:"to_version"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		res, errEnv := h.cfg.ToolVersionSvc.CompareToolVersions(ctx, auth, CompareToolVersionsRequest{
+			TenantRef: auth.TenantID, ToolID: in.ToolID, FromVersion: in.FromVersion,
+			ToVersion: in.ToVersion, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			meta.version = res.FromVersion
+			loc := buildStudioRedirectURL(fallback, meta, "version-compared")
+			sep := "?"
+			if strings.Contains(loc, "?") {
+				sep = "&"
+			}
+			loc += sep + "compare_with=" + url.QueryEscape(res.ToVersion)
+			w.Header().Set("Location", loc)
+			writeStudioHTML(w, http.StatusSeeOther, wrapStudioHTMLDoc("CMDR Studio — Comparison Ready", `<main><section data-ui-redirect="true" role="status"><a href="`+escStudio(loc)+`">View Comparison Matrix</a></section></main>`))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/tools/versions/compatibility":
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			ToolID        string `json:"tool_id"`
+			ToolVersion   string `json:"tool_version"`
+			TargetVersion string `json:"target_version,omitempty"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.ToolVersionSvc.AssessToolCompatibility(ctx, auth, AssessToolCompatibilityRequest{
+			TenantRef: auth.TenantID, EnvironmentID: envID, ToolID: in.ToolID,
+			ToolVersion: in.ToolVersion, TargetVersion: in.TargetVersion, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		meta.version = res.ToolVersion
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "version-compatibility-assessed")
+
+	case "/studio/tools/versions/deprecate":
+		type reqT struct {
+			ToolID             string `json:"tool_id"`
+			ToolVersion        string `json:"tool_version"`
+			Reason             string `json:"reason"`
+			MigrationNotice    string `json:"migration_notice,omitempty"`
+			ReplacementToolID  string `json:"replacement_tool_id,omitempty"`
+			ReplacementVersion string `json:"replacement_version,omitempty"`
+			TargetRetirementAt string `json:"target_retirement_at,omitempty"`
+			CorrelationID      string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		if !auth.HasPermission(PermStudioArtifactManage) {
+			writeStudioPostError(w, r, auth, meta, NewPermissionDeniedError(PermStudioArtifactManage, GenerateCorrelationID()), fallback)
+			return
+		}
+		if !auth.HasPermission(PermCmdrStudioVersionManage) {
+			writeStudioPostError(w, r, auth, meta, NewPermissionDeniedError(PermCmdrStudioVersionManage, GenerateCorrelationID()), fallback)
+			return
+		}
+		var targetRet *time.Time
+		if tr := strings.TrimSpace(in.TargetRetirementAt); tr != "" {
+			parsed, pErr := time.Parse(time.RFC3339, tr)
+			if pErr != nil {
+				writeStudioPostError(w, r, auth, meta, NewError(ErrorCodeInvalidInput, "invalid target_retirement_at RFC3339 timestamp", GenerateCorrelationID(), http.StatusBadRequest, false), fallback)
+				return
+			}
+			t := parsed.UTC()
+			targetRet = &t
+		}
+		res, errEnv := h.cfg.ToolVersionSvc.DeprecateToolVersion(ctx, auth, DeprecateToolVersionRequest{
+			TenantRef: auth.TenantID, ToolID: in.ToolID, ToolVersion: in.ToolVersion,
+			Reason: in.Reason, MigrationNotice: in.MigrationNotice,
+			ReplacementToolID: in.ReplacementToolID, ReplacementVersion: in.ReplacementVersion,
+			TargetRetirementAt: targetRet, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil {
+			meta.version = res.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"tool": res, "no_silent_upgrade": true}, fallback, "version-deprecated")
+
+	case "/studio/tools/versions/supersede":
+		type reqT struct {
+			ToolID          string `json:"tool_id"`
+			OlderVersion    string `json:"older_version"`
+			NewerVersion    string `json:"newer_version"`
+			Reason          string `json:"reason"`
+			MigrationNotice string `json:"migration_notice,omitempty"`
+			CorrelationID   string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		res, errEnv := h.cfg.ToolVersionSvc.SupersedeToolVersion(ctx, auth, SupersedeToolVersionRequest{
+			TenantRef: auth.TenantID, ToolID: in.ToolID, OlderVersion: in.OlderVersion,
+			NewerVersion: in.NewerVersion, Reason: in.Reason,
+			MigrationNotice: in.MigrationNotice, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil && res.OlderVersion != nil {
+			meta.version = res.OlderVersion.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "version-superseded")
+
+	case "/studio/tools/versions/disable":
+		type reqT struct {
+			ToolID        string `json:"tool_id"`
+			ToolVersion   string `json:"tool_version"`
+			Reason        string `json:"reason"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		res, errEnv := h.cfg.ToolVersionSvc.DisableToolVersion(ctx, auth, ToolVersionLifecycleActionRequest{
+			TenantRef: auth.TenantID, ToolID: in.ToolID, ToolVersion: in.ToolVersion,
+			Reason: in.Reason, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil {
+			meta.version = res.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"tool": res, "historical_ref_resolvable": true}, fallback, "version-disabled")
+
+	case "/studio/tools/versions/retire":
+		type reqT struct {
+			ToolID        string `json:"tool_id"`
+			ToolVersion   string `json:"tool_version"`
+			Reason        string `json:"reason"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.ToolID, "tool_id") == nil {
+			fallback = "/studio/tools/" + url.PathEscape(in.ToolID)
+		}
+		res, errEnv := h.cfg.ToolVersionSvc.RetireToolVersionReference(ctx, auth, ToolVersionLifecycleActionRequest{
+			TenantRef: auth.TenantID, ToolID: in.ToolID, ToolVersion: in.ToolVersion,
+			Reason: in.Reason, CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil {
+			meta.version = res.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"tool": res, "historical_ref_resolvable": true}, fallback, "version-retired")
 
 	case "/studio/tools/inputs/validate":
 		type reqT struct {

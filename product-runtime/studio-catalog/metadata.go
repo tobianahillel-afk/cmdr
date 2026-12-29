@@ -872,23 +872,52 @@ type parsedSemVer struct {
 	prerelease string
 }
 
+func isValidSemVerIdentifiers(suffix string, rejectLeadingZeroNumeric bool) bool {
+	if suffix == "" {
+		return false
+	}
+	parts := strings.Split(suffix, ".")
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		allDigits := true
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			isDigit := c >= '0' && c <= '9'
+			isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			if !isDigit && !isAlpha && c != '-' {
+				return false
+			}
+			if !isDigit {
+				allDigits = false
+			}
+		}
+		if rejectLeadingZeroNumeric && allDigits && len(part) > 1 && part[0] == '0' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseStrictSemVer(raw string) (parsedSemVer, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s != raw {
 		return parsedSemVer{}, fmt.Errorf("semver %q is blank or contains surrounding whitespace", raw)
 	}
-	// Strip optional build metadata (+...)
+	// Strip and strictly validate optional RFC SemVer 2.0.0 build metadata (+[0-9A-Za-z-]+(.[0-9A-Za-z-]+)*)
 	if plusIdx := strings.IndexByte(s, '+'); plusIdx >= 0 {
-		if plusIdx == len(s)-1 {
-			return parsedSemVer{}, fmt.Errorf("semver %q has empty build metadata", raw)
+		build := s[plusIdx+1:]
+		if !isValidSemVerIdentifiers(build, false) {
+			return parsedSemVer{}, fmt.Errorf("semver %q has invalid build metadata %q", raw, build)
 		}
 		s = s[:plusIdx]
 	}
 	prerelease := ""
 	if dashIdx := strings.IndexByte(s, '-'); dashIdx >= 0 {
 		prerelease = s[dashIdx+1:]
-		if prerelease == "" {
-			return parsedSemVer{}, fmt.Errorf("semver %q has empty prerelease suffix", raw)
+		if !isValidSemVerIdentifiers(prerelease, true) {
+			return parsedSemVer{}, fmt.Errorf("semver %q has invalid prerelease suffix %q", raw, prerelease)
 		}
 		s = s[:dashIdx]
 	}

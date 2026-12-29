@@ -55,13 +55,14 @@ const (
 	ToolStateDeprecated         ToolFunctionalState = "deprecated"
 	ToolStateDisabled           ToolFunctionalState = "disabled"
 	ToolStateSuperseded         ToolFunctionalState = "superseded"
+	ToolStateRetiredReference   ToolFunctionalState = "retired-reference"
 )
 
-// IsValid checks if a ToolFunctionalState is one of the 6 canonical states.
+// IsValid checks if a ToolFunctionalState is one of the 7 canonical states (CAP-STD-003 §14 + CAP-STD-006 §14).
 func (tfs ToolFunctionalState) IsValid() bool {
 	switch tfs {
 	case ToolStateDraft, ToolStateReviewReady, ToolStateAvailableReference,
-		ToolStateDeprecated, ToolStateDisabled, ToolStateSuperseded:
+		ToolStateDeprecated, ToolStateDisabled, ToolStateSuperseded, ToolStateRetiredReference:
 		return true
 	default:
 		return false
@@ -346,37 +347,75 @@ type ToolDependency = Dependency
 // ToolConsumer aliases Consumer from model.go.
 type ToolConsumer = Consumer
 
-// ToolDefinition represents the complete canonical Tool contract under CAP-STD-003.
+// ToolDeprecationNotice records non-destructive deprecation & migration metadata (CAP-STD-006 §11, §16, §25).
+// Invariant: NoSilentUpgrade is always true; deprecated versions stay resolvable and never silently upgrade consumers.
+type ToolDeprecationNotice struct {
+	DeprecatedAt       time.Time  `json:"deprecated_at"`
+	DeprecatedBy       string     `json:"deprecated_by"`
+	Reason             string     `json:"reason"`
+	MigrationNotice    string     `json:"migration_notice,omitempty"`
+	ReplacementToolID  string     `json:"replacement_tool_id,omitempty"`
+	ReplacementVersion string     `json:"replacement_version,omitempty"`
+	TargetRetirementAt *time.Time `json:"target_retirement_at,omitempty"`
+	NoSilentUpgrade    bool       `json:"no_silent_upgrade"`
+}
+
+// ToolLifecycleActionNotice captures distinct disable or retired-reference metadata (CAP-STD-006 §1, §14).
+type ToolLifecycleActionNotice struct {
+	ActionAt                time.Time `json:"action_at"`
+	ActionBy                string    `json:"action_by"`
+	Reason                  string    `json:"reason"`
+	HistoricalRefResolvable bool      `json:"historical_ref_resolvable"`
+}
+
+// ToolVersionMetadata captures immutable version-creation provenance & breaking-change indicators (CAP-STD-006 §11, §20).
+type ToolVersionMetadata struct {
+	SourceVersion        string    `json:"source_version,omitempty"`
+	CompatibilitySummary string    `json:"compatibility_summary,omitempty"`
+	BreakingChangeCount  int       `json:"breaking_change_count,omitempty"`
+	BreakingChanges      []string  `json:"breaking_changes,omitempty"`
+	ChangeSummary        string    `json:"change_summary,omitempty"`
+	CreatedBy            string    `json:"created_by,omitempty"`
+	CreatedAt            time.Time `json:"created_at,omitempty"`
+	CorrelationID        string    `json:"correlation_id,omitempty"`
+}
+
+// ToolDefinition represents the complete canonical Tool contract under CAP-STD-003 and CAP-STD-006.
 type ToolDefinition struct {
-	ID                  string                    `json:"id"`
-	TenantID            string                    `json:"tenant_id"`
-	EnvironmentID       string                    `json:"environment_id,omitempty"`
-	Name                string                    `json:"name"`
-	DisplayName         string                    `json:"display_name"`
-	Description         string                    `json:"description"`
-	Purpose             string                    `json:"purpose"`
-	Owner               Owner                     `json:"owner"`
-	Version             VersionInfo               `json:"version"`
-	FunctionalState     ToolFunctionalState       `json:"functional_state"`
-	ExecutionNature     ExecutionNature           `json:"execution_nature"`
-	Boundary            ToolContractBoundary      `json:"boundary,omitempty"`
-	SupportedOperations []string                  `json:"supported_operations"`
-	Operations          []ToolOperation           `json:"operations"`
-	InputContract       *ToolInputContract        `json:"input_contract,omitempty"`
-	Parameters          []Parameter               `json:"parameters"`
-	OutputParameters    []Parameter               `json:"output_parameters,omitempty"`
-	Dependencies        []Dependency              `json:"dependencies"`
-	ProviderRefs        []ProviderReference       `json:"provider_refs"`
-	Consumers           []Consumer                `json:"consumers"`
-	ActionClass         ActionClass               `json:"action_class"`
-	RiskClassification  RiskClassification        `json:"risk_classification"`
-	SideEffects         SideEffectContext         `json:"side_effects"`
-	Limitations         []string                  `json:"limitations"`
-	RuntimeAvailability RuntimeAvailabilityStatus `json:"runtime_availability"`
-	Provenance          Provenance                `json:"provenance"`
-	AuditTrail          []AuditRecord             `json:"audit_trail,omitempty"`
-	CreatedAt           time.Time                 `json:"created_at"`
-	UpdatedAt           time.Time                 `json:"updated_at"`
+	ID                  string                     `json:"id"`
+	TenantID            string                     `json:"tenant_id"`
+	EnvironmentID       string                     `json:"environment_id,omitempty"`
+	Name                string                     `json:"name"`
+	DisplayName         string                     `json:"display_name"`
+	Description         string                     `json:"description"`
+	Purpose             string                     `json:"purpose"`
+	Owner               Owner                      `json:"owner"`
+	Version             VersionInfo                `json:"version"`
+	FunctionalState     ToolFunctionalState        `json:"functional_state"`
+	ExecutionNature     ExecutionNature            `json:"execution_nature"`
+	Boundary            ToolContractBoundary       `json:"boundary,omitempty"`
+	SupportedOperations []string                   `json:"supported_operations"`
+	Operations          []ToolOperation            `json:"operations"`
+	InputContract       *ToolInputContract         `json:"input_contract,omitempty"`
+	Parameters          []Parameter                `json:"parameters"`
+	OutputParameters    []Parameter                `json:"output_parameters,omitempty"`
+	Dependencies        []Dependency               `json:"dependencies"`
+	ProviderRefs        []ProviderReference        `json:"provider_refs"`
+	Consumers           []Consumer                 `json:"consumers"`
+	ActionClass         ActionClass                `json:"action_class"`
+	RiskClassification  RiskClassification         `json:"risk_classification"`
+	SideEffects         SideEffectContext          `json:"side_effects"`
+	Limitations         []string                   `json:"limitations"`
+	RuntimeAvailability RuntimeAvailabilityStatus  `json:"runtime_availability"`
+	Supersession        Supersession               `json:"supersession,omitempty"`
+	Deprecation         *ToolDeprecationNotice     `json:"deprecation,omitempty"`
+	DisabledNotice      *ToolLifecycleActionNotice `json:"disabled_notice,omitempty"`
+	RetiredNotice       *ToolLifecycleActionNotice `json:"retired_notice,omitempty"`
+	VersionProvenance   *ToolVersionMetadata       `json:"version_provenance,omitempty"`
+	Provenance          Provenance                 `json:"provenance"`
+	AuditTrail          []AuditRecord              `json:"audit_trail,omitempty"`
+	CreatedAt           time.Time                  `json:"created_at"`
+	UpdatedAt           time.Time                  `json:"updated_at"`
 }
 
 // Clone creates an immutable deep copy of a ToolDefinition.
@@ -402,6 +441,27 @@ func (t *ToolDefinition) Clone() *ToolDefinition {
 	}
 	if t.InputContract != nil {
 		cp.InputContract = t.InputContract.Clone()
+	}
+	if t.Deprecation != nil {
+		d := *t.Deprecation
+		if t.Deprecation.TargetRetirementAt != nil {
+			tr := t.Deprecation.TargetRetirementAt.UTC()
+			d.TargetRetirementAt = &tr
+		}
+		cp.Deprecation = &d
+	}
+	if t.DisabledNotice != nil {
+		dn := *t.DisabledNotice
+		cp.DisabledNotice = &dn
+	}
+	if t.RetiredNotice != nil {
+		rn := *t.RetiredNotice
+		cp.RetiredNotice = &rn
+	}
+	if t.VersionProvenance != nil {
+		vp := *t.VersionProvenance
+		vp.BreakingChanges = cloneStrings(t.VersionProvenance.BreakingChanges)
+		cp.VersionProvenance = &vp
 	}
 	return &cp
 }
@@ -439,6 +499,7 @@ func (t *ToolDefinition) ToAsset() *Asset {
 		Parameters:         cp.Parameters,
 		Dependencies:       cp.Dependencies,
 		Consumers:          cp.Consumers,
+		Supersession:       cp.Supersession,
 		Provenance:         cp.Provenance,
 		AuditTrail:         cp.AuditTrail,
 		CreatedAt:          cp.CreatedAt,
@@ -574,6 +635,43 @@ type VersionedToolStore interface {
 	GetByVersion(ctx context.Context, tenantID, toolID, version string) (*ToolDefinition, error)
 	ListVersions(ctx context.Context, tenantID, toolID string) ([]*ToolDefinition, error)
 	RegisterVersion(ctx context.Context, tool *ToolDefinition) error
+}
+
+// VersionLifecycleStore extends VersionedToolStore with atomic CAP-STD-006 lifecycle
+// transitions (deprecate, supersede, disable, retire-reference) on exact pinned versions
+// while enforcing strict immutability of all contract fields.
+type VersionLifecycleStore interface {
+	VersionedToolStore
+	UpdateVersionLifecycle(ctx context.Context, tenantID, toolID, version string, mutate func(*ToolDefinition) error) (*ToolDefinition, error)
+	RecordVersionSupersessionAtomic(ctx context.Context, tenantID, toolID, olderVersion, newerVersion string, mutate func(older, newer *ToolDefinition, allVersions []*ToolDefinition) error) (*ToolDefinition, *ToolDefinition, error)
+}
+
+func toolContractFieldsEqual(a, b *ToolDefinition) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.ID == b.ID &&
+		a.TenantID == b.TenantID &&
+		a.EnvironmentID == b.EnvironmentID &&
+		a.Name == b.Name &&
+		a.DisplayName == b.DisplayName &&
+		a.Description == b.Description &&
+		a.Purpose == b.Purpose &&
+		a.ExecutionNature == b.ExecutionNature &&
+		a.ActionClass == b.ActionClass &&
+		a.RiskClassification == b.RiskClassification &&
+		a.SideEffects == b.SideEffects &&
+		a.Boundary == b.Boundary &&
+		reflect.DeepEqual(a.Owner, b.Owner) &&
+		reflect.DeepEqual(a.Version, b.Version) &&
+		reflect.DeepEqual(a.SupportedOperations, b.SupportedOperations) &&
+		reflect.DeepEqual(a.Operations, b.Operations) &&
+		reflect.DeepEqual(a.InputContract, b.InputContract) &&
+		reflect.DeepEqual(a.Parameters, b.Parameters) &&
+		reflect.DeepEqual(a.OutputParameters, b.OutputParameters) &&
+		reflect.DeepEqual(a.Dependencies, b.Dependencies) &&
+		reflect.DeepEqual(a.ProviderRefs, b.ProviderRefs) &&
+		reflect.DeepEqual(a.Limitations, b.Limitations)
 }
 
 type toolStoreKey struct {
@@ -783,6 +881,140 @@ func (s *InMemoryToolStore) RegisterVersion(ctx context.Context, tool *ToolDefin
 		s.tools[key] = cp
 	}
 	return nil
+}
+
+func (s *InMemoryToolStore) lookupVersionKeyLocked(tenantID, toolID, version string) (toolVersionKey, *ToolDefinition, bool) {
+	v := strings.TrimSpace(version)
+	if direct, ok := s.versions[toolVersionKey{tenantID: tenantID, toolID: toolID, version: v}]; ok && direct != nil {
+		return toolVersionKey{tenantID: tenantID, toolID: toolID, version: v}, direct, true
+	}
+	for k, t := range s.versions {
+		if k.tenantID == tenantID && k.toolID == toolID && t != nil {
+			if strings.TrimSpace(t.Version.SemVer) == v || strings.TrimSpace(t.Version.VersionID) == v {
+				return k, t, true
+			}
+		}
+	}
+	return toolVersionKey{}, nil, false
+}
+
+// UpdateVersionLifecycle atomically updates ONLY lifecycle/deprecation/supersession/disable/retire
+// metadata and append-only audit records on an exact pinned version while rejecting any mutation
+// to immutable contract fields (CAP-STD-006 §10, §14).
+func (s *InMemoryToolStore) UpdateVersionLifecycle(ctx context.Context, tenantID, toolID, version string, mutate func(*ToolDefinition) error) (*ToolDefinition, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, err
+	}
+	if err := validateStoreIdentifier(toolID, "tool_id"); err != nil {
+		return nil, err
+	}
+	v := strings.TrimSpace(version)
+	if !isPinnedToolVersion(v) {
+		return nil, fmt.Errorf("%w: pinned tool_version is required", ErrInvalidIdentifier)
+	}
+	if mutate == nil {
+		return nil, fmt.Errorf("mutate callback cannot be nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	vKey, existing, ok := s.lookupVersionKeyLocked(tenantID, toolID, v)
+	if !ok || existing == nil {
+		return nil, ErrAssetNotFound
+	}
+	candidate := existing.Clone()
+	if err := mutate(candidate); err != nil {
+		return nil, err
+	}
+	if !toolContractFieldsEqual(existing, candidate) {
+		return nil, ErrImmutableAssetMutation
+	}
+	if err := validateToolStoreRecord(candidate); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidIdentifier, err)
+	}
+	if candidate.FunctionalState != ToolStateDraft {
+		candidate.Version.IsImmutable = true
+	}
+	stored := candidate.Clone()
+	s.versions[vKey] = stored
+	if latest, hasLatest := s.tools[toolKey(tenantID, toolID)]; hasLatest && latest != nil &&
+		canonicalToolVersionKey(latest) == canonicalToolVersionKey(stored) {
+		s.tools[toolKey(tenantID, toolID)] = stored.Clone()
+	}
+	return stored.Clone(), nil
+}
+
+// RecordVersionSupersessionAtomic atomically updates both older and newer pinned versions of a Tool
+// under a single lock with full version-lineage visibility so cycles and contract edits fail closed (CAP-STD-006 §10, §11, §22).
+func (s *InMemoryToolStore) RecordVersionSupersessionAtomic(
+	ctx context.Context,
+	tenantID, toolID, olderVersion, newerVersion string,
+	mutate func(older, newer *ToolDefinition, allVersions []*ToolDefinition) error,
+) (*ToolDefinition, *ToolDefinition, error) {
+	if err := validateStoreIdentifier(tenantID, "tenant_id"); err != nil {
+		return nil, nil, err
+	}
+	if err := validateStoreIdentifier(toolID, "tool_id"); err != nil {
+		return nil, nil, err
+	}
+	ov := strings.TrimSpace(olderVersion)
+	nv := strings.TrimSpace(newerVersion)
+	if !isPinnedToolVersion(ov) || !isPinnedToolVersion(nv) {
+		return nil, nil, fmt.Errorf("%w: pinned older_version and newer_version are required", ErrInvalidIdentifier)
+	}
+	if mutate == nil {
+		return nil, nil, fmt.Errorf("mutate callback cannot be nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMapsLocked()
+	oldKey, oldRec, okOld := s.lookupVersionKeyLocked(tenantID, toolID, ov)
+	newKey, newRec, okNew := s.lookupVersionKeyLocked(tenantID, toolID, nv)
+	if !okOld || !okNew || oldRec == nil || newRec == nil {
+		return nil, nil, ErrAssetNotFound
+	}
+	if oldKey == newKey {
+		return nil, nil, fmt.Errorf("%w: cannot supersede a version with itself", ErrInvalidIdentifier)
+	}
+	allVersions := make([]*ToolDefinition, 0)
+	for k, t := range s.versions {
+		if k.tenantID == tenantID && k.toolID == toolID && t != nil {
+			allVersions = append(allVersions, t.Clone())
+		}
+	}
+	oldCand := oldRec.Clone()
+	newCand := newRec.Clone()
+	if err := mutate(oldCand, newCand, allVersions); err != nil {
+		return nil, nil, err
+	}
+	if !toolContractFieldsEqual(oldRec, oldCand) || !toolContractFieldsEqual(newRec, newCand) {
+		return nil, nil, ErrImmutableAssetMutation
+	}
+	if err := validateToolStoreRecord(oldCand); err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidIdentifier, err)
+	}
+	if err := validateToolStoreRecord(newCand); err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidIdentifier, err)
+	}
+	if oldCand.FunctionalState != ToolStateDraft {
+		oldCand.Version.IsImmutable = true
+	}
+	if newCand.FunctionalState != ToolStateDraft {
+		newCand.Version.IsImmutable = true
+	}
+	storedOld := oldCand.Clone()
+	storedNew := newCand.Clone()
+	s.versions[oldKey] = storedOld
+	s.versions[newKey] = storedNew
+	if latest, hasLatest := s.tools[toolKey(tenantID, toolID)]; hasLatest && latest != nil {
+		lk := canonicalToolVersionKey(latest)
+		if lk == canonicalToolVersionKey(storedOld) {
+			s.tools[toolKey(tenantID, toolID)] = storedOld.Clone()
+		} else if lk == canonicalToolVersionKey(storedNew) {
+			s.tools[toolKey(tenantID, toolID)] = storedNew.Clone()
+		}
+	}
+	return storedOld.Clone(), storedNew.Clone(), nil
 }
 
 // Create atomically inserts a new tool definition, rejecting invalid keys or overwrites of any existing tool in the tenant.
