@@ -17,9 +17,9 @@
     "phase_title": "Restructured permanent engineering governance and taxonomy on main"
   },
   "execution": {
-    "active_work_unit": "E10-STD-011A-COMPOSE",
-    "preferred_next_unit": "E10-STD-011A-COMPOSE",
-    "selection_rule": "PR #283 settled CAP-STD-006 & all 7 Studio reverifications to 14/14 settled on main (1def858db499451e86e4e5bf724e36dbf52c7a32, PR CI 5/5 PASS; post-merge main push CI 3/3 PASS: engineering-kernel 52603797946, engineering-kernel-full 52603798163, joint-tree-tests 52603798187). Active net-new capability delivery: E10-STD-011A-COMPOSE (CAP-STD-011 Skill Composition, Dependencies and Preconditions, 0 OPEN-*, PR #284) with 8 in-flight Studio reverifications (E10-STD-001F/002D/003L/004L/005L/006B/010E/015F-REVERIFY) to settle alongside CAP-STD-011 formal ledger onboarding (15/15) in post-merge settlement PR #285. Work graph holds 300 units (282 ACCEPTED). Global runtime coverage: 90.94%."
+    "active_work_unit": "E10-STD-012A-IO",
+    "preferred_next_unit": "E10-STD-012A-IO",
+    "selection_rule": "PR #284 (net-new CAP-STD-011 Skill Composition, Dependencies and Preconditions, E10-STD-011A-COMPOSE) merged to main (ac2537516d8c7d5cdb2ab0d80f795cbe13349019, tree 942971511bd482d40402575b6d3b46804981d1ec; all 4 post-merge push workflows PASS: engineering-kernel 52631611598, engineering-kernel-full 52631611443, joint-tree-tests 52631611524, readonly-host 52631611582). All 8 Studio reverifications (E10-STD-001F/002D/003L/004L/005L/006B/010E/015F-REVERIFY) settled and CAP-STD-011 formally onboarded into engineering/implementation/ledger.json (15/15 settled, 0 in_flight under --require-settled). Next READY product work unit: E10-STD-012A-IO (net-new CAP-STD-012 Skill Input, Output and Parameter Contract, 0 OPEN-*). Work graph holds 301 units (291 ACCEPTED). Global runtime coverage: 90.94%."
   },
   "reconciliation": {
     "required_on_resume": true,

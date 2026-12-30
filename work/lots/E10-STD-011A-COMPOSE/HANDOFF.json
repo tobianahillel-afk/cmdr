@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-011A-COMPOSE",
+  "result": "VERIFIED",
+  "implementation_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
+  "final_validated_head": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
+  "pull_request": 284,
+  "evidence": {
+    "push_run": 52631611598,
+    "pull_request_run": 52624621261,
+    "contract": "STUDIO-SKILL-COMPOSITION-CONTRACT-V1",
+    "fixtures": 7,
+    "negative_fixtures": 7,
+    "runtime_files": 59,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 90.94,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "Net-new CAP-STD-011 (Skill Composition, Dependencies and Preconditions, OBJ-SKILL, STD-SKL-001, 0 OPEN-*) implemented and verified in PR #284 at post-squash main ac2537516d8c7d5cdb2ab0d80f795cbe13349019 (tree 942971511bd482d40402575b6d3b46804981d1ec)",
+    "PR #284 engineering-kernel PR run (52624621261), engineering-kernel-full PR run (52624621297), post-merge main engineering-kernel (52631611598) and engineering-kernel-full (52631611443) all verified success (studio-catalog 90.5%, 305 top-level tests, global 90.94%, gosec 0 findings)",
+    "Skill composition != Workflow orchestration (STD-2); Tool invoke permissions strictly non-inherited; missing/retired/version-mismatched dependencies never silently substituted; restricted cross-env and unauthorized Settings metadata masked; all 5 REQ-PROD-006 execution verbs permanently blocked",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E10-STD-012A-IO"
+  ]
+}
