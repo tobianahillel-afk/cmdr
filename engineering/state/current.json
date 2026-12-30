@@ -19,7 +19,7 @@
   "execution": {
     "active_work_unit": "E10-STD-013A-VERSION",
     "preferred_next_unit": "E10-STD-013A-VERSION",
-    "selection_rule": "PR #286 (net-new CAP-STD-012 Skill Input, Output and Parameter Contract, E10-STD-012A-IO) merged to main (15040736583abd679b0b35ceb9b8a7476ac30efe, tree 7a0868d5e90edf30a9b31fa9fc96f7c057d97a37; all 4 post-merge push workflows PASS: engineering-kernel 52761805829, engineering-kernel-full 52761805848, readonly-host 52761805863, joint-tree-tests 52761805888). All 9 Studio reverifications (E10-STD-001G/002E/003M/004M/005M/006C/010F/011B/015G-REVERIFY) settled and CAP-STD-012 formally onboarded into engineering/implementation/ledger.json (16/16 settled, 0 in_flight under --require-settled). Next READY product work unit: E10-STD-013A-VERSION (net-new CAP-STD-013 Skill Versioning, Lifecycle and Deprecation, 0 OPEN-*). Work graph holds 311 units (301 ACCEPTED). Global runtime coverage: 90.92%."
+    "selection_rule": "PR #287 settled CAP-STD-012 & all 9 Studio reverifications to 16/16 settled on main (0139e473fd8879b5eb987aa6ac6ee4acef51ede6, PR CI 5/5 PASS; post-merge main push CI 3/3 PASS: engineering-kernel 52815647169, engineering-kernel-full 52815647120, joint-tree-tests 52815647129). Active net-new capability delivery: E10-STD-013A-VERSION (CAP-STD-013 Skill Versioning, Lifecycle and Deprecation, 0 OPEN-*, PR #288) with 10 in-flight Studio reverifications (E10-STD-001H/002F/003N/004N/005N/006D/010G/011C/012B/015H-REVERIFY) to settle alongside CAP-STD-013 formal ledger onboarding (17/17) in post-merge settlement PR #289. Work graph holds 321 units (301 ACCEPTED). Global runtime coverage: 90.83%."
   },
   "reconciliation": {
     "required_on_resume": true,

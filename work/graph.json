@@ -3604,13 +3604,113 @@
       "id": "E10-STD-013A-VERSION",
       "title": "Implement CAP-STD-013 Skill Versioning, Lifecycle and Deprecation (studio-catalog-runtime)",
       "type": "task",
-      "status": "READY",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "E10-STD-006A-VERSION",
         "E10-STD-010A-SKILL",
         "E10-STD-011A-COMPOSE",
         "E10-STD-012A-IO",
         "E10-STD-015A-LEDGER"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-001H-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-001 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-001G-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-002F-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-002 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-002E-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-003N-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-003M-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-004N-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-004M-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-005N-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-005M-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-006D-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-006 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-006C-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-010G-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-010 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-010F-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-011C-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-011 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-011B-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-012B-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-012 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-012A-IO"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-015H-REVERIFY",
+      "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in E10-STD-013A-VERSION",
+      "type": "task",
+      "status": "IN_PROGRESS",
+      "depends_on": [
+        "E10-STD-015G-REVERIFY"
       ],
       "unlocks": []
     }
