@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 func (h *studioHTTPHandler) serveSkillGet(
@@ -110,11 +111,15 @@ func (h *studioHTTPHandler) serveSkillGet(
 	})
 	var compGraph *SkillCompositionGraph
 	var ioContract *SkillIOContractView
-	if h.cfg.SkillCompositionSvc != nil || h.cfg.SkillIOSvc != nil {
-		inspectEnv := auth.EnvironmentID
-		if strings.TrimSpace(skill.EnvironmentID) != "" {
-			inspectEnv = strings.TrimSpace(skill.EnvironmentID)
-		}
+	var versionDetail *SkillVersionDetailView
+	var compat *SkillCompatibilityAssessmentResult
+	var comparison *CompareSkillVersionsResult
+	compareWith := strings.TrimSpace(q.Get("compare_with"))
+	inspectEnv := auth.EnvironmentID
+	if strings.TrimSpace(skill.EnvironmentID) != "" {
+		inspectEnv = strings.TrimSpace(skill.EnvironmentID)
+	}
+	if h.cfg.SkillCompositionSvc != nil || h.cfg.SkillIOSvc != nil || h.cfg.SkillVersionSvc != nil {
 		ctxWithConsumer := attachVerifiedStudioConsumerContext(ctx, auth, inspectEnv)
 		if h.cfg.SkillCompositionSvc != nil {
 			if cg, cgErr := h.cfg.SkillCompositionSvc.InspectSkillCompositionGraph(ctxWithConsumer, auth, InspectSkillCompositionRequest{
@@ -140,6 +145,66 @@ func (h *studioHTTPHandler) serveSkillGet(
 				ioContract = ioc
 			}
 		}
+		if h.cfg.SkillVersionSvc != nil && auth.HasPermission(PermCmdrStudioVersionRead) {
+			if vd, vErr := h.cfg.SkillVersionSvc.InspectSkillVersionDetail(ctxWithConsumer, auth, auth.TenantID, inspectEnv, skill.ID, skill.Version.SemVer, corrID); vErr == nil {
+				versionDetail = vd
+			}
+			if cm, cErr := h.cfg.SkillVersionSvc.AssessSkillCompatibility(ctxWithConsumer, auth, AssessSkillCompatibilityRequest{
+				TenantRef:     auth.TenantID,
+				EnvironmentID: inspectEnv,
+				SkillID:       skill.ID,
+				SkillVersion:  skill.Version.SemVer,
+				TargetVersion: compareWith,
+				CorrelationID: corrID,
+				SkipAudit:     true,
+			}); cErr == nil {
+				compat = cm
+				if cm.TargetComparison != nil {
+					comparison = cm.TargetComparison
+				}
+			}
+			if compareWith != "" && comparison == nil {
+				if cmpRes, cmpErr := h.cfg.SkillVersionSvc.CompareSkillVersions(ctxWithConsumer, auth, CompareSkillVersionsRequest{
+					TenantRef:     auth.TenantID,
+					EnvironmentID: inspectEnv,
+					SkillID:       skill.ID,
+					FromVersion:   skill.Version.SemVer,
+					ToVersion:     compareWith,
+					CorrelationID: corrID,
+					SkipAudit:     true,
+				}); cmpErr == nil {
+					comparison = cmpRes
+				} else {
+					if wantsJSON {
+						writeStudioErrorEnvelope(w, cmpErr)
+						return
+					}
+					if cmpErr.HTTPStatus == http.StatusForbidden {
+						writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", cmpErr.Message, cmpErr.CorrelationID))
+						return
+					}
+					writeStudioErrorEnvelope(w, cmpErr)
+					return
+				}
+			}
+		} else if compareWith != "" {
+			var env *ErrorEnvelope
+			if !auth.HasPermission(PermCmdrStudioVersionRead) {
+				env = NewPermissionDeniedError(PermCmdrStudioVersionRead, corrID)
+			} else {
+				env = NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", corrID, http.StatusNotFound, false)
+			}
+			if wantsJSON {
+				writeStudioErrorEnvelope(w, env)
+				return
+			}
+			if env.HTTPStatus == http.StatusForbidden {
+				writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", env.Message, corrID))
+				return
+			}
+			writeStudioErrorEnvelope(w, env)
+			return
+		}
 	}
 
 	eff := ""
@@ -152,6 +217,8 @@ func (h *studioHTTPHandler) serveSkillGet(
 		eff = compGraph.UIState
 	case ioContract != nil && ioContract.UIState != "" && ioContract.UIState != "ready":
 		eff = ioContract.UIState
+	case compat != nil && compat.UIState != "" && compat.UIState != "ready":
+		eff = compat.UIState
 	}
 	if wantsJSON {
 		skillResp := skill.Clone()
@@ -164,6 +231,10 @@ func (h *studioHTTPHandler) serveSkillGet(
 			"validation":                        valRes,
 			"composition_graph":                 compGraph,
 			"io_contract":                       ioContract,
+			"version_detail":                    versionDetail,
+			"compatibility":                     compat,
+			"comparison":                        comparison,
+			"no_silent_upgrade":                 true,
 			"composition_is_not_orchestration":  true,
 			"raw_secrets_allowed":               false,
 			"is_executable":                     false,
@@ -174,7 +245,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 		})
 		return
 	}
-	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, compGraph, ioContract, eff, corrID, csrfTok, retPath, noticeCode, offline))
+	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, compGraph, ioContract, versionDetail, compat, comparison, eff, corrID, csrfTok, retPath, noticeCode, offline))
 }
 
 func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Request, p string) {
@@ -970,6 +1041,416 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			meta.version = res.Skill.Version.SemVer
 		}
 		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, target, "skill-io-updated")
+
+	case "/studio/skills/versions/create":
+		if h.cfg.SkillVersionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID          string                       `json:"environment_id,omitempty"`
+			SkillID                string                       `json:"skill_id"`
+			BaseVersion            string                       `json:"base_version,omitempty"`
+			NewVersion             string                       `json:"new_version"`
+			TargetState            SkillFunctionalState         `json:"target_state,omitempty"`
+			Name                   string                       `json:"name,omitempty"`
+			DisplayName            string                       `json:"display_name,omitempty"`
+			Purpose                string                       `json:"purpose,omitempty"`
+			BehaviorSummary        string                       `json:"behavior_summary,omitempty"`
+			IntendedConsumers      []string                     `json:"intended_consumers,omitempty"`
+			InputSchema            []Parameter                  `json:"input_schema,omitempty"`
+			OutputSchema           []Parameter                  `json:"output_schema,omitempty"`
+			ToolInputMappings      []SkillToolInputMapping      `json:"tool_input_mappings,omitempty"`
+			ConsumerOutputMappings []SkillConsumerOutputMapping `json:"consumer_output_mappings,omitempty"`
+			ToolDependencies       []SkillToolDependencyRef     `json:"tool_dependencies,omitempty"`
+			SkillDependencies      []SkillDependencyRef         `json:"skill_dependencies,omitempty"`
+			Preconditions          []string                     `json:"preconditions,omitempty"`
+			Constraints            *SkillConstraints            `json:"constraints,omitempty"`
+			Boundary               *SkillContractBoundary       `json:"boundary,omitempty"`
+			ChangeSummary          string                       `json:"change_summary,omitempty"`
+			Reason                 string                       `json:"reason"`
+			CorrelationID          string                       `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		stampEnv := reqEnv
+		if stampEnv == "" && h.cfg.SkillSvc != nil && validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			if strings.TrimSpace(in.BaseVersion) != "" && isStrictPinnedSkillSemVer(in.BaseVersion) {
+				if baseSk, bErr := h.cfg.SkillSvc.InspectSkillVersion(ctx, auth, auth.TenantID, in.SkillID, in.BaseVersion, ""); bErr == nil && baseSk != nil {
+					stampEnv = strings.TrimSpace(baseSk.EnvironmentID)
+				}
+			} else if baseSk, bErr := h.cfg.SkillSvc.InspectSkill(ctx, auth, auth.TenantID, in.SkillID, ""); bErr == nil && baseSk != nil {
+				stampEnv = strings.TrimSpace(baseSk.EnvironmentID)
+			}
+		}
+		if stampEnv == "" {
+			stampEnv = strings.TrimSpace(auth.EnvironmentID)
+		}
+		stampStudioToolInputMappingScopes(in.ToolInputMappings, auth.TenantID, stampEnv)
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, stampEnv)
+		res, errEnv := h.cfg.SkillVersionSvc.CreateSkillVersion(ctx, auth, CreateSkillVersionedRequest{
+			TenantRef:              auth.TenantID,
+			EnvironmentID:          reqEnv,
+			SkillID:                in.SkillID,
+			BaseVersion:            in.BaseVersion,
+			NewVersion:             in.NewVersion,
+			TargetState:            in.TargetState,
+			Name:                   in.Name,
+			DisplayName:            in.DisplayName,
+			Purpose:                in.Purpose,
+			BehaviorSummary:        in.BehaviorSummary,
+			IntendedConsumers:      in.IntendedConsumers,
+			InputSchema:            in.InputSchema,
+			OutputSchema:           in.OutputSchema,
+			ToolInputMappings:      in.ToolInputMappings,
+			ConsumerOutputMappings: in.ConsumerOutputMappings,
+			ToolDependencies:       in.ToolDependencies,
+			SkillDependencies:      in.SkillDependencies,
+			Preconditions:          in.Preconditions,
+			Constraints:            in.Constraints,
+			Boundary:               in.Boundary,
+			ChangeSummary:          in.ChangeSummary,
+			Reason:                 in.Reason,
+			CorrelationID:          in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		target := fallback
+		if res != nil && res.Skill != nil && validateStoreIdentifier(res.Skill.ID, "skill_id") == nil {
+			target = "/studio/skills/" + url.PathEscape(res.Skill.ID)
+			meta.version = res.Skill.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, res, target, "skill-version-created")
+
+	case "/studio/skills/versions/compare":
+		if h.cfg.SkillVersionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			SkillID       string `json:"skill_id"`
+			FromVersion   string `json:"from_version"`
+			ToVersion     string `json:"to_version"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		res, errEnv := h.cfg.SkillVersionSvc.CompareSkillVersions(ctx, auth, CompareSkillVersionsRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: reqEnv,
+			SkillID:       in.SkillID,
+			FromVersion:   in.FromVersion,
+			ToVersion:     in.ToVersion,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			meta.version = res.FromVersion
+			loc := buildStudioRedirectURL(fallback, meta, "skill-version-compared")
+			sep := "?"
+			if strings.Contains(loc, "?") {
+				sep = "&"
+			}
+			loc += sep + "compare_with=" + url.QueryEscape(res.ToVersion)
+			w.Header().Set("Location", loc)
+			writeStudioHTML(w, http.StatusSeeOther, wrapStudioHTMLDoc("CMDR Studio — Skill Comparison Ready", `<main><section data-ui-redirect="true" role="status"><a href="`+escStudio(loc)+`">View Skill Comparison Matrix</a></section></main>`))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/skills/versions/compatibility":
+		if h.cfg.SkillVersionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			SkillID       string `json:"skill_id"`
+			SkillVersion  string `json:"skill_version"`
+			TargetVersion string `json:"target_version,omitempty"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctxEnv := reqEnv
+		if ctxEnv == "" && h.cfg.SkillSvc != nil && validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			if strings.TrimSpace(in.SkillVersion) != "" && isStrictPinnedSkillSemVer(in.SkillVersion) {
+				if sk, sErr := h.cfg.SkillSvc.InspectSkillVersion(ctx, auth, auth.TenantID, in.SkillID, in.SkillVersion, ""); sErr == nil && sk != nil {
+					ctxEnv = strings.TrimSpace(sk.EnvironmentID)
+				}
+			} else if sk, sErr := h.cfg.SkillSvc.InspectSkill(ctx, auth, auth.TenantID, in.SkillID, ""); sErr == nil && sk != nil {
+				ctxEnv = strings.TrimSpace(sk.EnvironmentID)
+			}
+		}
+		if ctxEnv == "" {
+			ctxEnv = strings.TrimSpace(auth.EnvironmentID)
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, ctxEnv)
+		res, errEnv := h.cfg.SkillVersionSvc.AssessSkillCompatibility(ctx, auth, AssessSkillCompatibilityRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: reqEnv,
+			SkillID:       in.SkillID,
+			SkillVersion:  in.SkillVersion,
+			TargetVersion: in.TargetVersion,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			meta.version = res.SkillVersion
+			loc := buildStudioRedirectURL(fallback, meta, "skill-version-compatibility-assessed")
+			if strings.TrimSpace(res.TargetVersion) != "" {
+				sep := "?"
+				if strings.Contains(loc, "?") {
+					sep = "&"
+				}
+				loc += sep + "compare_with=" + url.QueryEscape(res.TargetVersion)
+			}
+			w.Header().Set("Location", loc)
+			writeStudioHTML(w, http.StatusSeeOther, wrapStudioHTMLDoc("CMDR Studio — Skill Compatibility Assessed", `<main><section data-ui-redirect="true" role="status"><a href="`+escStudio(loc)+`">View Skill Compatibility</a></section></main>`))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/skills/versions/deprecate":
+		if h.cfg.SkillVersionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID      string `json:"environment_id,omitempty"`
+			SkillID            string `json:"skill_id"`
+			SkillVersion       string `json:"skill_version"`
+			Reason             string `json:"reason"`
+			MigrationNotice    string `json:"migration_notice,omitempty"`
+			ReplacementSkillID string `json:"replacement_skill_id,omitempty"`
+			ReplacementVersion string `json:"replacement_version,omitempty"`
+			TargetRetirementAt string `json:"target_retirement_at,omitempty"`
+			CorrelationID      string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		var targetRet *time.Time
+		if tr := strings.TrimSpace(in.TargetRetirementAt); tr != "" {
+			parsed, pErr := time.Parse(time.RFC3339, tr)
+			if pErr != nil {
+				writeStudioPostError(w, r, auth, meta, NewError(ErrorCodeInvalidInput, "target_retirement_at must be a valid RFC3339 timestamp", GenerateCorrelationID(), http.StatusBadRequest, false), fallback)
+				return
+			}
+			u := parsed.UTC()
+			targetRet = &u
+		}
+		updated, errEnv := h.cfg.SkillVersionSvc.DeprecateSkillVersion(ctx, auth, DeprecateSkillVersionRequest{
+			TenantRef:          auth.TenantID,
+			EnvironmentID:      reqEnv,
+			SkillID:            in.SkillID,
+			SkillVersion:       in.SkillVersion,
+			Reason:             in.Reason,
+			MigrationNotice:    in.MigrationNotice,
+			ReplacementSkillID: in.ReplacementSkillID,
+			ReplacementVersion: in.ReplacementVersion,
+			TargetRetirementAt: targetRet,
+			CorrelationID:      in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if updated != nil {
+			meta.version = updated.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"skill": updated, "no_silent_upgrade": true, "is_executable": false}, fallback, "skill-version-deprecated")
+
+	case "/studio/skills/versions/supersede":
+		if h.cfg.SkillVersionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID   string `json:"environment_id,omitempty"`
+			SkillID         string `json:"skill_id"`
+			OlderVersion    string `json:"older_version"`
+			NewerSkillID    string `json:"newer_skill_id,omitempty"`
+			NewerVersion    string `json:"newer_version"`
+			Reason          string `json:"reason"`
+			MigrationNotice string `json:"migration_notice,omitempty"`
+			CorrelationID   string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		res, errEnv := h.cfg.SkillVersionSvc.SupersedeSkillVersion(ctx, auth, SupersedeSkillVersionRequest{
+			TenantRef:       auth.TenantID,
+			EnvironmentID:   reqEnv,
+			SkillID:         in.SkillID,
+			OlderVersion:    in.OlderVersion,
+			NewerSkillID:    in.NewerSkillID,
+			NewerVersion:    in.NewerVersion,
+			Reason:          in.Reason,
+			MigrationNotice: in.MigrationNotice,
+			CorrelationID:   in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil && res.OlderVersion != nil {
+			meta.version = res.OlderVersion.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "skill-version-superseded")
+
+	case "/studio/skills/versions/disable":
+		if h.cfg.SkillVersionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			SkillID       string `json:"skill_id"`
+			SkillVersion  string `json:"skill_version"`
+			Reason        string `json:"reason"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		updated, errEnv := h.cfg.SkillVersionSvc.DisableSkillVersion(ctx, auth, SkillVersionLifecycleActionRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: reqEnv,
+			SkillID:       in.SkillID,
+			SkillVersion:  in.SkillVersion,
+			Reason:        in.Reason,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if updated != nil {
+			meta.version = updated.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"skill": updated, "historical_ref_resolvable": true, "is_executable": false}, fallback, "skill-version-disabled")
+
+	case "/studio/skills/versions/retire":
+		if h.cfg.SkillVersionSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill versioning surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			SkillID       string `json:"skill_id"`
+			SkillVersion  string `json:"skill_version"`
+			Reason        string `json:"reason"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		updated, errEnv := h.cfg.SkillVersionSvc.RetireSkillVersionReference(ctx, auth, SkillVersionLifecycleActionRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: reqEnv,
+			SkillID:       in.SkillID,
+			SkillVersion:  in.SkillVersion,
+			Reason:        in.Reason,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if updated != nil {
+			meta.version = updated.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"skill": updated, "historical_ref_resolvable": true, "is_executable": false}, fallback, "skill-version-retired")
 	}
 }
 
@@ -1003,6 +1484,21 @@ func stampStudioToolInputMappingScopes(mappings []SkillToolInputMapping, tenantI
 	}
 }
 
+func validateOptionalStudioEnv(auth AuthContext, rawEnv, corrID string) (string, *ErrorEnvelope) {
+	if strings.TrimSpace(rawEnv) == "" {
+		return "", nil
+	}
+	return resolveValidatedStudioEnv(auth, rawEnv, corrID)
+}
+
+func skillInspectHref(raw string) string {
+	tr := strings.TrimSpace(raw)
+	if idPart, verPart, ok := parseSkillVersionRef(tr); ok {
+		return "/studio/skills/" + url.PathEscape(idPart) + "?version=" + url.QueryEscape(verPart)
+	}
+	return "/studio/skills/" + url.PathEscape(tr)
+}
+
 var canonicalSkillLifecycleStates = []SkillFunctionalState{
 	SkillStateDraft,
 	SkillStateReviewReady,
@@ -1011,6 +1507,7 @@ var canonicalSkillLifecycleStates = []SkillFunctionalState{
 	SkillStateDeprecated,
 	SkillStateDisabled,
 	SkillStateSuperseded,
+	SkillStateRetiredReference,
 }
 
 func allowedNextSkillStates(skill *SkillDefinition) []SkillFunctionalState {
@@ -1159,6 +1656,9 @@ func renderStudioSkillDetailHTML(
 	valRes *SkillValidationResult,
 	compGraph *SkillCompositionGraph,
 	ioContract *SkillIOContractView,
+	versionDetail *SkillVersionDetailView,
+	compat *SkillCompatibilityAssessmentResult,
+	comparison *CompareSkillVersionsResult,
 	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
@@ -1195,10 +1695,10 @@ func renderStudioSkillDetailHTML(
 		b.WriteString(`<dt>Created At</dt><dd>` + escStudio(skill.CreatedAt.UTC().Format("2006-01-02T15:04:05Z")) + `</dd>`)
 		b.WriteString(`<dt>Updated At</dt><dd>` + escStudio(skill.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")) + `</dd>`)
 		if skill.Supersedes != "" {
-			b.WriteString(`<dt>Supersedes</dt><dd><a href="/studio/skills/` + escStudio(skill.Supersedes) + `">` + escStudio(skill.Supersedes) + `</a></dd>`)
+			b.WriteString(`<dt>Supersedes</dt><dd><a href="` + escStudio(skillInspectHref(skill.Supersedes)) + `">` + escStudio(skill.Supersedes) + `</a></dd>`)
 		}
 		if skill.SupersededBy != "" {
-			b.WriteString(`<dt>Superseded By</dt><dd><a href="/studio/skills/` + escStudio(skill.SupersededBy) + `">` + escStudio(skill.SupersededBy) + `</a> (no silent upgrade)</dd>`)
+			b.WriteString(`<dt>Superseded By</dt><dd><a href="` + escStudio(skillInspectHref(skill.SupersededBy)) + `">` + escStudio(skill.SupersededBy) + `</a> (no silent upgrade)</dd>`)
 		}
 		b.WriteString(`<dt>Intended Consumers</dt><dd>` + escStudio(strings.Join(skill.IntendedConsumers, ", ")) + `</dd>`)
 		b.WriteString(`<dt>Preconditions</dt><dd>` + escStudio(strings.Join(skill.Preconditions, ", ")) + `</dd>`)
@@ -1533,6 +2033,155 @@ func renderStudioSkillDetailHTML(
 			b.WriteString(`</ul>`)
 		}
 
+		if versionDetail != nil || compat != nil || comparison != nil {
+			b.WriteString(`<section aria-label="Skill Versioning, Lifecycle and Deprecation" data-capability="CAP-STD-013" data-no-silent-upgrade="true" data-deployment-deferred="STD-4">`)
+			b.WriteString(`<h2>Skill Versioning, Lifecycle &amp; Deprecation (CAP-STD-013)</h2>`)
+			if versionDetail != nil {
+				b.WriteString(`<p data-canonical-state="` + escStudio(versionDetail.CanonicalState) + `" data-historical-resolvable="true">Pinned Version: <strong>` + escStudio(versionDetail.PinnedVersion) + `</strong> | State: <strong>` + escStudio(versionDetail.CanonicalState) + `</strong> | Historical Ref Resolvable: <strong>true</strong> | Silent Upgrade: <strong>false</strong></p>`)
+				b.WriteString(`<p>` + escStudio(versionDetail.ReproducibilityImpact) + `</p>`)
+				if versionDetail.DeprecationNotice != nil {
+					b.WriteString(`<div data-deprecation-notice="true" role="status"><p><strong>Deprecated</strong> by ` + escStudio(versionDetail.DeprecationNotice.DeprecatedBy) + `: ` + escStudio(versionDetail.DeprecationNotice.Reason) + `</p>`)
+					if versionDetail.DeprecationNotice.MigrationNotice != "" {
+						b.WriteString(`<p>Migration Notice: ` + escStudio(versionDetail.DeprecationNotice.MigrationNotice) + `</p>`)
+					}
+					if versionDetail.MigrationLinkMissing {
+						b.WriteString(`<p data-migration-link-missing="true">Warning: migration link or replacement notice is missing.</p>`)
+					}
+					b.WriteString(`</div>`)
+				}
+				if versionDetail.ReplacementRef != nil {
+					b.WriteString(`<p data-replacement-ref="true">Replacement Pointer (no silent upgrade): <a href="` + escStudio(versionDetail.ReplacementRef.InspectPath) + `">` + escStudio(versionDetail.ReplacementRef.SkillID) + `@` + escStudio(versionDetail.ReplacementRef.Version) + `</a></p>`)
+				}
+				if versionDetail.DisabledNotice != nil {
+					b.WriteString(`<p data-disabled-notice="true" role="status">Disabled by ` + escStudio(versionDetail.DisabledNotice.ActionBy) + `: ` + escStudio(versionDetail.DisabledNotice.Reason) + ` (historical ref resolvable)</p>`)
+				}
+				if versionDetail.RetiredNotice != nil {
+					b.WriteString(`<p data-retired-notice="true" role="status">Retired-Reference (terminal read-only) by ` + escStudio(versionDetail.RetiredNotice.ActionBy) + `: ` + escStudio(versionDetail.RetiredNotice.Reason) + `</p>`)
+				}
+				b.WriteString(`<p data-version-metrics="true">Metrics — Deprecated Usage: ` + fmt.Sprintf("%d", versionDetail.Metrics.DeprecatedUsageCount) + ` | Incompatible Consumers: ` + fmt.Sprintf("%d", versionDetail.Metrics.IncompatibleConsumersCount) + ` | Orphaned Supersessions: ` + fmt.Sprintf("%d", versionDetail.Metrics.OrphanedSupersessionCount) + ` | Provenance Complete: ` + fmt.Sprintf("%t", versionDetail.Metrics.ProvenanceComplete) + `</p>`)
+			}
+			if compat != nil {
+				b.WriteString(`<div data-skill-compatibility="` + escStudio(string(compat.OverallCompatibility)) + `" data-compat-ui-state="` + escStudio(compat.UIState) + `">`)
+				b.WriteString(`<h3>Dependency &amp; Consumer Compatibility (Deterministic AI Off)</h3>`)
+				b.WriteString(`<p>Overall: <strong>` + escStudio(string(compat.OverallCompatibility)) + `</strong> | UI State: <strong>` + escStudio(compat.UIState) + `</strong> | Permission-Filtered Consumers: ` + fmt.Sprintf("%d", compat.PermissionFilteredConsumers) + ` | Grants Execution: <strong>false</strong></p>`)
+				if len(compat.DependencyResults) > 0 {
+					b.WriteString(`<table><thead><tr><th>Kind</th><th>Ref</th><th>Version</th><th>Status</th><th>Reason</th></tr></thead><tbody>`)
+					for _, dr := range compat.DependencyResults {
+						b.WriteString(`<tr><td>` + escStudio(dr.Kind) + `</td><td>` + escStudio(dr.RefID) + `</td><td>` + escStudio(dr.PinnedVersion) + `</td><td>` + escStudio(string(dr.Status)) + `</td><td>` + escStudio(dr.Reason) + `</td></tr>`)
+					}
+					b.WriteString(`</tbody></table>`)
+				}
+				if len(compat.ConsumerResults) > 0 {
+					b.WriteString(`<table><thead><tr><th>Consumer Kind</th><th>Consumer</th><th>Pinned</th><th>Status</th><th>Note</th></tr></thead><tbody>`)
+					for _, cr := range compat.ConsumerResults {
+						b.WriteString(`<tr><td>` + escStudio(cr.ConsumerKind) + `</td><td>` + escStudio(cr.ConsumerRef) + `</td><td>` + escStudio(cr.PinnedVersion) + `</td><td>` + escStudio(cr.Status) + `</td><td>` + escStudio(cr.Note) + `</td></tr>`)
+					}
+					b.WriteString(`</tbody></table>`)
+				}
+				b.WriteString(`</div>`)
+			}
+			if comparison != nil {
+				b.WriteString(`<div data-skill-comparison="true" data-verdict="` + escStudio(string(comparison.Verdict)) + `" data-deterministic-matrix="true" data-ai-required="false">`)
+				b.WriteString(`<h3>Version Comparison Matrix (` + escStudio(comparison.FromVersion) + ` -&gt; ` + escStudio(comparison.ToVersion) + `, AI Off)</h3>`)
+				b.WriteString(`<p>Verdict: <strong>` + escStudio(string(comparison.Verdict)) + `</strong> | Breaking Changes: ` + fmt.Sprintf("%d", len(comparison.BreakingChanges)) + ` | Non-Breaking: ` + fmt.Sprintf("%d", len(comparison.NonBreakingChanges)) + `</p>`)
+				if comparison.SemVerAlignmentWarning != "" {
+					b.WriteString(`<p data-semver-warning="true" role="alert">` + escStudio(comparison.SemVerAlignmentWarning) + `</p>`)
+				}
+				b.WriteString(`<table><thead><tr><th>Dimension</th><th>From</th><th>To</th><th>Changed</th><th>Breaking</th><th>Assessment</th></tr></thead><tbody>`)
+				for _, mr := range comparison.MatrixRows {
+					b.WriteString(`<tr><td>` + escStudio(mr.Dimension) + `</td><td>` + escStudio(mr.FromValue) + `</td><td>` + escStudio(mr.ToValue) + `</td><td>` + fmt.Sprintf("%t", mr.Changed) + `</td><td>` + fmt.Sprintf("%t", mr.Breaking) + `</td><td>` + escStudio(mr.Assessment) + `</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+				if len(comparison.MigrationChecklist) > 0 {
+					b.WriteString(`<ul data-migration-checklist="true">`)
+					for _, item := range comparison.MigrationChecklist {
+						b.WriteString(`<li>` + escStudio(item) + `</li>`)
+					}
+					b.WriteString(`</ul>`)
+				}
+				b.WriteString(`</div>`)
+			}
+
+			envHidden := ""
+			if strings.TrimSpace(skill.EnvironmentID) != "" {
+				envHidden = `<input type="hidden" name="environment_id" value="` + escStudio(skill.EnvironmentID) + `">`
+			}
+			// Class 0 Compare form & Class 1 Compatibility form (AI off, allowed offline)
+			b.WriteString(`<form method="POST" action="/studio/skills/versions/compare" data-form="skill-version-compare">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+			b.WriteString(envHidden)
+			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+			b.WriteString(`<input type="hidden" name="from_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+			b.WriteString(`<label>Compare To Version <input name="to_version" placeholder="2.0.0" required></label>`)
+			b.WriteString(`<button type="submit">Compare Versions (AI Off)</button></form>`)
+
+			b.WriteString(`<form method="POST" action="/studio/skills/versions/compatibility" data-form="skill-version-compatibility">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+			b.WriteString(envHidden)
+			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+			b.WriteString(`<input type="hidden" name="skill_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+			b.WriteString(`<label>Optional Target Version <input name="target_version" placeholder="2.0.0"></label>`)
+			b.WriteString(`<button type="submit">Assess Compatibility (AI Off)</button></form>`)
+
+			if auth.HasPermission(PermStudioSkillManage) && auth.HasPermission(PermCmdrStudioVersionManage) {
+				vDis := studioDisabledAttr(offline)
+				b.WriteString(`<form method="POST" action="/studio/skills/versions/create" data-form="skill-version-create">`)
+				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+				b.WriteString(envHidden)
+				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+				b.WriteString(`<input type="hidden" name="base_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+				b.WriteString(`<label>New Version <input name="new_version" placeholder="2.0.0" required></label>`)
+				b.WriteString(`<label>Target State <select name="target_state"><option value="available">available</option><option value="draft">draft</option><option value="review-ready">review-ready</option></select></label>`)
+				b.WriteString(`<label>Change Summary <input name="change_summary"></label>`)
+				b.WriteString(`<label>Reason <input name="reason" required></label>`)
+				b.WriteString(`<button type="submit"` + vDis + `>Create Versioned Snapshot</button></form>`)
+
+				if skill.FunctionalState == SkillStateAvailable {
+					b.WriteString(`<form method="POST" action="/studio/skills/versions/deprecate" data-form="skill-version-deprecate">`)
+					b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+					b.WriteString(envHidden)
+					b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+					b.WriteString(`<label>Replacement Skill ID <input name="replacement_skill_id" placeholder="` + escStudio(skill.ID) + `"></label>`)
+					b.WriteString(`<label>Replacement Version <input name="replacement_version" placeholder="2.0.0"></label>`)
+					b.WriteString(`<label>Migration Notice <input name="migration_notice"></label>`)
+					b.WriteString(`<label>Reason <input name="reason" required></label>`)
+					b.WriteString(`<button type="submit"` + vDis + `>Deprecate Version</button></form>`)
+				}
+				if skill.FunctionalState == SkillStateAvailable || skill.FunctionalState == SkillStateDeprecated {
+					b.WriteString(`<form method="POST" action="/studio/skills/versions/supersede" data-form="skill-version-supersede">`)
+					b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+					b.WriteString(envHidden)
+					b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+					b.WriteString(`<input type="hidden" name="older_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+					b.WriteString(`<label>Newer Skill ID <input name="newer_skill_id" value="` + escStudio(skill.ID) + `"></label>`)
+					b.WriteString(`<label>Newer Version <input name="newer_version" placeholder="2.0.0" required></label>`)
+					b.WriteString(`<label>Migration Notice <input name="migration_notice"></label>`)
+					b.WriteString(`<label>Reason <input name="reason" required></label>`)
+					b.WriteString(`<button type="submit"` + vDis + `>Supersede Version</button></form>`)
+				}
+				if skill.FunctionalState != SkillStateDisabled && skill.FunctionalState != SkillStateRetiredReference {
+					b.WriteString(`<form method="POST" action="/studio/skills/versions/disable" data-form="skill-version-disable">`)
+					b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+					b.WriteString(envHidden)
+					b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+					b.WriteString(`<label>Reason <input name="reason" required></label>`)
+					b.WriteString(`<button type="submit"` + vDis + `>Disable Version</button></form>`)
+				}
+				if !skill.FunctionalState.IsMutable() && skill.FunctionalState != SkillStateRetiredReference {
+					b.WriteString(`<form method="POST" action="/studio/skills/versions/retire" data-form="skill-version-retire">`)
+					b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+					b.WriteString(envHidden)
+					b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+					b.WriteString(`<input type="hidden" name="skill_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+					b.WriteString(`<label>Reason <input name="reason" required></label>`)
+					b.WriteString(`<button type="submit"` + vDis + `>Retire Version Reference</button></form>`)
+				}
+			}
+			b.WriteString(`</section>`)
+		}
+
 		b.WriteString(`<section aria-label="Provenance and Audit Trail"><h2>Provenance &amp; Audit Trail</h2>`)
 		b.WriteString(`<p>Created By: ` + escStudio(skill.Provenance.CreatedBy) + ` | Updated By: ` + escStudio(skill.Provenance.UpdatedBy) + ` | Chain: ` + escStudio(strings.Join(skill.Provenance.ProvenanceChain, " -> ")) + `</p>`)
 		if len(skill.AuditTrail) > 0 {
@@ -1630,7 +2279,7 @@ func renderStudioSkillDetailHTML(
 				b.WriteString(`<button type="submit"` + dis + `>Save Draft</button></form>`)
 			}
 
-			if skill.FunctionalState != SkillStateSuperseded {
+			if skill.FunctionalState != SkillStateSuperseded && skill.FunctionalState != SkillStateRetiredReference {
 				b.WriteString(`<h2>Create Version (STD-SKL-001)</h2><form method="POST" action="/studio/skills/version" data-form="skill-version">`)
 				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)

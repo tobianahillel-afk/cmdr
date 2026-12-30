@@ -48,6 +48,7 @@ type StudioHTTPConfig struct {
 	SkillSvc                      *SkillService
 	SkillCompositionSvc           *SkillCompositionService
 	SkillIOSvc                    *SkillIOService
+	SkillVersionSvc               *SkillVersionService
 	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
@@ -104,6 +105,15 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 			secAuth = cfg.ToolInputSvc.secretReferenceAuthorizer()
 		}
 		cfg.SkillIOSvc = NewSkillIOService(cfg.SkillSvc.store, cfg.ToolStore, outStore, secAuth).WithClock(nowFn)
+	}
+	if cfg.SkillVersionSvc == nil && cfg.SkillSvc != nil {
+		sv := NewSkillVersionService(cfg.SkillSvc.store, cfg.ToolStore, cfg.DependencySvc).
+			WithSkillCompositionService(cfg.SkillCompositionSvc).
+			WithClock(nowFn)
+		if cfg.ToolOutputSvc != nil {
+			sv.WithOutputContractStore(cfg.ToolOutputSvc.contracts)
+		}
+		cfg.SkillVersionSvc = sv
 	}
 	return &studioHTTPHandler{
 		cfg:        cfg,
@@ -482,6 +492,23 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 		}
 		return mapStudioErrToEnvelope(err)
 	}
+	if strings.HasPrefix(path, "/studio/skills/versions/") && h.cfg.SkillVersionSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.SkillVersionSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.SkillVersionSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.SkillVersionSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.SkillVersionSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.SkillVersionSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
 	if strings.HasPrefix(path, "/studio/skills") && h.cfg.SkillSvc != nil {
 		switch verb {
 		case "invoke":
@@ -597,7 +624,14 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/skills/io/inspect",
 		"/studio/skills/io/validate",
 		"/studio/skills/io/suggest",
-		"/studio/skills/io/update":
+		"/studio/skills/io/update",
+		"/studio/skills/versions/create",
+		"/studio/skills/versions/compare",
+		"/studio/skills/versions/compatibility",
+		"/studio/skills/versions/deprecate",
+		"/studio/skills/versions/supersede",
+		"/studio/skills/versions/disable",
+		"/studio/skills/versions/retire":
 		h.serveSkillPost(w, r, p)
 		return
 	}
@@ -649,7 +683,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if k == "compare_with" && !strings.HasPrefix(p, "/studio/tools/") {
+			if k == "compare_with" && !strings.HasPrefix(p, "/studio/tools/") && !strings.HasPrefix(p, "/studio/skills/") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}

@@ -1382,3 +1382,161 @@ func TestCAPSTD012_UnifiedCMDRWorkspaceSkillIOEndToEnd(t *testing.T) {
 		t.Fatalf("reloaded HTML missing persisted CAP-STD-012 state: %d %s", rec2.Code, rec2.Body.String())
 	}
 }
+
+func TestCAPSTD013_UnifiedCMDRWorkspaceSkillVersioningEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 30, 16, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+
+	tokStd := "tok-unified-std013-studio-001"
+	tokInvOnly := "tok-unified-std013-inv-001"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStd, PrincipalID: "designer-u013", TenantID: "tenant-u013", EnvironmentID: "env-prod",
+		ExpiresAt: now.Add(time.Hour),
+		StudioPermissions: []string{
+			studiocatalog.PermStudioLibraryRead,
+			studiocatalog.PermStudioSkillRead,
+			studiocatalog.PermStudioSkillManage,
+			studiocatalog.PermCmdrStudioVersionRead,
+			studiocatalog.PermCmdrStudioVersionManage,
+			studiocatalog.PermStudioArtifactManage,
+		},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession studio: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokInvOnly, PrincipalID: "inv-u013", TenantID: "tenant-u013", EnvironmentID: "env-prod",
+		ExpiresAt:        now.Add(time.Hour),
+		InvestigatePerms: []string{"perm.investigate.case.read"},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession inv-only: %v", err)
+	}
+
+	// Seed available v1.0.0 Skill
+	stdAuth := studiocatalog.NewAuthContext("designer-u013", "tenant-u013", []string{"tenant-u013"},
+		studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioSkillRead, studiocatalog.PermStudioSkillManage,
+		studiocatalog.PermCmdrStudioVersionRead, studiocatalog.PermCmdrStudioVersionManage).
+		WithEnvironment("env-prod", "env-prod")
+	sk, errEnv := u.StudioSkillSvc.CreateDraftSkill(context.Background(), stdAuth, studiocatalog.CreateDraftSkillRequest{
+		TenantRef: "tenant-u013", EnvironmentID: "env-prod",
+		ID: "skill-u013", Name: "Unified Skill Version", DisplayName: "Unified Skill Version",
+		Purpose: "Verify CAP-STD-013 across unified CMDR app", BehaviorSummary: "Deterministic host triage",
+		Owner:             studiocatalog.Owner{OwnerID: "designer-u013", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		IntendedConsumers: []string{"investigate"},
+		InputSchema:       []studiocatalog.Parameter{{Name: "host_id", Type: "string", Required: true}},
+		OutputSchema:      []studiocatalog.Parameter{{Name: "verdict", Type: "string", Required: true}},
+		Constraints:       studiocatalog.SkillConstraints{PermissionLimits: []string{studiocatalog.PermStudioSkillRead}, HasNonAIFallback: true, NonAIFallbackDescription: "Deterministic"},
+		SemVer:            "1.0.0", Reason: "unified CAP-STD-013 seed",
+	})
+	if errEnv != nil {
+		t.Fatalf("CreateDraftSkill: %v", errEnv)
+	}
+	sk, _, errEnv = u.StudioSkillSvc.TransitionSkillState(context.Background(), stdAuth, studiocatalog.TransitionSkillStateRequest{
+		TenantRef: "tenant-u013", SkillID: sk.ID, ExpectedRevision: sk.Revision, TargetState: studiocatalog.SkillStateReviewReady, Reason: "review-ready",
+	})
+	if errEnv != nil {
+		t.Fatalf("Transition review-ready: %v", errEnv)
+	}
+	if _, _, errEnv = u.StudioSkillSvc.TransitionSkillState(context.Background(), stdAuth, studiocatalog.TransitionSkillStateRequest{
+		TenantRef: "tenant-u013", SkillID: sk.ID, ExpectedRevision: sk.Revision, TargetState: studiocatalog.SkillStateAvailable, Reason: "available",
+	}); errEnv != nil {
+		t.Fatalf("Transition available: %v", errEnv)
+	}
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-u013")
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(path, tok, csrf string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	g := getReq("/studio/skills/skill-u013?version=1.0.0", tokStd, "application/json")
+	if g.Code != http.StatusOK {
+		t.Fatalf("GET /studio/skills/skill-u013: %d %s", g.Code, g.Body.String())
+	}
+	var gm map[string]any
+	_ = json.Unmarshal(g.Body.Bytes(), &gm)
+	csrfTok, _ := gm["csrf_token"].(string)
+
+	// 1. Create v2.0.0 via unified HTTP
+	rCreate := postJSON("/studio/skills/versions/create", tokStd, csrfTok, map[string]any{
+		"skill_id": "skill-u013", "base_version": "1.0.0", "new_version": "2.0.0", "target_state": "available",
+		"output_schema": []map[string]any{
+			{"name": "verdict", "type": "string", "required": true},
+			{"name": "risk_score", "type": "number", "required": false},
+		},
+		"reason": "unified v2.0.0",
+	})
+	if rCreate.Code != http.StatusCreated {
+		t.Fatalf("unified /versions/create expected 201, got %d %s", rCreate.Code, rCreate.Body.String())
+	}
+
+	// 2. Compare 1.0.0 vs 2.0.0 & Deprecate 1.0.0 pointing to 2.0.0 (zero silent upgrade)
+	rCmp := postJSON("/studio/skills/versions/compare", tokStd, csrfTok, map[string]any{
+		"skill_id": "skill-u013", "from_version": "1.0.0", "to_version": "2.0.0",
+	})
+	if rCmp.Code != http.StatusOK || !strings.Contains(rCmp.Body.String(), `"deterministic_matrix":true`) {
+		t.Fatalf("unified /versions/compare expected 200, got %d %s", rCmp.Code, rCmp.Body.String())
+	}
+	rDep := postJSON("/studio/skills/versions/deprecate", tokStd, csrfTok, map[string]any{
+		"skill_id": "skill-u013", "skill_version": "1.0.0", "replacement_skill_id": "skill-u013", "replacement_version": "2.0.0",
+		"migration_notice": "Evaluate v2.0.0 risk_score explicitly", "reason": "unified deprecate v1",
+	})
+	if rDep.Code != http.StatusOK {
+		t.Fatalf("unified /versions/deprecate expected 200, got %d %s", rDep.Code, rDep.Body.String())
+	}
+
+	// 3. Cross-product isolation: Investigate-only principal MUST receive 403!
+	if r := postJSON("/studio/skills/versions/compare", tokInvOnly, csrfTok, map[string]any{"skill_id": "skill-u013", "from_version": "1.0.0", "to_version": "2.0.0"}); r.Code != http.StatusForbidden {
+		t.Fatalf("investigate-only /versions/compare expected 403, got %d", r.Code)
+	}
+
+	// 4. Execution verb guard on unified handler
+	if r := postJSON("/studio/skills/versions/execute", tokStd, csrfTok, map[string]any{}); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "execution-blocked") {
+		t.Fatalf("unified /versions/execute expected 400 execution-blocked, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 5. Cold reload UnifiedCMDRWorkspace from disk and confirm persisted CAP-STD-013 deprecation + comparison matrix HTML!
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("reload UnifiedCMDRWorkspace: %v", err)
+	}
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("reloaded NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-u013?version=1.0.0&compare_with=2.0.0", nil)
+	req2.Header.Set("Authorization", "Bearer "+tokStd)
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-capability="CAP-STD-013"`) || !strings.Contains(rec2.Body.String(), `data-deprecation-notice="true"`) || !strings.Contains(rec2.Body.String(), `data-skill-comparison="true"`) {
+		t.Fatalf("reloaded HTML missing persisted CAP-STD-013 state: %d %s", rec2.Code, rec2.Body.String())
+	}
+}
