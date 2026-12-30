@@ -5,7 +5,7 @@
   "certification_lot": "E13-FINAL-004A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
+  "reconciled_main_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -15,43 +15,43 @@
   },
   "product_progress": {
     "canonical_catalog_capabilities": 498,
-    "started_engaged_capabilities": 38,
-    "started_engaged_percent_of_catalog": 7.63,
+    "started_engaged_capabilities": 39,
+    "started_engaged_percent_of_catalog": 7.83,
     "separate_bounded_preparation_capabilities": 2,
-    "not_started_capabilities": 458,
-    "capabilities_with_implementation": 38,
-    "capabilities_integrated_product_verified": 38,
+    "not_started_capabilities": 457,
+    "capabilities_with_implementation": 39,
+    "capabilities_integrated_product_verified": 39,
     "capabilities_integration_tested_domain": 0,
-    "capabilities_verified_bounded": 38,
+    "capabilities_verified_bounded": 39,
     "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
     "capabilities_formally_ledgered": 15,
-    "capabilities_ledgered_settled": 15,
-    "capabilities_ledgered_in_flight": 0,
+    "capabilities_ledgered_settled": 6,
+    "capabilities_ledgered_in_flight": 9,
     "ledgered_percent_of_catalog": 3.01,
-    "global_runtime_coverage_percent": 90.94,
-    "work_graph_total_units": 301,
+    "global_runtime_coverage_percent": 90.92,
+    "work_graph_total_units": 310,
     "work_graph_accepted_units": 291
   },
   "engaged_summary": {
-    "capabilities": 38,
-    "total_obligations": 354,
-    "complete": 286,
+    "capabilities": 39,
+    "total_obligations": 364,
+    "complete": 294,
     "partial": 0,
     "absent": 0,
     "unverified": 0,
-    "strict_completeness_percent": 80.79,
-    "actionable_obligations": 286,
+    "strict_completeness_percent": 80.77,
+    "actionable_obligations": 294,
     "actionable_completeness_percent": 100.0,
     "verdicts": {
-      "VERIFIED_BOUNDED": 38
+      "VERIFIED_BOUNDED": 39
     },
-    "blocked": 68,
+    "blocked": 70,
     "blocker_breakdown": {
-      "internal_dependency_pending": 31,
+      "internal_dependency_pending": 32,
       "product_decision_pending": 29,
-      "third_party_integration_pending": 8,
+      "third_party_integration_pending": 9,
       "deployment_validation_pending": 0
     }
   },
@@ -78,20 +78,20 @@
   "domains": [
     {
       "domain": "CMDR Studio",
-      "capabilities": 13,
-      "total_obligations": 123,
-      "complete": 101,
+      "capabilities": 14,
+      "total_obligations": 133,
+      "complete": 109,
       "partial": 0,
       "absent": 0,
       "unverified": 0,
-      "strict_completeness_percent": 82.11,
-      "actionable_obligations": 101,
+      "strict_completeness_percent": 81.95,
+      "actionable_obligations": 109,
       "actionable_completeness_percent": 100.0,
-      "blocked": 22,
+      "blocked": 24,
       "blocker_breakdown": {
-        "internal_dependency_pending": 10,
+        "internal_dependency_pending": 11,
         "product_decision_pending": 8,
-        "third_party_integration_pending": 4,
+        "third_party_integration_pending": 5,
         "deployment_validation_pending": 0
       }
     },
@@ -403,6 +403,27 @@
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
       "next_action": "Settled and formally onboarded in ledger via E10-STD-011A-COMPOSE (PR #284/#285, 15/15 settled); STD-2 workflow orchestration, STD-4 deployment, Shared Linking/Versioning, and external Settings provider telemetry remain external boundaries."
+    },
+    {
+      "capability": "CAP-STD-012",
+      "name": "Skill Input, Output and Parameter Contract",
+      "domain": "CMDR Studio",
+      "module": "product-runtime/studio-catalog",
+      "total_obligations": 10,
+      "complete": 8,
+      "partial": 0,
+      "absent": 0,
+      "blocked": 2,
+      "unverified": 0,
+      "strict_completeness_percent": 80.0,
+      "actionable_obligations": 8,
+      "actionable_completeness_percent": 100.0,
+      "measured_module_coverage_percent": 90.5,
+      "integration_level": "PRODUCT_VERIFIED",
+      "residual_non_external_gaps": [],
+      "verdict": "VERIFIED_BOUNDED",
+      "ledgered": false,
+      "next_action": "Delivered in E10-STD-012A-IO (PR #286); formally onboard CAP-STD-012 and settle all 9 Studio reverifications in post-merge settlement PR #287 once main CI passes; STD-2 workflow binding, STD-4 deployment, technical serializer selection, REQ-PROD-006 execution, and external KMS/Vault or consumer object backends remain external boundaries."
     },
     {
       "capability": "CAP-STD-015",
@@ -3067,6 +3088,202 @@
       "blocker_owner_refs": [
         "10-platform-settings/providers-and-integrations.md",
         "CAP-STD-015"
+      ]
+    },
+    {
+      "id": "OBL-STD-012-01",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§1,§3,§4,§10,§11",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Functional-only Skill I/O and parameter contract inspection (InspectSkillIOContract) projecting conceptual inputs/outputs, Tool input mappings, consumer output mappings, and Settings-owned opaque Secret Reference views while locking FunctionalContractOnly=true, TechnicalFormatDeferred=true, WorkflowBindingAutomatic=false, and AutoPromotionForbidden=true",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{skill,skill_io}.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "InspectSkillIOContract returns the Class 0 functional Skill I/O contract projection with explicit input/output mappings, masked Settings secret reference metadata, and locked non-execution/functional-only MarshalJSON invariants (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-02",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§1,§8,§14,§22,§25-Given1",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "All 6 canonical functional states (unvalidated, valid, invalid, missing-input, restricted-input, incompatible-output) with deterministic missing-required-input failure (DefaultInvented=false) across Skill inputs and mapped required Tool parameters (CAP-STD-012 §25 Given 1)",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/skill_io.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "ValidateSkillIOBindings transitions missing required Skill inputs or unmapped required Tool parameters deterministically to missing-input with DefaultInvented=false and exercises all 6 canonical CAP-STD-012 §14 states with worst-state precedence (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-03",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§2,§8,§9,§15,§16,§19,§25-Given2",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Live Platform Settings SecretReferenceAuthorizer boundary enforcement (including target Tool SecretRefPolicy RequiredScope and AllowedSecretTypes propagation), opaque *** masking, explicit Settings ownership, fail-closed nil/revoked/expired/wrong-type/plaintext handling, and zero raw secret disclosure across JSON, String, errors, HTML, and audit logs (CAP-STD-012 §25 Given 2)",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{skill,skill_io}.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "Secret Reference bindings and Tool input mappings verify live against Platform Settings SecretReferenceAuthorizer, propagate pinned Tool SecretRefPolicy constraints onto mapped Skill inputs, fail closed to restricted-input on nil authorizer, revoked, expired, wrong-type, cross-scope, or plaintext values, and expose ONLY opaque ref IDs with owner=Settings and masked_value=*** (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-04",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§1,§11,§16,§17,§22",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Pinned Tool input mapping validation (skill-input, secret-ref, entity-ref, asset-ref, literal) and consumer output mapping validation against pinned VersionedToolOutputContractStore / ToolDefinition.OutputParameters rejecting incompatible outputs, secret-to-literal downgrades, and forbidden auto-promotion fields (AutoPromoted=false, ToolInvokeInherited=false)",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/skill_io.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "Tool input mappings validate against exact pinned Tool input contracts with zero silent substitution or Tool invoke inheritance, while consumer output mappings validate against Skill.OutputSchema and pinned Tool output contracts (or OutputParameters fallback), rejecting type mismatches and auto-promotion targets as incompatible-output (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-05",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§12,§13,§25-Given3",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Deterministic AI-off I/O validation and manual mapping suggestion engine (SuggestSkillIOMappings) across consumer fields, Skill inputs/outputs, and pinned Tool contracts with DeterministicOnly=true, AIUsed=false, CorePathFunctionalWithAIOff=true, and auto-promotion filtering (CAP-STD-012 §25 Given 3)",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/skill_io.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "SuggestSkillIOMappings deterministically matches normalized names and compatible functional types across all 4 directions with AI off, marks secret-ref targets with RequiresSecretRef=true and SecretOwner=Settings, excludes forbidden auto-promotion consumer fields, and keeps Applied=false for manual designer opt-in (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-06",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§4,§10,§12,§20",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Class 2 draft Skill I/O mapping editing (UpdateSkillIOMappingsDraft) with optimistic CAS expected_revision, immutability enforcement, rejection of forbidden §4 fields (json_schema, runtime_serializer, auto_bind_workflow, allow_auto_promotion, raw_secret), exact added/removed/changed delta tracking, durable FileSkillStore persistence, and cold-reload ListIOAudit recovery without raw sensitive values",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{skill,skill_io}.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "UpdateSkillIOMappingsDraft enforces expected_revision CAS and immutable-version guards, rejects all forbidden CAP-STD-012 §4 payload fields and plaintext secrets with HTTP 400, persists Skill I/O mappings and sanitized update-skill-io audit records durably in FileSkillStore, and recovers persisted records via ListIOAudit after cold restart (asserted in TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-07",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§7,§20,§21,§22",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Server-side RBAC (perm.studio.skill.read/manage, perm.studio.library.read), tenant/environment isolation with anti-oracle 404 and cross-environment Tool/Secret scope enforcement, bounded volatile audit ring, nil-receiver fail-closed safety, and permanent REQ-PROD-006 5-verb 400 execution-blocked guard",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/skill_io.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "SkillIOService rejects missing permissions with 403, isolates cross-tenant and cross-environment skills and mapped Tools fail-closed, handles nil receivers cleanly, bounds volatile audit memory at 2048 records, and blocks Invoke/Execute/Run/Call/Trigger with HTTP 400 execution-blocked (asserted in TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability, TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-08",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§12,§15,§17",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Mounted server-authorized HTTP/HTML/PRG CSRF surfaces (GET /studio/skills/{skill_id} CAP-STD-012 hydration & hidden-field preservation plus POST /studio/skills/io/{inspect,validate,suggest,update}) composed in NewStudioHTTPHandler and UnifiedCMDRWorkspace with live Settings SecretReferenceService wiring, offline policy, CSRF/RBAC enforcement, and REQ-PROD-006 5-verb block",
+      "status": "COMPLETE",
+      "code": "product-runtime/studio-catalog/{skill_http,http_host,http_html,http_session,context_bridge}.go, product-runtime/command-investigate-host/unified_cmdr_app.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go, product-runtime/command-investigate-host/unified_cmdr_app_test.go",
+      "integration": "PRODUCT_VERIFIED",
+      "blocker": "none",
+      "verified_test_symbols": [
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_HTTPHTMLPRGCSRFOfflineAndPreservation",
+        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD012_UnifiedCMDRWorkspaceSkillIOEndToEnd",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
+      ],
+      "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace HTTP/HTML routes hydrate CAP-STD-012 contracts on GET /studio/skills/{skill_id}, preserve existing tool_map_*/out_map_* entries on HTML PRG form edits without emitting raw secret literals, verify live Settings secrets on POST /studio/skills/io/validate, isolate cross-product callers with 403, block offline Class 2 mutations with 409 while permitting Class 1 checks, and permanently block all 5 execution verbs with 400 execution-blocked (asserted in TestCAPSTD012_HTTPHTMLPRGCSRFOfflineAndPreservation, TestCAPSTD012_UnifiedCMDRWorkspaceSkillIOEndToEnd).",
+      "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+      "positive_negative_verified": true
+    },
+    {
+      "id": "OBL-STD-012-09",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§4,§18,§24,§26",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Final technical serialization/JSON Schema format selection, automatic Workflow binding (STD-2), Skill deployment/publishing (STD-4), and live Skill/Tool execution runtime (REQ-PROD-006)",
+      "status": "BLOCKED",
+      "code": "product-runtime/studio-catalog/skill_io.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "BLOCKED",
+      "blocker": "Technical serialization formats are explicitly deferred by CAP-STD-012 §4/§24/§26, automatic Workflow binding belongs to STD-2, deployment belongs to STD-4, and runtime execution is blocked by REQ-PROD-006",
+      "blocker_category": "INTERNAL_DEPENDENCY_PENDING",
+      "blocker_owner_refs": [
+        "CAP-STD-017..068",
+        "REQ-PROD-006"
+      ]
+    },
+    {
+      "id": "OBL-STD-012-10",
+      "cap": "CAP-STD-012",
+      "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md#§8,§9,§18,§19",
+      "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md",
+      "summary": "Live external KMS/Vault secret backends and external consumer object owner resolution backends beyond first-party CMDR stores",
+      "status": "BLOCKED",
+      "code": "product-runtime/studio-catalog/skill_io.go",
+      "tests": "product-runtime/studio-catalog/skill_io_test.go",
+      "integration": "BLOCKED",
+      "blocker": "External KMS/Vault secret material backends and external consumer product entity/runtime stores remain third-party integration boundaries",
+      "blocker_category": "THIRD_PARTY_INTEGRATION_PENDING",
+      "blocker_owner_refs": [
+        "CAP-SET-009",
+        "10-platform-settings/providers-and-integrations.md"
       ]
     },
     {
@@ -8104,12 +8321,12 @@
   ],
   "normative_review": {
     "author_id": "antigravity-main-orchestrator",
-    "reviewer_id": "independent-normative-l2-auditor-b458e6e6-45fa-4422-be6d-c33a190a28ae",
+    "reviewer_id": "independent-normative-l2-auditor-0946ff52-db61-4b33-9f73-99d322562623",
     "reviewer_role": "independent-readonly-normative-and-l2-auditor",
     "review_verdict": "APPROVED",
-    "review_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
-    "reviewed_obligations_count": 354,
-    "reviewed_complete_count": 286,
+    "review_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
+    "reviewed_obligations_count": 364,
+    "reviewed_complete_count": 294,
     "spec_file_sha256": {
       "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/bulk-coordination.md": "sha256:f6b40d14be419836611d0bd84c7721a23621a515f6a87952b9630baa451c1f1c",
       "cmdr-product-spec/06-command/modules/incidents-and-work-queue/capabilities/escalation.md": "sha256:7ffcd32d2387d8f735ce1d5a775b58fc773b2be2c935fc9f0285c0f284b69ee2",
@@ -8147,6 +8364,7 @@
       "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-009-tool-call-lifecycle-technical-outcome-and-provenance.md": "sha256:c1fedabe11fd95cbd0b7d716cabe7e90b8d6ccbf94e5a489dfd47fbe12140936",
       "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-010-skill-definition-and-reusable-capability-contract.md": "sha256:3bfa015e9886d5a7daeead67361a1a6150322041f7495416165f3700ac9bc906",
       "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-011-skill-composition-dependencies-and-preconditions.md": "sha256:24520bb54506904ab70858c9b92538ba33a9653cd5d83db1d4742163daca661f",
+      "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md": "sha256:a992eb1a1354f6bf967ee985c0bc27f1c364135b597083cf9478601505304fd6",
       "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-015-provider-runtime-integration-and-secret-reference-boundaries.md": "sha256:80b1cd1bcbc9eac3b771d682f4b70e28a1bda5f9f8a0863718685c736112cbbd",
       "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-016-studio-foundations-cross-product-contracts-and-provenance.md": "sha256:3e76ccf83f83d48ced1f10171bb476f1b26e44accfc58ac7dbb1d118508b374f",
       "cmdr-product-spec/10-platform-settings/capabilities/cap-set-004-cross-product-tenant-environment-context-preservation.md": "sha256:ac249ffd8e0dd929ddf926feae8febb6090f819633ece8aaaec452ce1552f43f",

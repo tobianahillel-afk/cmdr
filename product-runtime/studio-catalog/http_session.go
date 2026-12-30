@@ -1086,11 +1086,43 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		required      bool
 		purpose       string
 	}
+	type formToolMapSlot struct {
+		toolID           string
+		toolVersion      string
+		targetParameter  string
+		sourceKind       string
+		skillInputName   string
+		literalValue     string
+		literalValueJSON string
+		hasLiteralJSON   bool
+		secretRefID      string
+		secretType       string
+		entityRefID      string
+		entityKind       string
+		queryAssetID     string
+		required         bool
+		isSensitive      bool
+		description      string
+	}
+	type formOutMapSlot struct {
+		skillOutputName       string
+		consumerProduct       string
+		consumerField         string
+		functionalType        string
+		sourceToolID          string
+		sourceToolVersion     string
+		sourceToolOutputField string
+		required              bool
+		isSensitive           bool
+		description           string
+	}
 	bindingSlots := make(map[int]*formBindingSlot)
 	inputParamSlots := make(map[int]*formParamSlot)
 	outputParamSlots := make(map[int]*formParamSlot)
 	toolDepSlots := make(map[int]*formToolDepSlot)
 	skillDepSlots := make(map[int]*formSkillDepSlot)
+	toolMapSlots := make(map[int]*formToolMapSlot)
+	outMapSlots := make(map[int]*formOutMapSlot)
 	parseIndexedSlot := func(key, prefix string) (int, string, bool) {
 		rest := strings.TrimPrefix(key, prefix)
 		sep := strings.IndexByte(rest, '_')
@@ -1288,6 +1320,105 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			}
 			continue
 		}
+		if strings.HasPrefix(k, "tool_map_") {
+			idx, field, ok := parseIndexedSlot(k, "tool_map_")
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := toolMapSlots[idx]
+			if slot == nil {
+				slot = &formToolMapSlot{}
+				toolMapSlots[idx] = slot
+			}
+			switch field {
+			case "tool_id":
+				slot.toolID = strings.TrimSpace(vs[0])
+			case "tool_version":
+				slot.toolVersion = strings.TrimSpace(vs[0])
+			case "target_parameter":
+				slot.targetParameter = strings.TrimSpace(vs[0])
+			case "source_kind":
+				slot.sourceKind = strings.TrimSpace(vs[0])
+			case "skill_input_name":
+				slot.skillInputName = strings.TrimSpace(vs[0])
+			case "literal_value":
+				slot.literalValue = vs[0]
+			case "literal_value_json":
+				slot.literalValueJSON = vs[0]
+				slot.hasLiteralJSON = true
+			case "secret_ref_id":
+				slot.secretRefID = strings.TrimSpace(vs[0])
+			case "secret_type":
+				slot.secretType = strings.TrimSpace(vs[0])
+			case "entity_ref_id":
+				slot.entityRefID = strings.TrimSpace(vs[0])
+			case "entity_kind":
+				slot.entityKind = strings.TrimSpace(vs[0])
+			case "query_asset_id":
+				slot.queryAssetID = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "is_sensitive":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.isSensitive = b
+			case "description":
+				slot.description = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
+		if strings.HasPrefix(k, "out_map_") {
+			idx, field, ok := parseIndexedSlot(k, "out_map_")
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := outMapSlots[idx]
+			if slot == nil {
+				slot = &formOutMapSlot{}
+				outMapSlots[idx] = slot
+			}
+			switch field {
+			case "skill_output_name":
+				slot.skillOutputName = strings.TrimSpace(vs[0])
+			case "consumer_product":
+				slot.consumerProduct = strings.TrimSpace(vs[0])
+			case "consumer_field":
+				slot.consumerField = strings.TrimSpace(vs[0])
+			case "functional_type":
+				slot.functionalType = strings.TrimSpace(vs[0])
+			case "source_tool_id":
+				slot.sourceToolID = strings.TrimSpace(vs[0])
+			case "source_tool_version":
+				slot.sourceToolVersion = strings.TrimSpace(vs[0])
+			case "source_tool_output_field":
+				slot.sourceToolOutputField = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "is_sensitive":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.isSensitive = b
+			case "description":
+				slot.description = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
 		switch k {
 		case "expected_revision", "expected_version":
 			num, sErr := strconv.ParseUint(strings.TrimSpace(vs[0]), 10, 64)
@@ -1295,7 +1426,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				return "", meta, "", http.StatusBadRequest
 			}
 			flat[k] = num
-		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions", "ai_limits", "explicit_limitations":
+		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions", "ai_limits", "explicit_limitations", "available_fields":
 			parts := make([]string, 0)
 			for _, p := range strings.Split(vs[0], ",") {
 				if tr := strings.TrimSpace(p); tr != "" {
@@ -1303,7 +1434,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				}
 			}
 			flat[k] = parts
-		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback", "clear_tool_dependencies", "clear_skill_dependencies", "clear_preconditions", "reject_cycle_candidates":
+		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback", "clear_tool_dependencies", "clear_skill_dependencies", "clear_preconditions", "reject_cycle_candidates", "clear_tool_input_mappings", "clear_consumer_output_mappings", "clear_input_schema", "clear_output_schema":
 			tr := strings.TrimSpace(vs[0])
 			switch {
 			case strings.EqualFold(tr, "true"):
@@ -1478,6 +1609,119 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		}
 		if len(out) > 0 {
 			flat["skill_dependencies"] = out
+		}
+	}
+	if len(toolMapSlots) > 0 {
+		idxs := make([]int, 0, len(toolMapSlots))
+		for i := range toolMapSlots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SkillToolInputMapping, 0, len(idxs))
+		for _, i := range idxs {
+			sl := toolMapSlots[i]
+			hasAny := sl.toolID != "" || sl.toolVersion != "" || sl.targetParameter != "" ||
+				sl.skillInputName != "" || strings.TrimSpace(sl.literalValue) != "" ||
+				(sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != "") ||
+				sl.secretRefID != "" || sl.entityRefID != "" || sl.queryAssetID != ""
+			if !hasAny {
+				continue
+			}
+			srcKind := SkillIOMappingSourceKind(sl.sourceKind)
+			if srcKind == "" {
+				switch {
+				case sl.secretRefID != "":
+					srcKind = SkillIOMappingSourceSecretRef
+				case sl.entityRefID != "":
+					srcKind = SkillIOMappingSourceEntityRef
+				case sl.queryAssetID != "":
+					srcKind = SkillIOMappingSourceAssetRef
+				case sl.skillInputName != "":
+					srcKind = SkillIOMappingSourceSkillInput
+				case strings.TrimSpace(sl.literalValue) != "" || (sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != ""):
+					srcKind = SkillIOMappingSourceLiteral
+				}
+			}
+			m := SkillToolInputMapping{
+				ToolID:          sl.toolID,
+				ToolVersion:     sl.toolVersion,
+				TargetParameter: sl.targetParameter,
+				SourceKind:      srcKind,
+				SkillInputName:  sl.skillInputName,
+				Required:        sl.required,
+				IsSensitive:     sl.isSensitive,
+				Description:     sl.description,
+			}
+			switch srcKind {
+			case SkillIOMappingSourceSecretRef:
+				if strings.TrimSpace(sl.literalValue) != "" || (sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != "") || sl.secretRefID == "" {
+					return "", meta, "", http.StatusBadRequest
+				}
+				m.SecretRef = &SecretReference{
+					RefID:       sl.secretRefID,
+					Owner:       "Settings",
+					SecretType:  sl.secretType,
+					IsMasked:    true,
+					MaskedValue: "***",
+				}
+				m.IsSensitive = true
+			case SkillIOMappingSourceEntityRef:
+				if sl.entityRefID == "" {
+					return "", meta, "", http.StatusBadRequest
+				}
+				m.EntityRef = &EntityReference{RefID: sl.entityRefID, Kind: sl.entityKind}
+			case SkillIOMappingSourceAssetRef:
+				if sl.queryAssetID == "" {
+					return "", meta, "", http.StatusBadRequest
+				}
+				m.QueryAssetRef = &QueryAssetReference{AssetID: sl.queryAssetID}
+			case SkillIOMappingSourceLiteral:
+				if sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != "" {
+					if strings.TrimSpace(sl.literalValue) != "" {
+						return "", meta, "", http.StatusBadRequest
+					}
+					var typed any
+					if err := json.Unmarshal([]byte(sl.literalValueJSON), &typed); err != nil {
+						return "", meta, "", http.StatusBadRequest
+					}
+					m.LiteralValue = typed
+				} else if strings.TrimSpace(sl.literalValue) != "" {
+					m.LiteralValue = sl.literalValue
+				}
+			}
+			out = append(out, m)
+		}
+		if len(out) > 0 {
+			flat["tool_input_mappings"] = out
+		}
+	}
+	if len(outMapSlots) > 0 {
+		idxs := make([]int, 0, len(outMapSlots))
+		for i := range outMapSlots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SkillConsumerOutputMapping, 0, len(idxs))
+		for _, i := range idxs {
+			sl := outMapSlots[i]
+			if sl.skillOutputName == "" && sl.consumerProduct == "" && sl.consumerField == "" && sl.sourceToolID == "" {
+				continue
+			}
+			out = append(out, SkillConsumerOutputMapping{
+				SkillOutputName:       sl.skillOutputName,
+				ConsumerProduct:       sl.consumerProduct,
+				ConsumerField:         sl.consumerField,
+				FunctionalType:        sl.functionalType,
+				SourceToolID:          sl.sourceToolID,
+				SourceToolVersion:     sl.sourceToolVersion,
+				SourceToolOutputField: sl.sourceToolOutputField,
+				Required:              sl.required,
+				IsSensitive:           sl.isSensitive,
+				Description:           sl.description,
+			})
+		}
+		if len(out) > 0 {
+			flat["consumer_output_mappings"] = out
 		}
 	}
 	encoded, mErr := json.Marshal(flat)

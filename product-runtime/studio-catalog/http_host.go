@@ -47,6 +47,7 @@ type StudioHTTPConfig struct {
 	ToolVersionSvc                *ToolVersionService
 	SkillSvc                      *SkillService
 	SkillCompositionSvc           *SkillCompositionService
+	SkillIOSvc                    *SkillIOService
 	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
@@ -92,6 +93,17 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 		cfg.SkillCompositionSvc = NewSkillCompositionService(cfg.SkillSvc.store, cfg.ToolStore, cfg.DependencySvc).
 			WithToolVersionService(cfg.ToolVersionSvc).
 			WithClock(nowFn)
+	}
+	if cfg.SkillIOSvc == nil && cfg.SkillSvc != nil {
+		var outStore ToolOutputContractStore
+		if cfg.ToolOutputSvc != nil {
+			outStore = cfg.ToolOutputSvc.contracts
+		}
+		var secAuth SecretReferenceAuthorizer
+		if cfg.ToolInputSvc != nil {
+			secAuth = cfg.ToolInputSvc.secretReferenceAuthorizer()
+		}
+		cfg.SkillIOSvc = NewSkillIOService(cfg.SkillSvc.store, cfg.ToolStore, outStore, secAuth).WithClock(nowFn)
 	}
 	return &studioHTTPHandler{
 		cfg:        cfg,
@@ -453,6 +465,23 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 		}
 		return mapStudioErrToEnvelope(err)
 	}
+	if strings.HasPrefix(path, "/studio/skills/io/") && h.cfg.SkillIOSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.SkillIOSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.SkillIOSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.SkillIOSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.SkillIOSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.SkillIOSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
 	if strings.HasPrefix(path, "/studio/skills") && h.cfg.SkillSvc != nil {
 		switch verb {
 		case "invoke":
@@ -564,7 +593,11 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/skills/consumer-ref",
 		"/studio/skills/composition/inspect",
 		"/studio/skills/composition/validate",
-		"/studio/skills/composition/update":
+		"/studio/skills/composition/update",
+		"/studio/skills/io/inspect",
+		"/studio/skills/io/validate",
+		"/studio/skills/io/suggest",
+		"/studio/skills/io/update":
 		h.serveSkillPost(w, r, p)
 		return
 	}
