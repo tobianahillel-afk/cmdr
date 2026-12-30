@@ -111,11 +111,15 @@ func (h *studioHTTPHandler) serveSkillGet(
 	var compGraph *SkillCompositionGraph
 	var ioContract *SkillIOContractView
 	if h.cfg.SkillCompositionSvc != nil || h.cfg.SkillIOSvc != nil {
-		ctxWithConsumer := attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID)
+		inspectEnv := auth.EnvironmentID
+		if strings.TrimSpace(skill.EnvironmentID) != "" {
+			inspectEnv = strings.TrimSpace(skill.EnvironmentID)
+		}
+		ctxWithConsumer := attachVerifiedStudioConsumerContext(ctx, auth, inspectEnv)
 		if h.cfg.SkillCompositionSvc != nil {
 			if cg, cgErr := h.cfg.SkillCompositionSvc.InspectSkillCompositionGraph(ctxWithConsumer, auth, InspectSkillCompositionRequest{
 				TenantRef:     auth.TenantID,
-				EnvironmentID: auth.EnvironmentID,
+				EnvironmentID: inspectEnv,
 				SkillID:       skill.ID,
 				Version:       skill.Version.SemVer,
 				CorrelationID: corrID,
@@ -127,7 +131,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 		if h.cfg.SkillIOSvc != nil {
 			if ioc, ioErr := h.cfg.SkillIOSvc.InspectSkillIOContract(ctxWithConsumer, auth, InspectSkillIOContractRequest{
 				TenantRef:     auth.TenantID,
-				EnvironmentID: auth.EnvironmentID,
+				EnvironmentID: inspectEnv,
 				SkillID:       skill.ID,
 				Version:       skill.Version.SemVer,
 				CorrelationID: corrID,
@@ -150,8 +154,12 @@ func (h *studioHTTPHandler) serveSkillGet(
 		eff = ioContract.UIState
 	}
 	if wantsJSON {
+		skillResp := skill.Clone()
+		if ioContract != nil && len(ioContract.ToolInputMappings) == len(skillResp.ToolInputMappings) {
+			skillResp.ToolInputMappings = cloneSkillToolInputMappings(ioContract.ToolInputMappings)
+		}
 		writeStudioJSON(w, http.StatusOK, map[string]any{
-			"skill":                             skill,
+			"skill":                             skillResp,
 			"versions":                          versions,
 			"validation":                        valRes,
 			"composition_graph":                 compGraph,
@@ -1353,7 +1361,7 @@ func renderStudioSkillDetailHTML(
 							srcDisp = "asset:" + tm.QueryAssetRef.AssetID
 						}
 					case SkillIOMappingSourceLiteral:
-						if tm.IsSensitive {
+						if tm.IsSensitive || looksLikeSensitiveParamName(tm.TargetParameter) || containsSecretInAny(tm.LiteralValue) {
 							srcDisp = "***"
 						} else {
 							srcDisp = fmt.Sprintf("%v", tm.LiteralValue)
@@ -1425,7 +1433,7 @@ func renderStudioSkillDetailHTML(
 				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
 				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
 				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
-				for i, tm := range skill.ToolInputMappings {
+				for i, tm := range ioContract.ToolInputMappings {
 					idx := fmt.Sprintf("tool_map_%d_", i)
 					b.WriteString(`<input type="hidden" name="` + idx + `tool_id" value="` + escStudio(tm.ToolID) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `tool_version" value="` + escStudio(tm.ToolVersion) + `">`)
@@ -1433,6 +1441,7 @@ func renderStudioSkillDetailHTML(
 					b.WriteString(`<input type="hidden" name="` + idx + `source_kind" value="` + escStudio(string(tm.SourceKind)) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `skill_input_name" value="` + escStudio(tm.SkillInputName) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `required" value="` + fmt.Sprintf("%t", tm.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `is_sensitive" value="` + fmt.Sprintf("%t", tm.IsSensitive) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `description" value="` + escStudio(tm.Description) + `">`)
 					switch tm.SourceKind {
 					case SkillIOMappingSourceSecretRef:
@@ -1450,12 +1459,16 @@ func renderStudioSkillDetailHTML(
 							b.WriteString(`<input type="hidden" name="` + idx + `query_asset_id" value="` + escStudio(tm.QueryAssetRef.AssetID) + `">`)
 						}
 					case SkillIOMappingSourceLiteral:
-						if !tm.IsSensitive && tm.LiteralValue != nil && !looksLikeSensitiveParamName(tm.TargetParameter) {
-							b.WriteString(`<input type="hidden" name="` + idx + `literal_value" value="` + escStudio(fmt.Sprintf("%v", tm.LiteralValue)) + `">`)
+						if !tm.IsSensitive && tm.LiteralValue != nil && !looksLikeSensitiveParamName(tm.TargetParameter) && !containsSecretInAny(tm.LiteralValue) {
+							if sLit, isStr := tm.LiteralValue.(string); isStr {
+								b.WriteString(`<input type="hidden" name="` + idx + `literal_value" value="` + escStudio(sLit) + `">`)
+							} else if rawLit, mErr := json.Marshal(tm.LiteralValue); mErr == nil {
+								b.WriteString(`<input type="hidden" name="` + idx + `literal_value_json" value="` + escStudio(string(rawLit)) + `">`)
+							}
 						}
 					}
 				}
-				nextTM := len(skill.ToolInputMappings)
+				nextTM := len(ioContract.ToolInputMappings)
 				tmPfx := fmt.Sprintf("tool_map_%d_", nextTM)
 				b.WriteString(`<fieldset><legend>Add Tool Input Mapping (no raw secrets)</legend>`)
 				b.WriteString(`<label>Tool ID <input name="` + tmPfx + `tool_id"></label>`)
@@ -1464,10 +1477,14 @@ func renderStudioSkillDetailHTML(
 				b.WriteString(`<label>Source Kind <select name="` + tmPfx + `source_kind"><option value="skill-input">skill-input</option><option value="secret-ref">secret-ref</option><option value="entity-ref">entity-ref</option><option value="asset-ref">asset-ref</option><option value="literal">literal</option></select></label>`)
 				b.WriteString(`<label>Skill Input Name <input name="` + tmPfx + `skill_input_name"></label>`)
 				b.WriteString(`<label>Secret Ref ID (Settings) <input name="` + tmPfx + `secret_ref_id"></label>`)
+				b.WriteString(`<label>Secret Type <input name="` + tmPfx + `secret_type"></label>`)
+				b.WriteString(`<label>Entity Ref ID <input name="` + tmPfx + `entity_ref_id"></label>`)
+				b.WriteString(`<label>Entity Kind <input name="` + tmPfx + `entity_kind"></label>`)
+				b.WriteString(`<label>Query Asset ID <input name="` + tmPfx + `query_asset_id"></label>`)
 				b.WriteString(`<label>Literal Value (non-secret) <input name="` + tmPfx + `literal_value"></label>`)
 				b.WriteString(`<label>Required <select name="` + tmPfx + `required"><option value="true">true</option><option value="false">false</option></select></label></fieldset>`)
 
-				for i, om := range skill.ConsumerOutputMappings {
+				for i, om := range ioContract.ConsumerOutputMappings {
 					idx := fmt.Sprintf("out_map_%d_", i)
 					b.WriteString(`<input type="hidden" name="` + idx + `skill_output_name" value="` + escStudio(om.SkillOutputName) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `consumer_product" value="` + escStudio(om.ConsumerProduct) + `">`)
@@ -1477,9 +1494,10 @@ func renderStudioSkillDetailHTML(
 					b.WriteString(`<input type="hidden" name="` + idx + `source_tool_version" value="` + escStudio(om.SourceToolVersion) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `source_tool_output_field" value="` + escStudio(om.SourceToolOutputField) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `required" value="` + fmt.Sprintf("%t", om.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `is_sensitive" value="` + fmt.Sprintf("%t", om.IsSensitive) + `">`)
 					b.WriteString(`<input type="hidden" name="` + idx + `description" value="` + escStudio(om.Description) + `">`)
 				}
-				nextOM := len(skill.ConsumerOutputMappings)
+				nextOM := len(ioContract.ConsumerOutputMappings)
 				omPfx := fmt.Sprintf("out_map_%d_", nextOM)
 				b.WriteString(`<fieldset><legend>Add Consumer Output Mapping (AutoPromoted=false)</legend>`)
 				b.WriteString(`<label>Skill Output <input name="` + omPfx + `skill_output_name"></label>`)

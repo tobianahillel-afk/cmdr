@@ -899,6 +899,16 @@ func (s *SkillIOService) verifySecretRefLive(
 			Message:    fmt.Sprintf("Secret reference for %q requires a valid opaque Platform Settings ref_id", paramName),
 		}
 	}
+	if sec.IsStale {
+		return view, &SkillIOIssue{
+			Field:      paramName,
+			MappingRef: mappingTarget,
+			Code:       string(ErrorCodeStaleReference),
+			Severity:   "error",
+			State:      SkillIOStateRestrictedInput,
+			Message:    fmt.Sprintf("Secret reference %q for %q is stale and must be re-selected from Platform Settings", refID, paramName),
+		}
+	}
 	if owner := strings.TrimSpace(sec.Owner); owner != "" && !strings.EqualFold(owner, "Settings") {
 		return view, &SkillIOIssue{
 			Field:      paramName,
@@ -1053,6 +1063,7 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 	skill *SkillDefinition,
 	tenantID, effEnv string,
 	boundInputs map[string]bool,
+	bindingByName map[string]InputBinding,
 	failedInputs map[string]SkillIOState,
 	verifiedSecrets map[string]SkillIOSecretRefView,
 	checkConsumerBindings bool,
@@ -1202,7 +1213,7 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 				validatedMaps = append(validatedMaps, vm)
 				continue
 			}
-			if checkConsumerBindings && targetDef.Required && !boundInputs[srcName] && targetDef.DefaultValue == nil {
+			if checkConsumerBindings && (targetDef.Required || m.Required) && !boundInputs[srcName] {
 				missingInputs = append(missingInputs, srcName)
 				vm.State = SkillIOStateMissingInput
 				issues = append(issues, SkillIOIssue{
@@ -1225,6 +1236,59 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 					}
 					validatedMaps = append(validatedMaps, vm)
 					continue
+				}
+				if boundInputs[srcName] && targetNormType != FunctionalTypeSecretRef {
+					if rawBind, ok := bindingByName[srcName]; ok {
+						mappedBind := rawBind.Clone()
+						mappedBind.ParameterName = targetParam
+						if mappedBind.TenantID == "" {
+							mappedBind.TenantID = tenantID
+						}
+						if mappedBind.EnvironmentID == "" {
+							mappedBind.EnvironmentID = effEnv
+						}
+						mapScope := ScopeFromAuth(&auth)
+						mapScope.TenantID = tenantID
+						mapScope.EnvironmentID = effEnv
+						singleContract := &ToolInputContract{
+							ToolID:        tID,
+							ToolVersion:   tVer,
+							TenantID:      tenantID,
+							EnvironmentID: effEnv,
+							Parameters:    []InputParameterDefinition{targetDef.Clone()},
+						}
+						targetOutcome := DeterministicValidateInputBindings(singleContract, []InputBinding{mappedBind}, mapScope, "")
+						if !targetOutcome.Valid {
+							st := SkillIOStateInvalid
+							switch targetOutcome.State {
+							case ValidationStateMissingInput:
+								st = SkillIOStateMissingInput
+								missingInputs = append(missingInputs, srcName)
+							case ValidationStateRestrictedInput, ValidationStateCrossScopeBlocked:
+								st = SkillIOStateRestrictedInput
+								restrictedInputs = append(restrictedInputs, mapRef)
+							}
+							vm.State = st
+							if targetSensitive {
+								vm.MaskedValue = "***"
+								vm.IsMasked = true
+							}
+							msg := fmt.Sprintf("Bound Skill input %q failed target Tool parameter %q constraints", srcName, mapRef)
+							code := "invalid-mapped-input-constraint"
+							if len(targetOutcome.Issues) > 0 {
+								msg = redactOutputText(targetOutcome.Issues[0].Message, nil)
+								if strings.TrimSpace(targetOutcome.Issues[0].Code) != "" {
+									code = targetOutcome.Issues[0].Code
+								}
+							}
+							issues = append(issues, SkillIOIssue{
+								Field: srcName, MappingRef: mapRef, Code: code,
+								Severity: "error", State: st, Message: msg,
+							})
+							validatedMaps = append(validatedMaps, vm)
+							continue
+						}
+					}
 				}
 			}
 			if targetSensitive {
@@ -1315,6 +1379,43 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 				validatedMaps = append(validatedMaps, vm)
 				continue
 			}
+			if targetDef.EntityScope != nil {
+				expTenant := strings.TrimSpace(targetDef.EntityScope.ExpectedTenant)
+				expEnv := strings.TrimSpace(targetDef.EntityScope.ExpectedEnvironment)
+				expKind := strings.TrimSpace(targetDef.EntityScope.TargetKind)
+				if expTenant != "" && (erTenant == "" || erTenant != expTenant || isWildcardScopeSelector(expTenant)) {
+					restrictedInputs = append(restrictedInputs, mapRef)
+					vm.State = SkillIOStateRestrictedInput
+					issues = append(issues, SkillIOIssue{
+						Field: targetParam, MappingRef: mapRef, Code: string(ErrorCodeCrossScopeBlocked),
+						Severity: "error", State: SkillIOStateRestrictedInput,
+						Message: fmt.Sprintf("Entity reference in mapping %q tenant does not match target Tool entity_scope %q", mapRef, expTenant),
+					})
+					validatedMaps = append(validatedMaps, vm)
+					continue
+				}
+				if expEnv != "" && (erEnv == "" || erEnv != expEnv || isWildcardScopeSelector(expEnv)) {
+					restrictedInputs = append(restrictedInputs, mapRef)
+					vm.State = SkillIOStateRestrictedInput
+					issues = append(issues, SkillIOIssue{
+						Field: targetParam, MappingRef: mapRef, Code: string(ErrorCodeCrossScopeBlocked),
+						Severity: "error", State: SkillIOStateRestrictedInput,
+						Message: fmt.Sprintf("Entity reference in mapping %q environment does not match target Tool entity_scope %q", mapRef, expEnv),
+					})
+					validatedMaps = append(validatedMaps, vm)
+					continue
+				}
+				if expKind != "" && (strings.TrimSpace(m.EntityRef.Kind) == "" || !strings.EqualFold(expKind, strings.TrimSpace(m.EntityRef.Kind))) {
+					vm.State = SkillIOStateInvalid
+					issues = append(issues, SkillIOIssue{
+						Field: targetParam, MappingRef: mapRef, Code: string(ErrorCodeInvalidInput),
+						Severity: "error", State: SkillIOStateInvalid,
+						Message: fmt.Sprintf("Entity reference kind %q in mapping %q does not match expected target_kind %q", m.EntityRef.Kind, mapRef, expKind),
+					})
+					validatedMaps = append(validatedMaps, vm)
+					continue
+				}
+			}
 			vm.RefID = strings.TrimSpace(m.EntityRef.RefID)
 			vm.Valid = true
 			vm.State = SkillIOStateValid
@@ -1353,6 +1454,32 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 				})
 				validatedMaps = append(validatedMaps, vm)
 				continue
+			}
+			if targetDef.EntityScope != nil {
+				expTenant := strings.TrimSpace(targetDef.EntityScope.ExpectedTenant)
+				expEnv := strings.TrimSpace(targetDef.EntityScope.ExpectedEnvironment)
+				if expTenant != "" && (arTenant == "" || arTenant != expTenant || isWildcardScopeSelector(expTenant)) {
+					restrictedInputs = append(restrictedInputs, mapRef)
+					vm.State = SkillIOStateRestrictedInput
+					issues = append(issues, SkillIOIssue{
+						Field: targetParam, MappingRef: mapRef, Code: string(ErrorCodeCrossScopeBlocked),
+						Severity: "error", State: SkillIOStateRestrictedInput,
+						Message: fmt.Sprintf("Query asset reference in mapping %q tenant does not match target Tool entity_scope %q", mapRef, expTenant),
+					})
+					validatedMaps = append(validatedMaps, vm)
+					continue
+				}
+				if expEnv != "" && (arEnv == "" || arEnv != expEnv || isWildcardScopeSelector(expEnv)) {
+					restrictedInputs = append(restrictedInputs, mapRef)
+					vm.State = SkillIOStateRestrictedInput
+					issues = append(issues, SkillIOIssue{
+						Field: targetParam, MappingRef: mapRef, Code: string(ErrorCodeCrossScopeBlocked),
+						Severity: "error", State: SkillIOStateRestrictedInput,
+						Message: fmt.Sprintf("Query asset reference in mapping %q environment does not match target Tool entity_scope %q", mapRef, expEnv),
+					})
+					validatedMaps = append(validatedMaps, vm)
+					continue
+				}
 			}
 			vm.RefID = strings.TrimSpace(m.QueryAssetRef.AssetID)
 			vm.Valid = true
@@ -1434,13 +1561,13 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 		mappedSet := mappedParamsByTool[tk]
 		for _, tp := range tc.Parameters {
 			pName := strings.TrimSpace(tp.Name)
-			if tp.Required && !mappedSet[pName] && tp.DefaultValue == nil {
+			if tp.Required && !mappedSet[pName] {
 				ref := fmt.Sprintf("tool:%s.%s", tk, pName)
 				missingInputs = append(missingInputs, ref)
 				issues = append(issues, SkillIOIssue{
 					Field: pName, MappingRef: ref, Code: "unmapped-required-tool-parameter",
 					Severity: "error", State: SkillIOStateMissingInput,
-					Message: fmt.Sprintf("Mapped Tool %q requires parameter %q which has no Skill input mapping and no explicit default", tk, pName),
+					Message: fmt.Sprintf("Mapped Tool %q requires parameter %q which has no Skill input mapping (zero defaults invented)", tk, pName),
 				})
 			}
 		}
@@ -1755,9 +1882,24 @@ func (s *SkillIOService) buildContractView(
 	now time.Time,
 ) *SkillIOContractView {
 	inputs, outputs := buildSkillIOParameterViews(skill)
-	_, secViews, issues, _, _, _, _ := s.evaluateMappingsAndOutputs(ctx, auth, skill, tenantID, effEnv, nil, nil, nil, false)
+	valMaps, secViews, issues, _, _, _, _ := s.evaluateMappingsAndOutputs(ctx, auth, skill, tenantID, effEnv, nil, nil, nil, nil, false)
 	if secViews == nil {
 		secViews = []SkillIOSecretRefView{}
+	}
+
+	projectedToolMaps := cloneSkillToolInputMappings(skill.ToolInputMappings)
+	for i := range projectedToolMaps {
+		isSens := projectedToolMaps[i].IsSensitive || containsSecretInAny(projectedToolMaps[i].LiteralValue)
+		if i < len(valMaps) && valMaps[i].IsMasked {
+			isSens = true
+		}
+		if isSens {
+			projectedToolMaps[i].IsSensitive = true
+			if projectedToolMaps[i].SourceKind == SkillIOMappingSourceLiteral && projectedToolMaps[i].LiteralValue != nil {
+				projectedToolMaps[i].LiteralValue = "***"
+			}
+			sanitizeSkillToolInputMapping(&projectedToolMaps[i])
+		}
 	}
 
 	state := SkillIOStateUnvalidated
@@ -1787,7 +1929,7 @@ func (s *SkillIOService) buildContractView(
 		UIState:                        uiState,
 		Inputs:                         inputs,
 		Outputs:                        outputs,
-		ToolInputMappings:              cloneSkillToolInputMappings(skill.ToolInputMappings),
+		ToolInputMappings:              projectedToolMaps,
 		ConsumerOutputMappings:         cloneSkillConsumerOutputMappings(skill.ConsumerOutputMappings),
 		SecretReferences:               secViews,
 		Issues:                         issues,
@@ -1868,7 +2010,11 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 		}
 	}
 
-	// 1. Build Skill input parameter contract (strictly NO invented defaults for required inputs!)
+	// 1. Collect target Tool secret policies & sensitivity BEFORE building Skill input contract so
+	// misdeclared Skill inputs feeding sensitive/secret-ref Tool parameters are ALWAYS masked.
+	mappedSecretPolicies, mappedSensitiveInputs := s.collectMappedTargetMetadata(ctx, auth, skill, tenantID, effEnv)
+
+	// Build Skill input parameter contract (strictly NO invented defaults for required inputs!)
 	paramByName := make(map[string]Parameter, len(skill.InputSchema))
 	contractParams := make([]InputParameterDefinition, 0, len(skill.InputSchema))
 	for _, p := range skill.InputSchema {
@@ -1878,7 +2024,7 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 		}
 		paramByName[pName] = p
 		ft := NormalizeFunctionalType(p.Type)
-		isSens := ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(pName)
+		isSens := ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(pName) || mappedSensitiveInputs[pName]
 		if isSens {
 			maskedSet[pName] = true
 		}
@@ -1901,9 +2047,10 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 		})
 	}
 
-	// Index consumer-supplied bindings (reject duplicates & unknown parameters)
+	// Index consumer-supplied bindings (reject duplicates & unknown parameters once, without duplicate issues)
 	bindingByName := make(map[string]InputBinding, len(req.Bindings))
 	boundInputs := make(map[string]bool, len(req.Bindings))
+	cleanBindings := make([]InputBinding, 0, len(req.Bindings))
 	for _, rawB := range req.Bindings {
 		bName := strings.TrimSpace(rawB.ParameterName)
 		if bName == "" {
@@ -1927,8 +2074,10 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 			})
 			continue
 		}
-		bindingByName[bName] = rawB.Clone()
-		if !isBindingEmpty(rawB) {
+		clonedB := rawB.Clone()
+		bindingByName[bName] = clonedB
+		cleanBindings = append(cleanBindings, clonedB)
+		if !isBindingEmpty(clonedB) {
 			boundInputs[bName] = true
 		}
 	}
@@ -1945,7 +2094,7 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 	scope.TenantID = tenantID
 	scope.EnvironmentID = effEnv
 
-	detOutcome := DeterministicValidateInputBindings(skillInputContract, req.Bindings, scope, corr)
+	detOutcome := DeterministicValidateInputBindings(skillInputContract, cleanBindings, scope, corr)
 	for _, p := range detOutcome.MaskedParameters {
 		maskedSet[strings.TrimSpace(p)] = true
 	}
@@ -1974,7 +2123,6 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 	}
 
 	// Extra plaintext secret & live Platform Settings SecretReferenceAuthorizer checks on every bound input!
-	mappedSecretPolicies := s.collectMappedSecretPolicies(ctx, auth, skill, tenantID, effEnv)
 	hasAnySecret := false
 	allSecretsVerified := true
 	verifiedSecretMeta := make(map[string]SkillIOSecretRefView)
@@ -2022,14 +2170,39 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 			}
 			secViews = append(secViews, lastView)
 			verifiedSecretMeta[pName] = lastView
-		} else if b.SourceType == BindingSourceLiteral && containsSecretInAny(b.Value) {
-			maskedSet[pName] = true
-			addRestricted(pName)
-			issues = append(issues, SkillIOIssue{
-				Field: pName, Code: string(ErrorCodeRestrictedInput), Severity: "error",
-				State:   SkillIOStateRestrictedInput,
-				Message: fmt.Sprintf("Raw secret literal detected in Skill input %q; secrets must pass as opaque Settings Secret References", pName),
-			})
+		} else {
+			if b.SourceType != "" && !bindingSourceTypeAllowedForFunctionalType(b.SourceType, pDef.FunctionalType) {
+				st := SkillIOStateInvalid
+				if b.SourceType == BindingSourceSecretRef || (!isNilLiteral(b.Value) && containsSecretInAny(b.Value)) {
+					st = SkillIOStateRestrictedInput
+					maskedSet[pName] = true
+					addRestricted(pName)
+				}
+				issues = append(issues, SkillIOIssue{
+					Field: pName, Code: string(ErrorCodeInvalidInput), Severity: "error",
+					State:   st,
+					Message: fmt.Sprintf("Input binding source_type %q is not valid for Skill input %q (%s)", b.SourceType, pName, pDef.FunctionalType),
+				})
+			}
+			if !isNilLiteral(b.Value) && containsSecretInAny(b.Value) {
+				maskedSet[pName] = true
+				addRestricted(pName)
+				issues = append(issues, SkillIOIssue{
+					Field: pName, Code: string(ErrorCodeRestrictedInput), Severity: "error",
+					State:   SkillIOStateRestrictedInput,
+					Message: fmt.Sprintf("Raw secret literal detected in Skill input %q; secrets must pass as opaque Settings Secret References", pName),
+				})
+			}
+			if (b.EntityRef != nil && (containsPotentialSecretLiteral(b.EntityRef.RefID) || containsPotentialSecretLiteral(b.EntityRef.Kind))) ||
+				(b.QueryAssetRef != nil && containsPotentialSecretLiteral(b.QueryAssetRef.AssetID)) {
+				maskedSet[pName] = true
+				addRestricted(pName)
+				issues = append(issues, SkillIOIssue{
+					Field: pName, Code: string(ErrorCodeRestrictedInput), Severity: "error",
+					State:   SkillIOStateRestrictedInput,
+					Message: fmt.Sprintf("Raw secret literal detected in reference payload for Skill input %q", pName),
+				})
+			}
 		}
 	}
 
@@ -2074,7 +2247,7 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 		}
 	}
 	valToolMaps, mapSecViews, mapIssues, mapMissing, mapRestricted, mapIncompat, mapSecretsOK :=
-		s.evaluateMappingsAndOutputs(ctx, auth, skill, tenantID, effEnv, boundInputs, failedInputs, verifiedSecretMeta, true)
+		s.evaluateMappingsAndOutputs(ctx, auth, skill, tenantID, effEnv, boundInputs, bindingByName, failedInputs, verifiedSecretMeta, true)
 	if len(mapSecViews) > 0 {
 		hasAnySecret = true
 		secViews = append(secViews, mapSecViews...)
@@ -2193,13 +2366,27 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 // Class 1 — Deterministic AI-Off Mapping Suggestion (CAP-STD-012 §13, §25 Given 3)
 // -------------------------------------------------------------------------
 
-func (s *SkillIOService) collectMappedSecretPolicies(
+func bindingSourceTypeAllowedForFunctionalType(st BindingSourceType, ft FunctionalType) bool {
+	switch ft {
+	case FunctionalTypeSecretRef:
+		return st == BindingSourceSecretRef
+	case FunctionalTypeEntityRef:
+		return st == BindingSourceEntityRef
+	case FunctionalTypeQueryAssetRef:
+		return st == BindingSourceAssetRef || st == BindingSourceEntityRef
+	default:
+		return st == BindingSourceLiteral
+	}
+}
+
+func (s *SkillIOService) collectMappedTargetMetadata(
 	ctx context.Context,
 	auth AuthContext,
 	skill *SkillDefinition,
 	tenantID, effEnv string,
-) map[string][]*SecretRefPolicy {
-	out := make(map[string][]*SecretRefPolicy)
+) (map[string][]*SecretRefPolicy, map[string]bool) {
+	policies := make(map[string][]*SecretRefPolicy)
+	sensitiveInputs := make(map[string]bool)
 	for _, m := range skill.ToolInputMappings {
 		if m.SourceKind != SkillIOMappingSourceSkillInput {
 			continue
@@ -2211,6 +2398,9 @@ func (s *SkillIOService) collectMappedSecretPolicies(
 		if inName == "" || validateStoreIdentifier(tID, "tool_id") != nil || !isPinnedToolVersion(tVer) || targetParam == "" {
 			continue
 		}
+		if m.IsSensitive || looksLikeSensitiveParamName(targetParam) {
+			sensitiveInputs[inName] = true
+		}
 		toolDef, _ := s.lookupPinnedTool(ctx, tenantID, tID, tVer)
 		if toolDef == nil || !EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) ||
 			!dependencyEnvCompatible(skill.EnvironmentID, toolDef.EnvironmentID) ||
@@ -2219,15 +2409,22 @@ func (s *SkillIOService) collectMappedSecretPolicies(
 		}
 		tc := projectToolInputContract(toolDef)
 		for _, tp := range tc.Parameters {
-			if strings.TrimSpace(tp.Name) == targetParam && tp.SecretRefPolicy != nil {
+			if strings.TrimSpace(tp.Name) != targetParam {
+				continue
+			}
+			tpType := NormalizeFunctionalType(string(tp.FunctionalType))
+			if tpType == FunctionalTypeSecretRef || tp.IsSensitive || tp.SecretRefPolicy != nil || looksLikeSensitiveParamName(targetParam) {
+				sensitiveInputs[inName] = true
+			}
+			if tp.SecretRefPolicy != nil {
 				pol := *tp.SecretRefPolicy
 				pol.AllowedSecretTypes = cloneStrings(tp.SecretRefPolicy.AllowedSecretTypes)
-				out[inName] = append(out[inName], &pol)
-				break
+				policies[inName] = append(policies[inName], &pol)
 			}
+			break
 		}
 	}
-	return out
+	return policies, sensitiveInputs
 }
 
 func normalizeFieldToken(raw string) string {
@@ -2355,7 +2552,9 @@ func (s *SkillIOService) SuggestSkillIOMappings(
 		tID := strings.TrimSpace(tdRef.ToolID)
 		tVer := strings.TrimSpace(tdRef.PinnedVersion)
 		toolDef, _ := s.lookupPinnedTool(ctx, tenantID, tID, tVer)
-		if toolDef == nil || !EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) || !dependencyEnvCompatible(skill.EnvironmentID, toolDef.EnvironmentID) {
+		if toolDef == nil || !EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) ||
+			!dependencyEnvCompatible(skill.EnvironmentID, toolDef.EnvironmentID) ||
+			(effEnv != "" && !dependencyEnvCompatible(effEnv, toolDef.EnvironmentID)) {
 			continue
 		}
 		tc := projectToolInputContract(toolDef)
@@ -2398,7 +2597,9 @@ func (s *SkillIOService) SuggestSkillIOMappings(
 		}
 		var toolOuts []outCand
 		if oc, oErr := s.lookupPinnedToolOutputContract(ctx, tenantID, tID, tVer); oErr == nil && oc != nil &&
-			EnvironmentVisibleToCaller(auth, oc.EnvironmentID) && dependencyEnvCompatible(skill.EnvironmentID, oc.EnvironmentID) {
+			EnvironmentVisibleToCaller(auth, oc.EnvironmentID) &&
+			dependencyEnvCompatible(skill.EnvironmentID, oc.EnvironmentID) &&
+			(effEnv == "" || dependencyEnvCompatible(effEnv, oc.EnvironmentID)) {
 			for _, f := range oc.Fields {
 				toolOuts = append(toolOuts, outCand{name: strings.TrimSpace(f.Name), typ: NormalizeFunctionalType(f.FunctionalType)})
 			}
@@ -2577,6 +2778,12 @@ func validateAndNormalizeToolInputMappings(auth AuthContext, tenantID, effEnv st
 		}
 		switch raw.SourceKind {
 		case SkillIOMappingSourceSkillInput:
+			if raw.LiteralValue != nil && !isNilLiteral(raw.LiteralValue) {
+				if containsSecretInAny(raw.LiteralValue) {
+					return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("skill-input mapping %q forbids raw literal_value", key), corrID, 400, false)
+				}
+				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("skill-input mapping %q forbids extraneous literal_value", key), corrID, 400, false)
+			}
 			inName := strings.TrimSpace(raw.SkillInputName)
 			if inName == "" || hasControlRune(raw.SkillInputName) || containsPotentialSecretLiteral(raw.SkillInputName) {
 				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("skill-input mapping %q requires clean skill_input_name", key), corrID, 400, false)
@@ -2592,6 +2799,12 @@ func validateAndNormalizeToolInputMappings(auth AuthContext, tenantID, effEnv st
 			if owner := strings.TrimSpace(raw.SecretRef.Owner); owner != "" && !strings.EqualFold(owner, "Settings") {
 				return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("secret-ref mapping %q must have owner Settings", key), corrID, 400, false)
 			}
+			if hasControlRune(raw.SecretRef.SecretType) {
+				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("secret-ref mapping %q secret_type contains forbidden control characters", key), corrID, 400, false)
+			}
+			if containsPotentialSecretLiteral(raw.SecretRef.SecretType) {
+				return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("secret-ref mapping %q secret_type must not contain raw secret values", key), corrID, 400, false)
+			}
 			sr := *raw.SecretRef
 			if scopeErr := validateMappingRefScope(auth, tenantID, effEnv, sr.TenantID, sr.EnvironmentID, key, corrID); scopeErr != nil {
 				return nil, scopeErr
@@ -2604,8 +2817,20 @@ func validateAndNormalizeToolInputMappings(auth AuthContext, tenantID, effEnv st
 			norm.SecretRef = &sr
 			norm.IsSensitive = true
 		case SkillIOMappingSourceEntityRef:
+			if raw.LiteralValue != nil && !isNilLiteral(raw.LiteralValue) {
+				if containsSecretInAny(raw.LiteralValue) {
+					return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("entity-ref mapping %q forbids raw literal_value", key), corrID, 400, false)
+				}
+				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("entity-ref mapping %q forbids extraneous literal_value", key), corrID, 400, false)
+			}
 			if raw.EntityRef == nil || validateStoreIdentifier(strings.TrimSpace(raw.EntityRef.RefID), "entity_ref_id") != nil {
 				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("entity-ref mapping %q requires valid entity_ref.ref_id", key), corrID, 400, false)
+			}
+			if hasControlRune(raw.EntityRef.Kind) {
+				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("entity-ref mapping %q entity_ref.kind contains forbidden control characters", key), corrID, 400, false)
+			}
+			if containsPotentialSecretLiteral(raw.EntityRef.Kind) {
+				return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("entity-ref mapping %q entity_ref.kind must not contain raw secret values", key), corrID, 400, false)
 			}
 			er := *raw.EntityRef
 			if scopeErr := validateMappingRefScope(auth, tenantID, effEnv, er.TenantID, er.EnvironmentID, key, corrID); scopeErr != nil {
@@ -2617,6 +2842,12 @@ func validateAndNormalizeToolInputMappings(auth AuthContext, tenantID, effEnv st
 			er.EnvironmentID = strings.TrimSpace(er.EnvironmentID)
 			norm.EntityRef = &er
 		case SkillIOMappingSourceAssetRef:
+			if raw.LiteralValue != nil && !isNilLiteral(raw.LiteralValue) {
+				if containsSecretInAny(raw.LiteralValue) {
+					return nil, NewError(ErrorCodeRestrictedInput, fmt.Sprintf("asset-ref mapping %q forbids raw literal_value", key), corrID, 400, false)
+				}
+				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("asset-ref mapping %q forbids extraneous literal_value", key), corrID, 400, false)
+			}
 			if raw.QueryAssetRef == nil || validateStoreIdentifier(strings.TrimSpace(raw.QueryAssetRef.AssetID), "asset_id") != nil {
 				return nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("asset-ref mapping %q requires valid query_asset_ref.asset_id", key), corrID, 400, false)
 			}
@@ -2835,6 +3066,36 @@ func (s *SkillIOService) UpdateSkillIOMappingsDraft(
 		normTools, tErr := validateAndNormalizeToolInputMappings(auth, tenantID, effEnv, req.ToolInputMappings, corr)
 		if tErr != nil {
 			return nil, tErr
+		}
+		// Fail closed BEFORE persisting if any literal mapping targets a resolved Tool's
+		// secret-ref, sensitive, or SecretRefPolicy-bearing parameter (even if its name is non-heuristic).
+		for _, tm := range normTools {
+			if tm.SourceKind != SkillIOMappingSourceLiteral {
+				continue
+			}
+			toolDef, _ := s.lookupPinnedTool(ctx, tenantID, tm.ToolID, tm.ToolVersion)
+			if toolDef == nil || !EnvironmentVisibleToCaller(auth, toolDef.EnvironmentID) ||
+				!dependencyEnvCompatible(updated.EnvironmentID, toolDef.EnvironmentID) ||
+				(effEnv != "" && !dependencyEnvCompatible(effEnv, toolDef.EnvironmentID)) {
+				continue
+			}
+			tc := projectToolInputContract(toolDef)
+			for _, tp := range tc.Parameters {
+				if strings.TrimSpace(tp.Name) != tm.TargetParameter {
+					continue
+				}
+				tpType := NormalizeFunctionalType(string(tp.FunctionalType))
+				if tpType == FunctionalTypeSecretRef || tp.IsSensitive || tp.SecretRefPolicy != nil {
+					return nil, NewError(
+						ErrorCodeRestrictedInput,
+						fmt.Sprintf("literal mapping %q cannot target sensitive or secret-ref Tool parameter %q; use a Platform Settings secret-ref", tm.ToolID+"@"+tm.ToolVersion+"."+tm.TargetParameter, tm.TargetParameter),
+						corr,
+						400,
+						false,
+					)
+				}
+				break
+			}
 		}
 		updated.ToolInputMappings = normTools
 	}

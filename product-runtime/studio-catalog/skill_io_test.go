@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1340,3 +1341,565 @@ func TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage(t *testing.T) {
 	sanitizeSkillToolInputMapping(nil)
 	sanitizeSkillConsumerOutputMapping(nil)
 }
+
+func TestCAPSTD012_L2AdversarialRemediations(t *testing.T) {
+	f := newCAPSTD012Fixture(t)
+	ctx := context.Background()
+	ctxManage := attachVerifiedStudioConsumerContext(ctx, f.authManage, "env-prod")
+	ctxRead := attachVerifiedStudioConsumerContext(ctx, f.authReadOnly, "env-prod")
+
+	// Seed a constrained Tool with non-heuristic sensitive/secret parameters, required-with-default,
+	// AllowedValues/constraints, and EntityScope so every P0/P1/P2/P3 vector is exercised live.
+	constrainedTool := &ToolDefinition{
+		ID: "tool-strict-io", Name: "strict-io", DisplayName: "Strict IO Tool",
+		Purpose:  "Constrained Tool for CAP-STD-012 L2 adversarial regression tests",
+		TenantID: "tenant-io", EnvironmentID: "env-prod",
+		ExecutionNature: ExecutionNatureDeterministic, FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{VersionID: "tool-strict-io@1.0.0", SemVer: "1.0.0", CreatedAt: f.now, IsImmutable: true},
+		Owner:   Owner{OwnerID: "designer-io", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		InputContract: &ToolInputContract{
+			ToolID: "tool-strict-io", ToolVersion: "1.0.0",
+			TenantID: "tenant-io", EnvironmentID: "env-prod",
+			Parameters: []InputParameterDefinition{
+				{
+					Name: "mode_choice", FunctionalType: FunctionalTypeString, Required: true,
+					AllowedValues: []any{"fast", "deep"},
+					Constraints:   &InputConstraint{MinLength: intPtrIO(4), MaxLength: intPtrIO(8)},
+				},
+				{
+					Name: "auth_header", FunctionalType: FunctionalTypeSecretRef, Required: true,
+					IsSensitive: true,
+					SecretRefPolicy: &SecretRefPolicy{
+						AllowPlaintext: false, RequiredScope: "studio", AllowedSecretTypes: []string{"api-key"},
+					},
+				},
+				{
+					Name: "vault_material", FunctionalType: FunctionalTypeString, Required: false,
+					IsSensitive: true,
+				},
+				{
+					Name: "req_with_default", FunctionalType: FunctionalTypeString, Required: true,
+					DefaultValue: "should-never-be-invented",
+				},
+				{
+					Name: "target_entity", FunctionalType: FunctionalTypeEntityRef, Required: false,
+					EntityScope: &EntityScope{
+						TargetKind: "host", ExpectedTenant: "tenant-io", ExpectedEnvironment: "env-prod",
+					},
+				},
+				{
+					Name: "target_query", FunctionalType: FunctionalTypeQueryAssetRef, Required: false,
+					EntityScope: &EntityScope{
+						ExpectedTenant: "tenant-io", ExpectedEnvironment: "env-prod",
+					},
+				},
+				{
+					Name: "max_hits", FunctionalType: FunctionalTypeInteger, Required: false,
+				},
+			},
+		},
+		OutputParameters: []Parameter{{Name: "result_text", Type: "string", Required: true}},
+		CreatedAt:        f.now, UpdatedAt: f.now,
+	}
+	if err := f.unifiedStore.ToolStore().Create(ctx, constrainedTool); err != nil {
+		t.Fatalf("seed constrainedTool: %v", err)
+	}
+
+	// Create a draft Skill wired to tool-strict-io.
+	sk, errEnv := f.skillSvc.CreateDraftSkill(ctx, f.authManage, CreateDraftSkillRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", ID: "skill-strict-io",
+		Name: "strict-io-skill", DisplayName: "Strict IO Skill",
+		Purpose: "Adversarial regression coverage", BehaviorSummary: "Deterministic validation",
+		Owner: Owner{OwnerID: "designer-io", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		InputSchema: []Parameter{
+			{Name: "mode_choice", Type: "string", Required: true},
+			{Name: "auth_header", Type: "secret-ref", Required: true},
+			{Name: "opt_for_req", Type: "string", Required: false},
+			{Name: "raw_string_to_secret", Type: "string", Required: false},
+		},
+		OutputSchema: []Parameter{{Name: "result_text", Type: "string", Required: true}},
+		ToolDependencies: []SkillToolDependencyRef{
+			{ToolID: "tool-strict-io", PinnedVersion: "1.0.0", Required: true},
+		},
+		Constraints: SkillConstraints{
+			PermissionLimits:         []string{PermStudioSkillRead},
+			HasNonAIFallback:         true,
+			NonAIFallbackDescription: "Deterministic mapping",
+		},
+		IntendedConsumers: []string{"investigate"},
+		SemVer:            "1.0.0",
+		Reason:            "seed strict skill",
+	})
+	if errEnv != nil {
+		t.Fatalf("CreateDraftSkill: %v", errEnv)
+	}
+
+	// P0-1: Raw secret detection MUST NOT be bypassed when binding.SourceType is omitted ("") or non-"literal" ("context").
+	for _, srcType := range []BindingSourceType{"", BindingSourceType("context")} {
+		p0Res, p0Err := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+			TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, Version: "1.0.0",
+			Bindings: []InputBinding{
+				{ParameterName: "mode_choice", SourceType: srcType, Value: "Bearer super-secret-fixture-value-0001"},
+				{ParameterName: "auth_header", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{
+					RefID: "sec-ref-active", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-io", EnvironmentID: "env-prod",
+				}},
+			},
+		})
+		if p0Err != nil {
+			t.Fatalf("P0-1 (%q) ValidateSkillIOBindings unexpected error: %v", srcType, p0Err)
+		}
+		if p0Res.Valid || p0Res.State != SkillIOStateRestrictedInput {
+			t.Fatalf("P0-1 (%q): expected invalid restricted-input, got valid=%t state=%s", srcType, p0Res.Valid, p0Res.State)
+		}
+		rawP0, _ := json.Marshal(p0Res)
+		if strings.Contains(string(rawP0), "super-secret-fixture-value-0001") {
+			t.Fatalf("P0-1 (%q): raw secret echoed in ValidateSkillIOBindings response: %s", srcType, string(rawP0))
+		}
+	}
+
+	// P0-1 + reference payload secret scan: raw secret placed inside an entity/asset ref or invalid source_type on string param.
+	refSecRes, refSecErr := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, Version: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "mode_choice", SourceType: BindingSourceEntityRef, EntityRef: &EntityReference{RefID: "Bearer ref-secret-leak-9999", Kind: "host"}},
+			{ParameterName: "auth_header", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{
+				RefID: "sec-ref-active", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-io", EnvironmentID: "env-prod",
+			}},
+		},
+	})
+	if refSecErr != nil || refSecRes.Valid || refSecRes.State != SkillIOStateRestrictedInput {
+		t.Fatalf("P0-1 ref secret: expected restricted-input, got res=%+v err=%v", refSecRes, refSecErr)
+	}
+	if raw, _ := json.Marshal(refSecRes); strings.Contains(string(raw), "ref-secret-leak-9999") {
+		t.Fatalf("P0-1 ref secret echoed: %s", string(raw))
+	}
+
+	// P1-1 Vector A: UpdateSkillIOMappingsDraft MUST reject literal mapping targeting non-heuristic
+	// sensitive or secret-ref Tool parameters ("auth_header" / "vault_material") BEFORE persisting!
+	for _, sensitiveTarget := range []string{"auth_header", "vault_material"} {
+		_, p1aErr := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+			TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, ExpectedRevision: sk.Revision,
+			ToolInputMappings: []SkillToolInputMapping{{
+				ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: sensitiveTarget,
+				SourceKind: SkillIOMappingSourceLiteral, LiteralValue: "raw-hmac-value-987654321",
+			}},
+			Reason: "attempt plaintext literal into non-heuristic sensitive tool param",
+		})
+		if p1aErr == nil || p1aErr.HTTPStatus != 400 || p1aErr.Code != ErrorCodeRestrictedInput {
+			t.Fatalf("P1-1A (%s): expected 400 restricted-input, got %v", sensitiveTarget, p1aErr)
+		}
+	}
+	// Verify disk persistence remained untouched (no raw-hmac-value-987654321 stored)
+	diskBytes, rErr := os.ReadFile(filepath.Join(f.dir, "skills.json"))
+	if rErr != nil || strings.Contains(string(diskBytes), "raw-hmac-value-987654321") {
+		t.Fatalf("P1-1A: raw secret persisted to skills.json! err=%v", rErr)
+	}
+
+	// P2-3 Part 1: Reject extraneous LiteralValue on skill-input/entity-ref/asset-ref AND control/secret in SecretType/EntityRef.Kind.
+	badMappings := []SkillToolInputMapping{
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "mode_choice", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "mode_choice", LiteralValue: "extra-lit"},
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "mode_choice", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "mode_choice", LiteralValue: "Bearer extra-sec-12345"},
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "target_entity", SourceKind: SkillIOMappingSourceEntityRef, EntityRef: &EntityReference{RefID: "ent-1", Kind: "host"}, LiteralValue: "extra"},
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "target_entity", SourceKind: SkillIOMappingSourceEntityRef, EntityRef: &EntityReference{RefID: "ent-1", Kind: "host\nbad"}},
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "target_entity", SourceKind: SkillIOMappingSourceEntityRef, EntityRef: &EntityReference{RefID: "ent-1", Kind: "Bearer leak-in-kind-9999"}},
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "target_query", SourceKind: SkillIOMappingSourceAssetRef, QueryAssetRef: &QueryAssetReference{AssetID: "qa-1"}, LiteralValue: "extra"},
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "auth_header", SourceKind: SkillIOMappingSourceSecretRef, SecretRef: &SecretReference{RefID: "sec-ref-active", Owner: "Settings", SecretType: "api\nkey"}},
+		{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "auth_header", SourceKind: SkillIOMappingSourceSecretRef, SecretRef: &SecretReference{RefID: "sec-ref-active", Owner: "Settings", SecretType: "Bearer leak-in-sectype-9999"}},
+	}
+	for idx, bm := range badMappings {
+		if _, bErr := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+			TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, ExpectedRevision: sk.Revision,
+			ToolInputMappings: []SkillToolInputMapping{bm}, Reason: "bad mapping test",
+		}); bErr == nil || bErr.HTTPStatus != 400 {
+			t.Fatalf("P2-3 badMapping[%d]: expected 400, got %v", idx, bErr)
+		}
+	}
+
+	// P1-1 Vector B: Skill input misdeclared as "string" mapped into Tool's "vault_material" (IsSensitive: true)
+	// AND "auth_header" (secret-ref): ValidateSkillIOBindings MUST mask raw_string_to_secret to "***" in ValidatedBindings & MaskedParameters!
+	up1, up1Err := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, ExpectedRevision: sk.Revision,
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "mode_choice", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "mode_choice", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "auth_header", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "raw_string_to_secret", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "req_with_default", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "opt_for_req", Required: false},
+		},
+		Reason: "wire misdeclared string->secret-ref and omitted optional->required-with-default",
+	})
+	if up1Err != nil {
+		t.Fatalf("UpdateSkillIOMappingsDraft up1: %v", up1Err)
+	}
+	sk = up1.Skill
+
+	p1bRes, p1bErr := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, Version: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "mode_choice", SourceType: BindingSourceLiteral, Value: "fast"},
+			{ParameterName: "auth_header", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{
+				RefID: "sec-ref-active", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-io", EnvironmentID: "env-prod",
+			}},
+			{ParameterName: "raw_string_to_secret", SourceType: BindingSourceLiteral, Value: "opaque-unstructured-sensitive-9988"},
+		},
+	})
+	if p1bErr != nil {
+		t.Fatalf("P1-1B ValidateSkillIOBindings: %v", p1bErr)
+	}
+	if p1bRes.Valid || p1bRes.State != SkillIOStateRestrictedInput {
+		t.Fatalf("P1-1B: expected invalid restricted-input, got valid=%t state=%s", p1bRes.Valid, p1bRes.State)
+	}
+	rawP1B, _ := json.Marshal(p1bRes)
+	if strings.Contains(string(rawP1B), "opaque-unstructured-sensitive-9988") {
+		t.Fatalf("P1-1B: plaintext value mapped to secret-ref tool parameter echoed in response: %s", string(rawP1B))
+	}
+	foundMasked := false
+	for _, mp := range p1bRes.MaskedParameters {
+		if mp == "raw_string_to_secret" {
+			foundMasked = true
+		}
+	}
+	if !foundMasked {
+		t.Fatalf("P1-1B: expected raw_string_to_secret in MaskedParameters, got %v", p1bRes.MaskedParameters)
+	}
+
+	// P1-2: Required Tool parameter with non-nil DefaultValue ("req_with_default") MUST fail with missing-input
+	// both when mapped from an omitted optional Skill input AND when completely unmapped!
+	foundMissingDefault := false
+	for _, iss := range p1bRes.Issues {
+		if iss.State == SkillIOStateMissingInput && iss.Field == "opt_for_req" {
+			foundMissingDefault = true
+		}
+	}
+	if !foundMissingDefault {
+		t.Fatalf("P1-2 (mapped omitted optional -> required Tool param with DefaultValue): expected missing-input issue, got %+v", p1bRes.Issues)
+	}
+
+	// Now wire valid auth_header & mode_choice, but leave req_with_default COMPLETELY UNMAPPED -> MUST fail missing-input!
+	up2, up2Err := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, ExpectedRevision: sk.Revision,
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "mode_choice", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "mode_choice", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "auth_header", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "auth_header", Required: true},
+		},
+		Reason: "unmapped required-with-default test",
+	})
+	if up2Err != nil {
+		t.Fatalf("UpdateSkillIOMappingsDraft up2: %v", up2Err)
+	}
+	sk = up2.Skill
+	p12Res, p12Err := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, Version: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "mode_choice", SourceType: BindingSourceLiteral, Value: "fast"},
+			{ParameterName: "auth_header", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{
+				RefID: "sec-ref-active", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-io", EnvironmentID: "env-prod",
+			}},
+		},
+	})
+	if p12Err != nil || p12Res.Valid || p12Res.State != SkillIOStateMissingInput {
+		t.Fatalf("P1-2 (unmapped required Tool param with DefaultValue): expected missing-input, got valid=%t state=%s err=%v", p12Res.Valid, p12Res.State, p12Err)
+	}
+
+	// P2-1: Enforce target Tool AllowedValues/Constraints on SkillInput mapping, EntityScope on entity-ref & asset-ref, and direct SecretRef.IsStale!
+	up3, up3Err := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, ExpectedRevision: sk.Revision,
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "mode_choice", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "mode_choice", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "auth_header", SourceKind: SkillIOMappingSourceSecretRef, SecretRef: &SecretReference{
+				RefID: "sec-ref-active", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-io", EnvironmentID: "env-prod", IsStale: true,
+			}, Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "req_with_default", SourceKind: SkillIOMappingSourceLiteral, LiteralValue: "explicit-val", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "target_entity", SourceKind: SkillIOMappingSourceEntityRef, EntityRef: &EntityReference{
+				RefID: "ent-bad-kind", Kind: "user", TenantID: "tenant-io", EnvironmentID: "env-prod",
+			}},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "target_query", SourceKind: SkillIOMappingSourceAssetRef, QueryAssetRef: &QueryAssetReference{
+				AssetID: "qa-missing-scope", // missing ExpectedTenant / ExpectedEnvironment
+			}},
+		},
+		Reason: "exercise P2-1 constraints, EntityScope, and IsStale",
+	})
+	if up3Err != nil {
+		t.Fatalf("UpdateSkillIOMappingsDraft up3: %v", up3Err)
+	}
+	sk = up3.Skill
+
+	// Supply disallowed AllowedValues ("turbo") on clean single binding + check stale secret-ref, bad entity kind, bad asset scope!
+	p21Res, p21Err := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, Version: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "mode_choice", SourceType: BindingSourceLiteral, Value: "turbo"},
+			{ParameterName: "auth_header", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{
+				RefID: "sec-ref-active", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-io", EnvironmentID: "env-prod",
+			}},
+		},
+	})
+	if p21Err != nil || p21Res.Valid || p21Res.State != SkillIOStateRestrictedInput {
+		t.Fatalf("P2-1: expected restricted-input, got res=%+v err=%v", p21Res, p21Err)
+	}
+	var sawStale, sawBadAllowed, sawBadKind, sawBadAssetScope bool
+	for _, iss := range p21Res.Issues {
+		if iss.Code == string(ErrorCodeStaleReference) {
+			sawStale = true
+		}
+		if iss.Field == "mode_choice" && iss.MappingRef == "tool:tool-strict-io@1.0.0.mode_choice" {
+			sawBadAllowed = true
+		}
+		if iss.MappingRef == "tool:tool-strict-io@1.0.0.target_entity" && iss.State == SkillIOStateInvalid {
+			sawBadKind = true
+		}
+		if iss.MappingRef == "tool:tool-strict-io@1.0.0.target_query" && iss.Code == string(ErrorCodeCrossScopeBlocked) {
+			sawBadAssetScope = true
+		}
+	}
+	if !sawStale || !sawBadAllowed || !sawBadKind || !sawBadAssetScope {
+		t.Fatalf("P2-1 missing expected issues: stale=%t allowed=%t kind=%t assetScope=%t issues=%+v", sawStale, sawBadAllowed, sawBadKind, sawBadAssetScope, p21Res.Issues)
+	}
+
+	// P2-3 Part 2: duplicate, unknown, and blank bindings MUST emit exactly 1 issue each (zero duplicates from DeterministicValidateInputBindings)
+	p23Res, p23Err := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, Version: "1.0.0",
+		Bindings: []InputBinding{
+			{ParameterName: "mode_choice", SourceType: BindingSourceLiteral, Value: "fast"},
+			{ParameterName: "mode_choice", SourceType: BindingSourceLiteral, Value: "deep"}, // duplicate
+			{ParameterName: "ghost_param", SourceType: BindingSourceLiteral, Value: "x"},    // unknown
+			{ParameterName: "", SourceType: BindingSourceLiteral, Value: "y"},               // blank
+			{ParameterName: "auth_header", SourceType: BindingSourceSecretRef, SecretRef: &SecretReference{
+				RefID: "sec-ref-active", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-io", EnvironmentID: "env-prod",
+			}},
+		},
+	})
+	if p23Err != nil || p23Res.Valid {
+		t.Fatalf("P2-3: expected invalid result, got res=%+v err=%v", p23Res, p23Err)
+	}
+	dupCount, unknownCount, blankCount := 0, 0, 0
+	for _, iss := range p23Res.Issues {
+		if iss.Code == "duplicate-input-binding" {
+			dupCount++
+		}
+		if iss.Code == "unknown-skill-input" {
+			unknownCount++
+		}
+		if iss.Code == "invalid-binding-name" {
+			blankCount++
+		}
+	}
+	if dupCount != 1 || unknownCount != 1 || blankCount != 1 {
+		t.Fatalf("P2-3: expected exactly 1 issue each for dup/unknown/blank, got dup=%d unknown=%d blank=%d issues=%+v", dupCount, unknownCount, blankCount, p23Res.Issues)
+	}
+
+	// P2-2: HTML form round-trip MUST preserve typed non-string LiteralValue (integer max_hits=42),
+	// preserve IsSensitive on preserved tool_map_* & out_map_*, and expose secret_type / entity_ref_id / entity_kind / query_asset_id inputs!
+	up4, up4Err := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: sk.ID, ExpectedRevision: sk.Revision,
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "mode_choice", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "mode_choice", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "auth_header", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "auth_header", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "req_with_default", SourceKind: SkillIOMappingSourceLiteral, LiteralValue: "explicit-ok", Required: true},
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "max_hits", SourceKind: SkillIOMappingSourceLiteral, LiteralValue: float64(42), Required: false},
+		},
+		ConsumerOutputMappings: []SkillConsumerOutputMapping{
+			{SkillOutputName: "result_text", ConsumerProduct: "investigate", ConsumerField: "summary_note", FunctionalType: "string", SourceToolID: "tool-strict-io", SourceToolVersion: "1.0.0", SourceToolOutputField: "result_text", Required: true, IsSensitive: true},
+		},
+		Reason: "seed typed integer literal & sensitive output mapping for HTML round-trip",
+	})
+	if up4Err != nil {
+		t.Fatalf("UpdateSkillIOMappingsDraft up4: %v", up4Err)
+	}
+	sk = up4.Skill
+
+	sessions := NewVerifiedStudioSessionResolver().WithClock(f.clock)
+	tokManage := "tok-l2-manage"
+	tokMulti := "tok-l2-multi"
+	authMultiUnpinned := NewAuthContext("viewer-multi", "tenant-io", []string{"tenant-io"},
+		PermStudioLibraryRead, PermStudioSkillRead).
+		WithEnvironment("", "env-prod", "env-staging")
+	_ = sessions.RegisterSession(tokManage, f.authManage, f.now.Add(time.Hour))
+	_ = sessions.RegisterSession(tokMulti, authMultiUnpinned, f.now.Add(time.Hour))
+
+	catalogSvc := NewCatalogService(f.unifiedStore.CatalogStore())
+	libFacade := NewLibraryCatalogFacade(catalogSvc, nil).WithClock(f.clock)
+	depSvc := NewDependencyBoundaryService(nil, nil, f.secSvc).WithUnifiedStore(f.unifiedStore).WithClock(f.clock)
+	inSvc := NewDefaultToolInputServiceWithAuthorizer(f.unifiedStore.ToolStore(), f.secAuth)
+	outSvc := NewDefaultToolOutputService(f.outStore, f.unifiedStore.ToolStore())
+	eligSvc := NewEligibilityService(f.unifiedStore.ToolStore(), depSvc).WithClock(f.clock)
+	callStore := NewInMemoryToolCallStore()
+	callSvc := NewToolCallService(callStore, f.unifiedStore.ToolStore(), inSvc, eligSvc).WithClock(f.clock)
+
+	h, hErr := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions:       sessions,
+		LibraryFacade:  libFacade,
+		CatalogSvc:     catalogSvc,
+		ToolStore:      f.unifiedStore.ToolStore(),
+		ToolSvc:        f.toolSvc,
+		ToolInputSvc:   inSvc,
+		ToolOutputSvc:  outSvc,
+		EligibilitySvc: eligSvc,
+		DependencySvc:  depSvc,
+		ToolCallSvc:    callSvc,
+		SkillSvc:       f.skillSvc,
+		SkillIOSvc:     f.ioSvc,
+		CSRFSecret:     []byte("0123456789abcdef0123456789abcdef-std012-l2"),
+		Now:            f.clock,
+	})
+	if hErr != nil {
+		t.Fatalf("NewStudioHTTPHandler: %v", hErr)
+	}
+
+	getJSON := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-strict-io", nil)
+	getJSON.Header.Set("Authorization", "Bearer "+tokManage)
+	getJSON.Header.Set("Accept", "application/json")
+	getJSONRec := httptest.NewRecorder()
+	h.ServeHTTP(getJSONRec, getJSON)
+	if getJSONRec.Code != http.StatusOK {
+		t.Fatalf("GET skill JSON failed: %d", getJSONRec.Code)
+	}
+	var jsonPayload map[string]any
+	_ = json.Unmarshal(getJSONRec.Body.Bytes(), &jsonPayload)
+	csrfTok, _ := jsonPayload["csrf_token"].(string)
+
+	getReq := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-strict-io", nil)
+	getReq.Header.Set("Authorization", "Bearer "+tokManage)
+	getReq.Header.Set("Accept", "text/html")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET skill HTML failed: %d", getRec.Code)
+	}
+	htmlBody := getRec.Body.String()
+	for _, needle := range []string{
+		`name="tool_map_3_literal_value_json" value="42"`,
+		`name="tool_map_0_is_sensitive"`,
+		`name="out_map_0_is_sensitive" value="true"`,
+		`name="tool_map_4_secret_type"`,
+		`name="tool_map_4_entity_ref_id"`,
+		`name="tool_map_4_entity_kind"`,
+		`name="tool_map_4_query_asset_id"`,
+	} {
+		if !strings.Contains(htmlBody, needle) {
+			t.Fatalf("P2-2 HTML missing %q", needle)
+		}
+	}
+	// Submit the HTML form preserving literal_value_json=42 + out_map_0_is_sensitive=true + adding an entity-ref mapping!
+	formVals := url.Values{
+		"_csrf":                              {csrfTok},
+		"_ui_flow":                           {"prg"},
+		"_return":                            {"/studio/skills/skill-strict-io"},
+		"skill_id":                           {"skill-strict-io"},
+		"expected_revision":                  {fmt.Sprintf("%d", sk.Revision)},
+		"tool_map_0_tool_id":                 {"tool-strict-io"},
+		"tool_map_0_tool_version":            {"1.0.0"},
+		"tool_map_0_target_parameter":        {"mode_choice"},
+		"tool_map_0_source_kind":             {"skill-input"},
+		"tool_map_0_skill_input_name":        {"mode_choice"},
+		"tool_map_0_required":                {"true"},
+		"tool_map_0_is_sensitive":            {"false"},
+		"tool_map_1_tool_id":                 {"tool-strict-io"},
+		"tool_map_1_tool_version":            {"1.0.0"},
+		"tool_map_1_target_parameter":        {"auth_header"},
+		"tool_map_1_source_kind":             {"skill-input"},
+		"tool_map_1_skill_input_name":        {"auth_header"},
+		"tool_map_1_required":                {"true"},
+		"tool_map_1_is_sensitive":            {"false"},
+		"tool_map_2_tool_id":                 {"tool-strict-io"},
+		"tool_map_2_tool_version":            {"1.0.0"},
+		"tool_map_2_target_parameter":        {"req_with_default"},
+		"tool_map_2_source_kind":             {"literal"},
+		"tool_map_2_literal_value":           {"explicit-ok"},
+		"tool_map_2_required":                {"true"},
+		"tool_map_3_tool_id":                 {"tool-strict-io"},
+		"tool_map_3_tool_version":            {"1.0.0"},
+		"tool_map_3_target_parameter":        {"max_hits"},
+		"tool_map_3_source_kind":             {"literal"},
+		"tool_map_3_literal_value_json":      {"42"},
+		"tool_map_3_required":                {"false"},
+		"tool_map_4_tool_id":                 {"tool-strict-io"},
+		"tool_map_4_tool_version":            {"1.0.0"},
+		"tool_map_4_target_parameter":        {"target_entity"},
+		"tool_map_4_source_kind":             {"entity-ref"},
+		"tool_map_4_entity_ref_id":           {"ent-host-42"},
+		"tool_map_4_entity_kind":             {"host"},
+		"tool_map_4_required":                {"false"},
+		"out_map_0_skill_output_name":        {"result_text"},
+		"out_map_0_consumer_product":         {"investigate"},
+		"out_map_0_consumer_field":           {"summary_note"},
+		"out_map_0_functional_type":          {"string"},
+		"out_map_0_source_tool_id":           {"tool-strict-io"},
+		"out_map_0_source_tool_version":      {"1.0.0"},
+		"out_map_0_source_tool_output_field": {"result_text"},
+		"out_map_0_required":                 {"true"},
+		"out_map_0_is_sensitive":             {"true"},
+		"reason":                             {"preserve typed integer literal and sensitive output mapping"},
+	}
+	postReq := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/io/update", strings.NewReader(formVals.Encode()))
+	postReq.Header.Set("Authorization", "Bearer "+tokManage)
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postReq.Header.Set("Origin", "https://cmdr.local")
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusSeeOther {
+		t.Fatalf("P2-2 HTML form round-trip expected 303, got %d body=%s", postRec.Code, postRec.Body.String())
+	}
+	reloaded, _ := f.skillStore.GetByVersion(ctx, "tenant-io", "skill-strict-io", "1.0.0")
+	if reloaded == nil || len(reloaded.ToolInputMappings) != 5 || len(reloaded.ConsumerOutputMappings) != 1 {
+		t.Fatalf("P2-2 reloaded unexpected mappings: %+v", reloaded)
+	}
+	if _, isNum := reloaded.ToolInputMappings[3].LiteralValue.(float64); !isNum {
+		t.Fatalf("P2-2 typed integer literal corrupted to %T (%v)", reloaded.ToolInputMappings[3].LiteralValue, reloaded.ToolInputMappings[3].LiteralValue)
+	}
+	if !reloaded.ConsumerOutputMappings[0].IsSensitive {
+		t.Fatal("P2-2 out_map_0_is_sensitive was dropped on round-trip")
+	}
+
+	// Malformed literal_value_json / dual literal_value+literal_value_json / bad is_sensitive -> 400
+	for _, badForm := range []url.Values{
+		{"_csrf": {csrfTok}, "tool_map_0_tool_id": {"tool-strict-io"}, "tool_map_0_source_kind": {"literal"}, "tool_map_0_literal_value_json": {"{bad-json"}},
+		{"_csrf": {csrfTok}, "tool_map_0_tool_id": {"tool-strict-io"}, "tool_map_0_source_kind": {"literal"}, "tool_map_0_literal_value": {"a"}, "tool_map_0_literal_value_json": {"42"}},
+		{"_csrf": {csrfTok}, "tool_map_0_tool_id": {"tool-strict-io"}, "tool_map_0_source_kind": {"secret-ref"}, "tool_map_0_secret_ref_id": {"sec-ref-active"}, "tool_map_0_literal_value_json": {"42"}},
+		{"_csrf": {csrfTok}, "tool_map_0_tool_id": {"tool-strict-io"}, "tool_map_0_is_sensitive": {"maybe"}},
+	} {
+		bReq := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/io/update", strings.NewReader(badForm.Encode()))
+		bReq.Header.Set("Authorization", "Bearer "+tokManage)
+		bReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		bReq.Header.Set("Origin", "https://cmdr.local")
+		bRec := httptest.NewRecorder()
+		h.ServeHTTP(bRec, bReq)
+		if bRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad form %v, got %d", badForm, bRec.Code)
+		}
+	}
+
+	// P3-1: Multi-environment caller (auth.EnvironmentID="env-prod", AuthorizedEnvironments=["env-prod","env-staging"])
+	// viewing an "env-staging" Skill MUST get hydrated io_contract in GET /studio/skills/{id}!
+	stgSk, stgErr := f.skillSvc.CreateDraftSkill(ctx, f.authEnvB, CreateDraftSkillRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-staging", ID: "skill-stg-io",
+		Name: "staging-skill", DisplayName: "Staging Skill",
+		Purpose: "Multi-env hydration check", BehaviorSummary: "Staging behavior",
+		Owner:             Owner{OwnerID: "designer-multi", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		IntendedConsumers: []string{"investigate"},
+		InputSchema:       []Parameter{{Name: "host_id", Type: "string", Required: true}},
+		OutputSchema:      []Parameter{{Name: "summary", Type: "string", Required: true}},
+		Constraints: SkillConstraints{
+			PermissionLimits:         []string{PermStudioSkillRead},
+			HasNonAIFallback:         true,
+			NonAIFallbackDescription: "Deterministic staging mapping",
+		},
+		SemVer: "1.0.0",
+		Reason: "seed staging skill",
+	})
+	if stgErr != nil || stgSk == nil {
+		t.Fatalf("CreateDraftSkill staging: %v", stgErr)
+	}
+	stgReq := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-stg-io", nil)
+	stgReq.Header.Set("Authorization", "Bearer "+tokMulti)
+	stgReq.Header.Set("Accept", "application/json")
+	stgRec := httptest.NewRecorder()
+	h.ServeHTTP(stgRec, stgReq)
+	if stgRec.Code != http.StatusOK {
+		t.Fatalf("P3-1 GET staging skill expected 200, got %d body=%s", stgRec.Code, stgRec.Body.String())
+	}
+	var stgBody map[string]any
+	if err := json.Unmarshal(stgRec.Body.Bytes(), &stgBody); err != nil || stgBody["io_contract"] == nil {
+		t.Fatalf("P3-1 multi-env GET staging skill dropped io_contract! body=%s err=%v", stgRec.Body.String(), err)
+	}
+}
+
+func intPtrIO(v int) *int { return &v }

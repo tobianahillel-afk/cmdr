@@ -1087,19 +1087,22 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		purpose       string
 	}
 	type formToolMapSlot struct {
-		toolID          string
-		toolVersion     string
-		targetParameter string
-		sourceKind      string
-		skillInputName  string
-		literalValue    string
-		secretRefID     string
-		secretType      string
-		entityRefID     string
-		entityKind      string
-		queryAssetID    string
-		required        bool
-		description     string
+		toolID           string
+		toolVersion      string
+		targetParameter  string
+		sourceKind       string
+		skillInputName   string
+		literalValue     string
+		literalValueJSON string
+		hasLiteralJSON   bool
+		secretRefID      string
+		secretType       string
+		entityRefID      string
+		entityKind       string
+		queryAssetID     string
+		required         bool
+		isSensitive      bool
+		description      string
 	}
 	type formOutMapSlot struct {
 		skillOutputName       string
@@ -1340,6 +1343,9 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				slot.skillInputName = strings.TrimSpace(vs[0])
 			case "literal_value":
 				slot.literalValue = vs[0]
+			case "literal_value_json":
+				slot.literalValueJSON = vs[0]
+				slot.hasLiteralJSON = true
 			case "secret_ref_id":
 				slot.secretRefID = strings.TrimSpace(vs[0])
 			case "secret_type":
@@ -1356,6 +1362,12 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 					return "", meta, "", http.StatusBadRequest
 				}
 				slot.required = b
+			case "is_sensitive":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.isSensitive = b
 			case "description":
 				slot.description = strings.TrimSpace(vs[0])
 			default:
@@ -1610,6 +1622,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			sl := toolMapSlots[i]
 			hasAny := sl.toolID != "" || sl.toolVersion != "" || sl.targetParameter != "" ||
 				sl.skillInputName != "" || strings.TrimSpace(sl.literalValue) != "" ||
+				(sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != "") ||
 				sl.secretRefID != "" || sl.entityRefID != "" || sl.queryAssetID != ""
 			if !hasAny {
 				continue
@@ -1625,7 +1638,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 					srcKind = SkillIOMappingSourceAssetRef
 				case sl.skillInputName != "":
 					srcKind = SkillIOMappingSourceSkillInput
-				case strings.TrimSpace(sl.literalValue) != "":
+				case strings.TrimSpace(sl.literalValue) != "" || (sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != ""):
 					srcKind = SkillIOMappingSourceLiteral
 				}
 			}
@@ -1636,11 +1649,12 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				SourceKind:      srcKind,
 				SkillInputName:  sl.skillInputName,
 				Required:        sl.required,
+				IsSensitive:     sl.isSensitive,
 				Description:     sl.description,
 			}
 			switch srcKind {
 			case SkillIOMappingSourceSecretRef:
-				if strings.TrimSpace(sl.literalValue) != "" || sl.secretRefID == "" {
+				if strings.TrimSpace(sl.literalValue) != "" || (sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != "") || sl.secretRefID == "" {
 					return "", meta, "", http.StatusBadRequest
 				}
 				m.SecretRef = &SecretReference{
@@ -1662,7 +1676,16 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				}
 				m.QueryAssetRef = &QueryAssetReference{AssetID: sl.queryAssetID}
 			case SkillIOMappingSourceLiteral:
-				if strings.TrimSpace(sl.literalValue) != "" {
+				if sl.hasLiteralJSON && strings.TrimSpace(sl.literalValueJSON) != "" {
+					if strings.TrimSpace(sl.literalValue) != "" {
+						return "", meta, "", http.StatusBadRequest
+					}
+					var typed any
+					if err := json.Unmarshal([]byte(sl.literalValueJSON), &typed); err != nil {
+						return "", meta, "", http.StatusBadRequest
+					}
+					m.LiteralValue = typed
+				} else if strings.TrimSpace(sl.literalValue) != "" {
 					m.LiteralValue = sl.literalValue
 				}
 			}
