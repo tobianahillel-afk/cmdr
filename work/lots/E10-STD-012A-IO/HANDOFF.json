@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-012A-IO",
+  "result": "VERIFIED",
+  "implementation_commit": "15040736583abd679b0b35ceb9b8a7476ac30efe",
+  "final_validated_head": "15040736583abd679b0b35ceb9b8a7476ac30efe",
+  "pull_request": 286,
+  "evidence": {
+    "push_run": 52761805829,
+    "pull_request_run": 52748649541,
+    "contract": "STUDIO-SKILL-IO-PARAMETER-CONTRACT-V1",
+    "fixtures": 8,
+    "negative_fixtures": 8,
+    "runtime_files": 61,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 90.92,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "Net-new CAP-STD-012 (Skill Input, Output and Parameter Contract, OBJ-SKILL, STD-SKL-001, 0 OPEN-*) implemented and verified in PR #286 at post-squash main 15040736583abd679b0b35ceb9b8a7476ac30efe (tree 7a0868d5e90edf30a9b31fa9fc96f7c057d97a37)",
+    "PR #286 engineering-kernel PR run (52748649541), engineering-kernel-full PR run (52748649545), post-merge main engineering-kernel (52761805829) and engineering-kernel-full (52761805848) all verified success (studio-catalog 90.5%, 312 top-level tests, global 90.92%, gosec 0 findings)",
+    "All 6 canonical §14 states enforced with worst-state precedence; zero invented defaults for required inputs or required Tool parameters; live Platform Settings SecretReferenceAuthorizer (SET-06) + target Tool SecretRefPolicy propagation + unconditional secret scanning and *** masking across JSON/HTML/errors/audit/disk; AutoPromoted=false and ToolInvokeInherited=false locked; all 5 REQ-PROD-006 execution verbs permanently blocked",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E10-STD-013A-VERSION"
+  ]
+}

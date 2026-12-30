@@ -122,6 +122,14 @@
       "handoff_path": "work/lots/E10-STD-011A-COMPOSE/HANDOFF.json",
       "runtime_boundary": "studio-catalog-runtime",
       "runtime_root": "product-runtime/studio-catalog/**"
+    },
+    {
+      "capability": "CAP-STD-012",
+      "work_unit": "E10-STD-012A-IO",
+      "manifest_path": "work/lots/E10-STD-012A-IO/manifest.json",
+      "handoff_path": "work/lots/E10-STD-012A-IO/HANDOFF.json",
+      "runtime_boundary": "studio-catalog-runtime",
+      "runtime_root": "product-runtime/studio-catalog/**"
     }
   ]
 }
