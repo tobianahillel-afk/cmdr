@@ -791,6 +791,14 @@ func (s *SkillCompositionService) buildCompositionEvaluation(
 			Severity: "error",
 			Message:  fmt.Sprintf("Parent Skill %q is disabled; composition is blocked", parentKey),
 		})
+	} else if parent.FunctionalState == SkillStateRetiredReference {
+		hasBlocked = true
+		issues = append(issues, ValidationIssue{
+			Field:    "functional_state",
+			Code:     "parent-skill-retired-reference",
+			Severity: "error",
+			Message:  fmt.Sprintf("Parent Skill %q is retired-reference (read-only historical reference); composition is blocked", parentKey),
+		})
 	}
 	if parent.Constraints.IsAIPowered && !parent.Constraints.HasNonAIFallback {
 		hasRequiredIncompat = true

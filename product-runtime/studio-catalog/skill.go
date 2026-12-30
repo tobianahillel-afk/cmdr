@@ -25,25 +25,27 @@ import (
 // CAP-STD-010 §14: Canonical Skill Functional States & Sentinels
 // -------------------------------------------------------------------------
 
-// SkillFunctionalState enumerates the exact 7 canonical functional states of CAP-STD-010 §14.
+// SkillFunctionalState enumerates the canonical functional states of CAP-STD-010 §14 and CAP-STD-013 §14.
 // Detailed publishing/deployment states remain strictly deferred to STD-4 (§4, §14, §24, §26).
 type SkillFunctionalState string
 
 const (
-	SkillStateDraft       SkillFunctionalState = "draft"
-	SkillStateReviewReady SkillFunctionalState = "review-ready"
-	SkillStateAvailable   SkillFunctionalState = "available"
-	SkillStatePartial     SkillFunctionalState = "partial"
-	SkillStateDeprecated  SkillFunctionalState = "deprecated"
-	SkillStateDisabled    SkillFunctionalState = "disabled"
-	SkillStateSuperseded  SkillFunctionalState = "superseded"
+	SkillStateDraft            SkillFunctionalState = "draft"
+	SkillStateReviewReady      SkillFunctionalState = "review-ready"
+	SkillStateAvailable        SkillFunctionalState = "available"
+	SkillStatePartial          SkillFunctionalState = "partial"
+	SkillStateDeprecated       SkillFunctionalState = "deprecated"
+	SkillStateDisabled         SkillFunctionalState = "disabled"
+	SkillStateSuperseded       SkillFunctionalState = "superseded"
+	SkillStateRetiredReference SkillFunctionalState = "retired-reference"
 )
 
-// IsValid reports whether s is one of the 7 canonical CAP-STD-010 §14 states.
+// IsValid reports whether s is one of the canonical CAP-STD-010 / CAP-STD-013 §14 states.
 func (s SkillFunctionalState) IsValid() bool {
 	switch s {
 	case SkillStateDraft, SkillStateReviewReady, SkillStateAvailable,
-		SkillStatePartial, SkillStateDeprecated, SkillStateDisabled, SkillStateSuperseded:
+		SkillStatePartial, SkillStateDeprecated, SkillStateDisabled,
+		SkillStateSuperseded, SkillStateRetiredReference:
 		return true
 	default:
 		return false
@@ -108,7 +110,42 @@ type SkillConstraints struct {
 	ExplicitLimitations      []string `json:"explicit_limitations,omitempty"`
 }
 
-// SkillDefinition represents the canonical OBJ-SKILL reusable capability contract (CAP-STD-010).
+// SkillDeprecationNotice captures CAP-STD-013 deprecation metadata without mutating contract fields
+// or performing any silent replacement for consumers.
+type SkillDeprecationNotice struct {
+	DeprecatedAt         time.Time  `json:"deprecated_at"`
+	DeprecatedBy         string     `json:"deprecated_by"`
+	Reason               string     `json:"reason"`
+	MigrationNotice      string     `json:"migration_notice,omitempty"`
+	ReplacementSkillID   string     `json:"replacement_skill_id,omitempty"`
+	ReplacementVersion   string     `json:"replacement_version,omitempty"`
+	TargetRetirementAt   *time.Time `json:"target_retirement_at,omitempty"`
+	NoSilentUpgrade      bool       `json:"no_silent_upgrade"`
+	MigrationLinkMissing bool       `json:"migration_link_missing,omitempty"`
+}
+
+// SkillLifecycleActionNotice records non-destructive disabled or retired-reference metadata (CAP-STD-013 §14).
+type SkillLifecycleActionNotice struct {
+	ActionAt                time.Time `json:"action_at"`
+	ActionBy                string    `json:"action_by"`
+	Reason                  string    `json:"reason"`
+	HistoricalRefResolvable bool      `json:"historical_ref_resolvable"`
+}
+
+// SkillVersionMetadata captures CAP-STD-013 §20 version creation provenance and breaking-change summary.
+type SkillVersionMetadata struct {
+	SourceVersion        string    `json:"source_version,omitempty"`
+	CompatibilitySummary string    `json:"compatibility_summary,omitempty"`
+	BreakingChangeCount  int       `json:"breaking_change_count,omitempty"`
+	BreakingChanges      []string  `json:"breaking_changes,omitempty"`
+	DependencySnapshot   []string  `json:"dependency_snapshot,omitempty"`
+	ChangeSummary        string    `json:"change_summary,omitempty"`
+	CreatedBy            string    `json:"created_by"`
+	CreatedAt            time.Time `json:"created_at"`
+	CorrelationID        string    `json:"correlation_id"`
+}
+
+// SkillDefinition represents the canonical OBJ-SKILL reusable capability contract (CAP-STD-010/011/012/013).
 type SkillDefinition struct {
 	ID                     string                       `json:"id"`
 	TenantID               string                       `json:"tenant_id"`
@@ -132,6 +169,11 @@ type SkillDefinition struct {
 	Version                VersionInfo                  `json:"version"`
 	Supersedes             string                       `json:"supersedes,omitempty"`
 	SupersededBy           string                       `json:"superseded_by,omitempty"`
+	Supersession           Supersession                 `json:"supersession,omitempty"`
+	Deprecation            *SkillDeprecationNotice      `json:"deprecation,omitempty"`
+	DisabledNotice         *SkillLifecycleActionNotice  `json:"disabled_notice,omitempty"`
+	RetiredNotice          *SkillLifecycleActionNotice  `json:"retired_notice,omitempty"`
+	VersionProvenance      *SkillVersionMetadata        `json:"version_provenance,omitempty"`
 	DeploymentDeferredSTD4 bool                         `json:"deployment_deferred_std4"`
 	IsExecutable           bool                         `json:"is_executable"`
 	Revision               uint64                       `json:"revision"`
@@ -171,6 +213,43 @@ func (s *SkillDefinition) Clone() *SkillDefinition {
 		ExplicitLimitations:      cloneStringsPreserveEmpty(s.Constraints.ExplicitLimitations),
 	}
 	cp.Provenance.ProvenanceChain = cloneStringsPreserveEmpty(s.Provenance.ProvenanceChain)
+	if s.Deprecation != nil {
+		dep := *s.Deprecation
+		dep.NoSilentUpgrade = true
+		if s.Deprecation.TargetRetirementAt != nil {
+			t := *s.Deprecation.TargetRetirementAt
+			dep.TargetRetirementAt = &t
+		}
+		cp.Deprecation = &dep
+	}
+	if s.DisabledNotice != nil {
+		dn := *s.DisabledNotice
+		dn.HistoricalRefResolvable = true
+		cp.DisabledNotice = &dn
+	}
+	if s.RetiredNotice != nil {
+		rn := *s.RetiredNotice
+		rn.HistoricalRefResolvable = true
+		cp.RetiredNotice = &rn
+	}
+	if s.VersionProvenance != nil {
+		vp := *s.VersionProvenance
+		vp.BreakingChanges = cloneStringsPreserveEmpty(s.VersionProvenance.BreakingChanges)
+		vp.DependencySnapshot = cloneStringsPreserveEmpty(s.VersionProvenance.DependencySnapshot)
+		cp.VersionProvenance = &vp
+	}
+	// Keep legacy Supersedes/SupersededBy synchronized with structured Supersession.
+	if cp.Supersession.SupersededBy != "" && cp.SupersededBy == "" {
+		cp.SupersededBy = cp.Supersession.SupersededBy
+	} else if cp.SupersededBy != "" && cp.Supersession.SupersededBy == "" {
+		cp.Supersession.SupersededBy = cp.SupersededBy
+		cp.Supersession.IsSuperseded = true
+	}
+	if cp.Supersession.Supersedes != "" && cp.Supersedes == "" {
+		cp.Supersedes = cp.Supersession.Supersedes
+	} else if cp.Supersedes != "" && cp.Supersession.Supersedes == "" {
+		cp.Supersession.Supersedes = cp.Supersedes
+	}
 	if s.AuditTrail != nil {
 		cp.AuditTrail = make([]AuditRecord, len(s.AuditTrail))
 		copy(cp.AuditTrail, s.AuditTrail)
@@ -216,6 +295,45 @@ type SkillStore interface {
 	ListVersions(ctx context.Context, tenantID, skillID string) ([]*SkillDefinition, error)
 	Update(ctx context.Context, skill *SkillDefinition, expectedRevision uint64) error
 	CreateVersion(ctx context.Context, skill *SkillDefinition, expectedRevision uint64) error
+}
+
+// SkillVersionLifecycleStore extends SkillStore with CAP-STD-013 immutable version registration,
+// historical/latest lifecycle transitions enforcing strict contract-field immutability,
+// atomic dual-commit supersession (same-Skill or cross-Skill), and tenant-wide version enumeration.
+type SkillVersionLifecycleStore interface {
+	SkillStore
+	RegisterVersion(ctx context.Context, skill *SkillDefinition) error
+	UpdateVersionLifecycle(ctx context.Context, tenantID, skillID, version string, mutate func(*SkillDefinition) error) (*SkillDefinition, error)
+	RecordVersionSupersessionAtomic(ctx context.Context, tenantID, olderSkillID, olderVersion, newerSkillID, newerVersion string, mutate func(older, newer *SkillDefinition, allTenantVersions []*SkillDefinition) error) (*SkillDefinition, *SkillDefinition, error)
+	ListAllVersions(ctx context.Context, tenantID string) ([]*SkillDefinition, error)
+}
+
+// skillContractFieldsEqual verifies that a lifecycle metadata update did NOT mutate any immutable
+// Skill contract fields (purpose, behavior, schemas, mappings, deps, preconditions, constraints, boundary, version).
+func skillContractFieldsEqual(a, b *SkillDefinition) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.ID == b.ID &&
+		a.TenantID == b.TenantID &&
+		a.EnvironmentID == b.EnvironmentID &&
+		a.Name == b.Name &&
+		a.DisplayName == b.DisplayName &&
+		a.Purpose == b.Purpose &&
+		a.BehaviorSummary == b.BehaviorSummary &&
+		a.Version.SemVer == b.Version.SemVer &&
+		a.Version.VersionID == b.Version.VersionID &&
+		reflect.DeepEqual(a.Owner, b.Owner) &&
+		reflect.DeepEqual(a.IntendedConsumers, b.IntendedConsumers) &&
+		reflect.DeepEqual(a.InputSchema, b.InputSchema) &&
+		reflect.DeepEqual(a.OutputSchema, b.OutputSchema) &&
+		reflect.DeepEqual(a.ToolInputMappings, b.ToolInputMappings) &&
+		reflect.DeepEqual(a.ConsumerOutputMappings, b.ConsumerOutputMappings) &&
+		reflect.DeepEqual(a.ToolDependencies, b.ToolDependencies) &&
+		reflect.DeepEqual(a.SkillDependencies, b.SkillDependencies) &&
+		reflect.DeepEqual(a.Preconditions, b.Preconditions) &&
+		reflect.DeepEqual(a.Constraints, b.Constraints) &&
+		reflect.DeepEqual(a.Boundary, b.Boundary)
 }
 
 type skillStoreKey struct {
@@ -421,6 +539,161 @@ func (m *InMemorySkillStore) CreateVersion(ctx context.Context, skill *SkillDefi
 	m.latest[k] = cp
 	m.versions[vk] = cp.Clone()
 	return nil
+}
+
+func (m *InMemorySkillStore) RegisterVersion(ctx context.Context, skill *SkillDefinition) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := validateSkillStoreRecord(skill); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := skillStoreKey{tenantID: skill.TenantID, skillID: skill.ID}
+	existing, ok := m.latest[k]
+	if !ok {
+		return ErrSkillNotFound
+	}
+	if existing.EnvironmentID != skill.EnvironmentID {
+		return ErrCrossScopeBlocked
+	}
+	ver := strings.TrimSpace(skill.Version.SemVer)
+	vk := skillVersionKey{tenantID: skill.TenantID, skillID: skill.ID, version: ver}
+	if _, dup := m.versions[vk]; dup {
+		return ErrSkillVersionExists
+	}
+	cp := skill.Clone()
+	m.versions[vk] = cp.Clone()
+	if shouldAdvanceLatestVersion(existing.Version.SemVer, ver) {
+		prevSnap := existing.Clone()
+		prevSnap.Version.IsImmutable = true
+		m.versions[skillVersionKey{tenantID: prevSnap.TenantID, skillID: prevSnap.ID, version: prevSnap.Version.SemVer}] = prevSnap
+		m.latest[k] = cp
+	}
+	return nil
+}
+
+func (m *InMemorySkillStore) UpdateVersionLifecycle(
+	ctx context.Context,
+	tenantID, skillID, version string,
+	mutate func(*SkillDefinition) error,
+) (*SkillDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if mutate == nil {
+		return nil, ErrInvalidInput
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	vk := skillVersionKey{tenantID: strings.TrimSpace(tenantID), skillID: strings.TrimSpace(skillID), version: strings.TrimSpace(version)}
+	existing, ok := m.versions[vk]
+	if !ok {
+		return nil, ErrSkillNotFound
+	}
+	cand := existing.Clone()
+	if err := mutate(cand); err != nil {
+		return nil, err
+	}
+	if !skillContractFieldsEqual(existing, cand) {
+		return nil, ErrSkillImmutable
+	}
+	if err := validateSkillStoreRecord(cand); err != nil {
+		return nil, err
+	}
+	saved := cand.Clone()
+	m.versions[vk] = saved
+	k := skillStoreKey{tenantID: vk.tenantID, skillID: vk.skillID}
+	if lat, hasLat := m.latest[k]; hasLat && lat.Version.SemVer == vk.version {
+		m.latest[k] = saved.Clone()
+	}
+	return saved.Clone(), nil
+}
+
+func (m *InMemorySkillStore) RecordVersionSupersessionAtomic(
+	ctx context.Context,
+	tenantID, olderSkillID, olderVersion, newerSkillID, newerVersion string,
+	mutate func(older, newer *SkillDefinition, allTenantVersions []*SkillDefinition) error,
+) (*SkillDefinition, *SkillDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if mutate == nil {
+		return nil, nil, ErrInvalidInput
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tID := strings.TrimSpace(tenantID)
+	oldVK := skillVersionKey{tenantID: tID, skillID: strings.TrimSpace(olderSkillID), version: strings.TrimSpace(olderVersion)}
+	newVK := skillVersionKey{tenantID: tID, skillID: strings.TrimSpace(newerSkillID), version: strings.TrimSpace(newerVersion)}
+	if oldVK == newVK {
+		return nil, nil, ErrInvalidInput
+	}
+	oldExisting, okOld := m.versions[oldVK]
+	newExisting, okNew := m.versions[newVK]
+	if !okOld || !okNew {
+		return nil, nil, ErrSkillNotFound
+	}
+	allVers := make([]*SkillDefinition, 0)
+	for k, v := range m.versions {
+		if k.tenantID == tID {
+			allVers = append(allVers, v.Clone())
+		}
+	}
+	sort.Slice(allVers, func(i, j int) bool {
+		if allVers[i].ID != allVers[j].ID {
+			return allVers[i].ID < allVers[j].ID
+		}
+		return compareVersionStrings(allVers[i].Version.SemVer, allVers[j].Version.SemVer) < 0
+	})
+	oldCand := oldExisting.Clone()
+	newCand := newExisting.Clone()
+	if err := mutate(oldCand, newCand, allVers); err != nil {
+		return nil, nil, err
+	}
+	if !skillContractFieldsEqual(oldExisting, oldCand) || !skillContractFieldsEqual(newExisting, newCand) {
+		return nil, nil, ErrSkillImmutable
+	}
+	if err := validateSkillStoreRecord(oldCand); err != nil {
+		return nil, nil, err
+	}
+	if err := validateSkillStoreRecord(newCand); err != nil {
+		return nil, nil, err
+	}
+	savedOld := oldCand.Clone()
+	savedNew := newCand.Clone()
+	m.versions[oldVK] = savedOld
+	m.versions[newVK] = savedNew
+	if lat, hasLat := m.latest[skillStoreKey{tenantID: tID, skillID: oldVK.skillID}]; hasLat && lat.Version.SemVer == oldVK.version {
+		m.latest[skillStoreKey{tenantID: tID, skillID: oldVK.skillID}] = savedOld.Clone()
+	}
+	if lat, hasLat := m.latest[skillStoreKey{tenantID: tID, skillID: newVK.skillID}]; hasLat && lat.Version.SemVer == newVK.version {
+		m.latest[skillStoreKey{tenantID: tID, skillID: newVK.skillID}] = savedNew.Clone()
+	}
+	return savedOld.Clone(), savedNew.Clone(), nil
+}
+
+func (m *InMemorySkillStore) ListAllVersions(ctx context.Context, tenantID string) ([]*SkillDefinition, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tID := strings.TrimSpace(tenantID)
+	out := make([]*SkillDefinition, 0)
+	for k, v := range m.versions {
+		if k.tenantID == tID {
+			out = append(out, v.Clone())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return compareVersionStrings(out[i].Version.SemVer, out[j].Version.SemVer) < 0
+	})
+	return out, nil
 }
 
 // skillFileSnapshot is the strict on-disk schema for FileSkillStore.
@@ -743,6 +1016,114 @@ func (s *FileSkillStore) CreateVersion(ctx context.Context, skill *SkillDefiniti
 		return err
 	}
 	return s.persistCandidateLocked(cand)
+}
+
+func (s *FileSkillStore) RegisterVersion(ctx context.Context, skill *SkillDefinition) error {
+	if s == nil {
+		return ErrInvalidInput
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
+	cand := s.cloneMemLocked()
+	if err := cand.RegisterVersion(ctx, skill); err != nil {
+		return err
+	}
+	return s.persistCandidateLocked(cand)
+}
+
+func (s *FileSkillStore) UpdateVersionLifecycle(
+	ctx context.Context,
+	tenantID, skillID, version string,
+	mutate func(*SkillDefinition) error,
+) (*SkillDefinition, error) {
+	if s == nil {
+		return nil, ErrInvalidInput
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	cand := s.cloneMemLocked()
+	updated, err := cand.UpdateVersionLifecycle(ctx, tenantID, skillID, version, mutate)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.persistCandidateLocked(cand); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (s *FileSkillStore) RecordVersionSupersessionAtomic(
+	ctx context.Context,
+	tenantID, olderSkillID, olderVersion, newerSkillID, newerVersion string,
+	mutate func(older, newer *SkillDefinition, allTenantVersions []*SkillDefinition) error,
+) (*SkillDefinition, *SkillDefinition, error) {
+	if s == nil {
+		return nil, nil, ErrInvalidInput
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, nil, err
+	}
+	cand := s.cloneMemLocked()
+	older, newer, err := cand.RecordVersionSupersessionAtomic(ctx, tenantID, olderSkillID, olderVersion, newerSkillID, newerVersion, mutate)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.persistCandidateLocked(cand); err != nil {
+		return nil, nil, err
+	}
+	return older, newer, nil
+}
+
+func (s *FileSkillStore) ListAllVersions(ctx context.Context, tenantID string) ([]*SkillDefinition, error) {
+	if s == nil {
+		return nil, ErrSkillNotFound
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := acquireStudioFileLock(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	return s.mem.ListAllVersions(ctx, tenantID)
 }
 
 // -------------------------------------------------------------------------
@@ -1817,7 +2198,7 @@ func (s *SkillService) CreateSkillVersion(ctx context.Context, auth AuthContext,
 	if existing.Revision != req.ExpectedRevision {
 		return nil, NewConcurrencyConflictError(existing.ID, corrID)
 	}
-	if existing.FunctionalState == SkillStateSuperseded {
+	if existing.FunctionalState == SkillStateSuperseded || existing.FunctionalState == SkillStateRetiredReference {
 		return nil, NewImmutableAssetMutationError(existing.ID, string(existing.FunctionalState), corrID)
 	}
 	if compareVersionStrings(newVer, existing.Version.SemVer) <= 0 {
@@ -1833,6 +2214,14 @@ func (s *SkillService) CreateSkillVersion(ctx context.Context, auth AuthContext,
 		CreatedAt:   now,
 		IsImmutable: false,
 	}
+	// Clear prior version's CAP-STD-013 lifecycle notices, supersession links, and provenance on new draft (L2 P2-3).
+	next.Supersedes = ""
+	next.SupersededBy = ""
+	next.Supersession = Supersession{}
+	next.Deprecation = nil
+	next.DisabledNotice = nil
+	next.RetiredNotice = nil
+	next.VersionProvenance = nil
 	next.Revision = existing.Revision + 1
 	next.UpdatedAt = now
 	next.Provenance.UpdatedBy = auth.PrincipalID
@@ -2236,7 +2625,7 @@ func (s *SkillService) evaluateSkillContract(ctx context.Context, auth AuthConte
 
 			chk.LifecycleState = string(depSkill.FunctionalState)
 			switch depSkill.FunctionalState {
-			case SkillStateDraft, SkillStateReviewReady, SkillStatePartial, SkillStateDisabled:
+			case SkillStateDraft, SkillStateReviewReady, SkillStatePartial, SkillStateDisabled, SkillStateRetiredReference:
 				chk.Status = "unavailable"
 				chk.Reason = fmt.Sprintf("referenced skill %s is in state %q and cannot satisfy required dependency", depKey, depSkill.FunctionalState)
 				recordGap("unavailable-dependency")
@@ -2381,7 +2770,7 @@ func isAllowedSkillTransition(from, to SkillFunctionalState) bool {
 		return to == SkillStateDisabled || to == SkillStateSuperseded
 	case SkillStateDisabled:
 		return to == SkillStateDraft
-	case SkillStateSuperseded:
+	case SkillStateSuperseded, SkillStateRetiredReference:
 		return false
 	default:
 		return false
@@ -2389,23 +2778,47 @@ func isAllowedSkillTransition(from, to SkillFunctionalState) bool {
 }
 
 // wouldCreateSkillSupersessionCycle traverses the full transitive SupersededBy graph
-// to reject arbitrary N-node supersession cycles (P2-1).
+// (both bare skill IDs and CAP-STD-013 pinned id@version refs) to reject arbitrary N-node cycles (P2-1 / L2 P2-6).
 func (s *SkillService) wouldCreateSkillSupersessionCycle(ctx context.Context, tenantID, olderID, newerID string) bool {
-	if olderID == newerID {
-		return true
+	olderBase := strings.TrimSpace(olderID)
+	if idPart, _, ok := parseSkillVersionRef(olderBase); ok {
+		olderBase = idPart
 	}
-	visited := map[string]bool{olderID: true}
-	cur := newerID
+	newerCur := strings.TrimSpace(newerID)
+	if olderBase == "" || newerCur == "" {
+		return false
+	}
+	visited := map[string]bool{olderBase: true, strings.TrimSpace(olderID): true}
+	cur := newerCur
 	for cur != "" {
-		if visited[cur] {
-			return true
+		curID := cur
+		var (
+			sk  *SkillDefinition
+			err error
+		)
+		if idPart, verPart, ok := parseSkillVersionRef(cur); ok {
+			curID = idPart
+			if visited[cur] || visited[curID] {
+				return true
+			}
+			visited[cur] = true
+			visited[curID] = true
+			sk, err = s.store.GetByVersion(ctx, tenantID, idPart, verPart)
+		} else {
+			if visited[cur] {
+				return true
+			}
+			visited[cur] = true
+			sk, err = s.store.Get(ctx, tenantID, cur)
 		}
-		visited[cur] = true
-		sk, err := s.store.Get(ctx, tenantID, cur)
 		if err != nil || sk == nil {
 			return false
 		}
-		cur = strings.TrimSpace(sk.SupersededBy)
+		nextRef := strings.TrimSpace(sk.SupersededBy)
+		if nextRef == "" {
+			nextRef = strings.TrimSpace(sk.Supersession.SupersededBy)
+		}
+		cur = nextRef
 	}
 	return false
 }
@@ -2475,11 +2888,11 @@ func (s *SkillService) TransitionSkillState(ctx context.Context, auth AuthContex
 		if rErr != nil || repl == nil || !EnvironmentVisibleToCaller(auth, repl.EnvironmentID) || !dependencyEnvCompatible(existing.EnvironmentID, repl.EnvironmentID) {
 			return nil, nil, NewAssetNotFoundError(supersededBy, existing.TenantID, corrID)
 		}
-		if repl.FunctionalState == SkillStateDisabled || repl.FunctionalState == SkillStateSuperseded {
-			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("superseding Skill %q in state %q cannot replace %q", repl.ID, repl.FunctionalState, existing.ID), corrID, 400, false)
-		}
 		if s.wouldCreateSkillSupersessionCycle(ctx, existing.TenantID, existing.ID, repl.ID) {
 			return nil, nil, NewCircularSupersessionError(existing.ID, corrID)
+		}
+		if repl.FunctionalState == SkillStateDisabled || repl.FunctionalState == SkillStateSuperseded || repl.FunctionalState == SkillStateRetiredReference {
+			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("superseding Skill %q in state %q cannot replace %q", repl.ID, repl.FunctionalState, existing.ID), corrID, 400, false)
 		}
 	}
 
@@ -2493,7 +2906,7 @@ func (s *SkillService) TransitionSkillState(ctx context.Context, auth AuthContex
 	// P2-2: Freeze version immutability upon entering available, deprecated, or superseded
 	// (review-ready remains non-editable via !IsMutable() while still allowing review-ready -> draft/partial edits).
 	if req.TargetState == SkillStateAvailable ||
-		req.TargetState == SkillStateDeprecated || req.TargetState == SkillStateSuperseded {
+		req.TargetState == SkillStateDeprecated || req.TargetState == SkillStateSuperseded || req.TargetState == SkillStateRetiredReference {
 		updated.Version.IsImmutable = true
 	}
 	updated.Revision = existing.Revision + 1
@@ -2681,6 +3094,8 @@ func (s *SkillService) ProjectSkillForConsumer(ctx context.Context, auth AuthCon
 		depWarn = "Skill is deprecated; pinned version preserved without silent upgrade"
 	case SkillStateSuperseded:
 		depWarn = fmt.Sprintf("Skill is superseded by %q; pinned version preserved without silent upgrade", skill.SupersededBy)
+	case SkillStateRetiredReference:
+		depWarn = "Skill version is retired-reference; historical reference preserved read-only without silent upgrade"
 	}
 
 	aiRequired := skill.Constraints.IsAIPowered && !skill.Constraints.HasNonAIFallback
