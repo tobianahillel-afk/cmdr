@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:c05c20625f5da9bec0a4f9a79944033f73bd346fb46321dcd1e122deca2acc72",
+  "runtime_tree_digest": "sha256:d10e5709792b4aed36941931003020c7eaa58004c98596007bc3f0c00795ff54",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -26,10 +26,10 @@
       "go -C tools/cmdr-dev run . security-test-audit --root ../.. --measure --json"
     ],
     "test_results": {
-      "passed": 311,
+      "passed": 312,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 90.96,
+      "runtime_global_coverage_percent": 90.94,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },
@@ -41,7 +41,7 @@
   },
   "invariants": [
     "historical E10-STD-015A-LEDGER/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:c05c20625f5da9bec0a4f9a79944033f73bd346fb46321dcd1e122deca2acc72 matches current product-runtime/studio-catalog tree",
+    "in-flight runtime_tree_digest sha256:d10e5709792b4aed36941931003020c7eaa58004c98596007bc3f0c00795ff54 matches current product-runtime/studio-catalog tree",
     "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge CAP-STD-012 main SHA in follow-up settlement PR"
   ],
   "product_spec_mutated": false,

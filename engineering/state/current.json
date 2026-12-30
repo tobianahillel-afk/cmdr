@@ -19,7 +19,7 @@
   "execution": {
     "active_work_unit": "E10-STD-012A-IO",
     "preferred_next_unit": "E10-STD-012A-IO",
-    "selection_rule": "PR #285 settled CAP-STD-011 & all 8 Studio reverifications to 15/15 settled on main (9436971504b1f99e73b155d3b053c265455b6fea, PR CI 5/5 PASS; post-merge engineering-kernel 52652864220 PASS & joint-tree-tests 52652864129 PASS). Active net-new capability delivery: E10-STD-012A-IO (CAP-STD-012 Skill Input, Output and Parameter Contract, 0 OPEN-*, PR #286) with 9 in-flight Studio reverifications (E10-STD-001G/002E/003M/004M/005M/006C/010F/011B/015G-REVERIFY) to settle alongside CAP-STD-012 formal ledger onboarding (16/16) in post-merge settlement PR #287. Work graph holds 310 units (291 ACCEPTED). Global runtime coverage: 90.96%."
+    "selection_rule": "PR #285 settled CAP-STD-011 & all 8 Studio reverifications to 15/15 settled on main (9436971504b1f99e73b155d3b053c265455b6fea, PR CI 5/5 PASS; post-merge engineering-kernel 52652864220 PASS & joint-tree-tests 52652864129 PASS). Active net-new capability delivery: E10-STD-012A-IO (CAP-STD-012 Skill Input, Output and Parameter Contract, 0 OPEN-*, PR #286) with 9 in-flight Studio reverifications (E10-STD-001G/002E/003M/004M/005M/006C/010F/011B/015G-REVERIFY) to settle alongside CAP-STD-012 formal ledger onboarding (16/16) in post-merge settlement PR #287. Work graph holds 310 units (291 ACCEPTED). Global runtime coverage: 90.94%."
   },
   "reconciliation": {
     "required_on_resume": true,

@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 9,
     "ledgered_percent_of_catalog": 3.01,
-    "global_runtime_coverage_percent": 90.96,
+    "global_runtime_coverage_percent": 90.94,
     "work_graph_total_units": 310,
     "work_graph_accepted_units": 291
   },
@@ -3103,7 +3103,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
-        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage"
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "InspectSkillIOContract returns the Class 0 functional Skill I/O contract projection with explicit input/output mappings, masked Settings secret reference metadata, and locked non-execution/functional-only MarshalJSON invariants (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
@@ -3122,7 +3123,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
-        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit"
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "ValidateSkillIOBindings transitions missing required Skill inputs or unmapped required Tool parameters deterministically to missing-input with DefaultInvented=false and exercises all 6 canonical CAP-STD-012 §14 states with worst-state precedence (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
@@ -3141,7 +3143,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
-        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries"
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "Secret Reference bindings and Tool input mappings verify live against Platform Settings SecretReferenceAuthorizer, propagate pinned Tool SecretRefPolicy constraints onto mapped Skill inputs, fail closed to restricted-input on nil authorizer, revoked, expired, wrong-type, cross-scope, or plaintext values, and expose ONLY opaque ref IDs with owner=Settings and masked_value=*** (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
@@ -3161,7 +3164,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
-        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit"
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "Tool input mappings validate against exact pinned Tool input contracts with zero silent substitution or Tool invoke inheritance, while consumer output mappings validate against Skill.OutputSchema and pinned Tool output contracts (or OutputParameters fallback), rejecting type mismatches and auto-promotion targets as incompatible-output (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
@@ -3180,7 +3184,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_AcceptanceGiven123AndAllSixStates",
-        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage"
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "SuggestSkillIOMappings deterministically matches normalized names and compatible functional types across all 4 directions with AI off, marks secret-ref targets with RequiresSecretRef=true and SecretOwner=Settings, excludes forbidden auto-promotion consumer fields, and keeps Applied=false for manual designer opt-in (asserted in TestCAPSTD012_AcceptanceGiven123AndAllSixStates, TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
@@ -3199,7 +3204,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability",
-        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage"
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_MappingValidationAndHTTPExhaustiveCoverage",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "UpdateSkillIOMappingsDraft enforces expected_revision CAS and immutable-version guards, rejects all forbidden CAP-STD-012 §4 payload fields and plaintext secrets with HTTP 400, persists Skill I/O mappings and sanitized update-skill-io audit records durably in FileSkillStore, and recovers persisted records via ListIOAudit after cold restart (asserted in TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
@@ -3219,7 +3225,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries",
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability",
-        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit"
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_EdgeCasesOutputFallbackAndBoundedAudit",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "SkillIOService rejects missing permissions with 403, isolates cross-tenant and cross-environment skills and mapped Tools fail-closed, handles nil receivers cleanly, bounds volatile audit memory at 2048 records, and blocks Invoke/Execute/Run/Call/Trigger with HTTP 400 execution-blocked (asserted in TestCAPSTD012_GuardsForbiddenFieldsCASImmutabilityAuditAndDurability, TestCAPSTD012_DirectSecretRefMappingLifecycleAndSecurityBoundaries).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
@@ -3238,7 +3245,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_HTTPHTMLPRGCSRFOfflineAndPreservation",
-        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD012_UnifiedCMDRWorkspaceSkillIOEndToEnd"
+        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD012_UnifiedCMDRWorkspaceSkillIOEndToEnd",
+        "product-runtime/studio-catalog/skill_io_test.go::TestCAPSTD012_L2AdversarialRemediations"
       ],
       "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace HTTP/HTML routes hydrate CAP-STD-012 contracts on GET /studio/skills/{skill_id}, preserve existing tool_map_*/out_map_* entries on HTML PRG form edits without emitting raw secret literals, verify live Settings secrets on POST /studio/skills/io/validate, isolate cross-product callers with 403, block offline Class 2 mutations with 409 while permitting Class 1 checks, and permanently block all 5 execution verbs with 400 execution-blocked (asserted in TestCAPSTD012_HTTPHTMLPRGCSRFOfflineAndPreservation, TestCAPSTD012_UnifiedCMDRWorkspaceSkillIOEndToEnd).",
       "audited_commit": "9436971504b1f99e73b155d3b053c265455b6fea",
