@@ -3341,7 +3341,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_AcceptanceGiven2_IncompatibleDependenciesBlockAndAssessHonesty",
         "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_ComprehensiveEdgeCasesAndBranchCoverage",
-        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_L2RemediationRegressionSuite"
+        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_L2RemediationRegressionSuite",
+        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_CodexP2RemediationRegressionSuite"
       ],
       "expected_behavior": "AssessSkillCompatibility deterministically reports compatible/partial/unknown/stale/incompatible across direct and transitive Tool/Skill deps and live Platform Settings projections with zero silent substitution, hides cross-environment parent consumers via PermissionFilteredConsumers count, and CreateSkillVersion blocks review-ready/available promotion with PartialResult when required dependencies are incompatible, unknown, or stale (asserted in TestCAPSTD013_AcceptanceGiven2_IncompatibleDependenciesBlockAndAssessHonesty).",
       "audited_commit": "0139e473fd8879b5eb987aa6ac6ee4acef51ede6",
@@ -3400,7 +3401,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_LifecycleSeparationSupersessionCyclesAndColdRestart",
-        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_L2RemediationRegressionSuite"
+        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_L2RemediationRegressionSuite",
+        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_CodexP2RemediationRegressionSuite"
       ],
       "expected_behavior": "RecordVersionSupersessionAtomic atomically updates both older (SupersededBy) and newer (Supersedes) Skill versions for same-Skill and cross-Skill links, rejects self-supersession and 3-node same-Skill/cross-Skill cycles with ErrorCodeCircularSupersession, and enforces store-level contract field immutability returning ErrSkillImmutable on tamper attempts (asserted in TestCAPSTD013_LifecycleSeparationSupersessionCyclesAndColdRestart).",
       "audited_commit": "0139e473fd8879b5eb987aa6ac6ee4acef51ede6",
@@ -3420,7 +3422,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_LifecycleSeparationSupersessionCyclesAndColdRestart",
         "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_ComprehensiveEdgeCasesAndBranchCoverage",
-        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_L2RemediationRegressionSuite"
+        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_L2RemediationRegressionSuite",
+        "product-runtime/studio-catalog/skill_version_test.go::TestCAPSTD013_CodexP2RemediationRegressionSuite"
       ],
       "expected_behavior": "All Skill version snapshots, lifecycle notices, supersession links, and persisted SkillDefinition.AuditTrail entries survive FileSkillStore cold reload without latest/version snapshot drift and are returned chronologically by ListVersionAudit alongside bounded volatile compare/compatibility records (asserted in TestCAPSTD013_LifecycleSeparationSupersessionCyclesAndColdRestart, TestCAPSTD013_ComprehensiveEdgeCasesAndBranchCoverage).",
       "audited_commit": "0139e473fd8879b5eb987aa6ac6ee4acef51ede6",
