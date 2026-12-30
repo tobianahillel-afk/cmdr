@@ -450,6 +450,7 @@ type SkillVersionService struct {
 	outputContracts ToolOutputContractStore
 	boundaries      *DependencyBoundaryService
 	compositionSvc  *SkillCompositionService
+	ioSvc           *SkillIOService
 	now             func() time.Time
 
 	mu     sync.RWMutex
@@ -484,6 +485,14 @@ func (s *SkillVersionService) WithOutputContractStore(contracts ToolOutputContra
 func (s *SkillVersionService) WithSkillCompositionService(comp *SkillCompositionService) *SkillVersionService {
 	if s != nil {
 		s.compositionSvc = comp
+	}
+	return s
+}
+
+// WithSkillIOService attaches SkillIOService for live CAP-STD-012 candidate I/O mapping and output contract validation.
+func (s *SkillVersionService) WithSkillIOService(ioSvc *SkillIOService) *SkillVersionService {
+	if s != nil {
+		s.ioSvc = ioSvc
 	}
 	return s
 }
@@ -2015,6 +2024,64 @@ func (s *SkillVersionService) evaluateSkillDependenciesForCompatibility(
 	return depItems, unresolved, overall, hasStale
 }
 
+func (s *SkillVersionService) evaluateCandidateIOContract(
+	ctx context.Context,
+	auth AuthContext,
+	sk *SkillDefinition,
+	tenantID, effEnv, refPrefix string,
+) ([]SkillDependencyCompatibilityItem, []string, SkillCompatibilityStatus) {
+	if sk == nil || (len(sk.ToolInputMappings) == 0 && len(sk.ConsumerOutputMappings) == 0) {
+		return nil, nil, SkillCompatCompatible
+	}
+	ioSvc := s.ioSvc
+	if ioSvc == nil {
+		ioSvc = NewSkillIOService(s.skillStore, s.toolStore, s.outputContracts, nil).WithClock(s.now)
+	}
+	_, _, issues, _, _, _, _ := ioSvc.evaluateMappingsAndOutputs(ctx, auth, sk, tenantID, effEnv, nil, nil, nil, nil, false)
+	if len(issues) == 0 {
+		return nil, nil, SkillCompatCompatible
+	}
+	var items []SkillDependencyCompatibilityItem
+	var unres []string
+	seen := make(map[string]bool)
+	overall := SkillCompatCompatible
+	for _, iss := range issues {
+		if strings.ToLower(strings.TrimSpace(iss.Severity)) != "error" {
+			continue
+		}
+		st := SkillCompatIncompatible
+		if iss.Code == "secret-authority-unavailable" {
+			st = SkillCompatUnknown
+		}
+		overall = mergeSkillCompat(overall, st)
+		ref := strings.TrimSpace(iss.MappingRef)
+		if ref == "" {
+			ref = strings.TrimSpace(iss.Field)
+		}
+		if ref == "" {
+			ref = iss.Code
+		}
+		uk := refPrefix + "io-mapping:" + ref
+		if !seen[uk] {
+			seen[uk] = true
+			unres = append(unres, uk)
+		}
+		items = append(items, SkillDependencyCompatibilityItem{
+			Kind:                refPrefix + "io-mapping",
+			RefID:               ref,
+			PinnedVersion:       sk.Version.SemVer,
+			Optional:            false,
+			Status:              st,
+			LifecycleState:      string(iss.State),
+			ToolInvokeInherited: false,
+			Substituted:         false,
+			Reason:              iss.Message,
+		})
+	}
+	sort.Strings(unres)
+	return items, unres, overall
+}
+
 func ternarySkillCompat(cond bool, t, f SkillCompatibilityStatus) SkillCompatibilityStatus {
 	if cond {
 		return t
@@ -2050,21 +2117,94 @@ func (s *SkillVersionService) AssessSkillCompatibility(
 	}
 
 	now := s.nowUTC()
+	var targetSk *SkillDefinition
 	var targetCmp *CompareSkillVersionsResult
 	targetVer := strings.TrimSpace(req.TargetVersion)
 	if targetVer != "" {
 		if !isStrictPinnedSkillSemVer(targetVer) {
 			return nil, NewError(ErrorCodeInvalidInput, "target_version must be an explicit pinned semantic version", corr, 400, false)
 		}
-		targetSk, _, tErr := s.resolveScopedVersion(ctx, auth, tenantID, sk.ID, targetVer, reqEnv, corr)
+		resolvedTarget, _, tErr := s.resolveScopedVersion(ctx, auth, tenantID, sk.ID, targetVer, reqEnv, corr)
 		if tErr != nil {
 			return nil, tErr
 		}
+		targetSk = resolvedTarget
 		targetCmp = s.computeDeterministicComparison(sk, targetSk, corr, now)
 	}
 
 	depItems, unresolvedDeps, overall, hasStale := s.evaluateSkillDependenciesForCompatibility(ctx, auth, sk, tenantID, effEnv, corr, now)
+	// Codex P2-1: Validate declared I/O mappings & consumer outputs against pinned Tool & Skill contracts.
+	ioItems, ioUnres, ioOverall := s.evaluateCandidateIOContract(ctx, auth, sk, tenantID, effEnv, "")
+	if len(ioItems) > 0 {
+		depItems = append(depItems, ioItems...)
+		unresolvedDeps = append(unresolvedDeps, ioUnres...)
+		overall = mergeSkillCompat(overall, ioOverall)
+	}
+
+	// Codex P2-2: Include migration target's lifecycle, dependency, and I/O compatibility (not just structural diff!).
+	targetIncompatible := false
+	if targetSk != nil {
+		targetStateStatus := SkillCompatCompatible
+		switch targetSk.FunctionalState {
+		case SkillStateDisabled, SkillStateRetiredReference, SkillStateDraft, SkillStatePartial, SkillStateSuperseded:
+			targetStateStatus = SkillCompatIncompatible
+			targetIncompatible = true
+			unresolvedDeps = append(unresolvedDeps, fmt.Sprintf("target:%s@%s(%s)", targetSk.ID, targetSk.Version.SemVer, targetSk.FunctionalState))
+		case SkillStateDeprecated, SkillStateReviewReady:
+			targetStateStatus = SkillCompatPartial
+		}
+		if targetStateStatus != SkillCompatCompatible {
+			overall = mergeSkillCompat(overall, targetStateStatus)
+			depItems = append(depItems, SkillDependencyCompatibilityItem{
+				Kind:                "target-version",
+				RefID:               targetSk.ID,
+				PinnedVersion:       targetSk.Version.SemVer,
+				Optional:            false,
+				Status:              targetStateStatus,
+				LifecycleState:      string(targetSk.FunctionalState),
+				ToolInvokeInherited: false,
+				Substituted:         false,
+				Reason:              fmt.Sprintf("Migration target %s@%s is in lifecycle state %q", targetSk.ID, targetSk.Version.SemVer, targetSk.FunctionalState),
+			})
+		}
+		tDeps, tUnres, tOverall, tStale := s.evaluateSkillDependenciesForCompatibility(ctx, auth, targetSk, tenantID, effEnv, corr, now)
+		if tStale {
+			hasStale = true
+		}
+		overall = mergeSkillCompat(overall, tOverall)
+		if tOverall == SkillCompatIncompatible {
+			targetIncompatible = true
+		}
+		for _, td := range tDeps {
+			if td.Status != SkillCompatCompatible {
+				td.Kind = "target-" + td.Kind
+				depItems = append(depItems, td)
+			}
+		}
+		for _, u := range tUnres {
+			unresolvedDeps = append(unresolvedDeps, "target:"+u)
+		}
+		tIOItems, tIOUnres, tIOOverall := s.evaluateCandidateIOContract(ctx, auth, targetSk, tenantID, effEnv, "target-")
+		if len(tIOItems) > 0 {
+			depItems = append(depItems, tIOItems...)
+			unresolvedDeps = append(unresolvedDeps, tIOUnres...)
+			overall = mergeSkillCompat(overall, tIOOverall)
+			if tIOOverall == SkillCompatIncompatible {
+				targetIncompatible = true
+			}
+		}
+	}
+	sort.Strings(unresolvedDeps)
+
 	consumerItems, unresolvedCons, staleCons, filteredCons := s.evaluateConsumersForSkill(ctx, auth, tenantID, sk, targetCmp)
+	if targetIncompatible && targetSk != nil {
+		for i := range consumerItems {
+			if consumerItems[i].Status != "incompatible" {
+				consumerItems[i].Status = "incompatible"
+				consumerItems[i].Note = fmt.Sprintf("Migration target %s@%s is unavailable or incompatible (state=%s); pinned version %s preserved without silent upgrade.", targetSk.ID, targetSk.Version.SemVer, targetSk.FunctionalState, sk.Version.SemVer)
+			}
+		}
+	}
 	// Honest lifecycle & consumer compatibility aggregation (L2 P1-1: never fabricate compatible for disabled/retired or incompatible consumers).
 	switch sk.FunctionalState {
 	case SkillStateDisabled, SkillStateRetiredReference:
@@ -2377,8 +2517,15 @@ func (s *SkillVersionService) CreateSkillVersion(
 	cand.DisabledNotice = nil
 	cand.RetiredNotice = nil
 
-	// CAP-STD-013 §25 Given 2: Evaluate deterministic dependency compatibility BEFORE persisting!
+	// CAP-STD-013 §25 Given 2 + CAP-STD-012 §17: Evaluate deterministic dependency AND I/O mapping contract compatibility BEFORE persisting!
 	depItems, unresolvedDeps, depOverall, hasStale := s.evaluateSkillDependenciesForCompatibility(ctx, auth, cand, tenantID, effEnv, corr, now)
+	ioItems, ioUnres, ioOverall := s.evaluateCandidateIOContract(ctx, auth, cand, tenantID, effEnv, "")
+	if len(ioItems) > 0 {
+		depItems = append(depItems, ioItems...)
+		unresolvedDeps = append(unresolvedDeps, ioUnres...)
+		sort.Strings(unresolvedDeps)
+		depOverall = mergeSkillCompat(depOverall, ioOverall)
+	}
 	compatRes := &SkillCompatibilityAssessmentResult{
 		AssessmentID:                   s.nextID("compat-std013"),
 		SkillID:                        cand.ID,
@@ -2472,7 +2619,7 @@ func (s *SkillVersionService) CreateSkillVersion(
 		Actor:         actor,
 		Reason:        reason,
 		OldMetadata:   fmt.Sprintf("base_version=%s;state=%s", baseSk.Version.SemVer, baseSk.FunctionalState),
-		NewMetadata:   fmt.Sprintf("version=%s;state=%s;compat=%s;verdict=%s", newVer, targetState, depOverall, cmp.Verdict),
+		NewMetadata:   fmt.Sprintf("version=%s;state=%s;compat=%s;verdict=%s;deps=%s", newVer, targetState, depOverall, cmp.Verdict, encodeAuditDeps(depSnap)),
 		Version:       newVer,
 		TenantID:      tenantID,
 		EnvironmentID: cand.EnvironmentID,
@@ -2621,7 +2768,7 @@ func (s *SkillVersionService) DeprecateSkillVersion(
 			Actor:         actor,
 			Reason:        reason,
 			OldMetadata:   "state=" + string(oldState),
-			NewMetadata:   fmt.Sprintf("state=deprecated,replacement=%s@%s,no_silent_upgrade=true,migration_link_missing=%t", repSkillID, repVer, migMissing),
+			NewMetadata:   fmt.Sprintf("state=deprecated;replacement=%s@%s;no_silent_upgrade=true;migration_link_missing=%t;deps=%s", repSkillID, repVer, migMissing, encodeAuditDeps(snapshotSkillDependencyRefs(sk))),
 			Version:       sk.Version.SemVer,
 			TenantID:      tenantID,
 			EnvironmentID: sk.EnvironmentID,
@@ -2806,7 +2953,7 @@ func (s *SkillVersionService) SupersedeSkillVersion(
 				Actor:           actor,
 				Reason:          reason,
 				OldMetadata:     "state=" + string(oldState),
-				NewMetadata:     "state=superseded,superseded_by=" + supRef,
+				NewMetadata:     fmt.Sprintf("state=superseded;superseded_by=%s;deps=%s", supRef, encodeAuditDeps(snapshotSkillDependencyRefs(newer))),
 				Version:         older.Version.SemVer,
 				TenantID:        tenantID,
 				EnvironmentID:   older.EnvironmentID,
@@ -2962,7 +3109,7 @@ func (s *SkillVersionService) applyDisableOrRetire(
 			Actor:         actor,
 			Reason:        reason,
 			OldMetadata:   "state=" + string(oldState),
-			NewMetadata:   fmt.Sprintf("state=%s,historical_ref_resolvable=true", targetState),
+			NewMetadata:   fmt.Sprintf("state=%s;historical_ref_resolvable=true;deps=%s", targetState, encodeAuditDeps(snapshotSkillDependencyRefs(sk))),
 			Version:       sk.Version.SemVer,
 			TenantID:      tenantID,
 			EnvironmentID: sk.EnvironmentID,
@@ -3004,6 +3151,31 @@ func isPersistedSkillVersionAuditAction(action string) bool {
 	}
 }
 
+func encodeAuditDeps(deps []string) string {
+	if len(deps) == 0 {
+		return "none"
+	}
+	return strings.Join(deps, "|")
+}
+
+func decodeAuditDeps(raw string) ([]string, bool) {
+	tr := strings.TrimSpace(raw)
+	if tr == "" {
+		return nil, false
+	}
+	if tr == "none" {
+		return []string{}, true
+	}
+	parts := strings.Split(tr, "|")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if pt := strings.TrimSpace(p); pt != "" {
+			out = append(out, pt)
+		}
+	}
+	return out, true
+}
+
 func extractAuditKV(meta, key string) string {
 	for _, seg := range strings.FieldsFunc(meta, func(r rune) bool { return r == ';' || r == ',' }) {
 		seg = strings.TrimSpace(seg)
@@ -3015,6 +3187,10 @@ func extractAuditKV(meta, key string) string {
 }
 
 func hydratePersistedSkillVersionAudit(sk *SkillDefinition, ae AuditRecord) SkillVersionAuditRecord {
+	depSnap, hasRecordedDeps := decodeAuditDeps(extractAuditKV(ae.NewMetadata, "deps"))
+	if !hasRecordedDeps {
+		depSnap = snapshotSkillDependencyRefs(sk)
+	}
 	rec := SkillVersionAuditRecord{
 		EventID:            fmt.Sprintf("persisted-%s-%s-%d", sk.ID, ae.Action, ae.Timestamp.UnixNano()),
 		Action:             ae.Action,
@@ -3024,7 +3200,7 @@ func hydratePersistedSkillVersionAudit(sk *SkillDefinition, ae AuditRecord) Skil
 		OldVersion:         ae.Version,
 		ActorPrincipalID:   ae.Actor,
 		Reason:             ae.Reason,
-		DependencySnapshot: snapshotSkillDependencyRefs(sk),
+		DependencySnapshot: depSnap,
 		SupersessionRef:    ae.SupersessionRef,
 		CorrelationID:      ae.CorrelationID,
 		Timestamp:          ae.Timestamp,

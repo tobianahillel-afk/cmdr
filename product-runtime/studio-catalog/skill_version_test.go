@@ -23,9 +23,12 @@ type capSTD013Fixture struct {
 	unifiedStore *UnifiedStudioStore
 	outStore     *FileToolOutputContractStore
 	depProj      *platformsettings.DependencyProjectionService
+	secSvc       *platformsettings.SecretReferenceService
+	secAuth      *PlatformSettingsSecretAuthorizer
 	boundaries   *DependencyBoundaryService
 	skillSvc     *SkillService
 	compSvc      *SkillCompositionService
+	ioSvc        *SkillIOService
 	verSvc       *SkillVersionService
 	authManage   AuthContext
 	authReadOnly AuthContext
@@ -56,24 +59,46 @@ func newCAPSTD013Fixture(t *testing.T) *capSTD013Fixture {
 		t.Fatalf("NewFileToolOutputContractStore: %v", err)
 	}
 	depProj := platformsettings.NewDependencyProjectionService(platformsettings.NewInMemoryDependencyProjectionStore()).WithClock(f.clock)
-	boundaries := NewDependencyBoundaryService(NewDependencyBindingStore(), depProj, nil).
+	secStore, err := platformsettings.NewFileSecretReferenceStore(filepath.Join(dir, "secrets.json"))
+	if err != nil {
+		t.Fatalf("NewFileSecretReferenceStore: %v", err)
+	}
+	govGate := platformsettings.NewDefaultClass2GovernanceGate()
+	govGate.AllowScope("tenant-013", "env-prod", platformsettings.ActionSecretRegister)
+	consPol := platformsettings.NewDefaultConsumerAccessPolicy()
+	consPol.Allow("tenant-013", "env-prod", "cmdr-studio", "", "studio", "validate-binding")
+	consPol.Allow("tenant-013", "env-prod", "cmdr-studio", "", "", "validate-binding")
+	secSvc := platformsettings.NewSecretReferenceService(secStore).
+		WithClock(f.clock).
+		WithSoDPolicy(platformsettings.CreatorDistinctSoDPolicy{}).
+		WithStepUpPolicy(platformsettings.DefaultStepUpPolicy{MaxAge: 15 * time.Minute}).
+		WithClass2GovernanceGate(govGate).
+		WithConsumerAccessPolicy(consPol).
+		WithTechnicalOwnerAuthorizer(platformsettings.NewDefaultTechnicalOwnerAuthorizer())
+	secAuth := NewPlatformSettingsSecretAuthorizer(secSvc)
+	boundaries := NewDependencyBoundaryService(NewDependencyBindingStore(), depProj, secSvc).
 		WithUnifiedStore(unifiedStore).
 		WithClock(f.clock)
 
 	skillSvc := NewSkillService(skillStore, unifiedStore.ToolStore()).WithClock(f.clock)
 	compSvc := NewSkillCompositionService(skillStore, unifiedStore.ToolStore(), boundaries).WithClock(f.clock)
+	ioSvc := NewSkillIOService(skillStore, unifiedStore.ToolStore(), outStore, secAuth).WithClock(f.clock)
 	verSvc := NewSkillVersionService(skillStore, unifiedStore.ToolStore(), boundaries).
 		WithOutputContractStore(outStore).
 		WithSkillCompositionService(compSvc).
+		WithSkillIOService(ioSvc).
 		WithClock(f.clock)
 
 	f.skillStore = skillStore
 	f.unifiedStore = unifiedStore
 	f.outStore = outStore
 	f.depProj = depProj
+	f.secSvc = secSvc
+	f.secAuth = secAuth
 	f.boundaries = boundaries
 	f.skillSvc = skillSvc
 	f.compSvc = compSvc
+	f.ioSvc = ioSvc
 	f.verSvc = verSvc
 
 	f.authManage = NewAuthContext("designer-013", "tenant-013", []string{"tenant-013"},
@@ -473,8 +498,26 @@ func TestCAPSTD013_AcceptanceGiven3_DeterministicAIOffComparisonMatrix(t *testin
 	ctx := context.Background()
 
 	f.seedTool(t, "tool-a", "1.0.0", "env-prod", ToolStateAvailableReference, nil)
-	f.seedTool(t, "tool-a", "2.0.0", "env-prod", ToolStateAvailableReference, nil)
+	f.seedTool(t, "tool-a", "2.0.0", "env-prod", ToolStateAvailableReference, func(td *ToolDefinition) {
+		td.InputContract.Parameters[0].FunctionalType = FunctionalTypeEntityRef
+	})
 	f.seedTool(t, "tool-b", "1.0.0", "env-prod", ToolStateAvailableReference, nil)
+	setSecAuth := platformsettings.NewAuthContext("designer-013", "tenant-013",
+		platformsettings.PermPlatformSettingsTenantRead,
+		platformsettings.PermPlatformSettingsEnvironmentRead,
+		platformsettings.PermPlatformSettingsSecretRefRead,
+		platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(f.now, "stepup-013-g3")
+	if _, errEnv := f.secSvc.RegisterSecretReference(ctx, setSecAuth, platformsettings.RegisterSecretReferenceRequest{
+		RefID: "sec-1", TenantID: "tenant-013", EnvironmentID: "env-prod", Purpose: "Test API key",
+		SecretType: "api-key", OpaqueLocator: "opaque:sec-1", AllowedConsumers: []string{"cmdr-studio"},
+		AllowedScopes: []string{"studio"}, InitialState: platformsettings.SecretRefStateActive,
+		ExpiresAt: f.now.Add(24 * time.Hour), Reason: "seed sec-1 for Given 3",
+	}); errEnv != nil {
+		t.Fatalf("RegisterSecretReference sec-1: %v", errEnv)
+	}
+	ctx = attachVerifiedStudioConsumerContext(ctx, f.authManage, "env-prod")
 	f.seedAvailableSkill(t, "sk-sub", "1.0.0", "env-prod", f.authManage, nil, nil)
 	if _, errEnv := f.verSvc.CreateSkillVersion(ctx, f.authManage, CreateSkillVersionedRequest{
 		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "sk-sub",
@@ -510,7 +553,7 @@ func TestCAPSTD013_AcceptanceGiven3_DeterministicAIOffComparisonMatrix(t *testin
 			{SkillID: "sk-sub", PinnedVersion: "2.0.0", Required: true},
 		},
 		ToolInputMappings: []SkillToolInputMapping{
-			{ToolID: "tool-a", ToolVersion: "2.0.0", TargetParameter: "api_secret", SourceKind: SkillIOMappingSourceSecretRef, SecretRef: &SecretReference{RefID: "sec-1", Owner: "Settings", TenantID: "tenant-013", EnvironmentID: "env-prod"}, Required: true},
+			{ToolID: "tool-a", ToolVersion: "2.0.0", TargetParameter: "api_secret", SourceKind: SkillIOMappingSourceSecretRef, SecretRef: &SecretReference{RefID: "sec-1", Owner: "Settings", SecretType: "api-key", TenantID: "tenant-013", EnvironmentID: "env-prod"}, Required: true},
 			{ToolID: "tool-a", ToolVersion: "2.0.0", TargetParameter: "host_id", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "host_id", Required: true},
 		},
 		ConsumerOutputMappings: []SkillConsumerOutputMapping{
@@ -1201,7 +1244,11 @@ func TestCAPSTD013_ComprehensiveEdgeCasesAndBranchCoverage(t *testing.T) {
 	}
 
 	// 3. CreateSkillVersion full override & validation negative matrix
-	f.seedTool(t, "tool-e1", "1.0.0", "env-prod", ToolStateDeprecated, nil)
+	f.seedTool(t, "tool-e1", "1.0.0", "env-prod", ToolStateDeprecated, func(td *ToolDefinition) {
+		td.InputContract.Parameters = []InputParameterDefinition{
+			{Name: "host_id", FunctionalType: FunctionalTypeString, Required: true},
+		}
+	})
 	f.seedAvailableSkill(t, "skill-edge", "1.0.0", "env-prod", f.authManage,
 		[]SkillToolDependencyRef{{ToolID: "tool-e1", PinnedVersion: "1.0.0", Required: false}}, nil)
 
@@ -1703,5 +1750,162 @@ func TestCAPSTD013_L2RemediationRegressionSuite(t *testing.T) {
 	gNewHTML := getHTTP("/studio/skills/skill-stg?version=2.0.0", "text/html")
 	if !strings.Contains(gOldHTML.Body.String(), `href="/studio/skills/skill-stg?version=2.0.0"`) || !strings.Contains(gNewHTML.Body.String(), `href="/studio/skills/skill-stg?version=1.0.0"`) {
 		t.Fatalf("P2-2: Supersedes/SupersededBy links not rendered with ?version= query param")
+	}
+}
+
+// TestCAPSTD013_CodexP2RemediationRegressionSuite locks in adversarial regressions for all 3 PR #288 Codex P2 findings:
+//   - Codex P2-1: Validate candidate I/O mappings & consumer outputs before promoting review-ready/available versions
+//   - Codex P2-2: Aggregate migration TargetVersion lifecycle, dependency, and I/O compatibility in AssessSkillCompatibility
+//   - Codex P2-3: Preserve exact recorded DependencySnapshot across live reads, ring eviction, and cold restarts
+func TestCAPSTD013_CodexP2RemediationRegressionSuite(t *testing.T) {
+	f := newCAPSTD013Fixture(t)
+	ctx := attachVerifiedStudioConsumerContext(context.Background(), f.authManage, "env-prod")
+
+	f.seedTool(t, "tool-cx1", "1.0.0", "env-prod", ToolStateAvailableReference, nil)
+	f.seedTool(t, "tool-cx2", "2.0.0", "env-prod", ToolStateAvailableReference, nil)
+	f.seedTool(t, "tool-cx-dis", "1.0.0", "env-prod", ToolStateDisabled, nil)
+
+	// --- Codex P2-1: Dangling Skill input or invalid output mapping MUST block available/review-ready CreateSkillVersion ---
+	f.seedAvailableSkill(t, "skill-cx1", "1.0.0", "env-prod", f.authManage,
+		[]SkillToolDependencyRef{{ToolID: "tool-cx1", PinnedVersion: "1.0.0", Required: true}}, nil)
+
+	// Remove host_id from InputSchema while retaining a ToolInputMapping referencing skill_input_name="host_id"!
+	_, errEnv := f.verSvc.CreateSkillVersion(ctx, f.authManage, CreateSkillVersionedRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx1",
+		BaseVersion: "1.0.0", NewVersion: "2.0.0", TargetState: SkillStateAvailable,
+		InputSchema: []Parameter{{Name: "other_field", Type: "string", Required: true}},
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-cx1", ToolVersion: "1.0.0", TargetParameter: "host_id", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "host_id", Required: true},
+		},
+		Reason: "must block dangling skill_input_name mapping",
+	})
+	if errEnv == nil || errEnv.HTTPStatus != 400 || errEnv.PartialResult == nil {
+		t.Fatalf("Codex P2-1: expected 400 + PartialResult blocking dangling I/O mapping, got %+v", errEnv)
+	}
+	pr, ok := errEnv.PartialResult.(*SkillCompatibilityAssessmentResult)
+	if !ok || pr.OverallCompatibility != SkillCompatIncompatible || len(pr.UnresolvedDependencies) == 0 {
+		t.Fatalf("Codex P2-1: expected incompatible PartialResult with io-mapping issue, got %+v", pr)
+	}
+
+	// Draft creation with dangling mapping IS permitted so AssessSkillCompatibility reports honest incompatible!
+	if _, errEnv := f.verSvc.CreateSkillVersion(ctx, f.authManage, CreateSkillVersionedRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx1",
+		BaseVersion: "1.0.0", NewVersion: "2.0.1", TargetState: SkillStateDraft,
+		InputSchema: []Parameter{{Name: "other_field", Type: "string", Required: true}},
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-cx1", ToolVersion: "1.0.0", TargetParameter: "host_id", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "host_id", Required: true},
+		},
+		Reason: "draft with dangling mapping",
+	}); errEnv != nil {
+		t.Fatalf("create draft 2.0.1: %v", errEnv)
+	}
+	draftCompat, errEnv := f.verSvc.AssessSkillCompatibility(ctx, f.authReadOnly, AssessSkillCompatibilityRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx1", SkillVersion: "2.0.1",
+	})
+	if errEnv != nil || draftCompat.OverallCompatibility != SkillCompatIncompatible {
+		t.Fatalf("Codex P2-1: AssessSkillCompatibility on draft with dangling I/O mapping must be incompatible, got %+v err=%v", draftCompat, errEnv)
+	}
+
+	// Unconfigured secret authorizer marks secret-ref mapping as unknown (still blocking available promotion fail-closed!)
+	noSecVerSvc := NewSkillVersionService(f.skillStore, f.unifiedStore.ToolStore(), f.boundaries).WithClock(f.clock)
+	if _, errEnv := noSecVerSvc.CreateSkillVersion(ctx, f.authManage, CreateSkillVersionedRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx1",
+		BaseVersion: "1.0.0", NewVersion: "2.0.2", TargetState: SkillStateAvailable,
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-cx1", ToolVersion: "1.0.0", TargetParameter: "api_secret", SourceKind: SkillIOMappingSourceSecretRef, SecretRef: &SecretReference{RefID: "sec-missing", Owner: "Settings", TenantID: "tenant-013", EnvironmentID: "env-prod"}, Required: true},
+		},
+		Reason: "must block unverified secret-ref without authorizer",
+	}); errEnv == nil || errEnv.HTTPStatus != 400 {
+		t.Fatalf("Codex P2-1: expected 400 blocking secret-ref when secret authorizer unavailable, got %+v", errEnv)
+	}
+
+	// --- Codex P2-2: AssessSkillCompatibility aggregates TargetVersion lifecycle, dependencies, and I/O ---
+	f.seedAvailableSkill(t, "skill-cx2", "1.0.0", "env-prod", f.authManage,
+		[]SkillToolDependencyRef{{ToolID: "tool-cx1", PinnedVersion: "1.0.0", Required: true}}, nil)
+	// Create 1.0.1 with IDENTICAL contract (0 breaking structural diffs!), then DISABLE 1.0.1!
+	if _, errEnv := f.verSvc.CreateSkillVersion(ctx, f.authManage, CreateSkillVersionedRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx2",
+		BaseVersion: "1.0.0", NewVersion: "1.0.1", TargetState: SkillStateAvailable, Reason: "identical contract v1.0.1",
+	}); errEnv != nil {
+		t.Fatalf("create skill-cx2@1.0.1: %v", errEnv)
+	}
+	if _, errEnv := f.verSvc.DisableSkillVersion(ctx, f.authManage, SkillVersionLifecycleActionRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx2", SkillVersion: "1.0.1", Reason: "disable target",
+	}); errEnv != nil {
+		t.Fatalf("disable skill-cx2@1.0.1: %v", errEnv)
+	}
+	// Assess 1.0.0 -> TargetVersion 1.0.1 (identical contract, disabled target): MUST be incompatible + ui_state=partial + incompatible consumers!
+	migDis, errEnv := f.verSvc.AssessSkillCompatibility(ctx, f.authReadOnly, AssessSkillCompatibilityRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx2", SkillVersion: "1.0.0", TargetVersion: "1.0.1",
+	})
+	if errEnv != nil || migDis.OverallCompatibility != SkillCompatIncompatible || migDis.UIState != "partial" {
+		t.Fatalf("Codex P2-2: disabled migration target must yield incompatible/partial, got %+v err=%v", migDis, errEnv)
+	}
+	if len(migDis.ConsumerResults) == 0 || migDis.ConsumerResults[0].Status != "incompatible" {
+		t.Fatalf("Codex P2-2: consumer impact must reflect disabled target incompatibility, got %+v", migDis.ConsumerResults)
+	}
+	// Also verify draft target with disabled Tool dep + dangling I/O reports incompatible!
+	if _, errEnv := f.verSvc.CreateSkillVersion(ctx, f.authManage, CreateSkillVersionedRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx2",
+		BaseVersion: "1.0.0", NewVersion: "1.0.2", TargetState: SkillStateDraft,
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: "tool-cx-dis", PinnedVersion: "1.0.0", Required: true}},
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-cx1", ToolVersion: "1.0.0", TargetParameter: "host_id", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "ghost_input", Required: true},
+		},
+		Reason: "draft target with broken dep and dangling io",
+	}); errEnv != nil {
+		t.Fatalf("create skill-cx2@1.0.2: %v", errEnv)
+	}
+	migBroken, errEnv := f.verSvc.AssessSkillCompatibility(ctx, f.authReadOnly, AssessSkillCompatibilityRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx2", SkillVersion: "1.0.0", TargetVersion: "1.0.2",
+	})
+	if errEnv != nil || migBroken.OverallCompatibility != SkillCompatIncompatible {
+		t.Fatalf("Codex P2-2: broken target dep/io must yield incompatible, got %+v err=%v", migBroken, errEnv)
+	}
+
+	// --- Codex P2-3: Supersession audit preserves exact recorded DependencySnapshot across live + cold reload ---
+	f.seedAvailableSkill(t, "skill-cx3", "1.0.0", "env-prod", f.authManage,
+		[]SkillToolDependencyRef{{ToolID: "tool-cx1", PinnedVersion: "1.0.0", Required: true}}, nil)
+	if _, errEnv := f.verSvc.CreateSkillVersion(ctx, f.authManage, CreateSkillVersionedRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx3",
+		BaseVersion: "1.0.0", NewVersion: "2.0.0", TargetState: SkillStateAvailable,
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: "tool-cx2", PinnedVersion: "2.0.0", Required: true}},
+		Reason:           "v2 switches to tool-cx2@2.0.0",
+	}); errEnv != nil {
+		t.Fatalf("create skill-cx3@2.0.0: %v", errEnv)
+	}
+	if _, errEnv := f.verSvc.SupersedeSkillVersion(ctx, f.authManage, SupersedeSkillVersionRequest{
+		TenantRef: "tenant-013", EnvironmentID: "env-prod", SkillID: "skill-cx3",
+		OlderVersion: "1.0.0", NewerVersion: "2.0.0", Reason: "supersede with different deps",
+	}); errEnv != nil {
+		t.Fatalf("supersede skill-cx3 1->2: %v", errEnv)
+	}
+	liveAud, errEnv := f.verSvc.ListVersionAudit(ctx, f.authReadOnly, "tenant-013", "skill-cx3")
+	if errEnv != nil {
+		t.Fatalf("live ListVersionAudit: %v", errEnv)
+	}
+	var liveSnap []string
+	for _, a := range liveAud {
+		if a.Action == "supersede-skill-version" {
+			liveSnap = a.DependencySnapshot
+		}
+	}
+	reloadedStore, err := NewFileSkillStore(filepath.Join(f.dir, "skills.json"))
+	if err != nil {
+		t.Fatalf("cold reload FileSkillStore: %v", err)
+	}
+	coldSvc := NewSkillVersionService(reloadedStore, f.unifiedStore.ToolStore(), f.boundaries).WithClock(f.clock)
+	coldAud, errEnv := coldSvc.ListVersionAudit(ctx, f.authReadOnly, "tenant-013", "skill-cx3")
+	if errEnv != nil {
+		t.Fatalf("cold ListVersionAudit: %v", errEnv)
+	}
+	var coldSnap []string
+	for _, a := range coldAud {
+		if a.Action == "supersede-skill-version" {
+			coldSnap = a.DependencySnapshot
+		}
+	}
+	if len(liveSnap) != 1 || len(coldSnap) != 1 || liveSnap[0] != "tool:tool-cx2@2.0.0(required)" || coldSnap[0] != liveSnap[0] {
+		t.Fatalf("Codex P2-3: supersession dependency snapshot drifted across cold reload: live=%v cold=%v", liveSnap, coldSnap)
 	}
 }

@@ -397,6 +397,7 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 	skillVersionSvc := studiocatalog.NewSkillVersionService(skillStore, stdUnified.ToolStore(), depBoundarySvc).
 		WithOutputContractStore(outStore).
 		WithSkillCompositionService(skillCompSvc).
+		WithSkillIOService(skillIOSvc).
 		WithClock(nowFn)
 
 	ws := &UnifiedCMDRWorkspace{

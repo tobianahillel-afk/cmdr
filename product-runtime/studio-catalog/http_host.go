@@ -109,6 +109,7 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 	if cfg.SkillVersionSvc == nil && cfg.SkillSvc != nil {
 		sv := NewSkillVersionService(cfg.SkillSvc.store, cfg.ToolStore, cfg.DependencySvc).
 			WithSkillCompositionService(cfg.SkillCompositionSvc).
+			WithSkillIOService(cfg.SkillIOSvc).
 			WithClock(nowFn)
 		if cfg.ToolOutputSvc != nil {
 			sv.WithOutputContractStore(cfg.ToolOutputSvc.contracts)
