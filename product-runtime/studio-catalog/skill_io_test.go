@@ -954,8 +954,25 @@ func TestCAPSTD012_HTTPHTMLPRGCSRFOfflineAndPreservation(t *testing.T) {
 		"consumer_product": {"investigate"},
 		"available_fields": {"host_id,summary"},
 	})
-	if rSugForm.Code != http.StatusSeeOther || !strings.Contains(rSugForm.Header().Get("Location"), "notice=skill-io-suggested") {
-		t.Fatalf("PRG /io/suggest expected 303 skill-io-suggested, got %d %s", rSugForm.Code, rSugForm.Body.String())
+	if rSugForm.Code != http.StatusOK || !strings.Contains(rSugForm.Body.String(), `data-io-suggestions="true"`) ||
+		!strings.Contains(rSugForm.Body.String(), `skill.input:host_id`) || !strings.Contains(rSugForm.Body.String(), `data-auto-applied="false"`) {
+		t.Fatalf("HTML /io/suggest expected 200 with deterministic suggestions table, got %d %s", rSugForm.Code, rSugForm.Body.String())
+	}
+
+	// Browser HTML /io/validate MUST render request-specific validation failures (missing-input, issues, state) directly without redirecting away!
+	rValFormFail := postForm("/studio/skills/io/validate", tokViewer, url.Values{
+		"_csrf":            {csrfViewer},
+		"_ui_flow":         {"prg"},
+		"skill_id":         {sk.ID},
+		"version":          {"1.0.0"},
+		"consumer_product": {"investigate"},
+	})
+	if rValFormFail.Code != http.StatusOK || !strings.Contains(rValFormFail.Body.String(), `data-io-validation-result="true"`) ||
+		!strings.Contains(rValFormFail.Body.String(), `data-io-valid="false"`) ||
+		!strings.Contains(rValFormFail.Body.String(), `data-io-missing-inputs="true"`) ||
+		!strings.Contains(rValFormFail.Body.String(), `data-io-issues="true"`) ||
+		!strings.Contains(rValFormFail.Body.String(), `host_id`) {
+		t.Fatalf("HTML /io/validate failure expected 200 with explicit missing-input issues, got %d %s", rValFormFail.Code, rValFormFail.Body.String())
 	}
 
 	// 6. Exercise entity-ref, asset-ref, literal, out_map_* description/is_sensitive/functional_type form decoding,
@@ -1900,6 +1917,128 @@ func TestCAPSTD012_L2AdversarialRemediations(t *testing.T) {
 	if err := json.Unmarshal(stgRec.Body.Bytes(), &stgBody); err != nil || stgBody["io_contract"] == nil {
 		t.Fatalf("P3-1 multi-env GET staging skill dropped io_contract! body=%s err=%v", stgRec.Body.String(), err)
 	}
+
+	// --- PR #286 Codex Remediation Regressions ---
+	// Codex P1: Reject Skill input DefaultValue when that non-sensitive-named input ("payload") maps to
+	// a sensitive Tool parameter ("vault_material" with IsSensitive: true) BEFORE persisting!
+	cxSk, cxErr := f.skillSvc.CreateDraftSkill(ctx, f.authManage, CreateDraftSkillRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", ID: "skill-codex-io",
+		Name: "codex-io-skill", DisplayName: "Codex IO Skill",
+		Purpose: "Codex regression tests", BehaviorSummary: "Deterministic contract checks",
+		Owner:             Owner{OwnerID: "designer-io", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		IntendedConsumers: []string{"investigate"},
+		InputSchema: []Parameter{
+			{Name: "payload", Type: "string", Required: false},
+			{Name: "opt_mode", Type: "string", Required: false, DefaultValue: "bad-mode"},
+		},
+		OutputSchema: []Parameter{{Name: "result_text", Type: "string", Required: true}},
+		ToolDependencies: []SkillToolDependencyRef{
+			{ToolID: "tool-strict-io", PinnedVersion: "1.0.0", Required: true},
+		},
+		Constraints: SkillConstraints{
+			PermissionLimits:         []string{PermStudioSkillRead},
+			HasNonAIFallback:         true,
+			NonAIFallbackDescription: "Deterministic mapping",
+		},
+		SemVer: "1.0.0",
+		Reason: "seed codex skill",
+	})
+	if cxErr != nil {
+		t.Fatalf("CreateDraftSkill codex: %v", cxErr)
+	}
+	// Attempting to save plaintext DefaultValue on "payload" mapped to sensitive "vault_material" MUST fail 400 restricted-input BEFORE saving!
+	if _, e := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: cxSk.ID, ExpectedRevision: cxSk.Revision,
+		InputSchema: []Parameter{
+			{Name: "payload", Type: "string", Required: false, DefaultValue: "unstructured-vault-secret-5555"},
+			{Name: "opt_mode", Type: "string", Required: false, DefaultValue: "bad-mode"},
+		},
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-strict-io", ToolVersion: "1.0.0", TargetParameter: "vault_material", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "payload"},
+		},
+		Reason: "attempt plaintext default feeding sensitive tool param",
+	}); e == nil || e.HTTPStatus != 400 || e.Code != ErrorCodeRestrictedInput {
+		t.Fatalf("Codex P1: expected 400 restricted-input for default feeding sensitive Tool param, got %v", e)
+	}
+	if diskAfter, _ := os.ReadFile(filepath.Join(f.dir, "skills.json")); strings.Contains(string(diskAfter), "unstructured-vault-secret-5555") {
+		t.Fatal("Codex P1: plaintext default persisted to skills.json!")
+	}
+
+	// Codex P2 (optional default against mapped Tool constraints):
+	// Map optional Skill input "opt_mode" (DefaultValue: "bad-mode") into optional constrained Tool param
+	// "opt_choice" allowing only ["fast", "deep"] — omitting "opt_mode" MUST fail validation against Tool AllowedValues!
+	optTool := &ToolDefinition{
+		ID: "tool-opt-constrained", Name: "opt-constrained", DisplayName: "Optional Constrained Tool",
+		Purpose:  "Optional constrained parameter validation",
+		TenantID: "tenant-io", EnvironmentID: "env-prod",
+		ExecutionNature: ExecutionNatureDeterministic, FunctionalState: ToolStateAvailableReference,
+		Version: VersionInfo{VersionID: "tool-opt-constrained@1.0.0", SemVer: "1.0.0", CreatedAt: f.now, IsImmutable: true},
+		Owner:   Owner{OwnerID: "designer-io", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		InputContract: &ToolInputContract{
+			ToolID: "tool-opt-constrained", ToolVersion: "1.0.0", TenantID: "tenant-io", EnvironmentID: "env-prod",
+			Parameters: []InputParameterDefinition{
+				{Name: "opt_choice", FunctionalType: FunctionalTypeString, Required: false, AllowedValues: []any{"fast", "deep"}},
+			},
+		},
+		OutputParameters: []Parameter{{Name: "result_text", Type: "string", Required: true}},
+		CreatedAt:        f.now, UpdatedAt: f.now,
+	}
+	if err := f.unifiedStore.ToolStore().Create(ctx, optTool); err != nil {
+		t.Fatalf("seed optTool: %v", err)
+	}
+	cxUp, cxUpErr := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: cxSk.ID, ExpectedRevision: cxSk.Revision,
+		ToolInputMappings: []SkillToolInputMapping{
+			{ToolID: "tool-opt-constrained", ToolVersion: "1.0.0", TargetParameter: "opt_choice", SourceKind: SkillIOMappingSourceSkillInput, SkillInputName: "opt_mode"},
+		},
+		Reason: "map optional defaulted Skill input to constrained optional Tool param",
+	})
+	if cxUpErr != nil {
+		t.Fatalf("UpdateSkillIOMappingsDraft codex opt: %v", cxUpErr)
+	}
+	cxSk = cxUp.Skill
+	// Omit opt_mode completely -> effective default "bad-mode" MUST be validated against AllowedValues ["fast","deep"] and FAIL as invalid!
+	cxValBad, cxValBadErr := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: cxSk.ID, Version: "1.0.0",
+		Bindings: []InputBinding{},
+	})
+	if cxValBadErr != nil || cxValBad.Valid || cxValBad.State != SkillIOStateInvalid {
+		t.Fatalf("Codex P2: omitted optional input with disallowed default 'bad-mode' MUST fail as invalid, got valid=%t state=%s err=%v", cxValBad.Valid, cxValBad.State, cxValBadErr)
+	}
+	// Update default to valid "fast" -> omitting opt_mode now PASSES!
+	cxUpOK, cxUpOKErr := f.ioSvc.UpdateSkillIOMappingsDraft(ctxManage, f.authManage, UpdateSkillIOMappingsDraftRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: cxSk.ID, ExpectedRevision: cxSk.Revision,
+		InputSchema: []Parameter{
+			{Name: "payload", Type: "string", Required: false},
+			{Name: "opt_mode", Type: "string", Required: false, DefaultValue: "fast"},
+		},
+		Reason: "update optional default to allowed value fast",
+	})
+	if cxUpOKErr != nil {
+		t.Fatalf("UpdateSkillIOMappingsDraft codex ok: %v", cxUpOKErr)
+	}
+	cxValOK, cxValOKErr := f.ioSvc.ValidateSkillIOBindings(ctxRead, f.authReadOnly, ValidateSkillIOBindingsRequest{
+		TenantRef: "tenant-io", EnvironmentID: "env-prod", SkillID: cxUpOK.Skill.ID, Version: "1.0.0",
+		Bindings: []InputBinding{},
+	})
+	if cxValOKErr != nil || !cxValOK.Valid || cxValOK.State != SkillIOStateValid {
+		t.Fatalf("Codex P2: omitted optional input with valid default 'fast' MUST pass, got valid=%t state=%s issues=%+v err=%v", cxValOK.Valid, cxValOK.State, cxValOK.Issues, cxValOKErr)
+	}
+
+	// Render HTML helpers nil safety & restricted/incompatible sections coverage
+	_ = renderStudioSkillIOValidationHTML(f.authReadOnly, nil, "/studio/skills", "")
+	_ = renderStudioSkillIOSuggestionsHTML(f.authReadOnly, nil, "/studio/skills", "")
+	_ = renderStudioSkillIOSuggestionsHTML(f.authReadOnly, &SkillIOMappingSuggestionResult{SkillID: "s", SkillVersion: "1.0.0", ConsumerProduct: "investigate"}, "/studio/skills", "")
+	_ = renderStudioSkillIOValidationHTML(f.authReadOnly, &SkillIOValidationResult{
+		SkillID: "s", SkillVersion: "1.0.0", Valid: false, State: SkillIOStateRestrictedInput,
+		MissingInputs: []string{"m1"}, RestrictedInputs: []string{"r1"}, IncompatibleOutputs: []string{"ic1"},
+		Issues: []SkillIOIssue{{Field: "r1", Code: "restricted-input", State: SkillIOStateRestrictedInput, Message: "blocked"}},
+		ValidatedBindings: []ValidatedBinding{
+			{ParameterName: "api_key", FunctionalType: FunctionalTypeSecretRef, IsMasked: true, MaskedValue: "***", Owner: "Settings", ValidationState: ValidationStateRestrictedInput},
+			{ParameterName: "host_id", FunctionalType: FunctionalTypeString, MaskedValue: "host-1", ValidationState: ValidationStateValid},
+		},
+		ValidatedToolMappings: []SkillValidatedToolMapping{{ToolID: "t1", ToolVersion: "1.0.0", TargetParameter: "p1", SourceKind: SkillIOMappingSourceSkillInput, Valid: false, State: SkillIOStateRestrictedInput}},
+	}, "/studio/skills", "")
 }
 
 func intPtrIO(v int) *int { return &v }

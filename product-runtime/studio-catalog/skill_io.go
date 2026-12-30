@@ -1237,57 +1237,55 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 					validatedMaps = append(validatedMaps, vm)
 					continue
 				}
-				if boundInputs[srcName] && targetNormType != FunctionalTypeSecretRef {
-					if rawBind, ok := bindingByName[srcName]; ok {
-						mappedBind := rawBind.Clone()
-						mappedBind.ParameterName = targetParam
-						if mappedBind.TenantID == "" {
-							mappedBind.TenantID = tenantID
+				if rawBind, ok := bindingByName[srcName]; ok && targetNormType != FunctionalTypeSecretRef {
+					mappedBind := rawBind.Clone()
+					mappedBind.ParameterName = targetParam
+					if mappedBind.TenantID == "" {
+						mappedBind.TenantID = tenantID
+					}
+					if mappedBind.EnvironmentID == "" {
+						mappedBind.EnvironmentID = effEnv
+					}
+					mapScope := ScopeFromAuth(&auth)
+					mapScope.TenantID = tenantID
+					mapScope.EnvironmentID = effEnv
+					singleContract := &ToolInputContract{
+						ToolID:        tID,
+						ToolVersion:   tVer,
+						TenantID:      tenantID,
+						EnvironmentID: effEnv,
+						Parameters:    []InputParameterDefinition{targetDef.Clone()},
+					}
+					targetOutcome := DeterministicValidateInputBindings(singleContract, []InputBinding{mappedBind}, mapScope, "")
+					if !targetOutcome.Valid {
+						st := SkillIOStateInvalid
+						switch targetOutcome.State {
+						case ValidationStateMissingInput:
+							st = SkillIOStateMissingInput
+							missingInputs = append(missingInputs, srcName)
+						case ValidationStateRestrictedInput, ValidationStateCrossScopeBlocked:
+							st = SkillIOStateRestrictedInput
+							restrictedInputs = append(restrictedInputs, mapRef)
 						}
-						if mappedBind.EnvironmentID == "" {
-							mappedBind.EnvironmentID = effEnv
+						vm.State = st
+						if targetSensitive {
+							vm.MaskedValue = "***"
+							vm.IsMasked = true
 						}
-						mapScope := ScopeFromAuth(&auth)
-						mapScope.TenantID = tenantID
-						mapScope.EnvironmentID = effEnv
-						singleContract := &ToolInputContract{
-							ToolID:        tID,
-							ToolVersion:   tVer,
-							TenantID:      tenantID,
-							EnvironmentID: effEnv,
-							Parameters:    []InputParameterDefinition{targetDef.Clone()},
-						}
-						targetOutcome := DeterministicValidateInputBindings(singleContract, []InputBinding{mappedBind}, mapScope, "")
-						if !targetOutcome.Valid {
-							st := SkillIOStateInvalid
-							switch targetOutcome.State {
-							case ValidationStateMissingInput:
-								st = SkillIOStateMissingInput
-								missingInputs = append(missingInputs, srcName)
-							case ValidationStateRestrictedInput, ValidationStateCrossScopeBlocked:
-								st = SkillIOStateRestrictedInput
-								restrictedInputs = append(restrictedInputs, mapRef)
+						msg := fmt.Sprintf("Bound Skill input %q failed target Tool parameter %q constraints", srcName, mapRef)
+						code := "invalid-mapped-input-constraint"
+						if len(targetOutcome.Issues) > 0 {
+							msg = redactOutputText(targetOutcome.Issues[0].Message, nil)
+							if strings.TrimSpace(targetOutcome.Issues[0].Code) != "" {
+								code = targetOutcome.Issues[0].Code
 							}
-							vm.State = st
-							if targetSensitive {
-								vm.MaskedValue = "***"
-								vm.IsMasked = true
-							}
-							msg := fmt.Sprintf("Bound Skill input %q failed target Tool parameter %q constraints", srcName, mapRef)
-							code := "invalid-mapped-input-constraint"
-							if len(targetOutcome.Issues) > 0 {
-								msg = redactOutputText(targetOutcome.Issues[0].Message, nil)
-								if strings.TrimSpace(targetOutcome.Issues[0].Code) != "" {
-									code = targetOutcome.Issues[0].Code
-								}
-							}
-							issues = append(issues, SkillIOIssue{
-								Field: srcName, MappingRef: mapRef, Code: code,
-								Severity: "error", State: st, Message: msg,
-							})
-							validatedMaps = append(validatedMaps, vm)
-							continue
 						}
+						issues = append(issues, SkillIOIssue{
+							Field: srcName, MappingRef: mapRef, Code: code,
+							Severity: "error", State: st, Message: msg,
+						})
+						validatedMaps = append(validatedMaps, vm)
+						continue
 					}
 				}
 			}
@@ -1724,7 +1722,7 @@ func (s *SkillIOService) evaluateMappingsAndOutputs(
 	return validatedMaps, secViews, issues, missingInputs, restrictedInputs, incompatOutputs, allSecretsVerified
 }
 
-func buildSkillIOParameterViews(skill *SkillDefinition) ([]SkillIOParameterView, []SkillIOParameterView) {
+func buildSkillIOParameterViews(skill *SkillDefinition, mappedSensitive map[string]bool) ([]SkillIOParameterView, []SkillIOParameterView) {
 	toolMapByInput := make(map[string][]string)
 	for _, tm := range skill.ToolInputMappings {
 		if tm.SourceKind == SkillIOMappingSourceSkillInput && strings.TrimSpace(tm.SkillInputName) != "" {
@@ -1742,8 +1740,9 @@ func buildSkillIOParameterViews(skill *SkillDefinition) ([]SkillIOParameterView,
 
 	inputs := make([]SkillIOParameterView, 0, len(skill.InputSchema))
 	for _, p := range skill.InputSchema {
+		pName := strings.TrimSpace(p.Name)
 		ft := NormalizeFunctionalType(p.Type)
-		sens := ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(p.Name)
+		sens := ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(pName) || mappedSensitive[pName] || containsSecretInAny(p.DefaultValue)
 		defVal := deepCopyValue(p.DefaultValue)
 		if sens && defVal != nil {
 			defVal = "***"
@@ -1881,7 +1880,8 @@ func (s *SkillIOService) buildContractView(
 	tenantID, effEnv, corr string,
 	now time.Time,
 ) *SkillIOContractView {
-	inputs, outputs := buildSkillIOParameterViews(skill)
+	_, mappedSensitive := s.collectMappedTargetMetadata(ctx, auth, skill, tenantID, effEnv)
+	inputs, outputs := buildSkillIOParameterViews(skill, mappedSensitive)
 	valMaps, secViews, issues, _, _, _, _ := s.evaluateMappingsAndOutputs(ctx, auth, skill, tenantID, effEnv, nil, nil, nil, nil, false)
 	if secViews == nil {
 		secViews = []SkillIOSecretRefView{}
@@ -2239,6 +2239,71 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 	}
 
 	// 2. Evaluate Tool input mappings & Consumer output mappings
+	// Build effectiveBindings combining caller-supplied bindings with explicit optional Skill defaults
+	// so mapped Tool constraints validate effective defaulted values too (while boundInputs stays
+	// strictly caller-supplied so required Tool parameters never invent or fall back to defaults).
+	effectiveBindings := make(map[string]InputBinding, len(contractParams))
+	for name, b := range bindingByName {
+		if boundInputs[name] {
+			effectiveBindings[name] = b.Clone()
+		}
+	}
+	for _, pDef := range contractParams {
+		pName := pDef.Name
+		if boundInputs[pName] || pDef.Required || pDef.DefaultValue == nil || isNilLiteral(pDef.DefaultValue) {
+			continue
+		}
+		if pDef.IsSensitive || containsSecretInAny(pDef.DefaultValue) {
+			maskedSet[pName] = true
+			addRestricted(pName)
+			issues = append(issues, SkillIOIssue{
+				Field: pName, Code: string(ErrorCodeRestrictedInput), Severity: "error",
+				State:   SkillIOStateRestrictedInput,
+				Message: fmt.Sprintf("Plaintext default_value is forbidden on sensitive Skill input %q; use a Platform Settings secret-ref", pName),
+			})
+			continue
+		}
+		defBind := InputBinding{
+			ParameterName: pName,
+			TenantID:      tenantID,
+			EnvironmentID: effEnv,
+		}
+		switch pDef.FunctionalType {
+		case FunctionalTypeEntityRef:
+			defBind.SourceType = BindingSourceEntityRef
+			switch dv := pDef.DefaultValue.(type) {
+			case *EntityReference:
+				if dv != nil {
+					cp := *dv
+					defBind.EntityRef = &cp
+				}
+			case EntityReference:
+				cp := dv
+				defBind.EntityRef = &cp
+			default:
+				defBind.Value = deepCopyValue(pDef.DefaultValue)
+			}
+		case FunctionalTypeQueryAssetRef:
+			defBind.SourceType = BindingSourceAssetRef
+			switch dv := pDef.DefaultValue.(type) {
+			case *QueryAssetReference:
+				if dv != nil {
+					cp := *dv
+					defBind.QueryAssetRef = &cp
+				}
+			case QueryAssetReference:
+				cp := dv
+				defBind.QueryAssetRef = &cp
+			default:
+				defBind.Value = deepCopyValue(pDef.DefaultValue)
+			}
+		default:
+			defBind.SourceType = BindingSourceLiteral
+			defBind.Value = deepCopyValue(pDef.DefaultValue)
+		}
+		effectiveBindings[pName] = defBind
+	}
+
 	failedInputs := make(map[string]SkillIOState)
 	for _, iss := range issues {
 		if (iss.Severity == "" || iss.Severity == "error") && strings.TrimSpace(iss.Field) != "" {
@@ -2247,7 +2312,7 @@ func (s *SkillIOService) ValidateSkillIOBindings(
 		}
 	}
 	valToolMaps, mapSecViews, mapIssues, mapMissing, mapRestricted, mapIncompat, mapSecretsOK :=
-		s.evaluateMappingsAndOutputs(ctx, auth, skill, tenantID, effEnv, boundInputs, bindingByName, failedInputs, verifiedSecretMeta, true)
+		s.evaluateMappingsAndOutputs(ctx, auth, skill, tenantID, effEnv, boundInputs, effectiveBindings, failedInputs, verifiedSecretMeta, true)
 	if len(mapSecViews) > 0 {
 		hasAnySecret = true
 		secViews = append(secViews, mapSecViews...)
@@ -3098,6 +3163,22 @@ func (s *SkillIOService) UpdateSkillIOMappingsDraft(
 			}
 		}
 		updated.ToolInputMappings = normTools
+	}
+	// Fail closed BEFORE persisting if ANY Skill input carrying a plaintext DefaultValue maps into a
+	// sensitive or secret-ref Tool parameter (even when the Skill input has a non-sensitive name).
+	_, updatedMappedSensitive := s.collectMappedTargetMetadata(ctx, auth, updated, tenantID, effEnv)
+	for _, p := range updated.InputSchema {
+		pName := strings.TrimSpace(p.Name)
+		if p.DefaultValue != nil && !isNilLiteral(p.DefaultValue) &&
+			(updatedMappedSensitive[pName] || containsSecretInAny(p.DefaultValue)) {
+			return nil, NewError(
+				ErrorCodeRestrictedInput,
+				fmt.Sprintf("Skill input %q feeds a sensitive or secret-ref Tool parameter and forbids plaintext default_value; use a Platform Settings secret-ref", pName),
+				corr,
+				400,
+				false,
+			)
+		}
 	}
 	if req.ClearConsumerOutputMappings {
 		updated.ConsumerOutputMappings = nil

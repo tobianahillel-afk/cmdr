@@ -838,7 +838,12 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 		if res != nil {
 			meta.version = res.SkillVersion
 		}
-		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "skill-io-validated")
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			backURL := buildStudioRedirectURL(fallback, meta, "")
+			writeStudioHTML(w, http.StatusOK, renderStudioSkillIOValidationHTML(auth, res, backURL, meta.retPath))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
 
 	case "/studio/skills/io/suggest":
 		if h.cfg.SkillIOSvc == nil {
@@ -886,7 +891,12 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 		if res != nil {
 			meta.version = res.SkillVersion
 		}
-		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "skill-io-suggested")
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			backURL := buildStudioRedirectURL(fallback, meta, "")
+			writeStudioHTML(w, http.StatusOK, renderStudioSkillIOSuggestionsHTML(auth, res, backURL, meta.retPath))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
 
 	case "/studio/skills/io/update":
 		if h.cfg.SkillIOSvc == nil {
@@ -1684,4 +1694,103 @@ func renderStudioSkillDetailHTML(
 	}
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc(title, b.String())
+}
+
+func renderStudioSkillIOValidationHTML(auth AuthContext, res *SkillIOValidationResult, backURL, returnPath string) string {
+	var b strings.Builder
+	activeObj := ""
+	if res != nil {
+		activeObj = res.SkillID + "@" + res.SkillVersion
+	}
+	b.WriteString(renderStudioContextBarHTML(auth, "Skill I/O Validation", activeObj, returnPath))
+	b.WriteString(`<main id="studio-main">`)
+	if res == nil {
+		b.WriteString(`<section data-capability="CAP-STD-012" data-io-validation-result="true"><p>No validation result available.</p></section>`)
+	} else {
+		b.WriteString(`<section aria-label="Skill I/O Validation Result" data-capability="CAP-STD-012" data-io-validation-result="true" data-io-valid="` + fmt.Sprintf("%t", res.Valid) + `" data-io-state="` + escStudio(string(res.State)) + `" data-default-invented="false" data-raw-secrets-allowed="false" data-deterministic-only="true">`)
+		b.WriteString(`<h1>Skill I/O Validation Result — ` + escStudio(res.SkillID) + `@` + escStudio(res.SkillVersion) + `</h1>`)
+		b.WriteString(`<p>Valid: <strong>` + fmt.Sprintf("%t", res.Valid) + `</strong> | State: <strong>` + escStudio(string(res.State)) + `</strong> | Default Invented: <strong>false</strong> | Deterministic (AI Off): <strong>true</strong> | Raw Secrets Allowed: <strong>false</strong></p>`)
+		if len(res.MissingInputs) > 0 {
+			b.WriteString(`<h2>Missing Required Inputs</h2><ul data-io-missing-inputs="true" role="alert">`)
+			for _, m := range res.MissingInputs {
+				b.WriteString(`<li>` + escStudio(m) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		if len(res.RestrictedInputs) > 0 {
+			b.WriteString(`<h2>Restricted / Unauthorized Inputs</h2><ul data-io-restricted-inputs="true" role="alert">`)
+			for _, r := range res.RestrictedInputs {
+				b.WriteString(`<li>` + escStudio(r) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		if len(res.IncompatibleOutputs) > 0 {
+			b.WriteString(`<h2>Incompatible Outputs</h2><ul data-io-incompatible-outputs="true" role="alert">`)
+			for _, ic := range res.IncompatibleOutputs {
+				b.WriteString(`<li>` + escStudio(ic) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		if len(res.Issues) > 0 {
+			b.WriteString(`<h2>Validation Issues</h2><ul data-io-issues="true" role="alert">`)
+			for _, iss := range res.Issues {
+				b.WriteString(`<li>[` + escStudio(string(iss.State)) + `] ` + escStudio(iss.Field) + ` (` + escStudio(iss.Code) + `): ` + escStudio(iss.Message) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		if len(res.ValidatedBindings) > 0 {
+			b.WriteString(`<h2>Validated Skill Input Bindings</h2><table><thead><tr><th>Parameter</th><th>Type</th><th>Value / Ref</th><th>Owner</th><th>State</th></tr></thead><tbody>`)
+			for _, vb := range res.ValidatedBindings {
+				valDisp := ""
+				if vb.IsMasked || vb.FunctionalType == FunctionalTypeSecretRef || looksLikeSensitiveParamName(vb.ParameterName) || containsSecretInAny(vb.MaskedValue) {
+					valDisp = "***"
+				} else if vb.MaskedValue != nil {
+					valDisp = fmt.Sprintf("%v", vb.MaskedValue)
+				}
+				b.WriteString(`<tr><td>` + escStudio(vb.ParameterName) + `</td><td>` + escStudio(string(vb.FunctionalType)) + `</td><td>` + escStudio(valDisp) + `</td><td>` + escStudio(vb.Owner) + `</td><td>` + escStudio(string(vb.ValidationState)) + `</td></tr>`)
+			}
+			b.WriteString(`</tbody></table>`)
+		}
+		if len(res.ValidatedToolMappings) > 0 {
+			b.WriteString(`<h2>Validated Tool Input Mappings</h2><table><thead><tr><th>Tool</th><th>Target Param</th><th>Source Kind</th><th>Valid</th><th>State</th></tr></thead><tbody>`)
+			for _, tm := range res.ValidatedToolMappings {
+				b.WriteString(`<tr><td>` + escStudio(tm.ToolID) + `@` + escStudio(tm.ToolVersion) + `</td><td>` + escStudio(tm.TargetParameter) + `</td><td>` + escStudio(string(tm.SourceKind)) + `</td><td>` + fmt.Sprintf("%t", tm.Valid) + `</td><td>` + escStudio(string(tm.State)) + `</td></tr>`)
+			}
+			b.WriteString(`</tbody></table>`)
+		}
+		b.WriteString(`</section>`)
+	}
+	b.WriteString(`<p><a data-action="back-to-surface" href="` + escStudio(backURL) + `">Return to Skill Detail</a></p>`)
+	b.WriteString(`</main>`)
+	return wrapStudioHTMLDoc("CMDR Studio — Skill I/O Validation Result", b.String())
+}
+
+func renderStudioSkillIOSuggestionsHTML(auth AuthContext, res *SkillIOMappingSuggestionResult, backURL, returnPath string) string {
+	var b strings.Builder
+	activeObj := ""
+	if res != nil {
+		activeObj = res.SkillID + "@" + res.SkillVersion
+	}
+	b.WriteString(renderStudioContextBarHTML(auth, "Skill I/O Suggestions", activeObj, returnPath))
+	b.WriteString(`<main id="studio-main">`)
+	if res == nil {
+		b.WriteString(`<section data-capability="CAP-STD-012" data-io-suggestions="true"><p>No mapping suggestions available.</p></section>`)
+	} else {
+		b.WriteString(`<section aria-label="Skill I/O Deterministic Mapping Suggestions" data-capability="CAP-STD-012" data-io-suggestions="true" data-deterministic-only="true" data-ai-used="false" data-auto-applied="false">`)
+		b.WriteString(`<h1>Deterministic Mapping Suggestions (AI Off) — ` + escStudio(res.SkillID) + `@` + escStudio(res.SkillVersion) + `</h1>`)
+		b.WriteString(`<p>Consumer: <strong>` + escStudio(res.ConsumerProduct) + `</strong> | Deterministic Only: <strong>true</strong> | AI Used: <strong>false</strong> | Auto-Applied: <strong>false</strong></p>`)
+		if len(res.Suggestions) == 0 {
+			b.WriteString(`<p data-io-suggestions-empty="true">No deterministic mapping suggestions matched the supplied available fields.</p>`)
+		} else {
+			b.WriteString(`<table><thead><tr><th>Direction</th><th>Source</th><th>Target</th><th>Type</th><th>Secret Owner</th><th>Confidence</th><th>Reason</th><th>Applied</th></tr></thead><tbody>`)
+			for _, sg := range res.Suggestions {
+				b.WriteString(`<tr><td>` + escStudio(sg.Direction) + `</td><td>` + escStudio(sg.SourceRef) + `</td><td>` + escStudio(sg.TargetRef) + `</td><td>` + escStudio(string(sg.FunctionalType)) + `</td><td>` + escStudio(sg.SecretOwner) + `</td><td>` + fmt.Sprintf("%.2f", sg.Confidence) + `</td><td>` + escStudio(sg.Reason) + `</td><td>` + fmt.Sprintf("%t", sg.Applied) + `</td></tr>`)
+			}
+			b.WriteString(`</tbody></table>`)
+		}
+		b.WriteString(`</section>`)
+	}
+	b.WriteString(`<p><a data-action="back-to-surface" href="` + escStudio(backURL) + `">Return to Skill Detail</a></p>`)
+	b.WriteString(`</main>`)
+	return wrapStudioHTMLDoc("CMDR Studio — Skill I/O Mapping Suggestions", b.String())
 }
