@@ -109,17 +109,32 @@ func (h *studioHTTPHandler) serveSkillGet(
 		CorrelationID: corrID,
 	})
 	var compGraph *SkillCompositionGraph
-	if h.cfg.SkillCompositionSvc != nil {
+	var ioContract *SkillIOContractView
+	if h.cfg.SkillCompositionSvc != nil || h.cfg.SkillIOSvc != nil {
 		ctxWithConsumer := attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID)
-		if cg, cgErr := h.cfg.SkillCompositionSvc.InspectSkillCompositionGraph(ctxWithConsumer, auth, InspectSkillCompositionRequest{
-			TenantRef:     auth.TenantID,
-			EnvironmentID: auth.EnvironmentID,
-			SkillID:       skill.ID,
-			Version:       skill.Version.SemVer,
-			CorrelationID: corrID,
-			SkipAudit:     true,
-		}); cgErr == nil {
-			compGraph = cg
+		if h.cfg.SkillCompositionSvc != nil {
+			if cg, cgErr := h.cfg.SkillCompositionSvc.InspectSkillCompositionGraph(ctxWithConsumer, auth, InspectSkillCompositionRequest{
+				TenantRef:     auth.TenantID,
+				EnvironmentID: auth.EnvironmentID,
+				SkillID:       skill.ID,
+				Version:       skill.Version.SemVer,
+				CorrelationID: corrID,
+				SkipAudit:     true,
+			}); cgErr == nil {
+				compGraph = cg
+			}
+		}
+		if h.cfg.SkillIOSvc != nil {
+			if ioc, ioErr := h.cfg.SkillIOSvc.InspectSkillIOContract(ctxWithConsumer, auth, InspectSkillIOContractRequest{
+				TenantRef:     auth.TenantID,
+				EnvironmentID: auth.EnvironmentID,
+				SkillID:       skill.ID,
+				Version:       skill.Version.SemVer,
+				CorrelationID: corrID,
+				SkipAudit:     true,
+			}); ioErr == nil {
+				ioContract = ioc
+			}
 		}
 	}
 
@@ -131,6 +146,8 @@ func (h *studioHTTPHandler) serveSkillGet(
 		eff = "partial"
 	case compGraph != nil && compGraph.UIState != "" && compGraph.UIState != "ready":
 		eff = compGraph.UIState
+	case ioContract != nil && ioContract.UIState != "" && ioContract.UIState != "ready":
+		eff = ioContract.UIState
 	}
 	if wantsJSON {
 		writeStudioJSON(w, http.StatusOK, map[string]any{
@@ -138,7 +155,9 @@ func (h *studioHTTPHandler) serveSkillGet(
 			"versions":                          versions,
 			"validation":                        valRes,
 			"composition_graph":                 compGraph,
+			"io_contract":                       ioContract,
 			"composition_is_not_orchestration":  true,
+			"raw_secrets_allowed":               false,
 			"is_executable":                     false,
 			"tool_invoke_permissions_inherited": false,
 			"deployment_deferred_std4":          true,
@@ -147,7 +166,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 		})
 		return
 	}
-	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, compGraph, eff, corrID, csrfTok, retPath, noticeCode, offline))
+	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, compGraph, ioContract, eff, corrID, csrfTok, retPath, noticeCode, offline))
 }
 
 func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Request, p string) {
@@ -719,6 +738,250 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			meta.version = res.Skill.Version.SemVer
 		}
 		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, target, "skill-composition-updated")
+
+	case "/studio/skills/io/inspect":
+		if h.cfg.SkillIOSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill I/O surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID string `json:"environment_id,omitempty"`
+			SkillID       string `json:"skill_id"`
+			Version       string `json:"version,omitempty"`
+			CorrelationID string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		view, errEnv := h.cfg.SkillIOSvc.InspectSkillIOContract(ctx, auth, InspectSkillIOContractRequest{
+			TenantRef:     auth.TenantID,
+			EnvironmentID: envID,
+			SkillID:       in.SkillID,
+			Version:       in.Version,
+			CorrelationID: in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if view != nil {
+			meta.version = view.SkillVersion
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, view, fallback, "skill-io-inspected")
+
+	case "/studio/skills/io/validate":
+		if h.cfg.SkillIOSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill I/O surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID     string         `json:"environment_id,omitempty"`
+			SkillID           string         `json:"skill_id"`
+			Version           string         `json:"version,omitempty"`
+			ConsumerProduct   string         `json:"consumer_product,omitempty"`
+			ConsumerObjectRef string         `json:"consumer_object_ref,omitempty"`
+			Bindings          []InputBinding `json:"bindings,omitempty"`
+			AIEnabled         bool           `json:"ai_enabled,omitempty"`
+			CorrelationID     string         `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		stampStudioBindingScopes(in.Bindings, auth.TenantID, envID)
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.SkillIOSvc.ValidateSkillIOBindings(ctx, auth, ValidateSkillIOBindingsRequest{
+			TenantRef:         auth.TenantID,
+			EnvironmentID:     envID,
+			SkillID:           in.SkillID,
+			Version:           in.Version,
+			ConsumerProduct:   in.ConsumerProduct,
+			ConsumerObjectRef: in.ConsumerObjectRef,
+			Bindings:          in.Bindings,
+			AIEnabled:         in.AIEnabled,
+			CorrelationID:     in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil {
+			meta.version = res.SkillVersion
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "skill-io-validated")
+
+	case "/studio/skills/io/suggest":
+		if h.cfg.SkillIOSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill I/O surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID   string   `json:"environment_id,omitempty"`
+			SkillID         string   `json:"skill_id"`
+			Version         string   `json:"version,omitempty"`
+			ConsumerProduct string   `json:"consumer_product,omitempty"`
+			AvailableFields []string `json:"available_fields,omitempty"`
+			AIEnabled       bool     `json:"ai_enabled,omitempty"`
+			CorrelationID   string   `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.SkillIOSvc.SuggestSkillIOMappings(ctx, auth, SuggestSkillIOMappingsRequest{
+			TenantRef:       auth.TenantID,
+			EnvironmentID:   envID,
+			SkillID:         in.SkillID,
+			Version:         in.Version,
+			ConsumerProduct: in.ConsumerProduct,
+			AvailableFields: in.AvailableFields,
+			AIEnabled:       in.AIEnabled,
+			CorrelationID:   in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil {
+			meta.version = res.SkillVersion
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, fallback, "skill-io-suggested")
+
+	case "/studio/skills/io/update":
+		if h.cfg.SkillIOSvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill I/O surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID               string                       `json:"environment_id,omitempty"`
+			SkillID                     string                       `json:"skill_id"`
+			ExpectedRevision            uint64                       `json:"expected_revision"`
+			InputSchema                 []Parameter                  `json:"input_schema,omitempty"`
+			ClearInputSchema            bool                         `json:"clear_input_schema,omitempty"`
+			OutputSchema                []Parameter                  `json:"output_schema,omitempty"`
+			ClearOutputSchema           bool                         `json:"clear_output_schema,omitempty"`
+			ToolInputMappings           []SkillToolInputMapping      `json:"tool_input_mappings,omitempty"`
+			ClearToolInputMappings      bool                         `json:"clear_tool_input_mappings,omitempty"`
+			ConsumerOutputMappings      []SkillConsumerOutputMapping `json:"consumer_output_mappings,omitempty"`
+			ClearConsumerOutputMappings bool                         `json:"clear_consumer_output_mappings,omitempty"`
+			Reason                      string                       `json:"reason"`
+			CorrelationID               string                       `json:"correlation_id,omitempty"`
+			JSONSchema                  any                          `json:"json_schema,omitempty"`
+			RuntimeSerializer           string                       `json:"runtime_serializer,omitempty"`
+			AutoBindWorkflow            bool                         `json:"auto_bind_workflow,omitempty"`
+			AllowAutoPromotion          bool                         `json:"allow_auto_promotion,omitempty"`
+			RawSecret                   string                       `json:"raw_secret,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		envID, envErr := resolveValidatedStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		stampStudioToolInputMappingScopes(in.ToolInputMappings, auth.TenantID, envID)
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, envID)
+		res, errEnv := h.cfg.SkillIOSvc.UpdateSkillIOMappingsDraft(ctx, auth, UpdateSkillIOMappingsDraftRequest{
+			TenantRef:                   auth.TenantID,
+			EnvironmentID:               envID,
+			SkillID:                     in.SkillID,
+			ExpectedRevision:            in.ExpectedRevision,
+			InputSchema:                 in.InputSchema,
+			ClearInputSchema:            in.ClearInputSchema,
+			OutputSchema:                in.OutputSchema,
+			ClearOutputSchema:           in.ClearOutputSchema,
+			ToolInputMappings:           in.ToolInputMappings,
+			ClearToolInputMappings:      in.ClearToolInputMappings,
+			ConsumerOutputMappings:      in.ConsumerOutputMappings,
+			ClearConsumerOutputMappings: in.ClearConsumerOutputMappings,
+			Reason:                      in.Reason,
+			CorrelationID:               in.CorrelationID,
+			JSONSchema:                  in.JSONSchema,
+			RuntimeSerializer:           in.RuntimeSerializer,
+			AutoBindWorkflow:            in.AutoBindWorkflow,
+			AllowAutoPromotion:          in.AllowAutoPromotion,
+			RawSecret:                   in.RawSecret,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		target := fallback
+		if res != nil && res.Skill != nil && validateStoreIdentifier(res.Skill.ID, "skill_id") == nil {
+			target = "/studio/skills/" + url.PathEscape(res.Skill.ID)
+			meta.version = res.Skill.Version.SemVer
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, res, target, "skill-io-updated")
+	}
+}
+
+func stampStudioToolInputMappingScopes(mappings []SkillToolInputMapping, tenantID, envID string) {
+	for i := range mappings {
+		if mappings[i].SecretRef != nil {
+			mappings[i].SecretRef.Mask()
+			if strings.TrimSpace(mappings[i].SecretRef.TenantID) == "" {
+				mappings[i].SecretRef.TenantID = tenantID
+			}
+			if strings.TrimSpace(mappings[i].SecretRef.EnvironmentID) == "" {
+				mappings[i].SecretRef.EnvironmentID = envID
+			}
+		}
+		if mappings[i].EntityRef != nil {
+			if strings.TrimSpace(mappings[i].EntityRef.TenantID) == "" {
+				mappings[i].EntityRef.TenantID = tenantID
+			}
+			if strings.TrimSpace(mappings[i].EntityRef.EnvironmentID) == "" {
+				mappings[i].EntityRef.EnvironmentID = envID
+			}
+		}
+		if mappings[i].QueryAssetRef != nil {
+			if strings.TrimSpace(mappings[i].QueryAssetRef.TenantID) == "" {
+				mappings[i].QueryAssetRef.TenantID = tenantID
+			}
+			if strings.TrimSpace(mappings[i].QueryAssetRef.EnvironmentID) == "" {
+				mappings[i].QueryAssetRef.EnvironmentID = envID
+			}
+		}
 	}
 }
 
@@ -877,6 +1140,7 @@ func renderStudioSkillDetailHTML(
 	versions []*SkillDefinition,
 	valRes *SkillValidationResult,
 	compGraph *SkillCompositionGraph,
+	ioContract *SkillIOContractView,
 	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
@@ -1054,6 +1318,181 @@ func renderStudioSkillDetailHTML(
 				b.WriteString(`<label>Clear Preconditions <select name="clear_preconditions"><option value="false">false</option><option value="true">true</option></select></label>`)
 				b.WriteString(`<label>Reason <input name="reason" required></label>`)
 				b.WriteString(`<button type="submit"` + studioDisabledAttr(offline) + `>Update Composition Draft</button></form>`)
+			}
+			b.WriteString(`</section>`)
+		}
+
+		if ioContract != nil {
+			b.WriteString(`<section aria-label="Skill I/O and Parameter Contract" data-capability="CAP-STD-012" data-io-state="` + escStudio(string(ioContract.State)) + `" data-raw-secrets-allowed="false" data-tool-invoke-inherited="false" data-auto-promotion-forbidden="true">`)
+			b.WriteString(`<h2>Skill Input, Output &amp; Parameter Contract (CAP-STD-012)</h2>`)
+			b.WriteString(`<p>I/O State: <strong>` + escStudio(string(ioContract.State)) + `</strong> | Functional Contract Only (technical format deferred) | Raw Secrets Allowed: <strong>false</strong> | Auto-Promotion: <strong>false</strong> | Tool Invoke Inherited: <strong>false</strong></p>`)
+			if len(ioContract.SecretReferences) > 0 {
+				b.WriteString(`<h3>Opaque Secret References (Owner: Platform Settings)</h3><table><thead><tr><th>Parameter</th><th>Opaque Ref ID</th><th>Owner</th><th>Masked Value</th><th>Auth Status</th></tr></thead><tbody>`)
+				for _, sr := range ioContract.SecretReferences {
+					b.WriteString(`<tr><td>` + escStudio(sr.ParameterName) + `</td><td>` + escStudio(sr.RefID) + `</td><td>Settings</td><td>***</td><td>` + escStudio(sr.AuthStatus) + `</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+			}
+			if len(ioContract.ToolInputMappings) > 0 {
+				b.WriteString(`<h3>Tool Input Mappings</h3><table><thead><tr><th>Tool</th><th>Target Param</th><th>Source Kind</th><th>Source Ref</th><th>Required</th></tr></thead><tbody>`)
+				for _, tm := range ioContract.ToolInputMappings {
+					srcDisp := tm.SkillInputName
+					switch tm.SourceKind {
+					case SkillIOMappingSourceSecretRef:
+						if tm.SecretRef != nil {
+							srcDisp = "Settings:" + tm.SecretRef.RefID + " (***)"
+						} else {
+							srcDisp = "Settings:***"
+						}
+					case SkillIOMappingSourceEntityRef:
+						if tm.EntityRef != nil {
+							srcDisp = "entity:" + tm.EntityRef.RefID
+						}
+					case SkillIOMappingSourceAssetRef:
+						if tm.QueryAssetRef != nil {
+							srcDisp = "asset:" + tm.QueryAssetRef.AssetID
+						}
+					case SkillIOMappingSourceLiteral:
+						if tm.IsSensitive {
+							srcDisp = "***"
+						} else {
+							srcDisp = fmt.Sprintf("%v", tm.LiteralValue)
+						}
+					}
+					b.WriteString(`<tr><td>` + escStudio(tm.ToolID) + `@` + escStudio(tm.ToolVersion) + `</td><td>` + escStudio(tm.TargetParameter) + `</td><td>` + escStudio(string(tm.SourceKind)) + `</td><td>` + escStudio(srcDisp) + `</td><td>` + fmt.Sprintf("%t", tm.Required) + `</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+			}
+			if len(ioContract.ConsumerOutputMappings) > 0 {
+				b.WriteString(`<h3>Consumer Output Mappings (AutoPromoted=false)</h3><table><thead><tr><th>Skill Output</th><th>Consumer</th><th>Consumer Field</th><th>Source Tool Output</th><th>Required</th></tr></thead><tbody>`)
+				for _, om := range ioContract.ConsumerOutputMappings {
+					srcTool := ""
+					if om.SourceToolID != "" {
+						srcTool = om.SourceToolID + "@" + om.SourceToolVersion + "." + om.SourceToolOutputField
+					}
+					b.WriteString(`<tr><td>` + escStudio(om.SkillOutputName) + `</td><td>` + escStudio(om.ConsumerProduct) + `</td><td>` + escStudio(om.ConsumerField) + `</td><td>` + escStudio(srcTool) + `</td><td>` + fmt.Sprintf("%t", om.Required) + `</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+			}
+			if len(ioContract.Issues) > 0 {
+				b.WriteString(`<ul data-io-issues="true" role="alert">`)
+				for _, iss := range ioContract.Issues {
+					b.WriteString(`<li>[` + escStudio(string(iss.State)) + `] ` + escStudio(iss.Field) + ` (` + escStudio(iss.Code) + `): ` + escStudio(iss.Message) + `</li>`)
+				}
+				b.WriteString(`</ul>`)
+			}
+			// Class 1 deterministic binding validation form
+			skillInputContractForForm := &ToolInputContract{
+				ToolID:      skill.ID,
+				ToolVersion: skill.Version.SemVer,
+				TenantID:    skill.TenantID,
+				Parameters:  make([]InputParameterDefinition, 0, len(skill.InputSchema)),
+			}
+			for _, p := range skill.InputSchema {
+				ft := NormalizeFunctionalType(p.Type)
+				var secPol *SecretRefPolicy
+				if ft == FunctionalTypeSecretRef {
+					secPol = &SecretRefPolicy{AllowPlaintext: false}
+				}
+				skillInputContractForForm.Parameters = append(skillInputContractForForm.Parameters, InputParameterDefinition{
+					Name:            p.Name,
+					FunctionalType:  ft,
+					Required:        p.Required,
+					IsSensitive:     ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(p.Name),
+					SecretRefPolicy: secPol,
+				})
+			}
+			b.WriteString(`<form method="POST" action="/studio/skills/io/validate" data-form="skill-io-validate">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+			b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
+			b.WriteString(`<label>Consumer Product <input name="consumer_product" value="investigate"></label>`)
+			b.WriteString(renderStudioTypedBindingFieldsHTML(skillInputContractForForm))
+			b.WriteString(`<button type="submit">Validate I/O Bindings (Deterministic AI Off)</button></form>`)
+
+			// Class 1 deterministic AI-off mapping suggestion form
+			b.WriteString(`<form method="POST" action="/studio/skills/io/suggest" data-form="skill-io-suggest">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+			b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
+			b.WriteString(`<label>Consumer Product <input name="consumer_product" value="investigate"></label>`)
+			b.WriteString(`<label>Available Fields (CSV) <input name="available_fields" placeholder="host_id,secret_ref"></label>`)
+			b.WriteString(`<button type="submit">Suggest Mappings (Deterministic AI Off)</button></form>`)
+
+			// Class 2 draft I/O mapping update form preserving all existing tool_map_* and out_map_* entries!
+			if auth.HasPermission(PermStudioSkillManage) && skill.FunctionalState.IsMutable() && !skill.Version.IsImmutable {
+				b.WriteString(`<form method="POST" action="/studio/skills/io/update" data-form="skill-io-update">`)
+				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+				b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", skill.Revision) + `">`)
+				for i, tm := range skill.ToolInputMappings {
+					idx := fmt.Sprintf("tool_map_%d_", i)
+					b.WriteString(`<input type="hidden" name="` + idx + `tool_id" value="` + escStudio(tm.ToolID) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `tool_version" value="` + escStudio(tm.ToolVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `target_parameter" value="` + escStudio(tm.TargetParameter) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `source_kind" value="` + escStudio(string(tm.SourceKind)) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `skill_input_name" value="` + escStudio(tm.SkillInputName) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `required" value="` + fmt.Sprintf("%t", tm.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `description" value="` + escStudio(tm.Description) + `">`)
+					switch tm.SourceKind {
+					case SkillIOMappingSourceSecretRef:
+						if tm.SecretRef != nil {
+							b.WriteString(`<input type="hidden" name="` + idx + `secret_ref_id" value="` + escStudio(tm.SecretRef.RefID) + `">`)
+							b.WriteString(`<input type="hidden" name="` + idx + `secret_type" value="` + escStudio(tm.SecretRef.SecretType) + `">`)
+						}
+					case SkillIOMappingSourceEntityRef:
+						if tm.EntityRef != nil {
+							b.WriteString(`<input type="hidden" name="` + idx + `entity_ref_id" value="` + escStudio(tm.EntityRef.RefID) + `">`)
+							b.WriteString(`<input type="hidden" name="` + idx + `entity_kind" value="` + escStudio(tm.EntityRef.Kind) + `">`)
+						}
+					case SkillIOMappingSourceAssetRef:
+						if tm.QueryAssetRef != nil {
+							b.WriteString(`<input type="hidden" name="` + idx + `query_asset_id" value="` + escStudio(tm.QueryAssetRef.AssetID) + `">`)
+						}
+					case SkillIOMappingSourceLiteral:
+						if !tm.IsSensitive && tm.LiteralValue != nil && !looksLikeSensitiveParamName(tm.TargetParameter) {
+							b.WriteString(`<input type="hidden" name="` + idx + `literal_value" value="` + escStudio(fmt.Sprintf("%v", tm.LiteralValue)) + `">`)
+						}
+					}
+				}
+				nextTM := len(skill.ToolInputMappings)
+				tmPfx := fmt.Sprintf("tool_map_%d_", nextTM)
+				b.WriteString(`<fieldset><legend>Add Tool Input Mapping (no raw secrets)</legend>`)
+				b.WriteString(`<label>Tool ID <input name="` + tmPfx + `tool_id"></label>`)
+				b.WriteString(`<label>Tool Version <input name="` + tmPfx + `tool_version"></label>`)
+				b.WriteString(`<label>Target Param <input name="` + tmPfx + `target_parameter"></label>`)
+				b.WriteString(`<label>Source Kind <select name="` + tmPfx + `source_kind"><option value="skill-input">skill-input</option><option value="secret-ref">secret-ref</option><option value="entity-ref">entity-ref</option><option value="asset-ref">asset-ref</option><option value="literal">literal</option></select></label>`)
+				b.WriteString(`<label>Skill Input Name <input name="` + tmPfx + `skill_input_name"></label>`)
+				b.WriteString(`<label>Secret Ref ID (Settings) <input name="` + tmPfx + `secret_ref_id"></label>`)
+				b.WriteString(`<label>Literal Value (non-secret) <input name="` + tmPfx + `literal_value"></label>`)
+				b.WriteString(`<label>Required <select name="` + tmPfx + `required"><option value="true">true</option><option value="false">false</option></select></label></fieldset>`)
+
+				for i, om := range skill.ConsumerOutputMappings {
+					idx := fmt.Sprintf("out_map_%d_", i)
+					b.WriteString(`<input type="hidden" name="` + idx + `skill_output_name" value="` + escStudio(om.SkillOutputName) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `consumer_product" value="` + escStudio(om.ConsumerProduct) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `consumer_field" value="` + escStudio(om.ConsumerField) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `functional_type" value="` + escStudio(om.FunctionalType) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `source_tool_id" value="` + escStudio(om.SourceToolID) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `source_tool_version" value="` + escStudio(om.SourceToolVersion) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `source_tool_output_field" value="` + escStudio(om.SourceToolOutputField) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `required" value="` + fmt.Sprintf("%t", om.Required) + `">`)
+					b.WriteString(`<input type="hidden" name="` + idx + `description" value="` + escStudio(om.Description) + `">`)
+				}
+				nextOM := len(skill.ConsumerOutputMappings)
+				omPfx := fmt.Sprintf("out_map_%d_", nextOM)
+				b.WriteString(`<fieldset><legend>Add Consumer Output Mapping (AutoPromoted=false)</legend>`)
+				b.WriteString(`<label>Skill Output <input name="` + omPfx + `skill_output_name"></label>`)
+				b.WriteString(`<label>Consumer Product <input name="` + omPfx + `consumer_product"></label>`)
+				b.WriteString(`<label>Consumer Field <input name="` + omPfx + `consumer_field"></label>`)
+				b.WriteString(`<label>Source Tool ID <input name="` + omPfx + `source_tool_id"></label>`)
+				b.WriteString(`<label>Source Tool Version <input name="` + omPfx + `source_tool_version"></label>`)
+				b.WriteString(`<label>Source Tool Field <input name="` + omPfx + `source_tool_output_field"></label></fieldset>`)
+
+				b.WriteString(`<label>Clear Tool Input Mappings <select name="clear_tool_input_mappings"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Clear Output Mappings <select name="clear_consumer_output_mappings"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Reason <input name="reason" required></label>`)
+				b.WriteString(`<button type="submit"` + studioDisabledAttr(offline) + `>Update I/O Mappings Draft</button></form>`)
 			}
 			b.WriteString(`</section>`)
 		}

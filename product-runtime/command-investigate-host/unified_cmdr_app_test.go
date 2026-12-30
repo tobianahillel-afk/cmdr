@@ -1163,3 +1163,222 @@ func TestCAPSTD011_UnifiedCMDRWorkspaceSkillCompositionEndToEnd(t *testing.T) {
 		t.Fatalf("reloaded HTML missing persisted CAP-STD-011 composition state: %d %s", rec2.Code, rec2.Body.String())
 	}
 }
+
+func TestCAPSTD012_UnifiedCMDRWorkspaceSkillIOEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+
+	tokStd := "tok-unified-std012-studio-001"
+	tokInvOnly := "tok-unified-std012-inv-001"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStd, PrincipalID: "designer-u012", TenantID: "tenant-u012", EnvironmentID: "env-prod",
+		ExpiresAt: now.Add(time.Hour),
+		StudioPermissions: []string{
+			studiocatalog.PermStudioLibraryRead,
+			studiocatalog.PermStudioSkillRead,
+			studiocatalog.PermStudioSkillManage,
+			studiocatalog.PermStudioArtifactManage,
+		},
+		SettingsPermissions: []string{
+			platformsettings.PermPlatformSettingsTenantRead,
+			platformsettings.PermPlatformSettingsEnvironmentRead,
+			platformsettings.PermPlatformSettingsSecretRefRead,
+			platformsettings.PermPlatformSettingsSecretRefManage,
+		},
+		SettingsStepUpAt:      &now,
+		SettingsStepUpProofID: "stepup-u012",
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession studio: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokInvOnly, PrincipalID: "inv-u012", TenantID: "tenant-u012", EnvironmentID: "env-prod",
+		ExpiresAt:        now.Add(time.Hour),
+		InvestigatePerms: []string{"perm.investigate.case.read"},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession inv-only: %v", err)
+	}
+
+	// Register live Platform Settings Secret Reference + allow Studio consumer access!
+	u.SettingsGovGate.AllowScope("tenant-u012", "env-prod", platformsettings.ActionSecretRegister)
+	u.SettingsConsumerPolicy.Allow("tenant-u012", "env-prod", "cmdr-studio", "", "studio", "validate-binding")
+	u.SettingsConsumerPolicy.Allow("tenant-u012", "env-prod", "cmdr-studio", "", "", "validate-binding")
+	setAuth := platformsettings.NewAuthContext("designer-u012", "tenant-u012",
+		platformsettings.PermPlatformSettingsTenantRead,
+		platformsettings.PermPlatformSettingsEnvironmentRead,
+		platformsettings.PermPlatformSettingsSecretRefRead,
+		platformsettings.PermPlatformSettingsSecretRefManage).
+		WithEnvironment("env-prod", "env-prod").
+		WithStepUp(now, "stepup-u012")
+	if _, errEnv := u.SettingsSecretsSvc.RegisterSecretReference(
+		context.Background(),
+		setAuth,
+		platformsettings.RegisterSecretReferenceRequest{
+			RefID:            "sec-u012-api",
+			TenantID:         "tenant-u012",
+			EnvironmentID:    "env-prod",
+			Purpose:          "Unified Enrich API Secret Ref",
+			SecretType:       "api-key",
+			OpaqueLocator:    "opaque:sec-u012-api",
+			AllowedConsumers: []string{"cmdr-studio"},
+			AllowedScopes:    []string{"studio"},
+			InitialState:     platformsettings.SecretRefStateActive,
+			ExpiresAt:        now.Add(24 * time.Hour),
+			Reason:           "unified CAP-STD-012 seed",
+		},
+	); errEnv != nil {
+		t.Fatalf("RegisterSecretReference: %v", errEnv)
+	}
+
+	// Seed pinned Tool & Output Contract
+	if err := u.StudioStore.ToolStore().Create(context.Background(), &studiocatalog.ToolDefinition{
+		ID: "tool-u012", TenantID: "tenant-u012", EnvironmentID: "env-prod",
+		Name: "Unified Enrich Tool", DisplayName: "Unified Enrich Tool", Purpose: "Host enrich",
+		ExecutionNature: studiocatalog.ExecutionNatureDeterministic,
+		FunctionalState: studiocatalog.ToolStateAvailableReference,
+		Version:         studiocatalog.VersionInfo{VersionID: "tool-u012@1.0.0", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+		Owner:           studiocatalog.Owner{OwnerID: "owner-u012", OwnerName: "SecEng", OwnerType: "team", DisplayName: "SecEng"},
+		InputContract: &studiocatalog.ToolInputContract{
+			ToolID: "tool-u012", ToolVersion: "1.0.0", TenantID: "tenant-u012", EnvironmentID: "env-prod",
+			Parameters: []studiocatalog.InputParameterDefinition{
+				{Name: "host_id", FunctionalType: studiocatalog.FunctionalTypeString, Required: true},
+				{Name: "api_secret", FunctionalType: studiocatalog.FunctionalTypeSecretRef, Required: true, IsSensitive: true, SecretRefPolicy: &studiocatalog.SecretRefPolicy{AllowedSecretTypes: []string{"api-key"}, RequiredScope: "studio"}},
+			},
+		},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create tool-u012: %v", err)
+	}
+	if err := u.StudioToolOutputStore.Put(context.Background(), studiocatalog.ToolOutputContract{
+		ToolID: "tool-u012", ToolVersion: "1.0.0", TenantID: "tenant-u012", EnvironmentID: "env-prod",
+		Fields: []studiocatalog.OutputFieldDefinition{{Name: "host_verdict", FunctionalType: "string", Required: true}},
+	}); err != nil {
+		t.Fatalf("put output contract tool-u012: %v", err)
+	}
+
+	stdAuth := studiocatalog.NewAuthContext("designer-u012", "tenant-u012", []string{"tenant-u012"},
+		studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioSkillRead, studiocatalog.PermStudioSkillManage).
+		WithEnvironment("env-prod", "env-prod")
+	sk, errEnv := u.StudioSkillSvc.CreateDraftSkill(context.Background(), stdAuth, studiocatalog.CreateDraftSkillRequest{
+		TenantRef: "tenant-u012", EnvironmentID: "env-prod",
+		ID: "skill-u012", Name: "Unified Skill IO", DisplayName: "Unified Skill IO",
+		Purpose: "Verify CAP-STD-012 across unified CMDR app", BehaviorSummary: "Deterministic host I/O mapping",
+		Owner:             studiocatalog.Owner{OwnerID: "designer-u012", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		IntendedConsumers: []string{"investigate"},
+		InputSchema: []studiocatalog.Parameter{
+			{Name: "host_id", Type: "string", Required: true},
+			{Name: "api_secret", Type: "secret-ref", Required: true},
+		},
+		OutputSchema: []studiocatalog.Parameter{
+			{Name: "host_verdict", Type: "string", Required: true},
+		},
+		ToolDependencies: []studiocatalog.SkillToolDependencyRef{
+			{ToolID: "tool-u012", PinnedVersion: "1.0.0", Required: true},
+		},
+		Constraints: studiocatalog.SkillConstraints{PermissionLimits: []string{studiocatalog.PermStudioSkillRead}, HasNonAIFallback: true, NonAIFallbackDescription: "Deterministic"},
+		SemVer:      "1.0.0", Reason: "unified CAP-STD-012 seed",
+	})
+	if errEnv != nil {
+		t.Fatalf("CreateDraftSkill: %v", errEnv)
+	}
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-u012")
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(path, tok, csrf string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	g := getReq("/studio/skills/skill-u012?version=1.0.0", tokStd, "application/json")
+	if g.Code != http.StatusOK {
+		t.Fatalf("GET /studio/skills/skill-u012: %d %s", g.Code, g.Body.String())
+	}
+	var gm map[string]any
+	_ = json.Unmarshal(g.Body.Bytes(), &gm)
+	csrfTok, _ := gm["csrf_token"].(string)
+
+	// 1. Save ToolInputMappings & ConsumerOutputMappings via unified HTTP
+	rUpd := postJSON("/studio/skills/io/update", tokStd, csrfTok, map[string]any{
+		"skill_id":          "skill-u012",
+		"expected_revision": sk.Revision,
+		"tool_input_mappings": []map[string]any{
+			{"tool_id": "tool-u012", "tool_version": "1.0.0", "target_parameter": "host_id", "source_kind": "skill-input", "skill_input_name": "host_id", "required": true},
+			{"tool_id": "tool-u012", "tool_version": "1.0.0", "target_parameter": "api_secret", "source_kind": "skill-input", "skill_input_name": "api_secret", "required": true},
+		},
+		"consumer_output_mappings": []map[string]any{
+			{"skill_output_name": "host_verdict", "consumer_product": "investigate", "consumer_field": "case_verdict", "functional_type": "string", "source_tool_id": "tool-u012", "source_tool_version": "1.0.0", "source_tool_output_field": "host_verdict", "required": true},
+		},
+		"reason": "unified CAP-STD-012 mappings",
+	})
+	if rUpd.Code != http.StatusOK {
+		t.Fatalf("unified /io/update expected 200, got %d %s", rUpd.Code, rUpd.Body.String())
+	}
+
+	// 2. Validate bindings LIVE against Platform Settings SecretReferenceService!
+	rVal := postJSON("/studio/skills/io/validate", tokStd, csrfTok, map[string]any{
+		"skill_id":         "skill-u012",
+		"version":          "1.0.0",
+		"consumer_product": "investigate",
+		"bindings": []map[string]any{
+			{"parameter_name": "host_id", "source_type": "literal", "value": "host-u012"},
+			{"parameter_name": "api_secret", "source_type": "secret-ref", "secret_ref": map[string]any{"ref_id": "sec-u012-api", "owner": "Settings", "secret_type": "api-key"}},
+		},
+	})
+	if rVal.Code != http.StatusOK || !strings.Contains(rVal.Body.String(), `"valid":true`) || !strings.Contains(rVal.Body.String(), `"secret_authority_verified":true`) {
+		t.Fatalf("unified /io/validate expected live valid+verified, got %d %s", rVal.Code, rVal.Body.String())
+	}
+
+	// 3. Cross-product isolation: Investigate-only principal MUST receive 403 on /studio/skills/io/validate!
+	if r := postJSON("/studio/skills/io/validate", tokInvOnly, csrfTok, map[string]any{"skill_id": "skill-u012"}); r.Code != http.StatusForbidden {
+		t.Fatalf("investigate-only /io/validate expected 403, got %d", r.Code)
+	}
+
+	// 4. Execution verb guard on unified handler
+	if r := postJSON("/studio/skills/io/execute", tokStd, csrfTok, map[string]any{}); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "execution-blocked") {
+		t.Fatalf("unified /io/execute expected 400 execution-blocked, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 5. Cold reload UnifiedCMDRWorkspace from disk and confirm persisted CAP-STD-012 HTML markers survive!
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("reload UnifiedCMDRWorkspace: %v", err)
+	}
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("reloaded NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-u012?version=1.0.0", nil)
+	req2.Header.Set("Authorization", "Bearer "+tokStd)
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-capability="CAP-STD-012"`) || !strings.Contains(rec2.Body.String(), `case_verdict`) || !strings.Contains(rec2.Body.String(), `data-raw-secrets-allowed="false"`) {
+		t.Fatalf("reloaded HTML missing persisted CAP-STD-012 state: %d %s", rec2.Code, rec2.Body.String())
+	}
+}

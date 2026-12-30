@@ -110,33 +110,35 @@ type SkillConstraints struct {
 
 // SkillDefinition represents the canonical OBJ-SKILL reusable capability contract (CAP-STD-010).
 type SkillDefinition struct {
-	ID                     string                   `json:"id"`
-	TenantID               string                   `json:"tenant_id"`
-	EnvironmentID          string                   `json:"environment_id,omitempty"`
-	Name                   string                   `json:"name"`
-	DisplayName            string                   `json:"display_name"`
-	Purpose                string                   `json:"purpose"`
-	BehaviorSummary        string                   `json:"behavior_summary"`
-	Owner                  Owner                    `json:"owner"`
-	IntendedConsumers      []string                 `json:"intended_consumers"`
-	InputSchema            []Parameter              `json:"input_schema,omitempty"`
-	OutputSchema           []Parameter              `json:"output_schema,omitempty"`
-	ToolDependencies       []SkillToolDependencyRef `json:"tool_dependencies,omitempty"`
-	SkillDependencies      []SkillDependencyRef     `json:"skill_dependencies,omitempty"`
-	Preconditions          []string                 `json:"preconditions,omitempty"`
-	Constraints            SkillConstraints         `json:"constraints"`
-	Boundary               SkillContractBoundary    `json:"boundary"`
-	FunctionalState        SkillFunctionalState     `json:"functional_state"`
-	Version                VersionInfo              `json:"version"`
-	Supersedes             string                   `json:"supersedes,omitempty"`
-	SupersededBy           string                   `json:"superseded_by,omitempty"`
-	DeploymentDeferredSTD4 bool                     `json:"deployment_deferred_std4"`
-	IsExecutable           bool                     `json:"is_executable"`
-	Revision               uint64                   `json:"revision"`
-	Provenance             Provenance               `json:"provenance"`
-	AuditTrail             []AuditRecord            `json:"audit_trail,omitempty"`
-	CreatedAt              time.Time                `json:"created_at"`
-	UpdatedAt              time.Time                `json:"updated_at"`
+	ID                     string                       `json:"id"`
+	TenantID               string                       `json:"tenant_id"`
+	EnvironmentID          string                       `json:"environment_id,omitempty"`
+	Name                   string                       `json:"name"`
+	DisplayName            string                       `json:"display_name"`
+	Purpose                string                       `json:"purpose"`
+	BehaviorSummary        string                       `json:"behavior_summary"`
+	Owner                  Owner                        `json:"owner"`
+	IntendedConsumers      []string                     `json:"intended_consumers"`
+	InputSchema            []Parameter                  `json:"input_schema,omitempty"`
+	OutputSchema           []Parameter                  `json:"output_schema,omitempty"`
+	ToolInputMappings      []SkillToolInputMapping      `json:"tool_input_mappings,omitempty"`
+	ConsumerOutputMappings []SkillConsumerOutputMapping `json:"consumer_output_mappings,omitempty"`
+	ToolDependencies       []SkillToolDependencyRef     `json:"tool_dependencies,omitempty"`
+	SkillDependencies      []SkillDependencyRef         `json:"skill_dependencies,omitempty"`
+	Preconditions          []string                     `json:"preconditions,omitempty"`
+	Constraints            SkillConstraints             `json:"constraints"`
+	Boundary               SkillContractBoundary        `json:"boundary"`
+	FunctionalState        SkillFunctionalState         `json:"functional_state"`
+	Version                VersionInfo                  `json:"version"`
+	Supersedes             string                       `json:"supersedes,omitempty"`
+	SupersededBy           string                       `json:"superseded_by,omitempty"`
+	DeploymentDeferredSTD4 bool                         `json:"deployment_deferred_std4"`
+	IsExecutable           bool                         `json:"is_executable"`
+	Revision               uint64                       `json:"revision"`
+	Provenance             Provenance                   `json:"provenance"`
+	AuditTrail             []AuditRecord                `json:"audit_trail,omitempty"`
+	CreatedAt              time.Time                    `json:"created_at"`
+	UpdatedAt              time.Time                    `json:"updated_at"`
 }
 
 // Clone produces a complete deep copy of SkillDefinition with zero shared mutable slices or defaults.
@@ -149,6 +151,8 @@ func (s *SkillDefinition) Clone() *SkillDefinition {
 	cp.IntendedConsumers = cloneStringsPreserveEmpty(s.IntendedConsumers)
 	cp.InputSchema = cloneParameters(s.InputSchema)
 	cp.OutputSchema = cloneParameters(s.OutputSchema)
+	cp.ToolInputMappings = cloneSkillToolInputMappings(s.ToolInputMappings)
+	cp.ConsumerOutputMappings = cloneSkillConsumerOutputMappings(s.ConsumerOutputMappings)
 	if s.ToolDependencies != nil {
 		cp.ToolDependencies = make([]SkillToolDependencyRef, len(s.ToolDependencies))
 		copy(cp.ToolDependencies, s.ToolDependencies)
@@ -178,6 +182,8 @@ func (s *SkillDefinition) Clone() *SkillDefinition {
 	}
 	maskSensitiveParameters(cp.InputSchema)
 	maskSensitiveParameters(cp.OutputSchema)
+	sanitizeSkillToolInputMappingsInPlace(cp.ToolInputMappings)
+	sanitizeSkillConsumerOutputMappingsInPlace(cp.ConsumerOutputMappings)
 	return &cp
 }
 
@@ -192,6 +198,8 @@ func (s SkillDefinition) MarshalJSON() ([]byte, error) {
 	}
 	maskSensitiveParameters(safe.InputSchema)
 	maskSensitiveParameters(safe.OutputSchema)
+	sanitizeSkillToolInputMappingsInPlace(safe.ToolInputMappings)
+	sanitizeSkillConsumerOutputMappingsInPlace(safe.ConsumerOutputMappings)
 	return json.Marshal(safe)
 }
 

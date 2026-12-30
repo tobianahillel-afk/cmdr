@@ -227,6 +227,7 @@ type UnifiedCMDRWorkspace struct {
 	StudioToolVersionSvc      *studiocatalog.ToolVersionService
 	StudioSkillSvc            *studiocatalog.SkillService
 	StudioSkillCompositionSvc *studiocatalog.SkillCompositionService
+	StudioSkillIOSvc          *studiocatalog.SkillIOService
 }
 
 // NewUnifiedCMDRWorkspace initializes or reloads the unified durable CMDR application
@@ -390,6 +391,8 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 	skillCompSvc := studiocatalog.NewSkillCompositionService(skillStore, stdUnified.ToolStore(), depBoundarySvc).
 		WithToolVersionService(toolVersionSvc).
 		WithClock(nowFn)
+	skillIOSvc := studiocatalog.NewSkillIOService(skillStore, stdUnified.ToolStore(), outStore, secAuthorizer).
+		WithClock(nowFn)
 
 	ws := &UnifiedCMDRWorkspace{
 		Dir:                       cleanDir,
@@ -437,6 +440,7 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		StudioToolVersionSvc:      toolVersionSvc,
 		StudioSkillSvc:            skillSvc,
 		StudioSkillCompositionSvc: skillCompSvc,
+		StudioSkillIOSvc:          skillIOSvc,
 	}
 	skillSvc.WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
 		env := strings.TrimSpace(envRef)
@@ -941,6 +945,7 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		ToolVersionSvc:      u.StudioToolVersionSvc,
 		SkillSvc:            u.StudioSkillSvc,
 		SkillCompositionSvc: u.StudioSkillCompositionSvc,
+		SkillIOSvc:          u.StudioSkillIOSvc,
 		ReturnRouteAuthorizerResolver: func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
 			env := strings.TrimSpace(envRef)
 			if env == "" {
