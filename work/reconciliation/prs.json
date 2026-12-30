@@ -6783,5 +6783,37 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Delivers net-new CAP-STD-011 (Skill Composition, Dependencies and Preconditions) end-to-end across studio-catalog and UnifiedCMDRWorkspace with atomic certification proofs, 8 in-flight Studio reverifications, and PR #283 reconciliation."
+  },
+  {
+    "pr_number": 285,
+    "title": "chore(ledger): settle CAP-STD-011 & 8 Studio reverifications (15/15 settled), reconcile PR #284 & ready CAP-STD-012",
+    "head_branch": "chore/settle-cap-std-011-ledger",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Post-merge settlement for CAP-STD-011 (PR #284 at ac2537516d8c7d5cdb2ab0d80f795cbe13349019, tree 942971511bd482d40402575b6d3b46804981d1ec): settled all 8 Studio Schema-v2 reverifications (E10-STD-001F/002D/003L/004L/005L/006B/010E/015F-REVERIFY), created Schema-v1 work/lots/E10-STD-011A-COMPOSE/HANDOFF.json and formally onboarded CAP-STD-011 into engineering/implementation/ledger.json (15/15 settled, 0 in_flight under --require-settled), reconciled PR #284 in prs.json and PR_CLOSURE_REGISTER.md, anchored runtime-security-evidence.json & certification-test-evidence.json to ac253751, widened TestT2_F4_6 timeout 180s->300s (zero assertion weakening), and created work/lots/E10-STD-012A-IO/manifest.json (CAP-STD-012 READY, ranked #1 by implementation-wave multi-dimensional-v1 score 105); independent L2 L2_APPROVE (942bfcfe at 077c8a4c), Codex 0 findings, PR CI 5/5 PASS (engineering-kernel 52647663579, engineering-kernel-full 52647663646 in 32m31s, joint-tree-tests 52647663679), squash-merged without --admin at 9436971504b1f99e73b155d3b053c265455b6fea (tree eb16cc144876ea2174a7d618726368e830685cd9); post-merge main push engineering-kernel 52652864220 PASS & joint-tree-tests 52652864129 PASS (engineering-kernel-full 52652864076 in_progress at PR #286 authoring time).",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/implementation/ledger.json",
+      "engineering/state/current.json",
+      "engineering/testing/certification-test-evidence.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "tests/e2e/tier2_boundaries/f04_security_evidence_boundary_test.go",
+      "work/graph.json",
+      "work/lots/E10-STD-001F-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-002D-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-003L-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-004L-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-005L-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-006B-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-010E-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-011A-COMPOSE/HANDOFF.json",
+      "work/lots/E10-STD-012A-IO/manifest.json",
+      "work/lots/E10-STD-015F-REVERIFY/HANDOFF.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Settles all 8 Studio reverifications and formally onboards CAP-STD-011 into ledger.json (15/15 settled, 0 in_flight under --require-settled), reconciles PR #284, widens TestT2_F4_6 timeout, and readies net-new CAP-STD-012 (E10-STD-012A-IO)."
   }
 ]
