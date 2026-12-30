@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:d10e5709792b4aed36941931003020c7eaa58004c98596007bc3f0c00795ff54",
+  "runtime_tree_digest": "sha256:46ad2f8b88633b37d1ecb0944e0649703d8fe2b78bd17d30cbe9e8a998c41630",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -29,7 +29,7 @@
       "passed": 312,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 90.94,
+      "runtime_global_coverage_percent": 90.92,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },
@@ -41,7 +41,7 @@
   },
   "invariants": [
     "historical E10-STD-003A-TOOL/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:d10e5709792b4aed36941931003020c7eaa58004c98596007bc3f0c00795ff54 matches current product-runtime/studio-catalog tree",
+    "in-flight runtime_tree_digest sha256:46ad2f8b88633b37d1ecb0944e0649703d8fe2b78bd17d30cbe9e8a998c41630 matches current product-runtime/studio-catalog tree",
     "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge CAP-STD-012 main SHA in follow-up settlement PR"
   ],
   "product_spec_mutated": false,
