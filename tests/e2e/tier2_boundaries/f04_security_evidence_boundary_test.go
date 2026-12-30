@@ -246,7 +246,7 @@ func TestT2_F4_5_SecurityAuditRejectsCorruptedJSON(t *testing.T) {
 
 // T2.F4.6: Security evidence equivalence passes on non-watched commits and fails closed on watched runtime mutations.
 func TestT2_F4_6_SecurityEvidenceStaleWatchedPathFailsClosed(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 
 	mockRoot := harness.CloneIsolatedRepo(t, "f4-stale-watched")

@@ -1,0 +1,129 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-012A-IO",
+  "title": "Implement CAP-STD-012 Skill Input, Output and Parameter Contract (studio-catalog-runtime)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Implement net-new CAP-STD-012 (Skill Input, Output and Parameter Contract, STD-SKL-001, 0 OPEN-*) end-to-end in product-runtime/studio-catalog/ and wire it into UnifiedCMDRWorkspace: functional Skill input/output/parameter contract inspection (Class 0), deterministic AI-off binding & Tool/consumer I/O mapping validation and matching (Class 1), draft Skill I/O mapping editing with optimistic CAS and durable FileSkillStore persistence (Class 2), all 6 canonical §14 states (unvalidated, valid, invalid, missing-input, restricted-input, incompatible-output), live Platform Settings opaque Secret Reference boundary enforcement (*** masked, Settings owner visible, zero raw secret display/logging/persistence), deterministic manual mapping suggestions without AI (REQ-PROD-016), permanent 400 execution-blocked guard on all 5 REQ-PROD-006 verbs, and mounted server-authorized HTTP/HTML/PRG CSRF routes on /studio/skills/io/*.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-012"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-OBJ-009",
+      "REQ-SEC-001"
+    ],
+    "screens": [
+      "STD-SKL-001"
+    ],
+    "permissions": [
+      "perm.studio.skill.read",
+      "perm.studio.skill.manage",
+      "perm.studio.library.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/skill.md",
+      "cmdr-product-spec/05-domain-model/objects/capability.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-004A-INPUT",
+    "E10-STD-005A-OUTPUT",
+    "E10-STD-010A-SKILL",
+    "E10-STD-011A-COMPOSE",
+    "E10-STD-015A-LEDGER"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "product-runtime/command-investigate-host/**",
+    "engineering/**",
+    "work/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "CAP-STD-012 canonical specification (cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-012-skill-input-output-and-parameter-contract.md, 0 OPEN-*)",
+    "Existing SkillService, SkillCompositionService, ToolInputService, ToolOutputService, PlatformSettingsSecretAuthorizer, NewStudioHTTPHandler, and UnifiedCMDRWorkspace"
+  ],
+  "outputs": [
+    "product-runtime/studio-catalog/skill_io.go and skill_io_test.go",
+    "Mounted server-authorized HTTP/HTML/PRG CSRF routes on /studio/skills/io/* and enriched GET /studio/skills/{id}",
+    "UnifiedCMDRWorkspace wiring in product-runtime/command-investigate-host/unified_cmdr_app.go",
+    "Atomic CAP-STD-012 obligations in functional-certification-obligations.json and FUNCTIONAL-CERTIFICATION-MATRIX.md"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only (0 bytes diff)",
+    "zero third-party runtime dependencies (Go standard library only)",
+    "missing required Skill inputs fail explicitly with zero invented defaults",
+    "Secret Reference bindings display opaque ref and Settings owner only; zero raw secret values displayed, logged, or persisted",
+    "deterministic AI-free I/O validation and manual mapping (REQ-PROD-016) and permanent 400 execution-blocked on all 5 verbs (REQ-PROD-006)"
+  ],
+  "security_properties": [
+    "strict tenant/environment scoping and fail-closed cross-tenant/cross-env binding rejection",
+    "live Platform Settings SecretReferenceAuthorizer verification with masked *** representation and zero raw secret disclosure across errors, MarshalJSON, audit logs, and HTML",
+    "CSRF, same-origin, live revocation, offline mutation block, and optimistic CAS revision checks"
+  ],
+  "acceptance_tests": [
+    "CAP-STD-012 §25 Given 1 (missing required Skill input fails explicitly without inventing defaults)",
+    "CAP-STD-012 §25 Given 2 (Secret Reference mapping exposes opaque ref and Settings owner only)",
+    "CAP-STD-012 §25 Given 3 (AI-off deterministic I/O validation and manual mapping remain fully functional)",
+    "go -C product-runtime/studio-catalog test -race -count=1 ./... and command-investigate-host pass with >= 90% changed-file coverage",
+    "cmdr-dev mainline-health-gate returns MAIN_HEALTHY"
+  ],
+  "performance_budget": {
+    "applicable": true,
+    "rationale": "Deterministic Skill I/O binding and Tool/consumer mapping validation runs in-memory within Studio latency floors",
+    "metrics": [
+      "p95_skill_io_validate_latency < 5ms",
+      "p95_skill_io_match_latency < 5ms"
+    ]
+  },
+  "migration": {
+    "required": false,
+    "rationale": "Additive omitempty fields on durable FileSkillStore snapshots; backward-compatible with existing snapshots",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert PR squash commit cleanly",
+    "verification": [
+      "git diff clean",
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-ARCHITECTURE",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-STD-004A-INPUT, E10-STD-005A-OUTPUT, E10-STD-010A-SKILL, E10-STD-011A-COMPOSE, and E10-STD-015A-LEDGER are ACCEPTED and settled on main",
+    "MAINLINE_HEALTH_GATE is MAIN_HEALTHY and implementation-ledger-audit --require-settled passes 15/15"
+  ],
+  "definition_of_done": [
+    "CAP-STD-012 implemented end-to-end across domain, durable store, HTTP/HTML/PRG, and UnifiedCMDRWorkspace",
+    "Unit, acceptance, security, and durability tests pass under -race with >= 90% changed-file coverage and 0 gosec findings",
+    "Independent read-only L2_APPROVE at exact candidate SHA and squash-merged without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 9,
+    "estimated_net_loc": 550,
+    "production_files": 5,
+    "net_production_loc": 350,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

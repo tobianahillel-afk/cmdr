@@ -5,7 +5,7 @@
   "certification_lot": "E13-FINAL-004A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+  "reconciled_main_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -26,13 +26,13 @@
     "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
-    "capabilities_formally_ledgered": 14,
-    "capabilities_ledgered_settled": 6,
-    "capabilities_ledgered_in_flight": 8,
-    "ledgered_percent_of_catalog": 2.81,
+    "capabilities_formally_ledgered": 15,
+    "capabilities_ledgered_settled": 15,
+    "capabilities_ledgered_in_flight": 0,
+    "ledgered_percent_of_catalog": 3.01,
     "global_runtime_coverage_percent": 90.94,
-    "work_graph_total_units": 300,
-    "work_graph_accepted_units": 282
+    "work_graph_total_units": 301,
+    "work_graph_accepted_units": 291
   },
   "engaged_summary": {
     "capabilities": 38,
@@ -191,7 +191,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-001D-LEDGER + E10-STD-001E-REVERIFY (PR #282/#283, 14/14 settled); external Shared Search & Govern backends remain external boundaries.",
+      "next_action": "Settled in ledger via E10-STD-001D-LEDGER + E10-STD-001F-REVERIFY (PR #284/#285, 15/15 settled); external Shared Search & Govern backends remain external boundaries.",
       "blocked": 1
     },
     {
@@ -212,7 +212,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-002B-LEDGER + E10-STD-002C-REVERIFY (PR #282/#283, 14/14 settled); resolve OPEN-013/014 external governance.",
+      "next_action": "Settled in ledger via E10-STD-002B-LEDGER + E10-STD-002D-REVERIFY (PR #284/#285, 15/15 settled); resolve OPEN-013/014 external governance.",
       "blocked": 1
     },
     {
@@ -233,7 +233,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-003A-TOOL + E10-STD-003K-REVERIFY (PR #282/#283, 14/14 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-003A-TOOL + E10-STD-003L-REVERIFY (PR #284/#285, 15/15 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -254,7 +254,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-004A-INPUT + E10-STD-004K-REVERIFY (PR #282/#283, 14/14 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-004A-INPUT + E10-STD-004L-REVERIFY (PR #284/#285, 15/15 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -275,7 +275,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-005A-OUTPUT + E10-STD-005K-REVERIFY (PR #282/#283, 14/14 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-005A-OUTPUT + E10-STD-005L-REVERIFY (PR #284/#285, 15/15 settled); only upstream/external blockers remain.",
       "blocked": 2
     },
     {
@@ -297,7 +297,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled and formally onboarded in ledger via E10-STD-006A-VERSION (PR #282/#283, 14/14 settled); STD-4 deployment/promotion, Shared Versioning, and live external provider health daemons remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-006A-VERSION + E10-STD-006B-REVERIFY (PR #284/#285, 15/15 settled); STD-4 deployment/promotion, Shared Versioning, and live external provider health daemons remain external boundaries."
     },
     {
       "capability": "CAP-STD-007",
@@ -381,7 +381,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-010A-SKILL + E10-STD-010D-REVERIFY (PR #282/#283, 14/14 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
+      "next_action": "Settled in ledger via E10-STD-010A-SKILL + E10-STD-010E-REVERIFY (PR #284/#285, 15/15 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
     },
     {
       "capability": "CAP-STD-011",
@@ -401,8 +401,8 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "ledgered": false,
-      "next_action": "Delivered in E10-STD-011A-COMPOSE (PR #284); formally onboard CAP-STD-011 and settle all 8 Studio reverifications in post-merge settlement PR #285 once main CI passes; STD-2 workflow orchestration, STD-4 deployment, Shared Linking/Versioning, and external Settings provider telemetry remain external boundaries."
+      "ledgered": true,
+      "next_action": "Settled and formally onboarded in ledger via E10-STD-011A-COMPOSE (PR #284/#285, 15/15 settled); STD-2 workflow orchestration, STD-4 deployment, Shared Linking/Versioning, and external Settings provider telemetry remain external boundaries."
     },
     {
       "capability": "CAP-STD-015",
@@ -422,7 +422,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015E-REVERIFY (PR #282/#283, 14/14 settled); only OPEN-008 & external KMS/Provider connectors remain.",
+      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015F-REVERIFY (PR #284/#285, 15/15 settled); only OPEN-008 & external KMS/Provider connectors remain.",
       "blocked": 2
     },
     {
@@ -2894,7 +2894,7 @@
         "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage"
       ],
       "expected_behavior": "InspectSkillCompositionGraph builds a bounded recursive Skill composition graph over exact pinned SemVer references, upgrades diamond optional->required dependencies cleanly, rejects floating tags, and preserves Substituted=false and SilentUpgradePerformed=false on MarshalJSON (asserted in TestCAPSTD011_Given1_MissingRequiredDependencyResolvesPartialWithoutSubstitution, TestCAPSTD011_Given3_CompositionIsNotOrchestrationAndCycleDetection).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -2913,7 +2913,7 @@
         "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage"
       ],
       "expected_behavior": "Missing, disabled, or retired-reference required Tool or child Skill dependencies resolve deterministically to dependency-missing (UIState=partial), pinned version mismatches or superseded dependencies resolve to incompatible, optional issues resolve to partial, and depth/restriction/disabled-parent violations resolve to blocked with zero silent upgrade or substitution (asserted in TestCAPSTD011_Given1_MissingRequiredDependencyResolvesPartialWithoutSubstitution, TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -2933,7 +2933,7 @@
         "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_L2Round1RemediationRegressions"
       ],
       "expected_behavior": "Inspecting or validating a Skill referencing Tools never grants Tool invocation permissions, masks cross-environment restricted Tool and child Skill metadata as [RESTRICTED] without recursing into unauthorized graphs, and gates Tool version replacement migration links behind perm.cmdr-studio.version.read (asserted in TestCAPSTD011_Given2_ToolPermissionDistinctAndRestrictedMetadataMasked).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -2952,7 +2952,7 @@
         "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage"
       ],
       "expected_behavior": "UpdateSkillCompositionDraft rejects all 7 structural workflow orchestration fields, boundary flags, and lexical orchestration directives with HTTP 400, detects direct self-dependencies and transitive cycle candidates with explicit paths (and optional fail-closed rejection), and locks CompositionIsNotOrchestration=true, WorkflowOrchestrationForbidden=true, AIRequired=false, and CorePathFunctionalWithAIOff=true (asserted in TestCAPSTD011_Given3_CompositionIsNotOrchestrationAndCycleDetection).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -2972,7 +2972,7 @@
         "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_L2Round1RemediationRegressions"
       ],
       "expected_behavior": "SkillCompositionService queries live Platform Settings projections and Tool runtime health proofs across all resolved Tools, accurately propagating fresh, stale, degraded, incompatible, unauthorized (masked without timestamps), unavailable, and unwired unknown states into SkillCompatibilityContext and composition state (asserted in TestCAPSTD011_SettingsProviderFreshnessStaleIncompatibleAndUnauthorized, TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -2991,7 +2991,7 @@
         "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage"
       ],
       "expected_behavior": "UpdateSkillCompositionDraft enforces expected_revision CAS and immutable-version rejection, persists dependency/precondition/constraint edits and structured added/removed/changed deltas into FileSkillStore AuditTrail, and recovers durable Class 2 composition audit records including ValidationState and deltas after cold restart (asserted in TestCAPSTD011_SecurityDurabilityAuditAndExecutionBlocked, TestCAPSTD011_LifecycleEdgeCasesBoundsAndAuditCoverage).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -3011,7 +3011,7 @@
         "product-runtime/studio-catalog/skill_composition_test.go::TestCAPSTD011_L2Round1RemediationRegressions"
       ],
       "expected_behavior": "SkillCompositionService rejects unauthorized reads/mutations with 403, isolates cross-tenant skills with uniform 404 anti-oracle responses, rejects plaintext secrets, control runes, path-traversal IDs, and floating versions with 400, bounds in-memory audit growth, and blocks all 5 REQ-PROD-006 execution verbs with 400 execution-blocked (asserted in TestCAPSTD011_SecurityDurabilityAuditAndExecutionBlocked).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -3030,7 +3030,7 @@
         "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD011_UnifiedCMDRWorkspaceSkillCompositionEndToEnd"
       ],
       "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace HTTP/HTML routes hydrate CAP-STD-011 composition graphs on GET /studio/skills/{skill_id}, serve JSON and CSRF-protected HTML PRG 303 workflows on /studio/skills/composition/{inspect,validate,update}, escape XSS payloads, block offline writes with 409 while permitting read-only validate, and permanently block execution verbs with 400 execution-blocked (asserted in TestCAPSTD011_HTTPAndHTMLPRGWorkflowsAndSecurity, TestCAPSTD011_UnifiedCMDRWorkspaceSkillCompositionEndToEnd).",
-      "audited_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+      "audited_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
       "positive_negative_verified": true
     },
     {
@@ -8107,7 +8107,7 @@
     "reviewer_id": "independent-normative-l2-auditor-b458e6e6-45fa-4422-be6d-c33a190a28ae",
     "reviewer_role": "independent-readonly-normative-and-l2-auditor",
     "review_verdict": "APPROVED",
-    "review_commit": "1def858db499451e86e4e5bf724e36dbf52c7a32",
+    "review_commit": "ac2537516d8c7d5cdb2ab0d80f795cbe13349019",
     "reviewed_obligations_count": 354,
     "reviewed_complete_count": 286,
     "spec_file_sha256": {
