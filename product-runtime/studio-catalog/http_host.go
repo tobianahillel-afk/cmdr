@@ -50,6 +50,7 @@ type StudioHTTPConfig struct {
 	SkillIOSvc                    *SkillIOService
 	SkillVersionSvc               *SkillVersionService
 	SkillDiscoverySvc             *SkillDiscoveryService
+	WorkflowGraphSvc              *WorkflowGraphService
 	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
@@ -142,6 +143,23 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 				return nil, nil
 			})
 		h.cfg.SkillDiscoverySvc = sd
+	}
+	if h.cfg.WorkflowGraphSvc == nil {
+		var skStore SkillStore
+		if h.cfg.SkillSvc != nil {
+			skStore = h.cfg.SkillSvc.store
+		}
+		wg := NewWorkflowGraphService(NewInMemoryWorkflowGraphStore(), h.cfg.ToolStore, skStore).
+			WithCatalogStore(h.cfg.CatalogSvc.store).
+			WithToolCallStore(h.cfg.ToolCallSvc.store).
+			WithClock(nowFn).
+			WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+				if h.cfg.ReturnRouteAuthorizerResolver != nil {
+					return h.cfg.ReturnRouteAuthorizerResolver(ctx, auth, envRef)
+				}
+				return nil, nil
+			})
+		h.cfg.WorkflowGraphSvc = wg
 	}
 	return h, nil
 }
@@ -338,7 +356,10 @@ func buildStudioRedirectURL(basePath string, meta studioFormMeta, notice string)
 	if basePath == "/studio/skills" && meta.state != "" && SkillFunctionalState(meta.state).IsValid() {
 		q.Set("state", meta.state)
 	}
-	if (strings.HasPrefix(basePath, "/studio/tools/") || strings.HasPrefix(basePath, "/studio/skills/")) && isValidStudioRedirectVersion(meta.version) {
+	if basePath == "/studio/workflows" && meta.state != "" && WorkflowGraphState(meta.state).IsValid() {
+		q.Set("state", meta.state)
+	}
+	if (strings.HasPrefix(basePath, "/studio/tools/") || strings.HasPrefix(basePath, "/studio/skills/") || strings.HasPrefix(basePath, "/studio/workflows/")) && isValidStudioRedirectVersion(meta.version) {
 		q.Set("version", meta.version)
 	}
 	if _, ok := studioNoticeMessages[notice]; ok {
@@ -358,6 +379,8 @@ func studioCollectionRootForPath(p string) string {
 		return "/studio/tool-calls"
 	case strings.HasPrefix(p, "/studio/skills"):
 		return "/studio/skills"
+	case strings.HasPrefix(p, "/studio/workflows"):
+		return "/studio/workflows"
 	case strings.HasPrefix(p, "/studio/control-room"):
 		return "/studio/control-room"
 	default:
@@ -390,6 +413,11 @@ func studioFallbackPathForRoute(p string, meta studioFormMeta) string {
 			return "/studio/skills/" + meta.refID
 		}
 		return "/studio/skills"
+	case strings.HasPrefix(p, "/studio/workflows"):
+		if meta.refID != "" && validateStoreIdentifier(meta.refID, "workflow_id") == nil {
+			return "/studio/workflows/" + meta.refID
+		}
+		return "/studio/workflows"
 	case strings.HasPrefix(p, "/studio/control-room"):
 		return "/studio/control-room"
 	default:
@@ -550,6 +578,23 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 		}
 		return mapStudioErrToEnvelope(err)
 	}
+	if strings.HasPrefix(path, "/studio/workflows") && h.cfg.WorkflowGraphSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.WorkflowGraphSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.WorkflowGraphSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.WorkflowGraphSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.WorkflowGraphSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.WorkflowGraphSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
 	if strings.HasPrefix(path, "/studio/skills") && h.cfg.SkillSvc != nil {
 		switch verb {
 		case "invoke":
@@ -680,6 +725,19 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/skills/links/revoke":
 		h.serveSkillPost(w, r, p)
 		return
+	case "/studio/workflows/graphs/validate",
+		"/studio/workflows/graphs/open-ref",
+		"/studio/workflows/graphs/create",
+		"/studio/workflows/graphs/update",
+		"/studio/workflows/graphs/nodes/add",
+		"/studio/workflows/graphs/nodes/remove",
+		"/studio/workflows/graphs/nodes/disable",
+		"/studio/workflows/graphs/edges/add",
+		"/studio/workflows/graphs/edges/remove",
+		"/studio/workflows/graphs/reorder",
+		"/studio/workflows/graphs/supersede":
+		h.serveWorkflowPost(w, r, p)
+		return
 	}
 
 	switch {
@@ -687,7 +745,8 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p == "/studio/tools" || strings.HasPrefix(p, "/studio/tools/") ||
 		p == "/studio/tool-calls" || strings.HasPrefix(p, "/studio/tool-calls/") ||
 		p == "/studio/control-room" ||
-		p == "/studio/skills" || strings.HasPrefix(p, "/studio/skills/"):
+		p == "/studio/skills" || strings.HasPrefix(p, "/studio/skills/") ||
+		p == "/studio/workflows" || strings.HasPrefix(p, "/studio/workflows/"):
 		h.serveGet(w, r, p)
 		return
 	default:
@@ -728,11 +787,15 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if k == "q" && p != "/studio/library" && p != "/studio/skills" {
+			if k == "q" && p != "/studio/library" && p != "/studio/skills" && p != "/studio/workflows" {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if (k == "state" || k == "discovery_state" || k == "pinned_version" || k == "owner" || k == "risk" || k == "availability" || k == "has_non_ai_fallback_only" || k == "include_deprecated") && p != "/studio/skills" {
+			if k == "state" && p != "/studio/skills" && p != "/studio/workflows" {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+			if (k == "discovery_state" || k == "pinned_version" || k == "owner" || k == "risk" || k == "availability" || k == "has_non_ai_fallback_only" || k == "include_deprecated") && p != "/studio/skills" {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
@@ -740,7 +803,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if k == "version" && !strings.HasPrefix(p, "/studio/tools/") && !strings.HasPrefix(p, "/studio/skills/") {
+			if k == "version" && !strings.HasPrefix(p, "/studio/tools/") && !strings.HasPrefix(p, "/studio/skills/") && !strings.HasPrefix(p, "/studio/workflows/") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
@@ -776,6 +839,10 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	switch {
 	case p == "/studio/skills" || strings.HasPrefix(p, "/studio/skills/"):
 		h.serveSkillGet(w, r, ctx, auth, p, q, corrID, csrfTok, retPath, noticeCode, offline, wantsJSON)
+		return
+
+	case p == "/studio/workflows" || strings.HasPrefix(p, "/studio/workflows/"):
+		h.serveWorkflowGet(w, r, ctx, auth, p, q, corrID, csrfTok, retPath, noticeCode, offline, wantsJSON)
 		return
 
 	case p == "/studio/library":

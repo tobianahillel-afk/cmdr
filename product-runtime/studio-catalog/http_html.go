@@ -56,6 +56,15 @@ var studioNoticeMessages = map[string]string{
 	"skill-discovery-compat-assessed":      "Deterministic Skill consumer reuse compatibility assessed (AI off; Tool invoke permissions remain independent).",
 	"skill-link-created":                   "Explicit version-pinned consumer Skill reuse link created (no auto-binding; no silent upgrade).",
 	"skill-link-revoked":                   "Consumer Skill reuse link revoked non-destructively (audit history preserved).",
+	"workflow-graph-created":               "Draft Workflow graph projection created and validated deterministically (AI off).",
+	"workflow-graph-updated":               "Draft Workflow graph nodes and dependency edges updated (AI off).",
+	"workflow-node-added":                  "Typed step node added to draft Workflow graph (step definition only; asset ownership preserved).",
+	"workflow-node-removed":                "Step node and incident edges removed from draft Workflow graph.",
+	"workflow-node-disabled":               "Step node disabled state updated in draft Workflow graph.",
+	"workflow-edge-added":                  "Directed dependency edge added to draft Workflow graph.",
+	"workflow-edge-removed":                "Directed dependency edge removed from draft Workflow graph.",
+	"workflow-graph-reordered":             "Workflow step order hints updated and checked against dependency edges.",
+	"workflow-graph-superseded":            "Previous Workflow graph version frozen as superseded (read-only) and higher SemVer draft opened.",
 	"version-created":                      "New immutable pinned Tool version created (no silent upgrade).",
 	"version-compared":                     "Deterministic Tool version comparison matrix generated (AI off).",
 	"version-compatibility-assessed":       "Tool version compatibility assessment completed.",
@@ -154,6 +163,7 @@ func renderStudioContextBarHTML(auth AuthContext, surfaceTitle, activeObj, retur
 	b.WriteString(`<a href="/studio/library">Library</a> | `)
 	b.WriteString(`<a href="/studio/tools">Tools</a> | `)
 	b.WriteString(`<a href="/studio/skills">Skills</a> | `)
+	b.WriteString(`<a href="/studio/workflows">Workflows</a> | `)
 	b.WriteString(`<a href="/studio/tool-calls">Tool Calls</a> | `)
 	b.WriteString(`<a href="/studio/control-room">Control Room</a> | `)
 	b.WriteString(`<a href="/settings/secrets">Platform Settings Secrets</a>`)
