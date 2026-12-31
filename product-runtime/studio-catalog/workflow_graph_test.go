@@ -1972,6 +1972,143 @@ func TestCAPSTD020_CodexP1P2Regressions(t *testing.T) {
 	if r := getHTML("/studio/workflows/wf-codex-ret/not-semver"); r.Code != http.StatusBadRequest {
 		t.Fatalf("non-semver path version expected 400, got %d", r.Code)
 	}
+
+	// 3. Codex P2 #2 (PRRT_kwDOR7G4ec7K3-7y): Corrective browser UI forms (remove edge to fix cycle, disable node,
+	// reorder step, remove node, supersede draft, and read-only open-ref) work end-to-end with RBAC & offline guards!
+	_ = sessions.RegisterSession("tok-reader", f.readerAuth, f.now.Add(time.Hour))
+	_, _, errEnv = f.wfSvc.CreateWorkflowGraph(ctx, f.adminAuth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-codex-repair", Name: "Repair Cycle WF",
+		Nodes: []WorkflowStepNode{
+			{NodeID: "r1", Kind: WorkflowNodeKindTool, Label: "R1", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-codex", PinnedVersion: "1.0.0"}, OrderHint: 1},
+			{NodeID: "r2", Kind: WorkflowNodeKindCondition, Label: "R2", OrderHint: 2},
+		},
+		Edges: []WorkflowDependencyEdge{
+			{EdgeID: "er-fwd", FromNodeID: "r1", ToNodeID: "r2", Kind: WorkflowEdgeKindRequired},
+			{EdgeID: "er-cyc", FromNodeID: "r2", ToNodeID: "r1", Kind: WorkflowEdgeKindRequired},
+		},
+		Reason: "Seed cyclic draft for browser corrective editing",
+	})
+	if errEnv != nil {
+		t.Fatalf("seed wf-codex-repair: %v", errEnv)
+	}
+	extractHidden := func(body, dataForm string) url.Values {
+		t.Helper()
+		marker := `data-form="` + dataForm + `">`
+		start := strings.Index(body, marker)
+		if start < 0 {
+			t.Fatalf("form %q missing from detail HTML", dataForm)
+		}
+		seg := body[start:]
+		end := strings.Index(seg, "</form>")
+		if end < 0 {
+			t.Fatalf("unclosed form %q", dataForm)
+		}
+		seg = seg[:end]
+		vals := url.Values{}
+		const pfx = `<input type="hidden" name="`
+		for {
+			i := strings.Index(seg, pfx)
+			if i < 0 {
+				break
+			}
+			seg = seg[i+len(pfx):]
+			ne := strings.Index(seg, `" value="`)
+			if ne < 0 {
+				break
+			}
+			name := seg[:ne]
+			seg = seg[ne+len(`" value="`):]
+			ve := strings.Index(seg, `">`)
+			if ve < 0 {
+				break
+			}
+			vals.Set(name, seg[:ve])
+			seg = seg[ve+2:]
+		}
+		return vals
+	}
+	submitForm := func(action string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+action, strings.NewReader(vals.Encode()))
+		req.Header.Set("Authorization", "Bearer tok-admin")
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 3a. Read-only caller sees validate + open-ref ONLY (ZERO corrective Class 2 forms!).
+	reqRO := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-codex-repair", nil)
+	reqRO.Header.Set("Authorization", "Bearer tok-reader")
+	reqRO.Header.Set("Accept", "text/html")
+	recRO := httptest.NewRecorder()
+	h.ServeHTTP(recRO, reqRO)
+	if recRO.Code != http.StatusOK || !strings.Contains(recRO.Body.String(), `data-form="workflow-node-open-ref"`) ||
+		strings.Contains(recRO.Body.String(), `data-form="workflow-edge-remove"`) ||
+		strings.Contains(recRO.Body.String(), `data-form="workflow-node-remove"`) {
+		t.Fatalf("read-only caller must see open-ref but ZERO Class 2 corrective forms: %d", recRO.Code)
+	}
+	// 3b. Offline designer sees disabled buttons on corrective forms!
+	reqOff := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-codex-repair", nil)
+	reqOff = reqOff.WithContext(WithStudioOffline(reqOff.Context(), true))
+	reqOff.Header.Set("Authorization", "Bearer tok-admin")
+	reqOff.Header.Set("Accept", "text/html")
+	recOff := httptest.NewRecorder()
+	h.ServeHTTP(recOff, reqOff)
+	if recOff.Code != http.StatusOK || !strings.Contains(recOff.Body.String(), `<button type="submit" disabled>Remove Dependency Edge</button>`) {
+		t.Fatalf("offline designer must see disabled corrective buttons: %d", recOff.Code)
+	}
+
+	// 3c. Repair cycle in browser: submit rendered edge-remove -> graph becomes structurally-valid!
+	hRepair1 := getHTML("/studio/workflows/wf-codex-repair")
+	vRmEdge := extractHidden(hRepair1.Body.String(), "workflow-edge-remove")
+	vRmEdge.Set("edge_id", "er-cyc")
+	vRmEdge.Set("reason", "Break cycle via browser UI")
+	if r := submitForm("/studio/workflows/graphs/edges/remove", vRmEdge); r.Code != http.StatusSeeOther {
+		t.Fatalf("rendered workflow-edge-remove expected 303, got %d %s", r.Code, r.Body.String())
+	}
+	hRepair2 := getHTML("/studio/workflows/wf-codex-repair")
+	if !strings.Contains(hRepair2.Body.String(), `data-graph-state="structurally-valid"`) {
+		t.Fatalf("expected structurally-valid after removing cycle edge, got: %s", hRepair2.Body.String())
+	}
+	// 3d. Submit rendered node-disable -> graph transitions to disabled-path!
+	vDis := extractHidden(hRepair2.Body.String(), "workflow-node-disable")
+	vDis.Set("node_id", "r2")
+	vDis.Set("disabled", "true")
+	vDis.Set("disabled_reason", "Paused in browser")
+	vDis.Set("reason", "Disable node via browser UI")
+	if r := submitForm("/studio/workflows/graphs/nodes/disable", vDis); r.Code != http.StatusSeeOther {
+		t.Fatalf("rendered workflow-node-disable expected 303, got %d %s", r.Code, r.Body.String())
+	}
+	hRepair3 := getHTML("/studio/workflows/wf-codex-repair")
+	if !strings.Contains(hRepair3.Body.String(), `data-graph-state="disabled-path"`) {
+		t.Fatalf("expected disabled-path after disabling r2, got: %s", hRepair3.Body.String())
+	}
+	// 3e. Submit rendered reorder -> 303!
+	vReord := extractHidden(hRepair3.Body.String(), "workflow-graph-reorder")
+	vReord.Set("node_id", "r1")
+	vReord.Set("order_hint", "1")
+	vReord.Set("reason", "Reorder via browser UI")
+	if r := submitForm("/studio/workflows/graphs/reorder", vReord); r.Code != http.StatusSeeOther {
+		t.Fatalf("rendered workflow-graph-reorder expected 303, got %d %s", r.Code, r.Body.String())
+	}
+	// 3f. Submit rendered node-remove -> 303!
+	hRepair4 := getHTML("/studio/workflows/wf-codex-repair")
+	vRmNode := extractHidden(hRepair4.Body.String(), "workflow-node-remove")
+	vRmNode.Set("node_id", "r2")
+	vRmNode.Set("reason", "Remove node via browser UI")
+	if r := submitForm("/studio/workflows/graphs/nodes/remove", vRmNode); r.Code != http.StatusSeeOther {
+		t.Fatalf("rendered workflow-node-remove expected 303, got %d %s", r.Code, r.Body.String())
+	}
+	// 3g. Submit rendered supersede -> 303!
+	hRepair5 := getHTML("/studio/workflows/wf-codex-repair")
+	vSup := extractHidden(hRepair5.Body.String(), "workflow-graph-supersede")
+	vSup.Set("new_base_version", "2.0.0")
+	vSup.Set("reason", "Supersede via browser UI")
+	if r := submitForm("/studio/workflows/graphs/supersede", vSup); r.Code != http.StatusSeeOther {
+		t.Fatalf("rendered workflow-graph-supersede expected 303, got %d %s", r.Code, r.Body.String())
+	}
 }
 
 type nonVersionedToolStore struct{ ToolStore }

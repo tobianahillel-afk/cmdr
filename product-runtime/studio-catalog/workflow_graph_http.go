@@ -925,24 +925,38 @@ func renderStudioWorkflowDetailHTML(
 	}
 	b.WriteString(`</tbody></table>`)
 
-	// Class 1 static validation form (always allowed offline & with read perms)
+	// Class 1 static validation & owner-reference navigation forms (always allowed offline & with read perms)
 	b.WriteString(`<h2>Static Graph Validation (Class 1, Deterministic AI-Off)</h2>`)
 	b.WriteString(`<form method="POST" action="/studio/workflows/graphs/validate" data-form="workflow-graph-validate">`)
 	b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
 	b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
 	b.WriteString(`<input type="hidden" name="base_version" value="` + escStudio(g.BaseVersion) + `">`)
 	b.WriteString(`<button type="submit">Run Static Graph Validation</button></form>`)
+	if len(g.Nodes) > 0 {
+		b.WriteString(`<form method="POST" action="/studio/workflows/graphs/open-ref" data-form="workflow-node-open-ref">`)
+		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
+		b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
+		b.WriteString(`<input type="hidden" name="base_version" value="` + escStudio(g.BaseVersion) + `">`)
+		b.WriteString(`<label>Inspect Referenced Asset Owner <select name="node_id">`)
+		for _, n := range g.Nodes {
+			b.WriteString(`<option value="` + escStudio(n.NodeID) + `">` + escStudio(n.NodeID) + ` (` + escStudio(string(n.Kind)) + `)</option>`)
+		}
+		b.WriteString(`</select></label><button type="submit">Open Referenced Asset Owner</button></form>`)
+	}
 
 	if auth.HasPermission(PermStudioWorkflowManage) && g.LifecycleState != LifecycleStateSuperseded {
 		dis := studioDisabledAttr(offline)
+		writeDraftHidden := func() {
+			b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
+			b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
+			b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", g.Revision) + `">`)
+			if g.EnvironmentID != "" {
+				b.WriteString(`<input type="hidden" name="environment_id" value="` + escStudio(g.EnvironmentID) + `">`)
+			}
+		}
 		b.WriteString(`<h2>Edit Draft Graph (Class 2, AI-Off Manual Editing)</h2>`)
 		b.WriteString(`<form method="POST" action="/studio/workflows/graphs/nodes/add" data-form="workflow-node-add">`)
-		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
-		b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
-		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", g.Revision) + `">`)
-		if g.EnvironmentID != "" {
-			b.WriteString(`<input type="hidden" name="environment_id" value="` + escStudio(g.EnvironmentID) + `">`)
-		}
+		writeDraftHidden()
 		b.WriteString(`<label>Node ID <input name="node_id" required></label>`)
 		b.WriteString(`<label>Kind <select name="kind"><option value="tool">tool</option><option value="skill">skill</option><option value="human-gate">human-gate</option><option value="subworkflow">subworkflow</option><option value="condition">condition</option></select></label>`)
 		b.WriteString(`<label>Label <input name="label" required></label>`)
@@ -953,18 +967,66 @@ func renderStudioWorkflowDetailHTML(
 		b.WriteString(`<button type="submit"` + dis + `>Add Step Node</button></form>`)
 
 		b.WriteString(`<form method="POST" action="/studio/workflows/graphs/edges/add" data-form="workflow-edge-add">`)
-		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
-		b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
-		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", g.Revision) + `">`)
-		if g.EnvironmentID != "" {
-			b.WriteString(`<input type="hidden" name="environment_id" value="` + escStudio(g.EnvironmentID) + `">`)
-		}
+		writeDraftHidden()
 		b.WriteString(`<label>Edge ID <input name="edge_id" required></label>`)
 		b.WriteString(`<label>From Node <input name="from_node_id" required></label>`)
 		b.WriteString(`<label>To Node <input name="to_node_id" required></label>`)
 		b.WriteString(`<label>Kind <select name="kind"><option value="required">required</option><option value="optional">optional</option><option value="conditional">conditional</option></select></label>`)
 		b.WriteString(`<label>Reason <input name="reason" value="Add dependency edge" required></label>`)
 		b.WriteString(`<button type="submit"` + dis + `>Add Dependency Edge</button></form>`)
+
+		if len(g.Nodes) > 0 {
+			b.WriteString(`<form method="POST" action="/studio/workflows/graphs/nodes/disable" data-form="workflow-node-disable">`)
+			writeDraftHidden()
+			b.WriteString(`<label>Node <select name="node_id">`)
+			for _, n := range g.Nodes {
+				b.WriteString(`<option value="` + escStudio(n.NodeID) + `">` + escStudio(n.NodeID) + `</option>`)
+			}
+			b.WriteString(`</select></label>`)
+			b.WriteString(`<label>Disabled <select name="disabled"><option value="true">Disable</option><option value="false">Re-enable</option></select></label>`)
+			b.WriteString(`<label>Disabled Reason <input name="disabled_reason"></label>`)
+			b.WriteString(`<label>Reason <input name="reason" value="Update step disabled state" required></label>`)
+			b.WriteString(`<button type="submit"` + dis + `>Update Step Disabled State</button></form>`)
+
+			b.WriteString(`<form method="POST" action="/studio/workflows/graphs/reorder" data-form="workflow-graph-reorder">`)
+			writeDraftHidden()
+			b.WriteString(`<label>Node <select name="node_id">`)
+			for _, n := range g.Nodes {
+				b.WriteString(`<option value="` + escStudio(n.NodeID) + `">` + escStudio(n.NodeID) + `</option>`)
+			}
+			b.WriteString(`</select></label>`)
+			b.WriteString(`<label>Order Hint <input name="order_hint" value="1" required></label>`)
+			b.WriteString(`<label>Reason <input name="reason" value="Reorder step node" required></label>`)
+			b.WriteString(`<button type="submit"` + dis + `>Reorder Step</button></form>`)
+
+			b.WriteString(`<form method="POST" action="/studio/workflows/graphs/nodes/remove" data-form="workflow-node-remove">`)
+			writeDraftHidden()
+			b.WriteString(`<label>Remove Node <select name="node_id">`)
+			for _, n := range g.Nodes {
+				b.WriteString(`<option value="` + escStudio(n.NodeID) + `">` + escStudio(n.NodeID) + `</option>`)
+			}
+			b.WriteString(`</select></label>`)
+			b.WriteString(`<label>Reason <input name="reason" value="Remove step node" required></label>`)
+			b.WriteString(`<button type="submit"` + dis + `>Remove Step Node</button></form>`)
+		}
+
+		if len(g.Edges) > 0 {
+			b.WriteString(`<form method="POST" action="/studio/workflows/graphs/edges/remove" data-form="workflow-edge-remove">`)
+			writeDraftHidden()
+			b.WriteString(`<label>Remove Edge <select name="edge_id">`)
+			for _, e := range g.Edges {
+				b.WriteString(`<option value="` + escStudio(e.EdgeID) + `">` + escStudio(e.EdgeID) + ` (` + escStudio(e.FromNodeID) + ` -&gt; ` + escStudio(e.ToNodeID) + `)</option>`)
+			}
+			b.WriteString(`</select></label>`)
+			b.WriteString(`<label>Reason <input name="reason" value="Remove dependency edge" required></label>`)
+			b.WriteString(`<button type="submit"` + dis + `>Remove Dependency Edge</button></form>`)
+		}
+
+		b.WriteString(`<form method="POST" action="/studio/workflows/graphs/supersede" data-form="workflow-graph-supersede">`)
+		writeDraftHidden()
+		b.WriteString(`<label>New Base SemVer <input name="new_base_version" required></label>`)
+		b.WriteString(`<label>Reason <input name="reason" value="Supersede workflow graph version" required></label>`)
+		b.WriteString(`<button type="submit"` + dis + `>Supersede Workflow Graph</button></form>`)
 	}
 	b.WriteString(`<p><small>correlation_id: ` + escStudio(corrID) + ` | audit records: ` + fmt.Sprintf("%d", len(insp.AuditTrail)) + `</small></p></main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Workflow "+g.WorkflowID, b.String())
