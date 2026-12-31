@@ -17,9 +17,9 @@
     "phase_title": "Restructured permanent engineering governance and taxonomy on main"
   },
   "execution": {
-    "active_work_unit": "E10-STD-013A-VERSION",
-    "preferred_next_unit": "E10-STD-013A-VERSION",
-    "selection_rule": "PR #287 settled CAP-STD-012 & all 9 Studio reverifications to 16/16 settled on main (0139e473fd8879b5eb987aa6ac6ee4acef51ede6, PR CI 5/5 PASS; post-merge main push CI 3/3 PASS: engineering-kernel 52815647169, engineering-kernel-full 52815647120, joint-tree-tests 52815647129). Active net-new capability delivery: E10-STD-013A-VERSION (CAP-STD-013 Skill Versioning, Lifecycle and Deprecation, 0 OPEN-*, PR #288) with 10 in-flight Studio reverifications (E10-STD-001H/002F/003N/004N/005N/006D/010G/011C/012B/015H-REVERIFY) to settle alongside CAP-STD-013 formal ledger onboarding (17/17) in post-merge settlement PR #289. Work graph holds 321 units (301 ACCEPTED). Global runtime coverage: 90.83%."
+    "active_work_unit": "E10-STD-014A-DISCOVERY",
+    "preferred_next_unit": "E10-STD-014A-DISCOVERY",
+    "selection_rule": "PR #288 (net-new CAP-STD-013 Skill Versioning, Lifecycle and Deprecation, E10-STD-013A-VERSION) merged to main (97ac05bf26dc9e9bf5ceb49091f9b5b455cf8ae2, tree 5e678f34476073dd59e31bcfa5543ad135b143fe; all 4 post-merge push workflows PASS: engineering-kernel 52859216992, engineering-kernel-full 52859217121, readonly-host 52859217023, joint-tree-tests 52859217044). All 10 Studio reverifications (E10-STD-001H/002F/003N/004N/005N/006D/010G/011C/012B/015H-REVERIFY) settled and CAP-STD-013 formally onboarded into engineering/implementation/ledger.json (17/17 settled, 0 in_flight under --require-settled). Next READY product work unit: E10-STD-014A-DISCOVERY (net-new CAP-STD-014 Skill Discovery, Reuse and Consumer Linking, 0 OPEN-*, final Studio STD-1 capability). Work graph holds 322 units (312 ACCEPTED). Global runtime coverage: 90.83%."
   },
   "reconciliation": {
     "required_on_resume": true,

@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-013A-VERSION",
+  "result": "VERIFIED",
+  "implementation_commit": "97ac05bf26dc9e9bf5ceb49091f9b5b455cf8ae2",
+  "final_validated_head": "97ac05bf26dc9e9bf5ceb49091f9b5b455cf8ae2",
+  "pull_request": 288,
+  "evidence": {
+    "push_run": 52859216992,
+    "pull_request_run": 52831030471,
+    "contract": "STUDIO-SKILL-VERSIONING-LIFECYCLE-DEPRECATION-V1",
+    "fixtures": 9,
+    "negative_fixtures": 9,
+    "runtime_files": 63,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 90.83,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "Net-new CAP-STD-013 (Skill Versioning, Lifecycle and Deprecation, OBJ-SKILL, OBJ-VERSION, STD-SKL-001, 0 OPEN-*) implemented and verified in PR #288 at post-squash main 97ac05bf26dc9e9bf5ceb49091f9b5b455cf8ae2 (tree 5e678f34476073dd59e31bcfa5543ad135b143fe)",
+    "PR #288 engineering-kernel PR run (52831030471), engineering-kernel-full PR run (52831030550), post-merge main engineering-kernel (52859216992) and engineering-kernel-full (52859217121) all verified success (studio-catalog 90.2%, 321 top-level tests, global 90.83%, gosec 0 findings, secret-scan 0 findings)",
+    "All 8 canonical §14 lifecycle states strictly separated (deprecated != disabled != deleted != superseded != retired-reference); terminal read-only retired-reference enforced; store-level contract immutability (skillContractFieldsEqual) & non-downgrading latest advancement; atomic same/cross-Skill supersession with cross-API transitive cycle rejection; deterministic AI-off 8-dimension comparison matrix & live Platform Settings + Tool + I/O contract compatibility with TargetVersion aggregation; cold-restart durable ListVersionAudit preserving event-time dependency snapshots; all 5 REQ-PROD-006 execution verbs permanently blocked",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E10-STD-014A-DISCOVERY"
+  ]
+}
