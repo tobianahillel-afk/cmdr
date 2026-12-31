@@ -52,6 +52,7 @@ var studioNoticeMessages = map[string]string{
 	"skill-version-superseded":             "Skill version superseded; historical reference preserved without silent upgrade.",
 	"skill-version-disabled":               "Skill version disabled; historical reference preserved.",
 	"skill-version-retired":                "Skill version marked retired-reference; historical reference preserved read-only.",
+	"skill-discovery-filtered":             "Skill discovery filters applied.",
 	"skill-discovery-compat-assessed":      "Deterministic Skill consumer reuse compatibility assessed (AI off; Tool invoke permissions remain independent).",
 	"skill-link-created":                   "Explicit version-pinned consumer Skill reuse link created (no auto-binding; no silent upgrade).",
 	"skill-link-revoked":                   "Consumer Skill reuse link revoked non-destructively (audit history preserved).",

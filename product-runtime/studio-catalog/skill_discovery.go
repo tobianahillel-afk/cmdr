@@ -1618,28 +1618,66 @@ func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 				reason = fmt.Sprintf("Pinned Tool %s@%s is deprecated; exact pin preserved without silent upgrade", tID, tVer)
 			}
 
-			// Check runtime health freshness projection if reported.
-			ra := toolDef.RuntimeAvailability
-			hs := strings.ToLower(strings.TrimSpace(ra.HealthStatus))
-			if hs == "unavailable" {
-				status = "unavailable"
-				reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability is unavailable", tID, tVer)
-				if effReq {
-					res.hasRequiredDepGap = true
-					addMissing("runtime:" + refKey)
-				}
-			} else if hs == "degraded" || hs == "partial" || hs == "stale" || (!ra.ExpiresAt.IsZero() && now.After(ra.ExpiresAt)) {
-				if status == "resolved" {
-					status = "degraded"
-					reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability is %s", tID, tVer, hs)
-					if hs == "" || (!ra.ExpiresAt.IsZero() && now.After(ra.ExpiresAt)) {
-						reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability projection is stale/expired", tID, tVer)
+			// Validate pinned Tool runtime health proof via the single shared strict evaluator (STD-09 / CAP-STD-014 §15, §22).
+			// Default unverifiedRuntimeAvailability(), stale/expired projections, degraded/unavailable runtimes, and
+			// version/dependency-digest mismatches MUST fail closed for required Tool dependencies rather than staying "resolved".
+			maxAge := DefaultRuntimeHealthMaxAge
+			if s.eligibilitySvc != nil {
+				maxAge = s.eligibilitySvc.effectiveRuntimeHealthMaxAge()
+			}
+			rtStatus, rtOK := evaluateToolRuntimeHealthProof(toolDef, toolDef.RuntimeAvailability, now, maxAge)
+			if !rtOK {
+				rtHealth := strings.ToLower(strings.TrimSpace(rtStatus.HealthStatus))
+				rtMsg := strings.TrimSpace(rtStatus.Message)
+				switch rtHealth {
+				case "unavailable":
+					status = "unavailable"
+					if rtMsg != "" {
+						reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability is unavailable: %s", tID, tVer, rtMsg)
+					} else {
+						reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability is unavailable", tID, tVer)
 					}
-				}
-				if effReq {
-					res.hasStaleOrDegraded = true
-					if hs == "stale" || (!ra.ExpiresAt.IsZero() && now.After(ra.ExpiresAt)) {
+					if effReq {
+						res.hasRequiredDepGap = true
+						addMissing("runtime:" + refKey)
+					}
+				case "degraded", "partial":
+					if status == "resolved" {
+						status = "degraded"
+						if rtMsg != "" {
+							reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability is %s: %s", tID, tVer, rtHealth, rtMsg)
+						} else {
+							reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability is %s", tID, tVer, rtHealth)
+						}
+					}
+					if effReq {
+						res.hasStaleOrDegraded = true
+					}
+				case "stale":
+					if status == "resolved" {
+						status = "degraded"
+						if rtMsg != "" {
+							reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability projection is stale: %s", tID, tVer, rtMsg)
+						} else {
+							reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability projection is stale/expired", tID, tVer)
+						}
+					}
+					if effReq {
+						res.hasStaleOrDegraded = true
 						addMissing("runtime-stale:" + refKey)
+					}
+				default:
+					if status == "resolved" {
+						status = "unavailable"
+						if rtMsg != "" {
+							reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability proof is unverified: %s", tID, tVer, rtMsg)
+						} else {
+							reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability proof is unverified", tID, tVer)
+						}
+					}
+					if effReq {
+						res.hasRequiredDepGap = true
+						addMissing("runtime-unverified:" + refKey)
 					}
 				}
 			}

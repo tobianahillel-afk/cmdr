@@ -2233,6 +2233,90 @@ func TestCAPSTD014_L2RemediationRegressionSuite(t *testing.T) {
 		}
 	}
 
+	// Codex P2 #2 (PRRT_kwDOR7G4ec7KtUuR): Required Tool with default unverifiedRuntimeAvailability() or tampered
+	// version/dependency-digest proof MUST fail closed via evaluateToolRuntimeHealthProof into partial & block linking!
+	toolUnverifiedRT := &ToolDefinition{
+		ID: "tool-unverified-rt", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Name: "tool-unverified-rt", DisplayName: "Tool Unverified Runtime", Description: "Unverified runtime test",
+		FunctionalState: ToolStateAvailableReference, ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+		Owner:               Owner{OwnerID: "owner-sec", OwnerName: "SecOps", OwnerType: "team", DisplayName: "SecOps"},
+		Version:             VersionInfo{VersionID: "tool-unverified-rt-v1.0.0", SemVer: "1.0.0", CreatedAt: f.now, IsImmutable: true},
+		RuntimeAvailability: unverifiedRuntimeAvailability(),
+		CreatedAt:           f.now, UpdatedAt: f.now,
+	}
+	if err := f.unified.ToolStore().Create(ctx, toolUnverifiedRT); err != nil {
+		t.Fatalf("create toolUnverifiedRT: %v", err)
+	}
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-unverified-rt-req", EnvironmentID: "env-prod",
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: toolUnverifiedRT.ID, PinnedVersion: "1.0.0", Required: true}},
+	})
+	if resUV, uvErr := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-unverified-rt-req", ConsumerProduct: "investigate",
+	}); uvErr != nil || resUV.CompatibleForLinking || resUV.DiscoveryState != SkillDiscoveryPartial || len(resUV.MissingDependencies) == 0 {
+		t.Fatalf("Codex P2 #2 expected unverified required Tool runtime to yield partial & block link, got %+v err=%v", resUV, uvErr)
+	}
+	if _, linkUVErr := f.discSvc.CreateConsumerSkillLink(ctx, f.adminAuth, CreateConsumerSkillLinkRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-unverified-rt-req", PinnedVersion: "1.0.0",
+		ConsumerProduct: "investigate", ConsumerObjectRef: "case:case-uv-block", ExplicitConfirmation: true, Reason: "must block unverified runtime",
+	}); linkUVErr == nil || linkUVErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("Codex P2 #2 expected 400 blocking link on unverified required runtime, got %v", linkUVErr)
+	}
+	// Optional Tool with unverifiedRuntimeAvailability() surfaces warning without hard-blocking compatibility.
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-unverified-rt-opt", EnvironmentID: "env-prod",
+		ToolDependencies: []SkillToolDependencyRef{
+			{ToolID: toolHist.ID, PinnedVersion: "1.0.0", Required: true},
+			{ToolID: toolUnverifiedRT.ID, PinnedVersion: "1.0.0", Required: false},
+		},
+	})
+	if resUVOpt, uvOptErr := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-unverified-rt-opt", ConsumerProduct: "investigate",
+	}); uvOptErr != nil || !resUVOpt.CompatibleForLinking {
+		t.Fatalf("Codex P2 #2 expected optional unverified Tool runtime not to hard-block linking, got %+v err=%v", resUVOpt, uvOptErr)
+	}
+
+	// Codex P2 #3 (PRRT_kwDOR7G4ec7KtUuY): Direct GET /studio/skills search form submission MUST record discover-skills
+	// audit & increment DiscoveryResultCount, while following POST /studio/skills/discovery/search 303 redirect MUST NOT double-count!
+	audBeforeGET, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	metBeforeGET, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+	reqDirectGET := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills?q=skill-hist-filter&pinned_version=1.0.0", nil)
+	reqDirectGET.Header.Set("Authorization", "Bearer tok-admin")
+	reqDirectGET.Header.Set("Accept", "text/html")
+	recDirectGET := httptest.NewRecorder()
+	h.ServeHTTP(recDirectGET, reqDirectGET)
+	if recDirectGET.Code != http.StatusOK {
+		t.Fatalf("Codex P2 #3 direct GET search failed: %d", recDirectGET.Code)
+	}
+	audAfterGET, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	metAfterGET, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+	if len(audAfterGET) != len(audBeforeGET)+1 || audAfterGET[len(audAfterGET)-1].Action != "discover-skills" {
+		t.Fatalf("Codex P2 #3 expected direct GET search to append 1 discover-skills audit, before=%d after=%d", len(audBeforeGET), len(audAfterGET))
+	}
+	if metAfterGET.DiscoveryResultCount != metBeforeGET.DiscoveryResultCount+1 {
+		t.Fatalf("Codex P2 #3 expected direct GET search to increment DiscoveryResultCount by 1, before=%d after=%d", metBeforeGET.DiscoveryResultCount, metAfterGET.DiscoveryResultCount)
+	}
+	// Now follow the PRG redirect URL (which carries notice=skill-discovery-filtered) and confirm zero double-counting!
+	if !strings.Contains(loc, "notice=skill-discovery-filtered") {
+		t.Fatalf("Codex P2 #3 expected PRG redirect %q to carry notice=skill-discovery-filtered", loc)
+	}
+	audBeforeFollow, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	metBeforeFollow, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+	reqNoDouble := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+loc, nil)
+	reqNoDouble.Header.Set("Authorization", "Bearer tok-admin")
+	reqNoDouble.Header.Set("Accept", "text/html")
+	recNoDouble := httptest.NewRecorder()
+	h.ServeHTTP(recNoDouble, reqNoDouble)
+	if recNoDouble.Code != http.StatusOK {
+		t.Fatalf("Codex P2 #3 follow redirect failed: %d", recNoDouble.Code)
+	}
+	audAfterFollow, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	metAfterFollow, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+	if len(audAfterFollow) != len(audBeforeFollow) || metAfterFollow.DiscoveryResultCount != metBeforeFollow.DiscoveryResultCount {
+		t.Fatalf("Codex P2 #3 PRG redirect follow MUST NOT double-count audit/metrics: aud %d->%d met %d->%d",
+			len(audBeforeFollow), len(audAfterFollow), metBeforeFollow.DiscoveryResultCount, metAfterFollow.DiscoveryResultCount)
+	}
+
 	// /cmdr return_origin via foreign resolver
 	cmdrSvc := NewSkillDiscoveryService(f.skillStore, f.linkStore, f.unified.ToolStore()).
 		WithCatalogStore(f.unified.CatalogStore()).

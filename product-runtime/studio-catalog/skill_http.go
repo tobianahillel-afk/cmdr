@@ -120,7 +120,9 @@ func (h *studioHTTPHandler) serveSkillGet(
 				ReturnOrigin:         retPath,
 				AIEnabled:            false,
 				CorrelationID:        corrID,
-				SkipAudit:            true,
+				// Record direct GET searches (including the HTML GET search form) in audit + metrics per CAP-STD-014 §20/§23,
+				// while avoiding double-counting when following a POST /studio/skills/discovery/search 303 redirect.
+				SkipAudit: noticeCode == "skill-discovery-filtered",
 			}
 			dRes, dErr := h.cfg.SkillDiscoverySvc.DiscoverSkills(attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID), auth, discReq)
 			if dErr != nil {
@@ -1725,6 +1727,8 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			if retForRedirect != "" {
 				params.Set("return", retForRedirect)
 			}
+			// Mark PRG redirect so the follow-up GET does not double-count the discovery search already audited by this POST.
+			params.Set("notice", "skill-discovery-filtered")
 			enc := params.Encode()
 			// Render computed results directly when filters cannot be losslessly/safely represented in GET URL params
 			// (e.g., explicit cross-environment override for multi-env caller, ai_enabled, >8 multi-values, or value >256 bytes).

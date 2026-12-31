@@ -1613,7 +1613,7 @@ func TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd(t *testing.T) {
 		RiskClassification:  studiocatalog.RiskClassificationMedium,
 		Owner:               studiocatalog.Owner{OwnerID: "designer-u014", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
 		Version:             studiocatalog.VersionInfo{VersionID: "tool-u014-v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
-		RuntimeAvailability: studiocatalog.RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "healthy", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		RuntimeAvailability: studiocatalog.RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", AuthoritativeSource: "settings-health-producer", EvidenceRef: "ev-u014-edr", ToolVersion: "1.0.0", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
 		Boundary:            studiocatalog.ToolContractBoundary{},
 		CreatedAt:           now, UpdatedAt: now,
 	}); err != nil {
