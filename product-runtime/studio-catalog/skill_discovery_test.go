@@ -2075,6 +2075,164 @@ func TestCAPSTD014_L2RemediationRegressionSuite(t *testing.T) {
 	}); bErr != nil || resB.CompatibleForLinking || resB.DiscoveryState != SkillDiscoveryPartial {
 		t.Fatalf("P2-1 expected CAP-STD-015 degraded binding to yield partial & block link, got %+v err=%v", resB, bErr)
 	}
+	// L2 R2 P3-1: Tool with optional Dependencies entry AND mandatory CAP-STD-015 binding on same degraded ref
+	// must let mandatory unconditionally dominate optional regardless of source order.
+	toolOptAndBound := &ToolDefinition{
+		ID: "tool-opt-and-bound", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Name: "tool-opt-and-bound", DisplayName: "Tool Optional Plus Mandatory Binding", Description: "Override test",
+		FunctionalState: ToolStateAvailableReference, ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+		Owner:        Owner{OwnerID: "owner-sec", OwnerName: "SecOps", OwnerType: "team", DisplayName: "SecOps"},
+		Version:      VersionInfo{VersionID: "tool-opt-and-bound-v1.0.0", SemVer: "1.0.0", CreatedAt: f.now, IsImmutable: true},
+		Dependencies: []ToolDependency{{RefID: "int-degraded-siem", Kind: "integration", IsOptional: true}},
+		CreatedAt:    f.now, UpdatedAt: f.now,
+	}
+	toolOptAndBound.RuntimeAvailability = RuntimeAvailabilityStatus{
+		IsAvailable: true, HealthStatus: "available", AuthoritativeSource: "settings-health-producer",
+		EvidenceRef: "ev-opt-bound", ToolVersion: "1.0.0", DependenciesDigest: computeToolDependenciesDigest(toolOptAndBound),
+		CheckedAt: f.now, ExpiresAt: f.now.Add(10 * time.Minute),
+	}
+	if err := f.unified.ToolStore().Create(ctx, toolOptAndBound); err != nil {
+		t.Fatalf("create toolOptAndBound: %v", err)
+	}
+	if _, bErr := f.boundarySvc.BindDependencyReference(ctx, f.adminAuth, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: toolOptAndBound.ID, AssetKind: AssetKindTool,
+		AssetVersion: "1.0.0", RefID: "int-degraded-siem", Kind: StudioDepKindIntegration, Purpose: "mandatory binding overrides optional",
+	}); bErr != nil {
+		t.Fatalf("bind mandatory integration over optional dep: %v", bErr)
+	}
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-opt-vs-mandatory", EnvironmentID: "env-prod",
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: toolOptAndBound.ID, PinnedVersion: "1.0.0", Required: true}},
+	})
+	if resOM, omErr := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-opt-vs-mandatory", ConsumerProduct: "investigate",
+	}); omErr != nil || resOM.CompatibleForLinking || resOM.DiscoveryState != SkillDiscoveryPartial {
+		t.Fatalf("L2 R2 P3-1 expected mandatory CAP-STD-015 binding to dominate optional dep, got %+v err=%v", resOM, omErr)
+	}
+
+	// Codex P2 (PR #290): Preserve ALL discovery filters (pinned_version, discovery_states, has_non_ai_fallback_only,
+	// include_deprecated=false, multi states & multi risk_levels) across HTML POST -> 303 -> GET redirect,
+	// and render 200 OK directly when multi-env override cannot be represented in GET URL params.
+	toolHist := f.seedTool(t, "tenant-a", "env-prod", "tool-hist-filter", "1.0.0", ToolStateAvailableReference, RiskClassificationLow, ActionClass0Observation, "available", f.now.Add(10*time.Minute))
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-hist-filter", EnvironmentID: "env-prod",
+		Version:          VersionInfo{SemVer: "1.0.0"},
+		FunctionalState:  SkillStateAvailable,
+		Constraints:      SkillConstraints{IsAIPowered: true, HasNonAIFallback: true, NonAIFallbackDescription: "deterministic fallback"},
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: toolHist.ID, PinnedVersion: "1.0.0", Required: true}},
+	})
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-hist-filter", EnvironmentID: "env-prod",
+		Version:          VersionInfo{SemVer: "2.0.0"},
+		FunctionalState:  SkillStateAvailable,
+		Constraints:      SkillConstraints{IsAIPowered: true, HasNonAIFallback: true, NonAIFallbackDescription: "deterministic fallback v2"},
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: toolHist.ID, PinnedVersion: "1.0.0", Required: true}},
+	})
+	adminCSRFReq := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills", nil)
+	adminCSRFReq.Header.Set("Authorization", "Bearer tok-admin")
+	adminCSRF := ComputeStudioCSRFTokenForRequest(csrfSecret, f.adminAuth, adminCSRFReq)
+	formMulti := url.Values{
+		"_csrf":                    {adminCSRF},
+		"_ui_flow":                 {"prg"},
+		"query":                    {"skill-hist-filter"},
+		"pinned_version":           {"1.0.0"},
+		"states":                   {"available,deprecated"},
+		"discovery_states":         {"compatible,visible"},
+		"risk_levels":              {"low,medium"},
+		"has_non_ai_fallback_only": {"true"},
+		"include_deprecated":       {"false"},
+		"consumer_product":         {"investigate"},
+	}.Encode()
+	reqPRG := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/discovery/search", strings.NewReader(formMulti))
+	reqPRG.Header.Set("Authorization", "Bearer tok-admin")
+	reqPRG.Header.Set("Origin", "https://cmdr.local")
+	reqPRG.Header.Set("Accept", "text/html")
+	reqPRG.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recPRG := httptest.NewRecorder()
+	h.ServeHTTP(recPRG, reqPRG)
+	if recPRG.Code != http.StatusSeeOther {
+		t.Fatalf("Codex P2 expected 303 See Other for full-filter HTML search, got %d %s", recPRG.Code, recPRG.Body.String())
+	}
+	loc := recPRG.Header().Get("Location")
+	for _, want := range []string{
+		"pinned_version=1.0.0",
+		"discovery_state=compatible",
+		"discovery_state=visible",
+		"state=available",
+		"state=deprecated",
+		"risk=low",
+		"risk=medium",
+		"has_non_ai_fallback_only=true",
+		"include_deprecated=false",
+	} {
+		if !strings.Contains(loc, want) {
+			t.Fatalf("Codex P2 expected redirect Location %q to preserve %q", loc, want)
+		}
+	}
+	// Follow the exact redirect Location on GET /studio/skills (HTML + JSON) and confirm historical 1.0.0 is returned (NOT 2.0.0)!
+	reqFollowHTML := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+loc, nil)
+	reqFollowHTML.Header.Set("Authorization", "Bearer tok-admin")
+	reqFollowHTML.Header.Set("Accept", "text/html")
+	recFollowHTML := httptest.NewRecorder()
+	h.ServeHTTP(recFollowHTML, reqFollowHTML)
+	if recFollowHTML.Code != http.StatusOK || !strings.Contains(recFollowHTML.Body.String(), "1.0.0") || strings.Contains(recFollowHTML.Body.String(), ">2.0.0<") {
+		t.Fatalf("Codex P2 expected followed HTML GET to show historical 1.0.0 (not 2.0.0), got %d %s", recFollowHTML.Code, recFollowHTML.Body.String())
+	}
+	reqFollowJSON := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+loc, nil)
+	reqFollowJSON.Header.Set("Authorization", "Bearer tok-admin")
+	reqFollowJSON.Header.Set("Accept", "application/json")
+	recFollowJSON := httptest.NewRecorder()
+	h.ServeHTTP(recFollowJSON, reqFollowJSON)
+	if recFollowJSON.Code != http.StatusOK {
+		t.Fatalf("Codex P2 expected 200 on followed JSON GET, got %d %s", recFollowJSON.Code, recFollowJSON.Body.String())
+	}
+	var followPayload struct {
+		Skills    []SkillDefinition    `json:"skills"`
+		Discovery DiscoverSkillsResult `json:"discovery"`
+	}
+	if err := json.Unmarshal(recFollowJSON.Body.Bytes(), &followPayload); err != nil {
+		t.Fatalf("decode follow JSON: %v", err)
+	}
+	if len(followPayload.Discovery.Items) != 1 || followPayload.Discovery.Items[0].PinnedVersion != "1.0.0" ||
+		len(followPayload.Skills) != 1 || followPayload.Skills[0].Version.SemVer != "1.0.0" {
+		t.Fatalf("Codex P2 expected exact historical 1.0.0 in both skills and discovery, got skills=%+v disc=%+v", followPayload.Skills, followPayload.Discovery.Items)
+	}
+	// Multi-env caller HTML POST with explicit environment_id override renders 200 OK directly without URL scope params.
+	if err := sessions.RegisterSession("tok-multi", f.multiEnvAuth, f.now.Add(time.Hour)); err != nil {
+		t.Fatalf("register multi-env session: %v", err)
+	}
+	multiCSRFReq := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills", nil)
+	multiCSRFReq.Header.Set("Authorization", "Bearer tok-multi")
+	multiCSRF := ComputeStudioCSRFTokenForRequest(csrfSecret, f.multiEnvAuth, multiCSRFReq)
+	formMultiEnv := url.Values{
+		"_csrf":          {multiCSRF},
+		"_ui_flow":       {"prg"},
+		"environment_id": {"env-prod"},
+		"query":          {"skill-hist-filter"},
+		"pinned_version": {"1.0.0"},
+	}.Encode()
+	reqMultiEnv := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/discovery/search", strings.NewReader(formMultiEnv))
+	reqMultiEnv.Header.Set("Authorization", "Bearer tok-multi")
+	reqMultiEnv.Header.Set("Origin", "https://cmdr.local")
+	reqMultiEnv.Header.Set("Accept", "text/html")
+	reqMultiEnv.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recMultiEnv := httptest.NewRecorder()
+	h.ServeHTTP(recMultiEnv, reqMultiEnv)
+	if recMultiEnv.Code != http.StatusOK || !strings.Contains(recMultiEnv.Body.String(), "skill-hist-filter") || !strings.Contains(recMultiEnv.Body.String(), "1.0.0") {
+		t.Fatalf("Codex P2 expected 200 OK direct HTML render for multi-env override search, got %d %s", recMultiEnv.Code, recMultiEnv.Body.String())
+	}
+	// Invalid boolean query params fail closed with 400.
+	for _, badQuery := range []string{"?include_deprecated=bogus", "?has_non_ai_fallback_only=bogus"} {
+		rq := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills"+badQuery, nil)
+		rq.Header.Set("Authorization", "Bearer tok-admin")
+		rq.Header.Set("Accept", "application/json")
+		rc := httptest.NewRecorder()
+		h.ServeHTTP(rc, rq)
+		if rc.Code != http.StatusBadRequest {
+			t.Fatalf("Codex P2 expected 400 on invalid query %s, got %d", badQuery, rc.Code)
+		}
+	}
+
 	// /cmdr return_origin via foreign resolver
 	cmdrSvc := NewSkillDiscoveryService(f.skillStore, f.linkStore, f.unified.ToolStore()).
 		WithCatalogStore(f.unified.CatalogStore()).

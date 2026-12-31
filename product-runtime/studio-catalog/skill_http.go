@@ -26,12 +26,63 @@ func (h *studioHTTPHandler) serveSkillGet(
 	}
 
 	if p == "/studio/skills" {
-		stateFilter := SkillFunctionalState(strings.TrimSpace(q.Get("state")))
+		var stateFilters []SkillFunctionalState
+		for _, raw := range q["state"] {
+			if st := strings.TrimSpace(raw); st != "" {
+				stateFilters = append(stateFilters, SkillFunctionalState(st))
+			}
+		}
+		var stateFilter SkillFunctionalState
+		if len(stateFilters) == 1 {
+			stateFilter = stateFilters[0]
+		}
+		var discStateFilters []SkillDiscoveryState
+		for _, raw := range q["discovery_state"] {
+			if ds := strings.TrimSpace(raw); ds != "" {
+				discStateFilters = append(discStateFilters, SkillDiscoveryState(strings.ToLower(ds)))
+			}
+		}
+		var riskFilters []RiskClassification
+		for _, raw := range q["risk"] {
+			if rk := strings.TrimSpace(raw); rk != "" {
+				riskFilters = append(riskFilters, RiskClassification(strings.ToLower(rk)))
+			}
+		}
+		riskFilter := ""
+		if len(riskFilters) == 1 {
+			riskFilter = string(riskFilters[0])
+		}
 		queryFilter := strings.TrimSpace(q.Get("q"))
 		ownerFilter := strings.TrimSpace(q.Get("owner"))
 		consumerFilter := strings.TrimSpace(q.Get("consumer"))
-		riskFilter := strings.TrimSpace(q.Get("risk"))
 		availFilter := strings.TrimSpace(q.Get("availability"))
+		pinnedVerFilter := strings.TrimSpace(q.Get("pinned_version"))
+
+		nonAIFallbackOnly := false
+		if rawNonAI := strings.TrimSpace(q.Get("has_non_ai_fallback_only")); rawNonAI != "" {
+			switch strings.ToLower(rawNonAI) {
+			case "true", "1":
+				nonAIFallbackOnly = true
+			case "false", "0":
+				nonAIFallbackOnly = false
+			default:
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid has_non_ai_fallback_only query parameter", corrID, http.StatusBadRequest, false))
+				return
+			}
+		}
+		includeDeprecated := true
+		hasIncludeDeprecatedParam := q.Has("include_deprecated")
+		if hasIncludeDeprecatedParam {
+			switch strings.ToLower(strings.TrimSpace(q.Get("include_deprecated"))) {
+			case "true", "1":
+				includeDeprecated = true
+			case "false", "0":
+				includeDeprecated = false
+			default:
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid include_deprecated query parameter", corrID, http.StatusBadRequest, false))
+				return
+			}
+		}
 
 		skills, errEnv := h.cfg.SkillSvc.ListSkills(ctx, auth, auth.TenantID, stateFilter, corrID)
 		if errEnv != nil {
@@ -47,26 +98,29 @@ func (h *studioHTTPHandler) serveSkillGet(
 			return
 		}
 
+		hasDiscoveryFilters := queryFilter != "" || ownerFilter != "" || consumerFilter != "" ||
+			len(riskFilters) > 0 || availFilter != "" || pinnedVerFilter != "" ||
+			len(discStateFilters) > 0 || len(stateFilters) > 0 || nonAIFallbackOnly || hasIncludeDeprecatedParam
+
 		var discoveryRes *DiscoverSkillsResult
 		if h.cfg.SkillDiscoverySvc != nil {
 			discReq := DiscoverSkillsRequest{
-				TenantRef:         auth.TenantID,
-				EnvironmentID:     auth.EnvironmentID,
-				Query:             queryFilter,
-				OwnerID:           ownerFilter,
-				ConsumerProduct:   consumerFilter,
-				Availability:      availFilter,
-				IncludeDeprecated: true,
-				ReturnOrigin:      retPath,
-				AIEnabled:         false,
-				CorrelationID:     corrID,
-				SkipAudit:         true,
-			}
-			if stateFilter != "" {
-				discReq.States = []SkillFunctionalState{stateFilter}
-			}
-			if riskFilter != "" {
-				discReq.RiskLevels = []RiskClassification{RiskClassification(strings.ToLower(riskFilter))}
+				TenantRef:            auth.TenantID,
+				EnvironmentID:        auth.EnvironmentID,
+				Query:                queryFilter,
+				OwnerID:              ownerFilter,
+				States:               stateFilters,
+				DiscoveryStates:      discStateFilters,
+				PinnedVersion:        pinnedVerFilter,
+				RiskLevels:           riskFilters,
+				Availability:         availFilter,
+				ConsumerProduct:      consumerFilter,
+				HasNonAIFallbackOnly: nonAIFallbackOnly,
+				IncludeDeprecated:    includeDeprecated,
+				ReturnOrigin:         retPath,
+				AIEnabled:            false,
+				CorrelationID:        corrID,
+				SkipAudit:            true,
 			}
 			dRes, dErr := h.cfg.SkillDiscoverySvc.DiscoverSkills(attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID), auth, discReq)
 			if dErr != nil {
@@ -82,15 +136,23 @@ func (h *studioHTTPHandler) serveSkillGet(
 				return
 			}
 			discoveryRes = dRes
-			// Align skills slice strictly with discovery filter results so JSON and HTML never contradict (L2 P2-3).
-			if queryFilter != "" || ownerFilter != "" || consumerFilter != "" || riskFilter != "" || availFilter != "" {
-				allowedIDs := make(map[string]bool, len(dRes.Items))
-				for _, it := range dRes.Items {
-					allowedIDs[it.SkillID] = true
+			// Align skills slice strictly with discovery filter results (including exact historical pinned_version) so JSON and HTML never contradict.
+			if hasDiscoveryFilters {
+				byID := make(map[string]*SkillDefinition, len(skills))
+				for _, sk := range skills {
+					if sk != nil {
+						byID[sk.ID] = sk
+					}
 				}
 				filteredSkills := make([]*SkillDefinition, 0, len(dRes.Items))
-				for _, sk := range skills {
-					if sk != nil && allowedIDs[sk.ID] {
+				for _, it := range dRes.Items {
+					sk := byID[it.SkillID]
+					if it.PinnedVersion != "" && (sk == nil || sk.Version.SemVer != it.PinnedVersion) {
+						if verSk, vErr := h.cfg.SkillSvc.InspectSkillVersion(ctx, auth, auth.TenantID, it.SkillID, it.PinnedVersion, corrID); vErr == nil && verSk != nil {
+							sk = verSk
+						}
+					}
+					if sk != nil {
 						filteredSkills = append(filteredSkills, sk)
 					}
 				}
@@ -111,7 +173,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 		switch {
 		case offline:
 			eff = "offline"
-		case discoveryRes != nil && (queryFilter != "" || ownerFilter != "" || consumerFilter != "" || riskFilter != "" || availFilter != "") && len(discoveryRes.Items) == 0:
+		case discoveryRes != nil && hasDiscoveryFilters && len(discoveryRes.Items) == 0:
 			eff = "empty"
 		case len(skills) == 0:
 			eff = "empty"
@@ -1617,12 +1679,26 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 				writeStudioHTML(w, http.StatusOK, renderStudioRestrictedSkillDiscoveryHTML(auth, res, meta.retPath))
 				return
 			}
+			retForRedirect := meta.retPath
+			if retForRedirect == "" {
+				retForRedirect = strings.TrimSpace(res.ReturnOrigin)
+			}
 			params := url.Values{}
 			if strings.TrimSpace(in.Query) != "" {
 				params.Set("q", strings.TrimSpace(in.Query))
 			}
-			if len(in.States) == 1 {
-				params.Set("state", string(in.States[0]))
+			for _, st := range in.States {
+				if trimmed := strings.TrimSpace(string(st)); trimmed != "" {
+					params.Add("state", trimmed)
+				}
+			}
+			for _, ds := range in.DiscoveryStates {
+				if trimmed := strings.TrimSpace(string(ds)); trimmed != "" {
+					params.Add("discovery_state", trimmed)
+				}
+			}
+			if strings.TrimSpace(in.PinnedVersion) != "" {
+				params.Set("pinned_version", strings.TrimSpace(in.PinnedVersion))
 			}
 			if strings.TrimSpace(in.OwnerID) != "" {
 				params.Set("owner", strings.TrimSpace(in.OwnerID))
@@ -1630,17 +1706,74 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			if strings.TrimSpace(in.ConsumerProduct) != "" {
 				params.Set("consumer", strings.TrimSpace(in.ConsumerProduct))
 			}
-			if len(in.RiskLevels) == 1 {
-				params.Set("risk", string(in.RiskLevels[0]))
+			for _, rk := range in.RiskLevels {
+				if trimmed := strings.TrimSpace(string(rk)); trimmed != "" {
+					params.Add("risk", trimmed)
+				}
 			}
 			if strings.TrimSpace(in.Availability) != "" {
 				params.Set("availability", strings.TrimSpace(in.Availability))
 			}
-			if meta.retPath != "" {
-				params.Set("return", meta.retPath)
+			if in.HasNonAIFallbackOnly {
+				params.Set("has_non_ai_fallback_only", "true")
+			}
+			if in.IncludeDeprecated {
+				params.Set("include_deprecated", "true")
+			} else {
+				params.Set("include_deprecated", "false")
+			}
+			if retForRedirect != "" {
+				params.Set("return", retForRedirect)
+			}
+			enc := params.Encode()
+			// Render computed results directly when filters cannot be losslessly/safely represented in GET URL params
+			// (e.g., explicit cross-environment override for multi-env caller, ai_enabled, >8 multi-values, or value >256 bytes).
+			cannotEncodeInURL := (reqEnv != "" && reqEnv != strings.TrimSpace(auth.EnvironmentID)) ||
+				in.AIEnabled || len(params["state"]) > 8 || len(params["discovery_state"]) > 8 || len(params["risk"]) > 8 || len(enc) > 3800
+			if !cannotEncodeInURL {
+				for _, vs := range params {
+					for _, v := range vs {
+						if len(v) > 256 || strings.ContainsAny(v, "\x00\r\n") {
+							cannotEncodeInURL = true
+							break
+						}
+					}
+					if cannotEncodeInURL {
+						break
+					}
+				}
+			}
+			if cannotEncodeInURL {
+				offline := IsStudioOffline(ctx)
+				csrfTok := ComputeStudioCSRFTokenForRequest(h.csrfSecret, auth, r)
+				eff := ""
+				switch {
+				case offline:
+					eff = "offline"
+				case len(res.Items) == 0:
+					eff = "empty"
+				case res.UIState == "partial":
+					eff = "partial"
+				case res.UIState == "stale":
+					eff = "stale"
+				}
+				stSingle := ""
+				if len(in.States) == 1 {
+					stSingle = string(in.States[0])
+				}
+				rkSingle := ""
+				if len(in.RiskLevels) == 1 {
+					rkSingle = string(in.RiskLevels[0])
+				}
+				writeStudioHTML(w, http.StatusOK, renderStudioSkillsListHTML(
+					auth, nil, res, stSingle, strings.TrimSpace(in.Query), strings.TrimSpace(in.OwnerID),
+					strings.TrimSpace(in.ConsumerProduct), rkSingle, strings.TrimSpace(in.Availability),
+					eff, res.CorrelationID, csrfTok, retForRedirect, "", offline,
+				))
+				return
 			}
 			loc := "/studio/skills"
-			if enc := params.Encode(); enc != "" {
+			if enc != "" {
 				loc += "?" + enc
 			}
 			w.Header().Set("Location", loc)

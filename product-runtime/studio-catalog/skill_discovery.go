@@ -1658,16 +1658,18 @@ func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 					requiredScope      string
 				}
 				var probes []depProbe
-				seenProbe := make(map[string]bool)
+				seenProbe := make(map[string]int)
 				addProbe := func(p depProbe) {
 					if p.kind == "" || p.refID == "" {
 						return
 					}
 					pk := string(p.kind) + "|" + p.refID + "|" + p.expectedSecretType + "|" + p.requiredScope
-					if seenProbe[pk] {
+					if idx, exists := seenProbe[pk]; exists {
+						// Mandatory dependency unconditionally dominates optional regardless of source order (L2 R2 P3-1).
+						probes[idx].optional = probes[idx].optional && p.optional
 						return
 					}
-					seenProbe[pk] = true
+					seenProbe[pk] = len(probes)
 					probes = append(probes, p)
 				}
 				for _, pr := range toolDef.ProviderRefs {

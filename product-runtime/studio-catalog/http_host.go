@@ -712,10 +712,17 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	}
 	for k, vs := range q {
 		switch k {
-		case "return", "q", "kind", "version", "compare_with", "state", "owner", "consumer", "risk", "availability", "notice":
-			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
+		case "return", "q", "kind", "version", "compare_with", "state", "discovery_state", "pinned_version", "owner", "consumer", "risk", "availability", "has_non_ai_fallback_only", "include_deprecated", "notice":
+			allowMulti := p == "/studio/skills" && (k == "state" || k == "discovery_state" || k == "risk")
+			if len(vs) == 0 || (!allowMulti && len(vs) != 1) || (allowMulti && len(vs) > 8) {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
+			}
+			for _, v := range vs {
+				if len(v) > 256 || strings.ContainsAny(v, "\x00\r\n") {
+					writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+					return
+				}
 			}
 			if k == "kind" && p != "/studio/library" {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
@@ -725,7 +732,7 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if (k == "state" || k == "owner" || k == "risk" || k == "availability") && p != "/studio/skills" {
+			if (k == "state" || k == "discovery_state" || k == "pinned_version" || k == "owner" || k == "risk" || k == "availability" || k == "has_non_ai_fallback_only" || k == "include_deprecated") && p != "/studio/skills" {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
