@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 11,
     "ledgered_percent_of_catalog": 3.41,
-    "global_runtime_coverage_percent": 90.73,
+    "global_runtime_coverage_percent": 90.78,
     "work_graph_total_units": 333,
     "work_graph_accepted_units": 312
   },
@@ -187,7 +187,7 @@
       "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -208,7 +208,7 @@
       "strict_completeness_percent": 88.89,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -229,7 +229,7 @@
       "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -250,7 +250,7 @@
       "strict_completeness_percent": 90.0,
       "actionable_obligations": 9,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -271,7 +271,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -292,7 +292,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -313,7 +313,7 @@
       "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -334,7 +334,7 @@
       "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -355,7 +355,7 @@
       "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -376,7 +376,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -397,7 +397,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -418,7 +418,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -439,7 +439,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -460,7 +460,7 @@
       "strict_completeness_percent": 80.0,
       "actionable_obligations": 8,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -481,7 +481,7 @@
       "strict_completeness_percent": 77.78,
       "actionable_obligations": 7,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -502,7 +502,7 @@
       "strict_completeness_percent": 75.0,
       "actionable_obligations": 6,
       "actionable_completeness_percent": 100.0,
-      "measured_module_coverage_percent": 90.0,
+      "measured_module_coverage_percent": 90.1,
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
@@ -3535,7 +3535,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink",
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_AllSixStatesRestrictedMaskingAndCrossScopeIsolation",
-        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage"
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage",
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "DiscoverSkills enforces PermStudioLibraryRead, emits masked restricted stubs without leaking Purpose/Owner via query or SharedSearchPort oracles when PermStudioSkillRead is absent, degrades deterministically to local filtering with UIState=partial when SharedSearchPort fails, and accurately computes all 6 §14 states (asserted in TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink, TestCAPSTD014_AllSixStatesRestrictedMaskingAndCrossScopeIsolation).",
       "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
@@ -3573,7 +3574,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_Given2_MissingDependencyPartialNoSubstitution",
-        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage"
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage",
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Missing, version-mismatched, disabled, superseded, cyclic, or stale pinned Tool/Skill/Settings dependencies explicitly set DiscoveryState=partial, populate MissingDependencies, preserve Substituted=false, and block explicit consumer link creation fail-closed (asserted in TestCAPSTD014_Given2_MissingDependencyPartialNoSubstitution).",
       "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
@@ -3592,7 +3594,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink",
-        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage"
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage",
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "With AIEnabled=false, AssessSkillConsumerCompatibility deterministically classifies compatible/incompatible/partial/deprecated states, emits AIRequired=false and AutoApplied=false suggestions, requires acknowledge_deprecated=true for deprecated pins without silent upgrade, and rejects AI-powered Skills lacking a non-AI fallback (asserted in TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink, TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage).",
       "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
@@ -3612,7 +3615,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink",
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_FileSkillLinkStoreColdRestartAndCorruptionGuards",
-        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage"
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage",
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Explicit links pin exact SemVer versions with CompatibilitySnapshot and ReturnOrigin, survive cold restart in FileSkillLinkStore, reject duplicate active tuples (409) and stale revisions (409), surface live drift/deprecation notices without silent upgrade, revoke non-destructively (active->revoked), and feed live explicit-link impact records into SkillVersionService.AssessSkillCompatibility (asserted in TestCAPSTD014_FileSkillLinkStoreColdRestartAndCorruptionGuards, TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink).",
       "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
@@ -3650,7 +3654,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_AllSixStatesRestrictedMaskingAndCrossScopeIsolation",
-        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_AntiAutoBindingSilentUpgradeAndSecurityGuards"
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_AntiAutoBindingSilentUpgradeAndSecurityGuards",
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Cross-tenant lookups return uniform 404 with 0 counts, same-tenant out-of-env links increment only opaque PermissionFilteredLinksCount without leaking targets, raw secrets and control runes fail closed, and Invoke/Execute/Run/Call/Trigger return HTTP 400 execution-blocked on live and nil receivers (asserted in TestCAPSTD014_AllSixStatesRestrictedMaskingAndCrossScopeIsolation, TestCAPSTD014_AntiAutoBindingSilentUpgradeAndSecurityGuards).",
       "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
@@ -3669,7 +3674,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd",
-        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd"
+        "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd",
+        "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace HTTP/HTML routes render CAP-STD-014 discovery and reuse panels, enforce CSRF/Same-Origin/offline-409/multi-env parity, support restricted library-only callers on /studio/skills/discovery/search, link against real Investigate Case objects with server-verified CAP-SET-004 return_origin without mutating Investigate CaseStore, survive cold restart, isolate cross-product callers with 403, and block all 5 execution verbs with 400 execution-blocked (asserted in TestCAPSTD014_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd, TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd).",
       "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
@@ -8743,7 +8749,7 @@
   ],
   "normative_review": {
     "author_id": "antigravity-main-orchestrator",
-    "reviewer_id": "independent-normative-l2-auditor-f9fd7936-613f-4908-aae3-219b3b74beaa",
+    "reviewer_id": "independent-normative-l2-auditor-4396888d-b349-49ed-a0d5-db4347557779",
     "reviewer_role": "independent-readonly-normative-and-l2-auditor",
     "review_verdict": "APPROVED",
     "review_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",

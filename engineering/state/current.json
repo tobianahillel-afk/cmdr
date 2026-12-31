@@ -19,7 +19,7 @@
   "execution": {
     "active_work_unit": "E10-STD-014A-DISCOVERY",
     "preferred_next_unit": "E10-STD-014A-DISCOVERY",
-    "selection_rule": "PR #289 settled CAP-STD-013 & all 10 Studio reverifications to 17/17 settled on main (ed6ea81054a6579578fb096c66db80254ae35d86, PR CI 5/5 PASS; post-merge engineering-kernel 52874438825 PASS & joint-tree-tests 52874438854 PASS, engineering-kernel-full 52874438952 in_progress at PR #290 authoring time). Active net-new capability delivery: E10-STD-014A-DISCOVERY (CAP-STD-014 Skill Discovery, Reuse and Consumer Linking, 0 OPEN-*, PR #290, completing 16/16 CMDR Studio STD-1 capabilities) with 11 in-flight Studio reverifications (E10-STD-001I/002G/003O/004O/005O/006E/010H/011D/012C/013B/015I-REVERIFY) to settle alongside CAP-STD-014 formal ledger onboarding (18/18) in post-merge settlement PR #291. Work graph holds 333 units (312 ACCEPTED). Global runtime coverage: 90.73%."
+    "selection_rule": "PR #289 settled CAP-STD-013 & all 10 Studio reverifications to 17/17 settled on main (ed6ea81054a6579578fb096c66db80254ae35d86, PR CI 5/5 PASS; post-merge main push CI 3/3 PASS: engineering-kernel 52874438825, joint-tree-tests 52874438854 & engineering-kernel-full 52874438952). Active net-new capability delivery: E10-STD-014A-DISCOVERY (CAP-STD-014 Skill Discovery, Reuse and Consumer Linking, 0 OPEN-*, PR #290, completing 16/16 CMDR Studio STD-1 capabilities) with 11 in-flight Studio reverifications (E10-STD-001I/002G/003O/004O/005O/006E/010H/011D/012C/013B/015I-REVERIFY) to settle alongside CAP-STD-014 formal ledger onboarding (18/18) in post-merge settlement PR #291. Work graph holds 333 units (312 ACCEPTED). Global runtime coverage: 90.78%."
   },
   "reconciliation": {
     "required_on_resume": true,
