@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 12,
     "ledgered_percent_of_catalog": 3.61,
-    "global_runtime_coverage_percent": 90.71,
+    "global_runtime_coverage_percent": 90.7,
     "work_graph_total_units": 346,
     "work_graph_accepted_units": 324
   },
@@ -4095,7 +4095,8 @@
       "blocker": "none",
       "verified_test_symbols": [
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_Given1_2_3_CanonicalAcceptanceCriteria",
-        "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_AllSevenStatesAndDeterministicMutations"
+        "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_AllSevenStatesAndDeterministicMutations",
+        "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_CodexP1P2Regressions"
       ],
       "expected_behavior": "Any direct cycle, multi-node cycle, self-edge, or recursive self-Subworkflow reference deterministically classifies GraphState=cycle-invalid, populates exact CycleNodeIDs and CycleEdgeIDs, sets ReadyForDownstream=false and ReadinessBlocked=true, and records InvalidCycleCount metrics without hiding unreachable, orphan, missing-endpoint, or conflicting-order findings (asserted in TestCAPSTD020_Given1_2_3_CanonicalAcceptanceCriteria, TestCAPSTD020_AllSevenStatesAndDeterministicMutations).",
       "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
@@ -4203,7 +4204,7 @@
       "cap": "CAP-STD-020",
       "spec_ref": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-020-workflow-steps-nodes-and-dependency-graph.md#§12,§15,§17,§19",
       "spec_path": "cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-020-workflow-steps-nodes-and-dependency-graph.md",
-      "summary": "Mounted server-authorized HTTP/HTML/PRG CSRF surfaces (GET /studio/workflows[/{workflow_id}] with ?state=&q=&version=&return= and 11 POST /studio/workflows/graphs/{validate,open-ref,create,update,nodes/{add,remove,disable},edges/{add,remove},reorder,supersede} routes) composed in NewStudioHTTPHandler and UnifiedCMDRWorkspace (studio/workflow-graphs.json) with inline lossless 200 OK HTML validation/open-ref, 303 PRG Class 2 redirects, offline Class 2 409 block while Class 0/1 stay online, cross-product 403 isolation, and cold-restart durability",
+      "summary": "Mounted server-authorized HTTP/HTML/PRG CSRF surfaces (GET /studio/workflows[/{workflow_id}[/{base_version}]] with ?state=&q=&version=&return= and 11 POST /studio/workflows/graphs/{validate,open-ref,create,update,nodes/{add,remove,disable},edges/{add,remove},reorder,supersede} routes) composed in NewStudioHTTPHandler and UnifiedCMDRWorkspace (studio/workflow-graphs.json) with inline lossless 200 OK HTML validation/open-ref, 303 PRG Class 2 redirects, offline Class 2 409 block while Class 0/1 stay online, cross-product 403 isolation, and cold-restart durability",
       "status": "COMPLETE",
       "code": "product-runtime/studio-catalog/{workflow_graph_http,http_host,http_session,http_html,context_bridge}.go, product-runtime/command-investigate-host/unified_cmdr_app.go",
       "tests": "product-runtime/studio-catalog/workflow_graph_test.go, product-runtime/command-investigate-host/unified_cmdr_app_test.go",
@@ -4213,7 +4214,8 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd",
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_BranchCoverageStoresValidationAndHTTP",
         "product-runtime/command-investigate-host/unified_cmdr_app_test.go::TestCAPSTD020_UnifiedCMDRWorkspaceWorkflowGraphEndToEnd",
-        "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_L2ReviewRegressions"
+        "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_L2ReviewRegressions",
+        "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_CodexP1P2Regressions"
       ],
       "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace /studio/workflows* routes enforce CSRF/Same-Origin/offline-409/zero-?ui_state=, render all structural/cycle/version HTML sections and lossless inline 200 OK validation reports, redirect Class 2 HTML forms with 303 PRG, preserve referenced Tool/Skill stores untouched, isolate cross-product Investigate callers with 403, block all 5 execution verbs with 400 execution-blocked, and persist across cold workspace restarts (asserted in TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd, TestCAPSTD020_UnifiedCMDRWorkspaceWorkflowGraphEndToEnd).",
       "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
