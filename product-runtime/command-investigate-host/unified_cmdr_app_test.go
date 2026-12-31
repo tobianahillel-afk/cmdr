@@ -1540,3 +1540,221 @@ func TestCAPSTD013_UnifiedCMDRWorkspaceSkillVersioningEndToEnd(t *testing.T) {
 		t.Fatalf("reloaded HTML missing persisted CAP-STD-013 state: %d %s", rec2.Code, rec2.Body.String())
 	}
 }
+
+func TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd(t *testing.T) {
+	now := time.Date(2026, 12, 31, 1, 30, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	dir := t.TempDir()
+
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+
+	tokStd := "unified-tok-std014-designer"
+	tokInvOnly := "unified-tok-std014-invonly"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStd, PrincipalID: "designer-u014", TenantID: "tenant-u014", EnvironmentID: "env-prod",
+		ExpiresAt: now.Add(time.Hour),
+		StudioPermissions: []string{
+			studiocatalog.PermStudioLibraryRead,
+			studiocatalog.PermStudioSkillRead,
+			studiocatalog.PermStudioSkillManage,
+			studiocatalog.PermCmdrStudioVersionRead,
+			studiocatalog.PermCmdrStudioVersionManage,
+			studiocatalog.PermStudioArtifactManage,
+		},
+		InvestigatePerms: []string{casequeue.PermCaseRead, casequeue.PermCaseCreate},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession designer: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokInvOnly, PrincipalID: "inv-u014", TenantID: "tenant-u014", EnvironmentID: "env-prod",
+		ExpiresAt:        now.Add(time.Hour),
+		InvestigatePerms: []string{casequeue.PermCaseRead},
+	}); err != nil {
+		t.Fatalf("RegisterUnifiedSession inv-only: %v", err)
+	}
+
+	// Seed a real Investigate Case (to prove live CAP-SET-004 return_origin + zero external mutation by Studio).
+	invCaller := casequeue.CallerContext{
+		ActorRef:               "designer-u014",
+		TenantRef:              "tenant-u014",
+		AuthorizedTenants:      []string{"tenant-u014"},
+		EnvironmentRef:         "env-prod",
+		AuthorizedEnvironments: []string{"env-prod"},
+		Permissions:            []string{casequeue.PermCaseRead, casequeue.PermCaseCreate},
+		CorrelationID:          "corr-u014-case",
+	}
+	createdCase, cErr := u.Investigate.Cases.CreateCase(context.Background(), invCaller, casequeue.CreateCaseRequest{
+		Title:     "Suspicious lateral movement",
+		Objective: "Investigate host pivots",
+		Scope:     "env-prod",
+		Rationale: "CAP-STD-014 cross-product consumer link verification",
+	})
+	if cErr != nil {
+		t.Fatalf("CreateCase: %v", cErr)
+	}
+	caseBefore, okBefore := u.Investigate.CaseStore.GetCase("tenant-u014", createdCase.CaseID)
+	if !okBefore {
+		t.Fatalf("expected seeded case in CaseStore")
+	}
+	caseReturnPath := "/investigate/cases/" + createdCase.CaseID
+
+	// Seed Tool (requiring PermStudioDeploymentManage for invocation, which designer-u014 intentionally lacks -> Given 1!)
+	stdAuth := studiocatalog.NewAuthContext("designer-u014", "tenant-u014", []string{"tenant-u014"},
+		studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioSkillRead, studiocatalog.PermStudioSkillManage,
+		studiocatalog.PermCmdrStudioVersionRead, studiocatalog.PermCmdrStudioVersionManage, studiocatalog.PermStudioArtifactManage).
+		WithEnvironment("env-prod", "env-prod")
+	if err := u.StudioStore.ToolStore().Create(context.Background(), &studiocatalog.ToolDefinition{
+		ID: "tool-u014-edr", TenantID: "tenant-u014", EnvironmentID: "env-prod",
+		Name: "EDR Query", DisplayName: "EDR Query", Description: "Host lookup",
+		FunctionalState: studiocatalog.ToolStateAvailableReference, ActionClass: studiocatalog.ActionClass0Observation,
+		RiskClassification:  studiocatalog.RiskClassificationMedium,
+		Owner:               studiocatalog.Owner{OwnerID: "designer-u014", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		Version:             studiocatalog.VersionInfo{VersionID: "tool-u014-v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+		RuntimeAvailability: studiocatalog.RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", AuthoritativeSource: "settings-health-producer", EvidenceRef: "ev-u014-edr", ToolVersion: "1.0.0", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		Boundary:            studiocatalog.ToolContractBoundary{},
+		CreatedAt:           now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed tool: %v", err)
+	}
+
+	// Seed available v1.0.0 Skill referencing tool-u014-edr.
+	sk, errEnv := u.StudioSkillSvc.CreateDraftSkill(context.Background(), stdAuth, studiocatalog.CreateDraftSkillRequest{
+		TenantRef: "tenant-u014", EnvironmentID: "env-prod",
+		ID: "skill-u014", Name: "Unified Host Enrichment", DisplayName: "Unified Host Enrichment",
+		Purpose: "Verify CAP-STD-014 across unified CMDR workspace", BehaviorSummary: "Deterministic host lookup",
+		Owner:             studiocatalog.Owner{OwnerID: "designer-u014", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		IntendedConsumers: []string{"investigate"},
+		ToolDependencies:  []studiocatalog.SkillToolDependencyRef{{ToolID: "tool-u014-edr", PinnedVersion: "1.0.0", Required: true, Purpose: "EDR host lookup"}},
+		InputSchema:       []studiocatalog.Parameter{{Name: "host_id", Type: "string", Required: true}},
+		OutputSchema:      []studiocatalog.Parameter{{Name: "verdict", Type: "string", Required: true}},
+		Constraints:       studiocatalog.SkillConstraints{PermissionLimits: []string{studiocatalog.PermStudioSkillRead}, HasNonAIFallback: true, NonAIFallbackDescription: "Deterministic"},
+		SemVer:            "1.0.0", Reason: "unified CAP-STD-014 seed",
+	})
+	if errEnv != nil {
+		t.Fatalf("CreateDraftSkill: %v", errEnv)
+	}
+	sk, _, errEnv = u.StudioSkillSvc.TransitionSkillState(context.Background(), stdAuth, studiocatalog.TransitionSkillStateRequest{
+		TenantRef: "tenant-u014", SkillID: sk.ID, ExpectedRevision: sk.Revision, TargetState: studiocatalog.SkillStateReviewReady, Reason: "review-ready",
+	})
+	if errEnv != nil {
+		t.Fatalf("Transition review-ready: %v", errEnv)
+	}
+	if _, _, errEnv = u.StudioSkillSvc.TransitionSkillState(context.Background(), stdAuth, studiocatalog.TransitionSkillStateRequest{
+		TenantRef: "tenant-u014", SkillID: sk.ID, ExpectedRevision: sk.Revision, TargetState: studiocatalog.SkillStateAvailable, Reason: "available",
+	}); errEnv != nil {
+		t.Fatalf("Transition available: %v", errEnv)
+	}
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-u014")
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(path, tok, csrf string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Discover & Inspect Skill with Given 1: visible to designer-u014 while Tool invoke perm absent!
+	g := getReq("/studio/skills/skill-u014?consumer=investigate&return="+caseReturnPath, tokStd, "application/json")
+	if g.Code != http.StatusOK {
+		t.Fatalf("GET /studio/skills/skill-u014: %d %s", g.Code, g.Body.String())
+	}
+	var gm map[string]any
+	_ = json.Unmarshal(g.Body.Bytes(), &gm)
+	csrfTok, _ := gm["csrf_token"].(string)
+	if !strings.Contains(g.Body.String(), `"tool_invoke_permissions_inherited":false`) || !strings.Contains(g.Body.String(), `"all_tool_dependencies_authorized":false`) {
+		t.Fatalf("expected Given 1 independent Tool auth status in unified inspection: %s", g.Body.String())
+	}
+
+	// 2. Create explicit pinned link to real Investigate Case with server-verified CAP-SET-004 return_origin!
+	rLink := postJSON("/studio/skills/links/create", tokStd, csrfTok, map[string]any{
+		"skill_id": "skill-u014", "pinned_version": "1.0.0",
+		"consumer_product": "investigate", "consumer_object_ref": "case:" + createdCase.CaseID,
+		"explicit_confirmation": true, "return_origin": caseReturnPath, "reason": "Explicit unified case reuse link",
+	})
+	if rLink.Code != http.StatusCreated || !strings.Contains(rLink.Body.String(), `"return_origin":"`+caseReturnPath+`"`) || !strings.Contains(rLink.Body.String(), `"auto_bound":false`) {
+		t.Fatalf("unified /links/create expected 201 with verified return_origin, got %d %s", rLink.Code, rLink.Body.String())
+	}
+
+	// Verify Investigate Case store was NEVER mutated by Studio (§19 consumer ownership).
+	caseAfter, okAfter := u.Investigate.CaseStore.GetCase("tenant-u014", createdCase.CaseID)
+	if !okAfter || caseAfter.Title != caseBefore.Title || caseAfter.UpdatedAt != caseBefore.UpdatedAt {
+		t.Fatalf("Studio MUST NOT mutate Investigate Case store; before=%+v after=%+v", caseBefore, caseAfter)
+	}
+
+	// 3. Cross-product isolation: Investigate-only principal MUST receive 403 on Studio discovery!
+	if r := postJSON("/studio/skills/discovery/search", tokInvOnly, csrfTok, map[string]any{"query": "Unified"}); r.Code != http.StatusForbidden {
+		t.Fatalf("investigate-only /discovery/search expected 403, got %d", r.Code)
+	}
+
+	// 4. Execution verb guard on unified handler.
+	if r := postJSON("/studio/skills/links/invoke", tokStd, csrfTok, map[string]any{}); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "execution-blocked") {
+		t.Fatalf("unified /links/invoke expected 400 execution-blocked, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 5. Cold reload UnifiedCMDRWorkspace from disk and confirm persisted link survives in studio/skill-links.json & HTML!
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("reload UnifiedCMDRWorkspace: %v", err)
+	}
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("reloaded NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-u014?consumer=investigate", nil)
+	req2.Header.Set("Authorization", "Bearer "+tokStd)
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-capability="CAP-STD-014"`) || !strings.Contains(rec2.Body.String(), "case:"+createdCase.CaseID) {
+		t.Fatalf("reloaded HTML missing persisted CAP-STD-014 link: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	// 6. P1-2 regression: creating a SECOND distinct link after cold workspace reload succeeds without LinkID collision!
+	g2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-u014?consumer=investigate", nil)
+	g2.Header.Set("Authorization", "Bearer "+tokStd)
+	g2.Header.Set("Accept", "application/json")
+	recG2 := httptest.NewRecorder()
+	h2.ServeHTTP(recG2, g2)
+	var gm2 map[string]any
+	_ = json.Unmarshal(recG2.Body.Bytes(), &gm2)
+	csrfTok2, _ := gm2["csrf_token"].(string)
+	raw2, _ := json.Marshal(map[string]any{
+		"skill_id": "skill-u014", "pinned_version": "1.0.0",
+		"consumer_product": "investigate", "consumer_object_ref": "case:post-restart-02",
+		"explicit_confirmation": true, "reason": "Second link after cold restart",
+	})
+	reqLink2 := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/links/create", strings.NewReader(string(raw2)))
+	reqLink2.Header.Set("Authorization", "Bearer "+tokStd)
+	reqLink2.Header.Set("Origin", "https://cmdr.local")
+	reqLink2.Header.Set("Content-Type", "application/json")
+	reqLink2.Header.Set("Accept", "application/json")
+	reqLink2.Header.Set("X-CSRF-Token", csrfTok2)
+	recLink2 := httptest.NewRecorder()
+	h2.ServeHTTP(recLink2, reqLink2)
+	if recLink2.Code != http.StatusCreated {
+		t.Fatalf("P1-2 expected 201 creating second link after cold restart, got %d %s", recLink2.Code, recLink2.Body.String())
+	}
+}

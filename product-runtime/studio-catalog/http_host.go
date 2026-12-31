@@ -49,6 +49,7 @@ type StudioHTTPConfig struct {
 	SkillCompositionSvc           *SkillCompositionService
 	SkillIOSvc                    *SkillIOService
 	SkillVersionSvc               *SkillVersionService
+	SkillDiscoverySvc             *SkillDiscoveryService
 	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
@@ -116,11 +117,33 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 		}
 		cfg.SkillVersionSvc = sv
 	}
-	return &studioHTTPHandler{
+	h := &studioHTTPHandler{
 		cfg:        cfg,
 		csrfSecret: append([]byte(nil), cfg.CSRFSecret...),
 		now:        nowFn,
-	}, nil
+	}
+	if h.cfg.SkillDiscoverySvc == nil && h.cfg.SkillSvc != nil {
+		linkStore := NewInMemorySkillLinkStore()
+		if h.cfg.SkillVersionSvc != nil && h.cfg.SkillVersionSvc.linkStore == nil {
+			h.cfg.SkillVersionSvc.WithSkillLinkStore(linkStore)
+		}
+		sd := NewSkillDiscoveryService(h.cfg.SkillSvc.store, linkStore, h.cfg.ToolStore).
+			WithEligibilityService(h.cfg.EligibilitySvc).
+			WithSkillCompositionService(h.cfg.SkillCompositionSvc).
+			WithSkillVersionService(h.cfg.SkillVersionSvc).
+			WithDependencyBoundaryService(h.cfg.DependencySvc).
+			WithCatalogStore(h.cfg.CatalogSvc.store).
+			WithToolCallStore(h.cfg.ToolCallSvc.store).
+			WithClock(nowFn).
+			WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+				if h.cfg.ReturnRouteAuthorizerResolver != nil {
+					return h.cfg.ReturnRouteAuthorizerResolver(ctx, auth, envRef)
+				}
+				return nil, nil
+			})
+		h.cfg.SkillDiscoverySvc = sd
+	}
+	return h, nil
 }
 
 func studioEntryAllowsGET(entry contextenvelope.RouteEntry) bool {
@@ -493,6 +516,23 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 		}
 		return mapStudioErrToEnvelope(err)
 	}
+	if (strings.HasPrefix(path, "/studio/skills/discovery/") || strings.HasPrefix(path, "/studio/skills/links/")) && h.cfg.SkillDiscoverySvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.SkillDiscoverySvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.SkillDiscoverySvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.SkillDiscoverySvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.SkillDiscoverySvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.SkillDiscoverySvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
 	if strings.HasPrefix(path, "/studio/skills/versions/") && h.cfg.SkillVersionSvc != nil {
 		switch verb {
 		case "invoke":
@@ -632,7 +672,12 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/skills/versions/deprecate",
 		"/studio/skills/versions/supersede",
 		"/studio/skills/versions/disable",
-		"/studio/skills/versions/retire":
+		"/studio/skills/versions/retire",
+		"/studio/skills/discovery/search",
+		"/studio/skills/discovery/compatibility",
+		"/studio/skills/links/list",
+		"/studio/skills/links/create",
+		"/studio/skills/links/revoke":
 		h.serveSkillPost(w, r, p)
 		return
 	}
@@ -667,16 +712,31 @@ func (h *studioHTTPHandler) serveGet(w http.ResponseWriter, r *http.Request, p s
 	}
 	for k, vs := range q {
 		switch k {
-		case "return", "q", "kind", "version", "compare_with", "state", "notice":
-			if len(vs) != 1 || len(vs[0]) > 256 || strings.ContainsAny(vs[0], "\x00\r\n") {
+		case "return", "q", "kind", "version", "compare_with", "state", "discovery_state", "pinned_version", "owner", "consumer", "risk", "availability", "has_non_ai_fallback_only", "include_deprecated", "notice":
+			allowMulti := p == "/studio/skills" && (k == "state" || k == "discovery_state" || k == "risk")
+			if len(vs) == 0 || (!allowMulti && len(vs) != 1) || (allowMulti && len(vs) > 8) {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if (k == "q" || k == "kind") && p != "/studio/library" {
+			for _, v := range vs {
+				if len(v) > 256 || strings.ContainsAny(v, "\x00\r\n") {
+					writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+					return
+				}
+			}
+			if k == "kind" && p != "/studio/library" {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
-			if k == "state" && p != "/studio/skills" {
+			if k == "q" && p != "/studio/library" && p != "/studio/skills" {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+			if (k == "state" || k == "discovery_state" || k == "pinned_version" || k == "owner" || k == "risk" || k == "availability" || k == "has_non_ai_fallback_only" || k == "include_deprecated") && p != "/studio/skills" {
+				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
+				return
+			}
+			if k == "consumer" && p != "/studio/skills" && !strings.HasPrefix(p, "/studio/skills/") {
 				writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid query", GenerateCorrelationID(), http.StatusBadRequest, false))
 				return
 			}
