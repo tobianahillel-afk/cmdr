@@ -1042,11 +1042,11 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 	}
 	if vs := vals["_state"]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
 		v := strings.TrimSpace(vs[0])
-		if v != "" && SkillFunctionalState(v).IsValid() {
+		if v != "" && (SkillFunctionalState(v).IsValid() || WorkflowGraphState(v).IsValid()) {
 			meta.state = v
 		}
 	}
-	for _, idKey := range []string{"skill_id", "tool_id", "call_id", "asset_id", "id"} {
+	for _, idKey := range []string{"workflow_id", "skill_id", "tool_id", "call_id", "asset_id", "id"} {
 		if vs := vals[idKey]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
 			if cand := strings.TrimSpace(vs[0]); cand != "" {
 				meta.refID = cand
@@ -1180,7 +1180,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			continue
 		case "_state":
 			v := strings.TrimSpace(vs[0])
-			if v != "" && !SkillFunctionalState(v).IsValid() {
+			if v != "" && !SkillFunctionalState(v).IsValid() && !WorkflowGraphState(v).IsValid() {
 				return "", meta, "", http.StatusBadRequest
 			}
 			continue
@@ -1426,7 +1426,13 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				return "", meta, "", http.StatusBadRequest
 			}
 			flat[k] = num
-		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions", "ai_limits", "explicit_limitations", "available_fields", "states", "discovery_states", "risk_levels":
+		case "order_hint":
+			num, sErr := strconv.Atoi(strings.TrimSpace(vs[0]))
+			if sErr != nil {
+				return "", meta, "", http.StatusBadRequest
+			}
+			flat[k] = num
+		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions", "ai_limits", "explicit_limitations", "available_fields", "states", "discovery_states", "risk_levels", "annotations", "node_ids":
 			parts := make([]string, 0)
 			for _, p := range strings.Split(vs[0], ",") {
 				if tr := strings.TrimSpace(p); tr != "" {
@@ -1434,7 +1440,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				}
 			}
 			flat[k] = parts
-		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback", "clear_tool_dependencies", "clear_skill_dependencies", "clear_preconditions", "reject_cycle_candidates", "clear_tool_input_mappings", "clear_consumer_output_mappings", "clear_input_schema", "clear_output_schema", "explicit_confirmation", "acknowledge_deprecated", "include_deprecated", "include_revoked", "has_non_ai_fallback_only", "auto_bind", "auto_bind_workflow", "auto_bind_agent", "deploy_on_link":
+		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback", "clear_tool_dependencies", "clear_skill_dependencies", "clear_preconditions", "reject_cycle_candidates", "clear_tool_input_mappings", "clear_consumer_output_mappings", "clear_input_schema", "clear_output_schema", "explicit_confirmation", "acknowledge_deprecated", "include_deprecated", "include_revoked", "has_non_ai_fallback_only", "auto_bind", "auto_bind_workflow", "auto_bind_agent", "deploy_on_link", "disabled", "required", "is_start_candidate", "is_terminal_candidate":
 			tr := strings.TrimSpace(vs[0])
 			switch {
 			case strings.EqualFold(tr, "true"):

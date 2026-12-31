@@ -394,11 +394,12 @@ func (s *FileToolOutputContractStore) ListVersions(ctx context.Context, tenantID
 // StudioReturnRouteAuthorizer implements contextenvelope.ReturnRouteAuthorizer over
 // live CMDR Studio Catalog, Tool, and ToolCall stores and verified caller AuthContext.
 type StudioReturnRouteAuthorizer struct {
-	auth    AuthContext
-	catalog Store
-	tools   ToolStore
-	calls   ToolCallStore
-	skills  SkillStore
+	auth           AuthContext
+	catalog        Store
+	tools          ToolStore
+	calls          ToolCallStore
+	skills         SkillStore
+	workflowGraphs WorkflowGraphStore
 }
 
 // NewStudioReturnRouteAuthorizer constructs a live fail-closed Studio ReturnRouteAuthorizer.
@@ -410,6 +411,14 @@ func NewStudioReturnRouteAuthorizer(auth AuthContext, catalog Store, tools ToolS
 func (a *StudioReturnRouteAuthorizer) WithSkillStore(skills SkillStore) *StudioReturnRouteAuthorizer {
 	if a != nil {
 		a.skills = skills
+	}
+	return a
+}
+
+// WithWorkflowGraphStore binds a live WorkflowGraphStore for CAP-STD-020 /studio/workflows/{workflow_id} return-route re-authorization.
+func (a *StudioReturnRouteAuthorizer) WithWorkflowGraphStore(wf WorkflowGraphStore) *StudioReturnRouteAuthorizer {
+	if a != nil {
+		a.workflowGraphs = wf
 	}
 	return a
 }
@@ -547,6 +556,36 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeReturnRoute(ctx context.Context, 
 		}
 		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
 
+	case "workflows":
+		if !a.auth.HasPermission(PermStudioLibraryRead) || !a.auth.HasPermission(PermStudioWorkflowRead) {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: a.safeStudioFallback()}, nil
+		}
+		if len(req.EmbeddedObjectRefs) == 0 {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+		}
+		if len(req.EmbeddedObjectRefs) > 2 || a.workflowGraphs == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/workflows"}, nil
+		}
+		var (
+			wf  *WorkflowGraphRecord
+			err error
+		)
+		if len(req.EmbeddedObjectRefs) == 2 {
+			if !isStrictPinnedSkillSemVer(req.EmbeddedObjectRefs[1]) {
+				return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/workflows"}, nil
+			}
+			wf, err = a.workflowGraphs.GetByVersion(ctx, req.TenantRef, req.EmbeddedObjectRefs[0], req.EmbeddedObjectRefs[1])
+		} else {
+			wf, err = a.workflowGraphs.Get(ctx, req.TenantRef, req.EmbeddedObjectRefs[0])
+		}
+		if err != nil || wf == nil {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/workflows"}, nil
+		}
+		if wf.EnvironmentID != "" && wf.EnvironmentID != req.EnvironmentRef {
+			return contextenvelope.ReturnRouteAuthDecision{Allowed: false, SafeFallbackRoute: "/studio/workflows"}, nil
+		}
+		return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
+
 	case "builder":
 		if len(req.EmbeddedObjectRefs) == 0 && a.auth.HasPermission(PermStudioBuilderRead) {
 			return contextenvelope.ReturnRouteAuthDecision{Allowed: true}, nil
@@ -628,6 +667,18 @@ func StudioMountedRoutes() []contextenvelope.RouteEntry {
 		{Path: "/studio/skills/links/list", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioSkillRead}},
 		{Path: "/studio/skills/links/create", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioSkillRead, PermStudioSkillManage}},
 		{Path: "/studio/skills/links/revoke", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioSkillRead, PermStudioSkillManage}},
+		{Path: "/studio/workflows", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"GET"}, AllowedQueryParams: []string{"version", "state", "q", "return"}, AllowObjectSuffix: true, MaxObjectSegments: 2, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/graphs/validate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/graphs/open-ref", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/graphs/create", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/update", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/nodes/add", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/nodes/remove", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/nodes/disable", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/edges/add", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/edges/remove", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/reorder", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/graphs/supersede", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
 	}
 }
 
@@ -677,7 +728,8 @@ func (a *StudioReturnRouteAuthorizer) AuthorizeDestinationContext(ctx context.Co
 	}
 	hasStudioRead := a.auth.HasPermission(PermStudioLibraryRead) ||
 		a.auth.HasPermission(PermStudioBuilderRead) ||
-		a.auth.HasPermission(PermStudioControlRoomRead)
+		a.auth.HasPermission(PermStudioControlRoomRead) ||
+		a.auth.HasPermission(PermStudioWorkflowRead)
 	if !hasStudioRead {
 		return contextenvelope.DestinationContextAuthDecision{Allowed: false}, nil
 	}

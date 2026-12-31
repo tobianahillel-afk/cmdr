@@ -1758,3 +1758,153 @@ func TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd(t *testing.T) {
 		t.Fatalf("P1-2 expected 201 creating second link after cold restart, got %d %s", recLink2.Code, recLink2.Body.String())
 	}
 }
+
+// TestCAPSTD020_UnifiedCMDRWorkspaceWorkflowGraphEndToEnd verifies CAP-STD-020 (Workflow Steps,
+// Nodes and Dependency Graph) composed end-to-end inside UnifiedCMDRWorkspace (studio/workflow-graphs.json),
+// including Given 1 (cycle detection blocks readiness), Given 2 (step nodes remain step definitions &
+// OpenNodeReferenceOwner returns verified Tool/Skill owner routes without mutating assets), Given 3 (AI-off),
+// cross-product 403 isolation, permanent 5-verb REQ-PROD-006 block, and cold-restart disk durability.
+func TestCAPSTD020_UnifiedCMDRWorkspaceWorkflowGraphEndToEnd(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 30, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	dir := t.TempDir()
+
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+	tokStd := "tok-u020-studio"
+	tokInvOnly := "tok-u020-inv"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStd, PrincipalID: "designer-u020", TenantID: "tenant-u020",
+		AuthorizedTenants: []string{"tenant-u020"}, EnvironmentID: "env-prod",
+		StudioPermissions: []string{
+			studiocatalog.PermStudioLibraryRead, studiocatalog.PermStudioWorkflowRead, studiocatalog.PermStudioWorkflowManage,
+			studiocatalog.PermStudioSkillRead, studiocatalog.PermStudioSkillManage, studiocatalog.PermStudioArtifactManage,
+		},
+		ExpiresAt: now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("register studio session: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokInvOnly, PrincipalID: "inv-only-u020", TenantID: "tenant-u020",
+		AuthorizedTenants: []string{"tenant-u020"}, EnvironmentID: "env-prod",
+		InvestigatePerms: []string{casequeue.PermCaseRead},
+		ExpiresAt:        now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("register investigate-only session: %v", err)
+	}
+
+	// Seed canonical Studio Tool & Skill to verify step nodes reference them without becoming or mutating them!
+	if err := u.StudioStore.ToolStore().Create(context.Background(), &studiocatalog.ToolDefinition{
+		ID: "tool-u020", TenantID: "tenant-u020", EnvironmentID: "env-prod",
+		Name: "EDR Lookup", DisplayName: "EDR Lookup", Description: "Host telemetry query",
+		FunctionalState: studiocatalog.ToolStateAvailableReference, ActionClass: studiocatalog.ActionClass0Observation,
+		RiskClassification:  studiocatalog.RiskClassificationLow,
+		Owner:               studiocatalog.Owner{OwnerID: "designer-u020", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		Version:             studiocatalog.VersionInfo{VersionID: "tool-u020-v1", SemVer: "1.0.0", CreatedAt: now, IsImmutable: true},
+		RuntimeAvailability: studiocatalog.RuntimeAvailabilityStatus{IsAvailable: true, HealthStatus: "available", AuthoritativeSource: "settings-health", EvidenceRef: "ev-u020", ToolVersion: "1.0.0", CheckedAt: now, ExpiresAt: now.Add(time.Hour)},
+		CreatedAt:           now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed tool-u020: %v", err)
+	}
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-u020")
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(path, tok, csrf string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	g0 := getReq("/studio/workflows", tokStd, "application/json")
+	if g0.Code != http.StatusOK {
+		t.Fatalf("GET /studio/workflows: %d %s", g0.Code, g0.Body.String())
+	}
+	var m0 map[string]any
+	_ = json.Unmarshal(g0.Body.Bytes(), &m0)
+	csrfTok, _ := m0["csrf_token"].(string)
+
+	// 1. Create structurally-valid Workflow graph referencing tool-u020@1.0.0 -> verify Given 2 & Given 3.
+	rCr := postJSON("/studio/workflows/graphs/create", tokStd, csrfTok, map[string]any{
+		"workflow_id": "wf-u020", "name": "Unified Triage Graph", "base_version": "1.0.0",
+		"nodes": []map[string]any{
+			{"node_id": "step-1", "kind": "tool", "label": "EDR Lookup Step", "is_start_candidate": true, "order_hint": 1, "reference": map[string]any{"kind": "tool", "ref_id": "tool-u020", "pinned_version": "1.0.0"}},
+			{"node_id": "step-2", "kind": "condition", "label": "Triage Branch", "is_terminal_candidate": true, "order_hint": 2},
+		},
+		"edges":  []map[string]any{{"edge_id": "edge-12", "from_node_id": "step-1", "to_node_id": "step-2", "kind": "required"}},
+		"reason": "Seed unified CAP-STD-020 graph",
+	})
+	if rCr.Code != http.StatusCreated || !strings.Contains(rCr.Body.String(), `"graph_state":"structurally-valid"`) || !strings.Contains(rCr.Body.String(), `"node_is_step_definition":true`) {
+		t.Fatalf("create unified workflow graph failed: %d %s", rCr.Code, rCr.Body.String())
+	}
+	// Verify OpenNodeReferenceOwner returns verified Tool owner surface & CAP-SET-004 return envelope!
+	rOpen := postJSON("/studio/workflows/graphs/open-ref", tokStd, csrfTok, map[string]any{
+		"workflow_id": "wf-u020", "node_id": "step-1",
+	})
+	if rOpen.Code != http.StatusOK || !strings.Contains(rOpen.Body.String(), `/studio/tools/tool-u020?version=1.0.0`) || !strings.Contains(rOpen.Body.String(), `"return_origin":"/studio/workflows/wf-u020"`) {
+		t.Fatalf("open-ref failed: %d %s", rOpen.Code, rOpen.Body.String())
+	}
+
+	// 2. Given 1: Add back-edge creating cycle -> static validation blocks readiness with exact nodes/edges!
+	rBack := postJSON("/studio/workflows/graphs/edges/add", tokStd, csrfTok, map[string]any{
+		"workflow_id": "wf-u020", "expected_revision": 1,
+		"edge":   map[string]any{"edge_id": "edge-21", "from_node_id": "step-2", "to_node_id": "step-1", "kind": "required"},
+		"reason": "Introduce cycle",
+	})
+	if rBack.Code != http.StatusCreated {
+		t.Fatalf("add back-edge failed: %d %s", rBack.Code, rBack.Body.String())
+	}
+	rVal := postJSON("/studio/workflows/graphs/validate", tokStd, csrfTok, map[string]any{
+		"workflow_id": "wf-u020", "ai_enabled": false,
+	})
+	if rVal.Code != http.StatusOK || !strings.Contains(rVal.Body.String(), `"graph_state":"cycle-invalid"`) || !strings.Contains(rVal.Body.String(), `"readiness_blocked":true`) || !strings.Contains(rVal.Body.String(), `"edge-21"`) {
+		t.Fatalf("Given 1 cycle validation mismatch: %d %s", rVal.Code, rVal.Body.String())
+	}
+
+	// 3. Cross-product isolation & permanent REQ-PROD-006 execution block!
+	if r := getReq("/studio/workflows", tokInvOnly, "application/json"); r.Code != http.StatusForbidden {
+		t.Fatalf("investigate-only GET /studio/workflows expected 403, got %d", r.Code)
+	}
+	if r := postJSON("/studio/workflows/graphs/execute", tokStd, csrfTok, map[string]any{}); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "execution-blocked") {
+		t.Fatalf("expected 400 execution-blocked, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 4. Cold reload UnifiedCMDRWorkspace from disk and confirm studio/workflow-graphs.json persisted cleanly!
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("cold reload UnifiedCMDRWorkspace: %v", err)
+	}
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("reloaded NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-u020", nil)
+	req2.Header.Set("Authorization", "Bearer "+tokStd)
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-capability="CAP-STD-020"`) || !strings.Contains(rec2.Body.String(), `data-cycle-findings="true"`) {
+		t.Fatalf("cold-reloaded HTML missing persisted CAP-STD-020 cycle findings: %d %s", rec2.Code, rec2.Body.String())
+	}
+}

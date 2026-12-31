@@ -23,6 +23,7 @@ const (
 	PermStudioControlRoomRead       = "perm.studio.control-room.read"
 	PermStudioDeploymentManage      = "perm.studio.deployment.manage"
 	PermStudioAssuranceApprove      = "perm.studio.assurance.approve"
+	PermCmdrStudioHumanGateRead     = "perm.cmdr-studio.human-gate.read"
 	PermCmdrStudioHumanGateManage   = "perm.cmdr-studio.human-gate.manage"
 )
 
