@@ -5,7 +5,7 @@
   "certification_lot": "E13-FINAL-004A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+  "reconciled_main_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -26,13 +26,13 @@
     "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
-    "capabilities_formally_ledgered": 18,
-    "capabilities_ledgered_settled": 6,
-    "capabilities_ledgered_in_flight": 12,
-    "ledgered_percent_of_catalog": 3.61,
+    "capabilities_formally_ledgered": 19,
+    "capabilities_ledgered_settled": 19,
+    "capabilities_ledgered_in_flight": 0,
+    "ledgered_percent_of_catalog": 3.82,
     "global_runtime_coverage_percent": 90.71,
-    "work_graph_total_units": 346,
-    "work_graph_accepted_units": 324
+    "work_graph_total_units": 347,
+    "work_graph_accepted_units": 337
   },
   "engaged_summary": {
     "capabilities": 42,
@@ -191,7 +191,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-001D-LEDGER + E10-STD-001I-REVERIFY (PR #290/#291, 18/18 settled); external Shared Search & Govern backends remain external boundaries.",
+      "next_action": "Settled in ledger via E10-STD-001D-LEDGER + E10-STD-001J-REVERIFY (PR #292/#293, 19/19 settled); external Shared Search & Govern backends remain external boundaries.",
       "blocked": 1
     },
     {
@@ -212,7 +212,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-002B-LEDGER + E10-STD-002G-REVERIFY (PR #290/#291, 18/18 settled); resolve OPEN-013/014 external governance.",
+      "next_action": "Settled in ledger via E10-STD-002B-LEDGER + E10-STD-002H-REVERIFY (PR #292/#293, 19/19 settled); resolve OPEN-013/014 external governance.",
       "blocked": 1
     },
     {
@@ -233,7 +233,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-003A-TOOL + E10-STD-003O-REVERIFY (PR #290/#291, 18/18 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-003A-TOOL + E10-STD-003P-REVERIFY (PR #292/#293, 19/19 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -254,7 +254,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-004A-INPUT + E10-STD-004O-REVERIFY (PR #290/#291, 18/18 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-004A-INPUT + E10-STD-004P-REVERIFY (PR #292/#293, 19/19 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -275,7 +275,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-005A-OUTPUT + E10-STD-005O-REVERIFY (PR #290/#291, 18/18 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-005A-OUTPUT + E10-STD-005P-REVERIFY (PR #292/#293, 19/19 settled); only upstream/external blockers remain.",
       "blocked": 2
     },
     {
@@ -297,7 +297,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-006A-VERSION + E10-STD-006E-REVERIFY (PR #290/#291, 18/18 settled); STD-4 deployment/promotion, Shared Versioning, and live external provider health daemons remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-006A-VERSION + E10-STD-006F-REVERIFY (PR #292/#293, 19/19 settled); STD-4 deployment/promotion, Shared Versioning, and live external provider health daemons remain external boundaries."
     },
     {
       "capability": "CAP-STD-007",
@@ -381,7 +381,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-010A-SKILL + E10-STD-010H-REVERIFY (PR #290/#291, 18/18 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
+      "next_action": "Settled in ledger via E10-STD-010A-SKILL + E10-STD-010I-REVERIFY (PR #292/#293, 19/19 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
     },
     {
       "capability": "CAP-STD-011",
@@ -402,7 +402,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-011A-COMPOSE + E10-STD-011D-REVERIFY (PR #290/#291, 18/18 settled); STD-2 workflow orchestration, STD-4 deployment, Shared Linking/Versioning, and external Settings provider telemetry remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-011A-COMPOSE + E10-STD-011E-REVERIFY (PR #292/#293, 19/19 settled); STD-2 workflow orchestration, STD-4 deployment, Shared Linking/Versioning, and external Settings provider telemetry remain external boundaries."
     },
     {
       "capability": "CAP-STD-012",
@@ -423,7 +423,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-012A-IO + E10-STD-012C-REVERIFY (PR #290/#291, 18/18 settled); STD-2 workflow binding, STD-4 deployment, technical serializer selection, REQ-PROD-006 execution, and external KMS/Vault or consumer object backends remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-012A-IO + E10-STD-012D-REVERIFY (PR #292/#293, 19/19 settled); STD-2 workflow binding, STD-4 deployment, technical serializer selection, REQ-PROD-006 execution, and external KMS/Vault or consumer object backends remain external boundaries."
     },
     {
       "capability": "CAP-STD-013",
@@ -444,7 +444,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-013A-VERSION + E10-STD-013B-REVERIFY (PR #290/#291, 18/18 settled); STD-4 publishing/deployment pipelines, Shared Versioning engine, REQ-PROD-006 execution, and live external provider health daemons remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-013A-VERSION + E10-STD-013C-REVERIFY (PR #292/#293, 19/19 settled); STD-4 publishing/deployment pipelines, Shared Versioning engine, REQ-PROD-006 execution, and live external provider health daemons remain external boundaries."
     },
     {
       "capability": "CAP-STD-014",
@@ -465,7 +465,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled and formally onboarded in ledger via E10-STD-014A-DISCOVERY (PR #290/#291, 18/18 settled, completing 16/16 CMDR Studio STD-1 capabilities); Shared Search/Linking engines, STD-2/3 Workflow/Agent binding, STD-4 deployment, REQ-PROD-006 execution, and external consumer/provider stores remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-014A-DISCOVERY + E10-STD-014B-REVERIFY (PR #292/#293, 19/19 settled, 16/16 CMDR Studio STD-1 complete); Shared Search/Linking engines, STD-2/3 Workflow/Agent binding, STD-4 deployment, REQ-PROD-006 execution, and external consumer/provider stores remain external boundaries."
     },
     {
       "capability": "CAP-STD-015",
@@ -485,7 +485,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015I-REVERIFY (PR #290/#291, 18/18 settled); only OPEN-008 & external KMS/Provider connectors remain.",
+      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015J-REVERIFY (PR #292/#293, 19/19 settled); only OPEN-008 & external KMS/Provider connectors remain.",
       "blocked": 2
     },
     {
@@ -527,8 +527,8 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "ledgered": false,
-      "next_action": "Delivered in E10-STD-020A-GRAPH (PR #292) as the first net-new CMDR Studio STD-2 capability; formally onboard CAP-STD-020 and settle all 12 Studio reverifications (19/19 settled) in post-merge settlement PR #293 once main CI passes; Builder session/canvas (CAP-STD-018), Workflow I/O & variables (CAP-STD-019), Tool/Skill step composition (CAP-STD-021), conditions/branches (CAP-STD-022), data mapping (CAP-STD-023), Subworkflow composition (CAP-STD-024), ordering/concurrency (CAP-STD-025), error/retry/compensation (CAP-STD-026..028), Human Gate Govern approval (CAP-STD-029), readiness/versioning/simulation (CAP-STD-030, CAP-STD-031, CAP-STD-055), STD-4 publishing, REQ-PROD-006 execution, and external orchestration engines remain external boundaries."
+      "ledgered": true,
+      "next_action": "Settled and formally onboarded in ledger via E10-STD-020A-GRAPH (PR #292/#293, 19/19 settled, opening CMDR Studio STD-2); Builder session/canvas (CAP-STD-018), Workflow I/O & variables (CAP-STD-019), Tool/Skill step composition (CAP-STD-021), conditions/branches (CAP-STD-022), data mapping (CAP-STD-023), Subworkflow composition (CAP-STD-024), ordering/concurrency (CAP-STD-025), error/retry/compensation (CAP-STD-026..028), Human Gate Govern approval (CAP-STD-029), readiness/versioning/simulation (CAP-STD-030, CAP-STD-031, CAP-STD-055), STD-4 publishing, REQ-PROD-006 execution, and external orchestration engines remain external boundaries."
     },
     {
       "capability": "CAP-SET-004",
@@ -4079,7 +4079,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_BranchCoverageStoresValidationAndHTTP"
       ],
       "expected_behavior": "WorkflowGraphService deterministically creates, mutates, reorders, and supersedes draft Workflow graphs, computes all 7 §14 graph states accurately, cleans incident edges and group memberships on node removal, freezes superseded versions read-only, and locks LayoutContractExcluded=true and IsExecutable=false via MarshalJSON (asserted in TestCAPSTD020_AllSevenStatesAndDeterministicMutations, TestCAPSTD020_BranchCoverageStoresValidationAndHTTP).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -4099,7 +4099,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_CodexP1P2Regressions"
       ],
       "expected_behavior": "Any direct cycle, multi-node cycle, self-edge, or recursive self-Subworkflow reference deterministically classifies GraphState=cycle-invalid, populates exact CycleNodeIDs and CycleEdgeIDs, sets ReadyForDownstream=false and ReadinessBlocked=true, and records InvalidCycleCount metrics without hiding unreachable, orphan, missing-endpoint, or conflicting-order findings (asserted in TestCAPSTD020_Given1_2_3_CanonicalAcceptanceCriteria, TestCAPSTD020_AllSevenStatesAndDeterministicMutations).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -4119,7 +4119,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_BranchCoverageStoresValidationAndHTTP"
       ],
       "expected_behavior": "Tool, Skill, Subworkflow, and Human Gate step nodes verify pinned versions against live owner stores without mutating them, lock NodeIsStepDefinition=true / BecomesReferencedAssetObject=false / ToolInvokePermissionsInherited=false, mask references as forbidden when caller lacks PermStudioSkillRead or PermCmdrStudioHumanGateRead, and return server-authorized owner routes (/studio/tools/{id}?version=, /studio/skills/{id}?version=, /studio/workflows/{id}?version=) paired with CAP-SET-004 ContextEnvelope (asserted in TestCAPSTD020_Given1_2_3_CanonicalAcceptanceCriteria, TestCAPSTD020_BranchCoverageStoresValidationAndHTTP).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -4138,7 +4138,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd"
       ],
       "expected_behavior": "With AIEnabled=false, manual node/edge/group/reorder authoring and full static graph validation execute deterministically with zero AI dependency, locking AIRequired=false, AIUsed=false, DeterministicEvaluated=true, and CorePathFunctionalWithAIOff=true (asserted in TestCAPSTD020_Given1_2_3_CanonicalAcceptanceCriteria, TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -4157,7 +4157,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_BranchCoverageStoresValidationAndHTTP"
       ],
       "expected_behavior": "Workflow graphs, versions, and immutable superseded snapshots survive cold restart in FileWorkflowGraphStore, reject corrupt/oversized/bad-schema snapshots and stale revisions (409), enforce strictly increasing SemVer on supersession, and partition §20 audit trails and §23 metrics strictly by TenantID and caller-visible EnvironmentID (asserted in TestCAPSTD020_SecurityIsolationDurabilityAndExecutionGuards, TestCAPSTD020_BranchCoverageStoresValidationAndHTTP).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -4177,7 +4177,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_L2ReviewRegressions"
       ],
       "expected_behavior": "Cross-tenant reads/mutations fail closed (403/404 without leaking existence), cross-environment targets fail closed, unauthorized or unsafe return_origin values fail closed, synthetic raw secrets and control runes are rejected with 400, and read-only callers cannot execute Class 2 mutations (asserted in TestCAPSTD020_SecurityIsolationDurabilityAndExecutionGuards, TestCAPSTD020_BranchCoverageStoresValidationAndHTTP).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -4196,7 +4196,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd"
       ],
       "expected_behavior": "All 5 execution verbs return ErrExecutionBlocked / HTTP 400 execution-blocked on live and nil WorkflowGraphService receivers and on /studio/workflows/graphs/{invoke,execute,run,call,trigger}, while /studio/builder stays SurfaceDomainContract in StudioRouteRegistry (asserted in TestCAPSTD020_SecurityIsolationDurabilityAndExecutionGuards, TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -4218,7 +4218,7 @@
         "product-runtime/studio-catalog/workflow_graph_test.go::TestCAPSTD020_CodexP1P2Regressions"
       ],
       "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace /studio/workflows* routes enforce CSRF/Same-Origin/offline-409/zero-?ui_state=, render all structural/cycle/version HTML sections and lossless inline 200 OK validation reports, redirect Class 2 HTML forms with 303 PRG, preserve referenced Tool/Skill stores untouched, isolate cross-product Investigate callers with 403, block all 5 execution verbs with 400 execution-blocked, and persist across cold workspace restarts (asserted in TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd, TestCAPSTD020_UnifiedCMDRWorkspaceWorkflowGraphEndToEnd).",
-      "audited_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+      "audited_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
       "positive_negative_verified": true
     },
     {
@@ -8967,7 +8967,7 @@
     "reviewer_id": "independent-normative-l2-auditor-fb139efa-40da-457d-8cd2-29f0af85d162",
     "reviewer_role": "independent-readonly-normative-and-l2-auditor",
     "review_verdict": "APPROVED",
-    "review_commit": "3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05",
+    "review_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
     "reviewed_obligations_count": 394,
     "reviewed_complete_count": 318,
     "spec_file_sha256": {
