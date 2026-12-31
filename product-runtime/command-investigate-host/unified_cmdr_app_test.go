@@ -1908,3 +1908,142 @@ func TestCAPSTD020_UnifiedCMDRWorkspaceWorkflowGraphEndToEnd(t *testing.T) {
 		t.Fatalf("cold-reloaded HTML missing persisted CAP-STD-020 cycle findings: %d %s", rec2.Code, rec2.Body.String())
 	}
 }
+
+func TestCAPSTD024_UnifiedCMDRWorkspaceSubworkflowEndToEnd(t *testing.T) {
+	now := time.Date(2026, 12, 31, 18, 30, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	dir := t.TempDir()
+
+	u, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRWorkspaceWithClock: %v", err)
+	}
+
+	tokStd := "unified-tok-std024-designer"
+	tokInvOnly := "unified-tok-std024-invonly"
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokStd, PrincipalID: "designer-u024", TenantID: "tenant-u024",
+		AuthorizedTenants: []string{"tenant-u024"}, EnvironmentID: "env-prod",
+		StudioPermissions: []string{
+			studiocatalog.PermStudioLibraryRead,
+			studiocatalog.PermStudioWorkflowRead,
+			studiocatalog.PermStudioWorkflowManage,
+			studiocatalog.PermCmdrStudioVersionRead,
+			studiocatalog.PermCmdrStudioVersionManage,
+		},
+		ExpiresAt: now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("register studio session: %v", err)
+	}
+	if err := u.RegisterUnifiedSession(UnifiedSessionRegistration{
+		Token: tokInvOnly, PrincipalID: "inv-only-u024", TenantID: "tenant-u024",
+		AuthorizedTenants: []string{"tenant-u024"}, EnvironmentID: "env-prod",
+		InvestigatePerms: []string{casequeue.PermCaseRead},
+		ExpiresAt:        now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("register investigate-only session: %v", err)
+	}
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-u024")
+	h, err := u.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	getReq := func(path, tok, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", accept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(path, tok, csrf string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	g0 := getReq("/studio/workflows", tokStd, "application/json")
+	if g0.Code != http.StatusOK {
+		t.Fatalf("GET /studio/workflows: %d %s", g0.Code, g0.Body.String())
+	}
+	var m0 map[string]any
+	_ = json.Unmarshal(g0.Body.Bytes(), &m0)
+	csrfTok, _ := m0["csrf_token"].(string)
+
+	// 1. Seed parent & child workflows + child I/O contract
+	for _, wf := range []string{"wf-u024-parent", "wf-u024-child"} {
+		r := postJSON("/studio/workflows/graphs/create", tokStd, csrfTok, map[string]any{
+			"workflow_id": wf, "name": wf, "base_version": "1.0.0",
+			"nodes":  []map[string]any{{"node_id": "start", "kind": "condition", "label": "Start", "is_start_candidate": true, "is_terminal_candidate": true, "order_hint": 1}},
+			"reason": "Seed unified CAP-STD-024 workflow",
+		})
+		if r.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", wf, r.Code, r.Body.String())
+		}
+	}
+	rReg := postJSON("/studio/workflows/subworkflows/contracts/register", tokStd, csrfTok, map[string]any{
+		"workflow_id": "wf-u024-child", "base_version": "1.0.0",
+		"inputs":  []map[string]any{{"name": "host_id", "functional_type": "string", "required": true}},
+		"outputs": []map[string]any{{"name": "verdict", "functional_type": "string", "required": true}},
+		"reason":  "Declare child contract",
+	})
+	if rReg.Code != http.StatusOK {
+		t.Fatalf("register child contract: %d %s", rReg.Code, rReg.Body.String())
+	}
+
+	// 2. Add exact pinned subworkflow reference (valid-for-review), then deprecate child -> Given 2 drift visibility!
+	rAdd := postJSON("/studio/workflows/subworkflows/add", tokStd, csrfTok, map[string]any{
+		"parent_workflow_id": "wf-u024-parent", "parent_base_version": "1.0.0",
+		"referenced_workflow_id": "wf-u024-child", "constraint_mode": "exact", "pinned_version": "1.0.0",
+		"input_mappings":    []map[string]any{{"parent_source_kind": "workflow-input", "parent_source_ref": "target_host", "parent_functional_type": "string", "target_subworkflow_input": "host_id", "required": true}},
+		"return_mappings":   []map[string]any{{"subworkflow_output_name": "verdict", "subworkflow_functional_type": "string", "parent_target_ref": "res_verdict", "parent_target_functional_type": "string"}},
+		"marked_for_review": true,
+		"reason":            "Bind child subworkflow v1.0.0",
+	})
+	if rAdd.Code != http.StatusCreated || !strings.Contains(rAdd.Body.String(), `"state":"valid-for-review"`) || !strings.Contains(rAdd.Body.String(), `"copy_performed":false`) {
+		t.Fatalf("unified subworkflow add failed: %d %s", rAdd.Code, rAdd.Body.String())
+	}
+	rDep := postJSON("/studio/workflows/subworkflows/contracts/deprecate", tokStd, csrfTok, map[string]any{
+		"workflow_id": "wf-u024-child", "base_version": "1.0.0", "expected_revision": 1,
+		"superseded_by_version": "2.0.0", "deprecation_reason": "Superseded by v2.0.0",
+	})
+	if rDep.Code != http.StatusOK || !strings.Contains(rDep.Body.String(), `"silent_upgrades_performed":0`) {
+		t.Fatalf("unified contract deprecate failed: %d %s", rDep.Code, rDep.Body.String())
+	}
+
+	// 3. Cross-product isolation & permanent REQ-PROD-006 execution block!
+	if r := postJSON("/studio/workflows/subworkflows/candidates", tokInvOnly, csrfTok, map[string]any{"parent_workflow_id": "wf-u024-parent"}); r.Code != http.StatusForbidden {
+		t.Fatalf("investigate-only /subworkflows/candidates expected 403, got %d", r.Code)
+	}
+	if r := postJSON("/studio/workflows/subworkflows/execute", tokStd, csrfTok, map[string]any{}); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "execution-blocked") {
+		t.Fatalf("expected 400 execution-blocked, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 4. Cold reload UnifiedCMDRWorkspace from disk and confirm studio/subworkflow-refs.json persisted cleanly!
+	u2, err := NewUnifiedCMDRWorkspaceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("cold reload UnifiedCMDRWorkspace: %v", err)
+	}
+	h2, err := u2.NewUnifiedCMDRHTTPHandler(UnifiedCMDRHTTPConfig{CSRFSecret: csrfSecret, Now: clock})
+	if err != nil {
+		t.Fatalf("reloaded NewUnifiedCMDRHTTPHandler: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-u024-parent", nil)
+	req2.Header.Set("Authorization", "Bearer "+tokStd)
+	req2.Header.Set("Accept", "text/html")
+	rec2 := httptest.NewRecorder()
+	h2.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-capability="CAP-STD-024"`) || !strings.Contains(rec2.Body.String(), `data-subworkflow-state="deprecated-reference"`) {
+		t.Fatalf("cold-reloaded HTML missing persisted CAP-STD-024 deprecated-reference state: %d %s", rec2.Code, rec2.Body.String())
+	}
+}

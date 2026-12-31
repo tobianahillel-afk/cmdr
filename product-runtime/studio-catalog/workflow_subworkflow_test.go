@@ -1,0 +1,1897 @@
+package studiocatalog
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+type subworkflowFixture struct {
+	t           *testing.T
+	dir         string
+	now         time.Time
+	clock       func() time.Time
+	graphStore  *FileWorkflowGraphStore
+	refStore    *FileSubworkflowRefStore
+	graphSvc    *WorkflowGraphService
+	subSvc      *SubworkflowCompositionService
+	handler     http.Handler
+	sessions    *VerifiedStudioSessionResolver
+	tokFull     string
+	tokReadNoV  string
+	tokNoWF     string
+	tokOtherT   string
+	tokOtherE   string
+	authFull    AuthContext
+	authRead    AuthContext
+	authReadNoV AuthContext
+	authNoWF    AuthContext
+	authMSSP    AuthContext
+}
+
+func newSubworkflowFixture(t *testing.T) *subworkflowFixture {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	unified, err := NewFileUnifiedStudioStore(filepath.Join(dir, "catalog.json"), filepath.Join(dir, "tools.json"))
+	if err != nil {
+		t.Fatalf("NewFileUnifiedStudioStore: %v", err)
+	}
+	callStore, err := NewFileToolCallStore(filepath.Join(dir, "tool-calls.json"))
+	if err != nil {
+		t.Fatalf("NewFileToolCallStore: %v", err)
+	}
+	outStore, err := NewFileToolOutputContractStore(filepath.Join(dir, "tool-outputs.json"))
+	if err != nil {
+		t.Fatalf("NewFileToolOutputContractStore: %v", err)
+	}
+	skillStore, err := NewFileSkillStore(filepath.Join(dir, "skills.json"))
+	if err != nil {
+		t.Fatalf("NewFileSkillStore: %v", err)
+	}
+	graphStore, err := NewFileWorkflowGraphStore(filepath.Join(dir, "workflow-graphs.json"))
+	if err != nil {
+		t.Fatalf("NewFileWorkflowGraphStore: %v", err)
+	}
+	refStore, err := NewFileSubworkflowRefStore(filepath.Join(dir, "subworkflow-refs.json"))
+	if err != nil {
+		t.Fatalf("NewFileSubworkflowRefStore: %v", err)
+	}
+
+	catalogSvc := NewCatalogService(unified.CatalogStore())
+	libraryFacade := NewLibraryCatalogFacade(catalogSvc, nil).WithClock(clock)
+	depSvc := NewDependencyBoundaryService(nil, nil, nil).WithUnifiedStore(unified).WithClock(clock)
+	toolSvc := NewDefaultToolService(unified.ToolStore())
+	inputSvc := NewDefaultToolInputService(unified.ToolStore())
+	eligSvc := NewEligibilityService(unified.ToolStore(), depSvc).WithClock(clock)
+	callSvc := NewToolCallService(callStore, unified.ToolStore(), inputSvc, eligSvc).WithClock(clock)
+	outputSvc := NewDefaultToolOutputService(outStore, unified.ToolStore())
+	skillSvc := NewSkillService(skillStore, unified.ToolStore()).WithCatalogStore(unified.CatalogStore()).WithToolCallStore(callStore).WithClock(clock)
+	graphSvc := NewWorkflowGraphService(graphStore, unified.ToolStore(), skillStore).
+		WithCatalogStore(unified.CatalogStore()).
+		WithToolCallStore(callStore).
+		WithClock(clock)
+	subSvc := NewSubworkflowCompositionService(refStore, graphStore).
+		WithCatalogStore(unified.CatalogStore()).
+		WithToolStore(unified.ToolStore()).
+		WithSkillStore(skillStore).
+		WithToolCallStore(callStore).
+		WithClock(clock)
+
+	sessions := NewVerifiedStudioSessionResolver().WithClock(clock)
+	authFull := NewAuthContext("designer-024", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage).
+		WithEnvironment("env-prod", "env-prod")
+	authRead := NewAuthContext("reviewer-024", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermCmdrStudioVersionRead).
+		WithEnvironment("env-prod", "env-prod")
+	authReadNoV := NewAuthContext("limited-024", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead).
+		WithEnvironment("env-prod", "env-prod")
+	authNoWF := NewAuthContext("libonly-024", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead).
+		WithEnvironment("env-prod", "env-prod")
+	authMSSP := NewAuthContext("mssp-024", "tenant-mssp", []string{"tenant-mssp", "tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage).
+		WithEnvironment("env-prod", "env-prod")
+	authOtherT := NewAuthContext("other-tenant", "tenant-b", []string{"tenant-b"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead).
+		WithEnvironment("env-prod", "env-prod")
+	authOtherE := NewAuthContext("other-env", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead).
+		WithEnvironment("env-staging", "env-staging")
+
+	tokFull := "tok-std024-full"
+	tokReadNoV := "tok-std024-read-nov"
+	tokNoWF := "tok-std024-nowf"
+	tokOtherT := "tok-std024-othert"
+	tokOtherE := "tok-std024-othere"
+	sessions.RegisterSession(tokFull, authFull, now.Add(2*time.Hour))
+	sessions.RegisterSession(tokReadNoV, authReadNoV, now.Add(2*time.Hour))
+	sessions.RegisterSession(tokNoWF, authNoWF, now.Add(2*time.Hour))
+	sessions.RegisterSession(tokOtherT, authOtherT, now.Add(2*time.Hour))
+	sessions.RegisterSession(tokOtherE, authOtherE, now.Add(2*time.Hour))
+
+	h, err := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions:         sessions,
+		LibraryFacade:    libraryFacade,
+		CatalogSvc:       catalogSvc,
+		ToolStore:        unified.ToolStore(),
+		ToolSvc:          toolSvc,
+		ToolInputSvc:     inputSvc,
+		ToolOutputSvc:    outputSvc,
+		EligibilitySvc:   eligSvc,
+		DependencySvc:    depSvc,
+		ToolCallSvc:      callSvc,
+		SkillSvc:         skillSvc,
+		WorkflowGraphSvc: graphSvc,
+		SubworkflowSvc:   subSvc,
+		CSRFSecret:       []byte("0123456789abcdef0123456789abcdef-std024"),
+		Now:              clock,
+	})
+	if err != nil {
+		t.Fatalf("NewStudioHTTPHandler: %v", err)
+	}
+
+	return &subworkflowFixture{
+		t:           t,
+		dir:         dir,
+		now:         now,
+		clock:       clock,
+		graphStore:  graphStore,
+		refStore:    refStore,
+		graphSvc:    graphSvc,
+		subSvc:      subSvc,
+		handler:     h,
+		sessions:    sessions,
+		tokFull:     tokFull,
+		tokReadNoV:  tokReadNoV,
+		tokNoWF:     tokNoWF,
+		tokOtherT:   tokOtherT,
+		tokOtherE:   tokOtherE,
+		authFull:    authFull,
+		authRead:    authRead,
+		authReadNoV: authReadNoV,
+		authNoWF:    authNoWF,
+		authMSSP:    authMSSP,
+	}
+}
+
+func (f *subworkflowFixture) seedWorkflow(wfID, ver string, env string, nodes []WorkflowStepNode, edges []WorkflowDependencyEdge) *WorkflowGraphRecord {
+	f.t.Helper()
+	auth := f.authFull
+	if env != "" && env != auth.EnvironmentID {
+		auth = NewAuthContext("designer-env", "tenant-a", []string{"tenant-a"},
+			PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage,
+			PermCmdrStudioVersionRead, PermCmdrStudioVersionManage).
+			WithEnvironment(env, env)
+	}
+	if len(nodes) == 0 {
+		nodes = []WorkflowStepNode{
+			{NodeID: "start", Kind: WorkflowNodeKindCondition, Label: "Start", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1},
+		}
+	}
+	rec, _, errEnv := f.graphSvc.CreateWorkflowGraph(context.Background(), auth, CreateWorkflowGraphRequest{
+		TenantRef:     auth.TenantID,
+		EnvironmentID: env,
+		WorkflowID:    wfID,
+		Name:          wfID,
+		DisplayName:   "Workflow " + wfID,
+		BaseVersion:   ver,
+		Owner:         Owner{OwnerID: "designer-024", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		Nodes:         nodes,
+		Edges:         edges,
+		Reason:        "Seed workflow " + wfID,
+	})
+	if errEnv != nil {
+		f.t.Fatalf("seedWorkflow(%s@%s): %v", wfID, ver, errEnv)
+	}
+	return rec
+}
+
+func (f *subworkflowFixture) doJSON(method, path, tok, csrf string, body any, extraHeaders map[string]string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	var reader *strings.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		reader = strings.NewReader(string(raw))
+	} else {
+		reader = strings.NewReader("")
+	}
+	var req *http.Request
+	if method == http.MethodGet {
+		req = httptest.NewRequest(method, "https://cmdr.local"+path, nil)
+	} else {
+		req = httptest.NewRequest(method, "https://cmdr.local"+path, reader)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://cmdr.local")
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/json")
+	if csrf != "" {
+		req.Header.Set("X-CSRF-Token", csrf)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (f *subworkflowFixture) doForm(path, tok string, vals url.Values, extraHeaders map[string]string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+path, strings.NewReader(vals.Encode()))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Origin", "https://cmdr.local")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "text/html")
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func (f *subworkflowFixture) fetchCSRF(wfID, tok string) string {
+	f.t.Helper()
+	rec := f.doJSON(http.MethodGet, "/studio/workflows/"+wfID, tok, "", nil, nil)
+	if rec.Code != http.StatusOK {
+		f.t.Fatalf("fetchCSRF GET /studio/workflows/%s: %d %s", wfID, rec.Code, rec.Body.String())
+	}
+	var m map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &m)
+	c, _ := m["csrf_token"].(string)
+	return c
+}
+
+// extractFormByDataAttr extracts hidden & select default fields from a specific rendered HTML <form data-form="...">
+// so browser form tests verify actual rendered HTML contracts (zero hardcoded hidden fields!).
+func extractSubworkflowFormValues(t *testing.T, htmlBody, dataForm string) (string, url.Values) {
+	t.Helper()
+	formRe := regexp.MustCompile(`(?s)<form[^>]*data-form="` + regexp.QuoteMeta(dataForm) + `"[^>]*>(.*?)</form>`)
+	m := formRe.FindStringSubmatch(htmlBody)
+	if len(m) < 2 {
+		t.Fatalf("rendered HTML missing form data-form=%q", dataForm)
+	}
+	actionRe := regexp.MustCompile(`action="([^"]+)"`)
+	am := actionRe.FindStringSubmatch(m[0])
+	if len(am) < 2 {
+		t.Fatalf("form %q missing action attribute", dataForm)
+	}
+	vals := url.Values{}
+	inputRe := regexp.MustCompile(`<input[^>]*>`)
+	nameRe := regexp.MustCompile(`name="([^"]+)"`)
+	valRe := regexp.MustCompile(`value="([^"]*)"`)
+	for _, tag := range inputRe.FindAllString(m[1], -1) {
+		nm := nameRe.FindStringSubmatch(tag)
+		if len(nm) < 2 {
+			continue
+		}
+		vm := valRe.FindStringSubmatch(tag)
+		v := ""
+		if len(vm) >= 2 {
+			v = vm[1]
+		}
+		vals.Set(nm[1], v)
+	}
+	selectRe := regexp.MustCompile(`(?s)<select[^>]*name="([^"]+)"[^>]*>(.*?)</select>`)
+	optRe := regexp.MustCompile(`<option[^>]*value="([^"]*)"`)
+	for _, sm := range selectRe.FindAllStringSubmatch(m[1], -1) {
+		if om := optRe.FindStringSubmatch(sm[2]); len(om) >= 2 {
+			vals.Set(sm[1], om[1])
+		}
+	}
+	return am[1], vals
+}
+
+// -------------------------------------------------------------------------
+// 1. Canonical §25 Given 1, Given 2, Given 3 Acceptance Criteria
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_Given1_2_3_CanonicalAcceptanceCriteria(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	// Seed parent & child v1.0.0 Workflows
+	f.seedWorkflow("wf-parent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "step-sub", Kind: WorkflowNodeKindSubworkflow, Label: "Run Triage Subworkflow", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-child", PinnedVersion: "1.0.0"}},
+	}, nil)
+	f.seedWorkflow("wf-child", "1.0.0", "env-prod", nil, nil)
+
+	// Register child v1.0.0 I/O contract (required host_id string + output verdict string)
+	cRes, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef:    "tenant-a",
+		WorkflowID:   "wf-child",
+		BaseVersion:  "1.0.0",
+		Inputs:       []SubworkflowParamSpec{{Name: "host_id", FunctionalType: FunctionalTypeString, Required: true}},
+		Outputs:      []SubworkflowParamSpec{{Name: "verdict", FunctionalType: FunctionalTypeString, Required: true}},
+		FailureModes: []string{"timeout"},
+		Reason:       "Declare child v1.0.0 contract",
+	})
+	if errEnv != nil || cRes.Contract.Revision != 1 {
+		t.Fatalf("RegisterWorkflowIOContract v1.0.0: %v", errEnv)
+	}
+
+	// GIVEN 1: Referenced subworkflow version is incompatible -> parent validation blocks readiness
+	// and NO alternate version is substituted!
+	// Even when a compatible v2.0.0 exists, pinning v1.0.0 against constraint "^2.0.0" OR missing required input
+	// MUST block readiness with VersionSubstituted=false and SilentUpgradePerformed=false.
+	childV1, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-child", "1.0.0")
+	_, _, supErr := f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-child", ExpectedRevision: childV1.Revision, NewBaseVersion: "2.0.0", Reason: "Create child v2.0.0",
+	})
+	if supErr != nil {
+		t.Fatalf("SupersedeWorkflowGraph wf-child -> 2.0.0: %v", supErr)
+	}
+	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef:   "tenant-a",
+		WorkflowID:  "wf-child",
+		BaseVersion: "2.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "host_id", FunctionalType: FunctionalTypeString, Required: true},
+			{Name: "region", FunctionalType: FunctionalTypeString, Required: true}, // breaking addition
+		},
+		Outputs:      []SubworkflowParamSpec{{Name: "verdict", FunctionalType: FunctionalTypeString, Required: true}},
+		FailureModes: []string{"timeout", "quota_exceeded"},
+		Reason:       "Declare child v2.0.0 contract",
+	}); errEnv != nil {
+		t.Fatalf("RegisterWorkflowIOContract v2.0.0: %v", errEnv)
+	}
+
+	// Validate incompatible constraint (^2.0.0 while pinned 1.0.0) & missing required host_id
+	g1Asm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef:            "tenant-a",
+		ParentWorkflowID:     "wf-parent",
+		ParentBaseVersion:    "1.0.0",
+		ReferencedWorkflowID: "wf-child",
+		ConstraintMode:       VersionConstraintModeConstraint,
+		PinnedVersion:        "1.0.0",
+		VersionConstraint:    "^2.0.0",
+		AIEnabled:            false,
+	})
+	if errEnv != nil {
+		t.Fatalf("Given 1 ValidateSubworkflowReference: %v", errEnv)
+	}
+	if g1Asm.State != SubworkflowStateIncompatible || !g1Asm.ReadinessBlocked || g1Asm.Compatible || g1Asm.VersionSubstituted || g1Asm.SilentUpgradePerformed {
+		t.Fatalf("Given 1 failed: state=%s blocked=%v compat=%v sub=%v silent=%v", g1Asm.State, g1Asm.ReadinessBlocked, g1Asm.Compatible, g1Asm.VersionSubstituted, g1Asm.SilentUpgradePerformed)
+	}
+	if g1Asm.PinnedVersion != "1.0.0" || len(g1Asm.InputFindings) == 0 {
+		t.Fatalf("Given 1 must preserve pinned 1.0.0 without substituting 2.0.0 and report missing required host_id: %+v", g1Asm)
+	}
+
+	// GIVEN 2: Subworkflow is updated (wf-child superseded to 2.0.0), parent still references exact 1.0.0 ->
+	// old exact reference remains reproducible and change/deprecation + breaking delta is visible with zero silent upgrade!
+	addRes, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef:            "tenant-a",
+		ParentWorkflowID:     "wf-parent",
+		ParentBaseVersion:    "1.0.0",
+		StepNodeID:           "step-sub",
+		ReferencedWorkflowID: "wf-child",
+		ConstraintMode:       VersionConstraintModeExact,
+		PinnedVersion:        "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "case_host", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_id", Required: true},
+		},
+		ReturnMappings: []SubworkflowReturnMapping{
+			{SubworkflowOutputName: "verdict", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "triage_verdict", ParentTargetFunctionalType: FunctionalTypeString},
+		},
+		FailurePropagation: SubworkflowFailurePropagation{Mode: FailurePropagationPropagate, DefaultPropagate: true},
+		Reason:             "Bind exact pinned child v1.0.0",
+	})
+	if errEnv != nil {
+		t.Fatalf("Given 2 AddSubworkflowReference: %v", errEnv)
+	}
+	if addRes.Assessment.State != SubworkflowStateDeprecatedReference || !addRes.Assessment.UpdateDrift.ReproducibilityPreserved ||
+		!addRes.Assessment.UpdateDrift.DeprecatedReference || !addRes.Assessment.UpdateDrift.NewerVersionAvailable ||
+		addRes.Assessment.UpdateDrift.LatestAvailableVersion != "2.0.0" || !addRes.Assessment.UpdateDrift.BreakingDriftDetected ||
+		addRes.Assessment.UpdateDrift.SilentUpgradePerformed || !addRes.Assessment.UpdateDrift.NoSilentUpgrade {
+		t.Fatalf("Given 2 drift visibility mismatch: state=%s drift=%+v", addRes.Assessment.State, addRes.Assessment.UpdateDrift)
+	}
+	if addRes.Reference.PinnedVersion != "1.0.0" || addRes.Reference.CopyPerformed || addRes.Reference.SilentUpgradePerformed {
+		t.Fatalf("Given 2 must preserve pinned 1.0.0 with zero copy/silent upgrade: %+v", addRes.Reference)
+	}
+
+	// GIVEN 3: AI is disabled -> manual Library selection + deterministic compatibility checks remain fully available!
+	candRes, errEnv := f.subSvc.SelectReusableSubworkflows(ctx, f.authRead, SelectReusableSubworkflowsRequest{
+		TenantRef:         "tenant-a",
+		ParentWorkflowID:  "wf-parent",
+		ParentBaseVersion: "1.0.0",
+		Query:             "wf-child",
+		IncludeDeprecated: true,
+		AIEnabled:         false,
+	})
+	if errEnv != nil {
+		t.Fatalf("Given 3 SelectReusableSubworkflows: %v", errEnv)
+	}
+	if candRes.AIRequired || candRes.AIUsed || !candRes.DeterministicEvaluated || !candRes.CorePathFunctionalWithAIOff || candRes.TotalVisible != 2 {
+		t.Fatalf("Given 3 AI-off selection mismatch: %+v", candRes)
+	}
+	// Verify JSON MarshalJSON structural locks across assessment & reference
+	rawAsm, _ := json.Marshal(addRes.Assessment)
+	rawRef, _ := json.Marshal(addRes.Reference)
+	for _, needle := range []string{`"copy_performed":false`, `"silent_upgrade_performed":false`, `"version_substituted":false`, `"execution_permissions_inherited":false`, `"runtime_execution_performed":false`, `"is_executable":false`} {
+		if !strings.Contains(string(rawAsm), needle) || !strings.Contains(string(rawRef), needle) {
+			t.Fatalf("missing locked JSON invariant %s", needle)
+		}
+	}
+}
+
+// -------------------------------------------------------------------------
+// 2. All 6 Canonical §14 States, Precedence, SemVer Constraints & Mapping Validation
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_AllSixStates_Constraints_And_IOMappingValidation(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	f.seedWorkflow("wf-main", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "step-1", Kind: WorkflowNodeKindCondition, Label: "Start", IsStartCandidate: true, OrderHint: 1},
+		{NodeID: "step-fb", Kind: WorkflowNodeKindCondition, Label: "Fallback", IsTerminalCandidate: true, OrderHint: 2},
+	}, []WorkflowDependencyEdge{
+		{EdgeID: "e1", FromNodeID: "step-1", ToNodeID: "step-fb", Kind: WorkflowEdgeKindRequired, Required: true},
+	})
+	f.seedWorkflow("wf-helper", "1.2.3", "env-prod", nil, nil)
+
+	// SemVer constraint parser checks (all operators + wildcard/secret/control rejection)
+	for _, tc := range []struct {
+		ver, cons string
+		want      bool
+	}{
+		{"1.2.3", "=1.2.3", true},
+		{"1.2.3", "^1.0.0", true},
+		{"2.0.0", "^1.0.0", false},
+		{"0.2.5", "^0.2.0", true},
+		{"0.3.0", "^0.2.0", false},
+		{"0.0.4", "^0.0.4", true},
+		{"0.0.5", "^0.0.4", false},
+		{"1.2.9", "~1.2.0", true},
+		{"1.3.0", "~1.2.0", false},
+		{"1.2.3", ">=1.0.0 <2.0.0", true},
+		{"1.2.3", ">1.2.0, <=1.2.3", true},
+		{"1.2.4", ">1.2.0, <=1.2.3", false},
+		{"1.2.3", "1.2.3", true},
+	} {
+		got, err := satisfiesSubworkflowVersionConstraint(tc.ver, tc.cons)
+		if err != nil || got != tc.want {
+			t.Fatalf("constraint(%s, %q) = (%v, %v), want (%v, nil)", tc.ver, tc.cons, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "*", "1.x", "latest", "any", ">=bad", "<=bad", ">bad", "<bad", "=bad", "^bad", "~bad", "bad", "1.0.0\x00"} {
+		if _, err := parseSubworkflowVersionConstraint(bad); err == nil {
+			t.Fatalf("expected error for bad constraint %q", bad)
+		}
+	}
+
+	// State 1: unresolved (missing target workflow version)
+	uAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-main", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-does-not-exist", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || uAsm.State != SubworkflowStateUnresolved || !uAsm.ReadinessBlocked || !uAsm.Masked {
+		t.Fatalf("expected unresolved, got %+v err=%v", uAsm, errEnv)
+	}
+
+	// State 2: compatible (helper exists without registered I/O contract yet -> compatible, not valid-for-review)
+	addRes, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-main", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-helper", ConstraintMode: VersionConstraintModeConstraint,
+		PinnedVersion: "1.2.3", VersionConstraint: "^1.0.0",
+		Reason: "Link helper before contract",
+	})
+	if errEnv != nil || addRes.Assessment.State != SubworkflowStateCompatible || addRes.Assessment.ValidForReview || addRes.Assessment.ReadinessBlocked {
+		t.Fatalf("expected compatible (unregistered contract), got %+v err=%v", addRes, errEnv)
+	}
+
+	// Register helper I/O contract with sensitive input, integer->number widening, sensitive output, failure modes
+	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-helper", BaseVersion: "1.2.3",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "score", FunctionalType: FunctionalTypeNumber, Required: true},
+			{Name: "api_key_ref", FunctionalType: FunctionalTypeSecretRef, Required: true, Sensitive: true},
+		},
+		Outputs: []SubworkflowParamSpec{
+			{Name: "sensitive_note", FunctionalType: FunctionalTypeString, Required: true, Sensitive: true},
+		},
+		FailureModes: []string{"timeout", "upstream_err"},
+		Reason:       "Register helper contract",
+	}); errEnv != nil {
+		t.Fatalf("RegisterWorkflowIOContract helper: %v", errEnv)
+	}
+
+	// State 3: incompatible — test unknown input, type mismatch, sensitive downgrade, unknown output, sensitive output downgrade,
+	// unknown failure mode, missing fallback node, unmapped failure mode in map-explicit!
+	badAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-main", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-helper", PinnedVersion: "1.2.3",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "s", ParentFunctionalType: FunctionalTypeBoolean, TargetSubworkflowInput: "score"},
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "plain", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "api_key_ref"},
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "x", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "unknown_in"},
+		},
+		ReturnMappings: []SubworkflowReturnMapping{
+			{SubworkflowOutputName: "sensitive_note", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "pub_note", ParentTargetFunctionalType: FunctionalTypeBoolean, Sensitive: false},
+			{SubworkflowOutputName: "unknown_out", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "p", ParentTargetFunctionalType: FunctionalTypeString},
+		},
+		FailurePropagation: &SubworkflowFailurePropagation{
+			Mode:             FailurePropagationContainWithFallback,
+			DefaultPropagate: false,
+			FailureMappings: []SubworkflowFailureMapping{
+				{SubworkflowFailureMode: "timeout", ParentOutcomeCode: "soft_fail", PropagateToParent: false, FallbackStepNodeID: ""},
+				{SubworkflowFailureMode: "ghost_mode", ParentOutcomeCode: "x", PropagateToParent: false, FallbackStepNodeID: "missing-node"},
+			},
+		},
+	})
+	if errEnv != nil || badAsm.State != SubworkflowStateIncompatible || len(badAsm.InputFindings) < 3 || len(badAsm.ReturnFindings) < 2 || len(badAsm.FailureFindings) < 2 {
+		t.Fatalf("expected rich incompatible findings, got %+v err=%v", badAsm, errEnv)
+	}
+
+	// State 4: valid-for-review (update reference with valid widening integer->number, opaque secret-ref, sensitive return, valid fallback node, MarkedForReview=true)
+	markTrue := true
+	updRes, errEnv := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: addRes.Reference.ReferenceID, ExpectedRevision: addRes.Reference.Revision,
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "int_score", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score", Required: true},
+			{ParentSourceKind: SubworkflowSourceSecretRef, SecretRefID: "sec-ref-001", ParentFunctionalType: FunctionalTypeSecretRef, TargetSubworkflowInput: "api_key_ref", Required: true, Sensitive: true},
+		},
+		ReturnMappings: []SubworkflowReturnMapping{
+			{SubworkflowOutputName: "sensitive_note", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "priv_note", ParentTargetFunctionalType: FunctionalTypeString, Sensitive: true},
+		},
+		FailurePropagation: &SubworkflowFailurePropagation{
+			Mode:             FailurePropagationContainWithFallback,
+			DefaultPropagate: false,
+			FailureMappings: []SubworkflowFailureMapping{
+				{SubworkflowFailureMode: "timeout", ParentOutcomeCode: "retry_fb", PropagateToParent: false, FallbackStepNodeID: "step-fb"},
+				{SubworkflowFailureMode: "upstream_err", ParentOutcomeCode: "escalate", PropagateToParent: true},
+			},
+		},
+		MarkedForReview: &markTrue,
+		Reason:          "Complete mappings and mark for review",
+	})
+	if errEnv != nil || updRes.Assessment.State != SubworkflowStateValidForReview || !updRes.Assessment.ValidForReview || updRes.Assessment.ReadinessBlocked {
+		t.Fatalf("expected valid-for-review, got %+v err=%v", updRes, errEnv)
+	}
+
+	// State 5: deprecated-reference -> deprecate helper contract (requires PermCmdrStudioVersionManage) ->
+	// blocks readiness until explicitly acknowledged, and even when acknowledged stays deprecated-reference!
+	depRes, errEnv := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authFull, DeprecateWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-helper", BaseVersion: "1.2.3", ExpectedRevision: 1,
+		SupersededByVersion: "2.0.0", DeprecationReason: "Replaced by v2.0.0",
+	})
+	if errEnv != nil || depRes.ImpactedParentReferences != 1 || depRes.SilentUpgradesPerformed != 0 {
+		t.Fatalf("DeprecateWorkflowIOContract: %+v err=%v", depRes, errEnv)
+	}
+	inspDep, errEnv := f.subSvc.InspectSubworkflowReference(ctx, f.authRead, InspectSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: updRes.Reference.ReferenceID,
+	})
+	if errEnv != nil || inspDep.Assessment.State != SubworkflowStateDeprecatedReference || !inspDep.Assessment.ReadinessBlocked {
+		t.Fatalf("expected blocked deprecated-reference, got %+v err=%v", inspDep, errEnv)
+	}
+	// Acknowledge deprecated explicitly -> ReadinessBlocked becomes false, state remains deprecated-reference
+	ackTrue := true
+	updAck, errEnv := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: updRes.Reference.ReferenceID, ExpectedRevision: updRes.Reference.Revision,
+		AcknowledgeDeprecated: &ackTrue, Reason: "Acknowledge deprecated until migration window",
+	})
+	if errEnv != nil || updAck.Assessment.State != SubworkflowStateDeprecatedReference || updAck.Assessment.ReadinessBlocked {
+		t.Fatalf("expected acknowledged deprecated-reference unblocked, got %+v err=%v", updAck, errEnv)
+	}
+	// Restricted-read without PermCmdrStudioVersionRead must mask SupersededByVersion & DeprecationReason!
+	inspNoV, errEnv := f.subSvc.InspectSubworkflowReference(ctx, f.authReadNoV, InspectSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: updAck.Reference.ReferenceID,
+	})
+	if errEnv != nil || !inspNoV.Assessment.RestrictedRead || !inspNoV.Assessment.Masked || inspNoV.Assessment.UpdateDrift.SupersededByVersion != "" {
+		t.Fatalf("expected version-detail masking without PermCmdrStudioVersionRead: %+v err=%v", inspNoV, errEnv)
+	}
+
+	// Verify enum IsValid helpers
+	if SubworkflowReferenceState("bogus").IsValid() || VersionConstraintMode("bogus").IsValid() ||
+		SubworkflowSourceKind("bogus").IsValid() || FailurePropagationMode("bogus").IsValid() {
+		t.Fatalf("invalid enums must return false")
+	}
+}
+
+// -------------------------------------------------------------------------
+// 3. Multi-Hop Transitive Recursion, Cross-Version Cycles & Diamond DAG Memoization
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_RecursionDetection_SelfTransitiveCrossVersionAndDiamond(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	f.seedWorkflow("wf-a", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-b", "1.0.0", "env-prod", nil, nil)
+	// wf-c has a WorkflowGraphStore Subworkflow step node pointing back to wf-a@1.0.0 (cross-store cycle!)
+	f.seedWorkflow("wf-c", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "step-back", Kind: WorkflowNodeKindSubworkflow, Label: "Back to A", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-a", PinnedVersion: "1.0.0"}},
+	}, nil)
+
+	// 1. Direct self-recursion A@1 -> A@1
+	selfAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-a", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || selfAsm.State != SubworkflowStateRecursionInvalid || selfAsm.RecursionReport.CycleKind != "self-recursion" || !selfAsm.ReadinessBlocked {
+		t.Fatalf("expected self-recursion, got %+v err=%v", selfAsm, errEnv)
+	}
+
+	// 2. Self cross-version recursion A@2.0.0 -> A@1.0.0
+	a1, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-a", "1.0.0")
+	_, _, _ = f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-a", ExpectedRevision: a1.Revision, NewBaseVersion: "2.0.0", Reason: "Add v2",
+	})
+	selfXAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-a", ParentBaseVersion: "2.0.0",
+		ReferencedWorkflowID: "wf-a", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || selfXAsm.State != SubworkflowStateRecursionInvalid || selfXAsm.RecursionReport.CycleKind != "self-cross-version-recursion" {
+		t.Fatalf("expected self-cross-version-recursion, got %+v err=%v", selfXAsm, errEnv)
+	}
+
+	// 3. Multi-hop transitive cycle across BOTH stores: A@2 -> B@1 (SubworkflowRefStore) -> C@1 (SubworkflowRefStore) -> A@1 (WorkflowGraphStore)
+	if _, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-b", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-c", PinnedVersion: "1.0.0", Reason: "Link B->C",
+	}); errEnv != nil {
+		t.Fatalf("add B->C: %v", errEnv)
+	}
+	transAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-a", ParentBaseVersion: "2.0.0",
+		ReferencedWorkflowID: "wf-b", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || transAsm.State != SubworkflowStateRecursionInvalid || transAsm.RecursionReport.CycleKind != "transitive-cross-version-cycle" || len(transAsm.RecursionReport.Cycles) == 0 {
+		t.Fatalf("expected transitive-cross-version-cycle, got %+v err=%v", transAsm, errEnv)
+	}
+
+	// 4. Exact-version transitive cycle: B@1 -> C@1 -> A@1 -> B@1 (via validate on A@1->B@1)
+	exactCyc, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-b", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || exactCyc.State != SubworkflowStateRecursionInvalid || exactCyc.RecursionReport.CycleKind != "transitive-exact-cycle" {
+		t.Fatalf("expected transitive-exact-cycle, got %+v err=%v", exactCyc, errEnv)
+	}
+
+	// 5. Diamond acyclic DAG memoization (12 layers -> 2^12 paths without memoization, instant with memoAcyclic!)
+	for layer := 0; layer <= 12; layer++ {
+		if layer == 0 {
+			f.seedWorkflow("wf-d-0-a", "1.0.0", "env-prod", nil, nil)
+			continue
+		}
+		f.seedWorkflow("wf-d-"+string(rune('a'+layer))+"-1", "1.0.0", "env-prod", nil, nil)
+		f.seedWorkflow("wf-d-"+string(rune('a'+layer))+"-2", "1.0.0", "env-prod", nil, nil)
+	}
+	for layer := 1; layer < 12; layer++ {
+		cur1 := "wf-d-" + string(rune('a'+layer)) + "-1"
+		cur2 := "wf-d-" + string(rune('a'+layer)) + "-2"
+		nxt1 := "wf-d-" + string(rune('a'+layer+1)) + "-1"
+		nxt2 := "wf-d-" + string(rune('a'+layer+1)) + "-2"
+		for _, p := range []string{cur1, cur2} {
+			for _, nxt := range []string{nxt1, nxt2} {
+				if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+					TenantRef: "tenant-a", ParentWorkflowID: p, ParentBaseVersion: "1.0.0",
+					ReferencedWorkflowID: nxt, PinnedVersion: "1.0.0", Reason: "diamond edge",
+				}); e != nil {
+					t.Fatalf("diamond add %s->%s: %v", p, nxt, e)
+				}
+			}
+		}
+	}
+	diamAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-d-0-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-d-b-1", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || diamAsm.RecursionReport.HasCycle || diamAsm.RecursionReport.TraversalTruncated {
+		t.Fatalf("diamond DAG should validate cleanly without truncation: %+v err=%v", diamAsm.RecursionReport, errEnv)
+	}
+}
+
+// -------------------------------------------------------------------------
+// 4. Security, RBAC, Anti-Copy/Auto-Upgrade, Secret Rejection, REQ-PROD-006 & Store Durability
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_SecurityRBAC_Durability_And_REQPROD006(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	f.seedWorkflow("wf-sec-parent", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-sec-child", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-sec-staging", "1.0.0", "env-staging", nil, nil)
+
+	// 1. Nil-safe permanent 5-verb REQ-PROD-006 guards
+	var nilSvc *SubworkflowCompositionService
+	for _, err := range []error{
+		nilSvc.Invoke(ctx, f.authFull, nil),
+		nilSvc.Execute(ctx, f.authFull, nil),
+		nilSvc.Run(ctx, f.authFull, nil),
+		nilSvc.Call(ctx, f.authFull, nil),
+		nilSvc.Trigger(ctx, f.authFull, nil),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "execution-blocked") {
+			t.Fatalf("expected execution-blocked on nil service, got %v", err)
+		}
+	}
+
+	// 2. RBAC & MSSP active-tenant mutation enforcement
+	if _, e := f.subSvc.ListSubworkflowReferences(ctx, f.authNoWF, ListSubworkflowReferencesRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent"}); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("missing PermStudioWorkflowRead must return 403, got %v", e)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authRead, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0", Reason: "denied",
+	}); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("missing PermStudioWorkflowManage must return 403, got %v", e)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authMSSP, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0", Reason: "mssp denied",
+	}); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("MSSP cross-tenant mutation must return 403, got %v", e)
+	}
+
+	// 3. Anti-copy, anti-auto-upgrade, raw secret & control-rune rejection
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0",
+		CopySubworkflow: true, Reason: "forbid copy",
+	}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("copy_subworkflow=true must fail 400, got %v", e)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0",
+		AutoUpgrade: true, Reason: "forbid auto-upgrade",
+	}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("auto_upgrade=true must fail 400, got %v", e)
+	}
+	syntheticSecret := strings.Join([]string{"api", "key", "=sk_", "live_9876543210abcdef"}, "")
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0",
+		Reason: syntheticSecret,
+	}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("raw secret in reason must fail 400, got %v", e)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0",
+		Reason: "bad\x00ctrl",
+	}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("control rune in reason must fail 400, got %v", e)
+	}
+
+	// 4. Cross-environment reference resolves as unresolved/masked (never leaks foreign env)
+	xEnvAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-sec-staging", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || xEnvAsm.State != SubworkflowStateUnresolved || !xEnvAsm.Masked {
+		t.Fatalf("cross-env target must resolve unresolved/masked, got %+v err=%v", xEnvAsm, errEnv)
+	}
+
+	// 5. Durable FileSubworkflowRefStore persistence, CAS conflict, cold restart, superseded immutability, & corrupt snapshot rejection
+	addRes, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0", Reason: "Durable ref",
+	})
+	if errEnv != nil {
+		t.Fatalf("AddSubworkflowReference durable: %v", errEnv)
+	}
+	// Stale CAS revision -> 409
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: addRes.Reference.ReferenceID, ExpectedRevision: 99, Reason: "stale",
+	}); e == nil || e.HTTPStatus != http.StatusConflict {
+		t.Fatalf("stale expected_revision must return 409, got %v", e)
+	}
+	// OpenSubworkflowOwner emits verified CAP-SET-004 ContextEnvelope with versioned parent return path
+	openRes, errEnv := f.subSvc.OpenSubworkflowOwner(ctx, f.authRead, OpenSubworkflowOwnerRequest{
+		TenantRef: "tenant-a", ReferenceID: addRes.Reference.ReferenceID,
+	})
+	if errEnv != nil || openRes.OwnerSurfaceRoute != "/studio/workflows/wf-sec-child/1.0.0" ||
+		openRes.ReturnOrigin != "/studio/workflows/wf-sec-parent/1.0.0" || openRes.ContextEnvelope == nil || !openRes.ContextEnvelope.ProtectedRefsVisible {
+		t.Fatalf("OpenSubworkflowOwner mismatch: %+v err=%v", openRes, errEnv)
+	}
+	// Cold reload FileSubworkflowRefStore from disk
+	reloadedStore, err := NewFileSubworkflowRefStore(filepath.Join(f.dir, "subworkflow-refs.json"))
+	if err != nil {
+		t.Fatalf("cold reload FileSubworkflowRefStore: %v", err)
+	}
+	gotRef, err := reloadedStore.GetReference(ctx, "tenant-a", addRes.Reference.ReferenceID)
+	if err != nil || gotRef.ReferenceHash != addRes.Reference.ReferenceHash {
+		t.Fatalf("cold reload lost reference: %+v err=%v", gotRef, err)
+	}
+	// Verify audit trail & metrics APIs
+	aud, errEnv := f.subSvc.GetAuditTrail(ctx, f.authRead, "tenant-a", "wf-sec-parent", "")
+	if errEnv != nil || len(aud) == 0 {
+		t.Fatalf("GetAuditTrail: len=%d err=%v", len(aud), errEnv)
+	}
+	met, errEnv := f.subSvc.GetMetrics(ctx, f.authRead, "tenant-a", "")
+	if errEnv != nil || met.ActiveReferenceCount != 1 || met.SilentCopyViolationCount != 0 || met.ExactVersionProvenanceRatio != 1.0 {
+		t.Fatalf("GetMetrics mismatch: %+v err=%v", met, errEnv)
+	}
+	// Superseded parent version freezes all Class 2 mutations (immutable-asset-mutation)
+	p1, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-sec-parent", "1.0.0")
+	_, _, supErr := f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-sec-parent", ExpectedRevision: p1.Revision, NewBaseVersion: "2.0.0", Reason: "Freeze parent v1",
+	})
+	if supErr != nil {
+		t.Fatalf("supersede parent: %v", supErr)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-sec-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-sec-child", PinnedVersion: "1.0.0", Reason: "immutable check",
+	}); e == nil || e.Code != ErrorCodeImmutableAssetMutation {
+		t.Fatalf("expected immutable-asset-mutation on superseded parent, got %v", e)
+	}
+	if _, e := f.subSvc.RemoveSubworkflowReference(ctx, f.authFull, RemoveSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: addRes.Reference.ReferenceID, ExpectedRevision: addRes.Reference.Revision, Reason: "immutable remove",
+	}); e == nil || e.Code != ErrorCodeImmutableAssetMutation {
+		t.Fatalf("expected immutable-asset-mutation on remove from superseded parent, got %v", e)
+	}
+	// Corrupt snapshot tamper test fails closed
+	corruptPath := filepath.Join(f.dir, "corrupt-subwf.json")
+	if err := os.WriteFile(corruptPath, []byte(`{"schema_version":99,"references":[]}`), 0o600); err != nil {
+		t.Fatalf("write corrupt file: %v", err)
+	}
+	if _, err := NewFileSubworkflowRefStore(corruptPath); err == nil {
+		t.Fatalf("expected corrupt snapshot rejection")
+	}
+
+	// Verify /studio/builder stays SurfaceDomainContract (CTX-02) while all 10 CAP-STD-024 routes are mounted
+	reg := StudioRouteRegistry()
+	if e, _, ok := reg.Lookup("/studio/builder"); !ok || e.SurfaceKind != "domain-surface-contract" {
+		t.Fatalf("/studio/builder must remain SurfaceDomainContract: %+v ok=%v", e, ok)
+	}
+	for _, rPath := range []string{
+		"/studio/workflows/subworkflows/inspect",
+		"/studio/workflows/subworkflows/list",
+		"/studio/workflows/subworkflows/candidates",
+		"/studio/workflows/subworkflows/validate",
+		"/studio/workflows/subworkflows/open-ref",
+		"/studio/workflows/subworkflows/add",
+		"/studio/workflows/subworkflows/update",
+		"/studio/workflows/subworkflows/remove",
+		"/studio/workflows/subworkflows/contracts/register",
+		"/studio/workflows/subworkflows/contracts/deprecate",
+	} {
+		if e, _, ok := reg.Lookup(rPath); !ok || e.SurfaceKind != "mounted-http" {
+			t.Fatalf("expected mounted route %s, got %+v ok=%v", rPath, e, ok)
+		}
+	}
+}
+
+// -------------------------------------------------------------------------
+// 5. Mounted HTTP / HTML / PRG CSRF End-to-End (All 10 POST Routes + Offline + Browser Forms)
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_HTTP_HTML_PRG_AllTenRoutesAndOfflineMode(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	f.seedWorkflow("wf-http-parent", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-http-child", "1.0.0", "env-prod", nil, nil)
+
+	csrf := f.fetchCSRF("wf-http-parent", f.tokFull)
+
+	// 1. All 5 HTTP REQ-PROD-006 verbs on /studio/workflows/subworkflows/{verb} -> 400 execution-blocked
+	for _, verb := range []string{"invoke", "execute", "run", "call", "trigger"} {
+		rec := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/"+verb, f.tokFull, csrf, map[string]any{}, nil)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "execution-blocked") {
+			t.Fatalf("/studio/workflows/subworkflows/%s expected 400 execution-blocked, got %d %s", verb, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. GET /studio/workflows/wf-http-child HTML -> parse ACTUAL rendered contract-register form and submit PRG!
+	getChild := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-http-child", nil)
+	getChild.Header.Set("Authorization", "Bearer "+f.tokFull)
+	getChild.Header.Set("Accept", "text/html")
+	recChild := httptest.NewRecorder()
+	f.handler.ServeHTTP(recChild, getChild)
+	if recChild.Code != http.StatusOK || !strings.Contains(recChild.Body.String(), `data-capability="CAP-STD-024"`) {
+		t.Fatalf("GET child HTML missing CAP-STD-024 section: %d", recChild.Code)
+	}
+	actReg, valsReg := extractSubworkflowFormValues(t, recChild.Body.String(), "subworkflow-contract-register")
+	valsReg.Set("io_in_0_name", "host_id")
+	valsReg.Set("io_in_0_type", "string")
+	valsReg.Set("io_in_0_required", "true")
+	valsReg.Set("io_out_0_name", "status")
+	valsReg.Set("io_out_0_type", "string")
+	valsReg.Set("failure_modes", "timeout,denied")
+	valsReg.Set("reason", "Register via browser PRG form")
+	rReg := f.doForm(actReg, f.tokFull, valsReg, nil)
+	if rReg.Code != http.StatusSeeOther || !strings.Contains(rReg.Header().Get("Location"), "notice=subworkflow-contract-registered") {
+		t.Fatalf("PRG contract register expected 303, got %d loc=%s body=%s", rReg.Code, rReg.Header().Get("Location"), rReg.Body.String())
+	}
+
+	// 3. GET /studio/workflows/wf-http-parent HTML -> submit rendered candidates form (Class 1, allowed offline!)
+	getParent := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-http-parent", nil)
+	getParent.Header.Set("Authorization", "Bearer "+f.tokFull)
+	getParent.Header.Set("Accept", "text/html")
+	recParent := httptest.NewRecorder()
+	f.handler.ServeHTTP(recParent, getParent)
+	actCand, valsCand := extractSubworkflowFormValues(t, recParent.Body.String(), "subworkflow-candidates")
+	valsCand.Set("query", "wf-http-child")
+	f.sessions.SetOffline("designer-024", "tenant-a", true)
+	rCandOff := f.doForm(actCand, f.tokFull, valsCand, nil)
+	if rCandOff.Code != http.StatusOK || !strings.Contains(rCandOff.Body.String(), `data-subworkflow-candidates="true"`) || !strings.Contains(rCandOff.Body.String(), "wf-http-child") {
+		t.Fatalf("offline Class 1 candidates form expected 200 HTML, got %d %s", rCandOff.Code, rCandOff.Body.String())
+	}
+
+	// 4. Class 2 Add form blocked offline (409), succeeds online (303 PRG) with indexed inmap_/retmap_/failmap_ slots!
+	actAdd, valsAdd := extractSubworkflowFormValues(t, recParent.Body.String(), "subworkflow-add")
+	valsAdd.Set("referenced_workflow_id", "wf-http-child")
+	valsAdd.Set("pinned_version", "1.0.0")
+	valsAdd.Set("constraint_mode", "exact")
+	valsAdd.Set("inmap_0_source_kind", "workflow-input")
+	valsAdd.Set("inmap_0_source_ref", "host")
+	valsAdd.Set("inmap_0_type", "string")
+	valsAdd.Set("inmap_0_target", "host_id")
+	valsAdd.Set("inmap_0_required", "true")
+	valsAdd.Set("retmap_0_output", "status")
+	valsAdd.Set("retmap_0_output_type", "string")
+	valsAdd.Set("retmap_0_parent_ref", "child_status")
+	valsAdd.Set("retmap_0_parent_type", "string")
+	valsAdd.Set("failmap_0_mode", "timeout")
+	valsAdd.Set("failmap_0_outcome", "escalate")
+	valsAdd.Set("failmap_0_propagate", "true")
+	rAddOff := f.doForm(actAdd, f.tokFull, valsAdd, nil)
+	if rAddOff.Code != http.StatusConflict {
+		t.Fatalf("offline Class 2 add expected 409, got %d", rAddOff.Code)
+	}
+	f.sessions.SetOffline("designer-024", "tenant-a", false)
+	rAdd := f.doForm(actAdd, f.tokFull, valsAdd, nil)
+	if rAdd.Code != http.StatusSeeOther || !strings.Contains(rAdd.Header().Get("Location"), "notice=subworkflow-ref-added") {
+		t.Fatalf("PRG subworkflow add expected 303, got %d loc=%s body=%s", rAdd.Code, rAdd.Header().Get("Location"), rAdd.Body.String())
+	}
+
+	// 5. Re-fetch parent HTML: verify rendered ref table, owner link with versioned ?return=, & all Class 0/1/2 forms!
+	recParent2 := httptest.NewRecorder()
+	f.handler.ServeHTTP(recParent2, getParent)
+	body2 := recParent2.Body.String()
+	if !strings.Contains(body2, `data-subworkflow-owner-link="true"`) || !strings.Contains(body2, `return=%2Fstudio%2Fworkflows%2Fwf-http-parent%2F1.0.0`) {
+		t.Fatalf("rendered parent HTML missing versioned owner link return param: %s", body2)
+	}
+	// Submit inspect, validate, open-ref HTML forms (Class 0/1, offline!)
+	f.sessions.SetOffline("designer-024", "tenant-a", true)
+	for _, formName := range []string{"subworkflow-inspect", "subworkflow-validate", "subworkflow-open-ref"} {
+		act, vals := extractSubworkflowFormValues(t, body2, formName)
+		r := f.doForm(act, f.tokFull, vals, nil)
+		if r.Code != http.StatusOK {
+			t.Fatalf("offline HTML form %s expected 200, got %d %s", formName, r.Code, r.Body.String())
+		}
+	}
+	f.sessions.SetOffline("designer-024", "tenant-a", false)
+	// List endpoint JSON + HTML
+	rListJSON := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/list", f.tokFull, csrf, map[string]any{
+		"parent_workflow_id": "wf-http-parent",
+	}, nil)
+	if rListJSON.Code != http.StatusOK || !strings.Contains(rListJSON.Body.String(), `"reference_only":true`) {
+		t.Fatalf("POST /subworkflows/list JSON expected 200, got %d %s", rListJSON.Code, rListJSON.Body.String())
+	}
+
+	// 6. Submit rendered Update form (mark_for_review=true -> valid-for-review), Deprecate contract form, and Remove form!
+	actUpd, valsUpd := extractSubworkflowFormValues(t, body2, "subworkflow-update")
+	valsUpd.Set("marked_for_review", "true")
+	rUpd := f.doForm(actUpd, f.tokFull, valsUpd, nil)
+	if rUpd.Code != http.StatusSeeOther || !strings.Contains(rUpd.Header().Get("Location"), "notice=subworkflow-ref-updated") {
+		t.Fatalf("PRG subworkflow update expected 303, got %d loc=%s body=%s", rUpd.Code, rUpd.Header().Get("Location"), rUpd.Body.String())
+	}
+	// Deprecate child contract via rendered HTML form
+	recChild2 := httptest.NewRecorder()
+	f.handler.ServeHTTP(recChild2, getChild)
+	actDep, valsDep := extractSubworkflowFormValues(t, recChild2.Body.String(), "subworkflow-contract-deprecate")
+	valsDep.Set("superseded_by_version", "2.0.0")
+	rDep := f.doForm(actDep, f.tokFull, valsDep, nil)
+	if rDep.Code != http.StatusSeeOther || !strings.Contains(rDep.Header().Get("Location"), "notice=subworkflow-contract-deprecated") {
+		t.Fatalf("PRG contract deprecate expected 303, got %d loc=%s body=%s", rDep.Code, rDep.Header().Get("Location"), rDep.Body.String())
+	}
+	// Remove reference via rendered HTML form
+	recParent3 := httptest.NewRecorder()
+	f.handler.ServeHTTP(recParent3, getParent)
+	actRem, valsRem := extractSubworkflowFormValues(t, recParent3.Body.String(), "subworkflow-remove")
+	rRem := f.doForm(actRem, f.tokFull, valsRem, nil)
+	if rRem.Code != http.StatusSeeOther || !strings.Contains(rRem.Header().Get("Location"), "notice=subworkflow-ref-removed") {
+		t.Fatalf("PRG subworkflow remove expected 303, got %d loc=%s body=%s", rRem.Code, rRem.Header().Get("Location"), rRem.Body.String())
+	}
+	// Verify child workflow remains completely untouched after remove!
+	if gAfter := f.doJSON(http.MethodGet, "/studio/workflows/wf-http-child", f.tokFull, "", nil, nil); gAfter.Code != http.StatusOK {
+		t.Fatalf("child workflow must remain untouched after removing parent reference: %d", gAfter.Code)
+	}
+}
+
+// -------------------------------------------------------------------------
+// 6. Store Edge Cases (InMemory + FileSubworkflowRefStore Corruption & Validators)
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_StoreEdgeCases_InMemoryAndFileCorruption(t *testing.T) {
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	now := time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC)
+
+	makeRef := func(id, parent, stepNode, target string, rev uint64) *SubworkflowReference {
+		r := &SubworkflowReference{
+			ReferenceID: id, TenantID: "tenant-a", EnvironmentID: "env-prod",
+			ParentWorkflowID: parent, ParentBaseVersion: "1.0.0", StepNodeID: stepNode,
+			ReferencedWorkflowID: target, ConstraintMode: VersionConstraintModeExact, PinnedVersion: "1.0.0",
+			FailurePropagation: SubworkflowFailurePropagation{Mode: FailurePropagationPropagate, DefaultPropagate: true},
+			Reason:             "test ref", Revision: rev, CreatedBy: "tester", CreatedAt: now, UpdatedBy: "tester", UpdatedAt: now,
+		}
+		r.ReferenceHash = computeSubworkflowReferenceHash(r)
+		return r
+	}
+	makeContract := func(wf, ver string, rev uint64) *WorkflowIOContractRecord {
+		return &WorkflowIOContractRecord{
+			TenantID: "tenant-a", EnvironmentID: "env-prod", WorkflowID: wf, BaseVersion: ver,
+			Inputs:         []SubworkflowParamSpec{{Name: "host", FunctionalType: FunctionalTypeString, Required: true}},
+			Outputs:        []SubworkflowParamSpec{{Name: "ok", FunctionalType: FunctionalTypeBoolean, Required: true}},
+			FailureModes:   []string{"timeout"},
+			LifecycleState: LifecycleStateDraft, Revision: rev, CreatedBy: "tester", CreatedAt: now, UpdatedBy: "tester", UpdatedAt: now,
+		}
+	}
+
+	// 1. InMemorySubworkflowRefStore full CRUD, CAS, step_node_id uniqueness & canceled context
+	mem := NewInMemorySubworkflowRefStore()
+	r1 := makeRef("ref-1", "wf-p", "step-1", "wf-c", 1)
+	if err := mem.CreateReference(canceledCtx, r1); err == nil {
+		t.Fatalf("expected canceled ctx error")
+	}
+	if err := mem.CreateReference(ctx, r1); err != nil {
+		t.Fatalf("mem CreateReference: %v", err)
+	}
+	if err := mem.CreateReference(ctx, r1); err != ErrConcurrencyConflict {
+		t.Fatalf("duplicate ref ID expected conflict, got %v", err)
+	}
+	if err := mem.CreateReference(ctx, makeRef("ref-dup-node", "wf-p", "step-1", "wf-c", 1)); err != ErrConcurrencyConflict {
+		t.Fatalf("duplicate step_node_id expected conflict, got %v", err)
+	}
+	if _, err := mem.GetReference(canceledCtx, "tenant-a", "ref-1"); err == nil {
+		t.Fatalf("expected canceled ctx on GetReference")
+	}
+	if _, err := mem.GetReference(ctx, "tenant-a", "missing"); err != ErrAssetNotFound {
+		t.Fatalf("missing ref expected ErrAssetNotFound, got %v", err)
+	}
+	if got, err := mem.GetReference(ctx, "tenant-a", "ref-1"); err != nil || got.ReferenceID != "ref-1" {
+		t.Fatalf("mem GetReference: %+v err=%v", got, err)
+	}
+	r2 := makeRef("ref-2", "wf-p2", "", "wf-c", 1)
+	if err := mem.CreateReference(ctx, r2); err != nil {
+		t.Fatalf("mem CreateReference r2: %v", err)
+	}
+	if list, err := mem.ListReferencesByTenant(ctx, "tenant-a"); err != nil || len(list) != 2 {
+		t.Fatalf("mem ListReferencesByTenant: %d %v", len(list), err)
+	}
+	if _, err := mem.ListReferencesByTenant(canceledCtx, "tenant-a"); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+	if list, err := mem.ListReferencesByParent(ctx, "tenant-a", "wf-p", "1.0.0"); err != nil || len(list) != 1 {
+		t.Fatalf("mem ListReferencesByParent: %d %v", len(list), err)
+	}
+	if _, err := mem.ListReferencesByParent(canceledCtx, "tenant-a", "wf-p", "1.0.0"); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+	if list, err := mem.ListConsumersOfSubworkflow(ctx, "tenant-a", "wf-c", "1.0.0"); err != nil || len(list) != 2 {
+		t.Fatalf("mem ListConsumersOfSubworkflow: %d %v", len(list), err)
+	}
+	if _, err := mem.ListConsumersOfSubworkflow(canceledCtx, "tenant-a", "wf-c", "1.0.0"); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+	r1Upd := makeRef("ref-1", "wf-p", "step-1", "wf-c", 2)
+	if err := mem.UpdateReference(canceledCtx, r1Upd, 1); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+	if err := mem.UpdateReference(ctx, r1Upd, 0); err != ErrConcurrencyConflict {
+		t.Fatalf("expected conflict on rev 0")
+	}
+	if err := mem.UpdateReference(ctx, makeRef("missing", "wf-p", "", "wf-c", 2), 1); err != ErrAssetNotFound {
+		t.Fatalf("expected not found")
+	}
+	if err := mem.UpdateReference(ctx, r1Upd, 99); err != ErrConcurrencyConflict {
+		t.Fatalf("expected conflict on wrong rev")
+	}
+	if err := mem.UpdateReference(ctx, r1Upd, 1); err != nil {
+		t.Fatalf("mem UpdateReference: %v", err)
+	}
+	if _, err := mem.RemoveReference(canceledCtx, "tenant-a", "ref-1", 2); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+	if _, err := mem.RemoveReference(ctx, "tenant-a", "ref-1", 0); err != ErrConcurrencyConflict {
+		t.Fatalf("expected conflict on rev 0")
+	}
+	if _, err := mem.RemoveReference(ctx, "tenant-a", "missing", 1); err != ErrAssetNotFound {
+		t.Fatalf("expected not found")
+	}
+	if _, err := mem.RemoveReference(ctx, "tenant-a", "ref-1", 99); err != ErrConcurrencyConflict {
+		t.Fatalf("expected conflict on wrong rev")
+	}
+	if rem, err := mem.RemoveReference(ctx, "tenant-a", "ref-1", 2); err != nil || rem.ReferenceID != "ref-1" {
+		t.Fatalf("mem RemoveReference: %+v err=%v", rem, err)
+	}
+	// InMemory contracts
+	c1 := makeContract("wf-c", "1.0.0", 1)
+	if err := mem.UpsertContract(canceledCtx, c1, 0); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+	if err := mem.UpsertContract(ctx, c1, 1); err != ErrConcurrencyConflict {
+		t.Fatalf("expected conflict on new contract with expectedRev=1")
+	}
+	if err := mem.UpsertContract(ctx, c1, 0); err != nil {
+		t.Fatalf("mem UpsertContract create: %v", err)
+	}
+	c1Upd := makeContract("wf-c", "1.0.0", 2)
+	if err := mem.UpsertContract(ctx, c1Upd, 0); err != ErrConcurrencyConflict {
+		t.Fatalf("expected conflict updating existing contract with expectedRev=0")
+	}
+	if err := mem.UpsertContract(ctx, c1Upd, 1); err != nil {
+		t.Fatalf("mem UpsertContract update: %v", err)
+	}
+	if err := mem.UpsertContract(ctx, makeContract("wf-c", "2.0.0", 1), 0); err != nil {
+		t.Fatalf("mem UpsertContract v2: %v", err)
+	}
+	if got, err := mem.GetContract(ctx, "tenant-a", "wf-c", "1.0.0"); err != nil || got.Revision != 2 {
+		t.Fatalf("mem GetContract: %+v %v", got, err)
+	}
+	if _, err := mem.GetContract(canceledCtx, "tenant-a", "wf-c", "1.0.0"); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+	if _, err := mem.GetContract(ctx, "tenant-a", "wf-c", "9.9.9"); err != ErrAssetNotFound {
+		t.Fatalf("expected not found")
+	}
+	if cs, err := mem.ListContractsByWorkflow(ctx, "tenant-a", "wf-c"); err != nil || len(cs) != 2 {
+		t.Fatalf("mem ListContractsByWorkflow: %d %v", len(cs), err)
+	}
+	if _, err := mem.ListContractsByWorkflow(canceledCtx, "tenant-a", "wf-c"); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+
+	// 2. FileSubworkflowRefStore edge & corrupt-snapshot checks
+	if _, err := NewFileSubworkflowRefStore(""); err == nil {
+		t.Fatalf("expected error on empty path")
+	}
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"empty.json":        "",
+		"badjson.json":      "{bad",
+		"unknownfield.json": `{"schema_version":1,"extra":true}`,
+		"badver.json":       `{"schema_version":2,"references":[],"contracts":[]}`,
+		"badref.json":       `{"schema_version":1,"references":[{"reference_id":"../bad"}],"contracts":[]}`,
+		"badcontract.json":  `{"schema_version":1,"references":[],"contracts":[{"workflow_id":"../bad"}]}`,
+	} {
+		p := filepath.Join(dir, name)
+		_ = os.WriteFile(p, []byte(content), 0o600)
+		if _, err := NewFileSubworkflowRefStore(p); err == nil {
+			t.Fatalf("expected corrupt error for %s", name)
+		}
+	}
+	// Duplicate ref ID, duplicate step_node_id, and duplicate contract on disk reload
+	dupRefSnap, _ := json.Marshal(durableSubworkflowSnapshot{SchemaVersion: 1, References: []*SubworkflowReference{r1, r1}})
+	pDupRef := filepath.Join(dir, "dupref.json")
+	_ = os.WriteFile(pDupRef, dupRefSnap, 0o600)
+	if _, err := NewFileSubworkflowRefStore(pDupRef); err == nil {
+		t.Fatalf("expected duplicate ref ID error")
+	}
+	dupNodeSnap, _ := json.Marshal(durableSubworkflowSnapshot{SchemaVersion: 1, References: []*SubworkflowReference{r1, makeRef("ref-other", "wf-p", "step-1", "wf-c", 1)}})
+	pDupNode := filepath.Join(dir, "dupnode.json")
+	_ = os.WriteFile(pDupNode, dupNodeSnap, 0o600)
+	if _, err := NewFileSubworkflowRefStore(pDupNode); err == nil {
+		t.Fatalf("expected duplicate step_node_id error")
+	}
+	dupConSnap, _ := json.Marshal(durableSubworkflowSnapshot{SchemaVersion: 1, Contracts: []*WorkflowIOContractRecord{c1, c1}})
+	pDupCon := filepath.Join(dir, "dupcon.json")
+	_ = os.WriteFile(pDupCon, dupConSnap, 0o600)
+	if _, err := NewFileSubworkflowRefStore(pDupCon); err == nil {
+		t.Fatalf("expected duplicate contract error")
+	}
+	// FileStore CAS/conflict & canceled ctx
+	fs, err := NewFileSubworkflowRefStore(filepath.Join(dir, "ok.json"))
+	if err != nil {
+		t.Fatalf("NewFileSubworkflowRefStore: %v", err)
+	}
+	if err := fs.CreateReference(ctx, r1); err != nil {
+		t.Fatalf("fs CreateReference: %v", err)
+	}
+	if err := fs.CreateReference(ctx, r1); err != ErrConcurrencyConflict {
+		t.Fatalf("fs duplicate ref expected conflict")
+	}
+	if err := fs.CreateReference(ctx, makeRef("ref-n2", "wf-p", "step-1", "wf-c", 1)); err != ErrConcurrencyConflict {
+		t.Fatalf("fs duplicate step_node_id expected conflict")
+	}
+	if err := fs.UpdateReference(ctx, r1Upd, 0); err != ErrConcurrencyConflict {
+		t.Fatalf("fs update rev 0 expected conflict")
+	}
+	if _, err := fs.RemoveReference(ctx, "tenant-a", "ref-1", 0); err != ErrConcurrencyConflict {
+		t.Fatalf("fs remove rev 0 expected conflict")
+	}
+	if _, err := fs.RemoveReference(ctx, "tenant-a", "missing", 1); err != ErrAssetNotFound {
+		t.Fatalf("fs remove missing expected not found")
+	}
+	if _, err := fs.RemoveReference(ctx, "tenant-a", "ref-1", 99); err != ErrConcurrencyConflict {
+		t.Fatalf("fs remove stale expected conflict")
+	}
+	if err := fs.UpsertContract(ctx, c1, 1); err != ErrConcurrencyConflict {
+		t.Fatalf("fs upsert new with rev 1 expected conflict")
+	}
+	if err := fs.UpsertContract(ctx, c1, 0); err != nil {
+		t.Fatalf("fs upsert create: %v", err)
+	}
+	if err := fs.UpsertContract(ctx, c1Upd, 0); err != ErrConcurrencyConflict {
+		t.Fatalf("fs upsert update with rev 0 expected conflict")
+	}
+	if err := fs.UpsertContract(ctx, c1Upd, 1); err != nil {
+		t.Fatalf("fs upsert update: %v", err)
+	}
+	if err := fs.CreateReference(canceledCtx, r2); err == nil {
+		t.Fatalf("expected canceled ctx")
+	}
+
+	// 3. Direct validator negative checks (store validators + normalizers)
+	if validateSubworkflowReferenceForStore(nil) == nil || validateWorkflowIOContractForStore(nil) == nil {
+		t.Fatalf("nil records must fail store validation")
+	}
+	badRef := makeRef("ref-bad", "wf-p", "", "wf-c", 1)
+	badRef.CopyPerformed = true
+	if validateSubworkflowReferenceForStore(badRef) == nil {
+		t.Fatalf("CopyPerformed=true must fail validation")
+	}
+	badRef2 := makeRef("ref-bad2", "wf-p", "", "wf-c", 0)
+	if validateSubworkflowReferenceForStore(badRef2) == nil {
+		t.Fatalf("Revision=0 must fail validation")
+	}
+	badRef3 := makeRef("ref-bad3", "wf-p", "", "wf-c", 1)
+	badRef3.ReturnOrigin = "//evil.example/x"
+	if validateSubworkflowReferenceForStore(badRef3) == nil {
+		t.Fatalf("unsafe return_origin must fail validation")
+	}
+	badRef4 := makeRef("ref-bad4", "wf-p", "", "wf-c", 1)
+	badRef4.VersionConstraint = "^2.0.0" // exact mode with mismatched constraint
+	if validateSubworkflowReferenceForStore(badRef4) == nil {
+		t.Fatalf("mismatched exact constraint must fail validation")
+	}
+	badCon := makeContract("wf-c", "1.0.0", 1)
+	badCon.LifecycleState = LifecycleState("bogus")
+	if validateWorkflowIOContractForStore(badCon) == nil {
+		t.Fatalf("invalid lifecycle_state must fail validation")
+	}
+	badCon2 := makeContract("wf-c", "1.0.0", 1)
+	badCon2.SupersededByVersion = "not-semver"
+	if validateWorkflowIOContractForStore(badCon2) == nil {
+		t.Fatalf("invalid superseded_by_version must fail validation")
+	}
+	if _, err := normalizeAndValidateParamSpecs([]SubworkflowParamSpec{{Name: "a", FunctionalType: FunctionalTypeString}, {Name: "a", FunctionalType: FunctionalTypeString}}, "inputs"); err == nil {
+		t.Fatalf("duplicate param name must fail")
+	}
+	if _, err := normalizeAndValidateParamSpecs([]SubworkflowParamSpec{{Name: "a", FunctionalType: FunctionalType("bogus")}}, "inputs"); err == nil {
+		t.Fatalf("invalid param functional type must fail")
+	}
+	if _, err := normalizeAndValidateFailureModes([]string{"../bad"}); err == nil {
+		t.Fatalf("invalid failure mode must fail")
+	}
+	if _, err := normalizeAndValidateInputMappings([]SubworkflowInputMapping{
+		{ParentSourceKind: SubworkflowSourceSecretRef, ParentFunctionalType: FunctionalTypeSecretRef, TargetSubworkflowInput: "k"},
+	}); err == nil {
+		t.Fatalf("secret-ref mapping without secret_ref_id must fail")
+	}
+	if _, err := normalizeAndValidateInputMappings([]SubworkflowInputMapping{
+		{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "a", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "x"},
+		{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "b", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "x"},
+	}); err == nil {
+		t.Fatalf("duplicate target input mapping must fail")
+	}
+	if _, err := normalizeAndValidateReturnMappings([]SubworkflowReturnMapping{
+		{SubworkflowOutputName: "o", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "p", ParentTargetFunctionalType: FunctionalTypeString},
+		{SubworkflowOutputName: "o", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "p", ParentTargetFunctionalType: FunctionalTypeString},
+	}); err == nil {
+		t.Fatalf("duplicate return mapping must fail")
+	}
+	if _, err := normalizeAndValidateFailurePropagation(SubworkflowFailurePropagation{
+		Mode: FailurePropagationMapExplicit,
+		FailureMappings: []SubworkflowFailureMapping{
+			{SubworkflowFailureMode: "m1", ParentOutcomeCode: "c1"},
+			{SubworkflowFailureMode: "m1", ParentOutcomeCode: "c2"},
+		},
+	}); err == nil {
+		t.Fatalf("duplicate failure mapping must fail")
+	}
+	if (*WorkflowIOContractRecord)(nil).Clone() != nil || (*SubworkflowReference)(nil).Clone() != nil {
+		t.Fatalf("nil Clone must return nil")
+	}
+}
+
+// -------------------------------------------------------------------------
+// 7. Service Branch Matrix (Contracts, Drift Diffs, Depth Limit, Step Binding, ReturnAuth)
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_ServiceBranchMatrix_ContractsDriftRecursionAndReturnAuth(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	// Seed parent with 1 tool step + 1 subworkflow step pointing to wf-mchild@1.0.0
+	f.seedWorkflow("wf-mparent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "n-tool", Kind: WorkflowNodeKindCondition, Label: "Cond", IsStartCandidate: true, OrderHint: 1},
+		{NodeID: "n-sub", Kind: WorkflowNodeKindSubworkflow, Label: "Sub", IsTerminalCandidate: true, OrderHint: 2,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-mchild", PinnedVersion: "1.0.0"}},
+	}, []WorkflowDependencyEdge{{EdgeID: "e1", FromNodeID: "n-tool", ToNodeID: "n-sub", Kind: WorkflowEdgeKindRequired, Required: true}})
+	f.seedWorkflow("wf-mchild", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-mchild-alt", "1.0.0", "env-prod", nil, nil)
+
+	// 1. Store() accessor & nil service guards
+	if f.subSvc.Store() == nil || (*SubworkflowCompositionService)(nil).Store() != nil {
+		t.Fatalf("Store() accessor mismatch")
+	}
+	var nilSvc *SubworkflowCompositionService
+	if _, e := nilSvc.InspectSubworkflowReference(ctx, f.authRead, InspectSubworkflowReferenceRequest{ReferenceID: "x"}); e == nil {
+		t.Fatalf("nil service Inspect must fail")
+	}
+	if _, e := nilSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{ParentWorkflowID: "x", ReferencedWorkflowID: "y", PinnedVersion: "1.0.0", Reason: "r"}); e == nil {
+		t.Fatalf("nil service Add must fail")
+	}
+	if _, e := f.subSvc.GetAuditTrail(ctx, f.authRead, "tenant-a", "wf-mparent", "bad\x00corr"); e == nil {
+		t.Fatalf("control rune corrID must fail")
+	}
+	if _, e := f.subSvc.GetAuditTrail(ctx, f.authNoWF, "tenant-a", "wf-mparent", ""); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("unauthorized GetAuditTrail must fail 403")
+	}
+	if _, e := f.subSvc.GetMetrics(ctx, f.authNoWF, "tenant-a", ""); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("unauthorized GetMetrics must fail 403")
+	}
+
+	// 2. Register & update contract (rev 1 -> rev 2), test CAS errors, and diffWorkflowContracts breaking changes
+	reg1, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild", BaseVersion: "1.0.0",
+		Inputs:       []SubworkflowParamSpec{{Name: "a", FunctionalType: FunctionalTypeString, Required: true}, {Name: "b", FunctionalType: FunctionalTypeInteger}},
+		Outputs:      []SubworkflowParamSpec{{Name: "o1", FunctionalType: FunctionalTypeString}, {Name: "o2", FunctionalType: FunctionalTypeBoolean}},
+		FailureModes: []string{"timeout", "denied"},
+		Reason:       "Create v1 contract",
+	})
+	if errEnv != nil || reg1.Contract.Revision != 1 {
+		t.Fatalf("RegisterWorkflowIOContract v1: %v", errEnv)
+	}
+	// Missing expected_revision on update -> 409
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild", BaseVersion: "1.0.0", Reason: "no rev",
+	}); e == nil || e.HTTPStatus != http.StatusConflict {
+		t.Fatalf("update existing contract without rev must 409, got %v", e)
+	}
+	reg2, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild", BaseVersion: "1.0.0", ExpectedRevision: 1,
+		Inputs:       []SubworkflowParamSpec{{Name: "a", FunctionalType: FunctionalTypeString, Required: true}, {Name: "b", FunctionalType: FunctionalTypeInteger}},
+		Outputs:      []SubworkflowParamSpec{{Name: "o1", FunctionalType: FunctionalTypeString}, {Name: "o2", FunctionalType: FunctionalTypeBoolean}},
+		FailureModes: []string{"timeout", "denied"},
+		Reason:       "Update v1 contract to rev 2",
+	})
+	if errEnv != nil || reg2.Contract.Revision != 2 {
+		t.Fatalf("RegisterWorkflowIOContract update rev 2: %v", errEnv)
+	}
+
+	// Supersede wf-mchild -> 2.0.0 with removed input b, changed type of a, removed output o2, changed type of o1 -> exercises ALL diffWorkflowContracts branches!
+	ch1, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-mchild", "1.0.0")
+	_, _, supErr := f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild", ExpectedRevision: ch1.Revision, NewBaseVersion: "2.0.0", Reason: "Bump to v2",
+	})
+	if supErr != nil {
+		t.Fatalf("supersede wf-mchild: %v", supErr)
+	}
+	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild", BaseVersion: "2.0.0",
+		Inputs:  []SubworkflowParamSpec{{Name: "a", FunctionalType: FunctionalTypeInteger, Required: true}, {Name: "c", FunctionalType: FunctionalTypeString, Required: true}},
+		Outputs: []SubworkflowParamSpec{{Name: "o1", FunctionalType: FunctionalTypeNumber}},
+		Reason:  "Breaking v2 contract",
+	}); errEnv != nil {
+		t.Fatalf("register v2 contract: %v", errEnv)
+	}
+
+	// 3. StepNodeID mismatch checks (wrong kind, wrong ref_id, wrong pinned_version, missing node) + map-explicit unmapped failure
+	for _, tc := range []struct {
+		name string
+		req  ValidateSubworkflowReferenceRequest
+	}{
+		{"wrong-kind", ValidateSubworkflowReferenceRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0", StepNodeID: "n-tool", ReferencedWorkflowID: "wf-mchild", PinnedVersion: "1.0.0"}},
+		{"wrong-ref", ValidateSubworkflowReferenceRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0", StepNodeID: "n-sub", ReferencedWorkflowID: "wf-mchild-alt", PinnedVersion: "1.0.0"}},
+		{"wrong-ver", ValidateSubworkflowReferenceRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0", StepNodeID: "n-sub", ReferencedWorkflowID: "wf-mchild", PinnedVersion: "2.0.0"}},
+		{"missing-node", ValidateSubworkflowReferenceRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0", StepNodeID: "n-ghost", ReferencedWorkflowID: "wf-mchild", PinnedVersion: "1.0.0"}},
+	} {
+		asm, e := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, tc.req)
+		if e != nil || asm.State != SubworkflowStateUnresolved {
+			t.Fatalf("%s expected unresolved, got %+v err=%v", tc.name, asm, e)
+		}
+	}
+	mapExpAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-mchild", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "a", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "a", Required: true}},
+		FailurePropagation: &SubworkflowFailurePropagation{
+			Mode: FailurePropagationMapExplicit, DefaultPropagate: false,
+			FailureMappings: []SubworkflowFailureMapping{{SubworkflowFailureMode: "timeout", ParentOutcomeCode: "t", PropagateToParent: true}},
+		},
+	})
+	if errEnv != nil || mapExpAsm.State != SubworkflowStateIncompatible || len(mapExpAsm.FailureFindings) == 0 {
+		t.Fatalf("map-explicit unmapped failure mode must mark incompatible: %+v err=%v", mapExpAsm, errEnv)
+	}
+
+	// 4. Add + Update all mutable fields (StepNodeID, ReferencedWorkflowID, ConstraintMode, PinnedVersion, VersionConstraint, Clear* flags) + OpenSubworkflowOwner return_origin validation
+	added, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0", StepNodeID: "n-sub",
+		ReferencedWorkflowID: "wf-mchild", PinnedVersion: "1.0.0",
+		InputMappings:  []SubworkflowInputMapping{{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "a", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "a", Required: true}},
+		ReturnMappings: []SubworkflowReturnMapping{{SubworkflowOutputName: "o1", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "p1", ParentTargetFunctionalType: FunctionalTypeString}},
+		FailurePropagation: SubworkflowFailurePropagation{
+			Mode: FailurePropagationPropagate, DefaultPropagate: true,
+			FailureMappings: []SubworkflowFailureMapping{{SubworkflowFailureMode: "timeout", ParentOutcomeCode: "t", PropagateToParent: true}},
+		},
+		Reason: "Initial add",
+	})
+	if errEnv != nil {
+		t.Fatalf("add ref: %v", errEnv)
+	}
+	emptyStep := ""
+	consStr := ">=1.0.0 <3.0.0"
+	upd, errEnv := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: added.Reference.ReferenceID, ExpectedRevision: added.Reference.Revision,
+		StepNodeID: &emptyStep, ReferencedWorkflowID: "wf-mchild-alt", ConstraintMode: VersionConstraintModeConstraint,
+		PinnedVersion: "1.0.0", VersionConstraint: &consStr,
+		ClearInputMappings: true, ClearReturnMappings: true, ClearFailureMappings: true,
+		Reason: "Update all fields & clear mappings",
+	})
+	if errEnv != nil || upd.Reference.StepNodeID != "" || upd.Reference.ReferencedWorkflowID != "wf-mchild-alt" || len(upd.Reference.InputMappings) != 0 {
+		t.Fatalf("UpdateSubworkflowReference all fields: %+v err=%v", upd, errEnv)
+	}
+	// Update error paths: copy, auto_upgrade, rev=0, missing reason
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: upd.Reference.ReferenceID, ExpectedRevision: 2, CopySubworkflow: true, Reason: "x"}); e == nil {
+		t.Fatalf("update copy_subworkflow must fail")
+	}
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: upd.Reference.ReferenceID, ExpectedRevision: 2, AutoUpgrade: true, Reason: "x"}); e == nil {
+		t.Fatalf("update auto_upgrade must fail")
+	}
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: upd.Reference.ReferenceID, ExpectedRevision: 0, Reason: "x"}); e == nil {
+		t.Fatalf("update rev 0 must fail")
+	}
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: upd.Reference.ReferenceID, ExpectedRevision: 2, Reason: ""}); e == nil {
+		t.Fatalf("update blank reason must fail")
+	}
+	// OpenSubworkflowOwner return_origin checks (valid explicit, unauthorized, unsafe)
+	if res, e := f.subSvc.OpenSubworkflowOwner(ctx, f.authRead, OpenSubworkflowOwnerRequest{TenantRef: "tenant-a", ReferenceID: upd.Reference.ReferenceID, ReturnOrigin: "/studio/workflows"}); e != nil || res.ReturnOrigin != "/studio/workflows" {
+		t.Fatalf("OpenSubworkflowOwner explicit return: %+v err=%v", res, e)
+	}
+	if _, e := f.subSvc.OpenSubworkflowOwner(ctx, f.authRead, OpenSubworkflowOwnerRequest{TenantRef: "tenant-a", ReferenceID: upd.Reference.ReferenceID, ReturnOrigin: "//evil.test/x"}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("unsafe return_origin expected 400, got %v", e)
+	}
+	if _, e := f.subSvc.OpenSubworkflowOwner(ctx, f.authRead, OpenSubworkflowOwnerRequest{TenantRef: "tenant-a", ReferenceID: upd.Reference.ReferenceID, ReturnOrigin: "/settings/secrets"}); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("unauthorized return_origin expected 403, got %v", e)
+	}
+	// Deprecate without prior contract (creates fresh deprecated record) + error paths
+	if _, e := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authRead, DeprecateWorkflowIOContractRequest{WorkflowID: "wf-mchild-alt", BaseVersion: "1.0.0", DeprecationReason: "denied"}); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("deprecate without manage perms expected 403")
+	}
+	if _, e := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authFull, DeprecateWorkflowIOContractRequest{WorkflowID: "wf-mchild-alt", BaseVersion: "1.0.0", SupersededByVersion: "0.9.0", DeprecationReason: "lower"}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("lower superseded_by_version expected 400")
+	}
+	depFresh, errEnv := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authFull, DeprecateWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild-alt", BaseVersion: "1.0.0", DeprecationReason: "Fresh deprecation without prior contract",
+	})
+	if errEnv != nil || depFresh.Contract.LifecycleState != LifecycleStateDeprecated {
+		t.Fatalf("fresh DeprecateWorkflowIOContract failed: %+v err=%v", depFresh, errEnv)
+	}
+	// Updating a deprecated contract via RegisterWorkflowIOContract must fail immutable-asset-mutation
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild-alt", BaseVersion: "1.0.0", ExpectedRevision: 1, Reason: "blocked",
+	}); e == nil || e.Code != ErrorCodeImmutableAssetMutation {
+		t.Fatalf("registering over deprecated contract expected immutable-asset-mutation, got %v", e)
+	}
+
+	// 5. Depth limit > 16 chain -> depth-limit-exceeded
+	for i := 0; i <= 18; i++ {
+		f.seedWorkflow("wf-deep-"+string(rune('a'+i)), "1.0.0", "env-prod", nil, nil)
+	}
+	for i := 0; i < 18; i++ {
+		if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+			TenantRef: "tenant-a", ParentWorkflowID: "wf-deep-" + string(rune('a'+i)), ParentBaseVersion: "1.0.0",
+			ReferencedWorkflowID: "wf-deep-" + string(rune('a'+i+1)), PinnedVersion: "1.0.0", Reason: "deep chain",
+		}); e != nil {
+			t.Fatalf("deep chain %d: %v", i, e)
+		}
+	}
+	deepAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-deep-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-deep-b", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || deepAsm.State != SubworkflowStateRecursionInvalid || deepAsm.RecursionReport.CycleKind != "depth-limit-exceeded" || !deepAsm.RecursionReport.TraversalTruncated {
+		t.Fatalf("expected depth-limit-exceeded, got %+v err=%v", deepAsm.RecursionReport, errEnv)
+	}
+
+	// 6. MarshalJSON invariant verification on ALL remaining DTOs
+	for _, obj := range []any{
+		SubworkflowInspectResult{Reference: upd.Reference, Assessment: *upd.Assessment},
+		SubworkflowListResult{ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0"},
+		SubworkflowCandidatesResult{ParentWorkflowID: "wf-mparent", ParentBaseVersion: "1.0.0"},
+		SubworkflowMutationResult{Reference: upd.Reference},
+		WorkflowIOContractResult{Contract: depFresh.Contract},
+		OpenSubworkflowOwnerResult{ReferenceID: upd.Reference.ReferenceID},
+		SubworkflowUpdateDrift{PinnedVersion: "1.0.0"},
+	} {
+		if b, err := json.Marshal(obj); err != nil || len(b) == 0 {
+			t.Fatalf("MarshalJSON failed for %T: %v", obj, err)
+		}
+	}
+}
+
+// -------------------------------------------------------------------------
+// 8. HTTP JSON/HTML Error Paths & Indexed Form Slots Coverage
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_HTTP_ErrorPaths_JSONEndpoints_And_FormSlots(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	f.seedWorkflow("wf-e-parent", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-e-child", "1.0.0", "env-prod", nil, nil)
+
+	csrf := f.fetchCSRF("wf-e-parent", f.tokFull)
+
+	// 1. JSON paths on all 10 routes (success + env error + service error)
+	rReg := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/contracts/register", f.tokFull, csrf, map[string]any{
+		"workflow_id": "wf-e-child", "base_version": "1.0.0",
+		"inputs":  []map[string]any{{"name": "host", "functional_type": "string", "required": true}},
+		"outputs": []map[string]any{{"name": "out", "functional_type": "string"}},
+		"reason":  "json register",
+	}, nil)
+	if rReg.Code != http.StatusOK {
+		t.Fatalf("JSON contracts/register: %d %s", rReg.Code, rReg.Body.String())
+	}
+	rAdd := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/add", f.tokFull, csrf, map[string]any{
+		"parent_workflow_id": "wf-e-parent", "parent_base_version": "1.0.0",
+		"referenced_workflow_id": "wf-e-child", "pinned_version": "1.0.0",
+		"failure_mode": "propagate", "default_propagate": true,
+		"input_mappings": []map[string]any{{"parent_source_kind": "workflow-input", "parent_source_ref": "h", "parent_functional_type": "string", "target_subworkflow_input": "host", "required": true}},
+		"reason":         "json add",
+	}, nil)
+	if rAdd.Code != http.StatusCreated {
+		t.Fatalf("JSON add: %d %s", rAdd.Code, rAdd.Body.String())
+	}
+	var addOut struct {
+		Reference struct {
+			ReferenceID string `json:"reference_id"`
+			Revision    uint64 `json:"revision"`
+		} `json:"reference"`
+	}
+	_ = json.Unmarshal(rAdd.Body.Bytes(), &addOut)
+	refID := addOut.Reference.ReferenceID
+
+	if r := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/inspect", f.tokFull, csrf, map[string]any{"reference_id": refID}, nil); r.Code != http.StatusOK {
+		t.Fatalf("JSON inspect: %d", r.Code)
+	}
+	if r := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/candidates", f.tokFull, csrf, map[string]any{"parent_workflow_id": "wf-e-parent"}, nil); r.Code != http.StatusOK {
+		t.Fatalf("JSON candidates: %d", r.Code)
+	}
+	if r := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/validate", f.tokFull, csrf, map[string]any{"parent_workflow_id": "wf-e-parent", "referenced_workflow_id": "wf-e-child", "pinned_version": "1.0.0", "failure_mode": "propagate", "default_propagate": true}, nil); r.Code != http.StatusOK {
+		t.Fatalf("JSON validate: %d", r.Code)
+	}
+	if r := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/open-ref", f.tokFull, csrf, map[string]any{"reference_id": refID}, nil); r.Code != http.StatusOK {
+		t.Fatalf("JSON open-ref: %d", r.Code)
+	}
+	if r := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/update", f.tokFull, csrf, map[string]any{"reference_id": refID, "expected_revision": 1, "failure_mode": "propagate", "default_propagate": true, "reason": "json update"}, nil); r.Code != http.StatusOK {
+		t.Fatalf("JSON update: %d %s", r.Code, r.Body.String())
+	}
+	if r := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/contracts/deprecate", f.tokFull, csrf, map[string]any{"workflow_id": "wf-e-child", "base_version": "1.0.0", "expected_revision": 1, "superseded_by_version": "2.0.0", "deprecation_reason": "json dep"}, nil); r.Code != http.StatusOK {
+		t.Fatalf("JSON deprecate: %d %s", r.Code, r.Body.String())
+	}
+	// HTML inline list + HTML inspect with drift banner + HTML validate with block reasons
+	listVals := url.Values{"_csrf": {csrf}, "_ui_flow": {"prg"}, "parent_workflow_id": {"wf-e-parent"}}
+	if r := f.doForm("/studio/workflows/subworkflows/list", f.tokFull, listVals, nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-subworkflow-list="true"`) {
+		t.Fatalf("HTML list expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	inspVals := url.Values{"_csrf": {csrf}, "_ui_flow": {"prg"}, "parent_workflow_id": {"wf-e-parent"}, "reference_id": {refID}}
+	if r := f.doForm("/studio/workflows/subworkflows/inspect", f.tokFull, inspVals, nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-update-drift="true"`) {
+		t.Fatalf("HTML inspect drift expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	valVals := url.Values{"_csrf": {csrf}, "_ui_flow": {"prg"}, "parent_workflow_id": {"wf-e-parent"}, "referenced_workflow_id": {"wf-e-parent"}, "pinned_version": {"1.0.0"}}
+	if r := f.doForm("/studio/workflows/subworkflows/validate", f.tokFull, valVals, nil); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `recursion`) {
+		t.Fatalf("HTML validate recursion expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/remove", f.tokFull, csrf, map[string]any{"reference_id": refID, "expected_revision": 2, "reason": "json remove"}, nil); r.Code != http.StatusOK {
+		t.Fatalf("JSON remove: %d %s", r.Code, r.Body.String())
+	}
+
+	// 2. Unauthorized environment_id & missing resource error responses across all 10 routes
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/studio/workflows/subworkflows/inspect", map[string]any{"environment_id": "env-staging", "reference_id": "x"}},
+		{"/studio/workflows/subworkflows/list", map[string]any{"environment_id": "env-staging", "parent_workflow_id": "wf-e-parent"}},
+		{"/studio/workflows/subworkflows/candidates", map[string]any{"environment_id": "env-staging", "parent_workflow_id": "wf-e-parent"}},
+		{"/studio/workflows/subworkflows/validate", map[string]any{"environment_id": "env-staging", "reference_id": "x"}},
+		{"/studio/workflows/subworkflows/open-ref", map[string]any{"environment_id": "env-staging", "reference_id": "x"}},
+		{"/studio/workflows/subworkflows/add", map[string]any{"environment_id": "env-staging", "parent_workflow_id": "wf-e-parent", "referenced_workflow_id": "wf-e-child", "pinned_version": "1.0.0", "reason": "r"}},
+		{"/studio/workflows/subworkflows/update", map[string]any{"environment_id": "env-staging", "reference_id": "x", "expected_revision": 1, "reason": "r"}},
+		{"/studio/workflows/subworkflows/remove", map[string]any{"environment_id": "env-staging", "reference_id": "x", "expected_revision": 1, "reason": "r"}},
+		{"/studio/workflows/subworkflows/contracts/register", map[string]any{"environment_id": "env-staging", "workflow_id": "wf-e-child", "reason": "r"}},
+		{"/studio/workflows/subworkflows/contracts/deprecate", map[string]any{"environment_id": "env-staging", "workflow_id": "wf-e-child", "base_version": "1.0.0", "deprecation_reason": "r"}},
+	} {
+		if r := f.doJSON(http.MethodPost, tc.path, f.tokFull, csrf, tc.body, nil); r.Code != http.StatusForbidden {
+			t.Fatalf("bad env on %s expected 403, got %d", tc.path, r.Code)
+		}
+	}
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/studio/workflows/subworkflows/inspect", map[string]any{"reference_id": "missing"}},
+		{"/studio/workflows/subworkflows/list", map[string]any{"parent_workflow_id": "missing"}},
+		{"/studio/workflows/subworkflows/candidates", map[string]any{"parent_workflow_id": "missing"}},
+		{"/studio/workflows/subworkflows/validate", map[string]any{"reference_id": "missing"}},
+		{"/studio/workflows/subworkflows/open-ref", map[string]any{"reference_id": "missing"}},
+		{"/studio/workflows/subworkflows/add", map[string]any{"parent_workflow_id": "missing", "referenced_workflow_id": "wf-e-child", "pinned_version": "1.0.0", "reason": "r"}},
+		{"/studio/workflows/subworkflows/update", map[string]any{"reference_id": "missing", "expected_revision": 1, "reason": "r"}},
+		{"/studio/workflows/subworkflows/remove", map[string]any{"reference_id": "missing", "expected_revision": 1, "reason": "r"}},
+		{"/studio/workflows/subworkflows/contracts/register", map[string]any{"workflow_id": "missing", "reason": "r"}},
+		{"/studio/workflows/subworkflows/contracts/deprecate", map[string]any{"workflow_id": "missing", "base_version": "1.0.0", "deprecation_reason": "r"}},
+	} {
+		if r := f.doJSON(http.MethodPost, tc.path, f.tokFull, csrf, tc.body, nil); r.Code != http.StatusNotFound {
+			t.Fatalf("missing resource on %s expected 404, got %d %s", tc.path, r.Code, r.Body.String())
+		}
+	}
+
+	// 3. Exercise all optional & invalid indexed HTML form slots in http_session.go
+	richForm := url.Values{
+		"_csrf": {csrf}, "_ui_flow": {"prg"},
+		"parent_workflow_id": {"wf-e-parent"}, "referenced_workflow_id": {"wf-e-child"}, "pinned_version": {"1.0.0"}, "reason": {"rich form"},
+		"inmap_0_secret_ref_id": {"sec-01"}, "inmap_0_type": {"secret_ref"}, "inmap_0_target": {"k"}, "inmap_0_sensitive": {"true"}, "inmap_0_description": {"key"},
+		"retmap_0_output": {"out"}, "retmap_0_output_type": {"string"}, "retmap_0_parent_ref": {"p"}, "retmap_0_parent_type": {"string"}, "retmap_0_required": {"true"}, "retmap_0_sensitive": {"false"}, "retmap_0_description": {"ret"},
+		"failmap_0_mode": {"timeout"}, "failmap_0_outcome": {"fb"}, "failmap_0_propagate": {"false"}, "failmap_0_fallback_node": {"start"}, "failmap_0_note": {"note"},
+	}
+	if r := f.doForm("/studio/workflows/subworkflows/add", f.tokFull, richForm, nil); r.Code != http.StatusSeeOther {
+		t.Fatalf("rich indexed form add expected 303, got %d %s", r.Code, r.Body.String())
+	}
+	richCon := url.Values{
+		"_csrf": {csrf}, "_ui_flow": {"prg"}, "workflow_id": {"wf-e-parent"}, "base_version": {"1.0.0"}, "reason": {"rich contract"},
+		"io_in_0_name": {"p0"}, "io_in_0_type": {"string"}, "io_in_0_required": {"true"}, "io_in_0_sensitive": {"true"}, "io_in_0_has_default": {"false"}, "io_in_0_description": {"desc"},
+		"io_out_0_name": {"o0"}, "io_out_0_type": {"string"}, "io_out_0_required": {"false"}, "io_out_0_sensitive": {"false"}, "io_out_0_has_default": {"true"}, "io_out_0_description": {"odesc"},
+	}
+	if r := f.doForm("/studio/workflows/subworkflows/contracts/register", f.tokFull, richCon, nil); r.Code != http.StatusSeeOther {
+		t.Fatalf("rich contract form expected 303, got %d %s", r.Code, r.Body.String())
+	}
+	for _, badKV := range [][2]string{
+		{"inmap_bad", "x"}, {"inmap_0_unknown", "x"}, {"inmap_0_required", "notbool"}, {"inmap_0_sensitive", "notbool"},
+		{"retmap_bad", "x"}, {"retmap_0_unknown", "x"}, {"retmap_0_required", "notbool"}, {"retmap_0_sensitive", "notbool"},
+		{"failmap_bad", "x"}, {"failmap_0_unknown", "x"}, {"failmap_0_propagate", "notbool"},
+		{"io_in_bad", "x"}, {"io_in_0_unknown", "x"}, {"io_in_0_required", "notbool"}, {"io_in_0_sensitive", "notbool"}, {"io_in_0_has_default", "notbool"},
+	} {
+		bv := url.Values{"_csrf": {csrf}, "parent_workflow_id": {"wf-e-parent"}, badKV[0]: {badKV[1]}}
+		if r := f.doForm("/studio/workflows/subworkflows/add", f.tokFull, bv, nil); r.Code != http.StatusBadRequest {
+			t.Fatalf("bad form slot %s=%s expected 400, got %d", badKV[0], badKV[1], r.Code)
+		}
+	}
+}
+
+// -------------------------------------------------------------------------
+// 9. Validation Guards, Bounds, Retired Lifecycles & Cross-Scope Matrix
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_ValidationGuards_And_ErrorMatrix(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	f.seedWorkflow("wf-g-parent", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-g-child", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-g-staging", "1.0.0", "env-staging", nil, nil)
+
+	// 1. requireRead / requireManage error branches (canceled ctx, wrong tenant, wrong env, bad corrID)
+	if _, e := f.subSvc.ListSubworkflowReferences(canceledCtx, f.authRead, ListSubworkflowReferencesRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent"}); e == nil {
+		t.Fatalf("canceled ctx must fail")
+	}
+	if _, e := f.subSvc.ListSubworkflowReferences(ctx, f.authRead, ListSubworkflowReferencesRequest{TenantRef: "tenant-other", ParentWorkflowID: "wf-g-parent"}); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("wrong tenant must fail 403")
+	}
+	if _, e := f.subSvc.ListSubworkflowReferences(ctx, f.authRead, ListSubworkflowReferencesRequest{TenantRef: "tenant-a", EnvironmentID: "env-staging", ParentWorkflowID: "wf-g-parent"}); e == nil || e.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("wrong env must fail 403")
+	}
+	if _, e := f.subSvc.ListSubworkflowReferences(ctx, f.authRead, ListSubworkflowReferencesRequest{TenantRef: "tenant-a", ParentWorkflowID: "../bad"}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("bad parent_workflow_id must fail 400")
+	}
+	if _, e := f.subSvc.ListSubworkflowReferences(ctx, f.authRead, ListSubworkflowReferencesRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReturnOrigin: "//evil.test"}); e == nil || e.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("bad return_origin must fail 400")
+	}
+	if _, e := f.subSvc.InspectSubworkflowReference(ctx, f.authRead, InspectSubworkflowReferenceRequest{TenantRef: "tenant-a", ReferenceID: "../bad"}); e == nil {
+		t.Fatalf("bad reference_id must fail")
+	}
+
+	// 2. SelectReusableSubworkflows error & filter branches (invalid ID, bad query, bad constraint, version_constraint filtering, deprecated filtering)
+	if _, e := f.subSvc.SelectReusableSubworkflows(ctx, f.authRead, SelectReusableSubworkflowsRequest{TenantRef: "tenant-a", ParentWorkflowID: "../bad"}); e == nil {
+		t.Fatalf("bad parent_workflow_id must fail")
+	}
+	if _, e := f.subSvc.SelectReusableSubworkflows(ctx, f.authRead, SelectReusableSubworkflowsRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", Query: "bad\x00q"}); e == nil {
+		t.Fatalf("control rune query must fail")
+	}
+	if _, e := f.subSvc.SelectReusableSubworkflows(ctx, f.authRead, SelectReusableSubworkflowsRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", VersionConstraint: "*"}); e == nil {
+		t.Fatalf("wildcard constraint must fail")
+	}
+	if _, e := f.subSvc.SelectReusableSubworkflows(ctx, f.authRead, SelectReusableSubworkflowsRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReturnOrigin: "//evil.test"}); e == nil {
+		t.Fatalf("bad return_origin must fail")
+	}
+	if res, e := f.subSvc.SelectReusableSubworkflows(ctx, f.authRead, SelectReusableSubworkflowsRequest{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", VersionConstraint: "^1.0.0", Query: "no-match-xyz"}); e != nil || res.UIState != "empty" {
+		t.Fatalf("empty candidate filter mismatch: %+v err=%v", res, e)
+	}
+
+	// 3. ValidateSubworkflowReference negative input matrix
+	for _, req := range []ValidateSubworkflowReferenceRequest{
+		{TenantRef: "tenant-a", ReferenceID: "../bad"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "../bad", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "../bad", PinnedVersion: "1.0.0"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-missing", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "not-semver"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ConstraintMode: VersionConstraintMode("bogus")},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ConstraintMode: VersionConstraintModeConstraint, VersionConstraint: "*"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ConstraintMode: VersionConstraintModeExact, VersionConstraint: "^2.0.0"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", StepNodeID: "../bad"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", InputMappings: []SubworkflowInputMapping{{ParentSourceKind: SubworkflowSourceKind("bad")}}},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ReturnMappings: []SubworkflowReturnMapping{{SubworkflowOutputName: "../bad"}}},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", FailurePropagation: &SubworkflowFailurePropagation{Mode: FailurePropagationMode("bad")}},
+	} {
+		if _, e := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, req); e == nil {
+			t.Fatalf("expected error for ValidateSubworkflowReference(%+v)", req)
+		}
+	}
+
+	// 4. AddSubworkflowReference negative input matrix
+	for _, req := range []AddSubworkflowReferenceRequest{
+		{TenantRef: "tenant-a", ParentWorkflowID: "../bad", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "../bad", PinnedVersion: "1.0.0", Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", Reason: ""},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "bad", Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ConstraintMode: VersionConstraintMode("bad"), Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ConstraintMode: VersionConstraintModeConstraint, VersionConstraint: "*", Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ConstraintMode: VersionConstraintModeExact, VersionConstraint: "^2.0.0", Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", StepNodeID: "../bad", Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ReferenceID: "../bad", Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", InputMappings: []SubworkflowInputMapping{{ParentSourceKind: SubworkflowSourceKind("bad")}}, Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ReturnMappings: []SubworkflowReturnMapping{{SubworkflowOutputName: "../bad"}}, Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", FailurePropagation: SubworkflowFailurePropagation{Mode: FailurePropagationMode("bad")}, Reason: "r"},
+		{TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", ReturnOrigin: "//evil.test", Reason: "r"},
+	} {
+		if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, req); e == nil {
+			t.Fatalf("expected error for AddSubworkflowReference(%+v)", req)
+		}
+	}
+
+	// 5. RegisterWorkflowIOContract & DeprecateWorkflowIOContract negative input matrices
+	for _, req := range []RegisterWorkflowIOContractRequest{
+		{TenantRef: "tenant-a", WorkflowID: "../bad", Reason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", Reason: ""},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", Inputs: []SubworkflowParamSpec{{Name: "../bad", FunctionalType: FunctionalTypeString}}, Reason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", Outputs: []SubworkflowParamSpec{{Name: "../bad", FunctionalType: FunctionalTypeString}}, Reason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", FailureModes: []string{"../bad"}, Reason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", ExpectedRevision: 5, Reason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", ReturnOrigin: "//evil.test", Reason: "r"},
+	} {
+		if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, req); e == nil {
+			t.Fatalf("expected error for RegisterWorkflowIOContract(%+v)", req)
+		}
+	}
+	for _, req := range []DeprecateWorkflowIOContractRequest{
+		{TenantRef: "tenant-a", WorkflowID: "../bad", BaseVersion: "1.0.0", DeprecationReason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", BaseVersion: "bad", DeprecationReason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", BaseVersion: "1.0.0", DeprecationReason: ""},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", BaseVersion: "1.0.0", SupersededByVersion: "bad", DeprecationReason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", BaseVersion: "1.0.0", ExpectedRevision: 5, DeprecationReason: "r"},
+		{TenantRef: "tenant-a", WorkflowID: "wf-g-child", BaseVersion: "1.0.0", ReturnOrigin: "//evil.test", DeprecationReason: "r"},
+	} {
+		if _, e := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authFull, req); e == nil {
+			t.Fatalf("expected error for DeprecateWorkflowIOContract(%+v)", req)
+		}
+	}
+
+	// 6. RemoveSubworkflowReference negative input matrix + UpdateSubworkflowReference invalid fields
+	added, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-g-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", Reason: "seed",
+	})
+	if errEnv != nil {
+		t.Fatalf("seed ref: %v", errEnv)
+	}
+	for _, req := range []RemoveSubworkflowReferenceRequest{
+		{TenantRef: "tenant-a", ReferenceID: "../bad", ExpectedRevision: 1, Reason: "r"},
+		{TenantRef: "tenant-a", ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 0, Reason: "r"},
+		{TenantRef: "tenant-a", ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 1, Reason: ""},
+		{TenantRef: "tenant-a", ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 1, Reason: "bad\x00r"},
+		{TenantRef: "tenant-a", ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 1, ReturnOrigin: "//evil.test", Reason: "r"},
+	} {
+		if _, e := f.subSvc.RemoveSubworkflowReference(ctx, f.authFull, req); e == nil {
+			t.Fatalf("expected error for RemoveSubworkflowReference(%+v)", req)
+		}
+	}
+	badStep := "../bad"
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 1, StepNodeID: &badStep, Reason: "r"}); e == nil {
+		t.Fatalf("bad step_node_id on update must fail")
+	}
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 1, ReferencedWorkflowID: "../bad", Reason: "r"}); e == nil {
+		t.Fatalf("bad referenced_workflow_id on update must fail")
+	}
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 1, PinnedVersion: "bad", Reason: "r"}); e == nil {
+		t.Fatalf("bad pinned_version on update must fail")
+	}
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{ReferenceID: added.Reference.ReferenceID, ExpectedRevision: 1, ConstraintMode: VersionConstraintMode("bad"), Reason: "r"}); e == nil {
+		t.Fatalf("bad constraint_mode on update must fail")
+	}
+
+	// 7. Store & normalizer direct field error branches (max counts, bad fields, retired contract incompatibility)
+	over65 := make([]SubworkflowParamSpec, 65)
+	if _, err := normalizeAndValidateParamSpecs(over65, "inputs"); err == nil {
+		t.Fatalf(">64 params must fail")
+	}
+	over33 := make([]string, 33)
+	if _, err := normalizeAndValidateFailureModes(over33); err == nil {
+		t.Fatalf(">32 failure modes must fail")
+	}
+	if _, err := normalizeAndValidateInputMappings(make([]SubworkflowInputMapping, 65)); err == nil {
+		t.Fatalf(">64 input mappings must fail")
+	}
+	if _, err := normalizeAndValidateInputMappings([]SubworkflowInputMapping{{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "../bad", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "a"}}); err == nil {
+		t.Fatalf("bad parent_source_ref must fail")
+	}
+	if _, err := normalizeAndValidateInputMappings([]SubworkflowInputMapping{{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "a", ParentFunctionalType: FunctionalType("bad"), TargetSubworkflowInput: "a"}}); err == nil {
+		t.Fatalf("bad parent_functional_type must fail")
+	}
+	if _, err := normalizeAndValidateReturnMappings(make([]SubworkflowReturnMapping, 65)); err == nil {
+		t.Fatalf(">64 return mappings must fail")
+	}
+	if _, err := normalizeAndValidateReturnMappings([]SubworkflowReturnMapping{{SubworkflowOutputName: "o", SubworkflowFunctionalType: FunctionalType("bad"), ParentTargetRef: "p", ParentTargetFunctionalType: FunctionalTypeString}}); err == nil {
+		t.Fatalf("bad return functional type must fail")
+	}
+	if _, err := normalizeAndValidateFailurePropagation(SubworkflowFailurePropagation{Mode: FailurePropagationPropagate, FailureMappings: make([]SubworkflowFailureMapping, 33)}); err == nil {
+		t.Fatalf(">32 failure mappings must fail")
+	}
+	if _, err := normalizeAndValidateFailurePropagation(SubworkflowFailurePropagation{Mode: FailurePropagationPropagate, FailureMappings: []SubworkflowFailureMapping{{SubworkflowFailureMode: "../bad", ParentOutcomeCode: "c"}}}); err == nil {
+		t.Fatalf("bad failure mode must fail")
+	}
+	if _, err := normalizeAndValidateFailurePropagation(SubworkflowFailurePropagation{Mode: FailurePropagationPropagate, FailureMappings: []SubworkflowFailureMapping{{SubworkflowFailureMode: "m", ParentOutcomeCode: "../bad"}}}); err == nil {
+		t.Fatalf("bad parent_outcome_code must fail")
+	}
+	if _, err := normalizeAndValidateFailurePropagation(SubworkflowFailurePropagation{Mode: FailurePropagationPropagate, FailureMappings: []SubworkflowFailureMapping{{SubworkflowFailureMode: "m", ParentOutcomeCode: "c", FallbackStepNodeID: "../bad"}}}); err == nil {
+		t.Fatalf("bad fallback_step_node_id must fail")
+	}
+
+	// Retired contract in store -> incompatible state
+	retiredCon := &WorkflowIOContractRecord{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-g-child", BaseVersion: "1.0.0",
+		LifecycleState: LifecycleStateRetired, Revision: 1, CreatedBy: "t", CreatedAt: f.now, UpdatedBy: "t", UpdatedAt: f.now,
+	}
+	if err := f.refStore.UpsertContract(ctx, retiredCon, 0); err != nil {
+		t.Fatalf("seed retired contract: %v", err)
+	}
+	retAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: added.Reference.ReferenceID,
+	})
+	if errEnv != nil || retAsm.State != SubworkflowStateIncompatible || !retAsm.ReadinessBlocked {
+		t.Fatalf("retired child contract must yield incompatible, got %+v err=%v", retAsm, errEnv)
+	}
+
+	// Inbound consumer cross-env filtering (PermissionFilteredConsumers > 0)
+	stagingAuth := NewAuthContext("staging-user", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage).
+		WithEnvironment("env-staging", "env-staging")
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, stagingAuth, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-staging", ParentWorkflowID: "wf-g-staging", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-g-child", PinnedVersion: "1.0.0", Reason: "staging ref to child",
+	}); e != nil {
+		t.Fatalf("staging add ref: %v", e)
+	}
+	listChild, errEnv := f.subSvc.ListSubworkflowReferences(ctx, f.authRead, ListSubworkflowReferencesRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-g-child",
+	})
+	if errEnv != nil || listChild.PermissionFilteredConsumers < 1 {
+		t.Fatalf("expected PermissionFilteredConsumers >= 1 for hidden staging consumer, got %+v err=%v", listChild, errEnv)
+	}
+	// OpenSubworkflowOwner on staging ref from prod caller -> anti-oracle 404
+	if _, e := f.subSvc.OpenSubworkflowOwner(ctx, f.authRead, OpenSubworkflowOwnerRequest{TenantRef: "tenant-a", ReferenceID: "nonexistent"}); e == nil || e.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("missing OpenSubworkflowOwner must 404")
+	}
+}

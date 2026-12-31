@@ -120,8 +120,22 @@ func (h *studioHTTPHandler) serveWorkflowGet(
 	if offline {
 		eff = "offline"
 	}
+	var subRes *SubworkflowListResult
+	if h.cfg.SubworkflowSvc != nil {
+		if sr, sErr := h.cfg.SubworkflowSvc.ListSubworkflowReferences(ctx, auth, ListSubworkflowReferencesRequest{
+			TenantRef:         auth.TenantID,
+			EnvironmentID:     auth.EnvironmentID,
+			ParentWorkflowID:  insp.Graph.WorkflowID,
+			ParentBaseVersion: insp.Graph.BaseVersion,
+			ReturnOrigin:      retPath,
+			CorrelationID:     corrID,
+			SkipAudit:         true,
+		}); sErr == nil {
+			subRes = sr
+		}
+	}
 	if wantsJSON {
-		writeStudioJSON(w, http.StatusOK, map[string]any{
+		payload := map[string]any{
 			"tenant_id":                         auth.TenantID,
 			"environment_id":                    auth.EnvironmentID,
 			"workflow_graph":                    insp.Graph,
@@ -137,10 +151,18 @@ func (h *studioHTTPHandler) serveWorkflowGet(
 			"layout_contract_excluded":          true,
 			"ai_required":                       false,
 			"csrf_token":                        csrfTok,
-		})
+		}
+		if subRes != nil {
+			payload["subworkflow_references"] = subRes.References
+			payload["subworkflow_assessments"] = subRes.Assessments
+			payload["subworkflow_consumers"] = subRes.InboundConsumers
+			payload["subworkflow_contract"] = subRes.Contract
+			payload["subworkflow_metrics"] = subRes.Metrics
+		}
+		writeStudioJSON(w, http.StatusOK, payload)
 		return
 	}
-	writeStudioHTML(w, http.StatusOK, renderStudioWorkflowDetailHTML(auth, insp, eff, corrID, csrfTok, retPath, noticeCode, offline))
+	writeStudioHTML(w, http.StatusOK, renderStudioWorkflowDetailHTML(auth, insp, subRes, eff, corrID, csrfTok, retPath, noticeCode, offline))
 }
 
 func (h *studioHTTPHandler) serveWorkflowPost(w http.ResponseWriter, r *http.Request, p string) {
@@ -835,6 +857,7 @@ func renderStudioWorkflowsListHTML(
 func renderStudioWorkflowDetailHTML(
 	auth AuthContext,
 	insp *WorkflowGraphInspectResult,
+	subRes *SubworkflowListResult,
 	uiState, corrID, csrfTok, retPath, noticeCode string,
 	offline bool,
 ) string {
@@ -1028,6 +1051,7 @@ func renderStudioWorkflowDetailHTML(
 		b.WriteString(`<label>Reason <input name="reason" value="Supersede workflow graph version" required></label>`)
 		b.WriteString(`<button type="submit"` + dis + `>Supersede Workflow Graph</button></form>`)
 	}
+	b.WriteString(renderStudioSubworkflowSectionHTML(auth, g, subRes, csrfTok, retPath, offline))
 	b.WriteString(`<p><small>correlation_id: ` + escStudio(corrID) + ` | audit records: ` + fmt.Sprintf("%d", len(insp.AuditTrail)) + `</small></p></main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Workflow "+g.WorkflowID, b.String())
 }

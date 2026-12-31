@@ -1046,7 +1046,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			meta.state = v
 		}
 	}
-	for _, idKey := range []string{"workflow_id", "skill_id", "tool_id", "call_id", "asset_id", "id"} {
+	for _, idKey := range []string{"parent_workflow_id", "workflow_id", "skill_id", "tool_id", "call_id", "asset_id", "id"} {
 		if vs := vals[idKey]; len(vs) == 1 && len(vs[0]) <= 256 && !strings.ContainsAny(vs[0], "\x00\r\n") {
 			if cand := strings.TrimSpace(vs[0]); cand != "" {
 				meta.refID = cand
@@ -1116,6 +1116,40 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		isSensitive           bool
 		description           string
 	}
+	type formSubwfInputSlot struct {
+		sourceKind  string
+		sourceRef   string
+		funcType    string
+		targetInput string
+		required    bool
+		sensitive   bool
+		secretRefID string
+		description string
+	}
+	type formSubwfReturnSlot struct {
+		subOutput   string
+		subType     string
+		parentRef   string
+		parentType  string
+		required    bool
+		sensitive   bool
+		description string
+	}
+	type formSubwfFailureSlot struct {
+		failureMode   string
+		parentOutcome string
+		propagate     bool
+		fallbackNode  string
+		note          string
+	}
+	type formSubwfContractParamSlot struct {
+		name               string
+		funcType           string
+		required           bool
+		sensitive          bool
+		hasExplicitDefault bool
+		description        string
+	}
 	bindingSlots := make(map[int]*formBindingSlot)
 	inputParamSlots := make(map[int]*formParamSlot)
 	outputParamSlots := make(map[int]*formParamSlot)
@@ -1123,6 +1157,11 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 	skillDepSlots := make(map[int]*formSkillDepSlot)
 	toolMapSlots := make(map[int]*formToolMapSlot)
 	outMapSlots := make(map[int]*formOutMapSlot)
+	subwfInSlots := make(map[int]*formSubwfInputSlot)
+	subwfRetSlots := make(map[int]*formSubwfReturnSlot)
+	subwfFailSlots := make(map[int]*formSubwfFailureSlot)
+	ioInSlots := make(map[int]*formSubwfContractParamSlot)
+	ioOutSlots := make(map[int]*formSubwfContractParamSlot)
 	parseIndexedSlot := func(key, prefix string) (int, string, bool) {
 		rest := strings.TrimPrefix(key, prefix)
 		sep := strings.IndexByte(rest, '_')
@@ -1419,6 +1458,160 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 			}
 			continue
 		}
+		if strings.HasPrefix(k, "inmap_") {
+			idx, field, ok := parseIndexedSlot(k, "inmap_")
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := subwfInSlots[idx]
+			if slot == nil {
+				slot = &formSubwfInputSlot{}
+				subwfInSlots[idx] = slot
+			}
+			switch field {
+			case "source_kind":
+				slot.sourceKind = strings.TrimSpace(vs[0])
+			case "source_ref":
+				slot.sourceRef = strings.TrimSpace(vs[0])
+			case "type":
+				slot.funcType = strings.TrimSpace(vs[0])
+			case "target":
+				slot.targetInput = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "sensitive":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.sensitive = b
+			case "secret_ref_id":
+				slot.secretRefID = strings.TrimSpace(vs[0])
+			case "description":
+				slot.description = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
+		if strings.HasPrefix(k, "retmap_") {
+			idx, field, ok := parseIndexedSlot(k, "retmap_")
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := subwfRetSlots[idx]
+			if slot == nil {
+				slot = &formSubwfReturnSlot{}
+				subwfRetSlots[idx] = slot
+			}
+			switch field {
+			case "output":
+				slot.subOutput = strings.TrimSpace(vs[0])
+			case "output_type":
+				slot.subType = strings.TrimSpace(vs[0])
+			case "parent_ref":
+				slot.parentRef = strings.TrimSpace(vs[0])
+			case "parent_type":
+				slot.parentType = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "sensitive":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.sensitive = b
+			case "description":
+				slot.description = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
+		if strings.HasPrefix(k, "failmap_") {
+			idx, field, ok := parseIndexedSlot(k, "failmap_")
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := subwfFailSlots[idx]
+			if slot == nil {
+				slot = &formSubwfFailureSlot{}
+				subwfFailSlots[idx] = slot
+			}
+			switch field {
+			case "mode":
+				slot.failureMode = strings.TrimSpace(vs[0])
+			case "outcome":
+				slot.parentOutcome = strings.TrimSpace(vs[0])
+			case "propagate":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.propagate = b
+			case "fallback_node":
+				slot.fallbackNode = strings.TrimSpace(vs[0])
+			case "note":
+				slot.note = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
+		if strings.HasPrefix(k, "io_in_") || strings.HasPrefix(k, "io_out_") {
+			prefix := "io_in_"
+			targetSlots := ioInSlots
+			if strings.HasPrefix(k, "io_out_") {
+				prefix = "io_out_"
+				targetSlots = ioOutSlots
+			}
+			idx, field, ok := parseIndexedSlot(k, prefix)
+			if !ok {
+				return "", meta, "", http.StatusBadRequest
+			}
+			slot := targetSlots[idx]
+			if slot == nil {
+				slot = &formSubwfContractParamSlot{}
+				targetSlots[idx] = slot
+			}
+			switch field {
+			case "name":
+				slot.name = strings.TrimSpace(vs[0])
+			case "type":
+				slot.funcType = strings.TrimSpace(vs[0])
+			case "required":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.required = b
+			case "sensitive":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.sensitive = b
+			case "has_default":
+				b, bOK := parseSlotBool(vs[0])
+				if !bOK {
+					return "", meta, "", http.StatusBadRequest
+				}
+				slot.hasExplicitDefault = b
+			case "description":
+				slot.description = strings.TrimSpace(vs[0])
+			default:
+				return "", meta, "", http.StatusBadRequest
+			}
+			continue
+		}
 		switch k {
 		case "expected_revision", "expected_version":
 			num, sErr := strconv.ParseUint(strings.TrimSpace(vs[0]), 10, 64)
@@ -1432,7 +1625,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				return "", meta, "", http.StatusBadRequest
 			}
 			flat[k] = num
-		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions", "ai_limits", "explicit_limitations", "available_fields", "states", "discovery_states", "risk_levels", "annotations", "node_ids":
+		case "tags", "supported_operations", "targets", "runtime_provider_refs", "intended_consumers", "permission_limits", "preconditions", "ai_limits", "explicit_limitations", "available_fields", "states", "discovery_states", "risk_levels", "annotations", "node_ids", "failure_modes":
 			parts := make([]string, 0)
 			for _, p := range strings.Split(vs[0], ",") {
 				if tr := strings.TrimSpace(p); tr != "" {
@@ -1440,7 +1633,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				}
 			}
 			flat[k] = parts
-		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback", "clear_tool_dependencies", "clear_skill_dependencies", "clear_preconditions", "reject_cycle_candidates", "clear_tool_input_mappings", "clear_consumer_output_mappings", "clear_input_schema", "clear_output_schema", "explicit_confirmation", "acknowledge_deprecated", "include_deprecated", "include_revoked", "has_non_ai_fallback_only", "auto_bind", "auto_bind_workflow", "auto_bind_agent", "deploy_on_link", "disabled", "required", "is_start_candidate", "is_terminal_candidate":
+		case "require_authoritative", "require_available_reference", "is_available", "ai_enabled", "is_ai_powered", "has_non_ai_fallback", "clear_tool_dependencies", "clear_skill_dependencies", "clear_preconditions", "reject_cycle_candidates", "clear_tool_input_mappings", "clear_consumer_output_mappings", "clear_input_schema", "clear_output_schema", "explicit_confirmation", "acknowledge_deprecated", "include_deprecated", "include_revoked", "has_non_ai_fallback_only", "auto_bind", "auto_bind_workflow", "auto_bind_agent", "deploy_on_link", "disabled", "required", "is_start_candidate", "is_terminal_candidate", "marked_for_review", "default_propagate", "propagate_partial_failure", "clear_input_mappings", "clear_return_mappings", "clear_failure_mappings", "copy_subworkflow", "auto_upgrade":
 			tr := strings.TrimSpace(vs[0])
 			switch {
 			case strings.EqualFold(tr, "true"):
@@ -1729,6 +1922,123 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 		if len(out) > 0 {
 			flat["consumer_output_mappings"] = out
 		}
+	}
+	if len(subwfInSlots) > 0 {
+		idxs := make([]int, 0, len(subwfInSlots))
+		for i := range subwfInSlots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SubworkflowInputMapping, 0, len(idxs))
+		for _, i := range idxs {
+			sl := subwfInSlots[i]
+			if sl.targetInput == "" && sl.sourceRef == "" && sl.secretRefID == "" {
+				continue
+			}
+			sk := SubworkflowSourceKind(sl.sourceKind)
+			if sk == "" {
+				if sl.secretRefID != "" {
+					sk = SubworkflowSourceSecretRef
+				} else {
+					sk = SubworkflowSourceWorkflowInput
+				}
+			}
+			out = append(out, SubworkflowInputMapping{
+				ParentSourceKind:       sk,
+				ParentSourceRef:        sl.sourceRef,
+				ParentFunctionalType:   FunctionalType(sl.funcType),
+				TargetSubworkflowInput: sl.targetInput,
+				Required:               sl.required,
+				Sensitive:              sl.sensitive,
+				SecretRefID:            sl.secretRefID,
+				Description:            sl.description,
+			})
+		}
+		if len(out) > 0 {
+			flat["input_mappings"] = out
+		}
+	}
+	if len(subwfRetSlots) > 0 {
+		idxs := make([]int, 0, len(subwfRetSlots))
+		for i := range subwfRetSlots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SubworkflowReturnMapping, 0, len(idxs))
+		for _, i := range idxs {
+			sl := subwfRetSlots[i]
+			if sl.subOutput == "" && sl.parentRef == "" {
+				continue
+			}
+			out = append(out, SubworkflowReturnMapping{
+				SubworkflowOutputName:      sl.subOutput,
+				SubworkflowFunctionalType:  FunctionalType(sl.subType),
+				ParentTargetRef:            sl.parentRef,
+				ParentTargetFunctionalType: FunctionalType(sl.parentType),
+				Required:                   sl.required,
+				Sensitive:                  sl.sensitive,
+				Description:                sl.description,
+			})
+		}
+		if len(out) > 0 {
+			flat["return_mappings"] = out
+		}
+	}
+	if len(subwfFailSlots) > 0 {
+		idxs := make([]int, 0, len(subwfFailSlots))
+		for i := range subwfFailSlots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SubworkflowFailureMapping, 0, len(idxs))
+		for _, i := range idxs {
+			sl := subwfFailSlots[i]
+			if sl.failureMode == "" && sl.parentOutcome == "" {
+				continue
+			}
+			out = append(out, SubworkflowFailureMapping{
+				SubworkflowFailureMode: sl.failureMode,
+				ParentOutcomeCode:      sl.parentOutcome,
+				PropagateToParent:      sl.propagate,
+				FallbackStepNodeID:     sl.fallbackNode,
+				Note:                   sl.note,
+			})
+		}
+		if len(out) > 0 {
+			flat["failure_mappings"] = out
+		}
+	}
+	assembleContractParams := func(slots map[int]*formSubwfContractParamSlot) []SubworkflowParamSpec {
+		if len(slots) == 0 {
+			return nil
+		}
+		idxs := make([]int, 0, len(slots))
+		for i := range slots {
+			idxs = append(idxs, i)
+		}
+		sort.Ints(idxs)
+		out := make([]SubworkflowParamSpec, 0, len(idxs))
+		for _, i := range idxs {
+			sl := slots[i]
+			if sl.name == "" {
+				continue
+			}
+			out = append(out, SubworkflowParamSpec{
+				Name:               sl.name,
+				FunctionalType:     FunctionalType(sl.funcType),
+				Required:           sl.required,
+				Sensitive:          sl.sensitive,
+				HasExplicitDefault: sl.hasExplicitDefault,
+				Description:        sl.description,
+			})
+		}
+		return out
+	}
+	if cin := assembleContractParams(ioInSlots); len(cin) > 0 {
+		flat["inputs"] = cin
+	}
+	if cout := assembleContractParams(ioOutSlots); len(cout) > 0 {
+		flat["outputs"] = cout
 	}
 	encoded, mErr := json.Marshal(flat)
 	if mErr != nil {

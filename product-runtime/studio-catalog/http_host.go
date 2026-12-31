@@ -51,6 +51,7 @@ type StudioHTTPConfig struct {
 	SkillVersionSvc               *SkillVersionService
 	SkillDiscoverySvc             *SkillDiscoveryService
 	WorkflowGraphSvc              *WorkflowGraphService
+	SubworkflowSvc                *SubworkflowCompositionService
 	ReturnRouteAuthorizerResolver SkillReturnAuthorizerResolver
 	RuntimeReconcilerResolver     RuntimeReconcilerRequestResolver
 	RuntimeHealthReporterResolver RuntimeHealthReporterRequestResolver
@@ -160,6 +161,29 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 				return nil, nil
 			})
 		h.cfg.WorkflowGraphSvc = wg
+	}
+	if h.cfg.SubworkflowSvc == nil {
+		var skStore SkillStore
+		if h.cfg.SkillSvc != nil {
+			skStore = h.cfg.SkillSvc.store
+		}
+		var wfStore WorkflowGraphStore
+		if h.cfg.WorkflowGraphSvc != nil {
+			wfStore = h.cfg.WorkflowGraphSvc.Store()
+		}
+		sw := NewSubworkflowCompositionService(NewInMemorySubworkflowRefStore(), wfStore).
+			WithCatalogStore(h.cfg.CatalogSvc.store).
+			WithToolStore(h.cfg.ToolStore).
+			WithSkillStore(skStore).
+			WithToolCallStore(h.cfg.ToolCallSvc.store).
+			WithClock(nowFn).
+			WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+				if h.cfg.ReturnRouteAuthorizerResolver != nil {
+					return h.cfg.ReturnRouteAuthorizerResolver(ctx, auth, envRef)
+				}
+				return nil, nil
+			})
+		h.cfg.SubworkflowSvc = sw
 	}
 	return h, nil
 }
@@ -584,6 +608,23 @@ func (h *studioHTTPHandler) invokeServiceBlockedVerb(ctx context.Context, auth A
 		}
 		return mapStudioErrToEnvelope(err)
 	}
+	if strings.HasPrefix(path, "/studio/workflows/subworkflows/") && h.cfg.SubworkflowSvc != nil {
+		switch verb {
+		case "invoke":
+			err = h.cfg.SubworkflowSvc.Invoke(ctx, auth, nil)
+		case "execute":
+			err = h.cfg.SubworkflowSvc.Execute(ctx, auth, nil)
+		case "run":
+			err = h.cfg.SubworkflowSvc.Run(ctx, auth, nil)
+		case "call":
+			err = h.cfg.SubworkflowSvc.Call(ctx, auth, nil)
+		case "trigger":
+			err = h.cfg.SubworkflowSvc.Trigger(ctx, auth, nil)
+		default:
+			err = NewExecutionBlockedError(verb, GenerateCorrelationID())
+		}
+		return mapStudioErrToEnvelope(err)
+	}
 	if strings.HasPrefix(path, "/studio/workflows") && h.cfg.WorkflowGraphSvc != nil {
 		switch verb {
 		case "invoke":
@@ -743,6 +784,18 @@ func (h *studioHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"/studio/workflows/graphs/reorder",
 		"/studio/workflows/graphs/supersede":
 		h.serveWorkflowPost(w, r, p)
+		return
+	case "/studio/workflows/subworkflows/inspect",
+		"/studio/workflows/subworkflows/list",
+		"/studio/workflows/subworkflows/candidates",
+		"/studio/workflows/subworkflows/validate",
+		"/studio/workflows/subworkflows/open-ref",
+		"/studio/workflows/subworkflows/add",
+		"/studio/workflows/subworkflows/update",
+		"/studio/workflows/subworkflows/remove",
+		"/studio/workflows/subworkflows/contracts/register",
+		"/studio/workflows/subworkflows/contracts/deprecate":
+		h.serveSubworkflowPost(w, r, p)
 		return
 	}
 
