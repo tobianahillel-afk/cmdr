@@ -211,6 +211,7 @@ type UnifiedCMDRWorkspace struct {
 	StudioToolCallStore       *studiocatalog.FileToolCallStore
 	StudioToolOutputStore     *studiocatalog.FileToolOutputContractStore
 	StudioSkillStore          *studiocatalog.FileSkillStore
+	StudioSkillLinkStore      *studiocatalog.FileSkillLinkStore
 	StudioCatalogSvc          *studiocatalog.DefaultCatalogService
 	StudioLibraryFacade       *studiocatalog.LibraryCatalogFacade
 	StudioDependencySvc       *studiocatalog.DependencyBoundaryService
@@ -229,6 +230,7 @@ type UnifiedCMDRWorkspace struct {
 	StudioSkillCompositionSvc *studiocatalog.SkillCompositionService
 	StudioSkillIOSvc          *studiocatalog.SkillIOService
 	StudioSkillVersionSvc     *studiocatalog.SkillVersionService
+	StudioSkillDiscoverySvc   *studiocatalog.SkillDiscoveryService
 }
 
 // NewUnifiedCMDRWorkspace initializes or reloads the unified durable CMDR application
@@ -286,6 +288,8 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 	outStore, err := studiocatalog.NewFileToolOutputContractStore(filepath.Join(stdDir, "tool-outputs.json"))
 	captureInit(err)
 	skillStore, err := studiocatalog.NewFileSkillStore(filepath.Join(stdDir, "skills.json"))
+	captureInit(err)
+	skillLinkStore, err := studiocatalog.NewFileSkillLinkStore(filepath.Join(stdDir, "skill-links.json"))
 	captureInit(err)
 	if initErr != nil {
 		return nil, initErr
@@ -398,6 +402,15 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		WithOutputContractStore(outStore).
 		WithSkillCompositionService(skillCompSvc).
 		WithSkillIOService(skillIOSvc).
+		WithSkillLinkStore(skillLinkStore).
+		WithClock(nowFn)
+	skillDiscoverySvc := studiocatalog.NewSkillDiscoveryService(skillStore, skillLinkStore, stdUnified.ToolStore()).
+		WithEligibilityService(eligSvc).
+		WithSkillCompositionService(skillCompSvc).
+		WithSkillVersionService(skillVersionSvc).
+		WithDependencyBoundaryService(depBoundarySvc).
+		WithCatalogStore(stdUnified.CatalogStore()).
+		WithToolCallStore(callStore).
 		WithClock(nowFn)
 
 	ws := &UnifiedCMDRWorkspace{
@@ -430,6 +443,7 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		StudioToolCallStore:       callStore,
 		StudioToolOutputStore:     outStore,
 		StudioSkillStore:          skillStore,
+		StudioSkillLinkStore:      skillLinkStore,
 		StudioCatalogSvc:          catalogSvc,
 		StudioLibraryFacade:       libraryFacade,
 		StudioDependencySvc:       depBoundarySvc,
@@ -448,14 +462,17 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 		StudioSkillCompositionSvc: skillCompSvc,
 		StudioSkillIOSvc:          skillIOSvc,
 		StudioSkillVersionSvc:     skillVersionSvc,
+		StudioSkillDiscoverySvc:   skillDiscoverySvc,
 	}
-	skillSvc.WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+	returnAuthResolver := func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
 		env := strings.TrimSpace(envRef)
 		if env == "" {
 			env = auth.EnvironmentID
 		}
 		return ws.newScopeReturnAuthorizer(ctx, auth.PrincipalID, auth.TenantID, env, &auth, nil), unifiedCMDRRegistry
-	})
+	}
+	skillSvc.WithConsumerReturnAuthorizerResolver(returnAuthResolver)
+	skillDiscoverySvc.WithConsumerReturnAuthorizerResolver(returnAuthResolver)
 	return ws, nil
 }
 
@@ -954,6 +971,7 @@ func (u *UnifiedCMDRWorkspace) NewUnifiedCMDRHTTPHandler(cfg UnifiedCMDRHTTPConf
 		SkillCompositionSvc: u.StudioSkillCompositionSvc,
 		SkillIOSvc:          u.StudioSkillIOSvc,
 		SkillVersionSvc:     u.StudioSkillVersionSvc,
+		SkillDiscoverySvc:   u.StudioSkillDiscoverySvc,
 		ReturnRouteAuthorizerResolver: func(ctx context.Context, auth studiocatalog.AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
 			env := strings.TrimSpace(envRef)
 			if env == "" {

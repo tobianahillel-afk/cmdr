@@ -27,6 +27,12 @@ func (h *studioHTTPHandler) serveSkillGet(
 
 	if p == "/studio/skills" {
 		stateFilter := SkillFunctionalState(strings.TrimSpace(q.Get("state")))
+		queryFilter := strings.TrimSpace(q.Get("q"))
+		ownerFilter := strings.TrimSpace(q.Get("owner"))
+		consumerFilter := strings.TrimSpace(q.Get("consumer"))
+		riskFilter := strings.TrimSpace(q.Get("risk"))
+		availFilter := strings.TrimSpace(q.Get("availability"))
+
 		skills, errEnv := h.cfg.SkillSvc.ListSkills(ctx, auth, auth.TenantID, stateFilter, corrID)
 		if errEnv != nil {
 			if wantsJSON {
@@ -40,26 +46,71 @@ func (h *studioHTTPHandler) serveSkillGet(
 			writeStudioErrorEnvelope(w, errEnv)
 			return
 		}
+
+		var discoveryRes *DiscoverSkillsResult
+		if h.cfg.SkillDiscoverySvc != nil {
+			discReq := DiscoverSkillsRequest{
+				TenantRef:         auth.TenantID,
+				EnvironmentID:     auth.EnvironmentID,
+				Query:             queryFilter,
+				OwnerID:           ownerFilter,
+				ConsumerProduct:   consumerFilter,
+				Availability:      availFilter,
+				IncludeDeprecated: true,
+				AIEnabled:         false,
+				CorrelationID:     corrID,
+				SkipAudit:         true,
+			}
+			if stateFilter != "" {
+				discReq.States = []SkillFunctionalState{stateFilter}
+			}
+			if riskFilter != "" {
+				discReq.RiskLevels = []RiskClassification{RiskClassification(strings.ToLower(riskFilter))}
+			}
+			dRes, dErr := h.cfg.SkillDiscoverySvc.DiscoverSkills(attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID), auth, discReq)
+			if dErr != nil {
+				if wantsJSON {
+					writeStudioErrorEnvelope(w, dErr)
+					return
+				}
+				if dErr.HTTPStatus == http.StatusForbidden {
+					writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", dErr.Message, dErr.CorrelationID))
+					return
+				}
+				writeStudioErrorEnvelope(w, dErr)
+				return
+			}
+			discoveryRes = dRes
+		}
+
 		hasPartial := false
 		for _, sk := range skills {
 			if sk.FunctionalState == SkillStatePartial {
 				hasPartial = true
 			}
 		}
+		if discoveryRes != nil && discoveryRes.UIState == "partial" {
+			hasPartial = true
+		}
 		eff := ""
 		switch {
 		case offline:
 			eff = "offline"
+		case discoveryRes != nil && (queryFilter != "" || ownerFilter != "" || consumerFilter != "" || riskFilter != "" || availFilter != "") && len(discoveryRes.Items) == 0:
+			eff = "empty"
 		case len(skills) == 0:
 			eff = "empty"
 		case hasPartial:
 			eff = "partial"
+		case discoveryRes != nil && discoveryRes.UIState == "stale":
+			eff = "stale"
 		}
 		if wantsJSON {
 			writeStudioJSON(w, http.StatusOK, map[string]any{
 				"tenant_id":                         auth.TenantID,
 				"environment_id":                    auth.EnvironmentID,
 				"skills":                            skills,
+				"discovery":                         discoveryRes,
 				"is_executable":                     false,
 				"tool_invoke_permissions_inherited": false,
 				"deployment_deferred_std4":          true,
@@ -68,7 +119,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 			})
 			return
 		}
-		writeStudioHTML(w, http.StatusOK, renderStudioSkillsListHTML(auth, skills, string(stateFilter), eff, corrID, csrfTok, retPath, noticeCode, offline))
+		writeStudioHTML(w, http.StatusOK, renderStudioSkillsListHTML(auth, skills, discoveryRes, string(stateFilter), queryFilter, ownerFilter, consumerFilter, riskFilter, availFilter, eff, corrID, csrfTok, retPath, noticeCode, offline))
 		return
 	}
 
@@ -114,12 +165,14 @@ func (h *studioHTTPHandler) serveSkillGet(
 	var versionDetail *SkillVersionDetailView
 	var compat *SkillCompatibilityAssessmentResult
 	var comparison *CompareSkillVersionsResult
+	var reuseInsp *SkillReuseInspectionResult
 	compareWith := strings.TrimSpace(q.Get("compare_with"))
+	consumerParam := strings.TrimSpace(q.Get("consumer"))
 	inspectEnv := auth.EnvironmentID
 	if strings.TrimSpace(skill.EnvironmentID) != "" {
 		inspectEnv = strings.TrimSpace(skill.EnvironmentID)
 	}
-	if h.cfg.SkillCompositionSvc != nil || h.cfg.SkillIOSvc != nil || h.cfg.SkillVersionSvc != nil {
+	if h.cfg.SkillCompositionSvc != nil || h.cfg.SkillIOSvc != nil || h.cfg.SkillVersionSvc != nil || h.cfg.SkillDiscoverySvc != nil {
 		ctxWithConsumer := attachVerifiedStudioConsumerContext(ctx, auth, inspectEnv)
 		if h.cfg.SkillCompositionSvc != nil {
 			if cg, cgErr := h.cfg.SkillCompositionSvc.InspectSkillCompositionGraph(ctxWithConsumer, auth, InspectSkillCompositionRequest{
@@ -205,6 +258,34 @@ func (h *studioHTTPHandler) serveSkillGet(
 			writeStudioErrorEnvelope(w, env)
 			return
 		}
+		if h.cfg.SkillDiscoverySvc != nil {
+			ri, riErr := h.cfg.SkillDiscoverySvc.InspectSkillReuse(ctxWithConsumer, auth, InspectSkillReuseRequest{
+				TenantRef:       auth.TenantID,
+				EnvironmentID:   inspectEnv,
+				SkillID:         skill.ID,
+				Version:         skill.Version.SemVer,
+				ConsumerProduct: consumerParam,
+				AIEnabled:       false,
+				CorrelationID:   corrID,
+				SkipAudit:       true,
+			})
+			if riErr != nil {
+				if consumerParam != "" {
+					if wantsJSON {
+						writeStudioErrorEnvelope(w, riErr)
+						return
+					}
+					if riErr.HTTPStatus == http.StatusForbidden {
+						writeStudioHTML(w, http.StatusForbidden, renderStudioDeniedHTML(auth, "Permission Denied", riErr.Message, riErr.CorrelationID))
+						return
+					}
+					writeStudioErrorEnvelope(w, riErr)
+					return
+				}
+			} else {
+				reuseInsp = ri
+			}
+		}
 	}
 
 	eff := ""
@@ -219,6 +300,8 @@ func (h *studioHTTPHandler) serveSkillGet(
 		eff = ioContract.UIState
 	case compat != nil && compat.UIState != "" && compat.UIState != "ready":
 		eff = compat.UIState
+	case reuseInsp != nil && reuseInsp.UIState != "" && reuseInsp.UIState != "ready":
+		eff = reuseInsp.UIState
 	}
 	if wantsJSON {
 		skillResp := skill.Clone()
@@ -234,6 +317,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 			"version_detail":                    versionDetail,
 			"compatibility":                     compat,
 			"comparison":                        comparison,
+			"reuse_inspection":                  reuseInsp,
 			"no_silent_upgrade":                 true,
 			"composition_is_not_orchestration":  true,
 			"raw_secrets_allowed":               false,
@@ -245,7 +329,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 		})
 		return
 	}
-	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, compGraph, ioContract, versionDetail, compat, comparison, eff, corrID, csrfTok, retPath, noticeCode, offline))
+	writeStudioHTML(w, http.StatusOK, renderStudioSkillDetailHTML(auth, skill, versions, valRes, compGraph, ioContract, versionDetail, compat, comparison, reuseInsp, eff, corrID, csrfTok, retPath, noticeCode, offline))
 }
 
 func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Request, p string) {
@@ -1451,6 +1535,334 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			meta.version = updated.Version.SemVer
 		}
 		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"skill": updated, "historical_ref_resolvable": true, "is_executable": false}, fallback, "skill-version-retired")
+
+	case "/studio/skills/discovery/search":
+		if h.cfg.SkillDiscoverySvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill discovery surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID        string                 `json:"environment_id,omitempty"`
+			Query                string                 `json:"query,omitempty"`
+			OwnerID              string                 `json:"owner_id,omitempty"`
+			States               []SkillFunctionalState `json:"states,omitempty"`
+			DiscoveryStates      []SkillDiscoveryState  `json:"discovery_states,omitempty"`
+			PinnedVersion        string                 `json:"pinned_version,omitempty"`
+			RiskLevels           []RiskClassification   `json:"risk_levels,omitempty"`
+			Availability         string                 `json:"availability,omitempty"`
+			ConsumerProduct      string                 `json:"consumer_product,omitempty"`
+			HasNonAIFallbackOnly bool                   `json:"has_non_ai_fallback_only,omitempty"`
+			IncludeDeprecated    bool                   `json:"include_deprecated,omitempty"`
+			ReturnOrigin         string                 `json:"return_origin,omitempty"`
+			AIEnabled            bool                   `json:"ai_enabled,omitempty"`
+			CorrelationID        string                 `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := "/studio/skills"
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctxEnv := reqEnv
+		if ctxEnv == "" {
+			ctxEnv = strings.TrimSpace(auth.EnvironmentID)
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, ctxEnv)
+		res, errEnv := h.cfg.SkillDiscoverySvc.DiscoverSkills(ctx, auth, DiscoverSkillsRequest{
+			TenantRef:            auth.TenantID,
+			EnvironmentID:        reqEnv,
+			Query:                in.Query,
+			OwnerID:              in.OwnerID,
+			States:               in.States,
+			DiscoveryStates:      in.DiscoveryStates,
+			PinnedVersion:        in.PinnedVersion,
+			RiskLevels:           in.RiskLevels,
+			Availability:         in.Availability,
+			ConsumerProduct:      in.ConsumerProduct,
+			HasNonAIFallbackOnly: in.HasNonAIFallbackOnly,
+			IncludeDeprecated:    in.IncludeDeprecated,
+			ReturnOrigin:         in.ReturnOrigin,
+			AIEnabled:            in.AIEnabled,
+			CorrelationID:        in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			params := url.Values{}
+			if strings.TrimSpace(in.Query) != "" {
+				params.Set("q", strings.TrimSpace(in.Query))
+			}
+			if len(in.States) == 1 {
+				params.Set("state", string(in.States[0]))
+			}
+			if strings.TrimSpace(in.OwnerID) != "" {
+				params.Set("owner", strings.TrimSpace(in.OwnerID))
+			}
+			if strings.TrimSpace(in.ConsumerProduct) != "" {
+				params.Set("consumer", strings.TrimSpace(in.ConsumerProduct))
+			}
+			if len(in.RiskLevels) == 1 {
+				params.Set("risk", string(in.RiskLevels[0]))
+			}
+			if strings.TrimSpace(in.Availability) != "" {
+				params.Set("availability", strings.TrimSpace(in.Availability))
+			}
+			if meta.retPath != "" {
+				params.Set("return", meta.retPath)
+			}
+			loc := "/studio/skills"
+			if enc := params.Encode(); enc != "" {
+				loc += "?" + enc
+			}
+			w.Header().Set("Location", loc)
+			writeStudioHTML(w, http.StatusSeeOther, wrapStudioHTMLDoc("CMDR Studio — Skill Discovery Ready", `<main><section data-ui-redirect="true" role="status"><a href="`+escStudio(loc)+`">View Skill Discovery Results</a></section></main>`))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/skills/discovery/compatibility":
+		if h.cfg.SkillDiscoverySvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill discovery surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID         string `json:"environment_id,omitempty"`
+			SkillID               string `json:"skill_id"`
+			Version               string `json:"version,omitempty"`
+			ConsumerProduct       string `json:"consumer_product"`
+			ConsumerObjectRef     string `json:"consumer_object_ref,omitempty"`
+			AcknowledgeDeprecated bool   `json:"acknowledge_deprecated,omitempty"`
+			AIEnabled             bool   `json:"ai_enabled,omitempty"`
+			CorrelationID         string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctxEnv := reqEnv
+		if ctxEnv == "" && h.cfg.SkillSvc != nil && validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			if strings.TrimSpace(in.Version) != "" && isStrictPinnedSkillSemVer(in.Version) {
+				if sk, sErr := h.cfg.SkillSvc.InspectSkillVersion(ctx, auth, auth.TenantID, in.SkillID, in.Version, ""); sErr == nil && sk != nil {
+					ctxEnv = strings.TrimSpace(sk.EnvironmentID)
+				}
+			} else if sk, sErr := h.cfg.SkillSvc.InspectSkill(ctx, auth, auth.TenantID, in.SkillID, ""); sErr == nil && sk != nil {
+				ctxEnv = strings.TrimSpace(sk.EnvironmentID)
+			}
+		}
+		if ctxEnv == "" {
+			ctxEnv = strings.TrimSpace(auth.EnvironmentID)
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, ctxEnv)
+		res, errEnv := h.cfg.SkillDiscoverySvc.AssessSkillConsumerCompatibility(ctx, auth, AssessSkillConsumerCompatibilityRequest{
+			TenantRef:             auth.TenantID,
+			EnvironmentID:         reqEnv,
+			SkillID:               in.SkillID,
+			Version:               in.Version,
+			ConsumerProduct:       in.ConsumerProduct,
+			ConsumerObjectRef:     in.ConsumerObjectRef,
+			AcknowledgeDeprecated: in.AcknowledgeDeprecated,
+			AIEnabled:             in.AIEnabled,
+			CorrelationID:         in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil {
+			meta.version = res.PinnedVersion
+		}
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			backURL := buildStudioRedirectURL(fallback, meta, "skill-discovery-compat-assessed")
+			writeStudioHTML(w, http.StatusOK, renderStudioSkillReuseCompatHTML(auth, res, backURL, meta.retPath))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/skills/links/list":
+		if h.cfg.SkillDiscoverySvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill discovery surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID     string `json:"environment_id,omitempty"`
+			SkillID           string `json:"skill_id,omitempty"`
+			PinnedVersion     string `json:"pinned_version,omitempty"`
+			ConsumerProduct   string `json:"consumer_product,omitempty"`
+			ConsumerObjectRef string `json:"consumer_object_ref,omitempty"`
+			IncludeRevoked    bool   `json:"include_revoked,omitempty"`
+			CorrelationID     string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, true)
+		if !ok {
+			return
+		}
+		fallback := "/studio/skills"
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		res, errEnv := h.cfg.SkillDiscoverySvc.ListConsumerSkillLinks(ctx, auth, ListConsumerSkillLinksRequest{
+			TenantRef:         auth.TenantID,
+			EnvironmentID:     reqEnv,
+			SkillID:           in.SkillID,
+			PinnedVersion:     in.PinnedVersion,
+			ConsumerProduct:   in.ConsumerProduct,
+			ConsumerObjectRef: in.ConsumerObjectRef,
+			IncludeRevoked:    in.IncludeRevoked,
+			CorrelationID:     in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if studioWantsHTMLPost(r, meta.uiFlow) {
+			loc := buildStudioRedirectURL(fallback, meta, "")
+			w.Header().Set("Location", loc)
+			writeStudioHTML(w, http.StatusSeeOther, wrapStudioHTMLDoc("CMDR Studio — Skill Links", `<main><section data-ui-redirect="true" role="status"><a href="`+escStudio(loc)+`">View Skill Links</a></section></main>`))
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, res)
+
+	case "/studio/skills/links/create":
+		if h.cfg.SkillDiscoverySvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill discovery surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID         string `json:"environment_id,omitempty"`
+			SkillID               string `json:"skill_id"`
+			PinnedVersion         string `json:"pinned_version"`
+			ConsumerProduct       string `json:"consumer_product"`
+			ConsumerObjectRef     string `json:"consumer_object_ref"`
+			ExplicitConfirmation  bool   `json:"explicit_confirmation"`
+			AcknowledgeDeprecated bool   `json:"acknowledge_deprecated,omitempty"`
+			ReturnOrigin          string `json:"return_origin,omitempty"`
+			Reason                string `json:"reason"`
+			CorrelationID         string `json:"correlation_id,omitempty"`
+			AutoBind              bool   `json:"auto_bind,omitempty"`
+			AutoBindWorkflow      bool   `json:"auto_bind_workflow,omitempty"`
+			AutoBindAgent         bool   `json:"auto_bind_agent,omitempty"`
+			DeployOnLink          bool   `json:"deploy_on_link,omitempty"`
+			RawSecret             string `json:"raw_secret,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		if validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			fallback = "/studio/skills/" + url.PathEscape(in.SkillID)
+		}
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		ctxEnv := reqEnv
+		if ctxEnv == "" && h.cfg.SkillSvc != nil && validateStoreIdentifier(in.SkillID, "skill_id") == nil {
+			if strings.TrimSpace(in.PinnedVersion) != "" && isStrictPinnedSkillSemVer(in.PinnedVersion) {
+				if sk, sErr := h.cfg.SkillSvc.InspectSkillVersion(ctx, auth, auth.TenantID, in.SkillID, in.PinnedVersion, ""); sErr == nil && sk != nil {
+					ctxEnv = strings.TrimSpace(sk.EnvironmentID)
+				}
+			} else if sk, sErr := h.cfg.SkillSvc.InspectSkill(ctx, auth, auth.TenantID, in.SkillID, ""); sErr == nil && sk != nil {
+				ctxEnv = strings.TrimSpace(sk.EnvironmentID)
+			}
+		}
+		if ctxEnv == "" {
+			ctxEnv = strings.TrimSpace(auth.EnvironmentID)
+		}
+		ctx = attachVerifiedStudioConsumerContext(ctx, auth, ctxEnv)
+		res, errEnv := h.cfg.SkillDiscoverySvc.CreateConsumerSkillLink(ctx, auth, CreateConsumerSkillLinkRequest{
+			TenantRef:             auth.TenantID,
+			EnvironmentID:         reqEnv,
+			SkillID:               in.SkillID,
+			PinnedVersion:         in.PinnedVersion,
+			ConsumerProduct:       in.ConsumerProduct,
+			ConsumerObjectRef:     in.ConsumerObjectRef,
+			ExplicitConfirmation:  in.ExplicitConfirmation,
+			AcknowledgeDeprecated: in.AcknowledgeDeprecated,
+			ReturnOrigin:          in.ReturnOrigin,
+			Reason:                in.Reason,
+			CorrelationID:         in.CorrelationID,
+			AutoBind:              in.AutoBind,
+			AutoBindWorkflow:      in.AutoBindWorkflow,
+			AutoBindAgent:         in.AutoBindAgent,
+			DeployOnLink:          in.DeployOnLink,
+			RawSecret:             in.RawSecret,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if res != nil && res.Link != nil {
+			meta.version = res.Link.PinnedVersion
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusCreated, res, fallback, "skill-link-created")
+
+	case "/studio/skills/links/revoke":
+		if h.cfg.SkillDiscoverySvc == nil {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeAssetNotFound, "skill discovery surface not configured", GenerateCorrelationID(), http.StatusNotFound, false))
+			return
+		}
+		type reqT struct {
+			EnvironmentID    string `json:"environment_id,omitempty"`
+			LinkID           string `json:"link_id"`
+			ExpectedRevision uint64 `json:"expected_revision"`
+			Reason           string `json:"reason"`
+			CorrelationID    string `json:"correlation_id,omitempty"`
+		}
+		var in reqT
+		ctx, auth, meta, ok := h.authenticatePost(w, r, &in, false)
+		if !ok {
+			return
+		}
+		fallback := studioFallbackPathForRoute(p, meta)
+		reqEnv, envErr := validateOptionalStudioEnv(auth, in.EnvironmentID, in.CorrelationID)
+		if envErr != nil {
+			writeStudioPostError(w, r, auth, meta, envErr, fallback)
+			return
+		}
+		updated, errEnv := h.cfg.SkillDiscoverySvc.RevokeConsumerSkillLink(ctx, auth, RevokeConsumerSkillLinkRequest{
+			TenantRef:        auth.TenantID,
+			EnvironmentID:    reqEnv,
+			LinkID:           in.LinkID,
+			ExpectedRevision: in.ExpectedRevision,
+			Reason:           in.Reason,
+			CorrelationID:    in.CorrelationID,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		target := fallback
+		if updated != nil && validateStoreIdentifier(updated.SkillID, "skill_id") == nil {
+			target = "/studio/skills/" + url.PathEscape(updated.SkillID)
+			meta.version = updated.PinnedVersion
+		}
+		writeStudioPostSuccess(w, r, meta, http.StatusOK, map[string]any{"link": updated, "non_destructive_revocation": true, "is_executable": false}, target, "skill-link-revoked")
 	}
 }
 
@@ -1555,16 +1967,21 @@ func renderSkillParamTableHTML(heading string, params []Parameter) string {
 func renderStudioSkillsListHTML(
 	auth AuthContext,
 	skills []*SkillDefinition,
-	stateFilter, uiState, corrID, csrfToken, returnPath, noticeCode string,
+	discoveryRes *DiscoverSkillsResult,
+	stateFilter, queryFilter, ownerFilter, consumerFilter, riskFilter, availFilter, uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
 	var b strings.Builder
-	b.WriteString(renderStudioContextBarHTML(auth, "Skills (CAP-STD-010)", "", returnPath))
+	b.WriteString(renderStudioContextBarHTML(auth, "Skills (CAP-STD-010 / CAP-STD-014)", "", returnPath))
 	b.WriteString(`<main><h1>CMDR Studio Skills</h1>`)
-	b.WriteString(`<p data-executable="false" data-tool-invoke-inherited="false" data-deployment-deferred="STD-4">Skill != Tool != Workflow != Agent. Skill discovery and reuse never inherit Tool invocation permissions and never imply execution authority (REQ-PROD-006 / CAP-STD-010).</p>`)
+	b.WriteString(`<p data-executable="false" data-tool-invoke-inherited="false" data-no-auto-binding="true" data-deployment-deferred="STD-4">Skill != Tool != Workflow != Agent. Skill discovery and reuse never inherit Tool invocation permissions, never auto-bind, and never imply execution authority (REQ-PROD-006 / CAP-STD-010 / CAP-STD-014).</p>`)
 	b.WriteString(renderStudioNoticeBannerHTML(noticeCode))
 	b.WriteString(renderStudioUIStateBannerHTML(uiState, corrID, ""))
-	b.WriteString(`<form method="GET" action="/studio/skills">`)
+	if discoveryRes != nil && discoveryRes.SharedSearchDegraded {
+		b.WriteString(`<section data-shared-search-degraded="true" role="status"><p>` + escStudio(discoveryRes.PartialReason) + `</p></section>`)
+	}
+	b.WriteString(`<form method="GET" action="/studio/skills" data-form="skill-discovery-filter">`)
+	b.WriteString(`<label>Search <input name="q" value="` + escStudio(queryFilter) + `" placeholder="Skill name, ID, purpose (AI off)"></label>`)
 	b.WriteString(`<label>State <select name="state"><option value="">All states</option>`)
 	for _, st := range canonicalSkillLifecycleStates {
 		sel := ""
@@ -1574,10 +1991,65 @@ func renderStudioSkillsListHTML(
 		b.WriteString(`<option value="` + escStudio(string(st)) + `"` + sel + `>` + escStudio(string(st)) + `</option>`)
 	}
 	b.WriteString(`</select></label>`)
+	b.WriteString(`<label>Owner <input name="owner" value="` + escStudio(ownerFilter) + `"></label>`)
+	b.WriteString(`<label>Consumer <select name="consumer"><option value="">Any consumer</option>`)
+	for _, cp := range []string{"command", "investigate", "studio"} {
+		sel := ""
+		if cp == strings.ToLower(consumerFilter) {
+			sel = ` selected`
+		}
+		b.WriteString(`<option value="` + cp + `"` + sel + `>` + cp + `</option>`)
+	}
+	b.WriteString(`</select></label>`)
+	b.WriteString(`<label>Risk <select name="risk"><option value="">Any risk</option>`)
+	for _, rl := range []string{"low", "medium", "high", "critical"} {
+		sel := ""
+		if rl == strings.ToLower(riskFilter) {
+			sel = ` selected`
+		}
+		b.WriteString(`<option value="` + rl + `"` + sel + `>` + rl + `</option>`)
+	}
+	b.WriteString(`</select></label>`)
+	b.WriteString(`<label>Availability <select name="availability"><option value="">Any availability</option>`)
+	for _, av := range []string{"available", "partial", "unavailable", "deprecated", "restricted"} {
+		sel := ""
+		if av == strings.ToLower(availFilter) {
+			sel = ` selected`
+		}
+		b.WriteString(`<option value="` + av + `"` + sel + `>` + av + `</option>`)
+	}
+	b.WriteString(`</select></label>`)
 	if returnPath != "" {
 		b.WriteString(`<input type="hidden" name="return" value="` + escStudio(returnPath) + `">`)
 	}
 	b.WriteString(`<button type="submit">Filter</button></form>`)
+	if discoveryRes != nil {
+		b.WriteString(`<section aria-label="Skill Discovery Metrics" data-capability="CAP-STD-014" data-deterministic-only="true" data-ai-required="false">`)
+		b.WriteString(`<p>Visible Skills: ` + fmt.Sprintf("%d", discoveryRes.TotalVisible) + ` | Explicit Reuse Links: ` + fmt.Sprintf("%d", discoveryRes.Metrics.ExplicitReuseLinkCount) + ` | Deprecated Reuse: ` + fmt.Sprintf("%d", discoveryRes.Metrics.DeprecatedReuseCount) + ` | Compatibility Failures: ` + fmt.Sprintf("%d", discoveryRes.Metrics.CompatibilityFailureCount) + ` | Silent-Binding Violations Blocked: ` + fmt.Sprintf("%d", discoveryRes.Metrics.SilentBindingViolationCount) + `</p>`)
+		b.WriteString(`<table><thead><tr><th>Skill</th><th>Owner</th><th>Lifecycle</th><th>Discovery State</th><th>Risk</th><th>Version</th><th>Deps</th><th>Tool Auth (Independent)</th><th>Active Links</th></tr></thead><tbody>`)
+		for _, item := range discoveryRes.Items {
+			ownerDisp := item.Owner.DisplayName
+			if item.Owner.IsUnknown || strings.TrimSpace(ownerDisp) == "" {
+				ownerDisp = "owner unknown"
+			}
+			toolAuthLbl := "authorized"
+			if !item.AllToolDepsAuthorized {
+				toolAuthLbl = "independent-permission-required (tool-invoke-not-inherited)"
+			}
+			b.WriteString(`<tr data-discovery-state="` + escStudio(string(item.DiscoveryState)) + `">`)
+			b.WriteString(`<td><a href="` + escStudio(item.InspectPath) + `">` + escStudio(item.DisplayName) + ` (` + escStudio(item.SkillID) + `)</a></td>`)
+			b.WriteString(`<td>` + escStudio(ownerDisp) + `</td>`)
+			b.WriteString(`<td>` + escStudio(string(item.LifecycleState)) + `</td>`)
+			b.WriteString(`<td>` + escStudio(string(item.DiscoveryState)) + `</td>`)
+			b.WriteString(`<td>` + escStudio(string(item.RiskClassification)) + `</td>`)
+			b.WriteString(`<td>` + escStudio(item.PinnedVersion) + `</td>`)
+			b.WriteString(`<td>` + fmt.Sprintf("%d total / %d missing", item.DependencyCount, item.MissingDependencyCount) + `</td>`)
+			b.WriteString(`<td>` + escStudio(toolAuthLbl) + `</td>`)
+			b.WriteString(`<td>` + fmt.Sprintf("%d", item.ActiveConsumerLinkCount) + `</td>`)
+			b.WriteString(`</tr>`)
+		}
+		b.WriteString(`</tbody></table></section>`)
+	}
 	b.WriteString(`<table><thead><tr><th>Skill</th><th>Owner</th><th>State</th><th>Version</th><th>AI / Non-AI Fallback</th><th>Deps</th></tr></thead><tbody>`)
 	for _, sk := range skills {
 		if sk == nil {
@@ -1659,6 +2131,7 @@ func renderStudioSkillDetailHTML(
 	versionDetail *SkillVersionDetailView,
 	compat *SkillCompatibilityAssessmentResult,
 	comparison *CompareSkillVersionsResult,
+	reuseInsp *SkillReuseInspectionResult,
 	uiState, corrID, csrfToken, returnPath, noticeCode string,
 	offline bool,
 ) string {
@@ -2182,6 +2655,86 @@ func renderStudioSkillDetailHTML(
 			b.WriteString(`</section>`)
 		}
 
+		if reuseInsp != nil {
+			envHidden := ""
+			if strings.TrimSpace(skill.EnvironmentID) != "" {
+				envHidden = `<input type="hidden" name="environment_id" value="` + escStudio(skill.EnvironmentID) + `">`
+			}
+			b.WriteString(`<section aria-label="Skill Discovery, Reuse and Consumer Linking" data-capability="CAP-STD-014" data-discovery-state="` + escStudio(string(reuseInsp.DiscoveryState)) + `" data-visibility-distinct-from-tool-auth="true" data-no-auto-binding="true" data-no-silent-upgrade="true" data-tool-invoke-inherited="false" data-deployment-deferred="STD-4">`)
+			b.WriteString(`<h2>Skill Discovery, Reuse &amp; Consumer Linking (CAP-STD-014)</h2>`)
+			b.WriteString(`<p>Discovery State: <strong>` + escStudio(string(reuseInsp.DiscoveryState)) + `</strong> | Availability: <strong>` + escStudio(reuseInsp.AvailabilityStatus) + `</strong> | Risk: <strong>` + escStudio(string(reuseInsp.RiskClassification)) + `</strong> | Visibility != Tool Auth: <strong>true</strong> | Tool Invoke Inherited: <strong>false</strong> | AI Required: <strong>false</strong></p>`)
+			if len(reuseInsp.MissingDependencies) > 0 {
+				b.WriteString(`<p data-discovery-missing-deps="true" role="alert">Missing / Unavailable Dependencies (no silent substitution): ` + escStudio(strings.Join(reuseInsp.MissingDependencies, ", ")) + `</p>`)
+			}
+			if !reuseInsp.AllToolDependenciesAuthorized && len(reuseInsp.MissingToolPermissions) > 0 {
+				b.WriteString(`<p data-tool-auth-distinct="true" role="note">Skill is visible, but independent Tool invocation permissions are absent: ` + escStudio(strings.Join(reuseInsp.MissingToolPermissions, ", ")) + ` (tool-invoke-not-inherited).</p>`)
+			}
+			if len(reuseInsp.DependencyPreviews) > 0 {
+				b.WriteString(`<h3>Dependency Preview &amp; Independent Tool Authorization</h3><table><thead><tr><th>Kind</th><th>Ref</th><th>Version</th><th>Required</th><th>Status</th><th>Tool Auth</th><th>Missing Tool Perms</th><th>Reason</th></tr></thead><tbody>`)
+				for _, dp := range reuseInsp.DependencyPreviews {
+					b.WriteString(`<tr><td>` + escStudio(dp.Kind) + `</td><td>` + escStudio(dp.RefID) + `</td><td>` + escStudio(dp.PinnedVersion) + `</td><td>` + fmt.Sprintf("%t", dp.Required) + `</td><td>` + escStudio(dp.Status) + `</td><td>` + escStudio(dp.ToolAuthStatus) + `</td><td>` + escStudio(strings.Join(dp.MissingToolPermissions, ", ")) + `</td><td>` + escStudio(dp.Reason) + `</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+			}
+			if len(reuseInsp.Suggestions) > 0 {
+				b.WriteString(`<h3>Deterministic Compatibility Suggestions (AI Off)</h3><table data-ai-required="false" data-auto-applied="false"><thead><tr><th>Category</th><th>Summary</th><th>Action Hint</th><th>Auto-Applied</th></tr></thead><tbody>`)
+				for _, sg := range reuseInsp.Suggestions {
+					b.WriteString(`<tr><td>` + escStudio(sg.Category) + `</td><td>` + escStudio(sg.Summary) + `</td><td>` + escStudio(sg.ActionHint) + `</td><td>false</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+			}
+			b.WriteString(`<h3>Active Explicit Consumer Reuse Links</h3>`)
+			if reuseInsp.PermissionFilteredLinksCount > 0 {
+				b.WriteString(`<p data-permission-filtered-links="` + fmt.Sprintf("%d", reuseInsp.PermissionFilteredLinksCount) + `">Additional consumer links exist in other tenant environments outside your current scope (count=` + fmt.Sprintf("%d", reuseInsp.PermissionFilteredLinksCount) + `; details masked).</p>`)
+			}
+			canManageLinks := auth.HasPermission(PermStudioSkillManage)
+			lDis := studioDisabledAttr(offline)
+			if len(reuseInsp.ActiveLinks) == 0 {
+				b.WriteString(`<p>No active explicit consumer reuse links for this pinned version.</p>`)
+			} else {
+				b.WriteString(`<table><thead><tr><th>Link ID</th><th>Consumer</th><th>Consumer Object</th><th>Pinned Version</th><th>Snapshot</th><th>Live Drift</th><th>Action</th></tr></thead><tbody>`)
+				for _, lnk := range reuseInsp.ActiveLinks {
+					b.WriteString(`<tr><td>` + escStudio(lnk.LinkID) + `</td><td>` + escStudio(lnk.ConsumerProduct) + ` (` + escStudio(lnk.ConsumerOwner) + `)</td><td>` + escStudio(lnk.ConsumerObjectRef) + `</td><td>` + escStudio(lnk.PinnedVersion) + `</td><td>` + escStudio(string(lnk.CompatibilitySnapshot.DiscoveryState)) + `</td><td>` + escStudio(lnk.LiveDriftNotice) + `</td><td>`)
+					if canManageLinks {
+						b.WriteString(`<form method="POST" action="/studio/skills/links/revoke" data-form="skill-link-revoke">`)
+						b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+						b.WriteString(envHidden)
+						b.WriteString(`<input type="hidden" name="link_id" value="` + escStudio(lnk.LinkID) + `">`)
+						b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", lnk.Revision) + `">`)
+						b.WriteString(`<input name="reason" placeholder="Revocation reason" required><button type="submit"` + lDis + `>Revoke Link</button></form>`)
+					} else {
+						b.WriteString(`read-only`)
+					}
+					b.WriteString(`</td></tr>`)
+				}
+				b.WriteString(`</tbody></table>`)
+			}
+			b.WriteString(`<h3>Assess Consumer Compatibility (Class 1, AI Off)</h3><form method="POST" action="/studio/skills/discovery/compatibility" data-form="skill-discovery-compat">`)
+			b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+			b.WriteString(envHidden)
+			b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+			b.WriteString(`<input type="hidden" name="version" value="` + escStudio(skill.Version.SemVer) + `">`)
+			b.WriteString(`<label>Consumer Product <select name="consumer_product" required><option value="investigate">investigate</option><option value="command">command</option><option value="studio">studio</option></select></label>`)
+			b.WriteString(`<label>Consumer Object Ref <input name="consumer_object_ref" placeholder="case:case-001"></label>`)
+			b.WriteString(`<label>Acknowledge Deprecated <select name="acknowledge_deprecated"><option value="false">false</option><option value="true">true</option></select></label>`)
+			b.WriteString(`<button type="submit">Assess Compatibility (AI Off)</button></form>`)
+			if canManageLinks {
+				b.WriteString(`<h3>Create Explicit Consumer Reuse Link (Class 2, No Auto-Binding)</h3><form method="POST" action="/studio/skills/links/create" data-form="skill-link-create">`)
+				b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
+				b.WriteString(envHidden)
+				b.WriteString(`<input type="hidden" name="skill_id" value="` + escStudio(skill.ID) + `">`)
+				b.WriteString(`<input type="hidden" name="pinned_version" value="` + escStudio(skill.Version.SemVer) + `">`)
+				b.WriteString(`<label>Consumer Product <select name="consumer_product" required><option value="investigate">investigate</option><option value="command">command</option><option value="studio">studio</option></select></label>`)
+				b.WriteString(`<label>Consumer Object Ref <input name="consumer_object_ref" placeholder="case:case-001" required></label>`)
+				b.WriteString(`<label>Explicit Confirmation <select name="explicit_confirmation" required><option value="true">true</option><option value="false">false</option></select></label>`)
+				b.WriteString(`<label>Acknowledge Deprecated <select name="acknowledge_deprecated"><option value="false">false</option><option value="true">true</option></select></label>`)
+				b.WriteString(`<label>Return Origin <input name="return_origin" value="` + escStudio(returnPath) + `"></label>`)
+				b.WriteString(`<label>Reason <input name="reason" required></label>`)
+				b.WriteString(`<button type="submit"` + lDis + `>Create Explicit Reuse Link</button></form>`)
+			}
+			b.WriteString(`</section>`)
+		}
+
 		b.WriteString(`<section aria-label="Provenance and Audit Trail"><h2>Provenance &amp; Audit Trail</h2>`)
 		b.WriteString(`<p>Created By: ` + escStudio(skill.Provenance.CreatedBy) + ` | Updated By: ` + escStudio(skill.Provenance.UpdatedBy) + ` | Chain: ` + escStudio(strings.Join(skill.Provenance.ProvenanceChain, " -> ")) + `</p>`)
 		if len(skill.AuditTrail) > 0 {
@@ -2442,4 +2995,46 @@ func renderStudioSkillIOSuggestionsHTML(auth AuthContext, res *SkillIOMappingSug
 	b.WriteString(`<p><a data-action="back-to-surface" href="` + escStudio(backURL) + `">Return to Skill Detail</a></p>`)
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Skill I/O Mapping Suggestions", b.String())
+}
+
+func renderStudioSkillReuseCompatHTML(auth AuthContext, res *SkillConsumerCompatibilityResult, backURL, returnPath string) string {
+	var b strings.Builder
+	activeObj := ""
+	if res != nil {
+		activeObj = res.SkillID + "@" + res.PinnedVersion
+	}
+	b.WriteString(renderStudioContextBarHTML(auth, "Skill Reuse Compatibility (CAP-STD-014)", activeObj, returnPath))
+	b.WriteString(`<main id="studio-main">`)
+	if res == nil {
+		b.WriteString(`<section data-capability="CAP-STD-014" data-reuse-compat-result="true"><p>No compatibility assessment available.</p></section>`)
+	} else {
+		b.WriteString(`<section aria-label="Skill Consumer Reuse Compatibility" data-capability="CAP-STD-014" data-reuse-compat-result="true" data-discovery-state="` + escStudio(string(res.DiscoveryState)) + `" data-compatible="` + fmt.Sprintf("%t", res.CompatibleForLinking) + `" data-tool-invoke-inherited="false" data-no-auto-binding="true" data-deterministic-only="true">`)
+		b.WriteString(`<h1>Skill Reuse Compatibility (AI Off) — ` + escStudio(res.SkillID) + `@` + escStudio(res.PinnedVersion) + `</h1>`)
+		b.WriteString(`<p>Consumer: <strong>` + escStudio(res.ConsumerProduct) + ` (` + escStudio(res.ConsumerOwner) + `)</strong> | Discovery State: <strong>` + escStudio(string(res.DiscoveryState)) + `</strong> | Compatible for Linking: <strong>` + fmt.Sprintf("%t", res.CompatibleForLinking) + `</strong> | Tool Invoke Inherited: <strong>false</strong> | Silent Upgrade Blocked: <strong>true</strong></p>`)
+		if len(res.BlockingReasons) > 0 {
+			b.WriteString(`<h2>Blocking Reasons</h2><ul data-blocking-reasons="true" role="alert">`)
+			for _, br := range res.BlockingReasons {
+				b.WriteString(`<li>` + escStudio(br) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		if len(res.Warnings) > 0 {
+			b.WriteString(`<h2>Warnings</h2><ul data-warnings="true" role="note">`)
+			for _, w := range res.Warnings {
+				b.WriteString(`<li>` + escStudio(w) + `</li>`)
+			}
+			b.WriteString(`</ul>`)
+		}
+		if len(res.Suggestions) > 0 {
+			b.WriteString(`<h2>Deterministic Suggestions (AI Off)</h2><table data-ai-required="false" data-auto-applied="false"><thead><tr><th>Category</th><th>Summary</th><th>Action Hint</th><th>Auto-Applied</th></tr></thead><tbody>`)
+			for _, sg := range res.Suggestions {
+				b.WriteString(`<tr><td>` + escStudio(sg.Category) + `</td><td>` + escStudio(sg.Summary) + `</td><td>` + escStudio(sg.ActionHint) + `</td><td>false</td></tr>`)
+			}
+			b.WriteString(`</tbody></table>`)
+		}
+		b.WriteString(`</section>`)
+	}
+	b.WriteString(`<p><a data-action="back-to-surface" href="` + escStudio(backURL) + `">Return to Skill Detail</a></p>`)
+	b.WriteString(`</main>`)
+	return wrapStudioHTMLDoc("CMDR Studio — Skill Reuse Compatibility", b.String())
 }

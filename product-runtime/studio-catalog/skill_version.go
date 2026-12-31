@@ -451,6 +451,7 @@ type SkillVersionService struct {
 	boundaries      *DependencyBoundaryService
 	compositionSvc  *SkillCompositionService
 	ioSvc           *SkillIOService
+	linkStore       SkillLinkStore
 	now             func() time.Time
 
 	mu     sync.RWMutex
@@ -493,6 +494,15 @@ func (s *SkillVersionService) WithSkillCompositionService(comp *SkillComposition
 func (s *SkillVersionService) WithSkillIOService(ioSvc *SkillIOService) *SkillVersionService {
 	if s != nil {
 		s.ioSvc = ioSvc
+	}
+	return s
+}
+
+// WithSkillLinkStore attaches the CAP-STD-014 SkillLinkStore so version impact assessment includes
+// live explicit consumer reuse links (and opaque PermissionFilteredConsumers counts for out-of-env links).
+func (s *SkillVersionService) WithSkillLinkStore(linkStore SkillLinkStore) *SkillVersionService {
+	if s != nil {
+		s.linkStore = linkStore
 	}
 	return s
 }
@@ -1648,6 +1658,58 @@ func (s *SkillVersionService) evaluateConsumersForSkill(
 		})
 	}
 
+	explicitLinkCount := 0
+	if s.linkStore != nil {
+		if links, err := s.linkStore.ListBySkill(ctx, tenantID, sk.ID); err == nil {
+			for _, l := range links {
+				if l == nil || l.Status != ConsumerSkillLinkActive || l.PinnedVersion != sk.Version.SemVer {
+					continue
+				}
+				if !EnvironmentVisibleToCaller(auth, l.EnvironmentID) {
+					filtered++
+					continue
+				}
+				explicitLinkCount++
+				ref := fmt.Sprintf("%s:%s", l.ConsumerProduct, l.ConsumerObjectRef)
+				status := "compatible"
+				note := fmt.Sprintf("Explicit consumer link (%s) pins exact version %s (zero silent upgrade).", l.LinkID, sk.Version.SemVer)
+				switch sk.FunctionalState {
+				case SkillStateDeprecated:
+					status = "deprecated-pinned"
+					note = fmt.Sprintf("Explicit consumer link (%s) pins deprecated version %s; exact pin retained without silent upgrade.", l.LinkID, sk.Version.SemVer)
+				case SkillStateSuperseded:
+					status = "superseded-pinned"
+					note = fmt.Sprintf("Explicit consumer link (%s) pins superseded version %s (replacement: %s); zero silent upgrade.", l.LinkID, sk.Version.SemVer, sk.SupersededBy)
+					staleRefs = append(staleRefs, ref)
+				case SkillStateRetiredReference:
+					status = "retired-pinned"
+					note = fmt.Sprintf("Explicit consumer link (%s) pins retired-reference version %s (read-only historical ref).", l.LinkID, sk.Version.SemVer)
+					staleRefs = append(staleRefs, ref)
+				case SkillStateDisabled:
+					status = "disabled-pinned"
+					note = fmt.Sprintf("Explicit consumer link (%s) pins disabled version %s; explicit review required.", l.LinkID, sk.Version.SemVer)
+					staleRefs = append(staleRefs, ref)
+				case SkillStateDraft, SkillStatePartial:
+					status = "incompatible"
+					note = fmt.Sprintf("Explicit consumer link (%s) references version %s in state %q.", l.LinkID, sk.Version.SemVer, sk.FunctionalState)
+				}
+				if targetCmp != nil && targetCmp.HasBreakingChanges {
+					status = "incompatible"
+					note = fmt.Sprintf("Migrating explicit consumer link %s (%s) to %s introduces %d breaking change(s); explicit consumer update required.", l.LinkID, ref, targetCmp.ToVersion, len(targetCmp.BreakingChanges))
+				}
+				items = append(items, SkillConsumerCompatibilityItem{
+					ConsumerKind:             "explicit-link",
+					ConsumerRef:              ref,
+					PinnedVersion:            l.PinnedVersion,
+					Status:                   status,
+					ReproducibilityPreserved: true,
+					SilentUpgradeBlocked:     true,
+					Note:                     note,
+				})
+			}
+		}
+	}
+
 	for _, dc := range sk.IntendedConsumers {
 		prod := strings.TrimSpace(dc)
 		if prod == "" {
@@ -1683,7 +1745,7 @@ func (s *SkillVersionService) evaluateConsumersForSkill(
 			Note:                     note,
 		})
 	}
-	if parentCount == 0 && len(sk.IntendedConsumers) == 0 {
+	if parentCount == 0 && explicitLinkCount == 0 && len(sk.IntendedConsumers) == 0 {
 		unresolved = append(unresolved, "no-declared-or-live-consumers")
 	}
 	sort.Strings(staleRefs)
