@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-014A-DISCOVERY",
+  "result": "VERIFIED",
+  "implementation_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
+  "final_validated_head": "4c5d4875082b2601426eb22ebf77c1577e148833",
+  "pull_request": 290,
+  "evidence": {
+    "push_run": 52945683745,
+    "pull_request_run": 52938259566,
+    "contract": "STUDIO-SKILL-DISCOVERY-REUSE-CONSUMER-LINKING-V1",
+    "fixtures": 10,
+    "negative_fixtures": 10,
+    "runtime_files": 65,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 90.77,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "Net-new CAP-STD-014 (Skill Discovery, Reuse and Consumer Linking, OBJ-SKILL, OBJ-VERSION, STD-LIB-001, STD-SKL-001, 0 OPEN-*) implemented and verified in PR #290 at post-squash main 4c5d4875082b2601426eb22ebf77c1577e148833 (tree 8b2d54f04c1910a6b24185ef6af14186078130e7), completing all 16/16 CMDR Studio STD-1 capabilities",
+    "PR #290 engineering-kernel PR run (52938259566), engineering-kernel-full PR run (52938259568), post-merge main engineering-kernel (52945683745) and engineering-kernel-full (52945683830) all verified success (studio-catalog 90.1%, 330 top-level tests, global 90.77%, gosec 0 findings, secret-scan 0 findings)",
+    "All 6 canonical §14 states (visible, compatible, incompatible, partial, restricted, deprecated) with unified precedence; strict separation of Skill visibility vs Tool invoke authorization (ToolInvokePermissionsInherited=false); shared evaluateToolRuntimeHealthProof + all 3 Settings dependency sources (ProviderRefs, Dependencies, CAP-STD-015 bindings); durable FileSkillLinkStore (studio/skill-links.json) with crypto/rand IDs, CAS revocation, environment isolation & live CAP-STD-013 consumer link impact; anti-auto-binding/anti-silent-upgrade/deferred STD-2/3/4 guards; server-authorized HTTP/HTML/PRG CSRF routes with lossless filter preservation & anti-evasion GET/PRG audit; permanent 5-verb REQ-PROD-006 400 execution-blocked guard",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E10-STD-020A-GRAPH"
+  ]
+}

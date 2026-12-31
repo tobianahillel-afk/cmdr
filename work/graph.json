@@ -3720,7 +3720,7 @@
       "id": "E10-STD-014A-DISCOVERY",
       "title": "Implement CAP-STD-014 Skill Discovery, Reuse and Consumer Linking (studio-catalog-runtime)",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-001D-LEDGER",
         "E10-STD-010A-SKILL",
@@ -3728,13 +3728,15 @@
         "E10-STD-012A-IO",
         "E10-STD-013A-VERSION"
       ],
-      "unlocks": []
+      "unlocks": [
+        "E10-STD-020A-GRAPH"
+      ]
     },
     {
       "id": "E10-STD-001I-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-001 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-001H-REVERIFY"
       ],
@@ -3744,7 +3746,7 @@
       "id": "E10-STD-002G-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-002 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-002F-REVERIFY"
       ],
@@ -3754,7 +3756,7 @@
       "id": "E10-STD-003O-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-003 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-003N-REVERIFY"
       ],
@@ -3764,7 +3766,7 @@
       "id": "E10-STD-004O-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-004 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-004N-REVERIFY"
       ],
@@ -3774,7 +3776,7 @@
       "id": "E10-STD-005O-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-005 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-005N-REVERIFY"
       ],
@@ -3784,7 +3786,7 @@
       "id": "E10-STD-006E-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-006 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-006D-REVERIFY"
       ],
@@ -3794,7 +3796,7 @@
       "id": "E10-STD-010H-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-010 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-010G-REVERIFY"
       ],
@@ -3804,7 +3806,7 @@
       "id": "E10-STD-011D-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-011 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-011C-REVERIFY"
       ],
@@ -3814,7 +3816,7 @@
       "id": "E10-STD-012C-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-012 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-012B-REVERIFY"
       ],
@@ -3824,7 +3826,7 @@
       "id": "E10-STD-013B-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-013 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-013A-VERSION"
       ],
@@ -3834,9 +3836,22 @@
       "id": "E10-STD-015I-REVERIFY",
       "title": "In-flight runtime-tree reverification for CAP-STD-015 (studio-catalog-runtime) in E10-STD-014A-DISCOVERY",
       "type": "task",
-      "status": "IN_PROGRESS",
+      "status": "ACCEPTED",
       "depends_on": [
         "E10-STD-015H-REVERIFY"
+      ],
+      "unlocks": []
+    },
+    {
+      "id": "E10-STD-020A-GRAPH",
+      "title": "Implement CAP-STD-020 Workflow Steps, Nodes and Dependency Graph (studio-catalog-runtime)",
+      "type": "task",
+      "status": "READY",
+      "depends_on": [
+        "E10-STD-001D-LEDGER",
+        "E10-STD-003A-TOOL",
+        "E10-STD-010A-SKILL",
+        "E10-STD-014A-DISCOVERY"
       ],
       "unlocks": []
     }
