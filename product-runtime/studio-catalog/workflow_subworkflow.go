@@ -1999,15 +1999,16 @@ const (
 
 // SubworkflowCompositionService implements CAP-STD-024 (Subworkflow Composition and Reusable Workflow References).
 type SubworkflowCompositionService struct {
-	refStore       SubworkflowRefStore
-	graphStore     WorkflowGraphStore
-	catalogStore   Store
-	toolStore      ToolStore
-	skillStore     SkillStore
-	toolCallStore  ToolCallStore
-	returnResolver SkillReturnAuthorizerResolver
-	now            func() time.Time
-	seq            uint64
+	refStore         SubworkflowRefStore
+	graphStore       WorkflowGraphStore
+	catalogStore     Store
+	toolStore        ToolStore
+	skillStore       SkillStore
+	toolCallStore    ToolCallStore
+	returnResolver   SkillReturnAuthorizerResolver
+	liveGraphStateFn func(context.Context, AuthContext, *WorkflowGraphRecord, string) WorkflowGraphState
+	now              func() time.Time
+	seq              uint64
 
 	mu      sync.RWMutex
 	audit   []SubworkflowAuditEvent
@@ -2063,6 +2064,23 @@ func (s *SubworkflowCompositionService) WithConsumerReturnAuthorizerResolver(fn 
 		s.returnResolver = fn
 	}
 	return s
+}
+
+func (s *SubworkflowCompositionService) WithLiveStructuralGraphStateFunc(fn func(context.Context, AuthContext, *WorkflowGraphRecord, string) WorkflowGraphState) *SubworkflowCompositionService {
+	if s != nil {
+		s.liveGraphStateFn = fn
+	}
+	return s
+}
+
+func (s *SubworkflowCompositionService) liveStructuralGraphState(ctx context.Context, auth AuthContext, rec *WorkflowGraphRecord, corrID string) WorkflowGraphState {
+	if rec == nil {
+		return ""
+	}
+	if s != nil && s.liveGraphStateFn != nil {
+		return s.liveGraphStateFn(ctx, auth, rec, corrID)
+	}
+	return rec.GraphState
 }
 
 func (s *SubworkflowCompositionService) WithClock(fn func() time.Time) *SubworkflowCompositionService {
@@ -3035,6 +3053,11 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 	}
 
 	var childContract *WorkflowIOContractRecord
+	var liveParentState WorkflowGraphState
+	if parentOK {
+		liveParentState = s.liveStructuralGraphState(ctx, auth, parentGraph, corrID)
+	}
+	var liveChildState WorkflowGraphState
 	if childOK {
 		if c, err := s.refStore.GetContract(ctx, tenantID, ref.ReferencedWorkflowID, ref.PinnedVersion); err == nil && c != nil {
 			if EnvironmentVisibleToCaller(auth, c.EnvironmentID) && envCompatibleForComposition(parentEnv, c.EnvironmentID) {
@@ -3042,7 +3065,8 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 				a.TargetContractRegistered = true
 			}
 		}
-		a.ReferencedGraphState = childGraph.GraphState
+		liveChildState = s.liveStructuralGraphState(ctx, auth, childGraph, corrID)
+		a.ReferencedGraphState = liveChildState
 		a.ReferencedOwnerDisplay = childGraph.Owner.DisplayName
 		a.ReferencedOwnerRoute = workflowDetailReturnPath(childGraph.WorkflowID, childGraph.BaseVersion)
 		if !canReadVersionDetails {
@@ -3122,9 +3146,9 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 	}
 
 	if childOK {
-		if childGraph.GraphState == WorkflowGraphStateCycleInvalid || childGraph.GraphState == WorkflowGraphStateIncomplete {
+		if liveChildState == WorkflowGraphStateCycleInvalid || liveChildState == WorkflowGraphStateIncomplete {
 			incompatible = true
-			a.BlockReasons = append(a.BlockReasons, fmt.Sprintf("referenced subworkflow graph state is %q", childGraph.GraphState))
+			a.BlockReasons = append(a.BlockReasons, fmt.Sprintf("referenced subworkflow graph state is %q", liveChildState))
 		}
 		if childContract != nil && (childContract.LifecycleState == LifecycleStateRetired || childContract.LifecycleState == LifecycleStateArchived) {
 			incompatible = true
@@ -3443,8 +3467,8 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 	default:
 		a.Compatible = true
 		a.ReadinessBlocked = false
-		reviewReady := parentOK && parentGraph.GraphState == WorkflowGraphStateStructurallyValid &&
-			childOK && childGraph.GraphState == WorkflowGraphStateStructurallyValid &&
+		reviewReady := parentOK && liveParentState == WorkflowGraphStateStructurallyValid &&
+			childOK && liveChildState == WorkflowGraphStateStructurallyValid &&
 			!a.RestrictedRead &&
 			a.TargetContractRegistered && ref.MarkedForReview &&
 			strings.TrimSpace(childGraph.Owner.DisplayName) != "" &&
@@ -3461,10 +3485,10 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 				a.Warnings = append(a.Warnings, "subworkflow I/O contract not yet registered; register contract and mark for review to reach valid-for-review")
 			} else if a.RestrictedRead {
 				a.Warnings = append(a.Warnings, "version metadata is restricted (missing perm.cmdr-studio.version.read); cannot promote to valid-for-review")
-			} else if parentOK && parentGraph.GraphState != WorkflowGraphStateStructurallyValid {
-				a.Warnings = append(a.Warnings, fmt.Sprintf("parent workflow graph state is %q (must be structurally-valid for review)", parentGraph.GraphState))
-			} else if childOK && childGraph.GraphState != WorkflowGraphStateStructurallyValid {
-				a.Warnings = append(a.Warnings, fmt.Sprintf("referenced subworkflow graph state is %q (must be structurally-valid for review)", childGraph.GraphState))
+			} else if parentOK && liveParentState != WorkflowGraphStateStructurallyValid {
+				a.Warnings = append(a.Warnings, fmt.Sprintf("parent workflow graph state is %q (must be structurally-valid for review)", liveParentState))
+			} else if childOK && liveChildState != WorkflowGraphStateStructurallyValid {
+				a.Warnings = append(a.Warnings, fmt.Sprintf("referenced subworkflow graph state is %q (must be structurally-valid for review)", liveChildState))
 			} else if !ref.MarkedForReview {
 				a.Warnings = append(a.Warnings, "reference is compatible; set marked_for_review=true when ready for review handoff")
 			}
@@ -3502,7 +3526,6 @@ func (s *SubworkflowCompositionService) evaluateParentCompositionForGraph(
 	}
 	assessments := make([]SubworkflowCompatibilityAssessment, 0, len(refs))
 	coveredNodes := make(map[string]bool)
-	coveredTargetPairs := make(map[string]bool)
 	for _, r := range refs {
 		if r == nil {
 			continue
@@ -3513,7 +3536,6 @@ func (s *SubworkflowCompositionService) evaluateParentCompositionForGraph(
 		if r.StepNodeID != "" {
 			coveredNodes[r.StepNodeID] = true
 		}
-		coveredTargetPairs[r.ReferencedWorkflowID+"@"+r.PinnedVersion] = true
 		assessments = append(assessments, s.evaluateCompatibilityWithParentOverride(ctx, auth, rec.TenantID, effEnv, r, rec, corrID))
 	}
 	for _, n := range rec.Nodes {
@@ -3526,9 +3548,6 @@ func (s *SubworkflowCompositionService) evaluateParentCompositionForGraph(
 		tWF := strings.TrimSpace(n.Reference.RefID)
 		tVer := strings.TrimSpace(n.Reference.PinnedVersion)
 		if tWF == "" || tVer == "" || tWF == rec.WorkflowID {
-			continue
-		}
-		if coveredTargetPairs[tWF+"@"+tVer] {
 			continue
 		}
 		synth := &SubworkflowReference{
@@ -3620,12 +3639,10 @@ func (s *SubworkflowCompositionService) evaluateTransitiveChildComposition(
 		}
 
 		coveredNodes := make(map[string]bool)
-		coveredPairs := make(map[string]bool)
 		evalHop := func(r *SubworkflowReference) {
 			if r.StepNodeID != "" {
 				coveredNodes[r.StepNodeID] = true
 			}
-			coveredPairs[r.ReferencedWorkflowID+"@"+r.PinnedVersion] = true
 
 			hopAsm := s.evaluateCompatibilityInternal(ctx, auth, tenantID, parentEnv, r, cur, corrID, false)
 			if hopAsm.ReadinessBlocked {
@@ -3681,7 +3698,7 @@ func (s *SubworkflowCompositionService) evaluateTransitiveChildComposition(
 			}
 			tWF := strings.TrimSpace(n.Reference.RefID)
 			tVer := strings.TrimSpace(n.Reference.PinnedVersion)
-			if tWF == "" || tVer == "" || coveredPairs[tWF+"@"+tVer] {
+			if tWF == "" || tVer == "" {
 				continue
 			}
 			synth := &SubworkflowReference{

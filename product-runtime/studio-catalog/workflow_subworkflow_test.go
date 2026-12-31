@@ -2660,4 +2660,85 @@ func TestCAPSTD024_CodexRound2RemediationRegressions(t *testing.T) {
 	if errEnv != nil || !valAAck.ReadyForDownstream || valAAck.ReadinessBlocked {
 		t.Fatalf("R2-P1b acknowledged B->C deprecation should unblock A: %+v err=%v", valAAck, errEnv)
 	}
+
+	// --- 4. Codex R3 P2: Independent per-call-site validation when two step nodes call the same child version ---
+	f.seedWorkflow("wf-cs-child", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-cs-mid", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "call-1", Kind: WorkflowNodeKindSubworkflow, Label: "First Child Call", IsStartCandidate: true, OrderHint: 1,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-cs-child", PinnedVersion: "1.0.0"}},
+		{NodeID: "call-2", Kind: WorkflowNodeKindSubworkflow, Label: "Second Child Call", IsTerminalCandidate: true, OrderHint: 2,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-cs-child", PinnedVersion: "1.0.0"}},
+	}, []WorkflowDependencyEdge{
+		{EdgeID: "e-c1-c2", FromNodeID: "call-1", ToNodeID: "call-2", Kind: WorkflowEdgeKindRequired, Required: true},
+	})
+	f.seedWorkflow("wf-cs-top", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "call-mid", Kind: WorkflowNodeKindSubworkflow, Label: "Call Mid", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-cs-mid", PinnedVersion: "1.0.0"}},
+	}, nil)
+	for _, id := range []string{"wf-cs-child", "wf-cs-mid", "wf-cs-top"} {
+		if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+			TenantRef: "tenant-a", WorkflowID: id, BaseVersion: "1.0.0",
+			Inputs: []SubworkflowParamSpec{{Name: "item_id", FunctionalType: FunctionalTypeString, Required: true}},
+			Reason: "seed call-site contract " + id,
+		}); e != nil {
+			t.Fatalf("register %s: %v", id, e)
+		}
+	}
+	// Bind top -> mid (call-mid) AND bind ONLY call-1 (leaving call-2 unbound!)
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-cs-top", ParentBaseVersion: "1.0.0",
+		StepNodeID: "call-mid", ReferencedWorkflowID: "wf-cs-mid", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "item_id", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "item_id", Required: true},
+		},
+		Reason: "bind top->mid",
+	}); e != nil {
+		t.Fatalf("bind top->mid: %v", e)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-cs-mid", ParentBaseVersion: "1.0.0",
+		StepNodeID: "call-1", ReferencedWorkflowID: "wf-cs-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "item_id", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "item_id", Required: true},
+		},
+		Reason: "bind only call-1",
+	}); e != nil {
+		t.Fatalf("bind call-1: %v", e)
+	}
+	// Both direct parent (wf-cs-mid) AND transitive grandparent (wf-cs-top) MUST block readiness while call-2 is unbound!
+	valMidUnbound, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cs-mid", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || valMidUnbound.ReadyForDownstream || !valMidUnbound.ReadinessBlocked {
+		t.Fatalf("Codex R3 P2 direct parent MUST block when second call site call-2 is unbound: %+v err=%v", valMidUnbound, errEnv)
+	}
+	valTopUnbound, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cs-top", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || valTopUnbound.ReadyForDownstream || !valTopUnbound.ReadinessBlocked {
+		t.Fatalf("Codex R3 P2 transitive parent MUST block when nested second call site call-2 is unbound: %+v err=%v", valTopUnbound, errEnv)
+	}
+	// Now bind call-2 validly -> BOTH mid AND top immediately become ready!
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-cs-mid", ParentBaseVersion: "1.0.0",
+		StepNodeID: "call-2", ReferencedWorkflowID: "wf-cs-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "item_id", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "item_id", Required: true},
+		},
+		Reason: "bind call-2",
+	}); e != nil {
+		t.Fatalf("bind call-2: %v", e)
+	}
+	valMidBound, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cs-mid", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || !valMidBound.ReadyForDownstream || valMidBound.ReadinessBlocked {
+		t.Fatalf("Codex R3 P2 direct parent should unblock once call-2 bound: %+v err=%v", valMidBound, errEnv)
+	}
+	valTopBound, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cs-top", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || !valTopBound.ReadyForDownstream || valTopBound.ReadinessBlocked {
+		t.Fatalf("Codex R3 P2 transitive parent should unblock once nested call-2 bound: %+v err=%v", valTopBound, errEnv)
+	}
 }

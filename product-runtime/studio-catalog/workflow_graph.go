@@ -1405,6 +1405,11 @@ func (s *WorkflowGraphService) WithToolCallStore(st ToolCallStore) *WorkflowGrap
 func (s *WorkflowGraphService) WithSubworkflowCompositionService(sw *SubworkflowCompositionService) *WorkflowGraphService {
 	if s != nil {
 		s.subworkflowSvc = sw
+		if sw != nil {
+			sw.WithLiveStructuralGraphStateFunc(func(ctx context.Context, auth AuthContext, rec *WorkflowGraphRecord, corrID string) WorkflowGraphState {
+				return s.evaluateGraphInternal(ctx, auth, rec, corrID, false).GraphState
+			})
+		}
 	}
 	return s
 }
@@ -1912,6 +1917,16 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 	rec *WorkflowGraphRecord,
 	corrID string,
 ) *WorkflowGraphValidationAssessment {
+	return s.evaluateGraphInternal(ctx, auth, rec, corrID, true)
+}
+
+func (s *WorkflowGraphService) evaluateGraphInternal(
+	ctx context.Context,
+	auth AuthContext,
+	rec *WorkflowGraphRecord,
+	corrID string,
+	includeSubworkflowComposition bool,
+) *WorkflowGraphValidationAssessment {
 	started := time.Now()
 	now := s.nowUTC()
 	out := &WorkflowGraphValidationAssessment{
@@ -2021,7 +2036,7 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 	// transitive/cross-version recursion cycles, unresolved refs, unacknowledged deprecations) into parent readiness.
 	var subwfCycleReasons []string
 	var subwfIncompleteReasons []string
-	if s.subworkflowSvc != nil && rec.LifecycleState != LifecycleStateSuperseded && rec.GraphState != WorkflowGraphStateSuperseded {
+	if includeSubworkflowComposition && s.subworkflowSvc != nil && rec.LifecycleState != LifecycleStateSuperseded && rec.GraphState != WorkflowGraphStateSuperseded {
 		subAsms, subErr := s.subworkflowSvc.evaluateParentCompositionForGraph(ctx, auth, rec, flaggedSubwfNodes, corrID)
 		if subErr != nil {
 			hasIncomplete = true
