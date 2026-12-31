@@ -1,0 +1,133 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-024A-SUBWORKFLOW",
+  "title": "Implement CAP-STD-024 Subworkflow Composition and Reusable Workflow References (studio-catalog-runtime)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Implement net-new CAP-STD-024 (Subworkflow Composition and Reusable Workflow References, OBJ-WORKFLOW, OBJ-VERSION, STD-BLD-001, STD-WFL-001, STD-LIB-001, 0 OPEN-*) in product-runtime/studio-catalog/ and wire it into UnifiedCMDRWorkspace as the second net-new CMDR Studio STD-2 capability: deterministic functional Subworkflow Reference contract (exact pinned version vs explicit version constraint, never copying the referenced Workflow and never silently upgrading when the referenced Workflow changes), all 6 canonical §14 states (unresolved, compatible, incompatible, recursion-invalid, deprecated-reference, valid-for-review), parent/subworkflow I/O and failure/return propagation mapping validation, transitive multi-hop recursion and cycle detection across parent and child Workflows blocking readiness fail-closed, update-drift visibility keeping historical exact references reproducible while surfacing newer/superseded/deprecated target versions, strict separate ownership and zero execution permission inheritance, deterministic AI-off manual selection and compatibility/cycle validation (REQ-PROD-016), durable multi-instance JSON persistence (studio/subworkflow-refs.json) with OS flock, CAS revisions, scrubbed §20 provenance audit and §23 metrics, permanent REQ-PROD-006 5-verb 400 execution-blocked guard, and mounted server-authorized HTTP/HTML/PRG CSRF routes.",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-024"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-PROD-019",
+      "REQ-OBJ-009",
+      "REQ-SEC-001",
+      "REQ-AI-002"
+    ],
+    "screens": [
+      "STD-BLD-001",
+      "STD-WFL-001",
+      "STD-LIB-001"
+    ],
+    "permissions": [
+      "perm.studio.workflow.read",
+      "perm.studio.workflow.manage",
+      "perm.studio.library.read",
+      "perm.cmdr-studio.version.read"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/workflow.md",
+      "cmdr-product-spec/05-domain-model/objects/version.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-001D-LEDGER",
+    "E10-STD-020A-GRAPH"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "product-runtime/command-investigate-host/**",
+    "engineering/**",
+    "work/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "CAP-STD-024 canonical specification (cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-024-subworkflow-composition-and-reusable-workflow-references.md, 0 OPEN-*)",
+    "Existing WorkflowGraphStore/WorkflowGraphService (CAP-STD-020), NewStudioHTTPHandler, and UnifiedCMDRWorkspace"
+  ],
+  "outputs": [
+    "product-runtime/studio-catalog/subworkflow_ref.go, subworkflow_ref_http.go, and subworkflow_ref_test.go",
+    "Durable FileSubworkflowRefStore (studio/subworkflow-refs.json) and deterministic compatibility/recursion validator",
+    "Mounted server-authorized HTTP/HTML/PRG CSRF routes for Subworkflow selection, inspection, validation, and reference management",
+    "UnifiedCMDRWorkspace wiring in product-runtime/command-investigate-host/unified_cmdr_app.go",
+    "Atomic CAP-STD-024 obligations in functional-certification-obligations.json and FUNCTIONAL-CERTIFICATION-MATRIX.md"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only (0 bytes diff)",
+    "zero third-party runtime dependencies (Go standard library only)",
+    "subworkflow reference never copies or mutates the referenced Workflow and never silently substitutes or upgrades a pinned version",
+    "incompatible referenced versions and direct/transitive recursion cycles block readiness fail-closed with exact cycle path and reason",
+    "deterministic AI-off manual selection plus compatibility/recursion validation (REQ-PROD-016) and permanent 400 execution-blocked on all 5 verbs (REQ-PROD-006)"
+  ],
+  "security_properties": [
+    "strict server-side RBAC (perm.studio.workflow.read / perm.studio.workflow.manage + perm.studio.library.read / perm.cmdr-studio.version.read + RequireActiveTenantMutation for Class 2 reference mutations; zero execution permission inheritance)",
+    "strict tenant/environment scope isolation with anti-oracle 404/restricted masking and forbidden cross-scope subworkflow reference rejection",
+    "zero raw secret or control-character acceptance across reference definitions, I/O mappings, failure/return mappings, reasons, and audit trails",
+    "CSRF, same-origin, server-verified CAP-SET-004 return_origin, and offline Class 2 block (409) while Class 0/1 remain available"
+  ],
+  "acceptance_tests": [
+    "CAP-STD-024 §25 Given 1 (referenced subworkflow version is incompatible -> parent validation blocks readiness and no alternate version is substituted)",
+    "CAP-STD-024 §25 Given 2 (subworkflow is updated -> parent still references old version -> old exact reference remains reproducible and change is visible)",
+    "CAP-STD-024 §25 Given 3 (AI disabled -> manual selection plus deterministic compatibility checks remain available)",
+    "go -C product-runtime/studio-catalog test -race -count=1 ./... and command-investigate-host pass with >= 90% changed-file coverage",
+    "cmdr-dev mainline-health-gate returns MAIN_HEALTHY"
+  ],
+  "performance_budget": {
+    "applicable": true,
+    "rationale": "Deterministic compatibility evaluation and transitive recursion DFS over bounded subworkflow graphs execute in linear O(V+E) time well within Studio latency floors",
+    "metrics": [
+      "p95_subworkflow_compatibility_validation_latency < 10ms",
+      "p95_subworkflow_reference_update_latency < 10ms"
+    ]
+  },
+  "migration": {
+    "required": false,
+    "rationale": "New additive studio/subworkflow-refs.json SchemaVersion 1 durable store; zero breaking changes to existing Studio stores",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert PR squash commit cleanly",
+    "verification": [
+      "git diff clean",
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-ARCHITECTURE",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "CAP-STD-020 (E10-STD-020A-GRAPH) is ACCEPTED and settled on main",
+    "MAINLINE_HEALTH_GATE is MAIN_HEALTHY and implementation-ledger-audit --require-settled passes 19/19"
+  ],
+  "definition_of_done": [
+    "CAP-STD-024 implemented end-to-end across domain, durable store, HTTP/HTML/PRG, and UnifiedCMDRWorkspace",
+    "Unit, acceptance, security, and cold-restart durability tests pass under -race with >= 90% changed-file coverage and 0 gosec/secret-scan findings",
+    "Independent read-only NORMATIVE_APPROVED + L2_APPROVE at exact candidate SHA and squash-merged without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 9,
+    "estimated_net_loc": 550,
+    "production_files": 4,
+    "net_production_loc": 350,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

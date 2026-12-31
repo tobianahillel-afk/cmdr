@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "work_unit": "E10-STD-020A-GRAPH",
+  "result": "VERIFIED",
+  "implementation_commit": "7e9586189f4f5f07db46a477b0768de417496e86",
+  "final_validated_head": "7e9586189f4f5f07db46a477b0768de417496e86",
+  "pull_request": 292,
+  "evidence": {
+    "push_run": 52992028252,
+    "pull_request_run": 52984871193,
+    "contract": "STUDIO-WORKFLOW-STEPS-NODES-DEPENDENCY-GRAPH-V1",
+    "fixtures": 10,
+    "negative_fixtures": 10,
+    "runtime_files": 68,
+    "runtime_dependencies": 0,
+    "cross_boundary_edges": 0,
+    "global_coverage_percent": 90.71,
+    "sast_findings": 0,
+    "sca_actionable_findings": 0
+  },
+  "invariants": [
+    "Net-new CAP-STD-020 (Workflow Steps, Nodes and Dependency Graph, OBJ-WORKFLOW, STD-BLD-001, STD-WFL-001, 0 OPEN-*) implemented and verified in PR #292 at post-squash main 7e9586189f4f5f07db46a477b0768de417496e86 (tree c26f2a9bbcd96fc422697abe5447c831fefc598f), opening CMDR Studio STD-2",
+    "PR #292 engineering-kernel PR run (52984871193), engineering-kernel-full PR run (52984871220), post-merge main engineering-kernel (52992028252) and engineering-kernel-full (52992028266) all verified success (studio-catalog 90.0%, 337 top-level tests, global 90.71%, gosec 0 findings, secret-scan 0 findings)",
+    "All 7 canonical §14 states (empty, incomplete, structurally-valid, cycle-invalid, unreachable-candidate, disabled-path, superseded) and 5 typed node kinds (tool, skill, human-gate, subworkflow, condition) with LayoutContractExcluded=true and MarshalJSON invariant locks; Tarjan SCC exact cycle nodes/edges + recursive self-Subworkflow cycle detection blocking readiness fail-closed; Kahn topological ordering + BFS reachability + bounded O(V+E) reverse-BFS pruned conceptual path enumeration (maxConceptualPathVisits=4096); strict referenced asset ownership boundaries (nodes never become or mutate referenced Tool/Skill/Subworkflow/Human Gate objects) with permission-masked anti-oracle findings and live CAP-SET-004 versioned return_origin (/studio/workflows/{workflow_id}/{base_version}); durable FileWorkflowGraphStore (studio/workflow-graphs.json) with OS flock, CAS revisions & scrubbed §20 audit; deterministic AI-off editing & validation (REQ-PROD-016); permanent nil-safe 5-verb REQ-PROD-006 400 execution-blocked guard; mounted server-authorized HTTP/HTML/PRG CSRF routes with full browser cycle-repair forms",
+    "Product Spec baseline 82e630fce3a7f6236e03709116eca6dd0a1acd40 unchanged (0 bytes diff)",
+    "Standard-library-only product runtime (0 third-party dependencies)"
+  ],
+  "product_spec_mutated": false,
+  "next_unlocked": [
+    "E10-STD-024A-SUBWORKFLOW"
+  ]
+}

@@ -146,6 +146,14 @@
       "handoff_path": "work/lots/E10-STD-014A-DISCOVERY/HANDOFF.json",
       "runtime_boundary": "studio-catalog-runtime",
       "runtime_root": "product-runtime/studio-catalog/**"
+    },
+    {
+      "capability": "CAP-STD-020",
+      "work_unit": "E10-STD-020A-GRAPH",
+      "manifest_path": "work/lots/E10-STD-020A-GRAPH/manifest.json",
+      "handoff_path": "work/lots/E10-STD-020A-GRAPH/HANDOFF.json",
+      "runtime_boundary": "studio-catalog-runtime",
+      "runtime_root": "product-runtime/studio-catalog/**"
     }
   ]
 }
