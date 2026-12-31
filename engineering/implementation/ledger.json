@@ -130,6 +130,14 @@
       "handoff_path": "work/lots/E10-STD-012A-IO/HANDOFF.json",
       "runtime_boundary": "studio-catalog-runtime",
       "runtime_root": "product-runtime/studio-catalog/**"
+    },
+    {
+      "capability": "CAP-STD-013",
+      "work_unit": "E10-STD-013A-VERSION",
+      "manifest_path": "work/lots/E10-STD-013A-VERSION/manifest.json",
+      "handoff_path": "work/lots/E10-STD-013A-VERSION/HANDOFF.json",
+      "runtime_boundary": "studio-catalog-runtime",
+      "runtime_root": "product-runtime/studio-catalog/**"
     }
   ]
 }

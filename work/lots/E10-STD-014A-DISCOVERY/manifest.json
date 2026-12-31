@@ -1,0 +1,134 @@
+{
+  "schema_version": 2,
+  "id": "E10-STD-014A-DISCOVERY",
+  "title": "Implement CAP-STD-014 Skill Discovery, Reuse and Consumer Linking (studio-catalog-runtime)",
+  "type": "task",
+  "parent": "E10-SCALE-007",
+  "goal": "Implement net-new CAP-STD-014 (Skill Discovery, Reuse and Consumer Linking, OBJ-SKILL, OBJ-VERSION, STD-LIB-001, STD-SKL-001, 0 OPEN-*) end-to-end in product-runtime/studio-catalog/ and wire it into UnifiedCMDRWorkspace (completing 16/16 CMDR Studio STD-1 capabilities): all 6 canonical §14 states (visible, compatible, incompatible, partial, restricted, deprecated), durable FileSkillLinkStore (studio/skill-links.json, non-destructive active/revoked links with strict pinned SemVer and CAS), SkillDiscoveryService (Class 0 DiscoverSkills with optional SharedSearchPort + deterministic AI-off filtering and restricted-read masking when perm.studio.skill.read is absent; Class 0/1 InspectSkillReuse and AssessSkillConsumerCompatibility keeping Skill visibility strictly distinct from independent Tool dependency authorization via EligibilityService and exposing missing dependencies explicitly without silent substitution; Class 2 CreateConsumerSkillLink requiring explicit confirmation, rejecting auto-binding / Workflow / Agent / STD-4 deployment flags, verifying return_origin via CAP-SET-004 owner authority without mutating consumer stores, and RevokeConsumerSkillLink; SkillVersionService.WithSkillLinkStore integration with non-disclosing PermissionFilteredLinksCount; §23 metrics & scrubbed audit), permanent REQ-PROD-006 5-verb 400 execution-blocked guard, and mounted server-authorized HTTP/HTML/PRG CSRF routes on /studio/skills/discovery/*, /studio/skills/links/*, and enhanced GET /studio/skills[/{id}].",
+  "product_refs": {
+    "capabilities": [
+      "CAP-STD-014"
+    ],
+    "requirements": [
+      "REQ-PROD-006",
+      "REQ-PROD-016",
+      "REQ-OBJ-009"
+    ],
+    "screens": [
+      "STD-LIB-001",
+      "STD-SKL-001"
+    ],
+    "permissions": [
+      "perm.studio.library.read",
+      "perm.studio.skill.read",
+      "perm.studio.skill.manage",
+      "perm.cmdr-studio.version.read",
+      "perm.studio.deployment.manage"
+    ],
+    "open_decisions": [],
+    "implementation_contracts": [
+      "cmdr-product-spec/17-implementation-contracts/tenant-scope-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/permission-enforcement-contract.md",
+      "cmdr-product-spec/17-implementation-contracts/error-contract.md"
+    ],
+    "canonical_objects": [
+      "cmdr-product-spec/05-domain-model/objects/skill.md",
+      "cmdr-product-spec/05-domain-model/objects/version.md"
+    ]
+  },
+  "depends_on": [
+    "E10-STD-001D-LEDGER",
+    "E10-STD-010A-SKILL",
+    "E10-STD-011A-COMPOSE",
+    "E10-STD-012A-IO",
+    "E10-STD-013A-VERSION"
+  ],
+  "allowed_paths": [
+    "product-runtime/studio-catalog/**",
+    "product-runtime/command-investigate-host/**",
+    "engineering/**",
+    "work/**"
+  ],
+  "forbidden_paths": [
+    "cmdr-product-spec/**"
+  ],
+  "inputs": [
+    "CAP-STD-014 canonical specification (cmdr-product-spec/09-cmdr-studio/capabilities/cap-std-014-skill-discovery-reuse-and-consumer-linking.md, 0 OPEN-*)",
+    "Existing SkillService, SkillCompositionService, SkillIOService, SkillVersionService, EligibilityService, SharedSearchPort, FileSkillStore, NewStudioHTTPHandler, and UnifiedCMDRWorkspace"
+  ],
+  "outputs": [
+    "product-runtime/studio-catalog/skill_discovery.go and skill_discovery_test.go",
+    "Durable FileSkillLinkStore and SkillVersionService.WithSkillLinkStore consumer-link integration",
+    "Mounted server-authorized HTTP/HTML/PRG CSRF routes on /studio/skills/discovery/*, /studio/skills/links/*, and enhanced GET /studio/skills[/{id}]",
+    "UnifiedCMDRWorkspace wiring in product-runtime/command-investigate-host/unified_cmdr_app.go",
+    "Atomic CAP-STD-014 obligations in functional-certification-obligations.json and FUNCTIONAL-CERTIFICATION-MATRIX.md"
+  ],
+  "invariants": [
+    "cmdr-product-spec/** remains strictly read-only (0 bytes diff)",
+    "zero third-party runtime dependencies (Go standard library only)",
+    "Skill visibility remains strictly distinct from Tool dependency invocation authorization (ToolInvokePermissionsInherited=false)",
+    "missing or unavailable dependencies surface explicit partial/blocked states without silent substitution",
+    "explicit consumer reuse linking pins exact SemVer with zero silent auto-binding, zero silent upgrade, zero Workflow/Agent binding (deferred to STD-2/3), zero STD-4 deployment, and zero external consumer store mutation",
+    "deterministic AI-off discovery, compatibility suggestions, and linking (REQ-PROD-016) and permanent 400 execution-blocked on all 5 verbs (REQ-PROD-006)"
+  ],
+  "security_properties": [
+    "strict server-side RBAC (perm.studio.library.read with restricted-stub masking when perm.studio.skill.read absent; perm.studio.skill.manage + RequireActiveTenantMutation for Class 2 links; independent EligibilityService Tool permission evaluation)",
+    "strict tenant/environment isolation with anti-oracle 404 and non-disclosing PermissionFilteredLinksCount for out-of-env same-tenant links",
+    "zero raw secret or control-character acceptance across search queries, consumer refs, return origins, reasons, and audit trails",
+    "CSRF, same-origin, server-verified CAP-SET-004 return_origin, offline Class 2 block (409) while Class 0/1 remain available, and anti-bypass rejection of auto_bind/auto_bind_workflow/auto_bind_agent/deploy_on_link"
+  ],
+  "acceptance_tests": [
+    "CAP-STD-014 §25 Given 1 (Skill found but Tool dependency permission absent -> Skill visibility remains distinct from Tool authorization)",
+    "CAP-STD-014 §25 Given 2 (missing dependency -> search/reuse inspection explicitly shows partial/blocked state and missing dependency without silent substitution)",
+    "CAP-STD-014 §25 Given 3 (AI off -> filters/Search, deterministic compatibility suggestions, and explicit link creation remain fully functional)",
+    "go -C product-runtime/studio-catalog test -race -count=1 ./... and command-investigate-host pass with >= 90% changed-file coverage",
+    "cmdr-dev mainline-health-gate returns MAIN_HEALTHY"
+  ],
+  "performance_budget": {
+    "applicable": true,
+    "rationale": "Deterministic Skill discovery filtering, compatibility evaluation, and explicit consumer link operations run in-memory/local-store within Studio latency floors",
+    "metrics": [
+      "p95_skill_discovery_search_latency < 10ms",
+      "p95_skill_consumer_link_create_latency < 10ms"
+    ]
+  },
+  "migration": {
+    "required": false,
+    "rationale": "New additive studio/skill-links.json SchemaVersion 1 durable store; zero breaking changes to existing skills.json snapshots",
+    "steps": []
+  },
+  "rollback": {
+    "strategy": "revert PR squash commit cleanly",
+    "verification": [
+      "git diff clean",
+      "cmdr-dev doctor passes"
+    ]
+  },
+  "required_checks": [
+    "adaptive engineering-kernel",
+    "CHK-MANIFESTS",
+    "CHK-ARCHITECTURE",
+    "CHK-COMPLEXITY",
+    "CHK-SECURITY-TESTS"
+  ],
+  "definition_of_ready": [
+    "E10-STD-001D-LEDGER, E10-STD-010A-SKILL, E10-STD-011A-COMPOSE, E10-STD-012A-IO, and E10-STD-013A-VERSION are ACCEPTED and settled on main",
+    "MAINLINE_HEALTH_GATE is MAIN_HEALTHY and implementation-ledger-audit --require-settled passes 17/17"
+  ],
+  "definition_of_done": [
+    "CAP-STD-014 implemented end-to-end across domain, durable store, HTTP/HTML/PRG, and UnifiedCMDRWorkspace",
+    "Unit, acceptance, security, and cold-restart durability tests pass under -race with >= 90% changed-file coverage and 0 gosec/secret-scan findings",
+    "Independent read-only NORMATIVE_APPROVED + L2_APPROVE at exact candidate SHA and squash-merged without --admin"
+  ],
+  "complexity": {
+    "primary_components": 1,
+    "estimated_files_changed": 10,
+    "estimated_net_loc": 550,
+    "production_files": 5,
+    "net_production_loc": 350,
+    "bounded_contexts": 1,
+    "independent_migrations": 0,
+    "distinct_security_models": 1,
+    "separately_testable_behaviors": 1
+  }
+}

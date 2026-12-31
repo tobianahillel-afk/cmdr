@@ -2,7 +2,7 @@
   "schema_version": 1,
   "evidence_kind": "certification-test-execution-evidence",
   "generated_at": "2026-12-30T20:08:03Z",
-  "source_commit": "0139e473fd8879b5eb987aa6ac6ee4acef51ede6",
+  "source_commit": "97ac05bf26dc9e9bf5ceb49091f9b5b455cf8ae2",
   "code_test_tree_digest": "sha256:59925057100194f65bd222532a573aa9217b48da6a736c5d854c5a025e62abb6",
   "file_digests": {
     "product-runtime/case-queue/case_lifecycle.go": "sha256:5001a7c671f17b50f285a1436bea595a564faebcfb395f629e0a6fb327fc00c8",
