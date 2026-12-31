@@ -1991,6 +1991,15 @@ func TestCAPSTD024_UnifiedCMDRWorkspaceSubworkflowEndToEnd(t *testing.T) {
 			t.Fatalf("create %s: %d %s", wf, r.Code, r.Body.String())
 		}
 	}
+	rRegParent := postJSON("/studio/workflows/subworkflows/contracts/register", tokStd, csrfTok, map[string]any{
+		"workflow_id": "wf-u024-parent", "base_version": "1.0.0",
+		"inputs":  []map[string]any{{"name": "target_host", "functional_type": "string", "required": true}},
+		"outputs": []map[string]any{{"name": "res_verdict", "functional_type": "string", "required": true}},
+		"reason":  "Declare parent contract",
+	})
+	if rRegParent.Code != http.StatusOK {
+		t.Fatalf("register parent contract: %d %s", rRegParent.Code, rRegParent.Body.String())
+	}
 	rReg := postJSON("/studio/workflows/subworkflows/contracts/register", tokStd, csrfTok, map[string]any{
 		"workflow_id": "wf-u024-child", "base_version": "1.0.0",
 		"inputs":  []map[string]any{{"name": "host_id", "functional_type": "string", "required": true}},

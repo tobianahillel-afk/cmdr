@@ -312,12 +312,22 @@ func TestCAPSTD024_Given1_2_3_CanonicalAcceptanceCriteria(t *testing.T) {
 	f := newSubworkflowFixture(t)
 	ctx := context.Background()
 
-	// Seed parent & child v1.0.0 Workflows
+	// Seed parent & child v1.0.0 Workflows + parent contract declaring case_host
 	f.seedWorkflow("wf-parent", "1.0.0", "env-prod", []WorkflowStepNode{
 		{NodeID: "step-sub", Kind: WorkflowNodeKindSubworkflow, Label: "Run Triage Subworkflow", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1,
 			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-child", PinnedVersion: "1.0.0"}},
 	}, nil)
 	f.seedWorkflow("wf-child", "1.0.0", "env-prod", nil, nil)
+	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef:   "tenant-a",
+		WorkflowID:  "wf-parent",
+		BaseVersion: "1.0.0",
+		Inputs:      []SubworkflowParamSpec{{Name: "case_host", FunctionalType: FunctionalTypeString, Required: true}},
+		Outputs:     []SubworkflowParamSpec{{Name: "triage_verdict", FunctionalType: FunctionalTypeString, Required: true}},
+		Reason:      "Declare parent v1.0.0 contract",
+	}); errEnv != nil {
+		t.Fatalf("RegisterWorkflowIOContract wf-parent: %v", errEnv)
+	}
 
 	// Register child v1.0.0 I/O contract (required host_id string + output verdict string)
 	cRes, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
@@ -492,18 +502,26 @@ func TestCAPSTD024_AllSixStates_Constraints_And_IOMappingValidation(t *testing.T
 		t.Fatalf("expected unresolved, got %+v err=%v", uAsm, errEnv)
 	}
 
-	// State 2: compatible (helper exists without registered I/O contract yet -> compatible, not valid-for-review)
+	// Missing child I/O contract MUST block readiness as incompatible (CAP-STD-024 §8/§12)
 	addRes, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
 		TenantRef: "tenant-a", ParentWorkflowID: "wf-main", ParentBaseVersion: "1.0.0",
 		ReferencedWorkflowID: "wf-helper", ConstraintMode: VersionConstraintModeConstraint,
 		PinnedVersion: "1.2.3", VersionConstraint: "^1.0.0",
 		Reason: "Link helper before contract",
 	})
-	if errEnv != nil || addRes.Assessment.State != SubworkflowStateCompatible || addRes.Assessment.ValidForReview || addRes.Assessment.ReadinessBlocked {
-		t.Fatalf("expected compatible (unregistered contract), got %+v err=%v", addRes, errEnv)
+	if errEnv != nil || addRes.Assessment.State != SubworkflowStateIncompatible || addRes.Assessment.ValidForReview || !addRes.Assessment.ReadinessBlocked {
+		t.Fatalf("expected incompatible (unregistered child I/O contract blocks readiness), got %+v err=%v", addRes, errEnv)
 	}
 
-	// Register helper I/O contract with sensitive input, integer->number widening, sensitive output, failure modes
+	// Register parent (wf-main) and helper (wf-helper) I/O contracts with sensitive input, integer->number widening, sensitive output, failure modes
+	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-main", BaseVersion: "1.0.0",
+		Inputs:  []SubworkflowParamSpec{{Name: "int_score", FunctionalType: FunctionalTypeInteger, Required: true}},
+		Outputs: []SubworkflowParamSpec{{Name: "priv_note", FunctionalType: FunctionalTypeString, Required: true, Sensitive: true}},
+		Reason:  "Register parent contract",
+	}); errEnv != nil {
+		t.Fatalf("RegisterWorkflowIOContract parent: %v", errEnv)
+	}
 	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
 		TenantRef: "tenant-a", WorkflowID: "wf-helper", BaseVersion: "1.2.3",
 		Inputs: []SubworkflowParamSpec{
@@ -518,6 +536,33 @@ func TestCAPSTD024_AllSixStates_Constraints_And_IOMappingValidation(t *testing.T
 	}); errEnv != nil {
 		t.Fatalf("RegisterWorkflowIOContract helper: %v", errEnv)
 	}
+
+	// State 2: compatible (both contracts registered & valid mappings, MarkedForReview=false)
+	markFalse := false
+	compatRes, errEnv := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: addRes.Reference.ReferenceID, ExpectedRevision: addRes.Reference.Revision,
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "int_score", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score", Required: true},
+			{ParentSourceKind: SubworkflowSourceSecretRef, SecretRefID: "sec-ref-001", ParentFunctionalType: FunctionalTypeSecretRef, TargetSubworkflowInput: "api_key_ref", Required: true, Sensitive: true},
+		},
+		ReturnMappings: []SubworkflowReturnMapping{
+			{SubworkflowOutputName: "sensitive_note", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "priv_note", ParentTargetFunctionalType: FunctionalTypeString, Sensitive: true},
+		},
+		FailurePropagation: &SubworkflowFailurePropagation{
+			Mode:             FailurePropagationContainWithFallback,
+			DefaultPropagate: false,
+			FailureMappings: []SubworkflowFailureMapping{
+				{SubworkflowFailureMode: "timeout", ParentOutcomeCode: "retry_fb", PropagateToParent: false, FallbackStepNodeID: "step-fb"},
+				{SubworkflowFailureMode: "upstream_err", ParentOutcomeCode: "escalate", PropagateToParent: true},
+			},
+		},
+		MarkedForReview: &markFalse,
+		Reason:          "Bind valid mappings before review mark",
+	})
+	if errEnv != nil || compatRes.Assessment.State != SubworkflowStateCompatible || compatRes.Assessment.ValidForReview || compatRes.Assessment.ReadinessBlocked {
+		t.Fatalf("expected compatible before MarkedForReview, got %+v err=%v", compatRes, errEnv)
+	}
+	addRes.Reference = compatRes.Reference
 
 	// State 3: incompatible — test unknown input, type mismatch, sensitive downgrade, unknown output, sensitive output downgrade,
 	// unknown failure mode, missing fallback node, unmapped failure mode in map-explicit!
@@ -2169,7 +2214,19 @@ func TestCAPSTD024_CodexPR294RemediationRegressions(t *testing.T) {
 			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-cx-child", PinnedVersion: "1.0.0"}},
 	}, nil)
 
-	// Register child contract with a required input `host_id` (no default)
+	// Register parent & child contracts
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef:   "tenant-a",
+		WorkflowID:  "wf-cx-parent",
+		BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "host", FunctionalType: FunctionalTypeString, Required: true},
+			{Name: "flag", FunctionalType: FunctionalTypeBoolean, Required: false},
+		},
+		Reason: "Seed parent contract",
+	}); e != nil {
+		t.Fatalf("register parent contract: %v", e)
+	}
 	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
 		TenantRef:   "tenant-a",
 		WorkflowID:  "wf-cx-child",
@@ -2382,5 +2439,225 @@ func TestCAPSTD024_CodexPR294RemediationRegressions(t *testing.T) {
 	}
 	if vd := byOut["verdict"]; vd.FunctionalType != FunctionalTypeEnum || !vd.Required || vd.Description != "Triage outcome" {
 		t.Fatalf("Codex P2 verdict output attributes were reset: %+v", vd)
+	}
+}
+
+// -------------------------------------------------------------------------
+// 12. Codex Round 2 Remediation Regressions (Missing Contract Blocking, Parent Contract Validation, Transitive A->B->C)
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_CodexRound2RemediationRegressions(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	// --- 1. Missing child I/O contract MUST block readiness on both subworkflow & parent validation ---
+	f.seedWorkflow("wf-r2-p", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-r2-noc", "1.0.0", "env-prod", nil, nil)
+	noConAdd, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-r2-p", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-r2-noc", PinnedVersion: "1.0.0", Reason: "ref child without contract",
+	})
+	if errEnv != nil || noConAdd.Assessment.State != SubworkflowStateIncompatible || noConAdd.Assessment.Compatible || !noConAdd.Assessment.ReadinessBlocked {
+		t.Fatalf("R2-P1 missing child contract must yield incompatible + ReadinessBlocked: %+v err=%v", noConAdd, errEnv)
+	}
+	pValNoCon, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r2-p", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || pValNoCon.ReadyForDownstream || !pValNoCon.ReadinessBlocked {
+		t.Fatalf("R2-P1 parent validation must block when child contract is missing: %+v err=%v", pValNoCon, errEnv)
+	}
+	// Registering empty child contract unblocks both!
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r2-noc", BaseVersion: "1.0.0", Reason: "register child contract",
+	}); e != nil {
+		t.Fatalf("register wf-r2-noc contract: %v", e)
+	}
+	pValWithCon, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r2-p", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || !pValWithCon.ReadyForDownstream || pValWithCon.ReadinessBlocked {
+		t.Fatalf("R2-P1 parent validation should unblock once child contract registered: %+v err=%v", pValWithCon, errEnv)
+	}
+
+	// --- 2. Validate workflow-input & parent-output mappings against actual parent I/O contract ---
+	f.seedWorkflow("wf-r2-parent", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-r2-child", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r2-child", BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "count", FunctionalType: FunctionalTypeInteger, Required: true},
+			{Name: "token", FunctionalType: FunctionalTypeString, Required: true, Sensitive: true},
+		},
+		Outputs: []SubworkflowParamSpec{
+			{Name: "secret_out", FunctionalType: FunctionalTypeString, Required: true, Sensitive: true},
+		},
+		Reason: "seed child contract",
+	}); e != nil {
+		t.Fatalf("register wf-r2-child: %v", e)
+	}
+	// 2a. Parent has NO contract -> workflow-input mapping MUST fail closed (missing-parent-io-contract)
+	asmNoParentCon, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-r2-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-r2-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "n", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "count", Required: true},
+			{ParentSourceKind: SubworkflowSourceSecretRef, SecretRefID: "sec-1", ParentFunctionalType: FunctionalTypeSecretRef, TargetSubworkflowInput: "token", Required: true, Sensitive: true},
+		},
+	})
+	if errEnv != nil || asmNoParentCon.State != SubworkflowStateIncompatible || !asmNoParentCon.ReadinessBlocked {
+		t.Fatalf("R2-P2a missing parent contract must block workflow-input mapping: %+v err=%v", asmNoParentCon, errEnv)
+	}
+
+	// Register parent contract: `str_in` (string), `num_in` (integer), `plain_in` (string, sensitive=false), `sens_in` (string, sensitive=true); output `pub_out` (string, sensitive=false)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r2-parent", BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "str_in", FunctionalType: FunctionalTypeString, Required: true},
+			{Name: "num_in", FunctionalType: FunctionalTypeInteger, Required: true},
+			{Name: "plain_in", FunctionalType: FunctionalTypeString, Required: true, Sensitive: false},
+			{Name: "sens_in", FunctionalType: FunctionalTypeString, Required: true, Sensitive: true},
+		},
+		Outputs: []SubworkflowParamSpec{
+			{Name: "pub_out", FunctionalType: FunctionalTypeString, Required: true, Sensitive: false},
+			{Name: "int_out", FunctionalType: FunctionalTypeInteger, Required: true, Sensitive: true},
+		},
+		Reason: "seed parent contract",
+	}); e != nil {
+		t.Fatalf("register wf-r2-parent: %v", e)
+	}
+
+	// 2b. Nonexistent parent input OR spoofed type (`str_in` declared string, claimed integer!) OR sensitivity downgrade MUST fail closed!
+	asmSpoof, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-r2-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-r2-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "str_in", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "count", Required: true},
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "plain_in", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "token", Required: true, Sensitive: true},
+		},
+		ReturnMappings: []SubworkflowReturnMapping{
+			{SubworkflowOutputName: "secret_out", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "pub_out", ParentTargetFunctionalType: FunctionalTypeString, Sensitive: true},
+		},
+	})
+	if errEnv != nil || asmSpoof.State != SubworkflowStateIncompatible || !asmSpoof.ReadinessBlocked || len(asmSpoof.InputFindings) < 2 || len(asmSpoof.ReturnFindings) < 1 {
+		t.Fatalf("R2-P2b spoofed parent input type / sensitivity downgrade / output sensitivity downgrade must fail: %+v err=%v", asmSpoof, errEnv)
+	}
+	// Unknown parent input + sensitive parent input bound with sensitive=false + parent output type mismatch
+	asmUnknown, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-r2-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-r2-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "does_not_exist", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "count", Required: true},
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "sens_in", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "token", Required: true, Sensitive: false},
+		},
+		ReturnMappings: []SubworkflowReturnMapping{
+			{SubworkflowOutputName: "secret_out", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "int_out", ParentTargetFunctionalType: FunctionalTypeString, Sensitive: true},
+		},
+	})
+	if errEnv != nil || asmUnknown.State != SubworkflowStateIncompatible || len(asmUnknown.InputFindings) < 2 || len(asmUnknown.ReturnFindings) < 1 {
+		t.Fatalf("R2-P2c unknown parent input / sensitive-parent-input-downgrade / parent-output-type-mismatch must fail: %+v err=%v", asmUnknown, errEnv)
+	}
+	// Valid exact parent->child bindings succeed!
+	asmValid, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-r2-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-r2-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "num_in", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "count", Required: true},
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "sens_in", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "token", Required: true, Sensitive: true},
+		},
+	})
+	if errEnv != nil || asmValid.State != SubworkflowStateCompatible || asmValid.ReadinessBlocked {
+		t.Fatalf("R2-P2d valid parent->child bindings should be compatible: %+v err=%v", asmValid, errEnv)
+	}
+
+	// --- 3. Live transitive A -> B -> C child composition evaluation (never relies on stale B.GraphState!) ---
+	for _, id := range []string{"wf-tr-a", "wf-tr-b", "wf-tr-c"} {
+		f.seedWorkflow(id, "1.0.0", "env-prod", nil, nil)
+		if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+			TenantRef: "tenant-a", WorkflowID: id, BaseVersion: "1.0.0",
+			Inputs: []SubworkflowParamSpec{{Name: "item_id", FunctionalType: FunctionalTypeString, Required: true}},
+			Reason: "seed transitive contract " + id,
+		}); e != nil {
+			t.Fatalf("register %s: %v", id, e)
+		}
+	}
+	refAB, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-tr-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-tr-b", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "item_id", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "item_id", Required: true},
+		},
+		Reason: "link A->B",
+	})
+	if errEnv != nil || refAB.Assessment.ReadinessBlocked {
+		t.Fatalf("initial A->B should be compatible: %+v err=%v", refAB, errEnv)
+	}
+	// Now add an INCOMPATIBLE B -> C reference (missing required item_id!) WITHOUT modifying B's stored WorkflowGraphRecord!
+	refBC, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-tr-b", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-tr-c", PinnedVersion: "1.0.0",
+		Reason: "link B->C missing required item_id",
+	})
+	if errEnv != nil || !refBC.Assessment.ReadinessBlocked {
+		t.Fatalf("expected B->C incompatible: %+v err=%v", refBC, errEnv)
+	}
+	// Confirm B's stored GraphState is STILL cached as structurally-valid, yet validating A->B AND A's graph MUST block readiness!
+	bStored, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-tr-b", "1.0.0")
+	if bStored.GraphState != WorkflowGraphStateStructurallyValid {
+		t.Fatalf("expected cached B GraphState=structurally-valid, got %s", bStored.GraphState)
+	}
+	valAB, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: refAB.Reference.ReferenceID,
+	})
+	if errEnv != nil || valAB.State != SubworkflowStateIncompatible || !valAB.ReadinessBlocked {
+		t.Fatalf("R2-P1b ValidateSubworkflowReference(A->B) MUST fail closed when B->C is incompatible: %+v err=%v", valAB, errEnv)
+	}
+	valAGraph, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-tr-a", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || valAGraph.ReadyForDownstream || !valAGraph.ReadinessBlocked || valAGraph.GraphState != WorkflowGraphStateIncomplete {
+		t.Fatalf("R2-P1b ValidateWorkflowGraph(A) MUST fail closed when nested B->C is incompatible: %+v err=%v", valAGraph, errEnv)
+	}
+	// Fix B -> C mapping -> BOTH A->B and A's graph immediately recover to compatible / ReadyForDownstream=true!
+	updBC, errEnv := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: refBC.Reference.ReferenceID, ExpectedRevision: refBC.Reference.Revision,
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "item_id", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "item_id", Required: true},
+		},
+		Reason: "fix B->C mapping",
+	})
+	if errEnv != nil || updBC.Assessment.ReadinessBlocked {
+		t.Fatalf("expected B->C fixed: %+v err=%v", updBC, errEnv)
+	}
+	valAGood, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-tr-a", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || !valAGood.ReadyForDownstream || valAGood.ReadinessBlocked || valAGood.GraphState != WorkflowGraphStateStructurallyValid {
+		t.Fatalf("R2-P1b ValidateWorkflowGraph(A) should unblock after B->C fixed: %+v err=%v", valAGood, errEnv)
+	}
+	// Deprecating C blocks A transitively until B acknowledges deprecation!
+	if _, e := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authFull, DeprecateWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-tr-c", BaseVersion: "1.0.0", ExpectedRevision: 1,
+		DeprecationReason: "Deprecate C",
+	}); e != nil {
+		t.Fatalf("deprecate C: %v", e)
+	}
+	valADep, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-tr-a", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || valADep.ReadyForDownstream || !valADep.ReadinessBlocked {
+		t.Fatalf("R2-P1b unacknowledged deprecated C must transitively block A: %+v err=%v", valADep, errEnv)
+	}
+	ack := true
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: updBC.Reference.ReferenceID, ExpectedRevision: updBC.Reference.Revision,
+		AcknowledgeDeprecated: &ack, Reason: "Ack deprecated C on B->C",
+	}); e != nil {
+		t.Fatalf("ack B->C deprecated: %v", e)
+	}
+	valAAck, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-tr-a", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || !valAAck.ReadyForDownstream || valAAck.ReadinessBlocked {
+		t.Fatalf("R2-P1b acknowledged B->C deprecation should unblock A: %+v err=%v", valAAck, errEnv)
 	}
 }

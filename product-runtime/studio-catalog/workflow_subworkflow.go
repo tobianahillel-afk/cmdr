@@ -2966,7 +2966,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibility(
 	ref *SubworkflowReference,
 	corrID string,
 ) SubworkflowCompatibilityAssessment {
-	return s.evaluateCompatibilityWithParentOverride(ctx, auth, tenantID, parentEnv, ref, nil, corrID)
+	return s.evaluateCompatibilityInternal(ctx, auth, tenantID, parentEnv, ref, nil, corrID, true)
 }
 
 func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
@@ -2976,6 +2976,18 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
 	ref *SubworkflowReference,
 	parentOverride *WorkflowGraphRecord,
 	corrID string,
+) SubworkflowCompatibilityAssessment {
+	return s.evaluateCompatibilityInternal(ctx, auth, tenantID, parentEnv, ref, parentOverride, corrID, true)
+}
+
+func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, parentEnv string,
+	ref *SubworkflowReference,
+	parentOverride *WorkflowGraphRecord,
+	corrID string,
+	includeTransitive bool,
 ) SubworkflowCompatibilityAssessment {
 	startTime := time.Now()
 	a := SubworkflowCompatibilityAssessment{
@@ -3008,6 +3020,14 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
 	} else {
 		parentGraph, parentOK = s.resolveWorkflowGraph(ctx, auth, tenantID, ref.ParentWorkflowID, ref.ParentBaseVersion)
 	}
+	var parentContract *WorkflowIOContractRecord
+	if parentOK {
+		if pc, err := s.refStore.GetContract(ctx, tenantID, ref.ParentWorkflowID, ref.ParentBaseVersion); err == nil && pc != nil {
+			if EnvironmentVisibleToCaller(auth, pc.EnvironmentID) && envCompatibleForComposition(parentEnv, pc.EnvironmentID) {
+				parentContract = pc
+			}
+		}
+	}
 	childGraph, childOK := s.resolveWorkflowGraph(ctx, auth, tenantID, ref.ReferencedWorkflowID, ref.PinnedVersion)
 	if childOK && !envCompatibleForComposition(parentEnv, childGraph.EnvironmentID) {
 		childGraph = nil
@@ -3031,8 +3051,13 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
 		}
 	}
 
-	// 1. Transitive Recursion Detection (highest precedence)
-	recRep := s.detectSubworkflowRecursion(ctx, auth, tenantID, parentEnv, ref)
+	// 1. Transitive Recursion Detection (highest precedence; run at top level)
+	var recRep SubworkflowRecursionReport
+	if includeTransitive {
+		recRep = s.detectSubworkflowRecursion(ctx, auth, tenantID, parentEnv, ref)
+	} else {
+		recRep = SubworkflowRecursionReport{CycleKind: "none", DepthLimit: maxSubworkflowRecursionDepth}
+	}
 	a.RecursionReport = recRep
 
 	// 2. Update Drift (always computed if target resolved so deprecation is never hidden)
@@ -3111,8 +3136,31 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
 		}
 	}
 
-	// 5. Input / Return / Failure Mapping Contract Compatibility Checks
+	// 5. Input / Return / Failure Mapping Contract Compatibility Checks (CAP-STD-024 §8 & §12)
+	if childOK && childContract == nil {
+		// CAP-STD-024 §8 requires the referenced I/O contract (if absent: mapping incomplete);
+		// §12 requires both contracts accessible for validation. Fail closed rather than approving unverified bindings.
+		incompatible = true
+		a.InputFindings = append(a.InputFindings, ValidationIssue{
+			Field:    "io_contract",
+			Message:  fmt.Sprintf("referenced subworkflow %s@%s has no registered I/O contract (CAP-STD-024 §8/§12 requires accessible I/O contract to verify bindings)", ref.ReferencedWorkflowID, ref.PinnedVersion),
+			Severity: SeverityError,
+			Code:     "missing-subworkflow-io-contract",
+		})
+		a.BlockReasons = append(a.BlockReasons, "referenced subworkflow I/O contract is unavailable; mapping incomplete")
+	}
 	if childOK && childContract != nil {
+		parentInSpecByName := make(map[string]SubworkflowParamSpec)
+		parentOutSpecByName := make(map[string]SubworkflowParamSpec)
+		if parentContract != nil {
+			for _, p := range parentContract.Inputs {
+				parentInSpecByName[p.Name] = p
+			}
+			for _, p := range parentContract.Outputs {
+				parentOutSpecByName[p.Name] = p
+			}
+		}
+
 		// 5a. Inputs
 		inSpecByName := make(map[string]SubworkflowParamSpec, len(childContract.Inputs))
 		for _, p := range childContract.Inputs {
@@ -3132,16 +3180,63 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
 				})
 				continue
 			}
-			if !areFunctionalTypesCompatible(m.ParentFunctionalType, spec.FunctionalType) {
+
+			effectiveParentType := m.ParentFunctionalType
+			effectiveParentSensitive := m.Sensitive || m.ParentSourceKind == SubworkflowSourceSecretRef
+			if m.ParentSourceKind == SubworkflowSourceWorkflowInput {
+				if parentContract == nil {
+					incompatible = true
+					a.InputFindings = append(a.InputFindings, ValidationIssue{
+						Field:    "input_mappings." + m.TargetSubworkflowInput,
+						Message:  fmt.Sprintf("parent workflow %s@%s has no registered I/O contract to validate workflow-input %q", ref.ParentWorkflowID, ref.ParentBaseVersion, m.ParentSourceRef),
+						Severity: SeverityError,
+						Code:     "missing-parent-io-contract",
+					})
+					continue
+				}
+				pSpec, pExists := parentInSpecByName[m.ParentSourceRef]
+				if !pExists {
+					incompatible = true
+					a.InputFindings = append(a.InputFindings, ValidationIssue{
+						Field:    "input_mappings." + m.TargetSubworkflowInput,
+						Message:  fmt.Sprintf("unknown parent workflow input %q on %s@%s contract", m.ParentSourceRef, ref.ParentWorkflowID, ref.ParentBaseVersion),
+						Severity: SeverityError,
+						Code:     "unknown-parent-workflow-input",
+					})
+					continue
+				}
+				effectiveParentType = pSpec.FunctionalType
+				effectiveParentSensitive = pSpec.Sensitive || pSpec.FunctionalType == FunctionalTypeSecretRef
+				if NormalizeFunctionalType(string(m.ParentFunctionalType)) != NormalizeFunctionalType(string(pSpec.FunctionalType)) {
+					incompatible = true
+					a.InputFindings = append(a.InputFindings, ValidationIssue{
+						Field:    "input_mappings." + m.TargetSubworkflowInput,
+						Message:  fmt.Sprintf("workflow-input %q declares type %q on parent contract, mismatching claimed mapping type %q", pSpec.Name, pSpec.FunctionalType, m.ParentFunctionalType),
+						Severity: SeverityError,
+						Code:     "parent-input-type-mismatch",
+					})
+				}
+				if pSpec.Sensitive && !m.Sensitive {
+					incompatible = true
+					a.InputFindings = append(a.InputFindings, ValidationIssue{
+						Field:    "input_mappings." + m.TargetSubworkflowInput,
+						Message:  fmt.Sprintf("sensitive parent workflow input %q cannot be bound with sensitive=false", pSpec.Name),
+						Severity: SeverityError,
+						Code:     "sensitive-parent-input-downgrade",
+					})
+				}
+			}
+
+			if !areFunctionalTypesCompatible(effectiveParentType, spec.FunctionalType) {
 				incompatible = true
 				a.InputFindings = append(a.InputFindings, ValidationIssue{
 					Field:    "input_mappings." + m.TargetSubworkflowInput,
-					Message:  fmt.Sprintf("functional type mismatch: parent %q cannot bind to subworkflow input %q (%s)", m.ParentFunctionalType, spec.Name, spec.FunctionalType),
+					Message:  fmt.Sprintf("functional type mismatch: parent %q cannot bind to subworkflow input %q (%s)", effectiveParentType, spec.Name, spec.FunctionalType),
 					Severity: SeverityError,
 					Code:     "input-type-mismatch",
 				})
 			}
-			if spec.Sensitive && !m.Sensitive && m.ParentSourceKind != SubworkflowSourceSecretRef {
+			if spec.Sensitive && !effectiveParentSensitive {
 				incompatible = true
 				a.InputFindings = append(a.InputFindings, ValidationIssue{
 					Field:    "input_mappings." + m.TargetSubworkflowInput,
@@ -3199,6 +3294,35 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
 					Severity: SeverityError,
 					Code:     "sensitive-output-downgrade",
 				})
+			}
+			if pOut, pOutExists := parentOutSpecByName[rm.ParentTargetRef]; pOutExists {
+				if NormalizeFunctionalType(string(rm.ParentTargetFunctionalType)) != NormalizeFunctionalType(string(pOut.FunctionalType)) {
+					incompatible = true
+					a.ReturnFindings = append(a.ReturnFindings, ValidationIssue{
+						Field:    "return_mappings." + rm.SubworkflowOutputName,
+						Message:  fmt.Sprintf("parent contract output %q declares type %q, mismatching claimed target type %q", pOut.Name, pOut.FunctionalType, rm.ParentTargetFunctionalType),
+						Severity: SeverityError,
+						Code:     "parent-output-type-mismatch",
+					})
+				}
+				if !areFunctionalTypesCompatible(spec.FunctionalType, pOut.FunctionalType) {
+					incompatible = true
+					a.ReturnFindings = append(a.ReturnFindings, ValidationIssue{
+						Field:    "return_mappings." + rm.SubworkflowOutputName,
+						Message:  fmt.Sprintf("subworkflow output %q (%s) incompatible with parent contract output %q (%s)", spec.Name, spec.FunctionalType, pOut.Name, pOut.FunctionalType),
+						Severity: SeverityError,
+						Code:     "return-type-mismatch",
+					})
+				}
+				if spec.Sensitive && !pOut.Sensitive {
+					incompatible = true
+					a.ReturnFindings = append(a.ReturnFindings, ValidationIssue{
+						Field:    "return_mappings." + rm.SubworkflowOutputName,
+						Message:  fmt.Sprintf("sensitive subworkflow output %q cannot map to non-sensitive parent contract output %q", spec.Name, pOut.Name),
+						Severity: SeverityError,
+						Code:     "sensitive-output-downgrade",
+					})
+				}
 			}
 		}
 
@@ -3266,6 +3390,18 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
 	if len(recRep.TransitiveUnresolvedRef) > 0 {
 		unresolved = true
 		a.BlockReasons = append(a.BlockReasons, "transitive subworkflow reference target is unresolved or restricted in authorized scope")
+	}
+
+	// 5d. Live Transitive Child Composition Evaluation (bounded O(V+E), never trusts stale stored child GraphState alone)
+	if includeTransitive && childOK && !recRep.HasCycle && !recRep.TraversalTruncated {
+		nestedUnres, nestedIncompat, nestedReasons := s.evaluateTransitiveChildComposition(ctx, auth, tenantID, parentEnv, childGraph, corrID)
+		if nestedUnres {
+			unresolved = true
+		}
+		if nestedIncompat {
+			incompatible = true
+		}
+		a.BlockReasons = append(a.BlockReasons, nestedReasons...)
 	}
 
 	// 6. Canonical 6-State Strict Precedence Derivation (CAP-STD-024 §14)
@@ -3412,6 +3548,165 @@ func (s *SubworkflowCompositionService) evaluateParentCompositionForGraph(
 		assessments = append(assessments, s.evaluateCompatibilityWithParentOverride(ctx, auth, rec.TenantID, effEnv, synth, rec, corrID))
 	}
 	return assessments, nil
+}
+
+type nestedCompositionSummary struct {
+	unresolved   bool
+	incompatible bool
+	reasons      []string
+}
+
+// evaluateTransitiveChildComposition assesses the live nested subworkflow composition rooted at
+// childGraph (e.g., A->B->C) using bounded memoized traversal (O(V+E), max depth 16, max visits 512)
+// so incompatible, unresolved, or unacknowledged-deprecated nested edits on B->C immediately block A
+// even when B's cached GraphState was previously saved as structurally-valid.
+func (s *SubworkflowCompositionService) evaluateTransitiveChildComposition(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, parentEnv string,
+	rootChild *WorkflowGraphRecord,
+	corrID string,
+) (bool, bool, []string) {
+	if s == nil || rootChild == nil {
+		return false, false, nil
+	}
+	memo := make(map[wfVerNode]nestedCompositionSummary)
+	onStack := make(map[wfVerNode]bool)
+	visits := 0
+
+	var walk func(cur *WorkflowGraphRecord, depth int) nestedCompositionSummary
+	walk = func(cur *WorkflowGraphRecord, depth int) nestedCompositionSummary {
+		if cur == nil {
+			return nestedCompositionSummary{}
+		}
+		node := wfVerNode{wfID: cur.WorkflowID, ver: cur.BaseVersion}
+		if cached, ok := memo[node]; ok {
+			return cached
+		}
+		if onStack[node] {
+			return nestedCompositionSummary{}
+		}
+		if depth > maxSubworkflowRecursionDepth {
+			return nestedCompositionSummary{
+				incompatible: true,
+				reasons:      []string{"nested subworkflow composition exceeds maximum nesting depth"},
+			}
+		}
+		visits++
+		if visits > maxSubworkflowRecursionVisits {
+			return nestedCompositionSummary{
+				incompatible: true,
+				reasons:      []string{"nested subworkflow composition exceeded bounded traversal budget"},
+			}
+		}
+		onStack[node] = true
+		defer delete(onStack, node)
+
+		var out nestedCompositionSummary
+		seenReason := make(map[string]bool)
+		addReason := func(r string) {
+			if r != "" && !seenReason[r] {
+				seenReason[r] = true
+				out.reasons = append(out.reasons, r)
+			}
+		}
+
+		refs, err := s.refStore.ListReferencesByParent(ctx, tenantID, cur.WorkflowID, cur.BaseVersion)
+		if err != nil {
+			out.incompatible = true
+			addReason(fmt.Sprintf("failed to inspect nested subworkflow references on %s@%s", cur.WorkflowID, cur.BaseVersion))
+			memo[node] = out
+			return out
+		}
+
+		coveredNodes := make(map[string]bool)
+		coveredPairs := make(map[string]bool)
+		evalHop := func(r *SubworkflowReference) {
+			if r.StepNodeID != "" {
+				coveredNodes[r.StepNodeID] = true
+			}
+			coveredPairs[r.ReferencedWorkflowID+"@"+r.PinnedVersion] = true
+
+			hopAsm := s.evaluateCompatibilityInternal(ctx, auth, tenantID, parentEnv, r, cur, corrID, false)
+			if hopAsm.ReadinessBlocked {
+				if hopAsm.State == SubworkflowStateUnresolved {
+					out.unresolved = true
+				} else {
+					out.incompatible = true
+				}
+				detail := strings.Join(hopAsm.BlockReasons, "; ")
+				if detail == "" {
+					detail = string(hopAsm.State)
+				}
+				addReason(fmt.Sprintf("nested subworkflow %s@%s -> %s@%s is %s: %s",
+					cur.WorkflowID, cur.BaseVersion, r.ReferencedWorkflowID, r.PinnedVersion, hopAsm.State, detail))
+			}
+
+			nextGraph, gOK := s.resolveWorkflowGraph(ctx, auth, tenantID, r.ReferencedWorkflowID, r.PinnedVersion)
+			if !gOK || !envCompatibleForComposition(parentEnv, nextGraph.EnvironmentID) {
+				out.unresolved = true
+				addReason("nested subworkflow target is unresolved or restricted in authorized scope")
+				return
+			}
+			subRes := walk(nextGraph, depth+1)
+			if subRes.unresolved {
+				out.unresolved = true
+			}
+			if subRes.incompatible {
+				out.incompatible = true
+			}
+			for _, sr := range subRes.reasons {
+				addReason(sr)
+			}
+		}
+
+		for _, r := range refs {
+			if r == nil {
+				continue
+			}
+			if !EnvironmentVisibleToCaller(auth, r.EnvironmentID) || !envCompatibleForComposition(parentEnv, r.EnvironmentID) {
+				out.unresolved = true
+				addReason("nested subworkflow reference is outside authorized environment scope")
+				continue
+			}
+			evalHop(r)
+		}
+
+		for _, n := range cur.Nodes {
+			if n.Disabled || n.Kind != WorkflowNodeKindSubworkflow || n.Reference == nil {
+				continue
+			}
+			if coveredNodes[n.NodeID] {
+				continue
+			}
+			tWF := strings.TrimSpace(n.Reference.RefID)
+			tVer := strings.TrimSpace(n.Reference.PinnedVersion)
+			if tWF == "" || tVer == "" || coveredPairs[tWF+"@"+tVer] {
+				continue
+			}
+			synth := &SubworkflowReference{
+				TenantID:             tenantID,
+				EnvironmentID:        parentEnv,
+				ParentWorkflowID:     cur.WorkflowID,
+				ParentBaseVersion:    cur.BaseVersion,
+				StepNodeID:           n.NodeID,
+				ReferencedWorkflowID: tWF,
+				ConstraintMode:       VersionConstraintModeExact,
+				PinnedVersion:        tVer,
+				FailurePropagation: SubworkflowFailurePropagation{
+					Mode:             FailurePropagationPropagate,
+					DefaultPropagate: true,
+				},
+			}
+			evalHop(synth)
+		}
+
+		memo[node] = out
+		return out
+	}
+
+	res := walk(rootChild, 1)
+	return res.unresolved, res.incompatible, res.reasons
 }
 
 func areFunctionalTypesCompatible(source, target FunctionalType) bool {
