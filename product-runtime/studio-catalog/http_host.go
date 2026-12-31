@@ -117,29 +117,33 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 		}
 		cfg.SkillVersionSvc = sv
 	}
-	if cfg.SkillDiscoverySvc == nil && cfg.SkillSvc != nil {
-		linkStore := NewInMemorySkillLinkStore()
-		if cfg.SkillVersionSvc != nil && cfg.SkillVersionSvc.linkStore == nil {
-			cfg.SkillVersionSvc.WithSkillLinkStore(linkStore)
-		}
-		sd := NewSkillDiscoveryService(cfg.SkillSvc.store, linkStore, cfg.ToolStore).
-			WithEligibilityService(cfg.EligibilitySvc).
-			WithSkillCompositionService(cfg.SkillCompositionSvc).
-			WithSkillVersionService(cfg.SkillVersionSvc).
-			WithDependencyBoundaryService(cfg.DependencySvc).
-			WithCatalogStore(cfg.CatalogSvc.store).
-			WithToolCallStore(cfg.ToolCallSvc.store).
-			WithClock(nowFn)
-		if cfg.ReturnRouteAuthorizerResolver != nil {
-			sd.WithConsumerReturnAuthorizerResolver(cfg.ReturnRouteAuthorizerResolver)
-		}
-		cfg.SkillDiscoverySvc = sd
-	}
-	return &studioHTTPHandler{
+	h := &studioHTTPHandler{
 		cfg:        cfg,
 		csrfSecret: append([]byte(nil), cfg.CSRFSecret...),
 		now:        nowFn,
-	}, nil
+	}
+	if h.cfg.SkillDiscoverySvc == nil && h.cfg.SkillSvc != nil {
+		linkStore := NewInMemorySkillLinkStore()
+		if h.cfg.SkillVersionSvc != nil && h.cfg.SkillVersionSvc.linkStore == nil {
+			h.cfg.SkillVersionSvc.WithSkillLinkStore(linkStore)
+		}
+		sd := NewSkillDiscoveryService(h.cfg.SkillSvc.store, linkStore, h.cfg.ToolStore).
+			WithEligibilityService(h.cfg.EligibilitySvc).
+			WithSkillCompositionService(h.cfg.SkillCompositionSvc).
+			WithSkillVersionService(h.cfg.SkillVersionSvc).
+			WithDependencyBoundaryService(h.cfg.DependencySvc).
+			WithCatalogStore(h.cfg.CatalogSvc.store).
+			WithToolCallStore(h.cfg.ToolCallSvc.store).
+			WithClock(nowFn).
+			WithConsumerReturnAuthorizerResolver(func(ctx context.Context, auth AuthContext, envRef string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+				if h.cfg.ReturnRouteAuthorizerResolver != nil {
+					return h.cfg.ReturnRouteAuthorizerResolver(ctx, auth, envRef)
+				}
+				return nil, nil
+			})
+		h.cfg.SkillDiscoverySvc = sd
+	}
+	return h, nil
 }
 
 func studioEntryAllowsGET(entry contextenvelope.RouteEntry) bool {

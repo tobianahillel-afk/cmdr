@@ -1734,3 +1734,387 @@ func TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage(t *testing.T) {
 		}
 	}
 }
+
+// -------------------------------------------------------------------------
+// Adversarial L2 Remediation Regression Suite (P1-1, P1-2, P2-1, P2-2, P2-3, P3-1, P3-2)
+// -------------------------------------------------------------------------
+
+func TestCAPSTD014_L2RemediationRegressionSuite(t *testing.T) {
+	f := newDiscoveryFixture(t)
+	ctx := context.Background()
+
+	// --- P1-1: Tenant-scoped Skill (sk.EnvironmentID == "") cross-environment link, audit & revoke isolation ---
+	f.seedSkill(t, &SkillDefinition{ID: "skill-tenant-scoped", EnvironmentID: "", FunctionalState: SkillStateAvailable})
+	stgLinkRes, errEnv := f.discSvc.CreateConsumerSkillLink(ctx, f.stagingAuth, CreateConsumerSkillLinkRequest{
+		TenantRef:            "tenant-a",
+		SkillID:              "skill-tenant-scoped",
+		PinnedVersion:        "1.0.0",
+		ConsumerProduct:      "investigate",
+		ConsumerObjectRef:    "case:case-staging-secret",
+		ExplicitConfirmation: true,
+		ReturnOrigin:         "/studio/skills/skill-tenant-scoped",
+		Reason:               "Staging-only investigation link",
+	})
+	if errEnv != nil {
+		t.Fatalf("P1-1 staging create link failed: %v", errEnv)
+	}
+	if stgLinkRes.Link.EnvironmentID != "env-staging" {
+		t.Fatalf("P1-1 expected link.EnvironmentID=env-staging on tenant-scoped skill, got %q", stgLinkRes.Link.EnvironmentID)
+	}
+
+	// Prod-only caller MUST see 0 staging links + PermissionFilteredCount=1, 0 staging audits, PermissionFilteredConsumers=1,
+	// 404 on RevokeConsumerSkillLink, and NO false 409 collision when linking the same ConsumerObjectRef in env-prod!
+	prodList, errEnv := f.discSvc.ListConsumerSkillLinks(ctx, f.adminAuth, ListConsumerSkillLinksRequest{
+		TenantRef: "tenant-a", SkillID: "skill-tenant-scoped",
+	})
+	if errEnv != nil || len(prodList.Links) != 0 || prodList.PermissionFilteredCount != 1 {
+		t.Fatalf("P1-1 prod ListConsumerSkillLinks leaked staging link: %+v err=%v", prodList, errEnv)
+	}
+	prodInsp, errEnv := f.discSvc.InspectSkillReuse(ctx, f.adminAuth, InspectSkillReuseRequest{
+		TenantRef: "tenant-a", SkillID: "skill-tenant-scoped", ConsumerProduct: "investigate",
+	})
+	if errEnv != nil || len(prodInsp.ActiveLinks) != 0 || prodInsp.PermissionFilteredLinksCount != 1 {
+		t.Fatalf("P1-1 prod InspectSkillReuse leaked staging link: %+v err=%v", prodInsp, errEnv)
+	}
+	prodVerCompat, errEnv := f.verSvc.AssessSkillCompatibility(ctx, f.adminAuth, AssessSkillCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-tenant-scoped", SkillVersion: "1.0.0",
+	})
+	if errEnv != nil || prodVerCompat.PermissionFilteredConsumers != 1 {
+		t.Fatalf("P1-1 expected SkillVersionService PermissionFilteredConsumers=1, got %+v err=%v", prodVerCompat, errEnv)
+	}
+	if _, revErr := f.discSvc.RevokeConsumerSkillLink(ctx, f.adminAuth, RevokeConsumerSkillLinkRequest{
+		TenantRef: "tenant-a", LinkID: stgLinkRes.Link.LinkID, ExpectedRevision: 1, Reason: "unauthorized cross-env revoke",
+	}); revErr == nil || revErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("P1-1 expected 404 blocking prod caller from revoking staging link, got %v", revErr)
+	}
+	prodAudits, errEnv := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	if errEnv != nil {
+		t.Fatalf("P1-1 ListDiscoveryAudit failed: %v", errEnv)
+	}
+	for _, a := range prodAudits {
+		if a.ConsumerObjectRef == "case:case-staging-secret" || a.EnvironmentID == "env-staging" {
+			t.Fatalf("P1-1 prod caller observed staging audit record: %+v", a)
+		}
+	}
+	// Prod caller linking identical ConsumerObjectRef in env-prod succeeds without false 409 collision.
+	prodLinkRes, errEnv := f.discSvc.CreateConsumerSkillLink(ctx, f.adminAuth, CreateConsumerSkillLinkRequest{
+		TenantRef:            "tenant-a",
+		SkillID:              "skill-tenant-scoped",
+		PinnedVersion:        "1.0.0",
+		ConsumerProduct:      "investigate",
+		ConsumerObjectRef:    "case:case-staging-secret",
+		ExplicitConfirmation: true,
+		Reason:               "Prod-scoped link on same object ref",
+	})
+	if errEnv != nil || prodLinkRes.Link.EnvironmentID != "env-prod" {
+		t.Fatalf("P1-1 expected independent env-prod link to succeed, res=%+v err=%v", prodLinkRes, errEnv)
+	}
+	// Multi-env caller filtering InspectSkillReuse to req.EnvironmentID="env-prod" MUST NOT see env-staging link.
+	multiProdInsp, errEnv := f.discSvc.InspectSkillReuse(ctx, f.multiEnvAuth, InspectSkillReuseRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-tenant-scoped",
+	})
+	if errEnv != nil || len(multiProdInsp.ActiveLinks) != 1 || multiProdInsp.ActiveLinks[0].EnvironmentID != "env-prod" {
+		t.Fatalf("P1-1 multi-env filtered to env-prod should see only env-prod link, got %+v err=%v", multiProdInsp.ActiveLinks, errEnv)
+	}
+
+	// --- P1-2: Cold-restart & multi-instance LinkID uniqueness (zero slink-1 collision!) ---
+	reloadedStore, err := NewFileSkillLinkStore(filepath.Join(f.dir, "skill-links.json"))
+	if err != nil {
+		t.Fatalf("P1-2 reload store: %v", err)
+	}
+	reloadedSvc := NewSkillDiscoveryService(f.skillStore, reloadedStore, f.unified.ToolStore()).
+		WithEligibilityService(f.eligSvc).
+		WithClock(f.clock)
+	secondAfterRestart, errEnv := reloadedSvc.CreateConsumerSkillLink(ctx, f.adminAuth, CreateConsumerSkillLinkRequest{
+		TenantRef:            "tenant-a",
+		EnvironmentID:        "env-prod",
+		SkillID:              "skill-tenant-scoped",
+		PinnedVersion:        "1.0.0",
+		ConsumerProduct:      "command",
+		ConsumerObjectRef:    "incident:inc-after-restart",
+		ExplicitConfirmation: true,
+		Reason:               "Created on cold-restarted service instance",
+	})
+	if errEnv != nil {
+		t.Fatalf("P1-2 cold-restart CreateConsumerSkillLink failed (ID collision!): %v", errEnv)
+	}
+	if secondAfterRestart.Link.LinkID == stgLinkRes.Link.LinkID || secondAfterRestart.Link.LinkID == prodLinkRes.Link.LinkID {
+		t.Fatalf("P1-2 expected unique LinkID after cold restart, collided with %q", secondAfterRestart.Link.LinkID)
+	}
+
+	// --- P2-1: Tool.Dependencies (secret-reference / integration), optional degraded Tool non-blocking, and required child AI-fallback ---
+	toolWithMissingSec := &ToolDefinition{
+		ID: "tool-missing-secret-dep", TenantID: "tenant-a", EnvironmentID: "env-prod",
+		Name: "tool-missing-secret-dep", DisplayName: "Tool Missing Secret Dep", Description: "Secret dep test",
+		FunctionalState: ToolStateAvailableReference, ActionClass: ActionClass0Observation, RiskClassification: RiskClassificationLow,
+		Owner:        Owner{OwnerID: "owner-sec", OwnerName: "SecOps", OwnerType: "team", DisplayName: "SecOps"},
+		Version:      VersionInfo{VersionID: "tool-missing-secret-dep-v1.0.0", SemVer: "1.0.0", CreatedAt: f.now, IsImmutable: true},
+		Dependencies: []Dependency{{Kind: "secret-reference", RefID: "sec-missing-001", IsOptional: false}},
+		Boundary:     ToolContractBoundary{}, CreatedAt: f.now, UpdatedAt: f.now,
+	}
+	toolWithMissingSec.RuntimeAvailability = RuntimeAvailabilityStatus{
+		IsAvailable: true, HealthStatus: "available", AuthoritativeSource: "settings-health-producer",
+		EvidenceRef: "ev-health-secdep", ToolVersion: "1.0.0",
+		DependenciesDigest: computeToolDependenciesDigest(toolWithMissingSec),
+		CheckedAt:          f.now, ExpiresAt: f.now.Add(10 * time.Minute),
+	}
+	if err := f.unified.ToolStore().Create(ctx, toolWithMissingSec); err != nil {
+		t.Fatalf("P2-1 seed toolWithMissingSec: %v", err)
+	}
+	f.seedSkill(t, &SkillDefinition{
+		ID:               "skill-tool-dep-gap",
+		EnvironmentID:    "env-prod",
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: "tool-missing-secret-dep", PinnedVersion: "1.0.0", Required: true}},
+	})
+	compatDepGap, errEnv := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-tool-dep-gap", ConsumerProduct: "investigate",
+	})
+	if errEnv != nil || compatDepGap.CompatibleForLinking || compatDepGap.DiscoveryState != SkillDiscoveryPartial || len(compatDepGap.MissingDependencies) == 0 {
+		t.Fatalf("P2-1 expected tool.Dependencies missing secret-reference to block & yield partial, got %+v err=%v", compatDepGap, errEnv)
+	}
+	// P3-2(3): Preview status must NOT stay "resolved" when provider/dependency is unavailable!
+	if len(compatDepGap.DependencyPreviews) == 0 || compatDepGap.DependencyPreviews[0].Status == "resolved" {
+		t.Fatalf("P3-2(3) expected degraded/unavailable preview status, got %+v", compatDepGap.DependencyPreviews)
+	}
+
+	// Optional degraded Tool must NOT hard-block linking!
+	f.seedTool(t, "tenant-a", "env-prod", "tool-opt-degraded", "1.0.0", ToolStateAvailableReference, RiskClassificationLow, ActionClass0Observation, "degraded", f.now.Add(10*time.Minute))
+	f.seedSkill(t, &SkillDefinition{
+		ID:               "skill-opt-degraded-tool",
+		EnvironmentID:    "env-prod",
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: "tool-opt-degraded", PinnedVersion: "1.0.0", Required: false}},
+	})
+	compatOptDeg, errEnv := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-opt-degraded-tool", ConsumerProduct: "investigate",
+	})
+	if errEnv != nil || !compatOptDeg.CompatibleForLinking || compatOptDeg.DiscoveryState != SkillDiscoveryCompatible {
+		t.Fatalf("P2-1 optional degraded tool must NOT block linking, got %+v err=%v", compatOptDeg, errEnv)
+	}
+
+	// Transitive required child AI Skill without non-AI fallback MUST block parent Skill!
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-child-ai-nofb", EnvironmentID: "env-prod", FunctionalState: SkillStateAvailable,
+		Constraints: SkillConstraints{PermissionLimits: []string{PermStudioSkillRead}, IsAIPowered: true, HasNonAIFallback: false},
+	})
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-parent-ai-child", EnvironmentID: "env-prod", FunctionalState: SkillStateAvailable,
+		SkillDependencies: []SkillDependencyRef{{SkillID: "skill-child-ai-nofb", PinnedVersion: "1.0.0", Required: true}},
+	})
+	compatChildAI, errEnv := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-parent-ai-child", ConsumerProduct: "investigate",
+	})
+	if errEnv != nil || compatChildAI.CompatibleForLinking || compatChildAI.DiscoveryState != SkillDiscoveryIncompatible {
+		t.Fatalf("P2-1 transitive required child AI-without-fallback must yield incompatible & block link, got %+v err=%v", compatChildAI, errEnv)
+	}
+
+	// --- P2-2: PermCmdrStudioVersionRead gate strictly enforced on replacement pointers ---
+	f.seedSkill(t, &SkillDefinition{ID: "skill-rep-new", EnvironmentID: "env-prod", FunctionalState: SkillStateAvailable})
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-rep-old", EnvironmentID: "env-prod", FunctionalState: SkillStateDeprecated,
+		Deprecation: &SkillDeprecationNotice{
+			Reason: "replaced", ReplacementSkillID: "skill-rep-new", ReplacementVersion: "1.0.0", DeprecatedAt: f.now, DeprecatedBy: "designer-1",
+		},
+	})
+	noVerReadAuth := NewAuthContext("no-ver-reader", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioSkillRead,
+	).WithEnvironment("env-prod", "env-prod")
+	noVerInsp, errEnv := f.discSvc.InspectSkillReuse(ctx, noVerReadAuth, InspectSkillReuseRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-rep-old",
+	})
+	if errEnv != nil || noVerInsp.ReplacementRef != nil {
+		t.Fatalf("P2-2 caller without PermCmdrStudioVersionRead must NOT receive ReplacementRef, got %+v err=%v", noVerInsp.ReplacementRef, errEnv)
+	}
+
+	// --- P3-1: Unified DiscoveryState on cyclic Skill (both DiscoverSkills & AssessSkillConsumerCompatibility agree: incompatible!) ---
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-p3-cyc-a", EnvironmentID: "env-prod",
+		SkillDependencies: []SkillDependencyRef{{SkillID: "skill-p3-cyc-b", PinnedVersion: "1.0.0", Required: true}},
+	})
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-p3-cyc-b", EnvironmentID: "env-prod",
+		SkillDependencies: []SkillDependencyRef{{SkillID: "skill-p3-cyc-a", PinnedVersion: "1.0.0", Required: true}},
+	})
+	discCyc, _ := f.discSvc.DiscoverSkills(ctx, f.adminAuth, DiscoverSkillsRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", Query: "skill-p3-cyc-a", ConsumerProduct: "investigate",
+	})
+	compatP3Cyc, _ := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-p3-cyc-a", ConsumerProduct: "investigate",
+	})
+	if len(discCyc.Items) != 1 || discCyc.Items[0].DiscoveryState != SkillDiscoveryIncompatible || compatP3Cyc.DiscoveryState != SkillDiscoveryIncompatible {
+		t.Fatalf("P3-1 cyclic skill state diverged: disc=%+v compat=%+v", discCyc.Items, compatP3Cyc.DiscoveryState)
+	}
+
+	// --- P3-2(1 & 2): Restricted caller metrics masked to 0 + unsafe ReturnOrigin returns 400 (not 403) ---
+	libMetrics, errEnv := f.discSvc.GetDiscoveryMetrics(ctx, f.libOnlyAuth, "tenant-a", "")
+	if errEnv != nil || libMetrics.ExplicitReuseLinkCount != 0 || libMetrics.DeprecatedReuseCount != 0 {
+		t.Fatalf("P3-2(1) restricted caller must see 0 link counts in metrics, got %+v err=%v", libMetrics, errEnv)
+	}
+	if _, badRetErr := f.discSvc.DiscoverSkills(ctx, f.adminAuth, DiscoverSkillsRequest{
+		TenantRef: "tenant-a", ReturnOrigin: "https://evil.example/phish",
+	}); badRetErr == nil || badRetErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P3-2(2) expected 400 invalid-input on unsafe return_origin, got %v", badRetErr)
+	}
+
+	// --- P2-3: GET /studio/skills filter alignment (no unfiltered skills leak), no duplicate table, restricted POST HTML 200 (not 403), and GET ?return= preserved ---
+	sessions := NewVerifiedStudioSessionResolver().WithClock(f.clock)
+	_ = sessions.RegisterSession("tok-admin", f.adminAuth, f.now.Add(time.Hour))
+	_ = sessions.RegisterSession("tok-libonly", f.libOnlyAuth, f.now.Add(time.Hour))
+	catSvc := NewCatalogService(f.unified.CatalogStore())
+	libFacade := NewLibraryCatalogFacade(catSvc, nil).WithClock(f.clock)
+	inputSvc := NewDefaultToolInputService(f.unified.ToolStore())
+	outSvc := NewDefaultToolOutputService(f.outStore, f.unified.ToolStore())
+	callSvc := NewToolCallService(f.callStore, f.unified.ToolStore(), inputSvc, f.eligSvc).WithClock(f.clock)
+	csrfSecret := bytes.Repeat([]byte("r"), 32)
+	h, err := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions:            sessions,
+		LibraryFacade:       libFacade,
+		CatalogSvc:          catSvc,
+		ToolStore:           f.unified.ToolStore(),
+		ToolSvc:             f.toolSvc,
+		ToolInputSvc:        inputSvc,
+		ToolOutputSvc:       outSvc,
+		EligibilitySvc:      f.eligSvc,
+		DependencySvc:       f.boundarySvc,
+		ToolCallSvc:         callSvc,
+		SkillSvc:            f.skillSvc,
+		SkillCompositionSvc: f.compSvc,
+		SkillIOSvc:          f.ioSvc,
+		SkillVersionSvc:     f.verSvc,
+		SkillDiscoverySvc:   f.discSvc,
+		CSRFSecret:          csrfSecret,
+		Now:                 f.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewStudioHTTPHandler: %v", err)
+	}
+	// GET /studio/skills?q=nomatch MUST return empty skills slice & single discovery table!
+	reqNoMatch := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills?q=zzznomatch999", nil)
+	reqNoMatch.Header.Set("Authorization", "Bearer tok-admin")
+	reqNoMatch.Header.Set("Accept", "application/json")
+	recNoMatch := httptest.NewRecorder()
+	h.ServeHTTP(recNoMatch, reqNoMatch)
+	if recNoMatch.Code != http.StatusOK {
+		t.Fatalf("P2-3 GET /studio/skills?q=nomatch expected 200, got %d", recNoMatch.Code)
+	}
+	var nm map[string]any
+	_ = json.Unmarshal(recNoMatch.Body.Bytes(), &nm)
+	if sks, ok := nm["skills"].([]any); !ok || len(sks) != 0 {
+		t.Fatalf("P2-3 GET /studio/skills?q=nomatch leaked unfiltered skills: %v", nm["skills"])
+	}
+	// GET /studio/skills/{id}?return=/studio/library preserves return_origin inside reuse_inspection!
+	reqRet := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-tenant-scoped?return=/studio/library", nil)
+	reqRet.Header.Set("Authorization", "Bearer tok-admin")
+	reqRet.Header.Set("Accept", "application/json")
+	recRet := httptest.NewRecorder()
+	h.ServeHTTP(recRet, reqRet)
+	if recRet.Code != http.StatusOK || !strings.Contains(recRet.Body.String(), `"return_origin":"/studio/library"`) {
+		t.Fatalf("P2-3 expected return_origin preserved in GET reuse_inspection, got %d %s", recRet.Code, recRet.Body.String())
+	}
+	// POST /studio/skills/discovery/search HTML PRG for PermStudioLibraryRead-only caller renders 200 restricted HTML directly (never 303->403)!
+	libCSRFReq := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/discovery/search", nil)
+	libCSRFReq.Header.Set("Authorization", "Bearer tok-libonly")
+	libCSRF := ComputeStudioCSRFTokenForRequest(csrfSecret, f.libOnlyAuth, libCSRFReq)
+	formRestr := url.Values{"_csrf": {libCSRF}, "_ui_flow": {"prg"}, "query": {"skill-tenant-scoped"}}.Encode()
+	reqRestrHTML := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/discovery/search", strings.NewReader(formRestr))
+	reqRestrHTML.Header.Set("Authorization", "Bearer tok-libonly")
+	reqRestrHTML.Header.Set("Origin", "https://cmdr.local")
+	reqRestrHTML.Header.Set("Accept", "text/html")
+	reqRestrHTML.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recRestrHTML := httptest.NewRecorder()
+	h.ServeHTTP(recRestrHTML, reqRestrHTML)
+	if recRestrHTML.Code != http.StatusOK || !strings.Contains(recRestrHTML.Body.String(), `data-restricted-view="true"`) {
+		t.Fatalf("P2-3 expected 200 restricted HTML view for library-only caller, got %d %s", recRestrHTML.Code, recRestrHTML.Body.String())
+	}
+
+	// Additional branch coverage for new P1-1..P3-2 paths: CAP-STD-015 live binding probe (available + degraded),
+	// /cmdr return_origin via foreign resolver, restricted empty HTML, and unconfigured SkillDiscoverySvc 404 guards!
+	if !strings.Contains(renderStudioRestrictedSkillDiscoveryHTML(f.libOnlyAuth, nil, ""), "No visible Skills") {
+		t.Fatalf("expected empty restricted discovery HTML fallback")
+	}
+	setAuth := platformsettings.NewAuthContext("health-prod-1", "tenant-a",
+		platformsettings.PermPlatformSettingsTenantRead, platformsettings.PermPlatformSettingsEnvironmentRead,
+		platformsettings.PermPlatformSettingsModelProviderManage, platformsettings.PermPlatformSettingsIntegrationManage, platformsettings.PermPlatformSettingsSandboxManage,
+	).WithEnvironment("env-prod", "env-prod")
+	if _, uErr := f.depSvc.UpsertProjection(ctx, setAuth, platformsettings.UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "int-degraded-siem",
+		Kind: platformsettings.DependencyKindIntegration, DisplayName: "Degraded SIEM",
+		HealthState: platformsettings.DependencyStateDegraded, AllowedConsumers: []string{"cmdr-studio"},
+		CompatibleAssetKinds: []string{"tool"}, AuthoritativeSource: "health-producer", EvidenceRef: "ev-deg-1",
+		CheckedAt: f.now, ExpiresAt: f.now.Add(10 * time.Minute),
+	}); uErr != nil {
+		t.Fatalf("seed degraded integration projection: %v", uErr)
+	}
+	if _, uErr := f.depSvc.UpsertProjection(ctx, setAuth, platformsettings.UpsertDependencyProjectionRequest{
+		TenantID: "tenant-a", EnvironmentID: "env-prod", RefID: "int-avail-siem",
+		Kind: platformsettings.DependencyKindIntegration, DisplayName: "Available SIEM",
+		HealthState: platformsettings.DependencyStateAvailable, AllowedConsumers: []string{"cmdr-studio"},
+		CompatibleAssetKinds: []string{"tool"}, AuthoritativeSource: "health-producer", EvidenceRef: "ev-ok-1",
+		CheckedAt: f.now, ExpiresAt: f.now.Add(10 * time.Minute),
+	}); uErr != nil {
+		t.Fatalf("seed available integration projection: %v", uErr)
+	}
+	toolBound := f.seedTool(t, "tenant-a", "env-prod", "tool-bound-int", "1.0.0", ToolStateAvailableReference, RiskClassificationLow, ActionClass0Observation, "available", f.now.Add(10*time.Minute))
+	if _, bErr := f.boundarySvc.BindDependencyReference(ctx, f.adminAuth, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: toolBound.ID, AssetKind: AssetKindTool,
+		AssetVersion: "1.0.0", RefID: "int-avail-siem", Kind: StudioDepKindIntegration, Purpose: "available binding",
+	}); bErr != nil {
+		t.Fatalf("bind available integration: %v", bErr)
+	}
+	if _, bErr := f.boundarySvc.BindDependencyReference(ctx, f.adminAuth, BindDependencyRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", AssetID: toolBound.ID, AssetKind: AssetKindTool,
+		AssetVersion: "1.0.0", RefID: "int-degraded-siem", Kind: StudioDepKindIntegration, Purpose: "degraded binding",
+	}); bErr != nil {
+		t.Fatalf("bind degraded integration: %v", bErr)
+	}
+	f.seedSkill(t, &SkillDefinition{
+		ID: "skill-bound-int", EnvironmentID: "env-prod",
+		ToolDependencies: []SkillToolDependencyRef{{ToolID: toolBound.ID, PinnedVersion: "1.0.0", Required: true}},
+	})
+	if resB, bErr := f.discSvc.AssessSkillConsumerCompatibility(ctx, f.adminAuth, AssessSkillConsumerCompatibilityRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", SkillID: "skill-bound-int", ConsumerProduct: "investigate",
+	}); bErr != nil || resB.CompatibleForLinking || resB.DiscoveryState != SkillDiscoveryPartial {
+		t.Fatalf("P2-1 expected CAP-STD-015 degraded binding to yield partial & block link, got %+v err=%v", resB, bErr)
+	}
+	// /cmdr return_origin via foreign resolver
+	cmdrSvc := NewSkillDiscoveryService(f.skillStore, f.linkStore, f.unified.ToolStore()).
+		WithCatalogStore(f.unified.CatalogStore()).
+		WithToolCallStore(f.callStore).
+		WithClock(f.clock).
+		WithConsumerReturnAuthorizerResolver(func(_ context.Context, a AuthContext, _ string) (contextenvelope.ReturnRouteAuthorizer, *contextenvelope.RouteRegistry) {
+			return NewStudioReturnRouteAuthorizer(a, f.unified.CatalogStore(), f.unified.ToolStore(), f.callStore), studioRegistry
+		})
+	if cmdrRes, cErr := cmdrSvc.DiscoverSkills(ctx, f.adminAuth, DiscoverSkillsRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReturnOrigin: "/cmdr",
+	}); cErr != nil || cmdrRes.ReturnOrigin != "/cmdr" {
+		t.Fatalf("expected /cmdr return_origin authorized via foreign resolver, got %+v err=%v", cmdrRes, cErr)
+	}
+	// Unconfigured SkillDiscoverySvc == nil 404 guards on all 5 POST routes & legacy HTML table render
+	sh := h.(*studioHTTPHandler)
+	sh.cfg.SkillDiscoverySvc = nil
+	for _, route := range []string{
+		"/studio/skills/discovery/search",
+		"/studio/skills/discovery/compatibility",
+		"/studio/skills/links/list",
+		"/studio/skills/links/create",
+		"/studio/skills/links/revoke",
+	} {
+		rq := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+route, strings.NewReader(`{}`))
+		rq.Header.Set("Authorization", "Bearer tok-admin")
+		rq.Header.Set("Origin", "https://cmdr.local")
+		rq.Header.Set("Accept", "application/json")
+		rq.Header.Set("Content-Type", "application/json")
+		rc := httptest.NewRecorder()
+		h.ServeHTTP(rc, rq)
+		if rc.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 when SkillDiscoverySvc==nil on %s, got %d", route, rc.Code)
+		}
+	}
+	reqLegacyHTML := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills?return=/studio/library", nil)
+	reqLegacyHTML.Header.Set("Authorization", "Bearer tok-admin")
+	reqLegacyHTML.Header.Set("Accept", "text/html")
+	recLegacyHTML := httptest.NewRecorder()
+	h.ServeHTTP(recLegacyHTML, reqLegacyHTML)
+	if recLegacyHTML.Code != http.StatusOK || !strings.Contains(recLegacyHTML.Body.String(), "AI / Non-AI Fallback") {
+		t.Fatalf("expected legacy skills HTML table fallback when SkillDiscoverySvc==nil, got %d", recLegacyHTML.Code)
+	}
+}

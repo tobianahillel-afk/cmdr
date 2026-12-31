@@ -1044,6 +1044,11 @@ type RevokeConsumerSkillLinkRequest struct {
 // CAP-STD-014 SkillDiscoveryService
 // -------------------------------------------------------------------------
 
+type discoveryMetricKey struct {
+	tenantID string
+	envID    string
+}
+
 // SkillDiscoveryService implements CAP-STD-014 (Skill Discovery, Reuse and Consumer Linking).
 type SkillDiscoveryService struct {
 	skillStore             SkillStore
@@ -1062,7 +1067,7 @@ type SkillDiscoveryService struct {
 	mu           sync.RWMutex
 	seq          uint64
 	audits       []SkillDiscoveryAuditRecord
-	tenantMetric map[string]*SkillDiscoveryMetrics
+	tenantMetric map[discoveryMetricKey]*SkillDiscoveryMetrics
 }
 
 // NewSkillDiscoveryService constructs a fail-closed CAP-STD-014 SkillDiscoveryService.
@@ -1075,7 +1080,7 @@ func NewSkillDiscoveryService(skillStore SkillStore, linkStore SkillLinkStore, t
 		linkStore:    linkStore,
 		toolStore:    toolStore,
 		now:          func() time.Time { return time.Now().UTC() },
-		tenantMetric: make(map[string]*SkillDiscoveryMetrics),
+		tenantMetric: make(map[discoveryMetricKey]*SkillDiscoveryMetrics),
 	}
 }
 
@@ -1160,48 +1165,46 @@ func (s *SkillDiscoveryService) nowUTC() time.Time {
 }
 
 func (s *SkillDiscoveryService) nextID(prefix string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.seq++
-	return fmt.Sprintf("%s-%d", prefix, s.seq)
+	return generateUniqueStudioID(prefix, &s.seq)
 }
 
-func (s *SkillDiscoveryService) metricBucketLocked(tenantID string) *SkillDiscoveryMetrics {
+func (s *SkillDiscoveryService) metricBucketLocked(tenantID, envID string) *SkillDiscoveryMetrics {
 	if s.tenantMetric == nil {
-		s.tenantMetric = make(map[string]*SkillDiscoveryMetrics)
+		s.tenantMetric = make(map[discoveryMetricKey]*SkillDiscoveryMetrics)
 	}
-	m := s.tenantMetric[tenantID]
+	k := discoveryMetricKey{tenantID: tenantID, envID: strings.TrimSpace(envID)}
+	m := s.tenantMetric[k]
 	if m == nil {
 		m = &SkillDiscoveryMetrics{}
-		s.tenantMetric[tenantID] = m
+		s.tenantMetric[k] = m
 	}
 	return m
 }
 
-func (s *SkillDiscoveryService) incDiscoveryResults(tenantID string, delta int) {
+func (s *SkillDiscoveryService) incDiscoveryResults(tenantID, envID string, delta int) {
 	if s == nil || delta <= 0 {
 		return
 	}
 	s.mu.Lock()
-	s.metricBucketLocked(tenantID).DiscoveryResultCount += delta
+	s.metricBucketLocked(tenantID, envID).DiscoveryResultCount += delta
 	s.mu.Unlock()
 }
 
-func (s *SkillDiscoveryService) incCompatibilityFailure(tenantID string) {
+func (s *SkillDiscoveryService) incCompatibilityFailure(tenantID, envID string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	s.metricBucketLocked(tenantID).CompatibilityFailureCount++
+	s.metricBucketLocked(tenantID, envID).CompatibilityFailureCount++
 	s.mu.Unlock()
 }
 
-func (s *SkillDiscoveryService) incSilentBindingViolation(tenantID string) {
+func (s *SkillDiscoveryService) incSilentBindingViolation(tenantID, envID string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	s.metricBucketLocked(tenantID).SilentBindingViolationCount++
+	s.metricBucketLocked(tenantID, envID).SilentBindingViolationCount++
 	s.mu.Unlock()
 }
 
@@ -1327,8 +1330,8 @@ func isValidRiskLevel(r RiskClassification) bool {
 func (s *SkillDiscoveryService) projectConsumerContext(
 	ctx context.Context,
 	auth AuthContext,
-	sourceProduct, tenantID, envRef, retOrigin string,
-) (contextenvelope.Result, bool) {
+	sourceProduct, tenantID, envRef, retOrigin, requiredPerm, corrID string,
+) (contextenvelope.Result, *ErrorEnvelope) {
 	if sourceProduct == "" {
 		sourceProduct = "Studio"
 	}
@@ -1341,6 +1344,26 @@ func (s *SkillDiscoveryService) projectConsumerContext(
 		if fReg != nil {
 			reg = fReg
 		}
+	}
+	// Support unified front-door /cmdr return path when a foreign unified authorizer is wired (parity with http_host.go:177).
+	if strings.TrimSpace(retOrigin) == "/cmdr" && foreignAuth != nil && authorizeStudioCallerScope(auth, tenantID, envRef) {
+		proj := contextenvelope.ProjectServerAuthorized(ctx, contextenvelope.Input{
+			SourceProduct:        sourceProduct,
+			DestinationProduct:   "Studio",
+			SourceTenantRef:      auth.TenantID,
+			DestinationTenantRef: tenantID,
+			EnvironmentRef:       envRef,
+			EnvironmentTenantRef: tenantID,
+			ReturnOrigin:         "",
+		}, retAuth, retAuth, reg)
+		if proj.Error != "" {
+			return proj, NewError(ErrorCodeInvalidInput, "context envelope rejected consumer projection parameters", corrID, 400, false)
+		}
+		if !proj.ProtectedRefsVisible {
+			return proj, NewPermissionDeniedError(requiredPerm, corrID)
+		}
+		proj.ReturnOrigin = "/cmdr"
+		return proj, nil
 	}
 	consumerRetAuth := &skillConsumerReturnAuthorizer{
 		studioAuth:  retAuth,
@@ -1357,7 +1380,13 @@ func (s *SkillDiscoveryService) projectConsumerContext(
 		EnvironmentTenantRef: tenantID,
 		ReturnOrigin:         retOrigin,
 	}, retAuth, consumerRetAuth, reg)
-	return proj, proj.Error == "" && proj.ProtectedRefsVisible
+	if proj.Error != "" {
+		return proj, NewError(ErrorCodeInvalidInput, "context envelope rejected consumer projection parameters", corrID, 400, false)
+	}
+	if !proj.ProtectedRefsVisible {
+		return proj, NewPermissionDeniedError(requiredPerm, corrID)
+	}
+	return proj, nil
 }
 
 func (s *SkillDiscoveryService) lookupPinnedToolForDiscovery(ctx context.Context, tenantID, toolID, pinnedVer string) (*ToolDefinition, error) {
@@ -1452,23 +1481,24 @@ func (s *SkillDiscoveryService) evaluateToolAuthIndependently(
 }
 
 type evaluatedSkillReuse struct {
-	previews           []SkillDiscoveryDependencyPreview
-	missingDeps        []string
-	missingToolPerms   []string
-	allToolDepsAuth    bool
-	hasRequiredDepGap  bool
-	hasCycle           bool
-	hasStaleOrDegraded bool
-	derivedRisk        RiskClassification
-	replacementRef     *SkillVersionReplacementRef
-	visibleActiveLinks []*ConsumerSkillLink
-	hiddenLinksCount   int
+	previews                  []SkillDiscoveryDependencyPreview
+	missingDeps               []string
+	missingToolPerms          []string
+	allToolDepsAuth           bool
+	hasRequiredDepGap         bool
+	hasCycle                  bool
+	hasStaleOrDegraded        bool
+	hasMissingChildAIFallback bool
+	derivedRisk               RiskClassification
+	replacementRef            *SkillVersionReplacementRef
+	visibleActiveLinks        []*ConsumerSkillLink
+	hiddenLinksCount          int
 }
 
 func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 	ctx context.Context,
 	auth AuthContext,
-	tenantID, effEnv string,
+	tenantID, reqEnv, effEnv string,
 	sk *SkillDefinition,
 	corrID string,
 ) evaluatedSkillReuse {
@@ -1599,32 +1629,93 @@ func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 					addMissing("runtime:" + refKey)
 				}
 			} else if hs == "degraded" || hs == "partial" || hs == "stale" || (!ra.ExpiresAt.IsZero() && now.After(ra.ExpiresAt)) {
-				res.hasStaleOrDegraded = true
-				if effReq && (hs == "stale" || (!ra.ExpiresAt.IsZero() && now.After(ra.ExpiresAt))) {
-					addMissing("runtime-stale:" + refKey)
+				if status == "resolved" {
+					status = "degraded"
+					reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability is %s", tID, tVer, hs)
+					if hs == "" || (!ra.ExpiresAt.IsZero() && now.After(ra.ExpiresAt)) {
+						reason = fmt.Sprintf("Pinned Tool %s@%s runtime availability projection is stale/expired", tID, tVer)
+					}
+				}
+				if effReq {
+					res.hasStaleOrDegraded = true
+					if hs == "stale" || (!ra.ExpiresAt.IsZero() && now.After(ra.ExpiresAt)) {
+						addMissing("runtime-stale:" + refKey)
+					}
 				}
 			}
 
-			// Check live Platform Settings provider/integration projections when DependencyBoundaryService is wired.
+			// Check ALL 3 live Platform Settings dependency sources (ProviderRefs, Dependencies, and CAP-STD-015 Bindings).
 			if s.boundaries != nil {
+				toolEnv := strings.TrimSpace(toolDef.EnvironmentID)
+				if toolEnv == "" {
+					toolEnv = effEnv
+				}
+				type depProbe struct {
+					refID              string
+					kind               StudioDependencyKind
+					optional           bool
+					expectedSecretType string
+					requiredScope      string
+				}
+				var probes []depProbe
+				seenProbe := make(map[string]bool)
+				addProbe := func(p depProbe) {
+					if p.kind == "" || p.refID == "" {
+						return
+					}
+					pk := string(p.kind) + "|" + p.refID + "|" + p.expectedSecretType + "|" + p.requiredScope
+					if seenProbe[pk] {
+						return
+					}
+					seenProbe[pk] = true
+					probes = append(probes, p)
+				}
 				for _, pr := range toolDef.ProviderRefs {
-					pk := mapToolDepKindToStudioKind(pr.ProviderType)
-					if pk == "" || strings.TrimSpace(pr.ProviderID) == "" {
+					addProbe(depProbe{
+						refID:    strings.TrimSpace(pr.ProviderID),
+						kind:     mapToolDepKindToStudioKind(pr.ProviderType),
+						optional: !effReq,
+					})
+				}
+				for _, d := range toolDef.Dependencies {
+					addProbe(depProbe{
+						refID:    strings.TrimSpace(d.RefID),
+						kind:     mapToolDepKindToStudioKind(d.Kind),
+						optional: !effReq || d.IsOptional,
+					})
+				}
+				for _, b := range s.boundaries.listBindingsForAssetVersion(tenantID, toolDef.ID, AssetKindTool, toolDef.Version.SemVer, toolDef.Version.VersionID, toolEnv) {
+					if b == nil {
 						continue
 					}
+					addProbe(depProbe{
+						refID:              strings.TrimSpace(b.RefID),
+						kind:               b.Kind,
+						optional:           !effReq,
+						expectedSecretType: strings.TrimSpace(b.ExpectedSecretType),
+						requiredScope:      strings.TrimSpace(b.RequiredScope),
+					})
+				}
+				for _, p := range probes {
 					depRes, depErr := s.boundaries.ValidateDependencyAvailability(ctx, auth, ValidateDependencyRequest{
-						TenantRef:       tenantID,
-						EnvironmentID:   effEnv,
-						RefID:           strings.TrimSpace(pr.ProviderID),
-						Kind:            pk,
-						TargetAssetKind: AssetKindTool,
-						CorrelationID:   corrID,
+						TenantRef:          tenantID,
+						EnvironmentID:      toolEnv,
+						RefID:              p.refID,
+						Kind:               p.kind,
+						TargetAssetKind:    AssetKindTool,
+						ExpectedSecretType: p.expectedSecretType,
+						RequiredScope:      p.requiredScope,
+						CorrelationID:      corrID,
 					})
 					if depErr != nil || depRes == nil {
-						res.hasStaleOrDegraded = true
-						if effReq {
+						if status == "resolved" {
+							status = "unavailable"
+							reason = fmt.Sprintf("Platform Settings dependency %s (%s) could not be verified", p.refID, p.kind)
+						}
+						if !p.optional {
+							res.hasStaleOrDegraded = true
 							res.hasRequiredDepGap = true
-							addMissing("provider:" + strings.TrimSpace(pr.ProviderID))
+							addMissing("provider:" + p.refID)
 						}
 						continue
 					}
@@ -1632,14 +1723,22 @@ func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 					case StudioDepStateAvailable:
 						// Healthy
 					case StudioDepStateDegraded, StudioDepStateStale:
-						res.hasStaleOrDegraded = true
-						if effReq {
-							addMissing("provider:" + strings.TrimSpace(pr.ProviderID))
+						if status == "resolved" {
+							status = "degraded"
+							reason = fmt.Sprintf("Platform Settings dependency %s (%s) is %s", p.refID, p.kind, depRes.State)
+						}
+						if !p.optional {
+							res.hasStaleOrDegraded = true
+							addMissing("provider:" + p.refID)
 						}
 					default:
-						if effReq {
+						if status == "resolved" || status == "degraded" {
+							status = "unavailable"
+							reason = fmt.Sprintf("Platform Settings dependency %s (%s) is %s", p.refID, p.kind, depRes.State)
+						}
+						if !p.optional {
 							res.hasRequiredDepGap = true
-							addMissing("provider:" + strings.TrimSpace(pr.ProviderID))
+							addMissing("provider:" + p.refID)
 						}
 					}
 				}
@@ -1742,6 +1841,14 @@ func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 				status = "deprecated"
 				reason = fmt.Sprintf("Pinned Skill dependency %s is deprecated; exact version retained", depKey)
 			}
+			// Enforce REQ-PROD-016 non-AI fallback parity across required transitive child Skills (L2 P2-1).
+			if effReq && depSkill.Constraints.IsAIPowered && (!depSkill.Constraints.HasNonAIFallback || strings.TrimSpace(depSkill.Constraints.NonAIFallbackDescription) == "") {
+				res.hasMissingChildAIFallback = true
+				if status == "resolved" {
+					status = "unavailable"
+					reason = fmt.Sprintf("Required child AI-powered Skill %s lacks documented deterministic non-AI fallback (REQ-PROD-016)", depKey)
+				}
+			}
 
 			res.previews = append(res.previews, SkillDiscoveryDependencyPreview{
 				Kind:                "skill",
@@ -1775,12 +1882,14 @@ func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 	sort.Strings(res.missingDeps)
 	sort.Strings(res.missingToolPerms)
 
-	// Optional replacement ref pointer (read-only, never auto-upgrades).
-	if s.versionSvc != nil && auth.HasPermission(PermCmdrStudioVersionRead) {
-		repRef, _ := s.versionSvc.resolveVisibleReplacementRef(ctx, auth, tenantID, sk)
-		res.replacementRef = repRef
-	} else if repRef := s.resolveFallbackReplacementRef(ctx, auth, tenantID, sk); repRef != nil {
-		res.replacementRef = repRef
+	// Optional replacement ref pointer (read-only, strictly gated on PermCmdrStudioVersionRead, L2 P2-2).
+	if auth.HasPermission(PermCmdrStudioVersionRead) {
+		if s.versionSvc != nil {
+			repRef, _ := s.versionSvc.resolveVisibleReplacementRef(ctx, auth, tenantID, sk)
+			res.replacementRef = repRef
+		} else if repRef := s.resolveFallbackReplacementRef(ctx, auth, tenantID, sk); repRef != nil {
+			res.replacementRef = repRef
+		}
 	}
 
 	// Visible active links + opaque permission-filtered count for same-tenant out-of-env links.
@@ -1792,6 +1901,9 @@ func (s *SkillDiscoveryService) evaluateSkillReuseDetails(
 				}
 				if !EnvironmentVisibleToCaller(auth, l.EnvironmentID) {
 					res.hiddenLinksCount++
+					continue
+				}
+				if reqEnv != "" && l.EnvironmentID != "" && l.EnvironmentID != reqEnv {
 					continue
 				}
 				cp := l.Clone()
@@ -1856,9 +1968,21 @@ func (s *SkillDiscoveryService) hydrateLinkDriftHint(ctx context.Context, auth A
 	case SkillStatePartial:
 		link.LiveDriftNotice = fmt.Sprintf("Pinned version %s currently has partial/missing dependencies.", link.PinnedVersion)
 	}
-	if rep := s.resolveFallbackReplacementRef(ctx, auth, tenantID, sk); rep != nil {
-		link.ReplacementRefPath = rep.InspectPath
+	if auth.HasPermission(PermCmdrStudioVersionRead) {
+		if rep := s.resolveFallbackReplacementRef(ctx, auth, tenantID, sk); rep != nil {
+			link.ReplacementRefPath = rep.InspectPath
+		}
 	}
+}
+
+func skillMissingAIFallback(sk *SkillDefinition, eval evaluatedSkillReuse) bool {
+	if sk == nil {
+		return false
+	}
+	if sk.Constraints.IsAIPowered && (!sk.Constraints.HasNonAIFallback || strings.TrimSpace(sk.Constraints.NonAIFallbackDescription) == "") {
+		return true
+	}
+	return eval.hasMissingChildAIFallback
 }
 
 func deriveDiscoveryAndAvailability(
@@ -1871,42 +1995,48 @@ func deriveDiscoveryAndAvailability(
 		return SkillDiscoveryRestricted, "restricted", false
 	}
 	switch sk.FunctionalState {
-	case SkillStateDeprecated:
-		if eval.hasRequiredDepGap || eval.hasCycle {
-			return SkillDiscoveryPartial, "partial", false
-		}
-		if consumerProd != "" && !skillIntendedConsumerMatches(sk.IntendedConsumers, consumerProd) {
-			return SkillDiscoveryIncompatible, "unavailable", false
-		}
-		return SkillDiscoveryDeprecated, "deprecated", true
 	case SkillStateDisabled, SkillStateSuperseded, SkillStateRetiredReference:
 		return SkillDiscoveryIncompatible, "unavailable", false
+	case SkillStatePartial:
+		if eval.hasCycle {
+			return SkillDiscoveryIncompatible, "unavailable", false
+		}
+		return SkillDiscoveryPartial, "partial", false
 	case SkillStateDraft, SkillStateReviewReady:
-		if eval.hasRequiredDepGap || eval.hasCycle {
+		if eval.hasCycle || skillMissingAIFallback(sk, eval) {
+			return SkillDiscoveryIncompatible, "unavailable", false
+		}
+		if eval.hasRequiredDepGap || eval.hasStaleOrDegraded {
 			return SkillDiscoveryPartial, "partial", false
 		}
 		if consumerProd != "" {
 			return SkillDiscoveryIncompatible, "unavailable", false
 		}
 		return SkillDiscoveryVisible, "unavailable", false
-	case SkillStatePartial:
-		return SkillDiscoveryPartial, "partial", false
+	case SkillStateDeprecated:
+		if eval.hasCycle || skillMissingAIFallback(sk, eval) {
+			return SkillDiscoveryIncompatible, "unavailable", false
+		}
+		if consumerProd != "" && !skillIntendedConsumerMatches(sk.IntendedConsumers, consumerProd) {
+			return SkillDiscoveryIncompatible, "unavailable", false
+		}
+		if eval.hasRequiredDepGap || eval.hasStaleOrDegraded {
+			return SkillDiscoveryPartial, "partial", false
+		}
+		return SkillDiscoveryDeprecated, "deprecated", true
 	}
 
 	// SkillStateAvailable:
-	if eval.hasCycle {
+	if eval.hasCycle || skillMissingAIFallback(sk, eval) {
+		return SkillDiscoveryIncompatible, "unavailable", false
+	}
+	if consumerProd != "" && !skillIntendedConsumerMatches(sk.IntendedConsumers, consumerProd) {
 		return SkillDiscoveryIncompatible, "unavailable", false
 	}
 	if eval.hasRequiredDepGap || eval.hasStaleOrDegraded {
 		return SkillDiscoveryPartial, "partial", false
 	}
-	if sk.Constraints.IsAIPowered && (!sk.Constraints.HasNonAIFallback || strings.TrimSpace(sk.Constraints.NonAIFallbackDescription) == "") {
-		return SkillDiscoveryIncompatible, "unavailable", false
-	}
 	if consumerProd != "" {
-		if !skillIntendedConsumerMatches(sk.IntendedConsumers, consumerProd) {
-			return SkillDiscoveryIncompatible, "unavailable", false
-		}
 		return SkillDiscoveryCompatible, "available", true
 	}
 	return SkillDiscoveryVisible, "available", true
@@ -2116,9 +2246,9 @@ func (s *SkillDiscoveryService) DiscoverSkills(
 		if envForCtx == "" {
 			envForCtx = auth.EnvironmentID
 		}
-		proj, ok := s.projectConsumerContext(ctx, auth, consumerProd, tenantID, envForCtx, retOrigin)
-		if !ok {
-			return nil, NewPermissionDeniedError(PermStudioLibraryRead, corrID)
+		proj, pErr := s.projectConsumerContext(ctx, auth, consumerProd, tenantID, envForCtx, retOrigin, PermStudioLibraryRead, corrID)
+		if pErr != nil {
+			return nil, pErr
 		}
 		ctxProj = &proj
 		retOrigin = proj.ReturnOrigin
@@ -2257,7 +2387,7 @@ func (s *SkillDiscoveryService) DiscoverSkills(
 			if effEnv == "" {
 				effEnv = auth.EnvironmentID
 			}
-			eval := s.evaluateSkillReuseDetails(ctx, auth, tenantID, effEnv, targetSkill, corrID)
+			eval := s.evaluateSkillReuseDetails(ctx, auth, tenantID, reqEnv, effEnv, targetSkill, corrID)
 			discState, availStatus, linkAllowed := deriveDiscoveryAndAvailability(targetSkill, eval, consumerProd, false)
 			if eval.hasStaleOrDegraded {
 				hasStaleItem = true
@@ -2349,12 +2479,16 @@ func (s *SkillDiscoveryService) DiscoverSkills(
 	}
 
 	if !req.SkipAudit {
-		s.incDiscoveryResults(tenantID, len(items))
+		metricEnv := reqEnv
+		if metricEnv == "" {
+			metricEnv = auth.EnvironmentID
+		}
+		s.incDiscoveryResults(tenantID, metricEnv, len(items))
 		s.appendAudit(SkillDiscoveryAuditRecord{
 			EventID:          s.nextID("aud-std014"),
 			Action:           "discover-skills",
 			TenantID:         tenantID,
-			EnvironmentID:    reqEnv,
+			EnvironmentID:    metricEnv,
 			ActorPrincipalID: auth.PrincipalID,
 			ConsumerProduct:  consumerProd,
 			ReturnOrigin:     retOrigin,
@@ -2460,9 +2594,9 @@ func (s *SkillDiscoveryService) InspectSkillReuse(
 
 	var ctxProj *contextenvelope.Result
 	if retOrigin != "" {
-		proj, ok := s.projectConsumerContext(ctx, auth, consumerProd, tenantID, effEnv, retOrigin)
-		if !ok {
-			return nil, NewPermissionDeniedError(PermStudioLibraryRead, corrID)
+		proj, pErr := s.projectConsumerContext(ctx, auth, consumerProd, tenantID, effEnv, retOrigin, PermStudioLibraryRead, corrID)
+		if pErr != nil {
+			return nil, pErr
 		}
 		ctxProj = &proj
 		retOrigin = proj.ReturnOrigin
@@ -2476,7 +2610,7 @@ func (s *SkillDiscoveryService) InspectSkillReuse(
 				EventID:          s.nextID("aud-std014"),
 				Action:           "inspect-skill-reuse",
 				TenantID:         tenantID,
-				EnvironmentID:    sk.EnvironmentID,
+				EnvironmentID:    effEnv,
 				ActorPrincipalID: auth.PrincipalID,
 				SkillID:          sk.ID,
 				PinnedVersion:    sk.Version.SemVer,
@@ -2519,7 +2653,7 @@ func (s *SkillDiscoveryService) InspectSkillReuse(
 		}, nil
 	}
 
-	eval := s.evaluateSkillReuseDetails(ctx, auth, tenantID, effEnv, sk, corrID)
+	eval := s.evaluateSkillReuseDetails(ctx, auth, tenantID, reqEnv, effEnv, sk, corrID)
 	discState, availStatus, _ := deriveDiscoveryAndAvailability(sk, eval, consumerProd, false)
 	suggestions := buildDeterministicCompatibilitySuggestions(sk, eval, consumerProd, discState)
 
@@ -2555,7 +2689,7 @@ func (s *SkillDiscoveryService) InspectSkillReuse(
 			EventID:           s.nextID("aud-std014"),
 			Action:            "inspect-skill-reuse",
 			TenantID:          tenantID,
-			EnvironmentID:     sk.EnvironmentID,
+			EnvironmentID:     effEnv,
 			ActorPrincipalID:  auth.PrincipalID,
 			SkillID:           sk.ID,
 			PinnedVersion:     sk.Version.SemVer,
@@ -2673,7 +2807,7 @@ func (s *SkillDiscoveryService) AssessSkillConsumerCompatibility(
 		effEnv = auth.EnvironmentID
 	}
 
-	eval := s.evaluateSkillReuseDetails(ctx, auth, tenantID, effEnv, sk, corrID)
+	eval := s.evaluateSkillReuseDetails(ctx, auth, tenantID, reqEnv, effEnv, sk, corrID)
 	var blocking []string
 	var warnings []string
 
@@ -2704,24 +2838,16 @@ func (s *SkillDiscoveryService) AssessSkillConsumerCompatibility(
 		blocking = append(blocking, fmt.Sprintf("missing or unavailable required dependencies: %s (no silent substitution)", strings.Join(eval.missingDeps, ", ")))
 	}
 	if eval.hasStaleOrDegraded {
-		blocking = append(blocking, "one or more pinned Tool runtime availability projections are degraded or stale")
+		blocking = append(blocking, "one or more required pinned Tool/Settings dependencies are degraded or stale")
 	}
-	if sk.Constraints.IsAIPowered && (!sk.Constraints.HasNonAIFallback || strings.TrimSpace(sk.Constraints.NonAIFallbackDescription) == "") {
-		blocking = append(blocking, "AI-powered Skill lacks a documented deterministic non-AI fallback (REQ-PROD-016)")
+	if skillMissingAIFallback(sk, eval) {
+		blocking = append(blocking, "AI-powered Skill or required child Skill lacks a documented deterministic non-AI fallback (REQ-PROD-016)")
 	}
 	if !eval.allToolDepsAuth {
 		warnings = append(warnings, fmt.Sprintf("Independent Tool invocation permissions are absent or not yet eligible (%s); Skill visibility and reuse linking NEVER inherit Tool invoke rights (CAP-STD-014 §14, §21, §25 Given 1).", strings.Join(eval.missingToolPerms, ", ")))
 	}
 
-	discState := SkillDiscoveryCompatible
-	switch {
-	case eval.hasRequiredDepGap || sk.FunctionalState == SkillStatePartial || eval.hasStaleOrDegraded:
-		discState = SkillDiscoveryPartial
-	case sk.FunctionalState == SkillStateDeprecated && skillIntendedConsumerMatches(sk.IntendedConsumers, consumerProd) && !eval.hasCycle:
-		discState = SkillDiscoveryDeprecated
-	case len(blocking) > 0:
-		discState = SkillDiscoveryIncompatible
-	}
+	discState, _, _ := deriveDiscoveryAndAvailability(sk, eval, consumerProd, false)
 	compatForLinking := len(blocking) == 0
 
 	suggestions := buildDeterministicCompatibilitySuggestions(sk, eval, consumerProd, discState)
@@ -2729,13 +2855,13 @@ func (s *SkillDiscoveryService) AssessSkillConsumerCompatibility(
 
 	if !req.SkipAudit {
 		if !compatForLinking {
-			s.incCompatibilityFailure(tenantID)
+			s.incCompatibilityFailure(tenantID, effEnv)
 		}
 		s.appendAudit(SkillDiscoveryAuditRecord{
 			EventID:           s.nextID("aud-std014"),
 			Action:            "assess-consumer-compatibility",
 			TenantID:          tenantID,
-			EnvironmentID:     sk.EnvironmentID,
+			EnvironmentID:     effEnv,
 			ActorPrincipalID:  auth.PrincipalID,
 			SkillID:           sk.ID,
 			PinnedVersion:     sk.Version.SemVer,
@@ -2810,17 +2936,21 @@ func (s *SkillDiscoveryService) CreateConsumerSkillLink(
 	}
 
 	now := s.nowUTC()
+	auditEnv := reqEnv
+	if auditEnv == "" {
+		auditEnv = auth.EnvironmentID
+	}
 	// Anti-bypass trap checks (CAP-STD-014 §4, §10, §23, §24, §26).
 	if strings.TrimSpace(req.RawSecret) != "" {
 		return nil, NewError(ErrorCodeRestrictedInput, "raw secrets are strictly forbidden in consumer reuse links", corrID, 400, false)
 	}
 	if req.AutoBind || req.AutoBindWorkflow || req.AutoBindAgent || req.DeployOnLink {
-		s.incSilentBindingViolation(tenantID)
+		s.incSilentBindingViolation(tenantID, auditEnv)
 		s.appendAudit(SkillDiscoveryAuditRecord{
 			EventID:           s.nextID("aud-std014"),
 			Action:            "blocked-silent-binding",
 			TenantID:          tenantID,
-			EnvironmentID:     reqEnv,
+			EnvironmentID:     auditEnv,
 			ActorPrincipalID:  auth.PrincipalID,
 			SkillID:           strings.TrimSpace(req.SkillID),
 			PinnedVersion:     strings.TrimSpace(req.PinnedVersion),
@@ -2833,12 +2963,12 @@ func (s *SkillDiscoveryService) CreateConsumerSkillLink(
 		return nil, NewError(ErrorCodeInvalidInput, "silent auto-binding, Workflow/Agent auto-binding, and deployment on link are permanently forbidden (CAP-STD-014 §4, §24, §26)", corrID, 400, false)
 	}
 	if isFutureDeferredConsumerProduct(req.ConsumerProduct) {
-		s.incSilentBindingViolation(tenantID)
+		s.incSilentBindingViolation(tenantID, auditEnv)
 		s.appendAudit(SkillDiscoveryAuditRecord{
 			EventID:           s.nextID("aud-std014"),
 			Action:            "blocked-silent-binding",
 			TenantID:          tenantID,
-			EnvironmentID:     reqEnv,
+			EnvironmentID:     auditEnv,
 			ActorPrincipalID:  auth.PrincipalID,
 			SkillID:           strings.TrimSpace(req.SkillID),
 			PinnedVersion:     strings.TrimSpace(req.PinnedVersion),
@@ -2851,12 +2981,12 @@ func (s *SkillDiscoveryService) CreateConsumerSkillLink(
 		return nil, NewError(ErrorCodeInvalidInput, "Workflow/Agent consumer binding remains deferred to STD-2/STD-3 (CAP-STD-014 §4, §26)", corrID, 400, false)
 	}
 	if !req.ExplicitConfirmation {
-		s.incSilentBindingViolation(tenantID)
+		s.incSilentBindingViolation(tenantID, auditEnv)
 		s.appendAudit(SkillDiscoveryAuditRecord{
 			EventID:           s.nextID("aud-std014"),
 			Action:            "blocked-silent-binding",
 			TenantID:          tenantID,
-			EnvironmentID:     reqEnv,
+			EnvironmentID:     auditEnv,
 			ActorPrincipalID:  auth.PrincipalID,
 			SkillID:           strings.TrimSpace(req.SkillID),
 			PinnedVersion:     strings.TrimSpace(req.PinnedVersion),
@@ -2922,8 +3052,18 @@ func (s *SkillDiscoveryService) CreateConsumerSkillLink(
 	if cErrEnv != nil {
 		return nil, cErrEnv
 	}
+	// Effective environment for link persistence & context envelope (L2 P1-1):
+	// tenant-scoped Skills (sk.EnvironmentID == "") MUST bind links to caller's active/requested env, never "".
+	envForCtx := sk.EnvironmentID
+	if envForCtx == "" {
+		envForCtx = reqEnv
+	}
+	if envForCtx == "" {
+		envForCtx = auth.EnvironmentID
+	}
+
 	if !compat.CompatibleForLinking {
-		s.incCompatibilityFailure(tenantID)
+		s.incCompatibilityFailure(tenantID, envForCtx)
 		return nil, NewError(
 			ErrorCodeInvalidInput,
 			fmt.Sprintf("consumer Skill link blocked (%s): %s", compat.DiscoveryState, strings.Join(compat.BlockingReasons, "; ")),
@@ -2934,23 +3074,16 @@ func (s *SkillDiscoveryService) CreateConsumerSkillLink(
 	}
 
 	// CAP-SET-004 server-authorized return-origin context envelope.
-	envForCtx := sk.EnvironmentID
-	if envForCtx == "" {
-		envForCtx = reqEnv
-	}
-	if envForCtx == "" {
-		envForCtx = auth.EnvironmentID
-	}
-	proj, projOK := s.projectConsumerContext(ctx, auth, consumerProd, tenantID, envForCtx, retOrigin)
-	if !projOK {
-		return nil, NewPermissionDeniedError(PermStudioSkillManage, corrID)
+	proj, pErr := s.projectConsumerContext(ctx, auth, consumerProd, tenantID, envForCtx, retOrigin, PermStudioSkillManage, corrID)
+	if pErr != nil {
+		return nil, pErr
 	}
 	verifiedReturn := proj.ReturnOrigin
 
 	link := &ConsumerSkillLink{
 		LinkID:                         s.nextID("slink"),
 		TenantID:                       tenantID,
-		EnvironmentID:                  sk.EnvironmentID,
+		EnvironmentID:                  envForCtx,
 		SkillID:                        sk.ID,
 		PinnedVersion:                  sk.Version.SemVer,
 		SkillVersionID:                 sk.Version.VersionID,
@@ -2995,7 +3128,7 @@ func (s *SkillDiscoveryService) CreateConsumerSkillLink(
 		EventID:           s.nextID("aud-std014"),
 		Action:            "create-consumer-link",
 		TenantID:          tenantID,
-		EnvironmentID:     sk.EnvironmentID,
+		EnvironmentID:     envForCtx,
 		ActorPrincipalID:  auth.PrincipalID,
 		SkillID:           sk.ID,
 		PinnedVersion:     sk.Version.SemVer,
@@ -3226,11 +3359,24 @@ func (s *SkillDiscoveryService) RevokeConsumerSkillLink(
 
 func (s *SkillDiscoveryService) computeTenantMetrics(ctx context.Context, auth AuthContext, tenantID string) (SkillDiscoveryMetrics, error) {
 	var m SkillDiscoveryMetrics
+	hasSkillRead := auth.HasPermission(PermStudioSkillRead)
 	s.mu.RLock()
-	if bucket := s.tenantMetric[tenantID]; bucket != nil {
-		m = *bucket
+	for k, bucket := range s.tenantMetric {
+		if k.tenantID != tenantID || bucket == nil || !EnvironmentVisibleToCaller(auth, k.envID) {
+			continue
+		}
+		m.DiscoveryResultCount += bucket.DiscoveryResultCount
+		if hasSkillRead {
+			m.CompatibilityFailureCount += bucket.CompatibilityFailureCount
+			m.SilentBindingViolationCount += bucket.SilentBindingViolationCount
+		}
 	}
 	s.mu.RUnlock()
+
+	// Mask live link counts to 0 for PermStudioLibraryRead-only callers (L2 P3-2 anti-disclosure parity).
+	if !hasSkillRead {
+		return m, nil
+	}
 
 	if s.linkStore != nil {
 		links, err := s.linkStore.ListByTenant(ctx, tenantID)

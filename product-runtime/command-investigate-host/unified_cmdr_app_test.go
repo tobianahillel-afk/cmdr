@@ -1731,4 +1731,30 @@ func TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd(t *testing.T) {
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `data-capability="CAP-STD-014"`) || !strings.Contains(rec2.Body.String(), "case:"+createdCase.CaseID) {
 		t.Fatalf("reloaded HTML missing persisted CAP-STD-014 link: %d %s", rec2.Code, rec2.Body.String())
 	}
+
+	// 6. P1-2 regression: creating a SECOND distinct link after cold workspace reload succeeds without LinkID collision!
+	g2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills/skill-u014?consumer=investigate", nil)
+	g2.Header.Set("Authorization", "Bearer "+tokStd)
+	g2.Header.Set("Accept", "application/json")
+	recG2 := httptest.NewRecorder()
+	h2.ServeHTTP(recG2, g2)
+	var gm2 map[string]any
+	_ = json.Unmarshal(recG2.Body.Bytes(), &gm2)
+	csrfTok2, _ := gm2["csrf_token"].(string)
+	raw2, _ := json.Marshal(map[string]any{
+		"skill_id": "skill-u014", "pinned_version": "1.0.0",
+		"consumer_product": "investigate", "consumer_object_ref": "case:post-restart-02",
+		"explicit_confirmation": true, "reason": "Second link after cold restart",
+	})
+	reqLink2 := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/links/create", strings.NewReader(string(raw2)))
+	reqLink2.Header.Set("Authorization", "Bearer "+tokStd)
+	reqLink2.Header.Set("Origin", "https://cmdr.local")
+	reqLink2.Header.Set("Content-Type", "application/json")
+	reqLink2.Header.Set("Accept", "application/json")
+	reqLink2.Header.Set("X-CSRF-Token", csrfTok2)
+	recLink2 := httptest.NewRecorder()
+	h2.ServeHTTP(recLink2, reqLink2)
+	if recLink2.Code != http.StatusCreated {
+		t.Fatalf("P1-2 expected 201 creating second link after cold restart, got %d %s", recLink2.Code, recLink2.Body.String())
+	}
 }

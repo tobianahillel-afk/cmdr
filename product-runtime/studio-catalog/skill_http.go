@@ -57,6 +57,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 				ConsumerProduct:   consumerFilter,
 				Availability:      availFilter,
 				IncludeDeprecated: true,
+				ReturnOrigin:      retPath,
 				AIEnabled:         false,
 				CorrelationID:     corrID,
 				SkipAudit:         true,
@@ -81,6 +82,20 @@ func (h *studioHTTPHandler) serveSkillGet(
 				return
 			}
 			discoveryRes = dRes
+			// Align skills slice strictly with discovery filter results so JSON and HTML never contradict (L2 P2-3).
+			if queryFilter != "" || ownerFilter != "" || consumerFilter != "" || riskFilter != "" || availFilter != "" {
+				allowedIDs := make(map[string]bool, len(dRes.Items))
+				for _, it := range dRes.Items {
+					allowedIDs[it.SkillID] = true
+				}
+				filteredSkills := make([]*SkillDefinition, 0, len(dRes.Items))
+				for _, sk := range skills {
+					if sk != nil && allowedIDs[sk.ID] {
+						filteredSkills = append(filteredSkills, sk)
+					}
+				}
+				skills = filteredSkills
+			}
 		}
 
 		hasPartial := false
@@ -265,6 +280,7 @@ func (h *studioHTTPHandler) serveSkillGet(
 				SkillID:         skill.ID,
 				Version:         skill.Version.SemVer,
 				ConsumerProduct: consumerParam,
+				ReturnOrigin:    retPath,
 				AIEnabled:       false,
 				CorrelationID:   corrID,
 				SkipAudit:       true,
@@ -1595,6 +1611,12 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if studioWantsHTMLPost(r, meta.uiFlow) {
+			// For PermStudioLibraryRead-only callers (without PermStudioSkillRead), render restricted stubs
+			// directly instead of redirecting to GET /studio/skills which requires PermStudioSkillRead (L2 P2-3).
+			if !auth.HasPermission(PermStudioSkillRead) {
+				writeStudioHTML(w, http.StatusOK, renderStudioRestrictedSkillDiscoveryHTML(auth, res, meta.retPath))
+				return
+			}
 			params := url.Values{}
 			if strings.TrimSpace(in.Query) != "" {
 				params.Set("q", strings.TrimSpace(in.Query))
@@ -2026,11 +2048,19 @@ func renderStudioSkillsListHTML(
 	if discoveryRes != nil {
 		b.WriteString(`<section aria-label="Skill Discovery Metrics" data-capability="CAP-STD-014" data-deterministic-only="true" data-ai-required="false">`)
 		b.WriteString(`<p>Visible Skills: ` + fmt.Sprintf("%d", discoveryRes.TotalVisible) + ` | Explicit Reuse Links: ` + fmt.Sprintf("%d", discoveryRes.Metrics.ExplicitReuseLinkCount) + ` | Deprecated Reuse: ` + fmt.Sprintf("%d", discoveryRes.Metrics.DeprecatedReuseCount) + ` | Compatibility Failures: ` + fmt.Sprintf("%d", discoveryRes.Metrics.CompatibilityFailureCount) + ` | Silent-Binding Violations Blocked: ` + fmt.Sprintf("%d", discoveryRes.Metrics.SilentBindingViolationCount) + `</p>`)
-		b.WriteString(`<table><thead><tr><th>Skill</th><th>Owner</th><th>Lifecycle</th><th>Discovery State</th><th>Risk</th><th>Version</th><th>Deps</th><th>Tool Auth (Independent)</th><th>Active Links</th></tr></thead><tbody>`)
+		b.WriteString(`<table><thead><tr><th>Skill</th><th>Owner</th><th>Lifecycle</th><th>Discovery State</th><th>Risk</th><th>Version</th><th>AI / Non-AI Fallback</th><th>Deps</th><th>Tool Auth (Independent)</th><th>Active Links</th></tr></thead><tbody>`)
 		for _, item := range discoveryRes.Items {
 			ownerDisp := item.Owner.DisplayName
 			if item.Owner.IsUnknown || strings.TrimSpace(ownerDisp) == "" {
 				ownerDisp = "owner unknown"
+			}
+			aiDesc := "deterministic (no AI)"
+			if item.IsAIPowered {
+				if item.HasNonAIFallback {
+					aiDesc = "AI-capable (non-AI fallback documented)"
+				} else {
+					aiDesc = "AI-powered (missing non-AI fallback)"
+				}
 			}
 			toolAuthLbl := "authorized"
 			if !item.AllToolDepsAuthorized {
@@ -2043,44 +2073,46 @@ func renderStudioSkillsListHTML(
 			b.WriteString(`<td>` + escStudio(string(item.DiscoveryState)) + `</td>`)
 			b.WriteString(`<td>` + escStudio(string(item.RiskClassification)) + `</td>`)
 			b.WriteString(`<td>` + escStudio(item.PinnedVersion) + `</td>`)
+			b.WriteString(`<td>` + escStudio(aiDesc) + `</td>`)
 			b.WriteString(`<td>` + fmt.Sprintf("%d total / %d missing", item.DependencyCount, item.MissingDependencyCount) + `</td>`)
 			b.WriteString(`<td>` + escStudio(toolAuthLbl) + `</td>`)
 			b.WriteString(`<td>` + fmt.Sprintf("%d", item.ActiveConsumerLinkCount) + `</td>`)
 			b.WriteString(`</tr>`)
 		}
 		b.WriteString(`</tbody></table></section>`)
-	}
-	b.WriteString(`<table><thead><tr><th>Skill</th><th>Owner</th><th>State</th><th>Version</th><th>AI / Non-AI Fallback</th><th>Deps</th></tr></thead><tbody>`)
-	for _, sk := range skills {
-		if sk == nil {
-			continue
-		}
-		ownerDisp := sk.Owner.DisplayName
-		if sk.Owner.IsUnknown || strings.TrimSpace(ownerDisp) == "" {
-			ownerDisp = "owner unknown"
-		}
-		aiDesc := "deterministic (no AI)"
-		if sk.Constraints.IsAIPowered {
-			if sk.Constraints.HasNonAIFallback {
-				aiDesc = "AI-capable (non-AI fallback documented)"
-			} else {
-				aiDesc = "AI-powered (missing non-AI fallback)"
+	} else {
+		b.WriteString(`<table><thead><tr><th>Skill</th><th>Owner</th><th>State</th><th>Version</th><th>AI / Non-AI Fallback</th><th>Deps</th></tr></thead><tbody>`)
+		for _, sk := range skills {
+			if sk == nil {
+				continue
 			}
+			ownerDisp := sk.Owner.DisplayName
+			if sk.Owner.IsUnknown || strings.TrimSpace(ownerDisp) == "" {
+				ownerDisp = "owner unknown"
+			}
+			aiDesc := "deterministic (no AI)"
+			if sk.Constraints.IsAIPowered {
+				if sk.Constraints.HasNonAIFallback {
+					aiDesc = "AI-capable (non-AI fallback documented)"
+				} else {
+					aiDesc = "AI-powered (missing non-AI fallback)"
+				}
+			}
+			href := "/studio/skills/" + escStudio(sk.ID)
+			if returnPath != "" {
+				href += "?return=" + url.QueryEscape(returnPath)
+			}
+			b.WriteString(`<tr>`)
+			b.WriteString(`<td><a href="` + href + `">` + escStudio(sk.DisplayName) + ` (` + escStudio(sk.ID) + `)</a></td>`)
+			b.WriteString(`<td>` + escStudio(ownerDisp) + `</td>`)
+			b.WriteString(`<td>` + escStudio(string(sk.FunctionalState)) + `</td>`)
+			b.WriteString(`<td>` + escStudio(sk.Version.SemVer) + `</td>`)
+			b.WriteString(`<td>` + escStudio(aiDesc) + `</td>`)
+			b.WriteString(`<td>` + fmt.Sprintf("%d tools / %d skills", len(sk.ToolDependencies), len(sk.SkillDependencies)) + `</td>`)
+			b.WriteString(`</tr>`)
 		}
-		href := "/studio/skills/" + escStudio(sk.ID)
-		if returnPath != "" {
-			href += "?return=" + url.QueryEscape(returnPath)
-		}
-		b.WriteString(`<tr>`)
-		b.WriteString(`<td><a href="` + href + `">` + escStudio(sk.DisplayName) + ` (` + escStudio(sk.ID) + `)</a></td>`)
-		b.WriteString(`<td>` + escStudio(ownerDisp) + `</td>`)
-		b.WriteString(`<td>` + escStudio(string(sk.FunctionalState)) + `</td>`)
-		b.WriteString(`<td>` + escStudio(sk.Version.SemVer) + `</td>`)
-		b.WriteString(`<td>` + escStudio(aiDesc) + `</td>`)
-		b.WriteString(`<td>` + fmt.Sprintf("%d tools / %d skills", len(sk.ToolDependencies), len(sk.SkillDependencies)) + `</td>`)
-		b.WriteString(`</tr>`)
+		b.WriteString(`</tbody></table>`)
 	}
-	b.WriteString(`</tbody></table>`)
 
 	canManage := auth.HasPermission(PermStudioSkillManage)
 	if canManage {
@@ -2696,9 +2728,13 @@ func renderStudioSkillDetailHTML(
 				for _, lnk := range reuseInsp.ActiveLinks {
 					b.WriteString(`<tr><td>` + escStudio(lnk.LinkID) + `</td><td>` + escStudio(lnk.ConsumerProduct) + ` (` + escStudio(lnk.ConsumerOwner) + `)</td><td>` + escStudio(lnk.ConsumerObjectRef) + `</td><td>` + escStudio(lnk.PinnedVersion) + `</td><td>` + escStudio(string(lnk.CompatibilitySnapshot.DiscoveryState)) + `</td><td>` + escStudio(lnk.LiveDriftNotice) + `</td><td>`)
 					if canManageLinks {
+						lnkEnvHidden := envHidden
+						if strings.TrimSpace(lnk.EnvironmentID) != "" {
+							lnkEnvHidden = `<input type="hidden" name="environment_id" value="` + escStudio(lnk.EnvironmentID) + `">`
+						}
 						b.WriteString(`<form method="POST" action="/studio/skills/links/revoke" data-form="skill-link-revoke">`)
 						b.WriteString(renderStudioFormHiddenContext(csrfToken, returnPath, "", skill.Version.SemVer, ""))
-						b.WriteString(envHidden)
+						b.WriteString(lnkEnvHidden)
 						b.WriteString(`<input type="hidden" name="link_id" value="` + escStudio(lnk.LinkID) + `">`)
 						b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", lnk.Revision) + `">`)
 						b.WriteString(`<input name="reason" placeholder="Revocation reason" required><button type="submit"` + lDis + `>Revoke Link</button></form>`)
@@ -3037,4 +3073,24 @@ func renderStudioSkillReuseCompatHTML(auth AuthContext, res *SkillConsumerCompat
 	b.WriteString(`<p><a data-action="back-to-surface" href="` + escStudio(backURL) + `">Return to Skill Detail</a></p>`)
 	b.WriteString(`</main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Skill Reuse Compatibility", b.String())
+}
+
+func renderStudioRestrictedSkillDiscoveryHTML(auth AuthContext, res *DiscoverSkillsResult, returnPath string) string {
+	var b strings.Builder
+	b.WriteString(renderStudioContextBarHTML(auth, "Restricted Skill Discovery (CAP-STD-014)", "", returnPath))
+	b.WriteString(`<main id="studio-main">`)
+	b.WriteString(`<section aria-label="Restricted Skill Discovery Results" data-capability="CAP-STD-014" data-restricted-view="true" data-tool-invoke-inherited="false" data-no-auto-binding="true">`)
+	b.WriteString(`<h1>Restricted Skill Discovery Results</h1>`)
+	b.WriteString(`<p role="note">Protected Skill metadata and dependencies are masked because perm.studio.skill.read is absent; reuse linking is disabled.</p>`)
+	if res == nil || len(res.Items) == 0 {
+		b.WriteString(`<p>No visible Skills matched your query.</p>`)
+	} else {
+		b.WriteString(`<table><thead><tr><th>Skill</th><th>Discovery State</th><th>Version</th><th>Owner</th></tr></thead><tbody>`)
+		for _, it := range res.Items {
+			b.WriteString(`<tr data-discovery-state="restricted"><td>` + escStudio(it.DisplayName) + ` (` + escStudio(it.SkillID) + `)</td><td>` + escStudio(string(it.DiscoveryState)) + `</td><td>` + escStudio(it.PinnedVersion) + `</td><td>owner unknown</td></tr>`)
+		}
+		b.WriteString(`</tbody></table>`)
+	}
+	b.WriteString(`</section></main>`)
+	return wrapStudioHTMLDoc("CMDR Studio — Restricted Skill Discovery", b.String())
 }
