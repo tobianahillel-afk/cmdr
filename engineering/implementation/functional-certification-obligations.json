@@ -5,7 +5,7 @@
   "certification_lot": "E13-FINAL-004A-CERT",
   "product_spec_baseline": "82e630fce3a7f6236e03709116eca6dd0a1acd40",
   "audited_reference_baseline": "e359af88c269b289f36e5c6bfc1591c337aac79c",
-  "reconciled_main_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+  "reconciled_main_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
   "overall_verdict": "CERTIFIED_BOUNDED_HONEST_RECERTIFICATION",
   "accounting_rules": {
     "strict_completeness_keeps_blocked_in_denominator": true,
@@ -26,13 +26,13 @@
     "capabilities_verified_domain_bounded": 0,
     "capabilities_partial_bounded": 0,
     "capabilities_fully_verified_unbounded": 0,
-    "capabilities_formally_ledgered": 17,
-    "capabilities_ledgered_settled": 6,
-    "capabilities_ledgered_in_flight": 11,
-    "ledgered_percent_of_catalog": 3.41,
+    "capabilities_formally_ledgered": 18,
+    "capabilities_ledgered_settled": 18,
+    "capabilities_ledgered_in_flight": 0,
+    "ledgered_percent_of_catalog": 3.61,
     "global_runtime_coverage_percent": 90.77,
-    "work_graph_total_units": 333,
-    "work_graph_accepted_units": 312
+    "work_graph_total_units": 334,
+    "work_graph_accepted_units": 324
   },
   "engaged_summary": {
     "capabilities": 41,
@@ -191,7 +191,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-001D-LEDGER + E10-STD-001H-REVERIFY (PR #288/#289, 17/17 settled); external Shared Search & Govern backends remain external boundaries.",
+      "next_action": "Settled in ledger via E10-STD-001D-LEDGER + E10-STD-001I-REVERIFY (PR #290/#291, 18/18 settled); external Shared Search & Govern backends remain external boundaries.",
       "blocked": 1
     },
     {
@@ -212,7 +212,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-002B-LEDGER + E10-STD-002F-REVERIFY (PR #288/#289, 17/17 settled); resolve OPEN-013/014 external governance.",
+      "next_action": "Settled in ledger via E10-STD-002B-LEDGER + E10-STD-002G-REVERIFY (PR #290/#291, 18/18 settled); resolve OPEN-013/014 external governance.",
       "blocked": 1
     },
     {
@@ -233,7 +233,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-003A-TOOL + E10-STD-003N-REVERIFY (PR #288/#289, 17/17 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-003A-TOOL + E10-STD-003O-REVERIFY (PR #290/#291, 18/18 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -254,7 +254,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-004A-INPUT + E10-STD-004N-REVERIFY (PR #288/#289, 17/17 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-004A-INPUT + E10-STD-004O-REVERIFY (PR #290/#291, 18/18 settled); only upstream/external blockers remain.",
       "blocked": 1
     },
     {
@@ -275,7 +275,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-005A-OUTPUT + E10-STD-005N-REVERIFY (PR #288/#289, 17/17 settled); only upstream/external blockers remain.",
+      "next_action": "Settled in ledger via E10-STD-005A-OUTPUT + E10-STD-005O-REVERIFY (PR #290/#291, 18/18 settled); only upstream/external blockers remain.",
       "blocked": 2
     },
     {
@@ -297,7 +297,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-006A-VERSION + E10-STD-006D-REVERIFY (PR #288/#289, 17/17 settled); STD-4 deployment/promotion, Shared Versioning, and live external provider health daemons remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-006A-VERSION + E10-STD-006E-REVERIFY (PR #290/#291, 18/18 settled); STD-4 deployment/promotion, Shared Versioning, and live external provider health daemons remain external boundaries."
     },
     {
       "capability": "CAP-STD-007",
@@ -381,7 +381,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-010A-SKILL + E10-STD-010G-REVERIFY (PR #288/#289, 17/17 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
+      "next_action": "Settled in ledger via E10-STD-010A-SKILL + E10-STD-010H-REVERIFY (PR #290/#291, 18/18 settled); only REQ-PROD-006 / OPEN-013 / STD-3/4 downstream runtime blockers remain."
     },
     {
       "capability": "CAP-STD-011",
@@ -402,7 +402,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-011A-COMPOSE + E10-STD-011C-REVERIFY (PR #288/#289, 17/17 settled); STD-2 workflow orchestration, STD-4 deployment, Shared Linking/Versioning, and external Settings provider telemetry remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-011A-COMPOSE + E10-STD-011D-REVERIFY (PR #290/#291, 18/18 settled); STD-2 workflow orchestration, STD-4 deployment, Shared Linking/Versioning, and external Settings provider telemetry remain external boundaries."
     },
     {
       "capability": "CAP-STD-012",
@@ -423,7 +423,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled in ledger via E10-STD-012A-IO + E10-STD-012B-REVERIFY (PR #288/#289, 17/17 settled); STD-2 workflow binding, STD-4 deployment, technical serializer selection, REQ-PROD-006 execution, and external KMS/Vault or consumer object backends remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-012A-IO + E10-STD-012C-REVERIFY (PR #290/#291, 18/18 settled); STD-2 workflow binding, STD-4 deployment, technical serializer selection, REQ-PROD-006 execution, and external KMS/Vault or consumer object backends remain external boundaries."
     },
     {
       "capability": "CAP-STD-013",
@@ -444,7 +444,7 @@
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
       "ledgered": true,
-      "next_action": "Settled and formally onboarded in ledger via E10-STD-013A-VERSION (PR #288/#289, 17/17 settled); STD-4 publishing/deployment pipelines, Shared Versioning engine, REQ-PROD-006 execution, and live external provider health daemons remain external boundaries."
+      "next_action": "Settled in ledger via E10-STD-013A-VERSION + E10-STD-013B-REVERIFY (PR #290/#291, 18/18 settled); STD-4 publishing/deployment pipelines, Shared Versioning engine, REQ-PROD-006 execution, and live external provider health daemons remain external boundaries."
     },
     {
       "capability": "CAP-STD-014",
@@ -464,8 +464,8 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "ledgered": false,
-      "next_action": "Delivered in E10-STD-014A-DISCOVERY (PR #290), completing all 16/16 CMDR Studio STD-1 capabilities; formally onboard CAP-STD-014 and settle all 11 Studio reverifications (18/18 settled) in post-merge settlement PR #291 once main CI passes; Shared Search/Linking engines, STD-2/3 Workflow/Agent binding, STD-4 deployment, REQ-PROD-006 execution, and external consumer/provider stores remain external boundaries."
+      "ledgered": true,
+      "next_action": "Settled and formally onboarded in ledger via E10-STD-014A-DISCOVERY (PR #290/#291, 18/18 settled, completing 16/16 CMDR Studio STD-1 capabilities); Shared Search/Linking engines, STD-2/3 Workflow/Agent binding, STD-4 deployment, REQ-PROD-006 execution, and external consumer/provider stores remain external boundaries."
     },
     {
       "capability": "CAP-STD-015",
@@ -485,7 +485,7 @@
       "integration_level": "PRODUCT_VERIFIED",
       "residual_non_external_gaps": [],
       "verdict": "VERIFIED_BOUNDED",
-      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015H-REVERIFY (PR #288/#289, 17/17 settled); only OPEN-008 & external KMS/Provider connectors remain.",
+      "next_action": "Settled in ledger via E10-STD-015A-LEDGER + E10-STD-015I-REVERIFY (PR #290/#291, 18/18 settled); only OPEN-008 & external KMS/Provider connectors remain.",
       "blocked": 2
     },
     {
@@ -3539,7 +3539,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "DiscoverSkills enforces PermStudioLibraryRead, emits masked restricted stubs without leaking Purpose/Owner via query or SharedSearchPort oracles when PermStudioSkillRead is absent, degrades deterministically to local filtering with UIState=partial when SharedSearchPort fails, and accurately computes all 6 §14 states (asserted in TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink, TestCAPSTD014_AllSixStatesRestrictedMaskingAndCrossScopeIsolation).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -3558,7 +3558,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage"
       ],
       "expected_behavior": "A caller holding PermStudioLibraryRead and PermStudioSkillRead without PermStudioDeploymentManage sees SkillVisible=true, VisibilityDistinctFromToolAuth=true, ToolInvokePermissionsInherited=false, AllToolDependenciesAuthorized=false, ToolAuthStatus=permission-absent, and MissingToolPermissions=[perm.studio.deployment.manage]; an authorized operator gets eligible while ToolInvokePermissionsInherited remains permanently false (asserted in TestCAPSTD014_Given1_VisibilityDistinctFromToolAuth).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -3578,7 +3578,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Missing, version-mismatched, disabled, superseded, cyclic, or stale pinned Tool/Skill/Settings dependencies explicitly set DiscoveryState=partial, populate MissingDependencies, preserve Substituted=false, and block explicit consumer link creation fail-closed (asserted in TestCAPSTD014_Given2_MissingDependencyPartialNoSubstitution).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -3598,7 +3598,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "With AIEnabled=false, AssessSkillConsumerCompatibility deterministically classifies compatible/incompatible/partial/deprecated states, emits AIRequired=false and AutoApplied=false suggestions, requires acknowledge_deprecated=true for deprecated pins without silent upgrade, and rejects AI-powered Skills lacking a non-AI fallback (asserted in TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink, TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -3619,7 +3619,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Explicit links pin exact SemVer versions with CompatibilitySnapshot and ReturnOrigin, survive cold restart in FileSkillLinkStore, reject duplicate active tuples (409) and stale revisions (409), surface live drift/deprecation notices without silent upgrade, revoke non-destructively (active->revoked), and feed live explicit-link impact records into SkillVersionService.AssessSkillCompatibility (asserted in TestCAPSTD014_FileSkillLinkStoreColdRestartAndCorruptionGuards, TestCAPSTD014_Given3_AIOffDeterministicSearchSuggestAndExplicitLink).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -3638,7 +3638,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_ComprehensiveEdgeCasesAndBranchCoverage"
       ],
       "expected_behavior": "All silent-binding flags, unconfirmed link attempts, Workflow/Agent consumer targets, and deploy-on-link requests fail closed with HTTP 400 and increment SilentBindingViolationCount + scrubbed audit records; MarshalJSON locks AutoBound=false, ExplicitConfirmation=true, NoSilentUpgrade=true, ToolInvokePermissionsInherited=false, ExecutionAuthorized=false, IsExecutable=false, and DeploymentDeferredSTD4=true (asserted in TestCAPSTD014_AntiAutoBindingSilentUpgradeAndSecurityGuards).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -3658,7 +3658,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Cross-tenant lookups return uniform 404 with 0 counts, same-tenant out-of-env links increment only opaque PermissionFilteredLinksCount without leaking targets, raw secrets and control runes fail closed, and Invoke/Execute/Run/Call/Trigger return HTTP 400 execution-blocked on live and nil receivers (asserted in TestCAPSTD014_AllSixStatesRestrictedMaskingAndCrossScopeIsolation, TestCAPSTD014_AntiAutoBindingSilentUpgradeAndSecurityGuards).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -3678,7 +3678,7 @@
         "product-runtime/studio-catalog/skill_discovery_test.go::TestCAPSTD014_L2RemediationRegressionSuite"
       ],
       "expected_behavior": "Mounted Studio and UnifiedCMDRWorkspace HTTP/HTML routes render CAP-STD-014 discovery and reuse panels, enforce CSRF/Same-Origin/offline-409/multi-env parity, support restricted library-only callers on /studio/skills/discovery/search, link against real Investigate Case objects with server-verified CAP-SET-004 return_origin without mutating Investigate CaseStore, survive cold restart, isolate cross-product callers with 403, and block all 5 execution verbs with 400 execution-blocked (asserted in TestCAPSTD014_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd, TestCAPSTD014_UnifiedCMDRWorkspaceSkillDiscoveryEndToEnd).",
-      "audited_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+      "audited_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
       "positive_negative_verified": true
     },
     {
@@ -8752,7 +8752,7 @@
     "reviewer_id": "independent-normative-l2-auditor-4396888d-b349-49ed-a0d5-db4347557779",
     "reviewer_role": "independent-readonly-normative-and-l2-auditor",
     "review_verdict": "APPROVED",
-    "review_commit": "ed6ea81054a6579578fb096c66db80254ae35d86",
+    "review_commit": "4c5d4875082b2601426eb22ebf77c1577e148833",
     "reviewed_obligations_count": 384,
     "reviewed_complete_count": 310,
     "spec_file_sha256": {
