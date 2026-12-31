@@ -19,7 +19,7 @@
   "execution": {
     "active_work_unit": "E10-STD-020A-GRAPH",
     "preferred_next_unit": "E10-STD-020A-GRAPH",
-    "selection_rule": "PR #291 settled CAP-STD-014 & all 11 Studio reverifications to 18/18 settled on main (3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05, completing 16/16 CMDR Studio STD-1 capabilities; PR CI 5/5 PASS; post-merge main 3/3 PASS: engineering-kernel 52959483366, engineering-kernel-full 52959483520, joint-tree-tests 52959483439). Active net-new capability delivery: E10-STD-020A-GRAPH (CAP-STD-020 Workflow Steps, Nodes and Dependency Graph, 0 OPEN-*, PR #292, opening CMDR Studio STD-2) with 12 in-flight Studio reverifications (E10-STD-001J/002H/003P/004P/005P/006F/010I/011E/012D/013C/014B/015J-REVERIFY) to settle alongside CAP-STD-020 formal ledger onboarding (19/19) in post-merge settlement PR #293. Work graph holds 346 units (324 ACCEPTED). Global runtime coverage: 90.70%."
+    "selection_rule": "PR #291 settled CAP-STD-014 & all 11 Studio reverifications to 18/18 settled on main (3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05, completing 16/16 CMDR Studio STD-1 capabilities; PR CI 5/5 PASS; post-merge main 3/3 PASS: engineering-kernel 52959483366, engineering-kernel-full 52959483520, joint-tree-tests 52959483439). Active net-new capability delivery: E10-STD-020A-GRAPH (CAP-STD-020 Workflow Steps, Nodes and Dependency Graph, 0 OPEN-*, PR #292, opening CMDR Studio STD-2) with 12 in-flight Studio reverifications (E10-STD-001J/002H/003P/004P/005P/006F/010I/011E/012D/013C/014B/015J-REVERIFY) to settle alongside CAP-STD-020 formal ledger onboarding (19/19) in post-merge settlement PR #293. Work graph holds 346 units (324 ACCEPTED). Global runtime coverage: 90.71%."
   },
   "reconciliation": {
     "required_on_resume": true,
