@@ -71,12 +71,30 @@ func (h *studioHTTPHandler) serveWorkflowGet(
 		return
 	}
 
-	workflowID := strings.TrimPrefix(p, "/studio/workflows/")
-	if strings.Contains(workflowID, "/") || validateStoreIdentifier(workflowID, "workflow_id") != nil {
+	rest := strings.TrimPrefix(p, "/studio/workflows/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 1 || len(parts) > 2 {
+		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid workflow path", corrID, http.StatusBadRequest, false))
+		return
+	}
+	workflowID := parts[0]
+	if validateStoreIdentifier(workflowID, "workflow_id") != nil {
 		writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid workflow_id", corrID, http.StatusBadRequest, false))
 		return
 	}
 	verParam := strings.TrimSpace(q.Get("version"))
+	if len(parts) == 2 {
+		pathVer := strings.TrimSpace(parts[1])
+		if !isStrictPinnedSkillSemVer(pathVer) {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "invalid workflow version segment", corrID, http.StatusBadRequest, false))
+			return
+		}
+		if verParam != "" && verParam != pathVer {
+			writeStudioErrorEnvelope(w, NewError(ErrorCodeInvalidInput, "conflicting workflow version in path and query", corrID, http.StatusBadRequest, false))
+			return
+		}
+		verParam = pathVer
+	}
 	insp, errEnv := h.cfg.WorkflowGraphSvc.InspectWorkflowGraph(ctx, auth, InspectWorkflowGraphRequest{
 		TenantRef:     auth.TenantID,
 		EnvironmentID: auth.EnvironmentID,
@@ -879,6 +897,7 @@ func renderStudioWorkflowDetailHTML(
 	for _, rf := range a.ReferenceFindings {
 		refByNode[rf.NodeID] = rf
 	}
+	wfSelfReturn := workflowDetailReturnPath(g.WorkflowID, g.BaseVersion)
 	for _, n := range g.Nodes {
 		rf := refByNode[n.NodeID]
 		refDisp := "local"
@@ -891,7 +910,8 @@ func renderStudioWorkflowDetailHTML(
 		b.WriteString(`<tr data-node-id="` + escStudio(n.NodeID) + `" data-step-definition="true">`)
 		b.WriteString(`<td>` + escStudio(n.NodeID) + `</td><td>` + escStudio(string(n.Kind)) + `</td><td>` + escStudio(n.Label) + `</td>`)
 		if rf.OwnerRoute != "" && rf.Status != "forbidden" {
-			b.WriteString(`<td><a href="` + escStudio(rf.OwnerRoute) + `">` + escStudio(refDisp) + `</a></td>`)
+			ownerHref := appendStudioReturnParam(rf.OwnerRoute, wfSelfReturn)
+			b.WriteString(`<td><a data-node-owner-link="true" href="` + escStudio(ownerHref) + `">` + escStudio(refDisp) + `</a></td>`)
 		} else {
 			b.WriteString(`<td>` + escStudio(refDisp) + `</td>`)
 		}
@@ -972,13 +992,26 @@ func renderStudioWorkflowValidationHTML(auth AuthContext, res *WorkflowGraphVali
 	return wrapStudioHTMLDoc("CMDR Studio — Workflow Validation", b.String())
 }
 
+func appendStudioReturnParam(route, returnOrigin string) string {
+	ret := strings.TrimSpace(returnOrigin)
+	if route == "" || !isSyntacticallySafeStudioReturnPath(ret) {
+		return route
+	}
+	sep := "?"
+	if strings.Contains(route, "?") {
+		sep = "&"
+	}
+	return route + sep + "return=" + url.QueryEscape(ret)
+}
+
 func renderStudioWorkflowOpenRefHTML(auth AuthContext, res *OpenNodeReferenceOwnerResult, backURL, retPath string) string {
 	var b strings.Builder
 	b.WriteString(renderStudioContextBarHTML(auth, "Open Node Reference Owner (CAP-STD-020)", res.WorkflowID+"#"+res.NodeID, retPath))
 	b.WriteString(`<main data-capability="CAP-STD-020" data-open-ref="true" data-node-is-step-definition="true">`)
 	b.WriteString(`<h1>Node Reference Owner — ` + escStudio(res.NodeID) + ` (` + escStudio(string(res.Kind)) + `)</h1>`)
 	b.WriteString(`<p>Referenced Asset: <code>` + escStudio(res.RefID) + `</code> (` + escStudio(res.PinnedVersion) + `) | Owner Product: ` + escStudio(res.OwnerProduct) + `</p>`)
-	b.WriteString(`<p><a data-owner-surface="true" href="` + escStudio(res.OwnerSurfaceRoute) + `">Open Owner Surface (` + escStudio(res.OwnerSurfaceRoute) + `)</a></p>`)
+	ownerHref := appendStudioReturnParam(res.OwnerSurfaceRoute, res.ReturnOrigin)
+	b.WriteString(`<p><a data-owner-surface="true" href="` + escStudio(ownerHref) + `">Open Owner Surface (` + escStudio(res.OwnerSurfaceRoute) + `)</a></p>`)
 	b.WriteString(`<p><a href="` + escStudio(backURL) + `">Back to Workflow Graph</a></p></main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Node Reference Owner", b.String())
 }

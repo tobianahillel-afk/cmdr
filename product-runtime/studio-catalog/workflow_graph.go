@@ -2491,11 +2491,55 @@ func kahnTopologicalOrder(sortedNodes []string, nodeByID map[string]WorkflowStep
 	return order
 }
 
+const maxConceptualPathVisits = 4096
+
 func enumerateConceptualPaths(starts []string, terminals map[string]bool, adj map[string][]string, maxPaths, maxDepth int) [][]string {
+	if maxPaths <= 0 || maxDepth <= 0 || len(starts) == 0 {
+		return nil
+	}
+	// Precompute shortest distance from every node to any terminal/sink node via reverse BFS
+	// so branches that cannot reach a terminal within remaining maxDepth are pruned in O(V+E).
+	revAdj := make(map[string][]string, len(adj))
+	allNodes := make(map[string]bool, len(adj)+len(starts))
+	for _, st := range starts {
+		allNodes[st] = true
+	}
+	for u, nexts := range adj {
+		allNodes[u] = true
+		for _, v := range nexts {
+			allNodes[v] = true
+			revAdj[v] = append(revAdj[v], u)
+		}
+	}
+	minDistToTerm := make(map[string]int, len(allNodes))
+	queue := make([]string, 0, len(allNodes))
+	for nid := range allNodes {
+		if terminals[nid] || len(adj[nid]) == 0 {
+			minDistToTerm[nid] = 0
+			queue = append(queue, nid)
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		curr := queue[head]
+		d := minDistToTerm[curr]
+		for _, prev := range revAdj[curr] {
+			if _, ok := minDistToTerm[prev]; !ok {
+				minDistToTerm[prev] = d + 1
+				queue = append(queue, prev)
+			}
+		}
+	}
+
 	var paths [][]string
+	visits := 0
 	var dfs func(curr string, path []string, seen map[string]bool)
 	dfs = func(curr string, path []string, seen map[string]bool) {
-		if len(paths) >= maxPaths || len(path) > maxDepth {
+		if len(paths) >= maxPaths || len(path) > maxDepth || visits >= maxConceptualPathVisits {
+			return
+		}
+		visits++
+		minRem, canReachTerm := minDistToTerm[curr]
+		if !canReachTerm || len(path)+minRem > maxDepth {
 			return
 		}
 		nexts := adj[curr]
@@ -2507,7 +2551,11 @@ func enumerateConceptualPaths(starts []string, terminals map[string]bool, adj ma
 			}
 		}
 		for _, nxt := range nexts {
-			if seen[nxt] || len(paths) >= maxPaths {
+			if seen[nxt] || len(paths) >= maxPaths || visits >= maxConceptualPathVisits {
+				continue
+			}
+			nxtMin, nxtCan := minDistToTerm[nxt]
+			if !nxtCan || len(path)+1+nxtMin > maxDepth {
 				continue
 			}
 			seen[nxt] = true
@@ -2516,7 +2564,7 @@ func enumerateConceptualPaths(starts []string, terminals map[string]bool, adj ma
 		}
 	}
 	for _, st := range starts {
-		if len(paths) >= maxPaths {
+		if len(paths) >= maxPaths || visits >= maxConceptualPathVisits {
 			break
 		}
 		dfs(st, []string{st}, map[string]bool{st: true})
@@ -3249,6 +3297,29 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	return sup.Clone(), next.Clone(), nil
 }
 
+func isPathSafeWorkflowVersionSegment(v string) bool {
+	if v == "" || !isStrictPinnedSkillSemVer(v) {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func workflowDetailReturnPath(workflowID, baseVersion string) string {
+	base := "/studio/workflows/" + workflowID
+	if isPathSafeWorkflowVersionSegment(baseVersion) {
+		return base + "/" + baseVersion
+	}
+	return base
+}
+
 // OpenNodeReferenceOwner resolves the canonical owner surface route and CAP-SET-004 ContextEnvelope
 // for a step node's referenced Tool/Skill/Subworkflow/Human Gate without mutating that asset (CAP-STD-020 §17).
 func (s *WorkflowGraphService) OpenNodeReferenceOwner(ctx context.Context, auth AuthContext, req OpenNodeReferenceOwnerRequest) (*OpenNodeReferenceOwnerResult, *ErrorEnvelope) {
@@ -3292,6 +3363,9 @@ func (s *WorkflowGraphService) OpenNodeReferenceOwner(ctx context.Context, auth 
 		effEnv = auth.EnvironmentID
 	}
 	defaultRet := "/studio/workflows/" + rec.WorkflowID
+	if strings.TrimSpace(req.BaseVersion) != "" || rec.LifecycleState == LifecycleStateSuperseded {
+		defaultRet = workflowDetailReturnPath(rec.WorkflowID, rec.BaseVersion)
+	}
 	retOrigin := defaultRet
 	if strings.TrimSpace(req.ReturnOrigin) != "" {
 		validatedRet, retErr := s.authorizeReturnOrigin(ctx, auth, effEnv, req.ReturnOrigin, corr)

@@ -586,7 +586,7 @@ func TestCAPSTD020_HTTPHTMLPRGCSRFOfflineAndMultiEnvEndToEnd(t *testing.T) {
 	f := newWorkflowGraphFixture(t)
 	f.seedTool(t, "tenant-a", "env-prod", "tool-http", "1.0.0", ToolStateAvailableReference)
 
-	sessions := NewVerifiedStudioSessionResolver()
+	sessions := NewVerifiedStudioSessionResolver().WithClock(f.clock)
 	if err := sessions.RegisterSession("tok-admin", f.adminAuth, f.now.Add(time.Hour)); err != nil {
 		t.Fatalf("register admin session: %v", err)
 	}
@@ -1179,7 +1179,7 @@ func TestCAPSTD020_BranchCoverageStoresValidationAndHTTP(t *testing.T) {
 		t.Fatalf("supersede wf-html-rich: %v", errEnv)
 	}
 
-	sessions := NewVerifiedStudioSessionResolver()
+	sessions := NewVerifiedStudioSessionResolver().WithClock(f.clock)
 	_ = sessions.RegisterSession("tok-admin", f.adminAuth, f.now.Add(time.Hour))
 	noWfAuth := NewAuthContext("no-wf", "tenant-a", []string{"tenant-a"}, PermStudioLibraryRead).WithEnvironment("env-prod", "env-prod")
 	_ = sessions.RegisterSession("tok-nowf", noWfAuth, f.now.Add(time.Hour))
@@ -1555,7 +1555,7 @@ func TestCAPSTD020_L2ReviewRegressions(t *testing.T) {
 		t.Fatalf("CreateWorkflowGraph: %v", errEnv)
 	}
 
-	sessions := NewVerifiedStudioSessionResolver()
+	sessions := NewVerifiedStudioSessionResolver().WithClock(f.clock)
 	_ = sessions.RegisterSession("tok-admin", f.adminAuth, f.now.Add(time.Hour))
 	_ = sessions.RegisterSession("tok-staging", f.stagingAuth, f.now.Add(time.Hour))
 	_ = sessions.RegisterSession("tok-other", f.otherTenant, f.now.Add(time.Hour))
@@ -1772,6 +1772,205 @@ func TestCAPSTD020_L2ReviewRegressions(t *testing.T) {
 		if err := st.store.Supersede(ctx, wrongSup, next, 1); err != ErrImmutableAssetMutation {
 			t.Fatalf("P3-1 %s Supersede BaseVersion mismatch expected ErrImmutableAssetMutation, got %v", st.name, err)
 		}
+	}
+}
+
+// TestCAPSTD020_CodexP1P2Regressions covers both PR #292 Codex review findings:
+//   - Codex P1 (PRRT_kwDOR7G4ec7K3jHG): bounded O(V+E) work on deep branching diamond DAGs exceeding maxDepth=32.
+//   - Codex P2 (PRRT_kwDOR7G4ec7K3jHK): owner-surface links (both inline detail and OpenNodeReferenceOwner)
+//     carry authorized workflow+version return context (/studio/workflows/{id}/{base_version}) end-to-end.
+func TestCAPSTD020_CodexP1P2Regressions(t *testing.T) {
+	ctx := context.Background()
+	f := newWorkflowGraphFixture(t)
+
+	// 1. Codex P1: 40-layer branching diamond DAG (82 nodes, 160 edges -> 2^40 conceptual paths,
+	// terminal at depth 41 > maxDepth=32) MUST validate fast and deterministically without exponential blowup!
+	const layers = 40
+	nodes := make([]WorkflowStepNode, 0, 2*layers+2)
+	edges := make([]WorkflowDependencyEdge, 0, 4*layers)
+	nodes = append(nodes, WorkflowStepNode{NodeID: "start", Kind: WorkflowNodeKindCondition, Label: "Start", IsStartCandidate: true})
+	for i := 0; i < layers; i++ {
+		aID := "L" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "a"
+		bID := "L" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "b"
+		nodes = append(nodes,
+			WorkflowStepNode{NodeID: aID, Kind: WorkflowNodeKindCondition, Label: aID},
+			WorkflowStepNode{NodeID: bID, Kind: WorkflowNodeKindCondition, Label: bID},
+		)
+		if i == 0 {
+			edges = append(edges,
+				WorkflowDependencyEdge{EdgeID: "e-s-a", FromNodeID: "start", ToNodeID: aID, Kind: WorkflowEdgeKindRequired},
+				WorkflowDependencyEdge{EdgeID: "e-s-b", FromNodeID: "start", ToNodeID: bID, Kind: WorkflowEdgeKindRequired},
+			)
+		} else {
+			pA := "L" + string(rune('0'+(i-1)/10)) + string(rune('0'+(i-1)%10)) + "a"
+			pB := "L" + string(rune('0'+(i-1)/10)) + string(rune('0'+(i-1)%10)) + "b"
+			edges = append(edges,
+				WorkflowDependencyEdge{EdgeID: "e-" + pA + "-" + aID, FromNodeID: pA, ToNodeID: aID, Kind: WorkflowEdgeKindRequired},
+				WorkflowDependencyEdge{EdgeID: "e-" + pA + "-" + bID, FromNodeID: pA, ToNodeID: bID, Kind: WorkflowEdgeKindRequired},
+				WorkflowDependencyEdge{EdgeID: "e-" + pB + "-" + aID, FromNodeID: pB, ToNodeID: aID, Kind: WorkflowEdgeKindRequired},
+				WorkflowDependencyEdge{EdgeID: "e-" + pB + "-" + bID, FromNodeID: pB, ToNodeID: bID, Kind: WorkflowEdgeKindRequired},
+			)
+		}
+	}
+	lastA := "L39a"
+	lastB := "L39b"
+	nodes = append(nodes, WorkflowStepNode{NodeID: "end", Kind: WorkflowNodeKindCondition, Label: "End", IsTerminalCandidate: true})
+	edges = append(edges,
+		WorkflowDependencyEdge{EdgeID: "e-la-end", FromNodeID: lastA, ToNodeID: "end", Kind: WorkflowEdgeKindRequired},
+		WorkflowDependencyEdge{EdgeID: "e-lb-end", FromNodeID: lastB, ToNodeID: "end", Kind: WorkflowEdgeKindRequired},
+	)
+	started := time.Now()
+	wfDeep, assessDeep, errEnv := f.wfSvc.CreateWorkflowGraph(ctx, f.adminAuth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-deep-diamond", Name: "Deep Diamond DAG",
+		Nodes: nodes, Edges: edges, Reason: "Codex P1 exponential traversal regression",
+	})
+	elapsed := time.Since(started)
+	if errEnv != nil || wfDeep.GraphState != WorkflowGraphStateStructurallyValid || !assessDeep.ReadyForDownstream {
+		t.Fatalf("Codex P1 deep diamond DAG expected structurally-valid, got state=%v err=%v", assessDeep, errEnv)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Codex P1 deep diamond DAG took %v (expected bounded <1s)", elapsed)
+	}
+	// Shallow branching DAG (10 layers <= 32, 2^10=1024 paths) caps cleanly at 16 conceptual paths!
+	adjShallow := map[string][]string{"s": {"a0", "b0"}}
+	for i := 0; i < 9; i++ {
+		cA := "a" + string(rune('0'+i))
+		cB := "b" + string(rune('0'+i))
+		nA := "a" + string(rune('0'+i+1))
+		nB := "b" + string(rune('0'+i+1))
+		adjShallow[cA] = []string{nA, nB}
+		adjShallow[cB] = []string{nA, nB}
+	}
+	adjShallow["a9"] = []string{"t"}
+	adjShallow["b9"] = []string{"t"}
+	shallowPaths := enumerateConceptualPaths([]string{"s"}, map[string]bool{"t": true}, adjShallow, 16, 32)
+	if len(shallowPaths) != 16 {
+		t.Fatalf("expected 16 capped conceptual paths for shallow diamond, got %d", len(shallowPaths))
+	}
+
+	// 2. Codex P2: Carry workflow+version return context into BOTH inline detail owner links & Open Owner Surface!
+	f.seedTool(t, "tenant-a", "env-prod", "tool-codex", "1.0.0", ToolStateAvailableReference)
+	wf1, _, errEnv := f.wfSvc.CreateWorkflowGraph(ctx, f.adminAuth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-codex-ret", Name: "Codex Return WF",
+		Nodes: []WorkflowStepNode{
+			{NodeID: "n-tool", Kind: WorkflowNodeKindTool, Label: "Codex Tool Step",
+				Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-codex", PinnedVersion: "1.0.0"}},
+		},
+		Reason: "Seed Codex P2 v1.0.0",
+	})
+	if errEnv != nil {
+		t.Fatalf("seed wf-codex-ret: %v", errEnv)
+	}
+	if _, _, errEnv := f.wfSvc.SupersedeWorkflowGraph(ctx, f.adminAuth, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: wf1.WorkflowID, ExpectedRevision: wf1.Revision,
+		NewBaseVersion: "2.0.0", Reason: "Cut v2.0.0 so v1.0.0 is historical",
+	}); errEnv != nil {
+		t.Fatalf("supersede wf-codex-ret: %v", errEnv)
+	}
+
+	sessions := NewVerifiedStudioSessionResolver().WithClock(f.clock)
+	_ = sessions.RegisterSession("tok-admin", f.adminAuth, f.now.Add(time.Hour))
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-cx020")
+	catSvc := NewCatalogService(f.unified.CatalogStore())
+	libFacade := NewLibraryCatalogFacade(catSvc, nil).WithClock(f.clock)
+	depSvc := NewDependencyBoundaryService(nil, nil, nil).WithUnifiedStore(f.unified).WithClock(f.clock)
+	eligSvc := NewEligibilityService(f.unified.ToolStore(), depSvc).WithClock(f.clock)
+	inputSvc := NewDefaultToolInputService(f.unified.ToolStore())
+	outSvc := NewDefaultToolOutputService(NewInMemoryToolOutputContractStore(), f.unified.ToolStore())
+	callSvc := NewToolCallService(f.callStore, f.unified.ToolStore(), inputSvc, eligSvc).WithClock(f.clock)
+	skillSvc := NewSkillService(f.skillStore, f.unified.ToolStore()).WithCatalogStore(f.unified.CatalogStore()).WithToolCallStore(f.callStore).WithClock(f.clock)
+	h, err := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions: sessions, LibraryFacade: libFacade, CatalogSvc: catSvc, ToolStore: f.unified.ToolStore(),
+		ToolSvc: NewDefaultToolService(f.unified.ToolStore()), ToolInputSvc: inputSvc, ToolOutputSvc: outSvc,
+		EligibilitySvc: eligSvc, DependencySvc: depSvc, ToolCallSvc: callSvc, SkillSvc: skillSvc,
+		WorkflowGraphSvc: f.wfSvc, CSRFSecret: csrfSecret, Now: f.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewStudioHTTPHandler: %v", err)
+	}
+	getHTML := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer tok-admin")
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	extractHref := func(body, marker string) string {
+		t.Helper()
+		idx := strings.Index(body, marker)
+		if idx < 0 {
+			t.Fatalf("marker %q not found in HTML: %s", marker, body)
+		}
+		seg := body[idx+len(marker):]
+		end := strings.Index(seg, `"`)
+		if end < 0 {
+			t.Fatalf("unterminated href after %q", marker)
+		}
+		return strings.ReplaceAll(seg[:end], "&amp;", "&")
+	}
+
+	// 2a. Inspect historical v1.0.0 -> inline node owner link carries return=/studio/workflows/wf-codex-ret/1.0.0!
+	detailV1 := getHTML("/studio/workflows/wf-codex-ret?version=1.0.0")
+	if detailV1.Code != http.StatusOK {
+		t.Fatalf("GET v1.0.0 detail expected 200, got %d %s", detailV1.Code, detailV1.Body.String())
+	}
+	inlineHref := extractHref(detailV1.Body.String(), `data-node-owner-link="true" href="`)
+	wantRetEnc := "return=%2Fstudio%2Fworkflows%2Fwf-codex-ret%2F1.0.0"
+	if !strings.Contains(inlineHref, "/studio/tools/tool-codex?version=1.0.0") || !strings.Contains(inlineHref, wantRetEnc) {
+		t.Fatalf("Codex P2 inline owner link missing return context: %q", inlineHref)
+	}
+
+	// 2b. POST /studio/workflows/graphs/open-ref for v1.0.0 -> Open Owner Surface link carries same return context!
+	reqCSRF := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows", nil)
+	reqCSRF.Header.Set("Authorization", "Bearer tok-admin")
+	csrfTok := ComputeStudioCSRFTokenForRequest(csrfSecret, f.adminAuth, reqCSRF)
+	vals := url.Values{
+		"_csrf":        {csrfTok},
+		"_ui_flow":     {"prg"},
+		"workflow_id":  {"wf-codex-ret"},
+		"base_version": {"1.0.0"},
+		"node_id":      {"n-tool"},
+	}
+	reqOpen := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/workflows/graphs/open-ref", strings.NewReader(vals.Encode()))
+	reqOpen.Header.Set("Authorization", "Bearer tok-admin")
+	reqOpen.Header.Set("Origin", "https://cmdr.local")
+	reqOpen.Header.Set("Accept", "text/html")
+	reqOpen.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recOpen := httptest.NewRecorder()
+	h.ServeHTTP(recOpen, reqOpen)
+	if recOpen.Code != http.StatusOK {
+		t.Fatalf("POST open-ref expected 200, got %d %s", recOpen.Code, recOpen.Body.String())
+	}
+	openSurfaceHref := extractHref(recOpen.Body.String(), `data-owner-surface="true" href="`)
+	if openSurfaceHref != inlineHref {
+		t.Fatalf("Codex P2 open-ref href %q != inline href %q", openSurfaceHref, inlineHref)
+	}
+
+	// 2c. Follow the owner-surface link to /studio/tools/tool-codex -> renders data-return-origin="true" back to v1.0.0!
+	toolPage := getHTML(openSurfaceHref)
+	if toolPage.Code != http.StatusOK || !strings.Contains(toolPage.Body.String(), `data-return-origin="true"`) ||
+		!strings.Contains(toolPage.Body.String(), `href="/studio/workflows/wf-codex-ret/1.0.0"`) {
+		t.Fatalf("Codex P2 destination tool page lost workflow version return link: %d %s", toolPage.Code, toolPage.Body.String())
+	}
+
+	// 2d. Follow the return link back to GET /studio/workflows/wf-codex-ret/1.0.0 -> renders exact historical 1.0.0!
+	backPage := getHTML("/studio/workflows/wf-codex-ret/1.0.0")
+	if backPage.Code != http.StatusOK || !strings.Contains(backPage.Body.String(), "wf-codex-ret@1.0.0") ||
+		!strings.Contains(backPage.Body.String(), `data-graph-state="superseded"`) {
+		t.Fatalf("Codex P2 return link did not restore exact historical 1.0.0 workflow: %d %s", backPage.Code, backPage.Body.String())
+	}
+
+	// 2e. Negative: nonexistent version /studio/workflows/wf-codex-ret/9.9.9 MUST be stripped as unauthorized return!
+	badRetPage := getHTML("/studio/tools/tool-codex?version=1.0.0&return=%2Fstudio%2Fworkflows%2Fwf-codex-ret%2F9.9.9")
+	if badRetPage.Code != http.StatusOK || strings.Contains(badRetPage.Body.String(), "9.9.9") {
+		t.Fatalf("Codex P2 nonexistent workflow version return must be stripped: %d %s", badRetPage.Code, badRetPage.Body.String())
+	}
+	if r := getHTML("/studio/workflows/wf-codex-ret/1.0.0?version=2.0.0"); r.Code != http.StatusBadRequest {
+		t.Fatalf("conflicting path and query version expected 400, got %d", r.Code)
+	}
+	if r := getHTML("/studio/workflows/wf-codex-ret/not-semver"); r.Code != http.StatusBadRequest {
+		t.Fatalf("non-semver path version expected 400, got %d", r.Code)
 	}
 }
 
