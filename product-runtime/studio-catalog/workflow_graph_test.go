@@ -1534,6 +1534,247 @@ func TestCAPSTD020_BranchCoverageStoresValidationAndHTTP(t *testing.T) {
 	}
 }
 
+// TestCAPSTD020_L2ReviewRegressions adds dedicated adversarial regressions for all L2 Round 1 findings:
+// P1-1 (rendered HTML form hidden inputs), P1-2 (live HTTP ?return=/studio/workflows/{id} round-trip),
+// P2-1 (safeStudioFallback never returns 403 /studio/workflows), P2-2 (Owner & disk reload validation),
+// and P3-1 (UpdateWorkflowGraph effEnv return_origin + Supersede BaseVersion mismatch guard).
+func TestCAPSTD020_L2ReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	f := newWorkflowGraphFixture(t)
+	synthSecret := "gh" + "p_" + strings.Repeat("Z", 36)
+	f.seedTool(t, "tenant-a", "env-prod", "tool-l2", "1.0.0", ToolStateAvailableReference)
+
+	wf, _, errEnv := f.wfSvc.CreateWorkflowGraph(ctx, f.adminAuth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-l2-form", Name: "L2 Form WF",
+		Nodes: []WorkflowStepNode{
+			{NodeID: "s1", Kind: WorkflowNodeKindTool, Label: "Step 1", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-l2", PinnedVersion: "1.0.0"}, OrderHint: 1},
+		},
+		Reason: "Seed L2 regression graph",
+	})
+	if errEnv != nil {
+		t.Fatalf("CreateWorkflowGraph: %v", errEnv)
+	}
+
+	sessions := NewVerifiedStudioSessionResolver()
+	_ = sessions.RegisterSession("tok-admin", f.adminAuth, f.now.Add(time.Hour))
+	_ = sessions.RegisterSession("tok-staging", f.stagingAuth, f.now.Add(time.Hour))
+	_ = sessions.RegisterSession("tok-other", f.otherTenant, f.now.Add(time.Hour))
+
+	csrfSecret := []byte("0123456789abcdef0123456789abcdef-l2020")
+	catSvc := NewCatalogService(f.unified.CatalogStore())
+	libFacade := NewLibraryCatalogFacade(catSvc, nil).WithClock(f.clock)
+	depSvc := NewDependencyBoundaryService(nil, nil, nil).WithUnifiedStore(f.unified).WithClock(f.clock)
+	eligSvc := NewEligibilityService(f.unified.ToolStore(), depSvc).WithClock(f.clock)
+	inputSvc := NewDefaultToolInputService(f.unified.ToolStore())
+	outSvc := NewDefaultToolOutputService(NewInMemoryToolOutputContractStore(), f.unified.ToolStore())
+	callSvc := NewToolCallService(f.callStore, f.unified.ToolStore(), inputSvc, eligSvc).WithClock(f.clock)
+	skillSvc := NewSkillService(f.skillStore, f.unified.ToolStore()).WithCatalogStore(f.unified.CatalogStore()).WithToolCallStore(f.callStore).WithClock(f.clock)
+	h, err := NewStudioHTTPHandler(StudioHTTPConfig{
+		Sessions: sessions, LibraryFacade: libFacade, CatalogSvc: catSvc, ToolStore: f.unified.ToolStore(),
+		ToolSvc: NewDefaultToolService(f.unified.ToolStore()), ToolInputSvc: inputSvc, ToolOutputSvc: outSvc,
+		EligibilitySvc: eligSvc, DependencySvc: depSvc, ToolCallSvc: callSvc, SkillSvc: skillSvc,
+		WorkflowGraphSvc: f.wfSvc, CSRFSecret: csrfSecret, Now: f.clock,
+	})
+	if err != nil {
+		t.Fatalf("NewStudioHTTPHandler: %v", err)
+	}
+
+	// Helper extracting ALL rendered <input type="hidden" name="..." value="..."> pairs inside a specific form tag!
+	extractFormHidden := func(htmlBody, dataForm string) url.Values {
+		t.Helper()
+		marker := `data-form="` + dataForm + `">`
+		start := strings.Index(htmlBody, marker)
+		if start < 0 {
+			t.Fatalf("form %q not found in HTML", dataForm)
+		}
+		seg := htmlBody[start:]
+		end := strings.Index(seg, "</form>")
+		if end < 0 {
+			t.Fatalf("closing </form> not found for %q", dataForm)
+		}
+		seg = seg[:end]
+		vals := url.Values{}
+		const prefix = `<input type="hidden" name="`
+		for {
+			idx := strings.Index(seg, prefix)
+			if idx < 0 {
+				break
+			}
+			seg = seg[idx+len(prefix):]
+			nameEnd := strings.Index(seg, `" value="`)
+			if nameEnd < 0 {
+				break
+			}
+			name := seg[:nameEnd]
+			seg = seg[nameEnd+len(`" value="`):]
+			valEnd := strings.Index(seg, `">`)
+			if valEnd < 0 {
+				break
+			}
+			val := seg[:valEnd]
+			vals.Set(name, val)
+			seg = seg[valEnd+2:]
+		}
+		return vals
+	}
+	getDetailHTML := func(path, tok string) string {
+		req := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d %s", path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	submitRendered := func(action string, vals url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://cmdr.local"+action, strings.NewReader(vals.Encode()))
+		req.Header.Set("Authorization", "Bearer tok-admin")
+		req.Header.Set("Origin", "https://cmdr.local")
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// P1-1: Submit exact rendered hidden fields from GET /studio/workflows/wf-l2-form for validate, add-node, and add-edge!
+	html1 := getDetailHTML("/studio/workflows/wf-l2-form?return=/studio/workflows", "tok-admin")
+	for _, formName := range []string{"workflow-graph-validate", "workflow-node-add", "workflow-edge-add"} {
+		hidden := extractFormHidden(html1, formName)
+		if k := hidden.Get("_kind"); k != "" {
+			t.Fatalf("P1-1 regression: form %q rendered invalid hidden _kind=%q", formName, k)
+		}
+	}
+	valHidden := extractFormHidden(html1, "workflow-graph-validate")
+	if r := submitRendered("/studio/workflows/graphs/validate", valHidden); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `data-validation-report="true"`) {
+		t.Fatalf("P1-1 rendered validate form failed: %d %s", r.Code, r.Body.String())
+	}
+	addNodeVals := extractFormHidden(html1, "workflow-node-add")
+	addNodeVals.Set("node_id", "s2")
+	addNodeVals.Set("kind", "condition")
+	addNodeVals.Set("label", "Step 2")
+	addNodeVals.Set("order_hint", "2")
+	addNodeVals.Set("reason", "Add step via rendered HTML form")
+	if r := submitRendered("/studio/workflows/graphs/nodes/add", addNodeVals); r.Code != http.StatusSeeOther {
+		t.Fatalf("P1-1 rendered add-node form expected 303, got %d %s", r.Code, r.Body.String())
+	}
+	html2 := getDetailHTML("/studio/workflows/wf-l2-form?return=/studio/workflows", "tok-admin")
+	addEdgeVals := extractFormHidden(html2, "workflow-edge-add")
+	addEdgeVals.Set("edge_id", "e-12")
+	addEdgeVals.Set("from_node_id", "s1")
+	addEdgeVals.Set("to_node_id", "s2")
+	addEdgeVals.Set("kind", "required")
+	addEdgeVals.Set("reason", "Add edge via rendered HTML form")
+	if r := submitRendered("/studio/workflows/graphs/edges/add", addEdgeVals); r.Code != http.StatusSeeOther {
+		t.Fatalf("P1-1 rendered add-edge form expected 303, got %d %s", r.Code, r.Body.String())
+	}
+
+	// P1-2: Live HTTP ?return=/studio/workflows/{wf_id} round-trip preserved for authorized caller & scrubbed for missing/cross-env/cross-tenant!
+	toolOK := getDetailHTML("/studio/tools/tool-l2?version=1.0.0&return=/studio/workflows/wf-l2-form", "tok-admin")
+	if !strings.Contains(toolOK, `data-return-origin="true"`) || !strings.Contains(toolOK, `/studio/workflows/wf-l2-form`) {
+		t.Fatalf("P1-2 expected authorized ?return=/studio/workflows/wf-l2-form preserved on /studio/tools/tool-l2: %s", toolOK)
+	}
+	toolMissing := getDetailHTML("/studio/tools/tool-l2?version=1.0.0&return=/studio/workflows/wf-does-not-exist", "tok-admin")
+	if strings.Contains(toolMissing, `wf-does-not-exist`) {
+		t.Fatalf("P1-2 missing workflow return_origin must be stripped: %s", toolMissing)
+	}
+	f.seedTool(t, "tenant-a", "env-staging", "tool-l2-stg", "1.0.0", ToolStateAvailableReference)
+	toolCrossEnv := getDetailHTML("/studio/tools/tool-l2-stg?version=1.0.0&return=/studio/workflows/wf-l2-form", "tok-staging")
+	if strings.Contains(toolCrossEnv, `wf-l2-form`) {
+		t.Fatalf("P1-2 cross-env workflow return_origin must be stripped: %s", toolCrossEnv)
+	}
+	f.seedTool(t, "tenant-b", "env-prod", "tool-l2-b", "1.0.0", ToolStateAvailableReference)
+	toolCrossTenant := getDetailHTML("/studio/tools/tool-l2-b?version=1.0.0&return=/studio/workflows/wf-l2-form", "tok-other")
+	if strings.Contains(toolCrossTenant, `wf-l2-form`) {
+		t.Fatalf("P1-2 cross-tenant workflow return_origin must be stripped: %s", toolCrossTenant)
+	}
+
+	// P2-1: safeStudioFallback NEVER returns /studio/workflows to a caller lacking PermStudioLibraryRead!
+	wfOnlyAuth := NewAuthContext("wf-only", "tenant-a", []string{"tenant-a"}, PermStudioWorkflowRead).WithEnvironment("env-prod", "env-prod")
+	ra := NewStudioReturnRouteAuthorizer(wfOnlyAuth, f.unified.CatalogStore(), f.unified.ToolStore(), f.callStore).WithWorkflowGraphStore(f.wfStore)
+	dec, err := ra.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
+		ReturnOrigin: "/studio/workflows/wf-l2-form", ProductRoot: "studio", Collection: "workflows",
+		EmbeddedObjectRefs: []string{"wf-l2-form"}, TenantRef: "tenant-a", EnvironmentRef: "env-prod",
+	})
+	if err != nil || dec.Allowed || dec.SafeFallbackRoute != "" {
+		t.Fatalf("P2-1 PermStudioWorkflowRead-only caller must get Allowed=false & SafeFallbackRoute=\"\", got %+v (%v)", dec, err)
+	}
+
+	// P2-2: Reject raw secrets & control runes in Owner (CreateWorkflowGraph + disk reload) and corrupt edge/group/annotation/ref fields!
+	if _, _, errEnv := f.wfSvc.CreateWorkflowGraph(ctx, f.adminAuth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-sec-owner", Name: "OwnerSec",
+		Owner:  Owner{OwnerID: "owner-1", OwnerName: "Leaked " + synthSecret, OwnerType: "user"},
+		Reason: "reject secret owner",
+	}); errEnv == nil || errEnv.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P2-2 expected 400 on secret in Owner, got %v", errEnv)
+	}
+	if _, _, errEnv := f.wfSvc.CreateWorkflowGraph(ctx, f.adminAuth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-ctrl-owner", Name: "OwnerCtrl",
+		Owner:  Owner{OwnerID: "owner-1", DisplayName: "bad\nline", OwnerType: "user"},
+		Reason: "reject ctrl rune owner",
+	}); errEnv == nil || errEnv.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P2-2 expected 400 on control rune in Owner, got %v", errEnv)
+	}
+	for _, bad := range []*WorkflowGraphRecord{
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Owner: Owner{OwnerID: "../bad"}},
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Owner: Owner{OwnerName: synthSecret}},
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Nodes: []WorkflowStepNode{{NodeID: "n1", Kind: WorkflowNodeKindTool, Label: "L", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "t1", OwnerProduct: synthSecret}}}},
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Edges: []WorkflowDependencyEdge{{EdgeID: "e1", FromNodeID: "../bad", ToNodeID: "n2", Kind: WorkflowEdgeKindRequired}}},
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Edges: []WorkflowDependencyEdge{{EdgeID: "e1", FromNodeID: "n1", ToNodeID: "../bad", Kind: WorkflowEdgeKindRequired}}},
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Groups: []WorkflowNodeGroup{{GroupID: "g1", Label: "G", NodeIDs: []string{"../bad"}}}},
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Annotations: []WorkflowGraphAnnotation{{AnnotationID: "a1", Text: "ok", Author: synthSecret}}},
+		{WorkflowID: "wf-bad", TenantID: "tenant-a", Name: "X", BaseVersion: "1.0.0", GraphState: WorkflowGraphStateEmpty, Revision: 1, Annotations: []WorkflowGraphAnnotation{{AnnotationID: "a1", Text: "ok", TargetRef: "../bad"}}},
+	} {
+		if err := validateWorkflowGraphRecordForStore(bad); err == nil {
+			t.Fatalf("P2-2 expected validateWorkflowGraphRecordForStore rejection for %+v", bad)
+		}
+	}
+
+	// P3-1: UpdateWorkflowGraph uses effEnv for authorizeReturnOrigin (tenant-scoped graph + env-scoped caller) & Supersede checks BaseVersion!
+	tenantScopedAuth := NewAuthContext("tenant-mgr", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage)
+	wfTenant, _, errEnv := f.wfSvc.CreateWorkflowGraph(ctx, tenantScopedAuth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-tenant-scoped", Name: "TenantScopedWF",
+		Nodes: []WorkflowStepNode{{NodeID: "t1", Kind: WorkflowNodeKindCondition, Label: "T1"}}, Reason: "seed tenant-scoped",
+	})
+	if errEnv != nil || wfTenant.EnvironmentID != "" {
+		t.Fatalf("seed tenant-scoped wf: %+v (%v)", wfTenant, errEnv)
+	}
+	if _, _, errEnv := f.wfSvc.UpdateWorkflowGraph(ctx, f.adminAuth, UpdateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-tenant-scoped", ExpectedRevision: wfTenant.Revision,
+		Nodes:        []WorkflowStepNode{{NodeID: "t1", Kind: WorkflowNodeKindCondition, Label: "T1 Updated"}},
+		ReturnOrigin: "/studio/workflows/" + wf.WorkflowID,
+		Reason:       "P3-1 update tenant-scoped wf with env-prod return origin",
+	}); errEnv != nil {
+		t.Fatalf("P3-1 UpdateWorkflowGraph with effEnv return_origin failed: %v", errEnv)
+	}
+	// Supersede BaseVersion mismatch guard on BOTH InMemory and File stores!
+	for _, st := range []struct {
+		name  string
+		store WorkflowGraphStore
+	}{
+		{"inmem", NewInMemoryWorkflowGraphStore()},
+		{"file", f.wfStore},
+	} {
+		rec := &WorkflowGraphRecord{
+			WorkflowID: "wf-sup-guard-" + st.name, TenantID: "tenant-a", EnvironmentID: "env-prod",
+			Name: "SupGuard", BaseVersion: "1.0.0", LifecycleState: LifecycleStateDraft, GraphState: WorkflowGraphStateEmpty, Revision: 1,
+		}
+		if err := st.store.Create(ctx, rec); err != nil {
+			t.Fatalf("%s create: %v", st.name, err)
+		}
+		wrongSup := rec.Clone()
+		wrongSup.BaseVersion = "0.9.0"
+		next := rec.Clone()
+		next.BaseVersion = "2.0.0"
+		if err := st.store.Supersede(ctx, wrongSup, next, 1); err != ErrImmutableAssetMutation {
+			t.Fatalf("P3-1 %s Supersede BaseVersion mismatch expected ErrImmutableAssetMutation, got %v", st.name, err)
+		}
+	}
+}
+
 type nonVersionedToolStore struct{ ToolStore }
 
 type stubAllowReturnAuth struct{}

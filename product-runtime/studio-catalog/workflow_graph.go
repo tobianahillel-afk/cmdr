@@ -677,6 +677,20 @@ type durableWorkflowGraphSnapshot struct {
 	Versions      []*WorkflowGraphRecord `json:"versions"`
 }
 
+func validateWorkflowOwner(o Owner) error {
+	for _, field := range []string{o.OwnerID, o.OwnerName, o.OwnerType, o.DisplayName} {
+		if hasControlRune(field) || containsPotentialSecretLiteral(field) || looksLikeRawSecret(field) {
+			return fmt.Errorf("%w: owner metadata contains forbidden control character or raw secret literal", ErrInvalidInput)
+		}
+	}
+	if o.OwnerID != "" {
+		if err := validateStoreIdentifier(o.OwnerID, "owner_id"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateWorkflowGraphRecordForStore(rec *WorkflowGraphRecord) error {
 	if rec == nil {
 		return ErrInvalidInput
@@ -708,6 +722,9 @@ func validateWorkflowGraphRecordForStore(rec *WorkflowGraphRecord) error {
 		hasControlRune(rec.Description) || containsPotentialSecretLiteral(rec.Description) {
 		return fmt.Errorf("%w: forbidden control character or raw secret literal in workflow metadata", ErrInvalidInput)
 	}
+	if err := validateWorkflowOwner(rec.Owner); err != nil {
+		return err
+	}
 	for _, n := range rec.Nodes {
 		if err := validateStoreIdentifier(n.NodeID, "node_id"); err != nil {
 			return err
@@ -732,6 +749,9 @@ func validateWorkflowGraphRecordForStore(rec *WorkflowGraphRecord) error {
 			if n.Reference.PinnedVersion != "" && !isStrictPinnedSkillSemVer(n.Reference.PinnedVersion) {
 				return fmt.Errorf("%w: pinned_version must be strict SemVer", ErrInvalidInput)
 			}
+			if hasControlRune(n.Reference.OwnerProduct) || containsPotentialSecretLiteral(n.Reference.OwnerProduct) || looksLikeRawSecret(n.Reference.OwnerProduct) {
+				return fmt.Errorf("%w: invalid reference owner_product", ErrInvalidInput)
+			}
 		}
 		for _, a := range n.Annotations {
 			if hasControlRune(a) || containsPotentialSecretLiteral(a) {
@@ -741,6 +761,12 @@ func validateWorkflowGraphRecordForStore(rec *WorkflowGraphRecord) error {
 	}
 	for _, e := range rec.Edges {
 		if err := validateStoreIdentifier(e.EdgeID, "edge_id"); err != nil {
+			return err
+		}
+		if err := validateStoreIdentifier(e.FromNodeID, "from_node_id"); err != nil {
+			return err
+		}
+		if err := validateStoreIdentifier(e.ToNodeID, "to_node_id"); err != nil {
 			return err
 		}
 		if !e.Kind.IsValid() {
@@ -759,13 +785,27 @@ func validateWorkflowGraphRecordForStore(rec *WorkflowGraphRecord) error {
 			hasControlRune(g.Description) || containsPotentialSecretLiteral(g.Description) {
 			return fmt.Errorf("%w: invalid group text", ErrInvalidInput)
 		}
+		for _, mid := range g.NodeIDs {
+			if err := validateStoreIdentifier(mid, "group_node_id"); err != nil {
+				return err
+			}
+		}
 	}
 	for _, ann := range rec.Annotations {
 		if err := validateStoreIdentifier(ann.AnnotationID, "annotation_id"); err != nil {
 			return err
 		}
-		if strings.TrimSpace(ann.Text) == "" || hasControlRune(ann.Text) || containsPotentialSecretLiteral(ann.Text) {
+		if strings.TrimSpace(ann.Text) == "" || hasControlRune(ann.Text) || containsPotentialSecretLiteral(ann.Text) || looksLikeRawSecret(ann.Text) {
 			return fmt.Errorf("%w: invalid graph annotation text", ErrInvalidInput)
+		}
+		if hasControlRune(ann.TargetType) || containsPotentialSecretLiteral(ann.TargetType) || looksLikeRawSecret(ann.TargetType) ||
+			hasControlRune(ann.Author) || containsPotentialSecretLiteral(ann.Author) || looksLikeRawSecret(ann.Author) {
+			return fmt.Errorf("%w: invalid graph annotation metadata", ErrInvalidInput)
+		}
+		if ann.TargetRef != "" {
+			if err := validateStoreIdentifier(ann.TargetRef, "annotation_target_ref"); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -938,7 +978,7 @@ func (s *InMemoryWorkflowGraphStore) Supersede(ctx context.Context, superseded *
 	if !ok {
 		return ErrAssetNotFound
 	}
-	if existing.LifecycleState == LifecycleStateSuperseded || existing.GraphState == WorkflowGraphStateSuperseded {
+	if existing.LifecycleState == LifecycleStateSuperseded || existing.GraphState == WorkflowGraphStateSuperseded || existing.BaseVersion != superseded.BaseVersion {
 		return ErrImmutableAssetMutation
 	}
 	if existing.Revision != expectedRevision {
@@ -1277,7 +1317,7 @@ func (s *FileWorkflowGraphStore) Supersede(ctx context.Context, superseded *Work
 		if !ok {
 			return ErrAssetNotFound
 		}
-		if existing.LifecycleState == LifecycleStateSuperseded || existing.GraphState == WorkflowGraphStateSuperseded {
+		if existing.LifecycleState == LifecycleStateSuperseded || existing.GraphState == WorkflowGraphStateSuperseded || existing.BaseVersion != superseded.BaseVersion {
 			return ErrImmutableAssetMutation
 		}
 		if existing.Revision != expectedRevision {
@@ -2771,8 +2811,14 @@ func (s *WorkflowGraphService) CreateWorkflowGraph(ctx context.Context, auth Aut
 	if elemErr != nil {
 		return nil, nil, elemErr
 	}
+	if err := validateWorkflowOwner(req.Owner); err != nil {
+		return nil, nil, NewError(ErrorCodeInvalidInput, "owner metadata is invalid or contains secret material", corr, http.StatusBadRequest, false)
+	}
 	owner := req.Owner
 	owner.Normalize()
+	if err := validateWorkflowOwner(owner); err != nil {
+		return nil, nil, NewError(ErrorCodeInvalidInput, "owner metadata is invalid or contains secret material", corr, http.StatusBadRequest, false)
+	}
 	rec := &WorkflowGraphRecord{
 		WorkflowID:     wfID,
 		TenantID:       req.TenantRef,
@@ -2836,7 +2882,11 @@ func (s *WorkflowGraphService) UpdateWorkflowGraph(ctx context.Context, auth Aut
 	if existing.LifecycleState == LifecycleStateSuperseded || existing.GraphState == WorkflowGraphStateSuperseded {
 		return nil, nil, NewImmutableAssetMutationError(existing.WorkflowID, string(existing.LifecycleState), corr)
 	}
-	retOrigin, retErr := s.authorizeReturnOrigin(ctx, auth, existing.EnvironmentID, req.ReturnOrigin, corr)
+	effEnv := existing.EnvironmentID
+	if effEnv == "" {
+		effEnv = envID
+	}
+	retOrigin, retErr := s.authorizeReturnOrigin(ctx, auth, effEnv, req.ReturnOrigin, corr)
 	if retErr != nil {
 		return nil, nil, retErr
 	}
@@ -2872,10 +2922,6 @@ func (s *WorkflowGraphService) UpdateWorkflowGraph(ctx context.Context, auth Aut
 	}
 	updated.Revision = req.ExpectedRevision + 1
 	delta := computeEdgeDelta(existing.Edges, updated.Edges)
-	effEnv := updated.EnvironmentID
-	if effEnv == "" {
-		effEnv = envID
-	}
 	s.recordValidationMetrics(req.TenantRef, effEnv, assessment)
 	s.recordChangeMetrics(req.TenantRef, effEnv, true)
 	s.appendAudit(s.buildAuditForGraph("update-graph", auth, effEnv, updated, delta, reason, retOrigin, corr))

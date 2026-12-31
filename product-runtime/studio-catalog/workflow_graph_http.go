@@ -908,7 +908,7 @@ func renderStudioWorkflowDetailHTML(
 	// Class 1 static validation form (always allowed offline & with read perms)
 	b.WriteString(`<h2>Static Graph Validation (Class 1, Deterministic AI-Off)</h2>`)
 	b.WriteString(`<form method="POST" action="/studio/workflows/graphs/validate" data-form="workflow-graph-validate">`)
-	b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, g.WorkflowID, g.BaseVersion, ""))
+	b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
 	b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
 	b.WriteString(`<input type="hidden" name="base_version" value="` + escStudio(g.BaseVersion) + `">`)
 	b.WriteString(`<button type="submit">Run Static Graph Validation</button></form>`)
@@ -917,7 +917,7 @@ func renderStudioWorkflowDetailHTML(
 		dis := studioDisabledAttr(offline)
 		b.WriteString(`<h2>Edit Draft Graph (Class 2, AI-Off Manual Editing)</h2>`)
 		b.WriteString(`<form method="POST" action="/studio/workflows/graphs/nodes/add" data-form="workflow-node-add">`)
-		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, g.WorkflowID, g.BaseVersion, ""))
+		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
 		b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
 		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", g.Revision) + `">`)
 		if g.EnvironmentID != "" {
@@ -933,7 +933,7 @@ func renderStudioWorkflowDetailHTML(
 		b.WriteString(`<button type="submit"` + dis + `>Add Step Node</button></form>`)
 
 		b.WriteString(`<form method="POST" action="/studio/workflows/graphs/edges/add" data-form="workflow-edge-add">`)
-		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, g.WorkflowID, g.BaseVersion, ""))
+		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
 		b.WriteString(`<input type="hidden" name="workflow_id" value="` + escStudio(g.WorkflowID) + `">`)
 		b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", g.Revision) + `">`)
 		if g.EnvironmentID != "" {

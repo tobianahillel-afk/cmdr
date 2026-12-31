@@ -448,9 +448,6 @@ func (a *StudioReturnRouteAuthorizer) safeStudioFallback() string {
 	if a.auth.HasPermission(PermStudioLibraryRead) {
 		return "/studio/library"
 	}
-	if a.auth.HasPermission(PermStudioWorkflowRead) {
-		return "/studio/workflows"
-	}
 	return ""
 }
 

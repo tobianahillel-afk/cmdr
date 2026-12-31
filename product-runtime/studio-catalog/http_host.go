@@ -193,6 +193,10 @@ func (h *studioHTTPHandler) authorizeReturnPath(ctx context.Context, auth AuthCo
 	if h.cfg.SkillSvc != nil {
 		skillStore = h.cfg.SkillSvc.store
 	}
+	var wfStore WorkflowGraphStore
+	if h.cfg.WorkflowGraphSvc != nil {
+		wfStore = h.cfg.WorkflowGraphSvc.Store()
+	}
 	if entry, rest, ok := studioRegistry.Lookup(raw); ok && entry.SurfaceKind == contextenvelope.SurfaceMountedHTTP && studioEntryAllowsGET(entry) {
 		if entry.Path == "/studio/library" && len(rest) == 2 && !IsValidAssetKind(AssetKind(rest[0])) {
 			return ""
@@ -201,7 +205,9 @@ func (h *studioHTTPHandler) authorizeReturnPath(ctx context.Context, auth AuthCo
 		if !refOK {
 			return ""
 		}
-		studioAuth := NewStudioReturnRouteAuthorizer(auth, h.cfg.CatalogSvc.store, h.cfg.ToolStore, h.cfg.ToolCallSvc.store).WithSkillStore(skillStore)
+		studioAuth := NewStudioReturnRouteAuthorizer(auth, h.cfg.CatalogSvc.store, h.cfg.ToolStore, h.cfg.ToolCallSvc.store).
+			WithSkillStore(skillStore).
+			WithWorkflowGraphStore(wfStore)
 		dec, err := studioAuth.AuthorizeReturnRoute(ctx, contextenvelope.ReturnRouteAuthRequest{
 			ReturnOrigin:       raw,
 			ProductRoot:        prodRoot,
