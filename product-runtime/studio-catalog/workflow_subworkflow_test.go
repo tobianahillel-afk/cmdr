@@ -3,6 +3,7 @@ package studiocatalog
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -291,9 +292,12 @@ func extractSubworkflowFormValues(t *testing.T, htmlBody, dataForm string) (stri
 		vals.Set(nm[1], v)
 	}
 	selectRe := regexp.MustCompile(`(?s)<select[^>]*name="([^"]+)"[^>]*>(.*?)</select>`)
+	selOptRe := regexp.MustCompile(`<option[^>]*value="([^"]*)"[^>]*\bselected\b`)
 	optRe := regexp.MustCompile(`<option[^>]*value="([^"]*)"`)
 	for _, sm := range selectRe.FindAllStringSubmatch(m[1], -1) {
-		if om := optRe.FindStringSubmatch(sm[2]); len(om) >= 2 {
+		if som := selOptRe.FindStringSubmatch(sm[2]); len(som) >= 2 {
+			vals.Set(sm[1], som[1])
+		} else if om := optRe.FindStringSubmatch(sm[2]); len(om) >= 2 {
 			vals.Set(sm[1], om[1])
 		}
 	}
@@ -1893,5 +1897,259 @@ func TestCAPSTD024_ValidationGuards_And_ErrorMatrix(t *testing.T) {
 	// OpenSubworkflowOwner on staging ref from prod caller -> anti-oracle 404
 	if _, e := f.subSvc.OpenSubworkflowOwner(ctx, f.authRead, OpenSubworkflowOwnerRequest{TenantRef: "tenant-a", ReferenceID: "nonexistent"}); e == nil || e.HTTPStatus != http.StatusNotFound {
 		t.Fatalf("missing OpenSubworkflowOwner must 404")
+	}
+}
+
+// -------------------------------------------------------------------------
+// 10. L2 Round 1 Remediation Regressions (P1-1, P1-2, P2-1, P3-1)
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_L2Round1RemediationRegressions(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	// --- P1-1a: Diamond cross-version cycle via memoized shared node ---
+	// Graph: P@1 -> A@1 -> {B@1, C@1}; B@1 -> D@1 -> C@2; C@1 -> D@1.
+	// B@1 is explored first, memoizing D@1 as reaching {D, C}. When C@1 later visits D@1 while C is on stack,
+	// memoization MUST NOT short-circuit and MUST detect transitive-cross-version-cycle C@1 -> D@1 -> C@2.
+	for _, id := range []string{"wf-xv-p", "wf-xv-a", "wf-xv-b", "wf-xv-c", "wf-xv-d"} {
+		f.seedWorkflow(id, "1.0.0", "env-prod", nil, nil)
+	}
+	// Add C@1 -> D@1 before superseding C to 2.0.0 (since superseding freezes C@1 as immutable)
+	for _, edge := range [][4]string{
+		{"wf-xv-a", "1.0.0", "wf-xv-b", "1.0.0"},
+		{"wf-xv-a", "1.0.0", "wf-xv-c", "1.0.0"},
+		{"wf-xv-b", "1.0.0", "wf-xv-d", "1.0.0"},
+		{"wf-xv-c", "1.0.0", "wf-xv-d", "1.0.0"},
+	} {
+		if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+			TenantRef: "tenant-a", ParentWorkflowID: edge[0], ParentBaseVersion: edge[1],
+			ReferencedWorkflowID: edge[2], PinnedVersion: edge[3], Reason: "xv diamond edge",
+		}); e != nil {
+			t.Fatalf("add %s->%s: %v", edge[0], edge[2], e)
+		}
+	}
+	cV1, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-xv-c", "1.0.0")
+	if _, _, supErr := f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-xv-c", ExpectedRevision: cV1.Revision, NewBaseVersion: "2.0.0", Reason: "Seed C@2",
+	}); supErr != nil {
+		t.Fatalf("supersede wf-xv-c: %v", supErr)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-xv-d", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-xv-c", PinnedVersion: "2.0.0", Reason: "xv diamond edge D->C@2",
+	}); e != nil {
+		t.Fatalf("add wf-xv-d->wf-xv-c@2: %v", e)
+	}
+	xvAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-xv-p", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-xv-a", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || xvAsm.State != SubworkflowStateRecursionInvalid || !xvAsm.ReadinessBlocked ||
+		xvAsm.RecursionReport.CycleKind != "transitive-cross-version-cycle" || len(xvAsm.RecursionReport.Cycles) == 0 {
+		t.Fatalf("P1-1a expected transitive-cross-version-cycle through memoized shared node, got %+v err=%v", xvAsm, errEnv)
+	}
+
+	// --- P1-1b: Shallow-then-deep shared node must still enforce maxSubworkflowRecursionDepth (16) ---
+	// Graph: R@1 -> A@1 -> {B@1 (shallow), C0@1 -> C1 -> ... -> C8 (deep)}; both B@1 and C8@1 -> S0@1 -> S1 -> ... -> S9.
+	// Via B@1: depth(S0)=3, maxHeight(S0)=9 => 12 <= 16 (cached!).
+	// Via C8@1: depth(S0)=11, depth+maxHeight=20 > 16 => MUST fail closed with depth-limit-exceeded!
+	for _, id := range []string{"wf-dp-r", "wf-dp-a", "wf-dp-b"} {
+		f.seedWorkflow(id, "1.0.0", "env-prod", nil, nil)
+	}
+	for i := 0; i <= 8; i++ {
+		f.seedWorkflow(fmt.Sprintf("wf-dp-c%d", i), "1.0.0", "env-prod", nil, nil)
+	}
+	for i := 0; i <= 9; i++ {
+		f.seedWorkflow(fmt.Sprintf("wf-dp-s%d", i), "1.0.0", "env-prod", nil, nil)
+	}
+	addDep := func(p, c string) {
+		if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+			TenantRef: "tenant-a", ParentWorkflowID: p, ParentBaseVersion: "1.0.0",
+			ReferencedWorkflowID: c, PinnedVersion: "1.0.0", Reason: "depth edge",
+		}); e != nil {
+			t.Fatalf("add %s->%s: %v", p, c, e)
+		}
+	}
+	addDep("wf-dp-a", "wf-dp-b")
+	addDep("wf-dp-a", "wf-dp-c0")
+	addDep("wf-dp-b", "wf-dp-s0")
+	for i := 0; i < 8; i++ {
+		addDep(fmt.Sprintf("wf-dp-c%d", i), fmt.Sprintf("wf-dp-c%d", i+1))
+	}
+	addDep("wf-dp-c8", "wf-dp-s0")
+	for i := 0; i < 9; i++ {
+		addDep(fmt.Sprintf("wf-dp-s%d", i), fmt.Sprintf("wf-dp-s%d", i+1))
+	}
+	dpAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-dp-r", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-dp-a", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || dpAsm.State != SubworkflowStateRecursionInvalid || !dpAsm.ReadinessBlocked ||
+		dpAsm.RecursionReport.CycleKind != "depth-limit-exceeded" || !dpAsm.RecursionReport.TraversalTruncated {
+		t.Fatalf("P1-1b expected depth-limit-exceeded on shallow-then-deep shared node, got %+v err=%v", dpAsm, errEnv)
+	}
+
+	// --- P1-1c: Transitive unresolved hop must fail closed (unresolved + ReadinessBlocked) ---
+	f.seedWorkflow("wf-tu-p", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-tu-mid", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-tu-mid", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-tu-ghost", PinnedVersion: "1.0.0", Reason: "dangling transitive ref",
+	}); e != nil {
+		t.Fatalf("add mid->ghost: %v", e)
+	}
+	tuAsm, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-tu-p", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-tu-mid", PinnedVersion: "1.0.0",
+	})
+	if errEnv != nil || tuAsm.State != SubworkflowStateUnresolved || !tuAsm.ReadinessBlocked || len(tuAsm.RecursionReport.TransitiveUnresolvedRef) == 0 {
+		t.Fatalf("P1-1c expected transitive unresolved hop to fail closed as unresolved, got %+v err=%v", tuAsm, errEnv)
+	}
+
+	// --- P1-2: Anti-oracle for cross-env direct target with refs & ImpactedParentReferences filtering ---
+	f.seedWorkflow("wf-or-prod", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-or-target", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-or-stg-a", "1.0.0", "env-staging", nil, nil)
+	f.seedWorkflow("wf-or-stg-b", "1.0.0", "env-staging", nil, nil)
+	stagingAuth := NewAuthContext("staging-admin", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage).
+		WithEnvironment("env-staging", "env-staging")
+	// Give wf-or-stg-a an outgoing stored reference in env-staging, AND a staging parent referencing wf-or-target
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, stagingAuth, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-staging", ParentWorkflowID: "wf-or-stg-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-or-stg-b", PinnedVersion: "1.0.0", Reason: "staging internal ref",
+	}); e != nil {
+		t.Fatalf("seed staging internal ref: %v", e)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, stagingAuth, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-staging", ParentWorkflowID: "wf-or-stg-b", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-or-target", PinnedVersion: "1.0.0", Reason: "staging consumer of prod target",
+	}); e != nil {
+		t.Fatalf("seed staging consumer: %v", e)
+	}
+	// Anti-oracle check: prod caller validating wf-or-stg-a MUST get identical empty TransitiveUnresolvedRef as nonexistent wf
+	orMissing, e1 := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-or-prod", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-or-does-not-exist", PinnedVersion: "1.0.0",
+	})
+	orForeign, e2 := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-or-prod", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-or-stg-a", PinnedVersion: "1.0.0",
+	})
+	if e1 != nil || e2 != nil ||
+		len(orMissing.RecursionReport.TransitiveUnresolvedRef) != 0 ||
+		len(orForeign.RecursionReport.TransitiveUnresolvedRef) != 0 ||
+		orMissing.State != orForeign.State ||
+		strings.Join(orMissing.BlockReasons, "|") != strings.Join(orForeign.BlockReasons, "|") {
+		t.Fatalf("P1-2 anti-oracle violation: missing=%+v foreign=%+v", orMissing, orForeign)
+	}
+	// ImpactedParentReferences on RegisterWorkflowIOContract & DeprecateWorkflowIOContract must exclude hidden env-staging consumer
+	regOr, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-or-target", BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{{Name: "k", FunctionalType: FunctionalTypeString}}, Reason: "register prod contract",
+	})
+	if errEnv != nil || regOr.ImpactedParentReferences != 0 {
+		t.Fatalf("P1-2 RegisterWorkflowIOContract leaked hidden env-staging consumer: impacted=%d err=%v", regOr.ImpactedParentReferences, errEnv)
+	}
+	depOr, errEnv := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authFull, DeprecateWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-or-target", BaseVersion: "1.0.0", ExpectedRevision: regOr.Contract.Revision,
+		DeprecationReason: "deprecate prod contract",
+	})
+	if errEnv != nil || depOr.ImpactedParentReferences != 0 {
+		t.Fatalf("P1-2 DeprecateWorkflowIOContract leaked hidden env-staging consumer: impacted=%d err=%v", depOr.ImpactedParentReferences, errEnv)
+	}
+
+	// --- P2-1: valid-for-review requires childGraph structurally-valid AND !RestrictedRead ---
+	f.seedWorkflow("wf-vr-parent", "1.0.0", "env-prod", nil, nil)
+	// Create an empty child workflow (0 nodes => WorkflowGraphStateEmpty)
+	if _, _, e := f.graphSvc.CreateWorkflowGraph(ctx, f.authFull, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-vr-empty-child",
+		Name: "wf-vr-empty-child", DisplayName: "Empty Child", BaseVersion: "1.0.0",
+		Owner: Owner{OwnerID: "designer-024", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		Nodes: nil, Reason: "Seed empty child graph",
+	}); e != nil {
+		t.Fatalf("seed empty child graph: %v", e)
+	}
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-vr-empty-child", BaseVersion: "1.0.0", Reason: "empty child contract",
+	}); e != nil {
+		t.Fatalf("register empty child contract: %v", e)
+	}
+	vrEmpty, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-vr-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-vr-empty-child", PinnedVersion: "1.0.0",
+		MarkedForReview: true, Reason: "empty child review check",
+	})
+	if errEnv != nil || vrEmpty.Assessment.State != SubworkflowStateCompatible || vrEmpty.Assessment.ValidForReview {
+		t.Fatalf("P2-1 empty child graph must NOT reach valid-for-review, got %+v err=%v", vrEmpty.Assessment, errEnv)
+	}
+	// Structurally-valid child reaches valid-for-review for full reader, but stays compatible for caller lacking PermCmdrStudioVersionRead
+	f.seedWorkflow("wf-vr-valid-child", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-vr-valid-child", BaseVersion: "1.0.0", Reason: "valid child contract",
+	}); e != nil {
+		t.Fatalf("register valid child contract: %v", e)
+	}
+	vrValid, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-vr-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-vr-valid-child", PinnedVersion: "1.0.0",
+		MarkedForReview: true, Reason: "valid child review check",
+	})
+	if errEnv != nil || vrValid.Assessment.State != SubworkflowStateValidForReview || !vrValid.Assessment.ValidForReview {
+		t.Fatalf("expected valid-for-review for full reader, got %+v err=%v", vrValid.Assessment, errEnv)
+	}
+	vrRestricted, errEnv := f.subSvc.InspectSubworkflowReference(ctx, f.authReadNoV, InspectSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: vrValid.Reference.ReferenceID,
+	})
+	if errEnv != nil || !vrRestricted.Assessment.RestrictedRead || vrRestricted.Assessment.State != SubworkflowStateCompatible || vrRestricted.Assessment.ValidForReview {
+		t.Fatalf("P2-1 restricted reader must NOT receive valid-for-review, got %+v err=%v", vrRestricted.Assessment, errEnv)
+	}
+
+	// --- P3-1: subworkflow-update HTML form preserves selected state for acknowledge_deprecated & marked_for_review ---
+	ackTrue := true
+	markTrue := true
+	if _, errEnv := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: vrValid.Reference.ReferenceID, ExpectedRevision: vrValid.Reference.Revision,
+		AcknowledgeDeprecated: &ackTrue, MarkedForReview: &markTrue, Reason: "set both flags true",
+	}); errEnv != nil {
+		t.Fatalf("set both flags true: %v", errEnv)
+	}
+	getHTML := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-vr-parent", nil)
+	getHTML.Header.Set("Authorization", "Bearer "+f.tokFull)
+	getHTML.Header.Set("Accept", "text/html")
+	recHTML := httptest.NewRecorder()
+	f.handler.ServeHTTP(recHTML, getHTML)
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET wf-vr-parent HTML: %d", recHTML.Code)
+	}
+	bodyStr := recHTML.Body.String()
+	// Isolate the specific subworkflow-update form for vrValid.Reference.ReferenceID
+	updFormRe := regexp.MustCompile(`(?s)<form[^>]*data-form="subworkflow-update"[^>]*>.*?</form>`)
+	formHTML := ""
+	for _, fm := range updFormRe.FindAllString(bodyStr, -1) {
+		if strings.Contains(fm, `name="reference_id" value="`+vrValid.Reference.ReferenceID+`"`) {
+			formHTML = fm
+			break
+		}
+	}
+	if formHTML == "" {
+		t.Fatalf("rendered HTML missing subworkflow-update form for %s", vrValid.Reference.ReferenceID)
+	}
+	if !strings.Contains(formHTML, `name="acknowledge_deprecated"><option value="false">No</option><option value="true" selected>Yes</option>`) ||
+		!strings.Contains(formHTML, `name="marked_for_review"><option value="false">No</option><option value="true" selected>Yes</option>`) {
+		t.Fatalf("P3-1 update form did not preserve selected=true options: %s", formHTML)
+	}
+	// Submit extracted form without touching the selects -> both flags must remain true!
+	actUpd, valsUpd := extractSubworkflowFormValues(t, formHTML, "subworkflow-update")
+	valsUpd.Set("reason", "Preserve booleans via browser submit")
+	recUpd := f.doForm(actUpd, f.tokFull, valsUpd, nil)
+	if recUpd.Code != http.StatusSeeOther {
+		t.Fatalf("PRG submit update expected 303, got %d %s", recUpd.Code, recUpd.Body.String())
+	}
+	afterRef, err := f.refStore.GetReference(ctx, "tenant-a", vrValid.Reference.ReferenceID)
+	if err != nil || !afterRef.AcknowledgeDeprecated || !afterRef.MarkedForReview {
+		t.Fatalf("P3-1 submitting rendered form silently cleared flags: %+v err=%v", afterRef, err)
 	}
 }

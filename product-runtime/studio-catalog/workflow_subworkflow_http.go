@@ -733,8 +733,16 @@ func renderStudioSubworkflowSectionHTML(
 			b.WriteString(`<input type="hidden" name="reference_id" value="` + escStudio(ref.ReferenceID) + `">`)
 			b.WriteString(`<input type="hidden" name="expected_revision" value="` + fmt.Sprintf("%d", ref.Revision) + `">`)
 			b.WriteString(`<label>Update ` + escStudio(ref.ReferenceID) + ` Pinned Version <input name="pinned_version" value="` + escStudio(ref.PinnedVersion) + `"></label>`)
-			b.WriteString(`<label>Acknowledge Deprecated <select name="acknowledge_deprecated"><option value="false">No</option><option value="true">Yes</option></select></label>`)
-			b.WriteString(`<label>Marked For Review <select name="marked_for_review"><option value="false">No</option><option value="true">Yes</option></select></label>`)
+			ackNoSel, ackYesSel := ` selected`, ``
+			if ref.AcknowledgeDeprecated {
+				ackNoSel, ackYesSel = ``, ` selected`
+			}
+			revNoSel, revYesSel := ` selected`, ``
+			if ref.MarkedForReview {
+				revNoSel, revYesSel = ``, ` selected`
+			}
+			b.WriteString(`<label>Acknowledge Deprecated <select name="acknowledge_deprecated"><option value="false"` + ackNoSel + `>No</option><option value="true"` + ackYesSel + `>Yes</option></select></label>`)
+			b.WriteString(`<label>Marked For Review <select name="marked_for_review"><option value="false"` + revNoSel + `>No</option><option value="true"` + revYesSel + `>Yes</option></select></label>`)
 			b.WriteString(`<label>Reason <input name="reason" value="Update subworkflow reference" required></label>`)
 			b.WriteString(`<button type="submit"` + dis + `>Update Reference</button></form>`)
 

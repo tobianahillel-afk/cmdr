@@ -2487,6 +2487,12 @@ func (s *SubworkflowCompositionService) outgoingSubworkflowEdges(
 	return edges, unresolved
 }
 
+type recursionNodeSummary struct {
+	maxHeight    int
+	reachableWFs map[string]bool
+	hasUnres     bool
+}
+
 func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 	ctx context.Context,
 	auth AuthContext,
@@ -2534,7 +2540,7 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 
 	onStackVer := map[wfVerNode]int{start: 0}
 	onStackWF := map[string]int{start.wfID: 0}
-	memoAcyclic := map[wfVerNode]bool{}
+	memoSummary := map[wfVerNode]recursionNodeSummary{}
 	chain := []string{startLabel}
 	edgeRefs := []string{}
 	edgeNodes := []string{}
@@ -2547,8 +2553,8 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 		return dst
 	}
 
-	var dfs func(cur wfVerNode, depth int, viaRef, viaNode string) bool
-	dfs = func(cur wfVerNode, depth int, viaRef, viaNode string) bool {
+	var dfs func(cur wfVerNode, depth int, viaRef, viaNode string) (bool, int, map[string]bool, bool)
+	dfs = func(cur wfVerNode, depth int, viaRef, viaNode string) (bool, int, map[string]bool, bool) {
 		if depth > report.MaxDepthObserved {
 			report.MaxDepthObserved = depth
 		}
@@ -2558,12 +2564,16 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 				report.CycleKind = "depth-limit-exceeded"
 			}
 			report.TraversalTruncated = true
-			return true
+			return true, 0, nil, false
 		}
 		visits++
 		if visits > maxSubworkflowRecursionVisits {
+			report.HasCycle = true
+			if report.CycleKind == "none" {
+				report.CycleKind = "traversal-limit-exceeded"
+			}
 			report.TraversalTruncated = true
-			return false
+			return true, 0, nil, false
 		}
 
 		curLabel := cur.wfID
@@ -2591,7 +2601,7 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 				OffendingReferenceIDs: dedupeSortedStrings(refs),
 				OffendingNodeIDs:      dedupeSortedStrings(nodes),
 			})
-			return true
+			return true, 0, nil, false
 		}
 		if idx, inWF := onStackWF[cur.wfID]; inWF {
 			cycleKind := "transitive-cross-version-cycle"
@@ -2613,17 +2623,45 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 				OffendingReferenceIDs: dedupeSortedStrings(refs),
 				OffendingNodeIDs:      dedupeSortedStrings(nodes),
 			})
-			return true
+			return true, 0, nil, false
 		}
-		if memoAcyclic[cur] {
-			return false
+		if sum, cached := memoSummary[cur]; cached {
+			canHitStack := false
+			for wf := range sum.reachableWFs {
+				if _, onS := onStackWF[wf]; onS {
+					canHitStack = true
+					break
+				}
+			}
+			if !canHitStack {
+				if depth+sum.maxHeight > report.MaxDepthObserved {
+					report.MaxDepthObserved = depth + sum.maxHeight
+				}
+				if depth+sum.maxHeight > maxSubworkflowRecursionDepth {
+					report.HasCycle = true
+					if report.CycleKind == "none" {
+						report.CycleKind = "depth-limit-exceeded"
+					}
+					report.TraversalTruncated = true
+					return true, 0, nil, false
+				}
+				if sum.hasUnres {
+					report.TransitiveUnresolvedRef = append(report.TransitiveUnresolvedRef, "unresolved-hop")
+				}
+				return false, sum.maxHeight, sum.reachableWFs, sum.hasUnres
+			}
 		}
 
-		// Verify target is visible in scope before expanding
+		// Anti-oracle guard: verify target is visible and env-compatible BEFORE querying outgoing refs.
 		childGraph, gOK := s.resolveWorkflowGraph(ctx, auth, tenantID, cur.wfID, cur.ver)
-		if gOK && !envCompatibleForComposition(parentEnv, childGraph.EnvironmentID) {
-			report.TransitiveUnresolvedRef = append(report.TransitiveUnresolvedRef, "unresolved-hop")
-			return false
+		if !gOK || !envCompatibleForComposition(parentEnv, childGraph.EnvironmentID) {
+			reach := map[string]bool{cur.wfID: true}
+			if depth > 1 {
+				report.TransitiveUnresolvedRef = append(report.TransitiveUnresolvedRef, "unresolved-hop")
+				memoSummary[cur] = recursionNodeSummary{maxHeight: 0, reachableWFs: reach, hasUnres: true}
+				return false, 0, reach, true
+			}
+			return false, 0, reach, false
 		}
 
 		pos := len(chain)
@@ -2634,11 +2672,27 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 		edgeNodes = append(edgeNodes, viaNode)
 
 		edges, unres := s.outgoingSubworkflowEdges(ctx, auth, tenantID, parentEnv, cur, candidate)
-		report.TransitiveUnresolvedRef = append(report.TransitiveUnresolvedRef, unres...)
+		myHasUnres := len(unres) > 0
+		if myHasUnres {
+			report.TransitiveUnresolvedRef = append(report.TransitiveUnresolvedRef, unres...)
+		}
 		foundCycle := false
+		myMaxHeight := 0
+		myReach := map[string]bool{cur.wfID: true}
 		for _, e := range edges {
-			if dfs(wfVerNode{wfID: e.targetWF, ver: e.targetVer}, depth+1, e.refID, e.nodeID) {
+			cCycle, cHeight, cReach, cUnres := dfs(wfVerNode{wfID: e.targetWF, ver: e.targetVer}, depth+1, e.refID, e.nodeID)
+			if cCycle {
 				foundCycle = true
+			} else {
+				if cHeight+1 > myMaxHeight {
+					myMaxHeight = cHeight + 1
+				}
+				for wf := range cReach {
+					myReach[wf] = true
+				}
+				if cUnres {
+					myHasUnres = true
+				}
 			}
 		}
 
@@ -2648,9 +2702,13 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 		edgeRefs = edgeRefs[:pos]
 		edgeNodes = edgeNodes[:pos]
 		if !foundCycle && !report.TraversalTruncated {
-			memoAcyclic[cur] = true
+			memoSummary[cur] = recursionNodeSummary{
+				maxHeight:    myMaxHeight,
+				reachableWFs: myReach,
+				hasUnres:     myHasUnres,
+			}
 		}
-		return foundCycle
+		return foundCycle, myMaxHeight, myReach, myHasUnres
 	}
 
 	dfs(target, 1, candidate.ReferenceID, candidate.StepNodeID)
@@ -3187,15 +3245,24 @@ func (s *SubworkflowCompositionService) evaluateCompatibility(
 		a.BlockReasons = append(a.BlockReasons, "subworkflow I/O, return, or failure propagation contract mismatch (no alternate version substituted)")
 	}
 
+	if len(recRep.TransitiveUnresolvedRef) > 0 {
+		unresolved = true
+		a.BlockReasons = append(a.BlockReasons, "transitive subworkflow reference target is unresolved or restricted in authorized scope")
+	}
+
 	// 6. Canonical 6-State Strict Precedence Derivation (CAP-STD-024 §14)
 	switch {
-	case recRep.HasCycle:
+	case recRep.HasCycle || recRep.TraversalTruncated:
 		a.State = SubworkflowStateRecursionInvalid
 		a.Compatible = false
 		a.ReadinessBlocked = true
 		a.ValidForReview = false
 		a.UIState = "partial"
-		a.BlockReasons = append(a.BlockReasons, fmt.Sprintf("invalid subworkflow recursion detected (%s)", recRep.CycleKind))
+		cycleKind := recRep.CycleKind
+		if cycleKind == "" || cycleKind == "none" {
+			cycleKind = "traversal-limit-exceeded"
+		}
+		a.BlockReasons = append(a.BlockReasons, fmt.Sprintf("invalid subworkflow recursion detected (%s)", cycleKind))
 	case unresolved:
 		a.State = SubworkflowStateUnresolved
 		a.Compatible = false
@@ -3223,6 +3290,8 @@ func (s *SubworkflowCompositionService) evaluateCompatibility(
 		a.Compatible = true
 		a.ReadinessBlocked = false
 		reviewReady := parentOK && parentGraph.GraphState == WorkflowGraphStateStructurallyValid &&
+			childOK && childGraph.GraphState == WorkflowGraphStateStructurallyValid &&
+			!a.RestrictedRead &&
 			a.TargetContractRegistered && ref.MarkedForReview &&
 			strings.TrimSpace(childGraph.Owner.DisplayName) != "" &&
 			!strings.EqualFold(strings.TrimSpace(childGraph.Owner.DisplayName), "unknown")
@@ -3236,8 +3305,12 @@ func (s *SubworkflowCompositionService) evaluateCompatibility(
 			a.UIState = "ready"
 			if !a.TargetContractRegistered {
 				a.Warnings = append(a.Warnings, "subworkflow I/O contract not yet registered; register contract and mark for review to reach valid-for-review")
+			} else if a.RestrictedRead {
+				a.Warnings = append(a.Warnings, "version metadata is restricted (missing perm.cmdr-studio.version.read); cannot promote to valid-for-review")
 			} else if parentOK && parentGraph.GraphState != WorkflowGraphStateStructurallyValid {
 				a.Warnings = append(a.Warnings, fmt.Sprintf("parent workflow graph state is %q (must be structurally-valid for review)", parentGraph.GraphState))
+			} else if childOK && childGraph.GraphState != WorkflowGraphStateStructurallyValid {
+				a.Warnings = append(a.Warnings, fmt.Sprintf("referenced subworkflow graph state is %q (must be structurally-valid for review)", childGraph.GraphState))
 			} else if !ref.MarkedForReview {
 				a.Warnings = append(a.Warnings, "reference is compatible; set marked_for_review=true when ready for review handoff")
 			}
@@ -4238,7 +4311,10 @@ func (s *SubworkflowCompositionService) RegisterWorkflowIOContract(
 	if err := s.refStore.UpsertContract(ctx, rec, expectedRev); err != nil {
 		return nil, mapStudioErrToEnvelope(err)
 	}
-	consumers, _ := s.refStore.ListConsumersOfSubworkflow(ctx, tenantID, wfGraph.WorkflowID, wfGraph.BaseVersion)
+	impactedCount, listErr := s.countVisibleImpactedConsumers(ctx, auth, tenantID, effEnv, wfGraph.WorkflowID, wfGraph.BaseVersion)
+	if listErr != nil {
+		return nil, mapStudioErrToEnvelope(listErr)
+	}
 	s.recordMutationMetrics(tenantID, effEnv, reason != "" && corrID != "")
 	ev := SubworkflowAuditEvent{
 		EventID:           s.nextID("aud-subwf"),
@@ -4256,10 +4332,28 @@ func (s *SubworkflowCompositionService) RegisterWorkflowIOContract(
 	s.appendAudit(ev)
 	return &WorkflowIOContractResult{
 		Contract:                 rec,
-		ImpactedParentReferences: len(consumers),
+		ImpactedParentReferences: impactedCount,
 		SilentUpgradesPerformed:  0,
 		AuditEvent:               ev,
 	}, nil
+}
+
+func (s *SubworkflowCompositionService) countVisibleImpactedConsumers(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, effEnv, wfID, baseVer string,
+) (int, error) {
+	consumers, err := s.refStore.ListConsumersOfSubworkflow(ctx, tenantID, wfID, baseVer)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, c := range consumers {
+		if EnvironmentVisibleToCaller(auth, c.EnvironmentID) && envCompatibleForComposition(effEnv, c.EnvironmentID) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // DeprecateWorkflowIOContract marks a Workflow version's contract deprecated or superseded,
@@ -4357,7 +4451,10 @@ func (s *SubworkflowCompositionService) DeprecateWorkflowIOContract(
 	if err := s.refStore.UpsertContract(ctx, rec, expectedRev); err != nil {
 		return nil, mapStudioErrToEnvelope(err)
 	}
-	consumers, _ := s.refStore.ListConsumersOfSubworkflow(ctx, tenantID, wfID, ver)
+	impactedCount, listErr := s.countVisibleImpactedConsumers(ctx, auth, tenantID, effEnv, wfID, ver)
+	if listErr != nil {
+		return nil, mapStudioErrToEnvelope(listErr)
+	}
 	s.recordMutationMetrics(tenantID, effEnv, reason != "" && corrID != "")
 	ev := SubworkflowAuditEvent{
 		EventID:           s.nextID("aud-subwf"),
@@ -4376,7 +4473,7 @@ func (s *SubworkflowCompositionService) DeprecateWorkflowIOContract(
 	s.appendAudit(ev)
 	return &WorkflowIOContractResult{
 		Contract:                 rec,
-		ImpactedParentReferences: len(consumers),
+		ImpactedParentReferences: impactedCount,
 		SilentUpgradesPerformed:  0,
 		AuditEvent:               ev,
 	}, nil
