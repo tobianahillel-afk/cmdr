@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 13,
     "ledgered_percent_of_catalog": 3.82,
-    "global_runtime_coverage_percent": 90.74,
+    "global_runtime_coverage_percent": 90.73,
     "work_graph_total_units": 360,
     "work_graph_accepted_units": 337
   },
@@ -4292,7 +4292,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_AllSixStates_Constraints_And_IOMappingValidation",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_ServiceBranchMatrix_ContractsDriftRecursionAndReturnAuth",
-        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_L2Round1RemediationRegressions"
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_L2Round1RemediationRegressions",
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexRound2RemediationRegressions"
       ],
       "expected_behavior": "SubworkflowCompositionService manages SubworkflowReference records strictly in parent Workflow configuration without copying or mutating referenced Workflows, evaluates all 6 canonical §14 states in strict precedence order, validates SemVer constraint expressions without wildcards, and locks CopyPerformed=false, SilentUpgradePerformed=false, ExecutionPermissionsInherited=false, and IsExecutable=false via MarshalJSON (asserted in TestCAPSTD024_AllSixStates_Constraints_And_IOMappingValidation, TestCAPSTD024_ServiceBranchMatrix_ContractsDriftRecursionAndReturnAuth).",
       "audited_commit": "beb220ec12b992c0ae177dfbd80eb1508096816d",
@@ -4313,7 +4314,8 @@
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_Given1_2_3_CanonicalAcceptanceCriteria",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_AllSixStates_Constraints_And_IOMappingValidation",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_ValidationGuards_And_ErrorMatrix",
-        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexPR294RemediationRegressions"
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexPR294RemediationRegressions",
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexRound2RemediationRegressions"
       ],
       "expected_behavior": "Incompatible pinned versions, unsatisfied constraints, missing required inputs, functional-type or sensitivity mismatches, retired contracts, and invalid failure propagation rules deterministically classify State=incompatible, set ReadinessBlocked=true, VersionSubstituted=false, and SilentUpgradePerformed=false, and never substitute an alternate version (asserted in TestCAPSTD024_Given1_2_3_CanonicalAcceptanceCriteria, TestCAPSTD024_AllSixStates_Constraints_And_IOMappingValidation, TestCAPSTD024_ValidationGuards_And_ErrorMatrix).",
       "audited_commit": "beb220ec12b992c0ae177dfbd80eb1508096816d",
@@ -4334,7 +4336,8 @@
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_RecursionDetection_SelfTransitiveCrossVersionAndDiamond",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_ServiceBranchMatrix_ContractsDriftRecursionAndReturnAuth",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_L2Round1RemediationRegressions",
-        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexPR294RemediationRegressions"
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexPR294RemediationRegressions",
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexRound2RemediationRegressions"
       ],
       "expected_behavior": "Direct self-recursion (A@1->A@1), cross-version self-recursion (A@2->A@1), multi-hop cycles across SubworkflowRefStore and WorkflowGraphStore (A->B->C->A), and nesting depth >16 classify State=recursion-invalid and ReadinessBlocked=true with exact cycle chains, while 12-layer diamond DAGs complete without exponential blowup or truncation (asserted in TestCAPSTD024_RecursionDetection_SelfTransitiveCrossVersionAndDiamond, TestCAPSTD024_ServiceBranchMatrix_ContractsDriftRecursionAndReturnAuth).",
       "audited_commit": "beb220ec12b992c0ae177dfbd80eb1508096816d",
