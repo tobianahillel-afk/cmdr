@@ -57,7 +57,7 @@
     "Existing WorkflowGraphStore/WorkflowGraphService (CAP-STD-020), NewStudioHTTPHandler, and UnifiedCMDRWorkspace"
   ],
   "outputs": [
-    "product-runtime/studio-catalog/subworkflow_ref.go, subworkflow_ref_http.go, and subworkflow_ref_test.go",
+    "product-runtime/studio-catalog/workflow_subworkflow.go, workflow_subworkflow_http.go, and workflow_subworkflow_test.go",
     "Durable FileSubworkflowRefStore (studio/subworkflow-refs.json) and deterministic compatibility/recursion validator",
     "Mounted server-authorized HTTP/HTML/PRG CSRF routes for Subworkflow selection, inspection, validation, and reference management",
     "UnifiedCMDRWorkspace wiring in product-runtime/command-investigate-host/unified_cmdr_app.go",
