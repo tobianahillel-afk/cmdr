@@ -1364,6 +1364,7 @@ type WorkflowGraphService struct {
 	skillStore     SkillStore
 	catalogStore   Store
 	toolCallStore  ToolCallStore
+	subworkflowSvc *SubworkflowCompositionService
 	returnResolver SkillReturnAuthorizerResolver
 	now            func() time.Time
 	seq            uint64
@@ -1397,6 +1398,13 @@ func (s *WorkflowGraphService) WithCatalogStore(st Store) *WorkflowGraphService 
 func (s *WorkflowGraphService) WithToolCallStore(st ToolCallStore) *WorkflowGraphService {
 	if s != nil {
 		s.toolCallStore = st
+	}
+	return s
+}
+
+func (s *WorkflowGraphService) WithSubworkflowCompositionService(sw *SubworkflowCompositionService) *WorkflowGraphService {
+	if s != nil {
+		s.subworkflowSvc = sw
 	}
 	return s
 }
@@ -1975,6 +1983,7 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 		}
 	}
 
+	flaggedSubwfNodes := make(map[string]bool)
 	for _, nid := range sortedNodeIDs {
 		n := nodeByID[nid]
 		if n.GroupID != "" && !groupIDs[n.GroupID] {
@@ -1989,6 +1998,9 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 		if refIncomplete {
 			hasIncomplete = true
 			addIssue("nodes."+nid, finding.Status, "error", finding.Reason)
+			if n.Kind == WorkflowNodeKindSubworkflow {
+				flaggedSubwfNodes[nid] = true
+			}
 		}
 		if refSelfCycle {
 			hasSelfSubworkflowCycle = true
@@ -1999,6 +2011,65 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 				EdgeIDs: []string{},
 			})
 			addIssue("nodes."+nid, "self-subworkflow-cycle", "error", finding.Reason)
+			if n.Kind == WorkflowNodeKindSubworkflow {
+				flaggedSubwfNodes[nid] = true
+			}
+		}
+	}
+
+	// 1b. Incorporate CAP-STD-024 subworkflow composition readiness failures (incompatible I/O/contracts,
+	// transitive/cross-version recursion cycles, unresolved refs, unacknowledged deprecations) into parent readiness.
+	var subwfCycleReasons []string
+	var subwfIncompleteReasons []string
+	if s.subworkflowSvc != nil && rec.LifecycleState != LifecycleStateSuperseded && rec.GraphState != WorkflowGraphStateSuperseded {
+		subAsms, subErr := s.subworkflowSvc.evaluateParentCompositionForGraph(ctx, auth, rec, flaggedSubwfNodes, corrID)
+		if subErr != nil {
+			hasIncomplete = true
+			msg := fmt.Sprintf("Failed to evaluate subworkflow composition readiness: %v", subErr)
+			addIssue("subworkflows", "subworkflow-store-error", "error", msg)
+			subwfIncompleteReasons = append(subwfIncompleteReasons, msg)
+		} else {
+			for _, sa := range subAsms {
+				if !sa.ReadinessBlocked {
+					continue
+				}
+				key := sa.ReferenceID
+				if key == "" {
+					key = sa.StepNodeID
+				}
+				if key == "" {
+					key = sa.ReferencedWorkflowID
+				}
+				detail := strings.Join(sa.BlockReasons, "; ")
+				if detail == "" {
+					detail = fmt.Sprintf("subworkflow state %q blocks readiness", sa.State)
+				}
+				msg := fmt.Sprintf("Subworkflow reference %s (%s@%s) is %s: %s", key, sa.ReferencedWorkflowID, sa.PinnedVersion, sa.State, detail)
+				if sa.State == SubworkflowStateRecursionInvalid {
+					hasSelfSubworkflowCycle = true
+					var cycNodes []string
+					if sa.StepNodeID != "" {
+						if _, ok := nodeByID[sa.StepNodeID]; ok {
+							out.CycleNodeIDs = append(out.CycleNodeIDs, sa.StepNodeID)
+							cycNodes = append(cycNodes, sa.StepNodeID)
+						}
+					}
+					if len(cycNodes) == 0 && len(sa.RecursionReport.Cycles) > 0 {
+						cycNodes = append([]string(nil), sa.RecursionReport.Cycles[0].WorkflowVersionChain...)
+					}
+					out.Cycles = append(out.Cycles, WorkflowGraphCycle{
+						CycleID: "cycle-subworkflow-composition-" + key,
+						NodeIDs: cycNodes,
+						EdgeIDs: []string{},
+					})
+					addIssue("subworkflows."+key, "subworkflow-recursion-invalid", "error", msg)
+					subwfCycleReasons = append(subwfCycleReasons, msg)
+				} else {
+					hasIncomplete = true
+					addIssue("subworkflows."+key, "subworkflow-"+string(sa.State), "error", msg)
+					subwfIncompleteReasons = append(subwfIncompleteReasons, msg)
+				}
+			}
 		}
 	}
 
@@ -2216,11 +2287,13 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 		out.UIState = "partial"
 		out.ReadinessBlocked = true
 		out.BlockReasons = append(out.BlockReasons, fmt.Sprintf("Invalid cycle detected across nodes %v and edges %v.", out.CycleNodeIDs, out.CycleEdgeIDs))
+		out.BlockReasons = append(out.BlockReasons, subwfCycleReasons...)
 	case hasIncomplete:
 		out.GraphState = WorkflowGraphStateIncomplete
 		out.UIState = "partial"
 		out.ReadinessBlocked = true
 		out.BlockReasons = append(out.BlockReasons, "Workflow graph has missing endpoints, unresolved/forbidden references, or conflicting ordering.")
+		out.BlockReasons = append(out.BlockReasons, subwfIncompleteReasons...)
 	case len(out.UnreachableNodeIDs) > 0 || len(out.OrphanNodeIDs) > 0:
 		out.GraphState = WorkflowGraphStateUnreachableCandidate
 		out.UIState = "partial"

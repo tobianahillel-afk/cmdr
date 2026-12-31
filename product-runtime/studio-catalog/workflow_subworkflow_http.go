@@ -755,8 +755,14 @@ func renderStudioSubworkflowSectionHTML(
 		}
 
 		var contractRev uint64
+		var existingInputs []SubworkflowParamSpec
+		var existingOutputs []SubworkflowParamSpec
+		var existingFailureModes []string
 		if subRes.Contract != nil {
 			contractRev = subRes.Contract.Revision
+			existingInputs = subRes.Contract.Inputs
+			existingOutputs = subRes.Contract.Outputs
+			existingFailureModes = subRes.Contract.FailureModes
 		}
 		b.WriteString(`<form method="POST" action="/studio/workflows/subworkflows/contracts/register" data-form="subworkflow-contract-register">`)
 		b.WriteString(renderStudioFormHiddenContext(csrfTok, retPath, "", g.BaseVersion, ""))
@@ -768,12 +774,19 @@ func renderStudioSubworkflowSectionHTML(
 		if g.EnvironmentID != "" {
 			b.WriteString(`<input type="hidden" name="environment_id" value="` + escStudio(g.EnvironmentID) + `">`)
 		}
-		b.WriteString(`<label>Input 0 Name <input name="io_in_0_name"></label>`)
-		b.WriteString(`<label>Input 0 Type <select name="io_in_0_type"><option value="string">string</option><option value="integer">integer</option><option value="number">number</option><option value="boolean">boolean</option><option value="object">object</option><option value="secret_ref">secret_ref</option></select></label>`)
-		b.WriteString(`<label>Input 0 Required <select name="io_in_0_required"><option value="true">true</option><option value="false">false</option></select></label>`)
-		b.WriteString(`<label>Output 0 Name <input name="io_out_0_name"></label>`)
-		b.WriteString(`<label>Output 0 Type <select name="io_out_0_type"><option value="string">string</option><option value="integer">integer</option><option value="number">number</option><option value="boolean">boolean</option><option value="object">object</option></select></label>`)
-		b.WriteString(`<label>Failure Modes (CSV) <input name="failure_modes" placeholder="timeout,validation_failed"></label>`)
+		for i := range existingInputs {
+			renderSubworkflowContractParamSlotHTML(&b, "io_in", "Input", i, &existingInputs[i], true)
+		}
+		if len(existingInputs) < 64 {
+			renderSubworkflowContractParamSlotHTML(&b, "io_in", "Input", len(existingInputs), nil, true)
+		}
+		for i := range existingOutputs {
+			renderSubworkflowContractParamSlotHTML(&b, "io_out", "Output", i, &existingOutputs[i], false)
+		}
+		if len(existingOutputs) < 64 {
+			renderSubworkflowContractParamSlotHTML(&b, "io_out", "Output", len(existingOutputs), nil, false)
+		}
+		b.WriteString(`<label>Failure Modes (CSV) <input name="failure_modes" value="` + escStudio(strings.Join(existingFailureModes, ",")) + `" placeholder="timeout,validation_failed"></label>`)
 		b.WriteString(`<label>Reason <input name="reason" value="Register workflow I/O contract" required></label>`)
 		b.WriteString(`<button type="submit"` + dis + `>Register Workflow I/O Contract</button></form>`)
 
@@ -877,4 +890,60 @@ func renderStudioSubworkflowOpenRefHTML(auth AuthContext, res *OpenSubworkflowOw
 	b.WriteString(`<p><a data-subworkflow-owner-surface="true" href="` + escStudio(ownerHref) + `">Open Owner Surface (` + escStudio(res.OwnerSurfaceRoute) + `)</a></p>`)
 	b.WriteString(`<p><a href="` + escStudio(backURL) + `">Back to Parent Workflow</a></p></main>`)
 	return wrapStudioHTMLDoc("CMDR Studio — Referenced Subworkflow Owner", b.String())
+}
+
+var canonicalSubworkflowParamTypes = []FunctionalType{
+	FunctionalTypeString,
+	FunctionalTypeInteger,
+	FunctionalTypeNumber,
+	FunctionalTypeBoolean,
+	FunctionalTypeArray,
+	FunctionalTypeObject,
+	FunctionalTypeSecretRef,
+	FunctionalTypeEntityRef,
+	FunctionalTypeQueryAssetRef,
+	FunctionalTypeEnum,
+}
+
+func renderSubworkflowContractParamSlotHTML(b *strings.Builder, prefix, label string, idx int, p *SubworkflowParamSpec, defaultRequired bool) {
+	base := fmt.Sprintf("%s_%d", prefix, idx)
+	title := fmt.Sprintf("%s %d", label, idx)
+	name := ""
+	curType := FunctionalTypeString
+	required := defaultRequired
+	sensitive := false
+	hasDefault := false
+	desc := ""
+	if p != nil {
+		name = p.Name
+		if norm := NormalizeFunctionalType(string(p.FunctionalType)); norm.IsValid() {
+			curType = norm
+		}
+		required = p.Required
+		sensitive = p.Sensitive
+		hasDefault = p.HasExplicitDefault
+		desc = p.Description
+	}
+	renderBoolOpts := func(val bool) string {
+		if val {
+			return `<option value="false">false</option><option value="true" selected>true</option>`
+		}
+		return `<option value="false" selected>false</option><option value="true">true</option>`
+	}
+	b.WriteString(`<fieldset data-contract-slot="` + escStudio(base) + `">`)
+	b.WriteString(`<label>` + title + ` Name <input name="` + base + `_name" value="` + escStudio(name) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Type <select name="` + base + `_type">`)
+	for _, ft := range canonicalSubworkflowParamTypes {
+		sel := ""
+		if ft == curType {
+			sel = " selected"
+		}
+		b.WriteString(`<option value="` + escStudio(string(ft)) + `"` + sel + `>` + escStudio(string(ft)) + `</option>`)
+	}
+	b.WriteString(`</select></label>`)
+	b.WriteString(`<label>` + title + ` Required <select name="` + base + `_required">` + renderBoolOpts(required) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Sensitive <select name="` + base + `_sensitive">` + renderBoolOpts(sensitive) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Has Default <select name="` + base + `_has_default">` + renderBoolOpts(hasDefault) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Description <input name="` + base + `_description" value="` + escStudio(desc) + `"></label>`)
+	b.WriteString(`</fieldset>`)
 }

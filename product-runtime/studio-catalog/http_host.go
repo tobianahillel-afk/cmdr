@@ -185,6 +185,9 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 			})
 		h.cfg.SubworkflowSvc = sw
 	}
+	if h.cfg.WorkflowGraphSvc != nil && h.cfg.SubworkflowSvc != nil {
+		h.cfg.WorkflowGraphSvc.WithSubworkflowCompositionService(h.cfg.SubworkflowSvc)
+	}
 	return h, nil
 }
 

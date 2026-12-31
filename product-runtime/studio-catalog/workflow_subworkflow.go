@@ -2966,6 +2966,17 @@ func (s *SubworkflowCompositionService) evaluateCompatibility(
 	ref *SubworkflowReference,
 	corrID string,
 ) SubworkflowCompatibilityAssessment {
+	return s.evaluateCompatibilityWithParentOverride(ctx, auth, tenantID, parentEnv, ref, nil, corrID)
+}
+
+func (s *SubworkflowCompositionService) evaluateCompatibilityWithParentOverride(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, parentEnv string,
+	ref *SubworkflowReference,
+	parentOverride *WorkflowGraphRecord,
+	corrID string,
+) SubworkflowCompatibilityAssessment {
 	startTime := time.Now()
 	a := SubworkflowCompatibilityAssessment{
 		AssessmentID:                s.nextID("asm-subwf"),
@@ -2989,7 +3000,14 @@ func (s *SubworkflowCompositionService) evaluateCompatibility(
 	}
 
 	canReadVersionDetails := auth.HasPermission(PermCmdrStudioVersionRead)
-	parentGraph, parentOK := s.resolveWorkflowGraph(ctx, auth, tenantID, ref.ParentWorkflowID, ref.ParentBaseVersion)
+	var parentGraph *WorkflowGraphRecord
+	var parentOK bool
+	if parentOverride != nil && parentOverride.WorkflowID == ref.ParentWorkflowID && parentOverride.BaseVersion == ref.ParentBaseVersion {
+		parentGraph = parentOverride
+		parentOK = true
+	} else {
+		parentGraph, parentOK = s.resolveWorkflowGraph(ctx, auth, tenantID, ref.ParentWorkflowID, ref.ParentBaseVersion)
+	}
 	childGraph, childOK := s.resolveWorkflowGraph(ctx, auth, tenantID, ref.ReferencedWorkflowID, ref.PinnedVersion)
 	if childOK && !envCompatibleForComposition(parentEnv, childGraph.EnvironmentID) {
 		childGraph = nil
@@ -3323,6 +3341,77 @@ func (s *SubworkflowCompositionService) evaluateCompatibility(
 
 	a.ValidationDurationMs = time.Since(startTime).Milliseconds()
 	return a
+}
+
+// evaluateParentCompositionForGraph evaluates CAP-STD-024 composition readiness across both
+// stored SubworkflowReference records and unlinked active WorkflowNodeKindSubworkflow step nodes
+// so WorkflowGraphService parent validation fails closed whenever composition blocks readiness.
+func (s *SubworkflowCompositionService) evaluateParentCompositionForGraph(
+	ctx context.Context,
+	auth AuthContext,
+	rec *WorkflowGraphRecord,
+	alreadyFlaggedNodes map[string]bool,
+	corrID string,
+) ([]SubworkflowCompatibilityAssessment, error) {
+	if s == nil || rec == nil {
+		return nil, nil
+	}
+	effEnv := strings.TrimSpace(rec.EnvironmentID)
+	if effEnv == "" {
+		effEnv = strings.TrimSpace(auth.EnvironmentID)
+	}
+	refs, err := s.refStore.ListReferencesByParent(ctx, rec.TenantID, rec.WorkflowID, rec.BaseVersion)
+	if err != nil {
+		return nil, err
+	}
+	assessments := make([]SubworkflowCompatibilityAssessment, 0, len(refs))
+	coveredNodes := make(map[string]bool)
+	coveredTargetPairs := make(map[string]bool)
+	for _, r := range refs {
+		if r == nil {
+			continue
+		}
+		if !EnvironmentVisibleToCaller(auth, r.EnvironmentID) || !envCompatibleForComposition(effEnv, r.EnvironmentID) {
+			continue
+		}
+		if r.StepNodeID != "" {
+			coveredNodes[r.StepNodeID] = true
+		}
+		coveredTargetPairs[r.ReferencedWorkflowID+"@"+r.PinnedVersion] = true
+		assessments = append(assessments, s.evaluateCompatibilityWithParentOverride(ctx, auth, rec.TenantID, effEnv, r, rec, corrID))
+	}
+	for _, n := range rec.Nodes {
+		if n.Disabled || n.Kind != WorkflowNodeKindSubworkflow || n.Reference == nil {
+			continue
+		}
+		if alreadyFlaggedNodes[n.NodeID] || coveredNodes[n.NodeID] {
+			continue
+		}
+		tWF := strings.TrimSpace(n.Reference.RefID)
+		tVer := strings.TrimSpace(n.Reference.PinnedVersion)
+		if tWF == "" || tVer == "" || tWF == rec.WorkflowID {
+			continue
+		}
+		if coveredTargetPairs[tWF+"@"+tVer] {
+			continue
+		}
+		synth := &SubworkflowReference{
+			TenantID:             rec.TenantID,
+			EnvironmentID:        effEnv,
+			ParentWorkflowID:     rec.WorkflowID,
+			ParentBaseVersion:    rec.BaseVersion,
+			StepNodeID:           n.NodeID,
+			ReferencedWorkflowID: tWF,
+			ConstraintMode:       VersionConstraintModeExact,
+			PinnedVersion:        tVer,
+			FailurePropagation: SubworkflowFailurePropagation{
+				Mode:             FailurePropagationPropagate,
+				DefaultPropagate: true,
+			},
+		}
+		assessments = append(assessments, s.evaluateCompatibilityWithParentOverride(ctx, auth, rec.TenantID, effEnv, synth, rec, corrID))
+	}
+	return assessments, nil
 }
 
 func areFunctionalTypesCompatible(source, target FunctionalType) bool {

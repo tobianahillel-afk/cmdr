@@ -2153,3 +2153,234 @@ func TestCAPSTD024_L2Round1RemediationRegressions(t *testing.T) {
 		t.Fatalf("P3-1 submitting rendered form silently cleared flags: %+v err=%v", afterRef, err)
 	}
 }
+
+// -------------------------------------------------------------------------
+// 11. Codex PR #294 Remediation Regressions (P1 Parent Readiness Gate & P2 Contract Edit Form)
+// -------------------------------------------------------------------------
+
+func TestCAPSTD024_CodexPR294RemediationRegressions(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	// --- Codex P1a: Incompatible stored subworkflow reference blocks parent /studio/workflows/graphs/validate ---
+	f.seedWorkflow("wf-cx-child", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-cx-parent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "step-sub", Kind: WorkflowNodeKindSubworkflow, Label: "Invoke Child", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-cx-child", PinnedVersion: "1.0.0"}},
+	}, nil)
+
+	// Register child contract with a required input `host_id` (no default)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef:   "tenant-a",
+		WorkflowID:  "wf-cx-child",
+		BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "host_id", FunctionalType: FunctionalTypeString, Required: true},
+		},
+		Outputs: []SubworkflowParamSpec{
+			{Name: "verdict", FunctionalType: FunctionalTypeString, Required: true},
+		},
+		FailureModes: []string{"timeout"},
+		Reason:       "Seed child contract with required host_id",
+	}); e != nil {
+		t.Fatalf("register child contract: %v", e)
+	}
+
+	// Even BEFORE an explicit SubworkflowReference exists, the parent's WorkflowNodeKindSubworkflow step node
+	// lacks the required host_id mapping -> parent validation MUST block readiness!
+	valUnlinked, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cx-parent", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || valUnlinked.ReadyForDownstream || !valUnlinked.ReadinessBlocked || valUnlinked.GraphState != WorkflowGraphStateIncomplete {
+		t.Fatalf("Codex P1a (unlinked step node missing required input) must block parent readiness: %+v err=%v", valUnlinked, errEnv)
+	}
+
+	// Add stored SubworkflowReference with wrong functional type (boolean instead of string) -> HTTP /studio/workflows/graphs/validate MUST reject readiness!
+	addBad, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-cx-parent", ParentBaseVersion: "1.0.0",
+		StepNodeID: "step-sub", ReferencedWorkflowID: "wf-cx-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "flag", ParentFunctionalType: FunctionalTypeBoolean, TargetSubworkflowInput: "host_id", Required: true},
+		},
+		Reason: "Add incompatible mapping",
+	})
+	if errEnv != nil {
+		t.Fatalf("add incompatible ref: %v", errEnv)
+	}
+	csrf := f.fetchCSRF("wf-cx-parent", f.tokFull)
+	recBadVal := f.doJSON(http.MethodPost, "/studio/workflows/graphs/validate", f.tokFull, csrf, map[string]any{
+		"workflow_id":  "wf-cx-parent",
+		"base_version": "1.0.0",
+	}, nil)
+	if recBadVal.Code != http.StatusOK {
+		t.Fatalf("POST /studio/workflows/graphs/validate status=%d body=%s", recBadVal.Code, recBadVal.Body.String())
+	}
+	var badResp WorkflowGraphValidationAssessment
+	if err := json.Unmarshal(recBadVal.Body.Bytes(), &badResp); err != nil {
+		t.Fatalf("unmarshal validate response: %v", err)
+	}
+	if badResp.ReadyForDownstream || !badResp.ReadinessBlocked || badResp.GraphState != WorkflowGraphStateIncomplete {
+		t.Fatalf("Codex P1a HTTP /studio/workflows/graphs/validate approved incompatible subworkflow ref: %+v", badResp)
+	}
+
+	// Fix mapping -> parent /studio/workflows/graphs/validate MUST now report ReadyForDownstream=true, structurally-valid!
+	updGood, errEnv := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: addBad.Reference.ReferenceID, ExpectedRevision: addBad.Reference.Revision,
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "host", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_id", Required: true},
+		},
+		Reason: "Fix host_id type to string",
+	})
+	if errEnv != nil {
+		t.Fatalf("fix mapping: %v", errEnv)
+	}
+	recGoodVal := f.doJSON(http.MethodPost, "/studio/workflows/graphs/validate", f.tokFull, csrf, map[string]any{
+		"workflow_id":  "wf-cx-parent",
+		"base_version": "1.0.0",
+	}, nil)
+	var goodResp WorkflowGraphValidationAssessment
+	_ = json.Unmarshal(recGoodVal.Body.Bytes(), &goodResp)
+	if !goodResp.ReadyForDownstream || goodResp.ReadinessBlocked || goodResp.GraphState != WorkflowGraphStateStructurallyValid {
+		t.Fatalf("Codex P1a expected ReadyForDownstream=true after fixing mapping, got %+v", goodResp)
+	}
+
+	// --- Codex P1b: Unacknowledged deprecated subworkflow blocks parent readiness; explicit ack unblocks ---
+	if _, e := f.subSvc.DeprecateWorkflowIOContract(ctx, f.authFull, DeprecateWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cx-child", BaseVersion: "1.0.0", ExpectedRevision: 1,
+		DeprecationReason: "Deprecated v1",
+	}); e != nil {
+		t.Fatalf("deprecate child: %v", e)
+	}
+	valDep, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cx-parent", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || valDep.ReadyForDownstream || !valDep.ReadinessBlocked {
+		t.Fatalf("Codex P1b unacknowledged deprecated ref must block parent readiness: %+v err=%v", valDep, errEnv)
+	}
+	ackTrue := true
+	if _, e := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: updGood.Reference.ReferenceID, ExpectedRevision: updGood.Reference.Revision,
+		AcknowledgeDeprecated: &ackTrue, Reason: "Acknowledge deprecated child",
+	}); e != nil {
+		t.Fatalf("ack deprecated: %v", e)
+	}
+	valAck, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cx-parent", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || !valAck.ReadyForDownstream || valAck.ReadinessBlocked {
+		t.Fatalf("Codex P1b acknowledged deprecated ref should unblock parent readiness: %+v err=%v", valAck, errEnv)
+	}
+
+	// --- Codex P1c: Multi-hop transitive recursion cycle blocks parent /studio/workflows/graphs/validate as cycle-invalid ---
+	f.seedWorkflow("wf-cyc-p", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-cyc-a", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-cyc-b", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "back-p", Kind: WorkflowNodeKindSubworkflow, Label: "Back to P", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-cyc-p", PinnedVersion: "1.0.0"}},
+	}, nil)
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-cyc-p", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-cyc-a", PinnedVersion: "1.0.0", Reason: "P->A",
+	}); e != nil {
+		t.Fatalf("add P->A: %v", e)
+	}
+	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-cyc-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-cyc-b", PinnedVersion: "1.0.0", Reason: "A->B",
+	}); e != nil {
+		t.Fatalf("add A->B: %v", e)
+	}
+	recCycVal := f.doJSON(http.MethodPost, "/studio/workflows/graphs/validate", f.tokFull, csrf, map[string]any{
+		"workflow_id":  "wf-cyc-p",
+		"base_version": "1.0.0",
+	}, nil)
+	var cycResp WorkflowGraphValidationAssessment
+	_ = json.Unmarshal(recCycVal.Body.Bytes(), &cycResp)
+	if cycResp.ReadyForDownstream || !cycResp.ReadinessBlocked || cycResp.GraphState != WorkflowGraphStateCycleInvalid || len(cycResp.Cycles) == 0 {
+		t.Fatalf("Codex P1c transitive cycle must block parent /studio/workflows/graphs/validate as cycle-invalid: %+v", cycResp)
+	}
+
+	// --- Codex P2: Contract edit form preserves all existing multi-param inputs, outputs, attributes & failure modes ---
+	f.seedWorkflow("wf-cx-contract", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef:   "tenant-a",
+		WorkflowID:  "wf-cx-contract",
+		BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "host_id", FunctionalType: FunctionalTypeString, Required: true, Sensitive: false, HasExplicitDefault: false, Description: "Target host identifier"},
+			{Name: "api_secret", FunctionalType: FunctionalTypeSecretRef, Required: true, Sensitive: true, HasExplicitDefault: true, Description: "Opaque secret reference"},
+		},
+		Outputs: []SubworkflowParamSpec{
+			{Name: "verdict", FunctionalType: FunctionalTypeEnum, Required: true, Sensitive: false, HasExplicitDefault: false, Description: "Triage outcome"},
+			{Name: "raw_trace", FunctionalType: FunctionalTypeObject, Required: false, Sensitive: true, HasExplicitDefault: false, Description: "Sensitive trace payload"},
+		},
+		FailureModes: []string{"timeout", "denied"},
+		Reason:       "Seed multi-parameter contract",
+	}); e != nil {
+		t.Fatalf("seed multi-param contract: %v", e)
+	}
+
+	// Render GET /studio/workflows/wf-cx-contract HTML and extract the live contract edit form
+	getCon := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-cx-contract", nil)
+	getCon.Header.Set("Authorization", "Bearer "+f.tokFull)
+	getCon.Header.Set("Accept", "text/html")
+	recCon := httptest.NewRecorder()
+	f.handler.ServeHTTP(recCon, getCon)
+	if recCon.Code != http.StatusOK {
+		t.Fatalf("GET wf-cx-contract HTML: %d", recCon.Code)
+	}
+	actCon, valsCon := extractSubworkflowFormValues(t, recCon.Body.String(), "subworkflow-contract-register")
+	// Stored params & failure modes are normalized in deterministic alphabetical order
+	if valsCon.Get("io_in_0_name") != "api_secret" || valsCon.Get("io_in_0_type") != string(FunctionalTypeSecretRef) ||
+		valsCon.Get("io_in_0_sensitive") != "true" || valsCon.Get("io_in_0_has_default") != "true" ||
+		valsCon.Get("io_in_0_description") != "Opaque secret reference" ||
+		valsCon.Get("io_in_1_name") != "host_id" || valsCon.Get("io_in_1_description") != "Target host identifier" ||
+		valsCon.Get("io_out_0_name") != "raw_trace" || valsCon.Get("io_out_0_type") != string(FunctionalTypeObject) ||
+		valsCon.Get("io_out_0_sensitive") != "true" ||
+		valsCon.Get("io_out_1_name") != "verdict" || valsCon.Get("io_out_1_type") != string(FunctionalTypeEnum) ||
+		valsCon.Get("failure_modes") != "denied,timeout" {
+		t.Fatalf("Codex P2 rendered edit form did not preserve stored contract values: %+v", valsCon)
+	}
+
+	// Edit ONLY failure_modes and append a 3rd input in the blank trailing slot (io_in_2_*); do NOT touch slots 0..1!
+	valsCon.Set("failure_modes", "timeout,denied,rate_limited")
+	valsCon.Set("io_in_2_name", "region")
+	valsCon.Set("io_in_2_type", "string")
+	valsCon.Set("io_in_2_required", "false")
+	valsCon.Set("reason", "Add rate_limited failure mode and optional region input")
+	recEdit := f.doForm(actCon, f.tokFull, valsCon, nil)
+	if recEdit.Code != http.StatusSeeOther || !strings.Contains(recEdit.Header().Get("Location"), "notice=subworkflow-contract-registered") {
+		t.Fatalf("Codex P2 PRG edit expected 303, got %d loc=%s body=%s", recEdit.Code, recEdit.Header().Get("Location"), recEdit.Body.String())
+	}
+	storedCon, err := f.refStore.GetContract(ctx, "tenant-a", "wf-cx-contract", "1.0.0")
+	if err != nil || storedCon == nil {
+		t.Fatalf("GetContract after edit: %v", err)
+	}
+	if storedCon.Revision != 2 || len(storedCon.Inputs) != 3 || len(storedCon.Outputs) != 2 || len(storedCon.FailureModes) != 3 {
+		t.Fatalf("Codex P2 partial edit lost fields: rev=%d in=%+v out=%+v fm=%+v", storedCon.Revision, storedCon.Inputs, storedCon.Outputs, storedCon.FailureModes)
+	}
+	// Verify every preserved attribute on api_secret and raw_trace (note normalizeAndValidateParamSpecs sorts by Name!)
+	byIn := map[string]SubworkflowParamSpec{}
+	for _, p := range storedCon.Inputs {
+		byIn[p.Name] = p
+	}
+	if sec := byIn["api_secret"]; sec.FunctionalType != FunctionalTypeSecretRef || !sec.Required || !sec.Sensitive || !sec.HasExplicitDefault || sec.Description != "Opaque secret reference" {
+		t.Fatalf("Codex P2 api_secret attributes were reset: %+v", sec)
+	}
+	if h := byIn["host_id"]; h.FunctionalType != FunctionalTypeString || !h.Required || h.Sensitive || h.Description != "Target host identifier" {
+		t.Fatalf("Codex P2 host_id attributes were reset: %+v", h)
+	}
+	if reg := byIn["region"]; reg.FunctionalType != FunctionalTypeString || reg.Required {
+		t.Fatalf("Codex P2 appended region input mismatch: %+v", reg)
+	}
+	byOut := map[string]SubworkflowParamSpec{}
+	for _, p := range storedCon.Outputs {
+		byOut[p.Name] = p
+	}
+	if rt := byOut["raw_trace"]; rt.FunctionalType != FunctionalTypeObject || !rt.Sensitive || rt.Description != "Sensitive trace payload" {
+		t.Fatalf("Codex P2 raw_trace output attributes were reset: %+v", rt)
+	}
+	if vd := byOut["verdict"]; vd.FunctionalType != FunctionalTypeEnum || !vd.Required || vd.Description != "Triage outcome" {
+		t.Fatalf("Codex P2 verdict output attributes were reset: %+v", vd)
+	}
+}
