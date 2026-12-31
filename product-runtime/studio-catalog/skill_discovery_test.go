@@ -2276,8 +2276,9 @@ func TestCAPSTD014_L2RemediationRegressionSuite(t *testing.T) {
 		t.Fatalf("Codex P2 #2 expected optional unverified Tool runtime not to hard-block linking, got %+v err=%v", resUVOpt, uvOptErr)
 	}
 
-	// Codex P2 #3 (PRRT_kwDOR7G4ec7KtUuY): Direct GET /studio/skills search form submission MUST record discover-skills
-	// audit & increment DiscoveryResultCount, while following POST /studio/skills/discovery/search 303 redirect MUST NOT double-count!
+	// Codex P2 #3 + L2 Round 4 P2-1: Direct GET /studio/skills search form submission MUST record discover-skills
+	// audit & increment DiscoveryResultCount (even when client supplies ?notice=skill-discovery-filtered — ZERO evasion!),
+	// while end-to-end POST /studio/skills/discovery/search -> 303 -> GET records EXACTLY +1 (zero double-counting!).
 	audBeforeGET, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
 	metBeforeGET, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
 	reqDirectGET := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills?q=skill-hist-filter&pinned_version=1.0.0", nil)
@@ -2296,25 +2297,57 @@ func TestCAPSTD014_L2RemediationRegressionSuite(t *testing.T) {
 	if metAfterGET.DiscoveryResultCount != metBeforeGET.DiscoveryResultCount+1 {
 		t.Fatalf("Codex P2 #3 expected direct GET search to increment DiscoveryResultCount by 1, before=%d after=%d", metBeforeGET.DiscoveryResultCount, metAfterGET.DiscoveryResultCount)
 	}
-	// Now follow the PRG redirect URL (which carries notice=skill-discovery-filtered) and confirm zero double-counting!
-	if !strings.Contains(loc, "notice=skill-discovery-filtered") {
-		t.Fatalf("Codex P2 #3 expected PRG redirect %q to carry notice=skill-discovery-filtered", loc)
+	// Anti-evasion check (L2 Round 4 P2-1): Client supplying ?notice=skill-discovery-filtered on HTML or JSON GET MUST STILL be audited!
+	for _, acc := range []string{"text/html", "application/json"} {
+		audPreEv, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+		metPreEv, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+		reqEvade := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/skills?q=skill-hist-filter&pinned_version=1.0.0&notice=skill-discovery-filtered", nil)
+		reqEvade.Header.Set("Authorization", "Bearer tok-admin")
+		reqEvade.Header.Set("Accept", acc)
+		recEvade := httptest.NewRecorder()
+		h.ServeHTTP(recEvade, reqEvade)
+		if recEvade.Code != http.StatusOK {
+			t.Fatalf("L2 R4 P2-1 GET with notice (%s) failed: %d", acc, recEvade.Code)
+		}
+		audPostEv, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+		metPostEv, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+		if len(audPostEv) != len(audPreEv)+1 || metPostEv.DiscoveryResultCount != metPreEv.DiscoveryResultCount+1 {
+			t.Fatalf("L2 R4 P2-1 client ?notice= MUST NOT evade audit/metrics (%s): aud %d->%d met %d->%d",
+				acc, len(audPreEv), len(audPostEv), metPreEv.DiscoveryResultCount, metPostEv.DiscoveryResultCount)
+		}
 	}
-	audBeforeFollow, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
-	metBeforeFollow, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
-	reqNoDouble := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+loc, nil)
-	reqNoDouble.Header.Set("Authorization", "Bearer tok-admin")
-	reqNoDouble.Header.Set("Accept", "text/html")
-	recNoDouble := httptest.NewRecorder()
-	h.ServeHTTP(recNoDouble, reqNoDouble)
-	if recNoDouble.Code != http.StatusOK {
-		t.Fatalf("Codex P2 #3 follow redirect failed: %d", recNoDouble.Code)
+	// End-to-end PRG flow (POST -> 303 -> GET): POST 303 adds 0, follow-up GET adds +1 => EXACTLY +1 total (zero double-counting)!
+	audPrePRG, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	metPrePRG, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+	reqPRG2 := httptest.NewRequest(http.MethodPost, "https://cmdr.local/studio/skills/discovery/search", strings.NewReader(formMulti))
+	reqPRG2.Header.Set("Authorization", "Bearer tok-admin")
+	reqPRG2.Header.Set("Origin", "https://cmdr.local")
+	reqPRG2.Header.Set("Accept", "text/html")
+	reqPRG2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	recPRG2 := httptest.NewRecorder()
+	h.ServeHTTP(recPRG2, reqPRG2)
+	if recPRG2.Code != http.StatusSeeOther {
+		t.Fatalf("L2 R4 P2-1 expected 303 See Other, got %d", recPRG2.Code)
 	}
-	audAfterFollow, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
-	metAfterFollow, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
-	if len(audAfterFollow) != len(audBeforeFollow) || metAfterFollow.DiscoveryResultCount != metBeforeFollow.DiscoveryResultCount {
-		t.Fatalf("Codex P2 #3 PRG redirect follow MUST NOT double-count audit/metrics: aud %d->%d met %d->%d",
-			len(audBeforeFollow), len(audAfterFollow), metBeforeFollow.DiscoveryResultCount, metAfterFollow.DiscoveryResultCount)
+	audMidPRG, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	metMidPRG, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+	if len(audMidPRG) != len(audPrePRG) || metMidPRG.DiscoveryResultCount != metPrePRG.DiscoveryResultCount {
+		t.Fatalf("L2 R4 P2-1 resultless 303 POST should defer audit to follow-up GET: aud %d->%d met %d->%d",
+			len(audPrePRG), len(audMidPRG), metPrePRG.DiscoveryResultCount, metMidPRG.DiscoveryResultCount)
+	}
+	reqFollowPRG2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local"+recPRG2.Header().Get("Location"), nil)
+	reqFollowPRG2.Header.Set("Authorization", "Bearer tok-admin")
+	reqFollowPRG2.Header.Set("Accept", "text/html")
+	recFollowPRG2 := httptest.NewRecorder()
+	h.ServeHTTP(recFollowPRG2, reqFollowPRG2)
+	if recFollowPRG2.Code != http.StatusOK {
+		t.Fatalf("L2 R4 P2-1 follow PRG GET failed: %d", recFollowPRG2.Code)
+	}
+	audPostPRG, _ := f.discSvc.ListDiscoveryAudit(ctx, f.adminAuth, "tenant-a", "")
+	metPostPRG, _ := f.discSvc.GetDiscoveryMetrics(ctx, f.adminAuth, "tenant-a", "")
+	if len(audPostPRG) != len(audPrePRG)+1 || metPostPRG.DiscoveryResultCount != metPrePRG.DiscoveryResultCount+1 {
+		t.Fatalf("L2 R4 P2-1 end-to-end POST->303->GET must record EXACTLY +1 audit & +1 metric: aud %d->%d met %d->%d",
+			len(audPrePRG), len(audPostPRG), metPrePRG.DiscoveryResultCount, metPostPRG.DiscoveryResultCount)
 	}
 
 	// /cmdr return_origin via foreign resolver

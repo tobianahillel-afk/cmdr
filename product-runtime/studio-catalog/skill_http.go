@@ -120,9 +120,9 @@ func (h *studioHTTPHandler) serveSkillGet(
 				ReturnOrigin:         retPath,
 				AIEnabled:            false,
 				CorrelationID:        corrID,
-				// Record direct GET searches (including the HTML GET search form) in audit + metrics per CAP-STD-014 §20/§23,
-				// while avoiding double-counting when following a POST /studio/skills/discovery/search 303 redirect.
-				SkipAudit: noticeCode == "skill-discovery-filtered",
+				// Always record GET /studio/skills discovery searches in audit + metrics per CAP-STD-014 §20/§23;
+				// never let an unsigned client query param suppress auditing (L2 Round 4 P2-1).
+				SkipAudit: false,
 			}
 			dRes, dErr := h.cfg.SkillDiscoverySvc.DiscoverSkills(attachVerifiedStudioConsumerContext(ctx, auth, auth.EnvironmentID), auth, discReq)
 			if dErr != nil {
@@ -1653,39 +1653,15 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			ctxEnv = strings.TrimSpace(auth.EnvironmentID)
 		}
 		ctx = attachVerifiedStudioConsumerContext(ctx, auth, ctxEnv)
-		res, errEnv := h.cfg.SkillDiscoverySvc.DiscoverSkills(ctx, auth, DiscoverSkillsRequest{
-			TenantRef:            auth.TenantID,
-			EnvironmentID:        reqEnv,
-			Query:                in.Query,
-			OwnerID:              in.OwnerID,
-			States:               in.States,
-			DiscoveryStates:      in.DiscoveryStates,
-			PinnedVersion:        in.PinnedVersion,
-			RiskLevels:           in.RiskLevels,
-			Availability:         in.Availability,
-			ConsumerProduct:      in.ConsumerProduct,
-			HasNonAIFallbackOnly: in.HasNonAIFallbackOnly,
-			IncludeDeprecated:    in.IncludeDeprecated,
-			ReturnOrigin:         in.ReturnOrigin,
-			AIEnabled:            in.AIEnabled,
-			CorrelationID:        in.CorrelationID,
-		})
-		if errEnv != nil {
-			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
-			return
-		}
-		if studioWantsHTMLPost(r, meta.uiFlow) {
-			// For PermStudioLibraryRead-only callers (without PermStudioSkillRead), render restricted stubs
-			// directly instead of redirecting to GET /studio/skills which requires PermStudioSkillRead (L2 P2-3).
-			if !auth.HasPermission(PermStudioSkillRead) {
-				writeStudioHTML(w, http.StatusOK, renderStudioRestrictedSkillDiscoveryHTML(auth, res, meta.retPath))
-				return
-			}
-			retForRedirect := meta.retPath
-			if retForRedirect == "" {
-				retForRedirect = strings.TrimSpace(res.ReturnOrigin)
-			}
-			params := url.Values{}
+
+		// Pre-compute PRG redirect eligibility BEFORE DiscoverSkills so resultless 303 PRG POSTs pass
+		// SkipAudit=true and let the follow-up GET /studio/skills record the search exactly once (zero double-counting
+		// AND zero client-controlled ?notice= audit evasion, L2 Round 4 P2-1).
+		wantsHTMLPost := studioWantsHTMLPost(r, meta.uiFlow)
+		params := url.Values{}
+		cannotEncodeInURL := false
+		willPRGRedirect := false
+		if wantsHTMLPost && auth.HasPermission(PermStudioSkillRead) {
 			if strings.TrimSpace(in.Query) != "" {
 				params.Set("q", strings.TrimSpace(in.Query))
 			}
@@ -1724,16 +1700,19 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 			} else {
 				params.Set("include_deprecated", "false")
 			}
-			if retForRedirect != "" {
-				params.Set("return", retForRedirect)
+			retCandidate := meta.retPath
+			if retCandidate == "" {
+				retCandidate = strings.TrimSpace(in.ReturnOrigin)
 			}
-			// Mark PRG redirect so the follow-up GET does not double-count the discovery search already audited by this POST.
+			if retCandidate != "" {
+				params.Set("return", retCandidate)
+			}
 			params.Set("notice", "skill-discovery-filtered")
-			enc := params.Encode()
+			encCandidate := params.Encode()
 			// Render computed results directly when filters cannot be losslessly/safely represented in GET URL params
 			// (e.g., explicit cross-environment override for multi-env caller, ai_enabled, >8 multi-values, or value >256 bytes).
-			cannotEncodeInURL := (reqEnv != "" && reqEnv != strings.TrimSpace(auth.EnvironmentID)) ||
-				in.AIEnabled || len(params["state"]) > 8 || len(params["discovery_state"]) > 8 || len(params["risk"]) > 8 || len(enc) > 3800
+			cannotEncodeInURL = (reqEnv != "" && reqEnv != strings.TrimSpace(auth.EnvironmentID)) ||
+				in.AIEnabled || len(params["state"]) > 8 || len(params["discovery_state"]) > 8 || len(params["risk"]) > 8 || len(encCandidate) > 3800
 			if !cannotEncodeInURL {
 				for _, vs := range params {
 					for _, v := range vs {
@@ -1746,6 +1725,42 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 						break
 					}
 				}
+			}
+			willPRGRedirect = !cannotEncodeInURL
+		}
+
+		res, errEnv := h.cfg.SkillDiscoverySvc.DiscoverSkills(ctx, auth, DiscoverSkillsRequest{
+			TenantRef:            auth.TenantID,
+			EnvironmentID:        reqEnv,
+			Query:                in.Query,
+			OwnerID:              in.OwnerID,
+			States:               in.States,
+			DiscoveryStates:      in.DiscoveryStates,
+			PinnedVersion:        in.PinnedVersion,
+			RiskLevels:           in.RiskLevels,
+			Availability:         in.Availability,
+			ConsumerProduct:      in.ConsumerProduct,
+			HasNonAIFallbackOnly: in.HasNonAIFallbackOnly,
+			IncludeDeprecated:    in.IncludeDeprecated,
+			ReturnOrigin:         in.ReturnOrigin,
+			AIEnabled:            in.AIEnabled,
+			CorrelationID:        in.CorrelationID,
+			SkipAudit:            willPRGRedirect,
+		})
+		if errEnv != nil {
+			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
+			return
+		}
+		if wantsHTMLPost {
+			// For PermStudioLibraryRead-only callers (without PermStudioSkillRead), render restricted stubs
+			// directly instead of redirecting to GET /studio/skills which requires PermStudioSkillRead (L2 P2-3).
+			if !auth.HasPermission(PermStudioSkillRead) {
+				writeStudioHTML(w, http.StatusOK, renderStudioRestrictedSkillDiscoveryHTML(auth, res, meta.retPath))
+				return
+			}
+			retForRedirect := meta.retPath
+			if retForRedirect == "" {
+				retForRedirect = strings.TrimSpace(res.ReturnOrigin)
 			}
 			if cannotEncodeInURL {
 				offline := IsStudioOffline(ctx)
@@ -1776,8 +1791,13 @@ func (h *studioHTTPHandler) serveSkillPost(w http.ResponseWriter, r *http.Reques
 				))
 				return
 			}
+			if retForRedirect != "" {
+				params.Set("return", retForRedirect)
+			} else {
+				params.Del("return")
+			}
 			loc := "/studio/skills"
-			if enc != "" {
+			if enc := params.Encode(); enc != "" {
 				loc += "?" + enc
 			}
 			w.Header().Set("Location", loc)
