@@ -7063,5 +7063,39 @@
       "work/reconciliation/prs.json"
     ],
     "key_contributions": "Delivers net-new CAP-STD-014 (Skill Discovery, Reuse and Consumer Linking) end-to-end across studio-catalog and UnifiedCMDRWorkspace, completing all 16/16 CMDR Studio STD-1 capabilities with atomic certification proofs, 11 in-flight Studio reverifications, and PR #289 reconciliation."
+  },
+  {
+    "pr_number": 291,
+    "title": "chore(ledger): settle CAP-STD-014 & 11 Studio reverifications (18/18 settled), reconcile PR #290 & ready CAP-STD-020",
+    "head_branch": "chore/settle-cap-std-014-ledger",
+    "base_branch": "main",
+    "status": "MERGED",
+    "disposition": "INCORPORATED",
+    "disposition_rationale": "Post-merge settlement for CAP-STD-014 (PR #290 at 4c5d4875082b2601426eb22ebf77c1577e148833, tree 8b2d54f04c1910a6b24185ef6af14186078130e7): settled all 11 Studio Schema-v2 reverifications (E10-STD-001I/002G/003O/004O/005O/006E/010H/011D/012C/013B/015I-REVERIFY), created Schema-v1 work/lots/E10-STD-014A-DISCOVERY/HANDOFF.json and formally onboarded CAP-STD-014 into engineering/implementation/ledger.json (18/18 settled, 0 in_flight under --require-settled, completing 16/16 CMDR Studio STD-1 capabilities), reconciled PR #290 in prs.json and PR_CLOSURE_REGISTER.md, anchored runtime-security-evidence.json & certification-test-evidence.json to 4c5d4875, and created work/lots/E10-STD-020A-GRAPH/manifest.json (CAP-STD-020 READY, ranked #1 by implementation-wave multi-dimensional-v1 score 105, opening Studio STD-2); independent L2 L2_APPROVE (d18a8e36 at 91d4318a), Codex 0 findings, PR CI 5/5 PASS (engineering-kernel 52953545191, engineering-kernel-full 52953545226 in 41m22s, joint-tree-tests 52953545236), squash-merged without --admin at 3ffb3aba274cc8b5a90f3ebfa6d9f70cc0dbef05 (tree 9587fc8f25623471c4082094f260c3aa65b44203); post-merge main push 3/3 PASS (engineering-kernel 52959483366, engineering-kernel-full 52959483520, joint-tree-tests 52959483439).",
+    "files_introduced": [
+      "engineering/implementation/FUNCTIONAL-CERTIFICATION-MATRIX.md",
+      "engineering/implementation/functional-certification-obligations.json",
+      "engineering/implementation/ledger.json",
+      "engineering/state/current.json",
+      "engineering/testing/certification-test-evidence.json",
+      "engineering/testing/runtime-security-evidence.json",
+      "work/graph.json",
+      "work/lots/E10-STD-001I-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-002G-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-003O-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-004O-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-005O-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-006E-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-010H-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-011D-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-012C-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-013B-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-014A-DISCOVERY/HANDOFF.json",
+      "work/lots/E10-STD-015I-REVERIFY/HANDOFF.json",
+      "work/lots/E10-STD-020A-GRAPH/manifest.json",
+      "work/reconciliation/PR_CLOSURE_REGISTER.md",
+      "work/reconciliation/prs.json"
+    ],
+    "key_contributions": "Settles all 11 Studio reverifications and formally onboards CAP-STD-014 into ledger.json (18/18 settled, 0 in_flight under --require-settled, completing 16/16 CMDR Studio STD-1 capabilities), reconciles PR #290, and readies net-new CAP-STD-020 (E10-STD-020A-GRAPH, opening Studio STD-2)."
   }
 ]
