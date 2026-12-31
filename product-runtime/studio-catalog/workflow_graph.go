@@ -1406,8 +1406,9 @@ func (s *WorkflowGraphService) WithSubworkflowCompositionService(sw *Subworkflow
 	if s != nil {
 		s.subworkflowSvc = sw
 		if sw != nil {
-			sw.WithLiveStructuralGraphStateFunc(func(ctx context.Context, auth AuthContext, rec *WorkflowGraphRecord, corrID string) WorkflowGraphState {
-				return s.evaluateGraphInternal(ctx, auth, rec, corrID, false).GraphState
+			sw.WithLiveStructuralGraphEvalFunc(func(ctx context.Context, auth AuthContext, rec *WorkflowGraphRecord, corrID string) (WorkflowGraphState, bool) {
+				asm := s.evaluateGraphInternal(ctx, auth, rec, corrID, false)
+				return asm.GraphState, asm.ReadinessBlocked
 			})
 		}
 	}
@@ -3373,13 +3374,23 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	next.CreatedAt = now
 	next.UpdatedBy = sanitizeAuditActor(auth.PrincipalID)
 	next.UpdatedAt = now
-	assessment := s.evaluateGraphStatic(ctx, auth, next, corr)
-	next.GraphState = assessment.GraphState
+	structAssessment := s.evaluateGraphInternal(ctx, auth, next, corr, false)
+	next.GraphState = structAssessment.GraphState
 
 	if err := s.store.Supersede(ctx, sup, next, req.ExpectedRevision); err != nil {
 		return nil, nil, mapWorkflowStoreMutationErr(err, existing.WorkflowID, req.TenantRef, corr)
 	}
 	sup.Revision = req.ExpectedRevision + 1
+
+	// CAP-STD-024 §19: carry parent-owned subworkflow references and I/O contract into the new draft version
+	// while preserving the superseded version's records completely intact.
+	if s.subworkflowSvc != nil {
+		if err := s.subworkflowSvc.carryOverCompositionOnSupersede(ctx, auth, existing.TenantID, effEnv, existing.WorkflowID, existing.BaseVersion, next.BaseVersion, now); err != nil {
+			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("workflow graph superseded but failed to carry over subworkflow composition: %v", err), corr, http.StatusInternalServerError, false)
+		}
+		next.GraphState = s.evaluateGraphStatic(ctx, auth, next, corr).GraphState
+	}
+
 	s.recordChangeMetrics(req.TenantRef, effEnv, true)
 	s.appendAudit(s.buildAuditForGraph("supersede-graph", auth, effEnv, next, WorkflowGraphEdgeDelta{}, reason, retOrigin, corr))
 	return sup.Clone(), next.Clone(), nil

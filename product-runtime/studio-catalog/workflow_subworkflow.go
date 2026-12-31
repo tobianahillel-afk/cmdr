@@ -1999,16 +1999,16 @@ const (
 
 // SubworkflowCompositionService implements CAP-STD-024 (Subworkflow Composition and Reusable Workflow References).
 type SubworkflowCompositionService struct {
-	refStore         SubworkflowRefStore
-	graphStore       WorkflowGraphStore
-	catalogStore     Store
-	toolStore        ToolStore
-	skillStore       SkillStore
-	toolCallStore    ToolCallStore
-	returnResolver   SkillReturnAuthorizerResolver
-	liveGraphStateFn func(context.Context, AuthContext, *WorkflowGraphRecord, string) WorkflowGraphState
-	now              func() time.Time
-	seq              uint64
+	refStore        SubworkflowRefStore
+	graphStore      WorkflowGraphStore
+	catalogStore    Store
+	toolStore       ToolStore
+	skillStore      SkillStore
+	toolCallStore   ToolCallStore
+	returnResolver  SkillReturnAuthorizerResolver
+	liveGraphEvalFn func(context.Context, AuthContext, *WorkflowGraphRecord, string) (WorkflowGraphState, bool)
+	now             func() time.Time
+	seq             uint64
 
 	mu      sync.RWMutex
 	audit   []SubworkflowAuditEvent
@@ -2066,21 +2066,27 @@ func (s *SubworkflowCompositionService) WithConsumerReturnAuthorizerResolver(fn 
 	return s
 }
 
-func (s *SubworkflowCompositionService) WithLiveStructuralGraphStateFunc(fn func(context.Context, AuthContext, *WorkflowGraphRecord, string) WorkflowGraphState) *SubworkflowCompositionService {
+func (s *SubworkflowCompositionService) WithLiveStructuralGraphEvalFunc(fn func(context.Context, AuthContext, *WorkflowGraphRecord, string) (WorkflowGraphState, bool)) *SubworkflowCompositionService {
 	if s != nil {
-		s.liveGraphStateFn = fn
+		s.liveGraphEvalFn = fn
 	}
 	return s
 }
 
-func (s *SubworkflowCompositionService) liveStructuralGraphState(ctx context.Context, auth AuthContext, rec *WorkflowGraphRecord, corrID string) WorkflowGraphState {
+func (s *SubworkflowCompositionService) liveStructuralGraphEval(ctx context.Context, auth AuthContext, rec *WorkflowGraphRecord, corrID string) (WorkflowGraphState, bool) {
 	if rec == nil {
-		return ""
+		return "", true
 	}
-	if s != nil && s.liveGraphStateFn != nil {
-		return s.liveGraphStateFn(ctx, auth, rec, corrID)
+	if s != nil && s.liveGraphEvalFn != nil {
+		return s.liveGraphEvalFn(ctx, auth, rec, corrID)
 	}
-	return rec.GraphState
+	st := rec.GraphState
+	blocked := st == WorkflowGraphStateEmpty ||
+		st == WorkflowGraphStateCycleInvalid ||
+		st == WorkflowGraphStateIncomplete ||
+		st == WorkflowGraphStateUnreachableCandidate ||
+		st == WorkflowGraphStateSuperseded
+	return st, blocked
 }
 
 func (s *SubworkflowCompositionService) WithClock(fn func() time.Time) *SubworkflowCompositionService {
@@ -3055,9 +3061,10 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 	var childContract *WorkflowIOContractRecord
 	var liveParentState WorkflowGraphState
 	if parentOK {
-		liveParentState = s.liveStructuralGraphState(ctx, auth, parentGraph, corrID)
+		liveParentState, _ = s.liveStructuralGraphEval(ctx, auth, parentGraph, corrID)
 	}
 	var liveChildState WorkflowGraphState
+	var liveChildBlocked bool
 	if childOK {
 		if c, err := s.refStore.GetContract(ctx, tenantID, ref.ReferencedWorkflowID, ref.PinnedVersion); err == nil && c != nil {
 			if EnvironmentVisibleToCaller(auth, c.EnvironmentID) && envCompatibleForComposition(parentEnv, c.EnvironmentID) {
@@ -3065,7 +3072,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 				a.TargetContractRegistered = true
 			}
 		}
-		liveChildState = s.liveStructuralGraphState(ctx, auth, childGraph, corrID)
+		liveChildState, liveChildBlocked = s.liveStructuralGraphEval(ctx, auth, childGraph, corrID)
 		a.ReferencedGraphState = liveChildState
 		a.ReferencedOwnerDisplay = childGraph.Owner.DisplayName
 		a.ReferencedOwnerRoute = workflowDetailReturnPath(childGraph.WorkflowID, childGraph.BaseVersion)
@@ -3146,9 +3153,12 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 	}
 
 	if childOK {
-		if liveChildState == WorkflowGraphStateCycleInvalid || liveChildState == WorkflowGraphStateIncomplete {
+		// Propagate any live child structural readiness failure (empty, cycle-invalid, incomplete,
+		// unreachable-candidate, all-disabled disabled-path), while retaining explicit CAP-STD-024
+		// deprecated-reference handling for superseded versions.
+		if liveChildBlocked && liveChildState != WorkflowGraphStateSuperseded {
 			incompatible = true
-			a.BlockReasons = append(a.BlockReasons, fmt.Sprintf("referenced subworkflow graph state is %q", liveChildState))
+			a.BlockReasons = append(a.BlockReasons, fmt.Sprintf("referenced subworkflow graph state %q blocks readiness", liveChildState))
 		}
 		if childContract != nil && (childContract.LifecycleState == LifecycleStateRetired || childContract.LifecycleState == LifecycleStateArchived) {
 			incompatible = true
@@ -3724,6 +3734,70 @@ func (s *SubworkflowCompositionService) evaluateTransitiveChildComposition(
 
 	res := walk(rootChild, 1)
 	return res.unresolved, res.incompatible, res.reasons
+}
+
+// carryOverCompositionOnSupersede copies parent-owned SubworkflowReference records and the
+// workflow's I/O contract into the newly created draft version while preserving the superseded
+// version's records completely intact (CAP-STD-024 §19).
+func (s *SubworkflowCompositionService) carryOverCompositionOnSupersede(
+	ctx context.Context,
+	auth AuthContext,
+	tenantID, envID, workflowID, oldVer, newVer string,
+	now time.Time,
+) error {
+	if s == nil || s.refStore == nil {
+		return nil
+	}
+	actor := sanitizeAuditActor(auth.PrincipalID)
+
+	// 1. Carry over the workflow's I/O contract (if registered on oldVer and not yet present on newVer).
+	if oldCon, err := s.refStore.GetContract(ctx, tenantID, workflowID, oldVer); err == nil && oldCon != nil {
+		if _, newErr := s.refStore.GetContract(ctx, tenantID, workflowID, newVer); newErr != nil {
+			cloned := oldCon.Clone()
+			cloned.BaseVersion = newVer
+			cloned.LifecycleState = LifecycleStateDraft
+			cloned.SupersededByVersion = ""
+			cloned.DeprecationReason = ""
+			cloned.Revision = 1
+			cloned.CreatedBy = actor
+			cloned.CreatedAt = now
+			cloned.UpdatedBy = actor
+			cloned.UpdatedAt = now
+			if envID != "" && cloned.EnvironmentID == "" {
+				cloned.EnvironmentID = envID
+			}
+			if err := s.refStore.UpsertContract(ctx, cloned, 0); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 2. Carry over parent-owned SubworkflowReference records into newVer while preserving oldVer records.
+	oldRefs, err := s.refStore.ListReferencesByParent(ctx, tenantID, workflowID, oldVer)
+	if err != nil {
+		return err
+	}
+	for _, r := range oldRefs {
+		if r == nil {
+			continue
+		}
+		if !EnvironmentVisibleToCaller(auth, r.EnvironmentID) || !envCompatibleForComposition(envID, r.EnvironmentID) {
+			continue
+		}
+		cp := r.Clone()
+		cp.ReferenceID = s.nextID("subref")
+		cp.ParentBaseVersion = newVer
+		cp.Revision = 1
+		cp.CreatedBy = actor
+		cp.CreatedAt = now
+		cp.UpdatedBy = actor
+		cp.UpdatedAt = now
+		cp.ReferenceHash = computeSubworkflowReferenceHash(cp)
+		if err := s.refStore.CreateReference(ctx, cp); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func areFunctionalTypesCompatible(source, target FunctionalType) bool {

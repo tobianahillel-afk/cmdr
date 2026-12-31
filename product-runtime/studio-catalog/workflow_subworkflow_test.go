@@ -355,9 +355,10 @@ func TestCAPSTD024_Given1_2_3_CanonicalAcceptanceCriteria(t *testing.T) {
 		t.Fatalf("SupersedeWorkflowGraph wf-child -> 2.0.0: %v", supErr)
 	}
 	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
-		TenantRef:   "tenant-a",
-		WorkflowID:  "wf-child",
-		BaseVersion: "2.0.0",
+		TenantRef:        "tenant-a",
+		WorkflowID:       "wf-child",
+		BaseVersion:      "2.0.0",
+		ExpectedRevision: 1, // carried over on supersede from v1.0.0
 		Inputs: []SubworkflowParamSpec{
 			{Name: "host_id", FunctionalType: FunctionalTypeString, Required: true},
 			{Name: "region", FunctionalType: FunctionalTypeString, Required: true}, // breaking addition
@@ -1430,7 +1431,7 @@ func TestCAPSTD024_ServiceBranchMatrix_ContractsDriftRecursionAndReturnAuth(t *t
 		t.Fatalf("supersede wf-mchild: %v", supErr)
 	}
 	if _, errEnv := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
-		TenantRef: "tenant-a", WorkflowID: "wf-mchild", BaseVersion: "2.0.0",
+		TenantRef: "tenant-a", WorkflowID: "wf-mchild", BaseVersion: "2.0.0", ExpectedRevision: 1,
 		Inputs:  []SubworkflowParamSpec{{Name: "a", FunctionalType: FunctionalTypeInteger, Required: true}, {Name: "c", FunctionalType: FunctionalTypeString, Required: true}},
 		Outputs: []SubworkflowParamSpec{{Name: "o1", FunctionalType: FunctionalTypeNumber}},
 		Reason:  "Breaking v2 contract",
@@ -1980,6 +1981,15 @@ func TestCAPSTD024_L2Round1RemediationRegressions(t *testing.T) {
 	}); supErr != nil {
 		t.Fatalf("supersede wf-xv-c: %v", supErr)
 	}
+	// Remove carried-over C@2 -> D@1 reference so C@2 is a leaf (testing diamond memo bypass specifically on C@1 -> D@1 -> C@2)
+	cV2Refs, _ := f.refStore.ListReferencesByParent(ctx, "tenant-a", "wf-xv-c", "2.0.0")
+	for _, r := range cV2Refs {
+		if _, e := f.subSvc.RemoveSubworkflowReference(ctx, f.authFull, RemoveSubworkflowReferenceRequest{
+			TenantRef: "tenant-a", ReferenceID: r.ReferenceID, ExpectedRevision: r.Revision, Reason: "Make C@2 leaf for diamond cycle test",
+		}); e != nil {
+			t.Fatalf("remove carried-over C@2 ref: %v", e)
+		}
+	}
 	if _, e := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
 		TenantRef: "tenant-a", ParentWorkflowID: "wf-xv-d", ParentBaseVersion: "1.0.0",
 		ReferencedWorkflowID: "wf-xv-c", PinnedVersion: "2.0.0", Reason: "xv diamond edge D->C@2",
@@ -2127,8 +2137,28 @@ func TestCAPSTD024_L2Round1RemediationRegressions(t *testing.T) {
 		ReferencedWorkflowID: "wf-vr-empty-child", PinnedVersion: "1.0.0",
 		MarkedForReview: true, Reason: "empty child review check",
 	})
-	if errEnv != nil || vrEmpty.Assessment.State != SubworkflowStateCompatible || vrEmpty.Assessment.ValidForReview {
-		t.Fatalf("P2-1 empty child graph must NOT reach valid-for-review, got %+v err=%v", vrEmpty.Assessment, errEnv)
+	if errEnv != nil || vrEmpty.Assessment.State != SubworkflowStateIncompatible || !vrEmpty.Assessment.ReadinessBlocked || vrEmpty.Assessment.ValidForReview {
+		t.Fatalf("P2-1 / Codex R4 empty child graph MUST block readiness (incompatible) and not reach valid-for-review, got %+v err=%v", vrEmpty.Assessment, errEnv)
+	}
+	// Disabled-path child (1 active + 1 connected disabled node -> structurally ready disabled-path, not structurally-valid) reaches compatible, NOT valid-for-review!
+	f.seedWorkflow("wf-vr-dis-child", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "n-active", Kind: WorkflowNodeKindCondition, Label: "Active", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1},
+		{NodeID: "n-off", Kind: WorkflowNodeKindCondition, Label: "Disabled", Disabled: true, OrderHint: 2},
+	}, []WorkflowDependencyEdge{
+		{EdgeID: "e-act-off", FromNodeID: "n-active", ToNodeID: "n-off", Kind: WorkflowEdgeKindOptional},
+	})
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-vr-dis-child", BaseVersion: "1.0.0", Reason: "disabled-path child contract",
+	}); e != nil {
+		t.Fatalf("register disabled-path child contract: %v", e)
+	}
+	vrDis, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-vr-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-vr-dis-child", PinnedVersion: "1.0.0",
+		MarkedForReview: true, Reason: "disabled-path child review check",
+	})
+	if errEnv != nil || vrDis.Assessment.State != SubworkflowStateCompatible || vrDis.Assessment.ReadinessBlocked || vrDis.Assessment.ValidForReview {
+		t.Fatalf("P2-1 disabled-path child must stay compatible (not valid-for-review), got %+v err=%v", vrDis.Assessment, errEnv)
 	}
 	// Structurally-valid child reaches valid-for-review for full reader, but stays compatible for caller lacking PermCmdrStudioVersionRead
 	f.seedWorkflow("wf-vr-valid-child", "1.0.0", "env-prod", nil, nil)
@@ -2740,5 +2770,54 @@ func TestCAPSTD024_CodexRound2RemediationRegressions(t *testing.T) {
 	})
 	if errEnv != nil || !valTopBound.ReadyForDownstream || valTopBound.ReadinessBlocked {
 		t.Fatalf("Codex R3 P2 transitive parent should unblock once nested call-2 bound: %+v err=%v", valTopBound, errEnv)
+	}
+
+	// --- 5. Codex R4 P2 #1: SupersedeWorkflowGraph preserves parent subworkflow references & I/O contract in new draft ---
+	midV1, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-cs-mid", "1.0.0")
+	supMid, nextMid, supErr := f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cs-mid", ExpectedRevision: midV1.Revision,
+		NewBaseVersion: "2.0.0", Reason: "Bump parent with subworkflow references to v2",
+	})
+	if supErr != nil || supMid.BaseVersion != "1.0.0" || nextMid.BaseVersion != "2.0.0" {
+		t.Fatalf("Codex R4 supersede wf-cs-mid: sup=%+v next=%+v err=%v", supMid, nextMid, supErr)
+	}
+	// Old v1.0.0 references & contract remain preserved intact AND v2.0.0 inherits both call-1 and call-2 + parent I/O contract!
+	v1Refs, _ := f.refStore.ListReferencesByParent(ctx, "tenant-a", "wf-cs-mid", "1.0.0")
+	v2Refs, _ := f.refStore.ListReferencesByParent(ctx, "tenant-a", "wf-cs-mid", "2.0.0")
+	v2Con, v2ConErr := f.refStore.GetContract(ctx, "tenant-a", "wf-cs-mid", "2.0.0")
+	if len(v1Refs) != 2 || len(v2Refs) != 2 || v2ConErr != nil || v2Con == nil || len(v2Con.Inputs) != 1 || v2Con.Inputs[0].Name != "item_id" {
+		t.Fatalf("Codex R4 supersede must preserve v1 refs (%d) and carry over v2 refs (%d) + contract (%+v, err=%v)", len(v1Refs), len(v2Refs), v2Con, v2ConErr)
+	}
+	// Validate the new v2.0.0 draft directly -> MUST report ReadyForDownstream=true immediately with all mappings intact!
+	valMidV2, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-cs-mid", BaseVersion: "2.0.0",
+	})
+	if errEnv != nil || !valMidV2.ReadyForDownstream || valMidV2.ReadinessBlocked || valMidV2.GraphState != WorkflowGraphStateStructurallyValid {
+		t.Fatalf("Codex R4 superseded v2.0.0 parent draft should validate ready with carried-over composition: %+v err=%v", valMidV2, errEnv)
+	}
+
+	// --- 6. Codex R4 P2 #2: Structurally unready children (empty & unreachable-candidate) block parent readiness ---
+	f.seedWorkflow("wf-ur-parent", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-ur-child", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "start-ok", Kind: WorkflowNodeKindCondition, Label: "Start", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1},
+		{NodeID: "orphan-dead", Kind: WorkflowNodeKindCondition, Label: "Unreachable", OrderHint: 2},
+	}, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-ur-child", BaseVersion: "1.0.0", Reason: "contract on unreachable child",
+	}); e != nil {
+		t.Fatalf("register wf-ur-child contract: %v", e)
+	}
+	urAdd, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-ur-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-ur-child", PinnedVersion: "1.0.0", Reason: "ref unreachable child",
+	})
+	if errEnv != nil || urAdd.Assessment.State != SubworkflowStateIncompatible || !urAdd.Assessment.ReadinessBlocked {
+		t.Fatalf("Codex R4 unreachable-candidate child MUST yield incompatible + ReadinessBlocked: %+v err=%v", urAdd.Assessment, errEnv)
+	}
+	valUrParent, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-ur-parent", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || valUrParent.ReadyForDownstream || !valUrParent.ReadinessBlocked {
+		t.Fatalf("Codex R4 parent referencing unreachable-candidate child MUST block readiness: %+v err=%v", valUrParent, errEnv)
 	}
 }
