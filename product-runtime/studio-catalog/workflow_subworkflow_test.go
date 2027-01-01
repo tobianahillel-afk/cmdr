@@ -3632,13 +3632,13 @@ func TestCAPSTD024_CodexRound7StepOutputValidationRegressions(t *testing.T) {
 	}
 	parentRec, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-r7-parent", "1.0.0")
 	probeRef := &SubworkflowReference{StepNodeID: "step-target"}
-	if _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, auth, "tenant-a", "env-prod", nil, probeRef, "step-tool.risk_score"); code != "missing-parent-workflow-graph" {
+	if _, _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, auth, "tenant-a", "env-prod", nil, probeRef, "step-tool.risk_score"); code != "missing-parent-workflow-graph" {
 		t.Fatalf("expected missing-parent-workflow-graph, got %q", code)
 	}
-	if _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, authNoLib, "tenant-a", "env-prod", parentRec, probeRef, "step-tool.risk_score"); code != "forbidden-step-output-source" {
+	if _, _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, authNoLib, "tenant-a", "env-prod", parentRec, probeRef, "step-tool.risk_score"); code != "forbidden-step-output-source" {
 		t.Fatalf("expected forbidden-step-output-source for tool without library read, got %q", code)
 	}
-	if _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, f.authNoWF, "tenant-a", "env-prod", parentRec, probeRef, "step-up-sub.enriched_count"); code != "forbidden-step-output-source" {
+	if _, _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, f.authNoWF, "tenant-a", "env-prod", parentRec, probeRef, "step-up-sub.enriched_count"); code != "forbidden-step-output-source" {
 		t.Fatalf("expected forbidden-step-output-source for subworkflow without workflow read, got %q", code)
 	}
 }
@@ -3930,5 +3930,205 @@ func TestCAPSTD024_CodexRound9ParentIOContractRequiredRegressions(t *testing.T) 
 	})
 	if errE != nil || asmStepOK.State != SubworkflowStateCompatible || asmStepOK.ReadinessBlocked || !asmStepOK.ParentContractRegistered {
 		t.Fatalf("Codex R9 P2: step-output mapping with registered empty parent contract must succeed, got %+v err=%v", asmStepOK, errE)
+	}
+}
+
+func TestCAPSTD024_CodexRound10OptionalSourceAndEdgeStackRegressions(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	hasFinding := func(issues []ValidationIssue, code string) bool {
+		for _, is := range issues {
+			if is.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+
+	// --- 1. Codex R10 P2: Optional parent workflow-input / optional step-output MUST NOT satisfy required child input without default ---
+	if err := f.toolStore.Put(ctx, &ToolDefinition{
+		ID: "tool-r10-opt", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "tool-r10-opt", DisplayName: "tool-r10-opt",
+		Version: VersionInfo{SemVer: "1.0.0"}, FunctionalState: ToolStateAvailableReference,
+		OutputParameters: []Parameter{
+			{Name: "maybe_out", Type: "string", Required: false},
+			{Name: "sure_out", Type: "string", Required: true},
+		},
+	}); err != nil {
+		t.Fatalf("put tool-r10-opt: %v", err)
+	}
+	f.seedWorkflow("wf-r10-child", "1.0.0", "env-prod", nil, nil)
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r10-child", BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "must_in", FunctionalType: FunctionalTypeString, Required: true, HasExplicitDefault: false},
+			{Name: "must_with_default", FunctionalType: FunctionalTypeString, Required: true, HasExplicitDefault: true},
+			{Name: "opt_in", FunctionalType: FunctionalTypeString, Required: false},
+		},
+		Reason: "Seed R10 child contract",
+	}); errE != nil {
+		t.Fatalf("register wf-r10-child: %v", errE)
+	}
+	f.seedWorkflow("wf-r10-parent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "step-t", Kind: WorkflowNodeKindTool, Label: "Tool", IsStartCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-r10-opt", PinnedVersion: "1.0.0"}},
+		{NodeID: "step-sub", Kind: WorkflowNodeKindSubworkflow, Label: "Sub", IsTerminalCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r10-child", PinnedVersion: "1.0.0"}},
+	}, []WorkflowDependencyEdge{
+		{EdgeID: "e1", FromNodeID: "step-t", ToNodeID: "step-sub", Kind: WorkflowEdgeKindRequired, Required: true},
+	})
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r10-parent", BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "maybe", FunctionalType: FunctionalTypeString, Required: false, HasExplicitDefault: false},
+			{Name: "maybe_defaulted", FunctionalType: FunctionalTypeString, Required: false, HasExplicitDefault: true},
+			{Name: "sure", FunctionalType: FunctionalTypeString, Required: true},
+		},
+		Reason: "Seed R10 parent contract",
+	}); errE != nil {
+		t.Fatalf("register wf-r10-parent: %v", errE)
+	}
+
+	// 1a. Optional workflow-input `maybe` -> required child input `must_in` MUST fail closed and block parent readiness!
+	addOptWF, errE := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ParentWorkflowID: "wf-r10-parent", ParentBaseVersion: "1.0.0", StepNodeID: "step-sub",
+		ReferencedWorkflowID: "wf-r10-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "maybe", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "must_in", Required: true},
+		},
+		Reason: "Bind optional parent input to required child input",
+	})
+	if errE != nil {
+		t.Fatalf("AddSubworkflowReference opt workflow-input: %v", errE)
+	}
+	if addOptWF.Assessment.State != SubworkflowStateIncompatible || addOptWF.Assessment.Compatible || !addOptWF.Assessment.ReadinessBlocked ||
+		!hasFinding(addOptWF.Assessment.InputFindings, "optional-source-for-required-input") ||
+		!hasFinding(addOptWF.Assessment.InputFindings, "missing-required-subworkflow-input") {
+		t.Fatalf("Codex R10 P2: optional workflow-input must not satisfy required child input, got %+v", addOptWF.Assessment)
+	}
+	valParentOpt, errE := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r10-parent", BaseVersion: "1.0.0",
+	})
+	if errE != nil || !valParentOpt.ReadinessBlocked || valParentOpt.ReadyForDownstream {
+		t.Fatalf("Codex R10 P2: parent graph readiness MUST block when optional workflow-input feeds required child input, got %+v err=%v", valParentOpt, errE)
+	}
+
+	// 1b. Optional step-output `step-t.maybe_out` -> required child input `must_in` MUST ALSO fail closed!
+	asmOptStep, errE := f.subSvc.ValidateSubworkflowReference(ctx, f.authFull, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ParentWorkflowID: "wf-r10-parent", ParentBaseVersion: "1.0.0", StepNodeID: "step-sub",
+		ReferencedWorkflowID: "wf-r10-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-t.maybe_out", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "must_in", Required: true},
+		},
+	})
+	if errE != nil || asmOptStep.State != SubworkflowStateIncompatible || !asmOptStep.ReadinessBlocked ||
+		!hasFinding(asmOptStep.InputFindings, "optional-source-for-required-input") ||
+		!hasFinding(asmOptStep.InputFindings, "missing-required-subworkflow-input") {
+		t.Fatalf("Codex R10 P2: optional step-output must not satisfy required child input, got %+v err=%v", asmOptStep, errE)
+	}
+
+	// 1c. Optional workflow-input WITH explicit default -> required `must_in`, AND optional `maybe` -> `must_with_default` & `opt_in` -> COMPATIBLE!
+	updDefaulted, errE := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ReferenceID: addOptWF.Reference.ReferenceID, ExpectedRevision: addOptWF.Reference.Revision,
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "maybe_defaulted", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "must_in", Required: true},
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "maybe", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "must_with_default"},
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "maybe", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "opt_in"},
+		},
+		Reason: "Bind defaulted/optional compatible sources",
+	})
+	if errE != nil || updDefaulted.Assessment.State != SubworkflowStateCompatible || !updDefaulted.Assessment.Compatible || updDefaulted.Assessment.ReadinessBlocked {
+		t.Fatalf("Codex R10 P2: defaulted source & optional targets should be compatible, got %+v err=%v", updDefaulted, errE)
+	}
+	// 1d. Required step-output `step-t.sure_out` -> required `must_in` -> COMPATIBLE!
+	asmSureStep, errE := f.subSvc.ValidateSubworkflowReference(ctx, f.authFull, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ParentWorkflowID: "wf-r10-parent", ParentBaseVersion: "1.0.0", StepNodeID: "step-sub",
+		ReferencedWorkflowID: "wf-r10-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-t.sure_out", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "must_in", Required: true},
+		},
+	})
+	if errE != nil || asmSureStep.State != SubworkflowStateCompatible || asmSureStep.ReadinessBlocked {
+		t.Fatalf("Codex R10 P2: guaranteed step-output should satisfy required child input, got %+v err=%v", asmSureStep, errE)
+	}
+
+	// --- 2. Codex R10 P3: DFS edge stack unwind must NOT contaminate OffendingReferenceIDs / OffendingNodeIDs with prior acyclic sibling branches ---
+	// Graph: A -> B; B -> C (acyclic, sorted alphabetically BEFORE D!); B -> D -> B (cycle).
+	for _, id := range []string{"wf-stk-a", "wf-stk-b", "wf-stk-c", "wf-stk-d"} {
+		if id == "wf-stk-b" {
+			f.seedWorkflow(id, "1.0.0", "env-prod", []WorkflowStepNode{
+				{NodeID: "node-b-to-c", Kind: WorkflowNodeKindSubworkflow, Label: "Call C", IsStartCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-stk-c", PinnedVersion: "1.0.0"}},
+				{NodeID: "node-b-to-d", Kind: WorkflowNodeKindSubworkflow, Label: "Call D", IsTerminalCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-stk-d", PinnedVersion: "1.0.0"}},
+			}, []WorkflowDependencyEdge{
+				{EdgeID: "eb1", FromNodeID: "node-b-to-c", ToNodeID: "node-b-to-d", Kind: WorkflowEdgeKindRequired, Required: true},
+			})
+		} else if id == "wf-stk-d" {
+			f.seedWorkflow(id, "1.0.0", "env-prod", []WorkflowStepNode{
+				{NodeID: "node-d-to-b", Kind: WorkflowNodeKindSubworkflow, Label: "Call B", IsStartCandidate: true, IsTerminalCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-stk-b", PinnedVersion: "1.0.0"}},
+			}, nil)
+		} else {
+			f.seedWorkflow(id, "1.0.0", "env-prod", nil, nil)
+		}
+		if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+			TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: id, BaseVersion: "1.0.0", Reason: "empty contract " + id,
+		}); errE != nil {
+			t.Fatalf("register %s: %v", id, errE)
+		}
+	}
+	refBC, errE := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReferenceID: "ref-b-to-c",
+		ParentWorkflowID: "wf-stk-b", ParentBaseVersion: "1.0.0", StepNodeID: "node-b-to-c",
+		ReferencedWorkflowID: "wf-stk-c", PinnedVersion: "1.0.0", Reason: "acyclic sibling B->C",
+	})
+	if errE != nil {
+		t.Fatalf("add ref-b-to-c: %v", errE)
+	}
+	refBD, errE := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReferenceID: "ref-b-to-d",
+		ParentWorkflowID: "wf-stk-b", ParentBaseVersion: "1.0.0", StepNodeID: "node-b-to-d",
+		ReferencedWorkflowID: "wf-stk-d", PinnedVersion: "1.0.0", Reason: "cyclic edge B->D",
+	})
+	if errE != nil {
+		t.Fatalf("add ref-b-to-d: %v", errE)
+	}
+	refDB, errE := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReferenceID: "ref-d-to-b",
+		ParentWorkflowID: "wf-stk-d", ParentBaseVersion: "1.0.0", StepNodeID: "node-d-to-b",
+		ReferencedWorkflowID: "wf-stk-b", PinnedVersion: "1.0.0", Reason: "back edge D->B",
+	})
+	if errE != nil {
+		t.Fatalf("add ref-d-to-b: %v", errE)
+	}
+	_ = refBC
+	_ = refBD
+	_ = refDB
+
+	asmCyc, errE := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReferenceID: "ref-a-to-b",
+		ParentWorkflowID: "wf-stk-a", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-stk-b", PinnedVersion: "1.0.0",
+	})
+	if errE != nil || asmCyc.State != SubworkflowStateRecursionInvalid || !asmCyc.RecursionReport.HasCycle || len(asmCyc.RecursionReport.Cycles) == 0 {
+		t.Fatalf("expected recursion-invalid cycle for A->B->D->B, got %+v err=%v", asmCyc, errE)
+	}
+	for _, cyc := range asmCyc.RecursionReport.Cycles {
+		for _, rid := range cyc.OffendingReferenceIDs {
+			if rid == "ref-b-to-c" || rid == "ref-a-to-b" {
+				t.Fatalf("Codex R10 P3: unrelated ref %q leaked into OffendingReferenceIDs: %+v", rid, cyc)
+			}
+		}
+		for _, nid := range cyc.OffendingNodeIDs {
+			if nid == "node-b-to-c" {
+				t.Fatalf("Codex R10 P3: unrelated sibling node %q leaked into OffendingNodeIDs: %+v", nid, cyc)
+			}
+		}
+		if strings.Join(cyc.OffendingReferenceIDs, ",") != "ref-b-to-d,ref-d-to-b" {
+			t.Fatalf("Codex R10 P3: expected exact participating cycle refs [ref-b-to-d ref-d-to-b], got %+v", cyc.OffendingReferenceIDs)
+		}
+		if strings.Join(cyc.OffendingNodeIDs, ",") != "node-b-to-d,node-d-to-b" {
+			t.Fatalf("Codex R10 P3: expected exact participating cycle nodes [node-b-to-d node-d-to-b], got %+v", cyc.OffendingNodeIDs)
+		}
 	}
 }

@@ -2651,6 +2651,7 @@ func isUpstreamParentStep(parentGraph *WorkflowGraphRecord, srcNodeID, targetNod
 // resolveParentStepOutput resolves a parent_source_kind="step-output" reference against the parent workflow graph
 // and the upstream step's authoritative output contract (ToolOutputContract / ToolDefinition.OutputParameters,
 // SkillDefinition.OutputSchema, or upstream Subworkflow WorkflowIOContractRecord.Outputs). Strictly fail-closed.
+// Returns (functionalType, sensitive, guaranteedPresent, errCode, errMsg).
 func (s *SubworkflowCompositionService) resolveParentStepOutput(
 	ctx context.Context,
 	auth AuthContext,
@@ -2658,13 +2659,13 @@ func (s *SubworkflowCompositionService) resolveParentStepOutput(
 	parentGraph *WorkflowGraphRecord,
 	ref *SubworkflowReference,
 	sourceRef string,
-) (FunctionalType, bool, string, string) {
+) (FunctionalType, bool, bool, string, string) {
 	if parentGraph == nil {
-		return "", false, "missing-parent-workflow-graph", fmt.Sprintf("parent workflow graph is unavailable to resolve step-output %q", sourceRef)
+		return "", false, false, "missing-parent-workflow-graph", fmt.Sprintf("parent workflow graph is unavailable to resolve step-output %q", sourceRef)
 	}
 	stepNodeID, outputName, ok := parseStepOutputSourceRef(sourceRef, parentGraph)
 	if !ok {
-		return "", false, "invalid-step-output-ref", fmt.Sprintf("step-output source %q must use <step_node_id>.<output_name> format", sourceRef)
+		return "", false, false, "invalid-step-output-ref", fmt.Sprintf("step-output source %q must use <step_node_id>.<output_name> format", sourceRef)
 	}
 	var srcNode *WorkflowStepNode
 	for i := range parentGraph.Nodes {
@@ -2674,24 +2675,24 @@ func (s *SubworkflowCompositionService) resolveParentStepOutput(
 		}
 	}
 	if srcNode == nil {
-		return "", false, "unknown-parent-step-node", fmt.Sprintf("step-output source %q references nonexistent parent step node %q", sourceRef, stepNodeID)
+		return "", false, false, "unknown-parent-step-node", fmt.Sprintf("step-output source %q references nonexistent parent step node %q", sourceRef, stepNodeID)
 	}
 	if srcNode.Disabled {
-		return "", false, "disabled-parent-step-node", fmt.Sprintf("step-output source %q references disabled parent step node %q", sourceRef, stepNodeID)
+		return "", false, false, "disabled-parent-step-node", fmt.Sprintf("step-output source %q references disabled parent step node %q", sourceRef, stepNodeID)
 	}
 	if ref.StepNodeID != "" {
 		if srcNode.NodeID == ref.StepNodeID {
-			return "", false, "self-step-output-source", fmt.Sprintf("step-output source %q cannot reference the target subworkflow step %q itself", sourceRef, ref.StepNodeID)
+			return "", false, false, "self-step-output-source", fmt.Sprintf("step-output source %q cannot reference the target subworkflow step %q itself", sourceRef, ref.StepNodeID)
 		}
 		if !isUpstreamParentStep(parentGraph, srcNode.NodeID, ref.StepNodeID) {
-			return "", false, "step-output-not-upstream", fmt.Sprintf("step-output source step %q is not an active upstream dependency of subworkflow step %q", srcNode.NodeID, ref.StepNodeID)
+			return "", false, false, "step-output-not-upstream", fmt.Sprintf("step-output source step %q is not an active upstream dependency of subworkflow step %q", srcNode.NodeID, ref.StepNodeID)
 		}
 	}
 	if srcNode.Kind == WorkflowNodeKindCondition || srcNode.Kind == WorkflowNodeKindHumanGate {
-		return "", false, "unsupported-step-output-source", fmt.Sprintf("parent step %q of kind %q does not declare a verifiable output contract", srcNode.NodeID, srcNode.Kind)
+		return "", false, false, "unsupported-step-output-source", fmt.Sprintf("parent step %q of kind %q does not declare a verifiable output contract", srcNode.NodeID, srcNode.Kind)
 	}
 	if srcNode.Reference == nil || strings.TrimSpace(srcNode.Reference.RefID) == "" || strings.TrimSpace(srcNode.Reference.PinnedVersion) == "" {
-		return "", false, "unresolved-step-output-contract", fmt.Sprintf("parent step %q (%s) has no pinned canonical asset reference", srcNode.NodeID, srcNode.Kind)
+		return "", false, false, "unresolved-step-output-contract", fmt.Sprintf("parent step %q (%s) has no pinned canonical asset reference", srcNode.NodeID, srcNode.Kind)
 	}
 	refID := strings.TrimSpace(srcNode.Reference.RefID)
 	pinnedVer := strings.TrimSpace(srcNode.Reference.PinnedVersion)
@@ -2699,69 +2700,69 @@ func (s *SubworkflowCompositionService) resolveParentStepOutput(
 	switch srcNode.Kind {
 	case WorkflowNodeKindTool:
 		if !auth.HasPermission(PermStudioLibraryRead) {
-			return "", false, "forbidden-step-output-source", fmt.Sprintf("caller lacks %s to verify tool step-output %q", PermStudioLibraryRead, sourceRef)
+			return "", false, false, "forbidden-step-output-source", fmt.Sprintf("caller lacks %s to verify tool step-output %q", PermStudioLibraryRead, sourceRef)
 		}
 		var td *ToolDefinition
 		if s.toolStore != nil {
 			td = s.lookupPinnedToolForStep(ctx, tenantID, refID, pinnedVer)
 			if td == nil || !EnvironmentVisibleToCaller(auth, td.EnvironmentID) || !envCompatibleForComposition(parentEnv, td.EnvironmentID) {
-				return "", false, "unresolved-step-output-contract", fmt.Sprintf("parent tool step %q (%s@%s) is unavailable in authorized scope", srcNode.NodeID, refID, pinnedVer)
+				return "", false, false, "unresolved-step-output-contract", fmt.Sprintf("parent tool step %q (%s@%s) is unavailable in authorized scope", srcNode.NodeID, refID, pinnedVer)
 			}
 			if td.FunctionalState == ToolStateDisabled || td.FunctionalState == ToolStateRetiredReference {
-				return "", false, "disabled-step-output-source", fmt.Sprintf("parent tool step %q (%s@%s) is %s", srcNode.NodeID, refID, pinnedVer, td.FunctionalState)
+				return "", false, false, "disabled-step-output-source", fmt.Sprintf("parent tool step %q (%s@%s) is %s", srcNode.NodeID, refID, pinnedVer, td.FunctionalState)
 			}
 		}
 		if oc := s.lookupPinnedToolOutputContractForStep(ctx, tenantID, refID, pinnedVer); oc != nil {
 			if !EnvironmentVisibleToCaller(auth, oc.EnvironmentID) || !envCompatibleForComposition(parentEnv, oc.EnvironmentID) {
-				return "", false, "unresolved-step-output-contract", fmt.Sprintf("tool output contract for %s@%s is restricted in caller scope", refID, pinnedVer)
+				return "", false, false, "unresolved-step-output-contract", fmt.Sprintf("tool output contract for %s@%s is restricted in caller scope", refID, pinnedVer)
 			}
 			for _, f := range oc.Fields {
 				if strings.TrimSpace(f.Name) == outputName {
 					ft := NormalizeFunctionalType(f.FunctionalType)
 					if !ft.IsValid() {
-						return "", false, "invalid-step-output-type", fmt.Sprintf("tool output %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, f.FunctionalType)
+						return "", false, false, "invalid-step-output-type", fmt.Sprintf("tool output %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, f.FunctionalType)
 					}
-					return ft, f.IsSensitive || f.Restricted || ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(f.Name), "", ""
+					return ft, f.IsSensitive || f.Restricted || ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(f.Name), f.Required, "", ""
 				}
 			}
-			return "", false, "unknown-step-output", fmt.Sprintf("tool %s@%s output contract does not declare field %q", refID, pinnedVer, outputName)
+			return "", false, false, "unknown-step-output", fmt.Sprintf("tool %s@%s output contract does not declare field %q", refID, pinnedVer, outputName)
 		}
 		if td != nil && len(td.OutputParameters) > 0 {
 			for _, op := range td.OutputParameters {
 				if strings.TrimSpace(op.Name) == outputName {
 					ft := NormalizeFunctionalType(op.Type)
 					if !ft.IsValid() {
-						return "", false, "invalid-step-output-type", fmt.Sprintf("tool output parameter %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, op.Type)
+						return "", false, false, "invalid-step-output-type", fmt.Sprintf("tool output parameter %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, op.Type)
 					}
-					return ft, ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(op.Name), "", ""
+					return ft, ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(op.Name), op.Required || op.DefaultValue != nil, "", ""
 				}
 			}
-			return "", false, "unknown-step-output", fmt.Sprintf("tool %s@%s does not declare output parameter %q", refID, pinnedVer, outputName)
+			return "", false, false, "unknown-step-output", fmt.Sprintf("tool %s@%s does not declare output parameter %q", refID, pinnedVer, outputName)
 		}
-		return "", false, "missing-step-output-contract", fmt.Sprintf("parent tool step %q (%s@%s) has no registered output contract", srcNode.NodeID, refID, pinnedVer)
+		return "", false, false, "missing-step-output-contract", fmt.Sprintf("parent tool step %q (%s@%s) has no registered output contract", srcNode.NodeID, refID, pinnedVer)
 
 	case WorkflowNodeKindSkill:
 		if !auth.HasPermission(PermStudioSkillRead) {
-			return "", false, "forbidden-step-output-source", fmt.Sprintf("caller lacks %s to verify skill step-output %q", PermStudioSkillRead, sourceRef)
+			return "", false, false, "forbidden-step-output-source", fmt.Sprintf("caller lacks %s to verify skill step-output %q", PermStudioSkillRead, sourceRef)
 		}
 		if s.skillStore == nil {
-			return "", false, "missing-step-output-contract", fmt.Sprintf("skill store unavailable to verify step-output %q", sourceRef)
+			return "", false, false, "missing-step-output-contract", fmt.Sprintf("skill store unavailable to verify step-output %q", sourceRef)
 		}
 		sk, err := s.skillStore.GetByVersion(ctx, tenantID, refID, pinnedVer)
 		if err != nil || sk == nil || !EnvironmentVisibleToCaller(auth, sk.EnvironmentID) || !envCompatibleForComposition(parentEnv, sk.EnvironmentID) {
-			return "", false, "unresolved-step-output-contract", fmt.Sprintf("parent skill step %q (%s@%s) is unavailable in authorized scope", srcNode.NodeID, refID, pinnedVer)
+			return "", false, false, "unresolved-step-output-contract", fmt.Sprintf("parent skill step %q (%s@%s) is unavailable in authorized scope", srcNode.NodeID, refID, pinnedVer)
 		}
 		if sk.FunctionalState == SkillStateDisabled || sk.FunctionalState == SkillStateRetiredReference {
-			return "", false, "disabled-step-output-source", fmt.Sprintf("parent skill step %q (%s@%s) is %s", srcNode.NodeID, refID, pinnedVer, sk.FunctionalState)
+			return "", false, false, "disabled-step-output-source", fmt.Sprintf("parent skill step %q (%s@%s) is %s", srcNode.NodeID, refID, pinnedVer, sk.FunctionalState)
 		}
 		if len(sk.OutputSchema) == 0 {
-			return "", false, "missing-step-output-contract", fmt.Sprintf("parent skill step %q (%s@%s) declares no output schema", srcNode.NodeID, refID, pinnedVer)
+			return "", false, false, "missing-step-output-contract", fmt.Sprintf("parent skill step %q (%s@%s) declares no output schema", srcNode.NodeID, refID, pinnedVer)
 		}
 		for _, p := range sk.OutputSchema {
 			if strings.TrimSpace(p.Name) == outputName {
 				ft := NormalizeFunctionalType(p.Type)
 				if !ft.IsValid() {
-					return "", false, "invalid-step-output-type", fmt.Sprintf("skill output %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, p.Type)
+					return "", false, false, "invalid-step-output-type", fmt.Sprintf("skill output %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, p.Type)
 				}
 				sens := ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(p.Name)
 				for _, om := range sk.ConsumerOutputMappings {
@@ -2770,37 +2771,37 @@ func (s *SubworkflowCompositionService) resolveParentStepOutput(
 						break
 					}
 				}
-				return ft, sens, "", ""
+				return ft, sens, p.Required || p.DefaultValue != nil, "", ""
 			}
 		}
-		return "", false, "unknown-step-output", fmt.Sprintf("skill %s@%s does not declare output %q", refID, pinnedVer, outputName)
+		return "", false, false, "unknown-step-output", fmt.Sprintf("skill %s@%s does not declare output %q", refID, pinnedVer, outputName)
 
 	case WorkflowNodeKindSubworkflow:
 		if !auth.HasPermission(PermStudioWorkflowRead) {
-			return "", false, "forbidden-step-output-source", fmt.Sprintf("caller lacks %s to verify subworkflow step-output %q", PermStudioWorkflowRead, sourceRef)
+			return "", false, false, "forbidden-step-output-source", fmt.Sprintf("caller lacks %s to verify subworkflow step-output %q", PermStudioWorkflowRead, sourceRef)
 		}
 		ug, uOK := s.resolveWorkflowGraph(ctx, auth, tenantID, refID, pinnedVer)
 		if !uOK || !envCompatibleForComposition(parentEnv, ug.EnvironmentID) ||
 			ug.LifecycleState == LifecycleStateRetired || ug.LifecycleState == LifecycleStateArchived {
-			return "", false, "unresolved-step-output-contract", fmt.Sprintf("parent subworkflow step %q (%s@%s) is unavailable in authorized scope", srcNode.NodeID, refID, pinnedVer)
+			return "", false, false, "unresolved-step-output-contract", fmt.Sprintf("parent subworkflow step %q (%s@%s) is unavailable in authorized scope", srcNode.NodeID, refID, pinnedVer)
 		}
 		uc, err := s.refStore.GetContract(ctx, tenantID, refID, pinnedVer)
 		if err != nil || uc == nil || !EnvironmentVisibleToCaller(auth, uc.EnvironmentID) || !envCompatibleForComposition(parentEnv, uc.EnvironmentID) ||
 			uc.LifecycleState == LifecycleStateRetired || uc.LifecycleState == LifecycleStateArchived {
-			return "", false, "missing-step-output-contract", fmt.Sprintf("parent subworkflow step %q (%s@%s) has no accessible I/O contract", srcNode.NodeID, refID, pinnedVer)
+			return "", false, false, "missing-step-output-contract", fmt.Sprintf("parent subworkflow step %q (%s@%s) has no accessible I/O contract", srcNode.NodeID, refID, pinnedVer)
 		}
 		for _, p := range uc.Outputs {
 			if strings.TrimSpace(p.Name) == outputName {
 				ft := NormalizeFunctionalType(string(p.FunctionalType))
 				if !ft.IsValid() {
-					return "", false, "invalid-step-output-type", fmt.Sprintf("subworkflow output %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, p.FunctionalType)
+					return "", false, false, "invalid-step-output-type", fmt.Sprintf("subworkflow output %q on %s@%s has invalid functional type %q", outputName, refID, pinnedVer, p.FunctionalType)
 				}
-				return ft, p.Sensitive || ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(p.Name), "", ""
+				return ft, p.Sensitive || ft == FunctionalTypeSecretRef || looksLikeSensitiveParamName(p.Name), p.Required || p.HasExplicitDefault, "", ""
 			}
 		}
-		return "", false, "unknown-step-output", fmt.Sprintf("subworkflow %s@%s contract does not declare output %q", refID, pinnedVer, outputName)
+		return "", false, false, "unknown-step-output", fmt.Sprintf("subworkflow %s@%s contract does not declare output %q", refID, pinnedVer, outputName)
 	}
-	return "", false, "unsupported-step-output-source", fmt.Sprintf("parent step %q of kind %q cannot supply step-output %q", srcNode.NodeID, srcNode.Kind, sourceRef)
+	return "", false, false, "unsupported-step-output-source", fmt.Sprintf("parent step %q of kind %q cannot supply step-output %q", srcNode.NodeID, srcNode.Kind, sourceRef)
 }
 
 // -------------------------------------------------------------------------
@@ -2829,12 +2830,16 @@ func (s *SubworkflowCompositionService) outgoingSubworkflowEdges(
 	edges := make([]subworkflowEdge, 0)
 	unresolved := make([]string, 0)
 	seen := make(map[string]bool)
+	coveredStepTarget := make(map[string]bool)
 
 	addEdge := func(e subworkflowEdge) {
 		k := e.targetWF + "|" + e.targetVer + "|" + e.refID + "|" + e.nodeID
 		if !seen[k] {
 			seen[k] = true
 			edges = append(edges, e)
+		}
+		if e.refID != "" && e.nodeID != "" {
+			coveredStepTarget[e.targetWF+"|"+e.targetVer+"|"+e.nodeID] = true
 		}
 	}
 
@@ -2881,6 +2886,9 @@ func (s *SubworkflowCompositionService) outgoingSubworkflowEdges(
 				if tg, tok := s.resolveWorkflowGraph(ctx, auth, tenantID, tWF, ""); tok && envCompatibleForComposition(parentEnv, tg.EnvironmentID) {
 					tVer = tg.BaseVersion
 				}
+			}
+			if coveredStepTarget[tWF+"|"+tVer+"|"+sn.NodeID] {
+				continue
 			}
 			addEdge(subworkflowEdge{
 				targetWF:  tWF,
@@ -3083,6 +3091,8 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 		}
 
 		pos := len(chain)
+		edgeRefPos := len(edgeRefs)
+		edgeNodePos := len(edgeNodes)
 		onStackVer[cur] = pos
 		onStackWF[cur.wfID] = pos
 		chain = append(chain, curLabel)
@@ -3117,8 +3127,8 @@ func (s *SubworkflowCompositionService) detectSubworkflowRecursion(
 		delete(onStackVer, cur)
 		delete(onStackWF, cur.wfID)
 		chain = chain[:pos]
-		edgeRefs = edgeRefs[:pos]
-		edgeNodes = edgeNodes[:pos]
+		edgeRefs = edgeRefs[:edgeRefPos]
+		edgeNodes = edgeNodes[:edgeNodePos]
 		if !foundCycle && !report.TraversalTruncated {
 			memoSummary[cur] = recursionNodeSummary{
 				maxHeight:    myMaxHeight,
@@ -3628,6 +3638,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 
 			effectiveParentType := m.ParentFunctionalType
 			effectiveParentSensitive := m.Sensitive || m.ParentSourceKind == SubworkflowSourceSecretRef
+			sourceGuaranteed := true
 			switch m.ParentSourceKind {
 			case SubworkflowSourceWorkflowInput:
 				if parentContract == nil {
@@ -3653,6 +3664,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 				}
 				effectiveParentType = pSpec.FunctionalType
 				effectiveParentSensitive = pSpec.Sensitive || pSpec.FunctionalType == FunctionalTypeSecretRef
+				sourceGuaranteed = pSpec.Required || pSpec.HasExplicitDefault
 				if NormalizeFunctionalType(string(m.ParentFunctionalType)) != NormalizeFunctionalType(string(pSpec.FunctionalType)) {
 					incompatible = true
 					a.InputFindings = append(a.InputFindings, ValidationIssue{
@@ -3673,7 +3685,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 				}
 
 			case SubworkflowSourceStepOutput:
-				stepFT, stepSensitive, errCode, errMsg := s.resolveParentStepOutput(ctx, auth, tenantID, parentEnv, parentGraph, ref, m.ParentSourceRef)
+				stepFT, stepSensitive, stepGuaranteed, errCode, errMsg := s.resolveParentStepOutput(ctx, auth, tenantID, parentEnv, parentGraph, ref, m.ParentSourceRef)
 				if errCode != "" {
 					incompatible = true
 					a.InputFindings = append(a.InputFindings, ValidationIssue{
@@ -3686,6 +3698,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 				}
 				effectiveParentType = stepFT
 				effectiveParentSensitive = stepSensitive || stepFT == FunctionalTypeSecretRef
+				sourceGuaranteed = stepGuaranteed
 				if NormalizeFunctionalType(string(m.ParentFunctionalType)) != NormalizeFunctionalType(string(stepFT)) {
 					incompatible = true
 					a.InputFindings = append(a.InputFindings, ValidationIssue{
@@ -3705,7 +3718,6 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 					})
 				}
 			}
-			mappedInputs[m.TargetSubworkflowInput] = m
 
 			if !areFunctionalTypesCompatible(effectiveParentType, spec.FunctionalType) {
 				incompatible = true
@@ -3725,6 +3737,17 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 					Code:     "sensitive-input-downgrade",
 				})
 			}
+			if spec.Required && !spec.HasExplicitDefault && !sourceGuaranteed {
+				incompatible = true
+				a.InputFindings = append(a.InputFindings, ValidationIssue{
+					Field:    "input_mappings." + m.TargetSubworkflowInput,
+					Message:  fmt.Sprintf("required subworkflow input %q without explicit default cannot be bound from optional %s source %q without a guaranteed value or default", spec.Name, m.ParentSourceKind, m.ParentSourceRef),
+					Severity: SeverityError,
+					Code:     "optional-source-for-required-input",
+				})
+				continue
+			}
+			mappedInputs[m.TargetSubworkflowInput] = m
 		}
 		for _, spec := range childContract.Inputs {
 			if spec.Required && !spec.HasExplicitDefault {
