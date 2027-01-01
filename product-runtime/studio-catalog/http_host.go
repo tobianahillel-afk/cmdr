@@ -183,7 +183,13 @@ func NewStudioHTTPHandler(cfg StudioHTTPConfig) (http.Handler, error) {
 				}
 				return nil, nil
 			})
+		if h.cfg.ToolOutputSvc != nil {
+			sw.WithOutputContractStore(h.cfg.ToolOutputSvc.contracts)
+		}
 		h.cfg.SubworkflowSvc = sw
+	}
+	if h.cfg.SubworkflowSvc != nil && h.cfg.ToolOutputSvc != nil && h.cfg.SubworkflowSvc.outputContractStore == nil {
+		h.cfg.SubworkflowSvc.WithOutputContractStore(h.cfg.ToolOutputSvc.contracts)
 	}
 	if h.cfg.WorkflowGraphSvc != nil && h.cfg.SubworkflowSvc != nil {
 		h.cfg.WorkflowGraphSvc.WithSubworkflowCompositionService(h.cfg.SubworkflowSvc)

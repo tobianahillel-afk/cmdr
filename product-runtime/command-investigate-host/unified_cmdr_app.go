@@ -403,6 +403,7 @@ func NewUnifiedCMDRWorkspaceWithClock(dir string, nowFn func() time.Time) (*Unif
 	subworkflowSvc := studiocatalog.NewSubworkflowCompositionService(subworkflowRefStore, workflowGraphStore).
 		WithCatalogStore(stdUnified.CatalogStore()).
 		WithToolStore(stdUnified.ToolStore()).
+		WithOutputContractStore(outStore).
 		WithSkillStore(skillStore).
 		WithToolCallStore(callStore).
 		WithClock(nowFn)

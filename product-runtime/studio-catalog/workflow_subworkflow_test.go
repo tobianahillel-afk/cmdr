@@ -21,6 +21,9 @@ type subworkflowFixture struct {
 	dir         string
 	now         time.Time
 	clock       func() time.Time
+	toolStore   ToolStore
+	outStore    *FileToolOutputContractStore
+	skillStore  *FileSkillStore
 	graphStore  *FileWorkflowGraphStore
 	refStore    *FileSubworkflowRefStore
 	graphSvc    *WorkflowGraphService
@@ -86,6 +89,7 @@ func newSubworkflowFixture(t *testing.T) *subworkflowFixture {
 	subSvc := NewSubworkflowCompositionService(refStore, graphStore).
 		WithCatalogStore(unified.CatalogStore()).
 		WithToolStore(unified.ToolStore()).
+		WithOutputContractStore(outStore).
 		WithSkillStore(skillStore).
 		WithToolCallStore(callStore).
 		WithClock(clock)
@@ -154,6 +158,9 @@ func newSubworkflowFixture(t *testing.T) *subworkflowFixture {
 		dir:         dir,
 		now:         now,
 		clock:       clock,
+		toolStore:   unified.ToolStore(),
+		outStore:    outStore,
+		skillStore:  skillStore,
 		graphStore:  graphStore,
 		refStore:    refStore,
 		graphSvc:    graphSvc,
@@ -3238,5 +3245,384 @@ func TestCAPSTD024_CodexRound5RemediationRegressions(t *testing.T) {
 		!fpAfterJSON.FailurePropagation.PropagatePartialFailure ||
 		fpAfterJSON.FailurePropagation.EscalationNote != "Escalate partial failures to SOC Tier-2" {
 		t.Fatalf("Codex R6 P2 #2 flat JSON update reset omitted failure policy fields: %+v", fpAfterJSON.FailurePropagation)
+	}
+}
+
+func TestCAPSTD024_CodexRound7StepOutputValidationRegressions(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+	auth := NewAuthContext("designer-r7", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioSkillRead, PermStudioWorkflowRead,
+		PermStudioWorkflowManage, PermCmdrStudioVersionRead, PermCmdrStudioVersionManage).
+		WithEnvironment("env-prod", "env-prod")
+	authNoLib := NewAuthContext("nolib-r7", "tenant-a", []string{"tenant-a"},
+		PermStudioSkillRead, PermStudioWorkflowRead, PermStudioWorkflowManage, PermCmdrStudioVersionRead).
+		WithEnvironment("env-prod", "env-prod")
+	authNoSkill := NewAuthContext("noskill-r7", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage, PermCmdrStudioVersionRead).
+		WithEnvironment("env-prod", "env-prod")
+
+	hasFindingCode := func(issues []ValidationIssue, code string) bool {
+		for _, is := range issues {
+			if is.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Seed Tools (one with explicit ToolOutputContract, one with ToolDefinition.OutputParameters fallback, one disabled)
+	seedTool := func(id, ver string, state ToolFunctionalState, outs []Parameter) {
+		t.Helper()
+		td := &ToolDefinition{
+			ID:               id,
+			TenantID:         "tenant-a",
+			EnvironmentID:    "env-prod",
+			Name:             id,
+			DisplayName:      id,
+			Version:          VersionInfo{SemVer: ver},
+			FunctionalState:  state,
+			OutputParameters: outs,
+		}
+		if err := f.toolStore.Put(ctx, td); err != nil {
+			t.Fatalf("put tool %s: %v", id, err)
+		}
+	}
+	seedTool("tool-enrich", "1.0.0", ToolStateAvailableReference, nil)
+	if err := f.outStore.Put(ctx, ToolOutputContract{
+		ToolID:        "tool-enrich",
+		ToolVersion:   "1.0.0",
+		TenantID:      "tenant-a",
+		EnvironmentID: "env-prod",
+		Fields: []OutputFieldDefinition{
+			{Name: "risk_score", FunctionalType: "integer", Required: true},
+			{Name: "session_token", FunctionalType: "string", Required: true, IsSensitive: true},
+		},
+	}); err != nil {
+		t.Fatalf("put ToolOutputContract: %v", err)
+	}
+	seedTool("tool-fallback", "1.0.0", ToolStateAvailableReference, []Parameter{
+		{Name: "hostname", Type: "string", Required: true},
+	})
+	seedTool("tool-disabled", "1.0.0", ToolStateDisabled, []Parameter{
+		{Name: "out_x", Type: "string"},
+	})
+	seedTool("tool-nocontract", "1.0.0", ToolStateAvailableReference, nil)
+
+	// Seed Skills (active with OutputSchema + sensitive mapping, active without OutputSchema, disabled)
+	seedSkill := func(id, ver string, state SkillFunctionalState, outs []Parameter, outMaps []SkillConsumerOutputMapping) {
+		t.Helper()
+		sk := &SkillDefinition{
+			ID:                     id,
+			TenantID:               "tenant-a",
+			EnvironmentID:          "env-prod",
+			Name:                   id,
+			DisplayName:            id,
+			Version:                VersionInfo{SemVer: ver},
+			FunctionalState:        state,
+			Revision:               1,
+			OutputSchema:           outs,
+			ConsumerOutputMappings: outMaps,
+		}
+		if err := f.skillStore.Create(ctx, sk); err != nil {
+			t.Fatalf("create skill %s: %v", id, err)
+		}
+	}
+	seedSkill("skill-triage", "1.0.0", SkillStateAvailable,
+		[]Parameter{
+			{Name: "verdict_summary", Type: "string", Required: true},
+			{Name: "analyst_note", Type: "string", Required: false},
+		},
+		[]SkillConsumerOutputMapping{
+			{SkillOutputName: "analyst_note", ConsumerProduct: "Investigate", ConsumerField: "case_note", FunctionalType: "string", IsSensitive: true},
+		},
+	)
+	seedSkill("skill-empty-out", "1.0.0", SkillStateAvailable, nil, nil)
+	seedSkill("skill-disabled", "1.0.0", SkillStateDisabled, []Parameter{{Name: "v", Type: "string"}}, nil)
+
+	// Seed Upstream Subworkflow, Target Subworkflow, and Parent Workflow Graph with rich upstream/downstream DAG
+	f.seedWorkflow("wf-r7-upstream", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-r7-target", "1.0.0", "env-prod", nil, nil)
+	seedContract := func(wfID, ver string, ins, outs []SubworkflowParamSpec, fms []string) {
+		t.Helper()
+		if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, auth, RegisterWorkflowIOContractRequest{
+			TenantRef:     "tenant-a",
+			EnvironmentID: "env-prod",
+			WorkflowID:    wfID,
+			BaseVersion:   ver,
+			Inputs:        ins,
+			Outputs:       outs,
+			FailureModes:  fms,
+			Reason:        "Seed R7 I/O contract",
+		}); errE != nil {
+			t.Fatalf("RegisterWorkflowIOContract(%s@%s): %v", wfID, ver, errE)
+		}
+	}
+	seedContract("wf-r7-upstream", "1.0.0",
+		[]SubworkflowParamSpec{{Name: "in_x", FunctionalType: FunctionalTypeString, Required: true}},
+		[]SubworkflowParamSpec{
+			{Name: "enriched_count", FunctionalType: FunctionalTypeInteger, Required: true},
+			{Name: "secret_ticket", FunctionalType: FunctionalTypeString, Sensitive: true},
+		},
+		[]string{"timeout"},
+	)
+	seedContract("wf-r7-target", "1.0.0",
+		[]SubworkflowParamSpec{
+			{Name: "score_in", FunctionalType: FunctionalTypeInteger, Required: true},
+			{Name: "summary_in", FunctionalType: FunctionalTypeString, Required: true},
+			{Name: "count_in", FunctionalType: FunctionalTypeInteger, Required: true},
+			{Name: "host_in", FunctionalType: FunctionalTypeString, Required: true},
+			{Name: "secret_in", FunctionalType: FunctionalTypeString, Required: true, Sensitive: true},
+		},
+		[]SubworkflowParamSpec{{Name: "final_verdict", FunctionalType: FunctionalTypeString}},
+		[]string{"timeout"},
+	)
+
+	if _, _, errEnv := f.graphSvc.CreateWorkflowGraph(ctx, auth, CreateWorkflowGraphRequest{
+		TenantRef:     "tenant-a",
+		EnvironmentID: "env-prod",
+		WorkflowID:    "wf-r7-parent",
+		Name:          "R7 Parent",
+		DisplayName:   "R7 Parent",
+		BaseVersion:   "1.0.0",
+		Owner:         Owner{OwnerID: "designer-r7", OwnerName: "Designer R7", OwnerType: "user", DisplayName: "Designer R7"},
+		Nodes: []WorkflowStepNode{
+			{NodeID: "step-tool", Kind: WorkflowNodeKindTool, Label: "Enrich Tool", IsStartCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-enrich", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-tool-fb", Kind: WorkflowNodeKindTool, Label: "Fallback Tool", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-fallback", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-skill", Kind: WorkflowNodeKindSkill, Label: "Triage Skill", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSkill, RefID: "skill-triage", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-up-sub", Kind: WorkflowNodeKindSubworkflow, Label: "Upstream Sub", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r7-upstream", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-cond", Kind: WorkflowNodeKindCondition, Label: "Branch Gate"},
+			{NodeID: "step-disabled", Kind: WorkflowNodeKindTool, Label: "Disabled Step", Disabled: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-fallback", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-tool-dis", Kind: WorkflowNodeKindTool, Label: "Disabled Tool Ref", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-disabled", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-tool-nc", Kind: WorkflowNodeKindTool, Label: "NoContract Tool", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-nocontract", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-skill-empty", Kind: WorkflowNodeKindSkill, Label: "EmptyOut Skill", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSkill, RefID: "skill-empty-out", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-skill-dis", Kind: WorkflowNodeKindSkill, Label: "Disabled Skill Ref", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSkill, RefID: "skill-disabled", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-target", Kind: WorkflowNodeKindSubworkflow, Label: "Target Sub", Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r7-target", PinnedVersion: "1.0.0"}},
+			{NodeID: "step-after", Kind: WorkflowNodeKindTool, Label: "Downstream Tool", IsTerminalCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-fallback", PinnedVersion: "1.0.0"}},
+		},
+		Edges: []WorkflowDependencyEdge{
+			{EdgeID: "e1", FromNodeID: "step-tool", ToNodeID: "step-tool-fb", Kind: WorkflowEdgeKindRequired, Required: true},
+			{EdgeID: "e2", FromNodeID: "step-tool-fb", ToNodeID: "step-skill", Kind: WorkflowEdgeKindRequired, Required: true},
+			{EdgeID: "e3", FromNodeID: "step-skill", ToNodeID: "step-up-sub", Kind: WorkflowEdgeKindRequired, Required: true},
+			{EdgeID: "e4", FromNodeID: "step-up-sub", ToNodeID: "step-cond", Kind: WorkflowEdgeKindRequired, Required: true},
+			{EdgeID: "e5", FromNodeID: "step-cond", ToNodeID: "step-target", Kind: WorkflowEdgeKindRequired, Required: true},
+			{EdgeID: "e6", FromNodeID: "step-target", ToNodeID: "step-after", Kind: WorkflowEdgeKindRequired, Required: true},
+			{EdgeID: "e7", FromNodeID: "step-tool-dis", ToNodeID: "step-target", Kind: WorkflowEdgeKindOptional},
+			{EdgeID: "e8", FromNodeID: "step-tool-nc", ToNodeID: "step-target", Kind: WorkflowEdgeKindOptional},
+			{EdgeID: "e9", FromNodeID: "step-skill-empty", ToNodeID: "step-target", Kind: WorkflowEdgeKindOptional},
+			{EdgeID: "e10", FromNodeID: "step-skill-dis", ToNodeID: "step-target", Kind: WorkflowEdgeKindOptional},
+		},
+		Reason: "Seed R7 parent graph",
+	}); errEnv != nil {
+		t.Fatalf("CreateWorkflowGraph wf-r7-parent: %v", errEnv)
+	}
+
+	// 1. Valid step-output bindings across ToolOutputContract, ToolDefinition.OutputParameters fallback, Skill.OutputSchema, and Upstream Subworkflow Contract -> COMPATIBLE!
+	validMappings := []SubworkflowInputMapping{
+		{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool.risk_score", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score_in", Required: true},
+		{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-skill.verdict_summary", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in", Required: true},
+		{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-up-sub.enriched_count", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "count_in", Required: true},
+		{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool-fb.hostname", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_in", Required: true},
+		{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool.session_token", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "secret_in", Required: true, Sensitive: true},
+	}
+	asmValid, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, auth, ValidateSubworkflowReferenceRequest{
+		TenantRef:            "tenant-a",
+		EnvironmentID:        "env-prod",
+		ParentWorkflowID:     "wf-r7-parent",
+		ParentBaseVersion:    "1.0.0",
+		StepNodeID:           "step-target",
+		ReferencedWorkflowID: "wf-r7-target",
+		PinnedVersion:        "1.0.0",
+		InputMappings:        validMappings,
+	})
+	if errEnv != nil || asmValid.State != SubworkflowStateCompatible || asmValid.ReadinessBlocked {
+		t.Fatalf("expected valid upstream step-output bindings to be compatible, got state=%v blocked=%v findings=%+v err=%v", asmValid.State, asmValid.ReadinessBlocked, asmValid.InputFindings, errEnv)
+	}
+
+	// 2. Nonexistent step-output MUST fail closed AND NOT satisfy required child input (both subworkflow validation AND parent /studio/workflows/graphs/validate blocked!)
+	addBadRef, errEnv := f.subSvc.AddSubworkflowReference(ctx, auth, AddSubworkflowReferenceRequest{
+		TenantRef:            "tenant-a",
+		EnvironmentID:        "env-prod",
+		ParentWorkflowID:     "wf-r7-parent",
+		ParentBaseVersion:    "1.0.0",
+		StepNodeID:           "step-target",
+		ReferencedWorkflowID: "wf-r7-target",
+		PinnedVersion:        "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-nonexistent.risk_score", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score_in", Required: true},
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-skill.verdict_summary", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in", Required: true},
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-up-sub.enriched_count", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "count_in", Required: true},
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool-fb.hostname", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_in", Required: true},
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool.session_token", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "secret_in", Required: true, Sensitive: true},
+		},
+		Reason: "Add reference with nonexistent step-output source",
+	})
+	if errEnv != nil {
+		t.Fatalf("AddSubworkflowReference: %v", errEnv)
+	}
+	if addBadRef.Assessment.State != SubworkflowStateIncompatible || !addBadRef.Assessment.ReadinessBlocked ||
+		!hasFindingCode(addBadRef.Assessment.InputFindings, "unknown-parent-step-node") ||
+		!hasFindingCode(addBadRef.Assessment.InputFindings, "missing-required-subworkflow-input") {
+		t.Fatalf("Codex R7 P2: nonexistent step-output must fail closed and leave required input unbound, got state=%v blocked=%v findings=%+v",
+			addBadRef.Assessment.State, addBadRef.Assessment.ReadinessBlocked, addBadRef.Assessment.InputFindings)
+	}
+	parentGraphVal, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, auth, ValidateWorkflowGraphRequest{
+		TenantRef:     "tenant-a",
+		EnvironmentID: "env-prod",
+		WorkflowID:    "wf-r7-parent",
+		BaseVersion:   "1.0.0",
+	})
+	if errEnv != nil || !parentGraphVal.ReadinessBlocked {
+		t.Fatalf("Codex R7 P2: parent graph readiness MUST be blocked when subworkflow has nonexistent step-output, got blocked=%v err=%v", parentGraphVal.ReadinessBlocked, errEnv)
+	}
+
+	// 3. Matrix of adversarial step-output rejection cases (syntax, disabled, self, downstream, condition, type spoof, sensitivity downgrade, unknown outputs, missing contracts, RBAC)
+	cases := []struct {
+		name      string
+		caller    AuthContext
+		mappings  []SubworkflowInputMapping
+		wantCodes []string
+	}{
+		{
+			name:   "invalid-format-no-dot",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "nodotstep", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score_in"},
+			},
+			wantCodes: []string{"invalid-step-output-ref", "missing-required-subworkflow-input"},
+		},
+		{
+			name:   "disabled-parent-step",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-disabled.hostname", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_in"},
+			},
+			wantCodes: []string{"disabled-parent-step-node"},
+		},
+		{
+			name:   "self-step-output",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-target.final_verdict", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in"},
+			},
+			wantCodes: []string{"self-step-output-source"},
+		},
+		{
+			name:   "downstream-not-upstream",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-after.hostname", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_in"},
+			},
+			wantCodes: []string{"step-output-not-upstream"},
+		},
+		{
+			name:   "unsupported-condition-kind",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-cond.branch", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in"},
+			},
+			wantCodes: []string{"unsupported-step-output-source"},
+		},
+		{
+			name:   "tool-type-spoof-and-sensitive-downgrade-and-unknown-field",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool.risk_score", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in"},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool.session_token", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "secret_in", Sensitive: false},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool.missing_field", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score_in"},
+			},
+			wantCodes: []string{"step-output-type-mismatch", "input-type-mismatch", "sensitive-step-output-downgrade", "unknown-step-output"},
+		},
+		{
+			name:   "tool-disabled-and-missing-contract-and-fallback-unknown",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool-dis.out_x", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in"},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool-nc.any_out", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_in"},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool-fb.missing_fb", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score_in"},
+			},
+			wantCodes: []string{"disabled-step-output-source", "missing-step-output-contract", "unknown-step-output"},
+		},
+		{
+			name:   "skill-unknown-empty-disabled-and-sensitive-downgrade",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-skill.no_such_out", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in"},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-skill.analyst_note", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "secret_in", Sensitive: false},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-skill-empty.v", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "host_in"},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-skill-dis.v", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score_in"},
+			},
+			wantCodes: []string{"unknown-step-output", "sensitive-step-output-downgrade", "missing-step-output-contract", "disabled-step-output-source"},
+		},
+		{
+			name:   "subworkflow-unknown-and-sensitive-downgrade",
+			caller: auth,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-up-sub.no_such_out", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "count_in"},
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-up-sub.secret_ticket", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "secret_in", Sensitive: false},
+			},
+			wantCodes: []string{"unknown-step-output", "sensitive-step-output-downgrade"},
+		},
+		{
+			name:   "rbac-no-skill-read-blocks-skill-step-output",
+			caller: authNoSkill,
+			mappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-skill.verdict_summary", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "summary_in"},
+			},
+			wantCodes: []string{"forbidden-step-output-source"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			asm, errE := f.subSvc.ValidateSubworkflowReference(ctx, tc.caller, ValidateSubworkflowReferenceRequest{
+				TenantRef:            "tenant-a",
+				EnvironmentID:        "env-prod",
+				ParentWorkflowID:     "wf-r7-parent",
+				ParentBaseVersion:    "1.0.0",
+				StepNodeID:           "step-target",
+				ReferencedWorkflowID: "wf-r7-target",
+				PinnedVersion:        "1.0.0",
+				InputMappings:        tc.mappings,
+			})
+			if errE != nil {
+				t.Fatalf("unexpected error: %v", errE)
+			}
+			if asm.State != SubworkflowStateIncompatible || !asm.ReadinessBlocked {
+				t.Fatalf("expected incompatible+blocked, got state=%v blocked=%v findings=%+v", asm.State, asm.ReadinessBlocked, asm.InputFindings)
+			}
+			for _, want := range tc.wantCodes {
+				if !hasFindingCode(asm.InputFindings, want) {
+					t.Fatalf("expected finding code %q in %+v", want, asm.InputFindings)
+				}
+			}
+		})
+	}
+
+	// 4. Service entry RBAC rejects callers lacking PermStudioLibraryRead, and defense-in-depth helper guards nil parent / missing perms.
+	if _, errE := f.subSvc.ValidateSubworkflowReference(ctx, authNoLib, ValidateSubworkflowReferenceRequest{
+		TenantRef:            "tenant-a",
+		EnvironmentID:        "env-prod",
+		ParentWorkflowID:     "wf-r7-parent",
+		ParentBaseVersion:    "1.0.0",
+		StepNodeID:           "step-target",
+		ReferencedWorkflowID: "wf-r7-target",
+		PinnedVersion:        "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-tool.risk_score", ParentFunctionalType: FunctionalTypeInteger, TargetSubworkflowInput: "score_in"},
+		},
+	}); errE == nil || errE.Code != ErrorCodePermissionDenied {
+		t.Fatalf("expected permission-denied for authNoLib, got %v", errE)
+	}
+	parentRec, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-r7-parent", "1.0.0")
+	probeRef := &SubworkflowReference{StepNodeID: "step-target"}
+	if _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, auth, "tenant-a", "env-prod", nil, probeRef, "step-tool.risk_score"); code != "missing-parent-workflow-graph" {
+		t.Fatalf("expected missing-parent-workflow-graph, got %q", code)
+	}
+	if _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, authNoLib, "tenant-a", "env-prod", parentRec, probeRef, "step-tool.risk_score"); code != "forbidden-step-output-source" {
+		t.Fatalf("expected forbidden-step-output-source for tool without library read, got %q", code)
+	}
+	if _, _, code, _ := f.subSvc.resolveParentStepOutput(ctx, f.authNoWF, "tenant-a", "env-prod", parentRec, probeRef, "step-up-sub.enriched_count"); code != "forbidden-step-output-source" {
+		t.Fatalf("expected forbidden-step-output-source for subworkflow without workflow read, got %q", code)
 	}
 }
