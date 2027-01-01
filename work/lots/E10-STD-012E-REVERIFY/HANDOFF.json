@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:30881bbf2542f0a9939b7cc808d8d9693d0edc9da77aba2f4b4f2844fa381244",
+  "runtime_tree_digest": "sha256:bd7630c1097854393daa873a1ff79aa7cc17839f4dbdcf8ea5e066d3cbdbffb4",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -26,10 +26,10 @@
       "go -C tools/cmdr-dev run . security-test-audit --root ../.. --measure --json"
     ],
     "test_results": {
-      "passed": 351,
+      "passed": 352,
       "failed": 0,
       "skipped": 0,
-      "runtime_global_coverage_percent": 90.72,
+      "runtime_global_coverage_percent": 90.73,
       "sast_findings": 0,
       "sca_actionable_findings": 0
     },
@@ -41,7 +41,7 @@
   },
   "invariants": [
     "historical E10-STD-012A-IO/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:30881bbf2542f0a9939b7cc808d8d9693d0edc9da77aba2f4b4f2844fa381244 matches current product-runtime/studio-catalog tree",
+    "in-flight runtime_tree_digest sha256:bd7630c1097854393daa873a1ff79aa7cc17839f4dbdcf8ea5e066d3cbdbffb4 matches current product-runtime/studio-catalog tree",
     "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge CAP-STD-024 main SHA in follow-up settlement PR"
   ],
   "product_spec_mutated": false,
