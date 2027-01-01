@@ -1364,13 +1364,15 @@ type WorkflowGraphService struct {
 	skillStore     SkillStore
 	catalogStore   Store
 	toolCallStore  ToolCallStore
+	subworkflowSvc *SubworkflowCompositionService
 	returnResolver SkillReturnAuthorizerResolver
 	now            func() time.Time
 	seq            uint64
 
-	mu      sync.RWMutex
-	audit   []WorkflowGraphAuditRecord
-	metrics map[workflowGraphMetricKey]*WorkflowGraphMetrics
+	mu          sync.RWMutex
+	supersedeMu sync.Mutex
+	audit       []WorkflowGraphAuditRecord
+	metrics     map[workflowGraphMetricKey]*WorkflowGraphMetrics
 }
 
 // NewWorkflowGraphService creates a CAP-STD-020 WorkflowGraphService.
@@ -1397,6 +1399,19 @@ func (s *WorkflowGraphService) WithCatalogStore(st Store) *WorkflowGraphService 
 func (s *WorkflowGraphService) WithToolCallStore(st ToolCallStore) *WorkflowGraphService {
 	if s != nil {
 		s.toolCallStore = st
+	}
+	return s
+}
+
+func (s *WorkflowGraphService) WithSubworkflowCompositionService(sw *SubworkflowCompositionService) *WorkflowGraphService {
+	if s != nil {
+		s.subworkflowSvc = sw
+		if sw != nil {
+			sw.WithLiveStructuralGraphEvalFunc(func(ctx context.Context, auth AuthContext, rec *WorkflowGraphRecord, corrID string) (WorkflowGraphState, bool) {
+				asm := s.evaluateGraphInternal(ctx, auth, rec, corrID, false)
+				return asm.GraphState, asm.ReadinessBlocked
+			})
+		}
 	}
 	return s
 }
@@ -1904,6 +1919,16 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 	rec *WorkflowGraphRecord,
 	corrID string,
 ) *WorkflowGraphValidationAssessment {
+	return s.evaluateGraphInternal(ctx, auth, rec, corrID, true)
+}
+
+func (s *WorkflowGraphService) evaluateGraphInternal(
+	ctx context.Context,
+	auth AuthContext,
+	rec *WorkflowGraphRecord,
+	corrID string,
+	includeSubworkflowComposition bool,
+) *WorkflowGraphValidationAssessment {
 	started := time.Now()
 	now := s.nowUTC()
 	out := &WorkflowGraphValidationAssessment{
@@ -1975,6 +2000,7 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 		}
 	}
 
+	flaggedSubwfNodes := make(map[string]bool)
 	for _, nid := range sortedNodeIDs {
 		n := nodeByID[nid]
 		if n.GroupID != "" && !groupIDs[n.GroupID] {
@@ -1989,6 +2015,9 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 		if refIncomplete {
 			hasIncomplete = true
 			addIssue("nodes."+nid, finding.Status, "error", finding.Reason)
+			if n.Kind == WorkflowNodeKindSubworkflow {
+				flaggedSubwfNodes[nid] = true
+			}
 		}
 		if refSelfCycle {
 			hasSelfSubworkflowCycle = true
@@ -1999,6 +2028,65 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 				EdgeIDs: []string{},
 			})
 			addIssue("nodes."+nid, "self-subworkflow-cycle", "error", finding.Reason)
+			if n.Kind == WorkflowNodeKindSubworkflow {
+				flaggedSubwfNodes[nid] = true
+			}
+		}
+	}
+
+	// 1b. Incorporate CAP-STD-024 subworkflow composition readiness failures (incompatible I/O/contracts,
+	// transitive/cross-version recursion cycles, unresolved refs, unacknowledged deprecations) into parent readiness.
+	var subwfCycleReasons []string
+	var subwfIncompleteReasons []string
+	if includeSubworkflowComposition && s.subworkflowSvc != nil && rec.LifecycleState != LifecycleStateSuperseded && rec.GraphState != WorkflowGraphStateSuperseded {
+		subAsms, subErr := s.subworkflowSvc.evaluateParentCompositionForGraph(ctx, auth, rec, flaggedSubwfNodes, corrID)
+		if subErr != nil {
+			hasIncomplete = true
+			msg := fmt.Sprintf("Failed to evaluate subworkflow composition readiness: %v", subErr)
+			addIssue("subworkflows", "subworkflow-store-error", "error", msg)
+			subwfIncompleteReasons = append(subwfIncompleteReasons, msg)
+		} else {
+			for _, sa := range subAsms {
+				if !sa.ReadinessBlocked {
+					continue
+				}
+				key := sa.ReferenceID
+				if key == "" {
+					key = sa.StepNodeID
+				}
+				if key == "" {
+					key = sa.ReferencedWorkflowID
+				}
+				detail := strings.Join(sa.BlockReasons, "; ")
+				if detail == "" {
+					detail = fmt.Sprintf("subworkflow state %q blocks readiness", sa.State)
+				}
+				msg := fmt.Sprintf("Subworkflow reference %s (%s@%s) is %s: %s", key, sa.ReferencedWorkflowID, sa.PinnedVersion, sa.State, detail)
+				if sa.State == SubworkflowStateRecursionInvalid {
+					hasSelfSubworkflowCycle = true
+					var cycNodes []string
+					if sa.StepNodeID != "" {
+						if _, ok := nodeByID[sa.StepNodeID]; ok {
+							out.CycleNodeIDs = append(out.CycleNodeIDs, sa.StepNodeID)
+							cycNodes = append(cycNodes, sa.StepNodeID)
+						}
+					}
+					if len(cycNodes) == 0 && len(sa.RecursionReport.Cycles) > 0 {
+						cycNodes = append([]string(nil), sa.RecursionReport.Cycles[0].WorkflowVersionChain...)
+					}
+					out.Cycles = append(out.Cycles, WorkflowGraphCycle{
+						CycleID: "cycle-subworkflow-composition-" + key,
+						NodeIDs: cycNodes,
+						EdgeIDs: []string{},
+					})
+					addIssue("subworkflows."+key, "subworkflow-recursion-invalid", "error", msg)
+					subwfCycleReasons = append(subwfCycleReasons, msg)
+				} else {
+					hasIncomplete = true
+					addIssue("subworkflows."+key, "subworkflow-"+string(sa.State), "error", msg)
+					subwfIncompleteReasons = append(subwfIncompleteReasons, msg)
+				}
+			}
 		}
 	}
 
@@ -2216,11 +2304,13 @@ func (s *WorkflowGraphService) evaluateGraphStatic(
 		out.UIState = "partial"
 		out.ReadinessBlocked = true
 		out.BlockReasons = append(out.BlockReasons, fmt.Sprintf("Invalid cycle detected across nodes %v and edges %v.", out.CycleNodeIDs, out.CycleEdgeIDs))
+		out.BlockReasons = append(out.BlockReasons, subwfCycleReasons...)
 	case hasIncomplete:
 		out.GraphState = WorkflowGraphStateIncomplete
 		out.UIState = "partial"
 		out.ReadinessBlocked = true
 		out.BlockReasons = append(out.BlockReasons, "Workflow graph has missing endpoints, unresolved/forbidden references, or conflicting ordering.")
+		out.BlockReasons = append(out.BlockReasons, subwfIncompleteReasons...)
 	case len(out.UnreachableNodeIDs) > 0 || len(out.OrphanNodeIDs) > 0:
 		out.GraphState = WorkflowGraphStateUnreachableCandidate
 		out.UIState = "partial"
@@ -3246,6 +3336,9 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	if req.ExpectedRevision == 0 {
 		return nil, nil, NewConcurrencyConflictError("expected_revision is required for supersession", corr)
 	}
+	s.supersedeMu.Lock()
+	defer s.supersedeMu.Unlock()
+
 	existing, loadErr := s.loadVisibleGraph(ctx, auth, req.TenantRef, req.WorkflowID, "", corr)
 	if loadErr != nil {
 		return nil, nil, loadErr
@@ -3258,6 +3351,12 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	}
 	if compareStrictSemVer(newVer, existing.BaseVersion) <= 0 {
 		return nil, nil, NewError(ErrorCodeInvalidInput, "new_base_version must be strictly greater than current base_version", corr, http.StatusBadRequest, false)
+	}
+	if existing.Revision != req.ExpectedRevision {
+		return nil, nil, NewConcurrencyConflictError("expected_revision mismatch for supersession", corr)
+	}
+	if _, dupErr := s.store.GetByVersion(ctx, existing.TenantID, existing.WorkflowID, newVer); dupErr == nil {
+		return nil, nil, NewAssetAlreadyExistsError("target workflow base_version already exists", corr)
 	}
 	effEnv := existing.EnvironmentID
 	if effEnv == "" {
@@ -3285,13 +3384,34 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	next.CreatedAt = now
 	next.UpdatedBy = sanitizeAuditActor(auth.PrincipalID)
 	next.UpdatedAt = now
-	assessment := s.evaluateGraphStatic(ctx, auth, next, corr)
-	next.GraphState = assessment.GraphState
+	structAssessment := s.evaluateGraphInternal(ctx, auth, next, corr, false)
+	next.GraphState = structAssessment.GraphState
+
+	// CAP-STD-024 §19: atomically stage parent-owned subworkflow references and I/O contract for
+	// newVer BEFORE committing graph supersession, so a composition-store write failure leaves
+	// oldVer mutable and allows a clean idempotent retry with zero stranded/partial state.
+	stagedComposition := false
+	if s.subworkflowSvc != nil {
+		staged, err := s.subworkflowSvc.carryOverCompositionOnSupersede(ctx, auth, existing.TenantID, effEnv, existing.WorkflowID, existing.BaseVersion, next.BaseVersion, now)
+		if err != nil {
+			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("failed to carry over subworkflow composition before supersession: %v", err), corr, http.StatusInternalServerError, true)
+		}
+		stagedComposition = staged
+		// Persist the composition-aware GraphState on the successor draft before s.store.Supersede
+		// so stored projections (ListWorkflowGraphs/state filters/UIState) match the supersede response.
+		next.GraphState = s.evaluateGraphStatic(ctx, auth, next, corr).GraphState
+	}
 
 	if err := s.store.Supersede(ctx, sup, next, req.ExpectedRevision); err != nil {
+		if stagedComposition && s.subworkflowSvc != nil {
+			if _, checkErr := s.store.GetByVersion(ctx, existing.TenantID, existing.WorkflowID, next.BaseVersion); errors.Is(checkErr, ErrAssetNotFound) {
+				_ = s.subworkflowSvc.rollbackCompositionForVersion(ctx, existing.TenantID, existing.WorkflowID, next.BaseVersion)
+			}
+		}
 		return nil, nil, mapWorkflowStoreMutationErr(err, existing.WorkflowID, req.TenantRef, corr)
 	}
 	sup.Revision = req.ExpectedRevision + 1
+
 	s.recordChangeMetrics(req.TenantRef, effEnv, true)
 	s.appendAudit(s.buildAuditForGraph("supersede-graph", auth, effEnv, next, WorkflowGraphEdgeDelta{}, reason, retOrigin, corr))
 	return sup.Clone(), next.Clone(), nil

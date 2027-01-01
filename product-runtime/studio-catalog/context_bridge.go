@@ -679,6 +679,16 @@ func StudioMountedRoutes() []contextenvelope.RouteEntry {
 		{Path: "/studio/workflows/graphs/edges/remove", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
 		{Path: "/studio/workflows/graphs/reorder", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
 		{Path: "/studio/workflows/graphs/supersede", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/subworkflows/inspect", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/subworkflows/list", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/subworkflows/candidates", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/subworkflows/validate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/subworkflows/open-ref", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioLibraryRead, PermStudioWorkflowRead}},
+		{Path: "/studio/workflows/subworkflows/add", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/subworkflows/update", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/subworkflows/remove", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/subworkflows/contracts/register", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage}},
+		{Path: "/studio/workflows/subworkflows/contracts/deprecate", OwnerModule: "studio-catalog", Product: "studio", SurfaceKind: contextenvelope.SurfaceMountedHTTP, Methods: []string{"POST"}, RequiredPermissions: []string{PermStudioWorkflowManage, PermCmdrStudioVersionManage}},
 	}
 }
 
