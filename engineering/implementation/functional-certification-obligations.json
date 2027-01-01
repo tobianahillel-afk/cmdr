@@ -30,7 +30,7 @@
     "capabilities_ledgered_settled": 6,
     "capabilities_ledgered_in_flight": 13,
     "ledgered_percent_of_catalog": 3.82,
-    "global_runtime_coverage_percent": 90.72,
+    "global_runtime_coverage_percent": 90.74,
     "work_graph_total_units": 360,
     "work_graph_accepted_units": 337
   },
@@ -4396,7 +4396,8 @@
       "verified_test_symbols": [
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_SecurityRBAC_Durability_And_REQPROD006",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_StoreEdgeCases_InMemoryAndFileCorruption",
-        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_L2Round1RemediationRegressions"
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_L2Round1RemediationRegressions",
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexRound5RemediationRegressions"
       ],
       "expected_behavior": "SubworkflowReference and WorkflowIOContractRecord snapshots survive cold restart in FileSubworkflowRefStore, reject corrupt/tampered/duplicate snapshots fail-closed, enforce CAS expectedRevision > 0 and superseded parent immutability, and partition scrubbed §20 audit trails and §23 metrics strictly by TenantID and EnvironmentID (asserted in TestCAPSTD024_SecurityRBAC_Durability_And_REQPROD006, TestCAPSTD024_StoreEdgeCases_InMemoryAndFileCorruption).",
       "audited_commit": "beb220ec12b992c0ae177dfbd80eb1508096816d",
@@ -4417,7 +4418,8 @@
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_SecurityRBAC_Durability_And_REQPROD006",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_ValidationGuards_And_ErrorMatrix",
         "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_L2Round1RemediationRegressions",
-        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexPR294RemediationRegressions"
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexPR294RemediationRegressions",
+        "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexRound5RemediationRegressions"
       ],
       "expected_behavior": "Cross-tenant/cross-env reads & MSSP mutations fail closed without leaking existence, raw secrets and control runes are rejected with 400, anti-copy and anti-auto-upgrade flags are rejected with 400, all 5 execution verbs return HTTP 400 execution-blocked on live and nil receivers, and /studio/builder stays SurfaceDomainContract (asserted in TestCAPSTD024_SecurityRBAC_Durability_And_REQPROD006, TestCAPSTD024_ValidationGuards_And_ErrorMatrix).",
       "audited_commit": "beb220ec12b992c0ae177dfbd80eb1508096816d",
