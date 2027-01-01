@@ -382,6 +382,7 @@ type SubworkflowCompatibilityAssessment struct {
 	RestrictedRead                 bool                       `json:"restricted_read,omitempty"`
 	Masked                         bool                       `json:"masked,omitempty"`
 	ConstraintSatisfied            bool                       `json:"constraint_satisfied"`
+	ParentContractRegistered       bool                       `json:"parent_contract_registered"`
 	TargetContractRegistered       bool                       `json:"target_contract_registered"`
 	InputFindings                  []ValidationIssue          `json:"input_findings,omitempty"`
 	ReturnFindings                 []ValidationIssue          `json:"return_findings,omitempty"`
@@ -3442,6 +3443,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 		if pc, err := s.refStore.GetContract(ctx, tenantID, ref.ParentWorkflowID, ref.ParentBaseVersion); err == nil && pc != nil {
 			if EnvironmentVisibleToCaller(auth, pc.EnvironmentID) && envCompatibleForComposition(parentEnv, pc.EnvironmentID) {
 				parentContract = pc
+				a.ParentContractRegistered = true
 			}
 		}
 	}
@@ -3564,6 +3566,23 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 	}
 
 	// 5. Input / Return / Failure Mapping Contract Compatibility Checks (CAP-STD-024 §8 & §12)
+	if parentOK && parentContract == nil {
+		// CAP-STD-024 §8 requires the parent/subworkflow binding contract (if absent: mapping incomplete);
+		// §12 requires both contracts accessible for validation. Fail closed even when no mapping uses
+		// workflow-input or when a contract is intentionally empty (empty contract must still be registered).
+		incompatible = true
+		a.InputFindings = append(a.InputFindings, ValidationIssue{
+			Field:    "parent_io_contract",
+			Message:  fmt.Sprintf("parent workflow %s@%s has no registered I/O contract (CAP-STD-024 §8/§12 requires both parent and subworkflow I/O contracts to be accessible)", ref.ParentWorkflowID, ref.ParentBaseVersion),
+			Severity: SeverityError,
+			Code:     "missing-parent-io-contract",
+		})
+		a.BlockReasons = append(a.BlockReasons, "parent workflow I/O contract is unavailable; mapping incomplete")
+	}
+	if parentOK && parentContract != nil && (parentContract.LifecycleState == LifecycleStateRetired || parentContract.LifecycleState == LifecycleStateArchived) {
+		incompatible = true
+		a.BlockReasons = append(a.BlockReasons, fmt.Sprintf("parent workflow I/O contract lifecycle state %q cannot be composed", parentContract.LifecycleState))
+	}
 	if childOK && childContract == nil {
 		// CAP-STD-024 §8 requires the referenced I/O contract (if absent: mapping incomplete);
 		// §12 requires both contracts accessible for validation. Fail closed rather than approving unverified bindings.
@@ -3907,7 +3926,7 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 		reviewReady := parentOK && liveParentState == WorkflowGraphStateStructurallyValid &&
 			childOK && liveChildState == WorkflowGraphStateStructurallyValid &&
 			!a.RestrictedRead &&
-			a.TargetContractRegistered && ref.MarkedForReview &&
+			a.ParentContractRegistered && a.TargetContractRegistered && ref.MarkedForReview &&
 			strings.TrimSpace(childGraph.Owner.DisplayName) != "" &&
 			!strings.EqualFold(strings.TrimSpace(childGraph.Owner.DisplayName), "unknown")
 		if reviewReady {

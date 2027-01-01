@@ -2126,6 +2126,11 @@ func TestCAPSTD024_L2Round1RemediationRegressions(t *testing.T) {
 
 	// --- P2-1: valid-for-review requires childGraph structurally-valid AND !RestrictedRead ---
 	f.seedWorkflow("wf-vr-parent", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-vr-parent", BaseVersion: "1.0.0", Reason: "empty parent contract",
+	}); e != nil {
+		t.Fatalf("register wf-vr-parent contract: %v", e)
+	}
 	// Create an empty child workflow (0 nodes => WorkflowGraphStateEmpty)
 	if _, _, e := f.graphSvc.CreateWorkflowGraph(ctx, f.authFull, CreateWorkflowGraphRequest{
 		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-vr-empty-child",
@@ -2490,6 +2495,11 @@ func TestCAPSTD024_CodexRound2RemediationRegressions(t *testing.T) {
 
 	// --- 1. Missing child I/O contract MUST block readiness on both subworkflow & parent validation ---
 	f.seedWorkflow("wf-r2-p", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r2-p", BaseVersion: "1.0.0", Reason: "register parent contract",
+	}); e != nil {
+		t.Fatalf("register wf-r2-p contract: %v", e)
+	}
 	f.seedWorkflow("wf-r2-noc", "1.0.0", "env-prod", nil, nil)
 	noConAdd, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
 		TenantRef: "tenant-a", ParentWorkflowID: "wf-r2-p", ParentBaseVersion: "1.0.0",
@@ -2806,6 +2816,11 @@ func TestCAPSTD024_CodexRound2RemediationRegressions(t *testing.T) {
 
 	// --- 6. Codex R4 P2 #2: Structurally unready children (empty & unreachable-candidate) block parent readiness ---
 	f.seedWorkflow("wf-ur-parent", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-ur-parent", BaseVersion: "1.0.0", Reason: "empty parent contract",
+	}); e != nil {
+		t.Fatalf("register wf-ur-parent contract: %v", e)
+	}
 	f.seedWorkflow("wf-ur-child", "1.0.0", "env-prod", []WorkflowStepNode{
 		{NodeID: "start-ok", Kind: WorkflowNodeKindCondition, Label: "Start", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1},
 		{NodeID: "orphan-dead", Kind: WorkflowNodeKindCondition, Label: "Unreachable", OrderHint: 2},
@@ -3416,6 +3431,7 @@ func TestCAPSTD024_CodexRound7StepOutputValidationRegressions(t *testing.T) {
 	}); errEnv != nil {
 		t.Fatalf("CreateWorkflowGraph wf-r7-parent: %v", errEnv)
 	}
+	seedContract("wf-r7-parent", "1.0.0", nil, nil, nil)
 
 	// 1. Valid step-output bindings across ToolOutputContract, ToolDefinition.OutputParameters fallback, Skill.OutputSchema, and Upstream Subworkflow Contract -> COMPATIBLE!
 	validMappings := []SubworkflowInputMapping{
@@ -3789,5 +3805,130 @@ func TestCAPSTD024_CodexRound8SupersedeStateAndClearMappingRegressions(t *testin
 	refAfterEmpty, _ := f.refStore.GetReference(ctx, "tenant-a", v2RefID)
 	if len(refAfterEmpty.InputMappings) != 0 {
 		t.Fatalf("explicit empty input_mappings [] must clear mapping, got %d", len(refAfterEmpty.InputMappings))
+	}
+}
+
+func TestCAPSTD024_CodexRound9ParentIOContractRequiredRegressions(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	hasFinding := func(issues []ValidationIssue, code string) bool {
+		for _, is := range issues {
+			if is.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Seed a child workflow with an intentionally EMPTY registered I/O contract (zero inputs/outputs)
+	// and a parent workflow with NO registered I/O contract yet.
+	f.seedWorkflow("wf-r9-empty-child", "1.0.0", "env-prod", nil, nil)
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r9-empty-child", BaseVersion: "1.0.0",
+		Reason: "Register intentionally empty child I/O contract",
+	}); errE != nil {
+		t.Fatalf("RegisterWorkflowIOContract child: %v", errE)
+	}
+	f.seedWorkflow("wf-r9-parent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "start", Kind: WorkflowNodeKindCondition, Label: "Start", IsStartCandidate: true},
+		{NodeID: "call-empty", Kind: WorkflowNodeKindSubworkflow, Label: "Call Empty Child", IsTerminalCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r9-empty-child", PinnedVersion: "1.0.0"}},
+	}, []WorkflowDependencyEdge{
+		{EdgeID: "e1", FromNodeID: "start", ToNodeID: "call-empty", Kind: WorkflowEdgeKindRequired, Required: true},
+	})
+
+	// 1. Without a registered parent I/O contract, even a zero-input child MUST fail closed!
+	addNoParentContract, errE := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ParentWorkflowID: "wf-r9-parent", ParentBaseVersion: "1.0.0", StepNodeID: "call-empty",
+		ReferencedWorkflowID: "wf-r9-empty-child", PinnedVersion: "1.0.0",
+		Reason: "Bind zero-input child before parent I/O contract exists",
+	})
+	if errE != nil {
+		t.Fatalf("AddSubworkflowReference: %v", errE)
+	}
+	if addNoParentContract.Assessment.State != SubworkflowStateIncompatible ||
+		addNoParentContract.Assessment.Compatible ||
+		!addNoParentContract.Assessment.ReadinessBlocked ||
+		addNoParentContract.Assessment.ParentContractRegistered ||
+		!hasFinding(addNoParentContract.Assessment.InputFindings, "missing-parent-io-contract") {
+		t.Fatalf("Codex R9 P2: missing parent I/O contract must block even zero-input child, got %+v", addNoParentContract.Assessment)
+	}
+	parentValBlocked, errE := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r9-parent", BaseVersion: "1.0.0",
+	})
+	if errE != nil || !parentValBlocked.ReadinessBlocked || parentValBlocked.ReadyForDownstream {
+		t.Fatalf("Codex R9 P2: parent graph readiness MUST be blocked when parent I/O contract is absent, got %+v err=%v", parentValBlocked, errE)
+	}
+
+	// 2. Registering an intentionally EMPTY parent I/O contract satisfies CAP-STD-024 §8/§12 and unblocks readiness!
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r9-parent", BaseVersion: "1.0.0",
+		Reason: "Register intentionally empty parent I/O contract",
+	}); errE != nil {
+		t.Fatalf("RegisterWorkflowIOContract empty parent: %v", errE)
+	}
+	asmUnblocked, errE := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReferenceID: addNoParentContract.Reference.ReferenceID,
+	})
+	if errE != nil || asmUnblocked.State != SubworkflowStateCompatible || !asmUnblocked.Compatible || asmUnblocked.ReadinessBlocked || !asmUnblocked.ParentContractRegistered {
+		t.Fatalf("Codex R9 P2: registered empty parent I/O contract must unblock zero-input child, got %+v err=%v", asmUnblocked, errE)
+	}
+	parentValReady, errE := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r9-parent", BaseVersion: "1.0.0",
+	})
+	if errE != nil || parentValReady.ReadinessBlocked || !parentValReady.ReadyForDownstream {
+		t.Fatalf("Codex R9 P2: parent graph readiness MUST unblock after registering empty parent I/O contract, got %+v err=%v", parentValReady, errE)
+	}
+
+	// 3. Step-output-only mapping without parent I/O contract MUST ALSO fail closed, and unblock once empty parent contract is registered!
+	if err := f.toolStore.Put(ctx, &ToolDefinition{
+		ID: "tool-r9", TenantID: "tenant-a", EnvironmentID: "env-prod", Name: "tool-r9", DisplayName: "tool-r9",
+		Version: VersionInfo{SemVer: "1.0.0"}, FunctionalState: ToolStateAvailableReference,
+		OutputParameters: []Parameter{{Name: "host", Type: "string", Required: true}},
+	}); err != nil {
+		t.Fatalf("put tool-r9: %v", err)
+	}
+	f.seedWorkflow("wf-r9-step-child", "1.0.0", "env-prod", nil, nil)
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r9-step-child", BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{{Name: "target_host", FunctionalType: FunctionalTypeString, Required: true}},
+		Reason: "Register step-child I/O contract",
+	}); errE != nil {
+		t.Fatalf("RegisterWorkflowIOContract step-child: %v", errE)
+	}
+	f.seedWorkflow("wf-r9-step-parent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "step-t", Kind: WorkflowNodeKindTool, Label: "Tool", IsStartCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindTool, RefID: "tool-r9", PinnedVersion: "1.0.0"}},
+		{NodeID: "step-s", Kind: WorkflowNodeKindSubworkflow, Label: "Sub", IsTerminalCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r9-step-child", PinnedVersion: "1.0.0"}},
+	}, []WorkflowDependencyEdge{
+		{EdgeID: "es1", FromNodeID: "step-t", ToNodeID: "step-s", Kind: WorkflowEdgeKindRequired, Required: true},
+	})
+	asmStepBlocked, errE := f.subSvc.ValidateSubworkflowReference(ctx, f.authFull, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ParentWorkflowID: "wf-r9-step-parent", ParentBaseVersion: "1.0.0", StepNodeID: "step-s",
+		ReferencedWorkflowID: "wf-r9-step-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-t.host", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "target_host", Required: true},
+		},
+	})
+	if errE != nil || asmStepBlocked.State != SubworkflowStateIncompatible || !asmStepBlocked.ReadinessBlocked || !hasFinding(asmStepBlocked.InputFindings, "missing-parent-io-contract") {
+		t.Fatalf("Codex R9 P2: step-output mapping without parent I/O contract must fail closed, got %+v err=%v", asmStepBlocked, errE)
+	}
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r9-step-parent", BaseVersion: "1.0.0",
+		Reason: "Register intentionally empty parent contract for step-output parent",
+	}); errE != nil {
+		t.Fatalf("RegisterWorkflowIOContract step-parent: %v", errE)
+	}
+	asmStepOK, errE := f.subSvc.ValidateSubworkflowReference(ctx, f.authFull, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ParentWorkflowID: "wf-r9-step-parent", ParentBaseVersion: "1.0.0", StepNodeID: "step-s",
+		ReferencedWorkflowID: "wf-r9-step-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceStepOutput, ParentSourceRef: "step-t.host", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "target_host", Required: true},
+		},
+	})
+	if errE != nil || asmStepOK.State != SubworkflowStateCompatible || asmStepOK.ReadinessBlocked || !asmStepOK.ParentContractRegistered {
+		t.Fatalf("Codex R9 P2: step-output mapping with registered empty parent contract must succeed, got %+v err=%v", asmStepOK, errE)
 	}
 }
