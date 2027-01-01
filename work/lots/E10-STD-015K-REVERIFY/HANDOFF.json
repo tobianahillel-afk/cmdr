@@ -9,7 +9,7 @@
   "attestation_state": "in_flight",
   "attested_commit": "",
   "attested_tree_sha": "",
-  "runtime_tree_digest": "sha256:b78dd5b0b25ba0f2657af406abea6ad1beefaf88449e37f9975465ee92ca63cd",
+  "runtime_tree_digest": "sha256:be817fa20464103ed3f9899f21ac6eaf73f7d74b1576d763cbd2a1a4c193f82a",
   "pull_request": 0,
   "evidence": {
     "workflow_name": "engineering-kernel-full",
@@ -41,7 +41,7 @@
   },
   "invariants": [
     "historical E10-STD-015A-LEDGER/HANDOFF.json preserved untouched",
-    "in-flight runtime_tree_digest sha256:b78dd5b0b25ba0f2657af406abea6ad1beefaf88449e37f9975465ee92ca63cd matches current product-runtime/studio-catalog tree",
+    "in-flight runtime_tree_digest sha256:be817fa20464103ed3f9899f21ac6eaf73f7d74b1576d763cbd2a1a4c193f82a matches current product-runtime/studio-catalog tree",
     "no prior CI runs or commit SHAs borrowed; settlement bound to post-merge CAP-STD-024 main SHA in follow-up settlement PR"
   ],
   "product_spec_mutated": false,
