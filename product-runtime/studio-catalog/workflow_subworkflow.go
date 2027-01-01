@@ -4974,21 +4974,29 @@ func (s *SubworkflowCompositionService) UpdateSubworkflowReference(
 	}
 	if req.ClearInputMappings {
 		next.InputMappings = nil
-	} else if len(req.InputMappings) > 0 {
-		inMaps, err := normalizeAndValidateInputMappings(req.InputMappings)
-		if err != nil {
-			return nil, NewError(ErrorCodeInvalidInput, err.Error(), corrID, http.StatusBadRequest, false)
+	} else if req.InputMappings != nil {
+		if len(req.InputMappings) == 0 {
+			next.InputMappings = nil
+		} else {
+			inMaps, err := normalizeAndValidateInputMappings(req.InputMappings)
+			if err != nil {
+				return nil, NewError(ErrorCodeInvalidInput, err.Error(), corrID, http.StatusBadRequest, false)
+			}
+			next.InputMappings = inMaps
 		}
-		next.InputMappings = inMaps
 	}
 	if req.ClearReturnMappings {
 		next.ReturnMappings = nil
-	} else if len(req.ReturnMappings) > 0 {
-		retMaps, err := normalizeAndValidateReturnMappings(req.ReturnMappings)
-		if err != nil {
-			return nil, NewError(ErrorCodeInvalidInput, err.Error(), corrID, http.StatusBadRequest, false)
+	} else if req.ReturnMappings != nil {
+		if len(req.ReturnMappings) == 0 {
+			next.ReturnMappings = nil
+		} else {
+			retMaps, err := normalizeAndValidateReturnMappings(req.ReturnMappings)
+			if err != nil {
+				return nil, NewError(ErrorCodeInvalidInput, err.Error(), corrID, http.StatusBadRequest, false)
+			}
+			next.ReturnMappings = retMaps
 		}
-		next.ReturnMappings = retMaps
 	}
 	if req.FailurePropagation != nil {
 		fp, err := normalizeAndValidateFailurePropagation(*req.FailurePropagation)
@@ -4997,7 +5005,7 @@ func (s *SubworkflowCompositionService) UpdateSubworkflowReference(
 		}
 		next.FailurePropagation = fp
 	} else if req.FailureMode != "" || req.DefaultPropagate != nil || req.PropagatePartialFailure != nil ||
-		req.EscalationNote != nil || len(req.FailureMappings) > 0 || req.ClearFailureMappings {
+		req.EscalationNote != nil || req.FailureMappings != nil || req.ClearFailureMappings {
 		merged := next.FailurePropagation
 		if req.FailureMode != "" {
 			merged.Mode = req.FailureMode
@@ -5013,8 +5021,12 @@ func (s *SubworkflowCompositionService) UpdateSubworkflowReference(
 		}
 		if req.ClearFailureMappings {
 			merged.FailureMappings = nil
-		} else if len(req.FailureMappings) > 0 {
-			merged.FailureMappings = req.FailureMappings
+		} else if req.FailureMappings != nil {
+			if len(req.FailureMappings) == 0 {
+				merged.FailureMappings = nil
+			} else {
+				merged.FailureMappings = req.FailureMappings
+			}
 		}
 		fp, err := normalizeAndValidateFailurePropagation(merged)
 		if err != nil {

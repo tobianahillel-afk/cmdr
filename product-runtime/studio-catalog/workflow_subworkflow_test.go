@@ -3626,3 +3626,168 @@ func TestCAPSTD024_CodexRound7StepOutputValidationRegressions(t *testing.T) {
 		t.Fatalf("expected forbidden-step-output-source for subworkflow without workflow read, got %q", code)
 	}
 }
+
+func TestCAPSTD024_CodexRound8SupersedeStateAndClearMappingRegressions(t *testing.T) {
+	f := newSubworkflowFixture(t)
+	ctx := context.Background()
+
+	// 1. Codex R8 P2 #1: Superseding a structurally valid parent whose carried-over composition is
+	// incompatible MUST persist GraphState=incomplete into the graph store so ListWorkflowGraphs
+	// (including GraphState filters and UIState="partial") matches the supersede response.
+	f.seedWorkflow("wf-r8-child", "1.0.0", "env-prod", nil, nil)
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r8-child", BaseVersion: "1.0.0",
+		Inputs:       []SubworkflowParamSpec{{Name: "opt_in", FunctionalType: FunctionalTypeString, Required: false}},
+		Outputs:      []SubworkflowParamSpec{{Name: "out_val", FunctionalType: FunctionalTypeString}},
+		FailureModes: []string{"timeout"},
+		Reason:       "Seed child contract",
+	}); errE != nil {
+		t.Fatalf("RegisterWorkflowIOContract child: %v", errE)
+	}
+	parentV1 := f.seedWorkflow("wf-r8-parent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "start", Kind: WorkflowNodeKindCondition, Label: "Start", IsStartCandidate: true},
+		{NodeID: "call-child", Kind: WorkflowNodeKindSubworkflow, Label: "Call Child", IsTerminalCandidate: true, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r8-child", PinnedVersion: "1.0.0"}},
+	}, []WorkflowDependencyEdge{
+		{EdgeID: "e1", FromNodeID: "start", ToNodeID: "call-child", Kind: WorkflowEdgeKindRequired, Required: true},
+	})
+	if _, errE := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r8-parent", BaseVersion: "1.0.0",
+		Inputs:       []SubworkflowParamSpec{{Name: "parent_in", FunctionalType: FunctionalTypeString}},
+		Outputs:      []SubworkflowParamSpec{{Name: "parent_out", FunctionalType: FunctionalTypeString}},
+		FailureModes: []string{"timeout"},
+		Reason:       "Seed parent contract",
+	}); errE != nil {
+		t.Fatalf("RegisterWorkflowIOContract parent: %v", errE)
+	}
+	// Add an INCOMPATIBLE reference (obsolete/unknown input, output, and failure mappings) on parent v1.
+	badRef, errE := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod",
+		ParentWorkflowID: "wf-r8-parent", ParentBaseVersion: "1.0.0", StepNodeID: "call-child",
+		ReferencedWorkflowID: "wf-r8-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "parent_in", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "obsolete_input"},
+		},
+		ReturnMappings: []SubworkflowReturnMapping{
+			{SubworkflowOutputName: "obsolete_output", SubworkflowFunctionalType: FunctionalTypeString, ParentTargetRef: "parent_out", ParentTargetFunctionalType: FunctionalTypeString},
+		},
+		FailurePropagation: SubworkflowFailurePropagation{
+			Mode:             FailurePropagationPropagate,
+			DefaultPropagate: true,
+			FailureMappings: []SubworkflowFailureMapping{
+				{SubworkflowFailureMode: "obsolete_failure", ParentOutcomeCode: "parent_err", PropagateToParent: true},
+			},
+		},
+		Reason: "Seed incompatible reference for supersede & clear-last-mapping tests",
+	})
+	if errE != nil || badRef.Assessment.State != SubworkflowStateIncompatible || !badRef.Assessment.ReadinessBlocked {
+		t.Fatalf("expected incompatible reference, got %+v err=%v", badRef, errE)
+	}
+	supV1, nextV2, errE := f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r8-parent",
+		NewBaseVersion: "2.0.0", ExpectedRevision: parentV1.Revision,
+		Reason: "Supersede with carried-over incompatible composition",
+	})
+	if errE != nil || supV1.GraphState != WorkflowGraphStateSuperseded || nextV2.GraphState != WorkflowGraphStateIncomplete {
+		t.Fatalf("expected superseded v1 and incomplete v2 response, got sup=%+v next=%+v err=%v", supV1, nextV2, errE)
+	}
+	storedV2, sErr := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-r8-parent", "2.0.0")
+	if sErr != nil || storedV2.GraphState != WorkflowGraphStateIncomplete {
+		t.Fatalf("Codex R8 P2 #1: stored successor GraphState must be persisted as incomplete, got %v err=%v", storedV2.GraphState, sErr)
+	}
+	listInc, errE := f.graphSvc.ListWorkflowGraphs(ctx, f.authRead, ListWorkflowGraphsRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", GraphState: WorkflowGraphStateIncomplete, Query: "wf-r8-parent",
+	})
+	if errE != nil || len(listInc.Graphs) != 1 || listInc.Graphs[0].BaseVersion != "2.0.0" || listInc.UIState != "partial" {
+		t.Fatalf("Codex R8 P2 #1: ListWorkflowGraphs(incomplete) must include wf-r8-parent@2.0.0 with partial UIState, got %+v err=%v", listInc, errE)
+	}
+	listValid, errE := f.graphSvc.ListWorkflowGraphs(ctx, f.authRead, ListWorkflowGraphsRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", GraphState: WorkflowGraphStateStructurallyValid, Query: "wf-r8-parent",
+	})
+	if errE != nil || len(listValid.Graphs) != 0 {
+		t.Fatalf("Codex R8 P2 #1: ListWorkflowGraphs(structurally-valid) must NOT include incompatible wf-r8-parent@2.0.0, got %+v err=%v", listValid, errE)
+	}
+
+	// 2. Codex R8 P2 #2: Browser editor clearing the LAST input, return, and failure mappings by
+	// emptying slot inputs MUST clear all three lists and unblock compatibility!
+	v2Refs, errE := f.subSvc.ListSubworkflowReferences(ctx, f.authRead, ListSubworkflowReferencesRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ParentWorkflowID: "wf-r8-parent", ParentBaseVersion: "2.0.0",
+	})
+	if errE != nil || len(v2Refs.References) != 1 {
+		t.Fatalf("expected 1 carried-over reference on v2, got %+v err=%v", v2Refs, errE)
+	}
+	v2RefID := v2Refs.References[0].ReferenceID
+	recDet := httptest.NewRecorder()
+	reqDet := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-r8-parent/2.0.0", nil)
+	reqDet.Header.Set("Authorization", "Bearer "+f.tokFull)
+	reqDet.Header.Set("Accept", "text/html")
+	f.handler.ServeHTTP(recDet, reqDet)
+	if recDet.Code != http.StatusOK {
+		t.Fatalf("GET detail v2 expected 200, got %d", recDet.Code)
+	}
+	actClear, valsClear := extractSubworkflowFormValues(t, recDet.Body.String(), "subworkflow-update")
+	if valsClear.Get("clear_input_mappings") != "false" || valsClear.Get("clear_return_mappings") != "false" || valsClear.Get("clear_failure_mappings") != "false" {
+		t.Fatalf("expected explicit clear_*_mappings controls in update form, got %v", valsClear)
+	}
+	// Empty every field of the last rendered input/return/failure slot (keeping clear_*_mappings=false to prove slot clearing works directly!)
+	valsClear.Set("inmap_0_source_ref", "")
+	valsClear.Set("inmap_0_target", "")
+	valsClear.Set("inmap_0_secret_ref_id", "")
+	valsClear.Set("retmap_0_output", "")
+	valsClear.Set("retmap_0_parent_ref", "")
+	valsClear.Set("failmap_0_mode", "")
+	valsClear.Set("failmap_0_outcome", "")
+	valsClear.Set("reason", "Clear obsolete last input/return/failure mappings from browser editor")
+	recCleared := f.doForm(actClear, f.tokFull, valsClear, nil)
+	if recCleared.Code != http.StatusSeeOther {
+		t.Fatalf("PRG clear-last-mapping expected 303, got %d %s", recCleared.Code, recCleared.Body.String())
+	}
+	afterClear, gErr := f.refStore.GetReference(ctx, "tenant-a", v2RefID)
+	if gErr != nil || len(afterClear.InputMappings) != 0 || len(afterClear.ReturnMappings) != 0 || len(afterClear.FailurePropagation.FailureMappings) != 0 {
+		t.Fatalf("Codex R8 P2 #2: clearing last slots in browser form must remove all mappings, got in=%d ret=%d fail=%d err=%v",
+			len(afterClear.InputMappings), len(afterClear.ReturnMappings), len(afterClear.FailurePropagation.FailureMappings), gErr)
+	}
+	asmAfterClear, errE := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReferenceID: v2RefID,
+	})
+	if errE != nil || asmAfterClear.State != SubworkflowStateCompatible || asmAfterClear.ReadinessBlocked {
+		t.Fatalf("Codex R8 P2 #2: clearing obsolete mappings must unblock compatibility, got state=%v blocked=%v err=%v", asmAfterClear.State, asmAfterClear.ReadinessBlocked, errE)
+	}
+	// Verify omitted mapping lists in partial JSON update still preserve populated mappings, while explicit empty [] clears them.
+	if _, errE := f.subSvc.UpdateSubworkflowReference(ctx, f.authFull, UpdateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", ReferenceID: v2RefID, ExpectedRevision: afterClear.Revision,
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "parent_in", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "opt_in"},
+		},
+		Reason: "Re-add one optional input mapping",
+	}); errE != nil {
+		t.Fatalf("re-add mapping: %v", errE)
+	}
+	refPop, _ := f.refStore.GetReference(ctx, "tenant-a", v2RefID)
+	csrfR8 := f.fetchCSRF("wf-r8-parent", f.tokFull)
+	recOmit := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/update", f.tokFull, csrfR8, map[string]any{
+		"reference_id":      v2RefID,
+		"expected_revision": refPop.Revision,
+		"marked_for_review": true,
+		"reason":            "Omitted input_mappings must preserve existing mapping",
+	}, nil)
+	if recOmit.Code != http.StatusOK {
+		t.Fatalf("JSON omitted update expected 200, got %d %s", recOmit.Code, recOmit.Body.String())
+	}
+	refAfterOmit, _ := f.refStore.GetReference(ctx, "tenant-a", v2RefID)
+	if len(refAfterOmit.InputMappings) != 1 {
+		t.Fatalf("omitted input_mappings must preserve existing mapping, got %d", len(refAfterOmit.InputMappings))
+	}
+	recEmptyJSON := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/update", f.tokFull, csrfR8, map[string]any{
+		"reference_id":      v2RefID,
+		"expected_revision": refAfterOmit.Revision,
+		"input_mappings":    []any{},
+		"reason":            "Explicit empty input_mappings [] must clear mapping",
+	}, nil)
+	if recEmptyJSON.Code != http.StatusOK {
+		t.Fatalf("JSON empty [] update expected 200, got %d %s", recEmptyJSON.Code, recEmptyJSON.Body.String())
+	}
+	refAfterEmpty, _ := f.refStore.GetReference(ctx, "tenant-a", v2RefID)
+	if len(refAfterEmpty.InputMappings) != 0 {
+		t.Fatalf("explicit empty input_mappings [] must clear mapping, got %d", len(refAfterEmpty.InputMappings))
+	}
+}

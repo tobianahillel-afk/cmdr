@@ -3397,6 +3397,9 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("failed to carry over subworkflow composition before supersession: %v", err), corr, http.StatusInternalServerError, true)
 		}
 		stagedComposition = staged
+		// Persist the composition-aware GraphState on the successor draft before s.store.Supersede
+		// so stored projections (ListWorkflowGraphs/state filters/UIState) match the supersede response.
+		next.GraphState = s.evaluateGraphStatic(ctx, auth, next, corr).GraphState
 	}
 
 	if err := s.store.Supersede(ctx, sup, next, req.ExpectedRevision); err != nil {
@@ -3408,10 +3411,6 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 		return nil, nil, mapWorkflowStoreMutationErr(err, existing.WorkflowID, req.TenantRef, corr)
 	}
 	sup.Revision = req.ExpectedRevision + 1
-
-	if s.subworkflowSvc != nil {
-		next.GraphState = s.evaluateGraphStatic(ctx, auth, next, corr).GraphState
-	}
 
 	s.recordChangeMetrics(req.TenantRef, effEnv, true)
 	s.appendAudit(s.buildAuditForGraph("supersede-graph", auth, effEnv, next, WorkflowGraphEdgeDelta{}, reason, retOrigin, corr))

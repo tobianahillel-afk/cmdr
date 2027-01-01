@@ -1954,9 +1954,9 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				Description:            sl.description,
 			})
 		}
-		if len(out) > 0 {
-			flat["input_mappings"] = out
-		}
+		// Always emit explicit array (including empty []) when inmap_* slots were submitted so
+		// clearing the last mapping in the browser editor is distinguished from an omitted update.
+		flat["input_mappings"] = out
 	}
 	if len(subwfRetSlots) > 0 {
 		idxs := make([]int, 0, len(subwfRetSlots))
@@ -1980,9 +1980,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				Description:                sl.description,
 			})
 		}
-		if len(out) > 0 {
-			flat["return_mappings"] = out
-		}
+		flat["return_mappings"] = out
 	}
 	if len(subwfFailSlots) > 0 {
 		idxs := make([]int, 0, len(subwfFailSlots))
@@ -2004,9 +2002,7 @@ func decodeStudioPostBody(w http.ResponseWriter, r *http.Request, dst any) (stri
 				Note:                   sl.note,
 			})
 		}
-		if len(out) > 0 {
-			flat["failure_mappings"] = out
-		}
+		flat["failure_mappings"] = out
 	}
 	assembleContractParams := func(slots map[int]*formSubwfContractParamSlot) []SubworkflowParamSpec {
 		if len(slots) == 0 {

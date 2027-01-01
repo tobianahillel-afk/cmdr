@@ -766,18 +766,21 @@ func renderStudioSubworkflowSectionHTML(
 			b.WriteString(`<label>Default Propagate <select name="default_propagate"><option value="false"` + dpFalseSel + `>false</option><option value="true"` + dpTrueSel + `>true</option></select></label>`)
 			b.WriteString(`<label>Propagate Partial Failure <select name="propagate_partial_failure">` + renderStudioBoolSelectOpts(ref.FailurePropagation.PropagatePartialFailure) + `</select></label>`)
 			b.WriteString(`<label>Escalation Note <input name="escalation_note" value="` + escStudio(ref.FailurePropagation.EscalationNote) + `"></label>`)
+			b.WriteString(`<label>Clear Input Mappings <select name="clear_input_mappings">` + renderStudioBoolSelectOpts(false) + `</select></label>`)
 			for i := range ref.InputMappings {
 				renderSubworkflowInputMappingSlotHTML(&b, i, &ref.InputMappings[i])
 			}
 			if len(ref.InputMappings) < 64 {
 				renderSubworkflowInputMappingSlotHTML(&b, len(ref.InputMappings), nil)
 			}
+			b.WriteString(`<label>Clear Return Mappings <select name="clear_return_mappings">` + renderStudioBoolSelectOpts(false) + `</select></label>`)
 			for i := range ref.ReturnMappings {
 				renderSubworkflowReturnMappingSlotHTML(&b, i, &ref.ReturnMappings[i])
 			}
 			if len(ref.ReturnMappings) < 64 {
 				renderSubworkflowReturnMappingSlotHTML(&b, len(ref.ReturnMappings), nil)
 			}
+			b.WriteString(`<label>Clear Failure Mappings <select name="clear_failure_mappings">` + renderStudioBoolSelectOpts(false) + `</select></label>`)
 			for i := range ref.FailurePropagation.FailureMappings {
 				renderSubworkflowFailureMappingSlotHTML(&b, i, &ref.FailurePropagation.FailureMappings[i])
 			}
