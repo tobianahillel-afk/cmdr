@@ -1369,9 +1369,10 @@ type WorkflowGraphService struct {
 	now            func() time.Time
 	seq            uint64
 
-	mu      sync.RWMutex
-	audit   []WorkflowGraphAuditRecord
-	metrics map[workflowGraphMetricKey]*WorkflowGraphMetrics
+	mu          sync.RWMutex
+	supersedeMu sync.Mutex
+	audit       []WorkflowGraphAuditRecord
+	metrics     map[workflowGraphMetricKey]*WorkflowGraphMetrics
 }
 
 // NewWorkflowGraphService creates a CAP-STD-020 WorkflowGraphService.
@@ -3335,6 +3336,9 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	if req.ExpectedRevision == 0 {
 		return nil, nil, NewConcurrencyConflictError("expected_revision is required for supersession", corr)
 	}
+	s.supersedeMu.Lock()
+	defer s.supersedeMu.Unlock()
+
 	existing, loadErr := s.loadVisibleGraph(ctx, auth, req.TenantRef, req.WorkflowID, "", corr)
 	if loadErr != nil {
 		return nil, nil, loadErr
@@ -3397,7 +3401,9 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 
 	if err := s.store.Supersede(ctx, sup, next, req.ExpectedRevision); err != nil {
 		if stagedComposition && s.subworkflowSvc != nil {
-			_ = s.subworkflowSvc.rollbackCompositionForVersion(ctx, existing.TenantID, existing.WorkflowID, next.BaseVersion)
+			if _, checkErr := s.store.GetByVersion(ctx, existing.TenantID, existing.WorkflowID, next.BaseVersion); errors.Is(checkErr, ErrAssetNotFound) {
+				_ = s.subworkflowSvc.rollbackCompositionForVersion(ctx, existing.TenantID, existing.WorkflowID, next.BaseVersion)
+			}
 		}
 		return nil, nil, mapWorkflowStoreMutationErr(err, existing.WorkflowID, req.TenantRef, corr)
 	}

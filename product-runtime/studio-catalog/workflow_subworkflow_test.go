@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -2840,10 +2841,16 @@ func (s *faultInjectSubworkflowRefStore) CarryOverParentVersion(ctx context.Cont
 
 type faultInjectWorkflowGraphStore struct {
 	WorkflowGraphStore
-	failSupersede bool
+	failSupersede   bool
+	beforeSupersede func()
 }
 
 func (s *faultInjectWorkflowGraphStore) Supersede(ctx context.Context, superseded *WorkflowGraphRecord, nextDraft *WorkflowGraphRecord, expectedRevision uint64) error {
+	if s.beforeSupersede != nil {
+		fn := s.beforeSupersede
+		s.beforeSupersede = nil
+		fn()
+	}
 	if s.failSupersede {
 		return fmt.Errorf("injected graph store supersede failure")
 	}
@@ -2962,6 +2969,70 @@ func TestCAPSTD024_CodexRound5RemediationRegressions(t *testing.T) {
 	})
 	if errEnv != nil || !valV2.ReadyForDownstream || valV2.ReadinessBlocked {
 		t.Fatalf("clean retry v2.0.0 should validate ReadyForDownstream=true: %+v err=%v", valV2, errEnv)
+	}
+
+	// L2 Round 7 P2-1a: Concurrent in-process double-submit SupersedeWorkflowGraph (2.0.0 -> 3.0.0)
+	// Exactly 1 succeeds, 1 fails cleanly, and winning v3.0.0 keeps BOTH refs + contract intact!
+	var wg sync.WaitGroup
+	errs := make([]*ErrorEnvelope, 2)
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			_, _, errs[idx] = wfSvc.SupersedeWorkflowGraph(ctx, auth, SupersedeWorkflowGraphRequest{
+				TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", ExpectedRevision: nextOK.Revision, NewBaseVersion: "3.0.0", Reason: "concurrent double submit",
+			})
+		}()
+	}
+	wg.Wait()
+	succeeded, failed := 0, 0
+	for _, e := range errs {
+		if e == nil {
+			succeeded++
+		} else {
+			failed++
+		}
+	}
+	if succeeded != 1 || failed != 1 {
+		t.Fatalf("L2 P2-1a expected exactly 1 success and 1 failure, got succeeded=%d failed=%d errs=%+v", succeeded, failed, errs)
+	}
+	v3Refs, _ := rawRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-r5-parent", "3.0.0")
+	v3Con, v3ConErr := rawRefStore.GetContract(ctx, "tenant-a", "wf-r5-parent", "3.0.0")
+	if len(v3Refs) != 2 || v3ConErr != nil || v3Con == nil {
+		t.Fatalf("L2 P2-1a concurrent supersede loser clobbered winning v3.0.0 composition: refs=%d con=%+v err=%v", len(v3Refs), v3Con, v3ConErr)
+	}
+
+	// L2 Round 7 P2-1b: Multi-instance / cross-process supersede race (instance 1 commits 4.0.0 right before instance 2's Supersede fails)
+	// Instance 2 MUST NOT roll back instance 1's live committed v4.0.0 composition!
+	v3Rec, _ := rawGraphStore.GetByVersion(ctx, "tenant-a", "wf-r5-parent", "3.0.0")
+	inst2GraphStore := &faultInjectWorkflowGraphStore{WorkflowGraphStore: rawGraphStore}
+	inst2WfSvc := NewWorkflowGraphService(inst2GraphStore, nil, nil).WithClock(clock)
+	inst2SubSvc := NewSubworkflowCompositionService(rawRefStore, inst2GraphStore).WithClock(clock)
+	inst2WfSvc.WithSubworkflowCompositionService(inst2SubSvc)
+	inst2GraphStore.beforeSupersede = func() {
+		// Simulate instance 1 winning supersede to 4.0.0 while instance 2 is between staging and store.Supersede
+		if _, _, e1 := wfSvc.SupersedeWorkflowGraph(ctx, auth, SupersedeWorkflowGraphRequest{
+			TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", ExpectedRevision: v3Rec.Revision, NewBaseVersion: "4.0.0", Reason: "instance 1 wins",
+		}); e1 != nil {
+			t.Errorf("instance 1 supersede failed: %v", e1)
+		}
+	}
+	if _, _, e2 := inst2WfSvc.SupersedeWorkflowGraph(ctx, auth, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", ExpectedRevision: v3Rec.Revision, NewBaseVersion: "4.0.0", Reason: "instance 2 loses",
+	}); e2 == nil {
+		t.Fatalf("L2 P2-1b expected instance 2 supersede to fail after instance 1 won")
+	}
+	v4Refs, _ := rawRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-r5-parent", "4.0.0")
+	v4Con, v4ConErr := rawRefStore.GetContract(ctx, "tenant-a", "wf-r5-parent", "4.0.0")
+	if len(v4Refs) != 2 || v4ConErr != nil || v4Con == nil {
+		t.Fatalf("L2 P2-1b cross-process loser deleted instance 1 committed v4.0.0 composition: refs=%d con=%+v err=%v", len(v4Refs), v4Con, v4ConErr)
+	}
+	valV4, errEnv := wfSvc.ValidateWorkflowGraph(ctx, auth, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", BaseVersion: "4.0.0",
+	})
+	if errEnv != nil || !valV4.ReadyForDownstream || valV4.ReadinessBlocked {
+		t.Fatalf("L2 P2-1b winning v4.0.0 should remain ReadyForDownstream=true: %+v err=%v", valV4, errEnv)
 	}
 
 	// --- 2. Codex R5 P2 #2: Browser HTML add & update forms complete parameterized composition end-to-end ---
