@@ -2821,3 +2821,273 @@ func TestCAPSTD024_CodexRound2RemediationRegressions(t *testing.T) {
 		t.Fatalf("Codex R4 parent referencing unreachable-candidate child MUST block readiness: %+v err=%v", valUrParent, errEnv)
 	}
 }
+
+// -------------------------------------------------------------------------
+// 13. Codex Round 5 Remediation Regressions (Atomic Supersede Carry-Over + HTML Mapping Forms)
+// -------------------------------------------------------------------------
+
+type faultInjectSubworkflowRefStore struct {
+	SubworkflowRefStore
+	failCarryOver bool
+}
+
+func (s *faultInjectSubworkflowRefStore) CarryOverParentVersion(ctx context.Context, tenantID, workflowID, newBaseVersion string, contract *WorkflowIOContractRecord, refs []*SubworkflowReference) error {
+	if s.failCarryOver {
+		return fmt.Errorf("injected composition store write failure")
+	}
+	return s.SubworkflowRefStore.CarryOverParentVersion(ctx, tenantID, workflowID, newBaseVersion, contract, refs)
+}
+
+type faultInjectWorkflowGraphStore struct {
+	WorkflowGraphStore
+	failSupersede bool
+}
+
+func (s *faultInjectWorkflowGraphStore) Supersede(ctx context.Context, superseded *WorkflowGraphRecord, nextDraft *WorkflowGraphRecord, expectedRevision uint64) error {
+	if s.failSupersede {
+		return fmt.Errorf("injected graph store supersede failure")
+	}
+	return s.WorkflowGraphStore.Supersede(ctx, superseded, nextDraft, expectedRevision)
+}
+
+func TestCAPSTD024_CodexRound5RemediationRegressions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	// --- 1. Codex R5 P2 #1: Atomic & recoverable carry-over BEFORE graph supersession ---
+	rawGraphStore := NewInMemoryWorkflowGraphStore()
+	faultGraphStore := &faultInjectWorkflowGraphStore{WorkflowGraphStore: rawGraphStore}
+	rawRefStore := NewInMemorySubworkflowRefStore()
+	faultRefStore := &faultInjectSubworkflowRefStore{SubworkflowRefStore: rawRefStore}
+
+	wfSvc := NewWorkflowGraphService(faultGraphStore, nil, nil).WithClock(clock)
+	subSvc := NewSubworkflowCompositionService(faultRefStore, faultGraphStore).WithClock(clock)
+	wfSvc.WithSubworkflowCompositionService(subSvc)
+
+	auth := NewAuthContext("designer-r5", "tenant-a", []string{"tenant-a"},
+		PermStudioLibraryRead, PermStudioWorkflowRead, PermStudioWorkflowManage,
+		PermCmdrStudioVersionRead, PermCmdrStudioVersionManage).
+		WithEnvironment("env-prod", "env-prod")
+
+	// Seed child + parent with 2 references & contracts
+	if _, _, e := wfSvc.CreateWorkflowGraph(ctx, auth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r5-child", Name: "wf-r5-child", BaseVersion: "1.0.0",
+		Owner: Owner{OwnerID: "designer-r5", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		Nodes: []WorkflowStepNode{{NodeID: "s1", Kind: WorkflowNodeKindCondition, Label: "S1", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1}}, Reason: "seed child",
+	}); e != nil {
+		t.Fatalf("seed child: %v", e)
+	}
+	if _, _, e := wfSvc.CreateWorkflowGraph(ctx, auth, CreateWorkflowGraphRequest{
+		TenantRef: "tenant-a", EnvironmentID: "env-prod", WorkflowID: "wf-r5-parent", Name: "wf-r5-parent", BaseVersion: "1.0.0",
+		Owner: Owner{OwnerID: "designer-r5", OwnerName: "Designer", OwnerType: "user", DisplayName: "Designer"},
+		Nodes: []WorkflowStepNode{
+			{NodeID: "call-a", Kind: WorkflowNodeKindSubworkflow, Label: "Call A", IsStartCandidate: true, OrderHint: 1, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r5-child", PinnedVersion: "1.0.0"}},
+			{NodeID: "call-b", Kind: WorkflowNodeKindSubworkflow, Label: "Call B", IsTerminalCandidate: true, OrderHint: 2, Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-r5-child", PinnedVersion: "1.0.0"}},
+		},
+		Edges:  []WorkflowDependencyEdge{{EdgeID: "e-ab", FromNodeID: "call-a", ToNodeID: "call-b", Kind: WorkflowEdgeKindRequired, Required: true}},
+		Reason: "seed parent",
+	}); e != nil {
+		t.Fatalf("seed parent: %v", e)
+	}
+	for _, id := range []string{"wf-r5-child", "wf-r5-parent"} {
+		if _, e := subSvc.RegisterWorkflowIOContract(ctx, auth, RegisterWorkflowIOContractRequest{
+			TenantRef: "tenant-a", WorkflowID: id, BaseVersion: "1.0.0",
+			Inputs: []SubworkflowParamSpec{{Name: "k", FunctionalType: FunctionalTypeString, Required: true}}, Reason: "seed contract",
+		}); e != nil {
+			t.Fatalf("register %s: %v", id, e)
+		}
+	}
+	for _, nid := range []string{"call-a", "call-b"} {
+		if _, e := subSvc.AddSubworkflowReference(ctx, auth, AddSubworkflowReferenceRequest{
+			TenantRef: "tenant-a", ParentWorkflowID: "wf-r5-parent", ParentBaseVersion: "1.0.0",
+			StepNodeID: nid, ReferencedWorkflowID: "wf-r5-child", PinnedVersion: "1.0.0",
+			InputMappings: []SubworkflowInputMapping{
+				{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "k", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "k", Required: true},
+			},
+			Reason: "bind " + nid,
+		}); e != nil {
+			t.Fatalf("bind %s: %v", nid, e)
+		}
+	}
+
+	// Fault A: inject carry-over failure -> SupersedeWorkflowGraph returns 500, old v1.0.0 remains draft/mutable, v2.0.0 NOT created in graphStore or refStore!
+	faultRefStore.failCarryOver = true
+	p1, _ := rawGraphStore.GetByVersion(ctx, "tenant-a", "wf-r5-parent", "1.0.0")
+	if _, _, supErr := wfSvc.SupersedeWorkflowGraph(ctx, auth, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", ExpectedRevision: p1.Revision, NewBaseVersion: "2.0.0", Reason: "fail carry-over",
+	}); supErr == nil || supErr.HTTPStatus != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on injected carry-over failure, got %v", supErr)
+	}
+	p1AfterFaultA, _ := rawGraphStore.GetByVersion(ctx, "tenant-a", "wf-r5-parent", "1.0.0")
+	if p1AfterFaultA.LifecycleState != LifecycleStateDraft {
+		t.Fatalf("Fault A must leave v1.0.0 mutable draft, got %s", p1AfterFaultA.LifecycleState)
+	}
+	if _, v2Exists := rawGraphStore.GetByVersion(ctx, "tenant-a", "wf-r5-parent", "2.0.0"); v2Exists == nil {
+		t.Fatalf("Fault A must not create v2.0.0 in graphStore")
+	}
+	if v2Refs, _ := rawRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-r5-parent", "2.0.0"); len(v2Refs) != 0 {
+		t.Fatalf("Fault A must leave 0 stranded v2.0.0 refs, got %d", len(v2Refs))
+	}
+
+	// Fault B: carry-over succeeds, then graphStore.Supersede fails -> rollback deletes staged v2.0.0 composition cleanly!
+	faultRefStore.failCarryOver = false
+	faultGraphStore.failSupersede = true
+	if _, _, supErr := wfSvc.SupersedeWorkflowGraph(ctx, auth, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", ExpectedRevision: p1.Revision, NewBaseVersion: "2.0.0", Reason: "fail graph supersede",
+	}); supErr == nil {
+		t.Fatalf("expected error on injected graph supersede failure")
+	}
+	if v2Refs, _ := rawRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-r5-parent", "2.0.0"); len(v2Refs) != 0 {
+		t.Fatalf("Fault B rollback must remove staged v2.0.0 refs, got %d", len(v2Refs))
+	}
+	if _, conErr := rawRefStore.GetContract(ctx, "tenant-a", "wf-r5-parent", "2.0.0"); conErr == nil {
+		t.Fatalf("Fault B rollback must remove staged v2.0.0 contract")
+	}
+
+	// Clean retry after clearing both faults -> succeeds completely with 2 carried-over refs + contract & ReadyForDownstream=true!
+	faultGraphStore.failSupersede = false
+	supOK, nextOK, supErr := wfSvc.SupersedeWorkflowGraph(ctx, auth, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", ExpectedRevision: p1.Revision, NewBaseVersion: "2.0.0", Reason: "clean retry supersede",
+	})
+	if supErr != nil || supOK.LifecycleState != LifecycleStateSuperseded || nextOK.BaseVersion != "2.0.0" {
+		t.Fatalf("clean retry supersede failed: sup=%+v next=%+v err=%v", supOK, nextOK, supErr)
+	}
+	v2RefsOK, _ := rawRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-r5-parent", "2.0.0")
+	if len(v2RefsOK) != 2 {
+		t.Fatalf("expected 2 carried-over v2.0.0 refs, got %d", len(v2RefsOK))
+	}
+	valV2, errEnv := wfSvc.ValidateWorkflowGraph(ctx, auth, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-r5-parent", BaseVersion: "2.0.0",
+	})
+	if errEnv != nil || !valV2.ReadyForDownstream || valV2.ReadinessBlocked {
+		t.Fatalf("clean retry v2.0.0 should validate ReadyForDownstream=true: %+v err=%v", valV2, errEnv)
+	}
+
+	// --- 2. Codex R5 P2 #2: Browser HTML add & update forms complete parameterized composition end-to-end ---
+	f := newSubworkflowFixture(t)
+	f.seedWorkflow("wf-hm-child", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-hm-parent", "1.0.0", "env-prod", []WorkflowStepNode{
+		{NodeID: "step-call", Kind: WorkflowNodeKindSubworkflow, Label: "Call Parameterized Child", IsStartCandidate: true, IsTerminalCandidate: true, OrderHint: 1,
+			Reference: &WorkflowStepNodeRef{Kind: WorkflowNodeKindSubworkflow, RefID: "wf-hm-child", PinnedVersion: "1.0.0"}},
+	}, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-hm-parent", BaseVersion: "1.0.0",
+		Inputs:  []SubworkflowParamSpec{{Name: "host_name", FunctionalType: FunctionalTypeString, Required: true}},
+		Outputs: []SubworkflowParamSpec{{Name: "triage_out", FunctionalType: FunctionalTypeString, Required: true}},
+		Reason:  "parent contract for browser mapping flow",
+	}); e != nil {
+		t.Fatalf("register parent contract: %v", e)
+	}
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-hm-child", BaseVersion: "1.0.0",
+		Inputs: []SubworkflowParamSpec{
+			{Name: "target_host", FunctionalType: FunctionalTypeString, Required: true},
+			{Name: "cred_ref", FunctionalType: FunctionalTypeSecretRef, Required: true, Sensitive: true},
+		},
+		Outputs:      []SubworkflowParamSpec{{Name: "result", FunctionalType: FunctionalTypeString, Required: true}},
+		FailureModes: []string{"timeout"},
+		Reason:       "parameterized child contract",
+	}); e != nil {
+		t.Fatalf("register child contract: %v", e)
+	}
+
+	// Step A: Fetch GET /studio/workflows/wf-hm-parent HTML, submit rendered subworkflow-add form with inmap_0 + retmap_0 + failmap_0!
+	getHTML1 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-hm-parent", nil)
+	getHTML1.Header.Set("Authorization", "Bearer "+f.tokFull)
+	getHTML1.Header.Set("Accept", "text/html")
+	recHTML1 := httptest.NewRecorder()
+	f.handler.ServeHTTP(recHTML1, getHTML1)
+	if recHTML1.Code != http.StatusOK {
+		t.Fatalf("GET wf-hm-parent HTML: %d", recHTML1.Code)
+	}
+	actAdd, valsAdd := extractSubworkflowFormValues(t, recHTML1.Body.String(), "subworkflow-add")
+	if _, hasIn0 := valsAdd["inmap_0_target"]; !hasIn0 {
+		t.Fatalf("Codex R5 P2 subworkflow-add form missing inmap_0_target control: %+v", valsAdd)
+	}
+	valsAdd.Set("referenced_workflow_id", "wf-hm-child")
+	valsAdd.Set("pinned_version", "1.0.0")
+	valsAdd.Set("step_node_id", "step-call")
+	valsAdd.Set("inmap_0_source_kind", string(SubworkflowSourceWorkflowInput))
+	valsAdd.Set("inmap_0_source_ref", "host_name")
+	valsAdd.Set("inmap_0_type", string(FunctionalTypeString))
+	valsAdd.Set("inmap_0_target", "target_host")
+	valsAdd.Set("inmap_0_required", "true")
+	valsAdd.Set("retmap_0_output", "result")
+	valsAdd.Set("retmap_0_output_type", string(FunctionalTypeString))
+	valsAdd.Set("retmap_0_parent_ref", "triage_out")
+	valsAdd.Set("retmap_0_parent_type", string(FunctionalTypeString))
+	valsAdd.Set("failmap_0_mode", "timeout")
+	valsAdd.Set("failmap_0_outcome", "escalate_timeout")
+	valsAdd.Set("failmap_0_propagate", "true")
+	valsAdd.Set("reason", "Add parameterized reference via HTML form")
+	recAdd := f.doForm(actAdd, f.tokFull, valsAdd, nil)
+	if recAdd.Code != http.StatusSeeOther || !strings.Contains(recAdd.Header().Get("Location"), "notice=subworkflow-ref-added") {
+		t.Fatalf("PRG subworkflow-add expected 303, got %d loc=%s body=%s", recAdd.Code, recAdd.Header().Get("Location"), recAdd.Body.String())
+	}
+
+	// Step B: Re-fetch HTML, extract rendered subworkflow-update form -> verify inmap_0, retmap_0, failmap_0 pre-populated,
+	// fill ONLY trailing slot inmap_1 for cred_ref (secret-ref) + marked_for_review=true, submit PRG 303 -> valid-for-review & ReadyForDownstream=true!
+	getHTML2 := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-hm-parent", nil)
+	getHTML2.Header.Set("Authorization", "Bearer "+f.tokFull)
+	getHTML2.Header.Set("Accept", "text/html")
+	recHTML2 := httptest.NewRecorder()
+	f.handler.ServeHTTP(recHTML2, getHTML2)
+	actUpd, valsUpd := extractSubworkflowFormValues(t, recHTML2.Body.String(), "subworkflow-update")
+	if valsUpd.Get("inmap_0_target") != "target_host" || valsUpd.Get("inmap_0_source_ref") != "host_name" ||
+		valsUpd.Get("retmap_0_output") != "result" || valsUpd.Get("retmap_0_parent_ref") != "triage_out" ||
+		valsUpd.Get("failmap_0_mode") != "timeout" || valsUpd.Get("failmap_0_outcome") != "escalate_timeout" {
+		t.Fatalf("Codex R5 P2 subworkflow-update form did not preserve existing bindings: %+v", valsUpd)
+	}
+	valsUpd.Set("inmap_1_source_kind", string(SubworkflowSourceSecretRef))
+	valsUpd.Set("inmap_1_secret_ref_id", "sec-browser-001")
+	valsUpd.Set("inmap_1_type", string(FunctionalTypeSecretRef))
+	valsUpd.Set("inmap_1_target", "cred_ref")
+	valsUpd.Set("inmap_1_required", "true")
+	valsUpd.Set("inmap_1_sensitive", "true")
+	valsUpd.Set("marked_for_review", "true")
+	valsUpd.Set("reason", "Complete secret-ref input mapping via HTML update form")
+	recUpd := f.doForm(actUpd, f.tokFull, valsUpd, nil)
+	if recUpd.Code != http.StatusSeeOther || !strings.Contains(recUpd.Header().Get("Location"), "notice=subworkflow-ref-updated") {
+		t.Fatalf("PRG subworkflow-update expected 303, got %d loc=%s body=%s", recUpd.Code, recUpd.Header().Get("Location"), recUpd.Body.String())
+	}
+
+	// Verify stored reference preserved BOTH inputs + return + failure mapping, reached valid-for-review, and parent validates ReadyForDownstream=true!
+	refsAfter, _ := f.refStore.ListReferencesByParent(ctx, "tenant-a", "wf-hm-parent", "1.0.0")
+	if len(refsAfter) != 1 || len(refsAfter[0].InputMappings) != 2 || len(refsAfter[0].ReturnMappings) != 1 || len(refsAfter[0].FailurePropagation.FailureMappings) != 1 {
+		t.Fatalf("Codex R5 P2 update form lost mappings: %+v", refsAfter)
+	}
+	inspAfter, errEnv := f.subSvc.InspectSubworkflowReference(ctx, f.authRead, InspectSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ReferenceID: refsAfter[0].ReferenceID,
+	})
+	if errEnv != nil || inspAfter.Assessment.State != SubworkflowStateValidForReview || !inspAfter.Assessment.ValidForReview {
+		t.Fatalf("Codex R5 P2 browser-completed reference expected valid-for-review, got %+v err=%v", inspAfter, errEnv)
+	}
+	valParentAfter, errEnv := f.graphSvc.ValidateWorkflowGraph(ctx, f.authRead, ValidateWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-hm-parent", BaseVersion: "1.0.0",
+	})
+	if errEnv != nil || !valParentAfter.ReadyForDownstream || valParentAfter.ReadinessBlocked {
+		t.Fatalf("Codex R5 P2 parent graph expected ReadyForDownstream=true after HTML mapping edit: %+v err=%v", valParentAfter, errEnv)
+	}
+
+	// Verify FileSubworkflowRefStore atomic CarryOverParentVersion + DeleteParentVersionComposition durability & rollback!
+	pHM, _ := f.graphStore.GetByVersion(ctx, "tenant-a", "wf-hm-parent", "1.0.0")
+	if _, _, supErr := f.graphSvc.SupersedeWorkflowGraph(ctx, f.authFull, SupersedeWorkflowGraphRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-hm-parent", ExpectedRevision: pHM.Revision, NewBaseVersion: "2.0.0", Reason: "Durable file-store supersede carry-over",
+	}); supErr != nil {
+		t.Fatalf("durable file-store supersede: %v", supErr)
+	}
+	reloadedRefStore, err := NewFileSubworkflowRefStore(filepath.Join(f.dir, "subworkflow-refs.json"))
+	if err != nil {
+		t.Fatalf("reload FileSubworkflowRefStore: %v", err)
+	}
+	if v2Refs, _ := reloadedRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-hm-parent", "2.0.0"); len(v2Refs) != 1 {
+		t.Fatalf("cold-reloaded FileSubworkflowRefStore expected 1 v2.0.0 ref, got %d", len(v2Refs))
+	}
+	if err := reloadedRefStore.DeleteParentVersionComposition(ctx, "tenant-a", "wf-hm-parent", "2.0.0"); err != nil {
+		t.Fatalf("DeleteParentVersionComposition on FileSubworkflowRefStore: %v", err)
+	}
+	if v2RefsAfterDel, _ := reloadedRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-hm-parent", "2.0.0"); len(v2RefsAfterDel) != 0 {
+		t.Fatalf("expected 0 refs after DeleteParentVersionComposition, got %d", len(v2RefsAfterDel))
+	}
+}

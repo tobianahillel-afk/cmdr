@@ -720,10 +720,13 @@ func renderStudioSubworkflowSectionHTML(
 		writeParentHidden()
 		b.WriteString(`<label>Referenced Workflow ID <input name="referenced_workflow_id" required></label>`)
 		b.WriteString(`<label>Pinned SemVer <input name="pinned_version" value="1.0.0" required></label>`)
-		b.WriteString(`<label>Constraint Mode <select name="constraint_mode"><option value="exact">exact</option><option value="constraint">constraint</option></select></label>`)
+		b.WriteString(`<label>Constraint Mode <select name="constraint_mode"><option value="exact" selected>exact</option><option value="constraint">constraint</option></select></label>`)
 		b.WriteString(`<label>Version Constraint <input name="version_constraint" placeholder="optional e.g. ^1.0.0"></label>`)
 		b.WriteString(`<label>Step Node ID <input name="step_node_id"></label>`)
-		b.WriteString(`<label>Failure Mode <select name="failure_mode"><option value="propagate">propagate</option><option value="map-explicit">map-explicit</option><option value="contain-with-fallback">contain-with-fallback</option></select></label>`)
+		b.WriteString(`<label>Failure Mode <select name="failure_mode"><option value="propagate" selected>propagate</option><option value="map-explicit">map-explicit</option><option value="contain-with-fallback">contain-with-fallback</option></select></label>`)
+		renderSubworkflowInputMappingSlotHTML(&b, 0, nil)
+		renderSubworkflowReturnMappingSlotHTML(&b, 0, nil)
+		renderSubworkflowFailureMappingSlotHTML(&b, 0, nil)
 		b.WriteString(`<label>Reason <input name="reason" value="Add subworkflow reference" required></label>`)
 		b.WriteString(`<button type="submit"` + dis + `>Add Subworkflow Reference</button></form>`)
 
@@ -743,6 +746,42 @@ func renderStudioSubworkflowSectionHTML(
 			}
 			b.WriteString(`<label>Acknowledge Deprecated <select name="acknowledge_deprecated"><option value="false"` + ackNoSel + `>No</option><option value="true"` + ackYesSel + `>Yes</option></select></label>`)
 			b.WriteString(`<label>Marked For Review <select name="marked_for_review"><option value="false"` + revNoSel + `>No</option><option value="true"` + revYesSel + `>Yes</option></select></label>`)
+			curFM := ref.FailurePropagation.Mode
+			if curFM == "" {
+				curFM = FailurePropagationPropagate
+			}
+			b.WriteString(`<label>Failure Mode <select name="failure_mode">`)
+			for _, fmOpt := range []FailurePropagationMode{FailurePropagationPropagate, FailurePropagationMapExplicit, FailurePropagationContainWithFallback} {
+				sel := ""
+				if fmOpt == curFM {
+					sel = " selected"
+				}
+				b.WriteString(`<option value="` + escStudio(string(fmOpt)) + `"` + sel + `>` + escStudio(string(fmOpt)) + `</option>`)
+			}
+			b.WriteString(`</select></label>`)
+			dpFalseSel, dpTrueSel := ``, ` selected`
+			if !ref.FailurePropagation.DefaultPropagate {
+				dpFalseSel, dpTrueSel = ` selected`, ``
+			}
+			b.WriteString(`<label>Default Propagate <select name="default_propagate"><option value="false"` + dpFalseSel + `>false</option><option value="true"` + dpTrueSel + `>true</option></select></label>`)
+			for i := range ref.InputMappings {
+				renderSubworkflowInputMappingSlotHTML(&b, i, &ref.InputMappings[i])
+			}
+			if len(ref.InputMappings) < 64 {
+				renderSubworkflowInputMappingSlotHTML(&b, len(ref.InputMappings), nil)
+			}
+			for i := range ref.ReturnMappings {
+				renderSubworkflowReturnMappingSlotHTML(&b, i, &ref.ReturnMappings[i])
+			}
+			if len(ref.ReturnMappings) < 64 {
+				renderSubworkflowReturnMappingSlotHTML(&b, len(ref.ReturnMappings), nil)
+			}
+			for i := range ref.FailurePropagation.FailureMappings {
+				renderSubworkflowFailureMappingSlotHTML(&b, i, &ref.FailurePropagation.FailureMappings[i])
+			}
+			if len(ref.FailurePropagation.FailureMappings) < 32 {
+				renderSubworkflowFailureMappingSlotHTML(&b, len(ref.FailurePropagation.FailureMappings), nil)
+			}
 			b.WriteString(`<label>Reason <input name="reason" value="Update subworkflow reference" required></label>`)
 			b.WriteString(`<button type="submit"` + dis + `>Update Reference</button></form>`)
 
@@ -945,5 +984,122 @@ func renderSubworkflowContractParamSlotHTML(b *strings.Builder, prefix, label st
 	b.WriteString(`<label>` + title + ` Sensitive <select name="` + base + `_sensitive">` + renderBoolOpts(sensitive) + `</select></label>`)
 	b.WriteString(`<label>` + title + ` Has Default <select name="` + base + `_has_default">` + renderBoolOpts(hasDefault) + `</select></label>`)
 	b.WriteString(`<label>` + title + ` Description <input name="` + base + `_description" value="` + escStudio(desc) + `"></label>`)
+	b.WriteString(`</fieldset>`)
+}
+
+var canonicalSubworkflowSourceKinds = []SubworkflowSourceKind{
+	SubworkflowSourceWorkflowInput,
+	SubworkflowSourceStepOutput,
+	SubworkflowSourceVariable,
+	SubworkflowSourceSecretRef,
+	SubworkflowSourceEntityRef,
+}
+
+func renderStudioBoolSelectOpts(val bool) string {
+	if val {
+		return `<option value="false">false</option><option value="true" selected>true</option>`
+	}
+	return `<option value="false" selected>false</option><option value="true">true</option>`
+}
+
+func renderStudioFuncTypeSelectOpts(cur FunctionalType) string {
+	var sb strings.Builder
+	norm := NormalizeFunctionalType(string(cur))
+	if !norm.IsValid() {
+		norm = FunctionalTypeString
+	}
+	for _, ft := range canonicalSubworkflowParamTypes {
+		sel := ""
+		if ft == norm {
+			sel = " selected"
+		}
+		sb.WriteString(`<option value="` + escStudio(string(ft)) + `"` + sel + `>` + escStudio(string(ft)) + `</option>`)
+	}
+	return sb.String()
+}
+
+func renderSubworkflowInputMappingSlotHTML(b *strings.Builder, idx int, m *SubworkflowInputMapping) {
+	base := fmt.Sprintf("inmap_%d", idx)
+	title := fmt.Sprintf("Input Mapping %d", idx)
+	srcKind := SubworkflowSourceWorkflowInput
+	srcRef, target, secRef, desc := "", "", "", ""
+	curType := FunctionalTypeString
+	req, sens := false, false
+	if m != nil {
+		if m.ParentSourceKind.IsValid() {
+			srcKind = m.ParentSourceKind
+		}
+		srcRef = m.ParentSourceRef
+		target = m.TargetSubworkflowInput
+		secRef = m.SecretRefID
+		desc = m.Description
+		curType = m.ParentFunctionalType
+		req = m.Required
+		sens = m.Sensitive
+	}
+	b.WriteString(`<fieldset data-inmap-slot="` + escStudio(base) + `">`)
+	b.WriteString(`<label>` + title + ` Source Kind <select name="` + base + `_source_kind">`)
+	for _, sk := range canonicalSubworkflowSourceKinds {
+		sel := ""
+		if sk == srcKind {
+			sel = " selected"
+		}
+		b.WriteString(`<option value="` + escStudio(string(sk)) + `"` + sel + `>` + escStudio(string(sk)) + `</option>`)
+	}
+	b.WriteString(`</select></label>`)
+	b.WriteString(`<label>` + title + ` Source Ref <input name="` + base + `_source_ref" value="` + escStudio(srcRef) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Type <select name="` + base + `_type">` + renderStudioFuncTypeSelectOpts(curType) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Target Input <input name="` + base + `_target" value="` + escStudio(target) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Required <select name="` + base + `_required">` + renderStudioBoolSelectOpts(req) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Sensitive <select name="` + base + `_sensitive">` + renderStudioBoolSelectOpts(sens) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Secret Ref ID <input name="` + base + `_secret_ref_id" value="` + escStudio(secRef) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Description <input name="` + base + `_description" value="` + escStudio(desc) + `"></label>`)
+	b.WriteString(`</fieldset>`)
+}
+
+func renderSubworkflowReturnMappingSlotHTML(b *strings.Builder, idx int, m *SubworkflowReturnMapping) {
+	base := fmt.Sprintf("retmap_%d", idx)
+	title := fmt.Sprintf("Return Mapping %d", idx)
+	subOut, parentRef, desc := "", "", ""
+	subType, parentType := FunctionalTypeString, FunctionalTypeString
+	req, sens := false, false
+	if m != nil {
+		subOut = m.SubworkflowOutputName
+		parentRef = m.ParentTargetRef
+		desc = m.Description
+		subType = m.SubworkflowFunctionalType
+		parentType = m.ParentTargetFunctionalType
+		req = m.Required
+		sens = m.Sensitive
+	}
+	b.WriteString(`<fieldset data-retmap-slot="` + escStudio(base) + `">`)
+	b.WriteString(`<label>` + title + ` Subworkflow Output <input name="` + base + `_output" value="` + escStudio(subOut) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Output Type <select name="` + base + `_output_type">` + renderStudioFuncTypeSelectOpts(subType) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Parent Target Ref <input name="` + base + `_parent_ref" value="` + escStudio(parentRef) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Parent Type <select name="` + base + `_parent_type">` + renderStudioFuncTypeSelectOpts(parentType) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Required <select name="` + base + `_required">` + renderStudioBoolSelectOpts(req) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Sensitive <select name="` + base + `_sensitive">` + renderStudioBoolSelectOpts(sens) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Description <input name="` + base + `_description" value="` + escStudio(desc) + `"></label>`)
+	b.WriteString(`</fieldset>`)
+}
+
+func renderSubworkflowFailureMappingSlotHTML(b *strings.Builder, idx int, m *SubworkflowFailureMapping) {
+	base := fmt.Sprintf("failmap_%d", idx)
+	title := fmt.Sprintf("Failure Mapping %d", idx)
+	mode, outcome, fallback, note := "", "", "", ""
+	propagate := true
+	if m != nil {
+		mode = m.SubworkflowFailureMode
+		outcome = m.ParentOutcomeCode
+		fallback = m.FallbackStepNodeID
+		note = m.Note
+		propagate = m.PropagateToParent
+	}
+	b.WriteString(`<fieldset data-failmap-slot="` + escStudio(base) + `">`)
+	b.WriteString(`<label>` + title + ` Failure Mode <input name="` + base + `_mode" value="` + escStudio(mode) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Parent Outcome <input name="` + base + `_outcome" value="` + escStudio(outcome) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Propagate <select name="` + base + `_propagate">` + renderStudioBoolSelectOpts(propagate) + `</select></label>`)
+	b.WriteString(`<label>` + title + ` Fallback Node <input name="` + base + `_fallback_node" value="` + escStudio(fallback) + `"></label>`)
+	b.WriteString(`<label>` + title + ` Note <input name="` + base + `_note" value="` + escStudio(note) + `"></label>`)
 	b.WriteString(`</fieldset>`)
 }

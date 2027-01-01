@@ -3348,6 +3348,12 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	if compareStrictSemVer(newVer, existing.BaseVersion) <= 0 {
 		return nil, nil, NewError(ErrorCodeInvalidInput, "new_base_version must be strictly greater than current base_version", corr, http.StatusBadRequest, false)
 	}
+	if existing.Revision != req.ExpectedRevision {
+		return nil, nil, NewConcurrencyConflictError("expected_revision mismatch for supersession", corr)
+	}
+	if _, dupErr := s.store.GetByVersion(ctx, existing.TenantID, existing.WorkflowID, newVer); dupErr == nil {
+		return nil, nil, NewAssetAlreadyExistsError("target workflow base_version already exists", corr)
+	}
 	effEnv := existing.EnvironmentID
 	if effEnv == "" {
 		effEnv = envID
@@ -3377,17 +3383,27 @@ func (s *WorkflowGraphService) SupersedeWorkflowGraph(ctx context.Context, auth 
 	structAssessment := s.evaluateGraphInternal(ctx, auth, next, corr, false)
 	next.GraphState = structAssessment.GraphState
 
+	// CAP-STD-024 §19: atomically stage parent-owned subworkflow references and I/O contract for
+	// newVer BEFORE committing graph supersession, so a composition-store write failure leaves
+	// oldVer mutable and allows a clean idempotent retry with zero stranded/partial state.
+	stagedComposition := false
+	if s.subworkflowSvc != nil {
+		staged, err := s.subworkflowSvc.carryOverCompositionOnSupersede(ctx, auth, existing.TenantID, effEnv, existing.WorkflowID, existing.BaseVersion, next.BaseVersion, now)
+		if err != nil {
+			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("failed to carry over subworkflow composition before supersession: %v", err), corr, http.StatusInternalServerError, true)
+		}
+		stagedComposition = staged
+	}
+
 	if err := s.store.Supersede(ctx, sup, next, req.ExpectedRevision); err != nil {
+		if stagedComposition && s.subworkflowSvc != nil {
+			_ = s.subworkflowSvc.rollbackCompositionForVersion(ctx, existing.TenantID, existing.WorkflowID, next.BaseVersion)
+		}
 		return nil, nil, mapWorkflowStoreMutationErr(err, existing.WorkflowID, req.TenantRef, corr)
 	}
 	sup.Revision = req.ExpectedRevision + 1
 
-	// CAP-STD-024 §19: carry parent-owned subworkflow references and I/O contract into the new draft version
-	// while preserving the superseded version's records completely intact.
 	if s.subworkflowSvc != nil {
-		if err := s.subworkflowSvc.carryOverCompositionOnSupersede(ctx, auth, existing.TenantID, effEnv, existing.WorkflowID, existing.BaseVersion, next.BaseVersion, now); err != nil {
-			return nil, nil, NewError(ErrorCodeInvalidInput, fmt.Sprintf("workflow graph superseded but failed to carry over subworkflow composition: %v", err), corr, http.StatusInternalServerError, false)
-		}
 		next.GraphState = s.evaluateGraphStatic(ctx, auth, next, corr).GraphState
 	}
 

@@ -1392,6 +1392,9 @@ type SubworkflowRefStore interface {
 	UpsertContract(ctx context.Context, rec *WorkflowIOContractRecord, expectedRevision uint64) error
 	GetContract(ctx context.Context, tenantID, workflowID, baseVersion string) (*WorkflowIOContractRecord, error)
 	ListContractsByWorkflow(ctx context.Context, tenantID, workflowID string) ([]*WorkflowIOContractRecord, error)
+
+	CarryOverParentVersion(ctx context.Context, tenantID, workflowID, newBaseVersion string, contract *WorkflowIOContractRecord, refs []*SubworkflowReference) error
+	DeleteParentVersionComposition(ctx context.Context, tenantID, workflowID, baseVersion string) error
 }
 
 type subworkflowRefKey struct {
@@ -1623,6 +1626,69 @@ func (s *InMemorySubworkflowRefStore) ListContractsByWorkflow(ctx context.Contex
 		return compareStrictSemVer(out[i].BaseVersion, out[j].BaseVersion) < 0
 	})
 	return out, nil
+}
+
+func (s *InMemorySubworkflowRefStore) CarryOverParentVersion(ctx context.Context, tenantID, workflowID, newBaseVersion string, contract *WorkflowIOContractRecord, refs []*SubworkflowReference) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if contract != nil {
+		if err := validateWorkflowIOContractForStore(contract); err != nil {
+			return err
+		}
+	}
+	for _, r := range refs {
+		if err := validateSubworkflowReferenceForStore(r); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nr := make(map[subworkflowRefKey]*SubworkflowReference, len(s.refs)+len(refs))
+	for k, v := range s.refs {
+		if v.TenantID == tenantID && v.ParentWorkflowID == workflowID && v.ParentBaseVersion == newBaseVersion {
+			continue
+		}
+		nr[k] = v
+	}
+	nc := make(map[workflowIOContractKey]*WorkflowIOContractRecord, len(s.contracts)+1)
+	for k, v := range s.contracts {
+		if k.tenantID == tenantID && k.workflowID == workflowID && k.baseVersion == newBaseVersion {
+			continue
+		}
+		nc[k] = v
+	}
+	if contract != nil {
+		nc[workflowIOContractKey{tenantID: contract.TenantID, workflowID: contract.WorkflowID, baseVersion: contract.BaseVersion}] = contract.Clone()
+	}
+	for _, r := range refs {
+		rk := subworkflowRefKey{tenantID: r.TenantID, referenceID: r.ReferenceID}
+		if _, exists := nr[rk]; exists {
+			return ErrConcurrencyConflict
+		}
+		if err := checkStepNodeUniqueness(nr, r); err != nil {
+			return err
+		}
+		nr[rk] = r.Clone()
+	}
+	s.refs = nr
+	s.contracts = nc
+	return nil
+}
+
+func (s *InMemorySubworkflowRefStore) DeleteParentVersionComposition(ctx context.Context, tenantID, workflowID, baseVersion string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.refs {
+		if v.TenantID == tenantID && v.ParentWorkflowID == workflowID && v.ParentBaseVersion == baseVersion {
+			delete(s.refs, k)
+		}
+	}
+	delete(s.contracts, workflowIOContractKey{tenantID: tenantID, workflowID: workflowID, baseVersion: baseVersion})
+	return nil
 }
 
 func sortSubworkflowRefs(refs []*SubworkflowReference) {
@@ -1985,6 +2051,64 @@ func (s *FileSubworkflowRefStore) ListContractsByWorkflow(ctx context.Context, t
 		return compareStrictSemVer(out[i].BaseVersion, out[j].BaseVersion) < 0
 	})
 	return out, nil
+}
+
+func (s *FileSubworkflowRefStore) CarryOverParentVersion(ctx context.Context, tenantID, workflowID, newBaseVersion string, contract *WorkflowIOContractRecord, refs []*SubworkflowReference) error {
+	if contract != nil {
+		if err := validateWorkflowIOContractForStore(contract); err != nil {
+			return err
+		}
+	}
+	for _, r := range refs {
+		if err := validateSubworkflowReferenceForStore(r); err != nil {
+			return err
+		}
+	}
+	return s.withLockedReload(ctx, func() error {
+		nr, nc := s.cloneMapsLocked()
+		for k, v := range nr {
+			if v.TenantID == tenantID && v.ParentWorkflowID == workflowID && v.ParentBaseVersion == newBaseVersion {
+				delete(nr, k)
+			}
+		}
+		delete(nc, workflowIOContractKey{tenantID: tenantID, workflowID: workflowID, baseVersion: newBaseVersion})
+		if contract != nil {
+			nc[workflowIOContractKey{tenantID: contract.TenantID, workflowID: contract.WorkflowID, baseVersion: contract.BaseVersion}] = contract.Clone()
+		}
+		for _, r := range refs {
+			rk := subworkflowRefKey{tenantID: r.TenantID, referenceID: r.ReferenceID}
+			if _, exists := nr[rk]; exists {
+				return ErrConcurrencyConflict
+			}
+			if err := checkStepNodeUniqueness(nr, r); err != nil {
+				return err
+			}
+			nr[rk] = r.Clone()
+		}
+		return s.persistLocked(nr, nc)
+	})
+}
+
+func (s *FileSubworkflowRefStore) DeleteParentVersionComposition(ctx context.Context, tenantID, workflowID, baseVersion string) error {
+	return s.withLockedReload(ctx, func() error {
+		nr, nc := s.cloneMapsLocked()
+		changed := false
+		for k, v := range nr {
+			if v.TenantID == tenantID && v.ParentWorkflowID == workflowID && v.ParentBaseVersion == baseVersion {
+				delete(nr, k)
+				changed = true
+			}
+		}
+		ck := workflowIOContractKey{tenantID: tenantID, workflowID: workflowID, baseVersion: baseVersion}
+		if _, ok := nc[ck]; ok {
+			delete(nc, ck)
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return s.persistLocked(nr, nc)
+	})
 }
 
 // -------------------------------------------------------------------------
@@ -3736,47 +3860,47 @@ func (s *SubworkflowCompositionService) evaluateTransitiveChildComposition(
 	return res.unresolved, res.incompatible, res.reasons
 }
 
-// carryOverCompositionOnSupersede copies parent-owned SubworkflowReference records and the
-// workflow's I/O contract into the newly created draft version while preserving the superseded
-// version's records completely intact (CAP-STD-024 §19).
+// carryOverCompositionOnSupersede atomically stages parent-owned SubworkflowReference records and
+// the workflow's I/O contract for newVer BEFORE graph supersession commits, while preserving oldVer
+// intact (CAP-STD-024 §19). Returns staged=true if any composition record was staged.
 func (s *SubworkflowCompositionService) carryOverCompositionOnSupersede(
 	ctx context.Context,
 	auth AuthContext,
 	tenantID, envID, workflowID, oldVer, newVer string,
 	now time.Time,
-) error {
+) (bool, error) {
 	if s == nil || s.refStore == nil {
-		return nil
+		return false, nil
 	}
 	actor := sanitizeAuditActor(auth.PrincipalID)
 
-	// 1. Carry over the workflow's I/O contract (if registered on oldVer and not yet present on newVer).
-	if oldCon, err := s.refStore.GetContract(ctx, tenantID, workflowID, oldVer); err == nil && oldCon != nil {
-		if _, newErr := s.refStore.GetContract(ctx, tenantID, workflowID, newVer); newErr != nil {
-			cloned := oldCon.Clone()
-			cloned.BaseVersion = newVer
-			cloned.LifecycleState = LifecycleStateDraft
-			cloned.SupersededByVersion = ""
-			cloned.DeprecationReason = ""
-			cloned.Revision = 1
-			cloned.CreatedBy = actor
-			cloned.CreatedAt = now
-			cloned.UpdatedBy = actor
-			cloned.UpdatedAt = now
-			if envID != "" && cloned.EnvironmentID == "" {
-				cloned.EnvironmentID = envID
-			}
-			if err := s.refStore.UpsertContract(ctx, cloned, 0); err != nil {
-				return err
-			}
+	var newCon *WorkflowIOContractRecord
+	oldCon, conErr := s.refStore.GetContract(ctx, tenantID, workflowID, oldVer)
+	if conErr != nil && !errors.Is(conErr, ErrAssetNotFound) {
+		return false, conErr
+	}
+	if conErr == nil && oldCon != nil {
+		cloned := oldCon.Clone()
+		cloned.BaseVersion = newVer
+		cloned.LifecycleState = LifecycleStateDraft
+		cloned.SupersededByVersion = ""
+		cloned.DeprecationReason = ""
+		cloned.Revision = 1
+		cloned.CreatedBy = actor
+		cloned.CreatedAt = now
+		cloned.UpdatedBy = actor
+		cloned.UpdatedAt = now
+		if envID != "" && cloned.EnvironmentID == "" {
+			cloned.EnvironmentID = envID
 		}
+		newCon = cloned
 	}
 
-	// 2. Carry over parent-owned SubworkflowReference records into newVer while preserving oldVer records.
 	oldRefs, err := s.refStore.ListReferencesByParent(ctx, tenantID, workflowID, oldVer)
 	if err != nil {
-		return err
+		return false, err
 	}
+	newRefs := make([]*SubworkflowReference, 0, len(oldRefs))
 	for _, r := range oldRefs {
 		if r == nil {
 			continue
@@ -3793,11 +3917,25 @@ func (s *SubworkflowCompositionService) carryOverCompositionOnSupersede(
 		cp.UpdatedBy = actor
 		cp.UpdatedAt = now
 		cp.ReferenceHash = computeSubworkflowReferenceHash(cp)
-		if err := s.refStore.CreateReference(ctx, cp); err != nil {
-			return err
-		}
+		newRefs = append(newRefs, cp)
 	}
-	return nil
+	if newCon == nil && len(newRefs) == 0 {
+		return false, nil
+	}
+	if err := s.refStore.CarryOverParentVersion(ctx, tenantID, workflowID, newVer, newCon, newRefs); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *SubworkflowCompositionService) rollbackCompositionForVersion(
+	ctx context.Context,
+	tenantID, workflowID, baseVersion string,
+) error {
+	if s == nil || s.refStore == nil {
+		return nil
+	}
+	return s.refStore.DeleteParentVersionComposition(ctx, tenantID, workflowID, baseVersion)
 }
 
 func areFunctionalTypesCompatible(source, target FunctionalType) bool {
