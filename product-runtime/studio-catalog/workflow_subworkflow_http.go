@@ -170,6 +170,7 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 			FailureMode             FailurePropagationMode         `json:"failure_mode,omitempty"`
 			DefaultPropagate        *bool                          `json:"default_propagate,omitempty"`
 			PropagatePartialFailure bool                           `json:"propagate_partial_failure,omitempty"`
+			EscalationNote          string                         `json:"escalation_note,omitempty"`
 			FailureMappings         []SubworkflowFailureMapping    `json:"failure_mappings,omitempty"`
 			AcknowledgeDeprecated   bool                           `json:"acknowledge_deprecated,omitempty"`
 			MarkedForReview         bool                           `json:"marked_for_review,omitempty"`
@@ -192,7 +193,7 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 			return
 		}
 		fp := in.FailurePropagation
-		if fp == nil && (in.FailureMode != "" || in.DefaultPropagate != nil || len(in.FailureMappings) > 0) {
+		if fp == nil && (in.FailureMode != "" || in.DefaultPropagate != nil || in.PropagatePartialFailure || in.EscalationNote != "" || len(in.FailureMappings) > 0) {
 			dp := true
 			if in.DefaultPropagate != nil {
 				dp = *in.DefaultPropagate
@@ -201,6 +202,7 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 				Mode:                    in.FailureMode,
 				DefaultPropagate:        dp,
 				PropagatePartialFailure: in.PropagatePartialFailure,
+				EscalationNote:          in.EscalationNote,
 				FailureMappings:         in.FailureMappings,
 			}
 		}
@@ -295,6 +297,7 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 			FailureMode             FailurePropagationMode         `json:"failure_mode,omitempty"`
 			DefaultPropagate        *bool                          `json:"default_propagate,omitempty"`
 			PropagatePartialFailure bool                           `json:"propagate_partial_failure,omitempty"`
+			EscalationNote          string                         `json:"escalation_note,omitempty"`
 			FailureMappings         []SubworkflowFailureMapping    `json:"failure_mappings,omitempty"`
 			AcknowledgeDeprecated   bool                           `json:"acknowledge_deprecated,omitempty"`
 			MarkedForReview         bool                           `json:"marked_for_review,omitempty"`
@@ -321,7 +324,7 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 		var fp SubworkflowFailurePropagation
 		if in.FailurePropagation != nil {
 			fp = *in.FailurePropagation
-		} else if in.FailureMode != "" || in.DefaultPropagate != nil || len(in.FailureMappings) > 0 {
+		} else if in.FailureMode != "" || in.DefaultPropagate != nil || in.PropagatePartialFailure || in.EscalationNote != "" || len(in.FailureMappings) > 0 {
 			dp := true
 			if in.DefaultPropagate != nil {
 				dp = *in.DefaultPropagate
@@ -330,6 +333,7 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 				Mode:                    in.FailureMode,
 				DefaultPropagate:        dp,
 				PropagatePartialFailure: in.PropagatePartialFailure,
+				EscalationNote:          in.EscalationNote,
 				FailureMappings:         in.FailureMappings,
 			}
 		}
@@ -381,7 +385,8 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 			FailurePropagation      *SubworkflowFailurePropagation `json:"failure_propagation,omitempty"`
 			FailureMode             FailurePropagationMode         `json:"failure_mode,omitempty"`
 			DefaultPropagate        *bool                          `json:"default_propagate,omitempty"`
-			PropagatePartialFailure bool                           `json:"propagate_partial_failure,omitempty"`
+			PropagatePartialFailure *bool                          `json:"propagate_partial_failure,omitempty"`
+			EscalationNote          *string                        `json:"escalation_note,omitempty"`
 			FailureMappings         []SubworkflowFailureMapping    `json:"failure_mappings,omitempty"`
 			ClearFailureMappings    bool                           `json:"clear_failure_mappings,omitempty"`
 			AcknowledgeDeprecated   *bool                          `json:"acknowledge_deprecated,omitempty"`
@@ -406,42 +411,34 @@ func (h *studioHTTPHandler) serveSubworkflowPost(w http.ResponseWriter, r *http.
 			writeStudioPostError(w, r, auth, meta, envErr, fallback)
 			return
 		}
-		fp := in.FailurePropagation
-		if fp == nil && (in.FailureMode != "" || in.DefaultPropagate != nil || len(in.FailureMappings) > 0) {
-			dp := true
-			if in.DefaultPropagate != nil {
-				dp = *in.DefaultPropagate
-			}
-			fp = &SubworkflowFailurePropagation{
-				Mode:                    in.FailureMode,
-				DefaultPropagate:        dp,
-				PropagatePartialFailure: in.PropagatePartialFailure,
-				FailureMappings:         in.FailureMappings,
-			}
-		}
 		res, errEnv := h.cfg.SubworkflowSvc.UpdateSubworkflowReference(ctx, auth, UpdateSubworkflowReferenceRequest{
-			TenantRef:             auth.TenantID,
-			EnvironmentID:         reqEnv,
-			ReferenceID:           in.ReferenceID,
-			ExpectedRevision:      in.ExpectedRevision,
-			StepNodeID:            in.StepNodeID,
-			ReferencedWorkflowID:  in.ReferencedWorkflowID,
-			ConstraintMode:        in.ConstraintMode,
-			PinnedVersion:         in.PinnedVersion,
-			VersionConstraint:     in.VersionConstraint,
-			InputMappings:         in.InputMappings,
-			ClearInputMappings:    in.ClearInputMappings,
-			ReturnMappings:        in.ReturnMappings,
-			ClearReturnMappings:   in.ClearReturnMappings,
-			FailurePropagation:    fp,
-			ClearFailureMappings:  in.ClearFailureMappings,
-			AcknowledgeDeprecated: in.AcknowledgeDeprecated,
-			MarkedForReview:       in.MarkedForReview,
-			CopySubworkflow:       in.CopySubworkflow,
-			AutoUpgrade:           in.AutoUpgrade,
-			Reason:                in.Reason,
-			ReturnOrigin:          in.ReturnOrigin,
-			CorrelationID:         in.CorrelationID,
+			TenantRef:               auth.TenantID,
+			EnvironmentID:           reqEnv,
+			ReferenceID:             in.ReferenceID,
+			ExpectedRevision:        in.ExpectedRevision,
+			StepNodeID:              in.StepNodeID,
+			ReferencedWorkflowID:    in.ReferencedWorkflowID,
+			ConstraintMode:          in.ConstraintMode,
+			PinnedVersion:           in.PinnedVersion,
+			VersionConstraint:       in.VersionConstraint,
+			InputMappings:           in.InputMappings,
+			ClearInputMappings:      in.ClearInputMappings,
+			ReturnMappings:          in.ReturnMappings,
+			ClearReturnMappings:     in.ClearReturnMappings,
+			FailurePropagation:      in.FailurePropagation,
+			FailureMode:             in.FailureMode,
+			DefaultPropagate:        in.DefaultPropagate,
+			PropagatePartialFailure: in.PropagatePartialFailure,
+			EscalationNote:          in.EscalationNote,
+			FailureMappings:         in.FailureMappings,
+			ClearFailureMappings:    in.ClearFailureMappings,
+			AcknowledgeDeprecated:   in.AcknowledgeDeprecated,
+			MarkedForReview:         in.MarkedForReview,
+			CopySubworkflow:         in.CopySubworkflow,
+			AutoUpgrade:             in.AutoUpgrade,
+			Reason:                  in.Reason,
+			ReturnOrigin:            in.ReturnOrigin,
+			CorrelationID:           in.CorrelationID,
 		})
 		if errEnv != nil {
 			writeStudioPostError(w, r, auth, meta, errEnv, fallback)
@@ -724,6 +721,9 @@ func renderStudioSubworkflowSectionHTML(
 		b.WriteString(`<label>Version Constraint <input name="version_constraint" placeholder="optional e.g. ^1.0.0"></label>`)
 		b.WriteString(`<label>Step Node ID <input name="step_node_id"></label>`)
 		b.WriteString(`<label>Failure Mode <select name="failure_mode"><option value="propagate" selected>propagate</option><option value="map-explicit">map-explicit</option><option value="contain-with-fallback">contain-with-fallback</option></select></label>`)
+		b.WriteString(`<label>Default Propagate <select name="default_propagate">` + renderStudioBoolSelectOpts(true) + `</select></label>`)
+		b.WriteString(`<label>Propagate Partial Failure <select name="propagate_partial_failure">` + renderStudioBoolSelectOpts(false) + `</select></label>`)
+		b.WriteString(`<label>Escalation Note <input name="escalation_note"></label>`)
 		renderSubworkflowInputMappingSlotHTML(&b, 0, nil)
 		renderSubworkflowReturnMappingSlotHTML(&b, 0, nil)
 		renderSubworkflowFailureMappingSlotHTML(&b, 0, nil)
@@ -764,6 +764,8 @@ func renderStudioSubworkflowSectionHTML(
 				dpFalseSel, dpTrueSel = ` selected`, ``
 			}
 			b.WriteString(`<label>Default Propagate <select name="default_propagate"><option value="false"` + dpFalseSel + `>false</option><option value="true"` + dpTrueSel + `>true</option></select></label>`)
+			b.WriteString(`<label>Propagate Partial Failure <select name="propagate_partial_failure">` + renderStudioBoolSelectOpts(ref.FailurePropagation.PropagatePartialFailure) + `</select></label>`)
+			b.WriteString(`<label>Escalation Note <input name="escalation_note" value="` + escStudio(ref.FailurePropagation.EscalationNote) + `"></label>`)
 			for i := range ref.InputMappings {
 				renderSubworkflowInputMappingSlotHTML(&b, i, &ref.InputMappings[i])
 			}

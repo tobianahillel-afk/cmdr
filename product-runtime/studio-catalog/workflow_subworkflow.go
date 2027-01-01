@@ -665,28 +665,33 @@ type AddSubworkflowReferenceRequest struct {
 }
 
 type UpdateSubworkflowReferenceRequest struct {
-	TenantRef             string                         `json:"tenant_ref,omitempty"`
-	EnvironmentID         string                         `json:"environment_id,omitempty"`
-	ReferenceID           string                         `json:"reference_id"`
-	ExpectedRevision      uint64                         `json:"expected_revision"`
-	StepNodeID            *string                        `json:"step_node_id,omitempty"`
-	ReferencedWorkflowID  string                         `json:"referenced_workflow_id,omitempty"`
-	ConstraintMode        VersionConstraintMode          `json:"constraint_mode,omitempty"`
-	PinnedVersion         string                         `json:"pinned_version,omitempty"`
-	VersionConstraint     *string                        `json:"version_constraint,omitempty"`
-	InputMappings         []SubworkflowInputMapping      `json:"input_mappings,omitempty"`
-	ClearInputMappings    bool                           `json:"clear_input_mappings,omitempty"`
-	ReturnMappings        []SubworkflowReturnMapping     `json:"return_mappings,omitempty"`
-	ClearReturnMappings   bool                           `json:"clear_return_mappings,omitempty"`
-	FailurePropagation    *SubworkflowFailurePropagation `json:"failure_propagation,omitempty"`
-	ClearFailureMappings  bool                           `json:"clear_failure_mappings,omitempty"`
-	AcknowledgeDeprecated *bool                          `json:"acknowledge_deprecated,omitempty"`
-	MarkedForReview       *bool                          `json:"marked_for_review,omitempty"`
-	CopySubworkflow       bool                           `json:"copy_subworkflow,omitempty"`
-	AutoUpgrade           bool                           `json:"auto_upgrade,omitempty"`
-	Reason                string                         `json:"reason"`
-	ReturnOrigin          string                         `json:"return_origin,omitempty"`
-	CorrelationID         string                         `json:"correlation_id,omitempty"`
+	TenantRef               string                         `json:"tenant_ref,omitempty"`
+	EnvironmentID           string                         `json:"environment_id,omitempty"`
+	ReferenceID             string                         `json:"reference_id"`
+	ExpectedRevision        uint64                         `json:"expected_revision"`
+	StepNodeID              *string                        `json:"step_node_id,omitempty"`
+	ReferencedWorkflowID    string                         `json:"referenced_workflow_id,omitempty"`
+	ConstraintMode          VersionConstraintMode          `json:"constraint_mode,omitempty"`
+	PinnedVersion           string                         `json:"pinned_version,omitempty"`
+	VersionConstraint       *string                        `json:"version_constraint,omitempty"`
+	InputMappings           []SubworkflowInputMapping      `json:"input_mappings,omitempty"`
+	ClearInputMappings      bool                           `json:"clear_input_mappings,omitempty"`
+	ReturnMappings          []SubworkflowReturnMapping     `json:"return_mappings,omitempty"`
+	ClearReturnMappings     bool                           `json:"clear_return_mappings,omitempty"`
+	FailurePropagation      *SubworkflowFailurePropagation `json:"failure_propagation,omitempty"`
+	FailureMode             FailurePropagationMode         `json:"failure_mode,omitempty"`
+	DefaultPropagate        *bool                          `json:"default_propagate,omitempty"`
+	PropagatePartialFailure *bool                          `json:"propagate_partial_failure,omitempty"`
+	EscalationNote          *string                        `json:"escalation_note,omitempty"`
+	FailureMappings         []SubworkflowFailureMapping    `json:"failure_mappings,omitempty"`
+	ClearFailureMappings    bool                           `json:"clear_failure_mappings,omitempty"`
+	AcknowledgeDeprecated   *bool                          `json:"acknowledge_deprecated,omitempty"`
+	MarkedForReview         *bool                          `json:"marked_for_review,omitempty"`
+	CopySubworkflow         bool                           `json:"copy_subworkflow,omitempty"`
+	AutoUpgrade             bool                           `json:"auto_upgrade,omitempty"`
+	Reason                  string                         `json:"reason"`
+	ReturnOrigin            string                         `json:"return_origin,omitempty"`
+	CorrelationID           string                         `json:"correlation_id,omitempty"`
 }
 
 type RemoveSubworkflowReferenceRequest struct {
@@ -3526,13 +3531,13 @@ func (s *SubworkflowCompositionService) evaluateCompatibilityInternal(
 				})
 			}
 		}
-		if ref.FailurePropagation.Mode == FailurePropagationMapExplicit && !ref.FailurePropagation.DefaultPropagate {
+		if !ref.FailurePropagation.DefaultPropagate {
 			for _, df := range childContract.FailureModes {
 				if !mappedFailures[df] {
 					incompatible = true
 					a.FailureFindings = append(a.FailureFindings, ValidationIssue{
 						Field:    "failure_propagation." + df,
-						Message:  fmt.Sprintf("declared subworkflow failure mode %q has no explicit mapping and default_propagate is false", df),
+						Message:  fmt.Sprintf("declared subworkflow failure mode %q has no explicit mapping or fallback and default_propagate is false", df),
 						Severity: SeverityError,
 						Code:     "unmapped-failure-mode",
 					})
@@ -4693,8 +4698,31 @@ func (s *SubworkflowCompositionService) UpdateSubworkflowReference(
 			return nil, NewError(ErrorCodeInvalidInput, err.Error(), corrID, http.StatusBadRequest, false)
 		}
 		next.FailurePropagation = fp
-	} else if req.ClearFailureMappings {
-		next.FailurePropagation.FailureMappings = nil
+	} else if req.FailureMode != "" || req.DefaultPropagate != nil || req.PropagatePartialFailure != nil ||
+		req.EscalationNote != nil || len(req.FailureMappings) > 0 || req.ClearFailureMappings {
+		merged := next.FailurePropagation
+		if req.FailureMode != "" {
+			merged.Mode = req.FailureMode
+		}
+		if req.DefaultPropagate != nil {
+			merged.DefaultPropagate = *req.DefaultPropagate
+		}
+		if req.PropagatePartialFailure != nil {
+			merged.PropagatePartialFailure = *req.PropagatePartialFailure
+		}
+		if req.EscalationNote != nil {
+			merged.EscalationNote = *req.EscalationNote
+		}
+		if req.ClearFailureMappings {
+			merged.FailureMappings = nil
+		} else if len(req.FailureMappings) > 0 {
+			merged.FailureMappings = req.FailureMappings
+		}
+		fp, err := normalizeAndValidateFailurePropagation(merged)
+		if err != nil {
+			return nil, NewError(ErrorCodeInvalidInput, err.Error(), corrID, http.StatusBadRequest, false)
+		}
+		next.FailurePropagation = fp
 	}
 	if req.AcknowledgeDeprecated != nil {
 		next.AcknowledgeDeprecated = *req.AcknowledgeDeprecated

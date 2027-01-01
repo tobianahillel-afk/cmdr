@@ -3161,4 +3161,82 @@ func TestCAPSTD024_CodexRound5RemediationRegressions(t *testing.T) {
 	if v2RefsAfterDel, _ := reloadedRefStore.ListReferencesByParent(ctx, "tenant-a", "wf-hm-parent", "2.0.0"); len(v2RefsAfterDel) != 0 {
 		t.Fatalf("expected 0 refs after DeleteParentVersionComposition, got %d", len(v2RefsAfterDel))
 	}
+
+	// --- 3. Codex R6 P2 #1: contain-with-fallback + default_propagate=false MUST require coverage for every declared failure mode ---
+	unmappedContain, errEnv := f.subSvc.ValidateSubworkflowReference(ctx, f.authRead, ValidateSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-hm-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-hm-child", PinnedVersion: "1.0.0",
+		InputMappings: []SubworkflowInputMapping{
+			{ParentSourceKind: SubworkflowSourceWorkflowInput, ParentSourceRef: "host_name", ParentFunctionalType: FunctionalTypeString, TargetSubworkflowInput: "target_host", Required: true},
+			{ParentSourceKind: SubworkflowSourceSecretRef, SecretRefID: "sec-browser-001", ParentFunctionalType: FunctionalTypeSecretRef, TargetSubworkflowInput: "cred_ref", Required: true, Sensitive: true},
+		},
+		FailurePropagation: &SubworkflowFailurePropagation{
+			Mode:             FailurePropagationContainWithFallback,
+			DefaultPropagate: false,
+			FailureMappings:  nil, // omits declared "timeout" failure mode!
+		},
+	})
+	if errEnv != nil || unmappedContain.State != SubworkflowStateIncompatible || !unmappedContain.ReadinessBlocked || len(unmappedContain.FailureFindings) == 0 {
+		t.Fatalf("Codex R6 P2 #1 contain-with-fallback with default_propagate=false and omitted failure mode MUST block readiness: %+v err=%v", unmappedContain, errEnv)
+	}
+
+	// --- 4. Codex R6 P2 #2: PropagatePartialFailure & EscalationNote preserved across HTML update form AND flat-field JSON update ---
+	f.seedWorkflow("wf-fp-child", "1.0.0", "env-prod", nil, nil)
+	f.seedWorkflow("wf-fp-parent", "1.0.0", "env-prod", nil, nil)
+	if _, e := f.subSvc.RegisterWorkflowIOContract(ctx, f.authFull, RegisterWorkflowIOContractRequest{
+		TenantRef: "tenant-a", WorkflowID: "wf-fp-child", BaseVersion: "1.0.0", FailureModes: []string{"timeout"}, Reason: "fp child",
+	}); e != nil {
+		t.Fatalf("register wf-fp-child: %v", e)
+	}
+	fpRef, errEnv := f.subSvc.AddSubworkflowReference(ctx, f.authFull, AddSubworkflowReferenceRequest{
+		TenantRef: "tenant-a", ParentWorkflowID: "wf-fp-parent", ParentBaseVersion: "1.0.0",
+		ReferencedWorkflowID: "wf-fp-child", PinnedVersion: "1.0.0",
+		FailurePropagation: SubworkflowFailurePropagation{
+			Mode:                    FailurePropagationPropagate,
+			DefaultPropagate:        true,
+			PropagatePartialFailure: true,
+			EscalationNote:          "Escalate partial failures to SOC Tier-2",
+		},
+		Reason: "seed rich failure policy",
+	})
+	if errEnv != nil {
+		t.Fatalf("seed fpRef: %v", errEnv)
+	}
+	// 4a. Browser HTML update form pre-populates & preserves PropagatePartialFailure=true and EscalationNote when marking for review!
+	getFP := httptest.NewRequest(http.MethodGet, "https://cmdr.local/studio/workflows/wf-fp-parent", nil)
+	getFP.Header.Set("Authorization", "Bearer "+f.tokFull)
+	getFP.Header.Set("Accept", "text/html")
+	recFP := httptest.NewRecorder()
+	f.handler.ServeHTTP(recFP, getFP)
+	actFP, valsFP := extractSubworkflowFormValues(t, recFP.Body.String(), "subworkflow-update")
+	if valsFP.Get("propagate_partial_failure") != "true" || valsFP.Get("escalation_note") != "Escalate partial failures to SOC Tier-2" {
+		t.Fatalf("Codex R6 P2 #2 HTML update form did not prepopulate failure policy fields: %+v", valsFP)
+	}
+	valsFP.Set("marked_for_review", "true")
+	valsFP.Set("reason", "Mark for review via browser form")
+	recFPUpd := f.doForm(actFP, f.tokFull, valsFP, nil)
+	if recFPUpd.Code != http.StatusSeeOther {
+		t.Fatalf("PRG update expected 303, got %d %s", recFPUpd.Code, recFPUpd.Body.String())
+	}
+	fpAfterHTML, _ := f.refStore.GetReference(ctx, "tenant-a", fpRef.Reference.ReferenceID)
+	if !fpAfterHTML.FailurePropagation.PropagatePartialFailure || fpAfterHTML.FailurePropagation.EscalationNote != "Escalate partial failures to SOC Tier-2" || !fpAfterHTML.MarkedForReview {
+		t.Fatalf("Codex R6 P2 #2 HTML update reset failure policy fields: %+v", fpAfterHTML.FailurePropagation)
+	}
+	// 4b. Flat JSON update sending ONLY failure_mode (omitting propagate_partial_failure & escalation_note) MUST also preserve them!
+	csrfFP := f.fetchCSRF("wf-fp-parent", f.tokFull)
+	recFlatJSON := f.doJSON(http.MethodPost, "/studio/workflows/subworkflows/update", f.tokFull, csrfFP, map[string]any{
+		"reference_id":      fpRef.Reference.ReferenceID,
+		"expected_revision": fpAfterHTML.Revision,
+		"failure_mode":      "map-explicit",
+		"reason":            "Switch failure_mode without touching omitted policy attributes",
+	}, nil)
+	if recFlatJSON.Code != http.StatusOK {
+		t.Fatalf("flat JSON update expected 200, got %d %s", recFlatJSON.Code, recFlatJSON.Body.String())
+	}
+	fpAfterJSON, _ := f.refStore.GetReference(ctx, "tenant-a", fpRef.Reference.ReferenceID)
+	if fpAfterJSON.FailurePropagation.Mode != FailurePropagationMapExplicit ||
+		!fpAfterJSON.FailurePropagation.PropagatePartialFailure ||
+		fpAfterJSON.FailurePropagation.EscalationNote != "Escalate partial failures to SOC Tier-2" {
+		t.Fatalf("Codex R6 P2 #2 flat JSON update reset omitted failure policy fields: %+v", fpAfterJSON.FailurePropagation)
+	}
 }
