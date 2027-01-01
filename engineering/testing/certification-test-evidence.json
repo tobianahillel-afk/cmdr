@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "evidence_kind": "certification-test-execution-evidence",
-  "generated_at": "2027-01-01T01:07:36Z",
+  "generated_at": "2027-01-01T01:19:11Z",
   "source_commit": "beb220ec12b992c0ae177dfbd80eb1508096816d",
-  "code_test_tree_digest": "sha256:75ccacf10deb5c526be08c809d233bd5af2cfc2f9f9b768b119354af8d14e0cb",
+  "code_test_tree_digest": "sha256:b2f2a63c83f67710949a0f01f5d30334fd16ec7a3ea0ede06c826b794a3c037c",
   "file_digests": {
     "product-runtime/case-queue/case_lifecycle.go": "sha256:5001a7c671f17b50f285a1436bea595a564faebcfb395f629e0a6fb327fc00c8",
     "product-runtime/case-queue/domain_extensions.go": "sha256:3bf13e239cb625da2898ce11aa0214b664c39780f1ed2df332bd8ba1829450e6",
@@ -233,12 +233,12 @@
     "product-runtime/studio-catalog/tool_version.go": "sha256:7ae643628dc56195fd92ce87f601ae5d2b13269607b4a07c56ce7a2af249439a",
     "product-runtime/studio-catalog/tool_version_test.go": "sha256:c380358070e2c77fe27de7968a7ef56b53605395c0131d3e5adb5df89b7be063",
     "product-runtime/studio-catalog/unified_store.go": "sha256:63dc5cf9185bc5c12e7baf9d8b8e2c00e5e3386094887e4c7d947463f5c470be",
-    "product-runtime/studio-catalog/workflow_graph.go": "sha256:8f2b0ce17984eab9e530f350fefecd28bc83b05407050f1159717520c6a8114e",
+    "product-runtime/studio-catalog/workflow_graph.go": "sha256:853c1970693e0caeadffafe3784e362989855a0858d4aa2d933ea1186399db7e",
     "product-runtime/studio-catalog/workflow_graph_http.go": "sha256:c77e13b6be5bc5cc95731e40003ef7cb6013c633338a620a4bb65fa39ed105f6",
     "product-runtime/studio-catalog/workflow_graph_test.go": "sha256:37e6d81cb2970298fe3e0ba82e54c0d1637a4f34222068b8c8f1a34e5681cbd8",
     "product-runtime/studio-catalog/workflow_subworkflow.go": "sha256:e54afd046eb8dc651999ae2a4e3e5d164784c3c5b1e6fb00e17a5728636b29c9",
     "product-runtime/studio-catalog/workflow_subworkflow_http.go": "sha256:9439da151733be465a4ee5a2452dd04c0fa2f35d7c909ecb20080fcc118e4dee",
-    "product-runtime/studio-catalog/workflow_subworkflow_test.go": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7",
+    "product-runtime/studio-catalog/workflow_subworkflow_test.go": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e",
     "product-runtime/work-queue/command_coordination.go": "sha256:bcd1e2e0f52f8e7fad7563473cd4f60424cbaecef1fe0b725f8f680c74b170bb",
     "product-runtime/work-queue/command_mutations_html.go": "sha256:de08e65539ba803d6686fc623be357593c1e7b696823bad59421d9f19105b8c9",
     "product-runtime/work-queue/command_mutations_http.go": "sha256:d375d4f34d8f6928e51923db2a12711c8ab69d9043fae21ca2e61997be68934c",
@@ -2110,79 +2110,79 @@
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexPR294RemediationRegressions": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexRound2RemediationRegressions": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_CodexRound5RemediationRegressions": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_Given1_2_3_CanonicalAcceptanceCriteria": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_HTTP_ErrorPaths_JSONEndpoints_And_FormSlots": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_HTTP_HTML_PRG_AllTenRoutesAndOfflineMode": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_L2Round1RemediationRegressions": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_RecursionDetection_SelfTransitiveCrossVersionAndDiamond": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_SecurityRBAC_Durability_And_REQPROD006": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_ServiceBranchMatrix_ContractsDriftRecursionAndReturnAuth": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_StoreEdgeCases_InMemoryAndFileCorruption": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/studio-catalog/workflow_subworkflow_test.go::TestCAPSTD024_ValidationGuards_And_ErrorMatrix": {
       "runner": "go-test-json",
       "package": "github.com/tobianahillel-afk/cmdr/product-runtime/studio-catalog",
       "outcome": "pass",
-      "file_sha256": "sha256:4b11d24f2b2dd61f9a3524cb0de5a9f8115f6769b29ac83e0ef9266b4821eff7"
+      "file_sha256": "sha256:59bf2b045a0d5fd07e95cc3eb43e3fac913485deac694577e1124bcd6510ab3e"
     },
     "product-runtime/work-queue/command_mutations_http_test.go::TestCommandMutationsHTTP_InteractiveHTMLAllServiceGroupsAndSecurity": {
       "runner": "go-test-json",
